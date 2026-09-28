@@ -177,15 +177,15 @@ fn command_rows(help: &str) -> Vec<String> {
     rows
 }
 
-/// The help lists the seven current groups and no retired command.
+/// The help lists the eight current groups and no retired command.
 ///
 /// The reader takes the command rows of the help page. The rows hold
-/// the seven groups of the command surface and the built-in help row.
+/// the eight groups of the command surface and the built-in help row.
 /// A hidden group of the clap surface writes no row. The help of the
 /// point group holds no `list` row.
 ///
 /// Falsification: drop the hide flag from one retired group. The row
-/// list then holds an eighth name and the case goes RED.
+/// list then holds a ninth name and the case goes RED.
 #[test]
 fn help_shows_control_and_grant_groups() {
     let (code, top, _) = run(&["--help"]);
@@ -207,8 +207,9 @@ fn help_shows_control_and_grant_groups() {
             "network".to_string(),
             "process".to_string(),
             "status".to_string(),
+            "terminal".to_string(),
         ],
-        "the help must list the seven current groups only: {top}"
+        "the help must list the eight current groups only: {top}"
     );
 
     let (point_code, point_help, _) = run(&["point", "--help"]);

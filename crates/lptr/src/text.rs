@@ -51,22 +51,68 @@ pub const CUT_MARK: char = '…';
 /// The width of the cut mark in columns.
 pub const CUT_MARK_WIDTH: usize = 1;
 
+/// The most characters that the cut reads after the last plain character.
+///
+/// The cut measures such a run again at each boundary of it. The bound
+/// keeps that work small for a text of another Point. A command text of
+/// a person holds a space or another plain character far sooner.
+const UNSETTLED_RUN_LIMIT: usize = 512;
+
+/// Whether a character ends every rule of width that reads past it.
+///
+/// The width of a text reads each character with the characters after
+/// it. A printable ASCII character takes one column, whatever follows
+/// it, and no rule reads past it. A digit, `#`, and `*` can start an
+/// emoji sequence, so they stay out.
+fn settles_the_width(c: char) -> bool {
+    (c == ' ' || c.is_ascii_graphic()) && !c.is_ascii_digit() && !matches!(c, '#' | '*')
+}
+
 /// The longest start of a text inside a number of columns.
 ///
 /// The width of a start is the width of that whole start. A mark that
 /// takes no column therefore stays with the character before it. A
 /// character and the sign that follows it keep one width together.
 ///
+/// A longer start can be narrower: a joiner and the letter after it
+/// can take one column less. The cut therefore reads every character
+/// boundary and keeps each start that fits.
+///
+/// The width of a start that ends with a settling character holds for
+/// every longer start. The cut adds the width of the run after that
+/// character to it. It thus never measures a whole start again. No start
+/// is narrower than a settled one. A settled width over the room thus
+/// ends the cut. A run over [`UNSETTLED_RUN_LIMIT`] characters ends it
+/// too.
+///
 /// The answer ends at a character boundary, so no half character
 /// reaches a row.
 fn longest_start(text: &str, columns: usize) -> &str {
     let mut kept = "";
-    for (index, _) in text.char_indices().skip(1) {
-        let start = &text[..index];
-        if width_of(start) > columns {
-            break;
+    // The width of the start up to its last settling character, and the
+    // index after that character.
+    let mut settled = 0;
+    let mut run_start = 0;
+    let mut run_length = 0;
+    for (index, c) in text.char_indices() {
+        let end = index + c.len_utf8();
+        let width = settled + width_of(&text[run_start..end]);
+        if width <= columns {
+            kept = &text[..end];
         }
-        kept = start;
+        if settles_the_width(c) {
+            if width > columns {
+                break;
+            }
+            settled = width;
+            run_start = end;
+            run_length = 0;
+        } else {
+            run_length += 1;
+            if run_length >= UNSETTLED_RUN_LIMIT {
+                break;
+            }
+        }
     }
     kept
 }
@@ -195,6 +241,114 @@ mod tests {
         assert_eq!(visible_one_line("sleep 600"), "sleep 600");
         assert_eq!(visible("echo 中文"), "echo 中文");
         assert_eq!(visible("echo é"), "echo é");
+    }
+
+    /// The longest start that fits, read from the width of each whole
+    /// start.
+    fn every_start_reading(text: &str, columns: usize) -> &str {
+        let mut kept = "";
+        for (index, c) in text.char_indices() {
+            let end = index + c.len_utf8();
+            if width_of(&text[..end]) <= columns {
+                kept = &text[..end];
+            }
+        }
+        kept
+    }
+
+    /// A longer start can be narrower, and the cut keeps it.
+    ///
+    /// The Tifinagh joiner and the letter after it take one column
+    /// less. The whole sequence of this case takes one column, and its
+    /// first two characters take two. The cut keeps the whole sequence
+    /// where it fits.
+    ///
+    /// Falsification: end the loop of `longest_start` at the first start
+    /// that does not fit. The cut then keeps the first letter alone, and
+    /// the second assertion on the cut goes RED.
+    #[test]
+    fn a_longer_start_can_be_narrower() {
+        let joined = "ⵏ\u{2d7f}ⴾ";
+        assert_eq!(width_of(joined), 1, "the joined sequence takes one column");
+        assert_eq!(
+            width_of("ⵏ\u{2d7f}"),
+            2,
+            "its first two characters take two"
+        );
+        assert_eq!(
+            cut_to(joined, 1),
+            joined,
+            "the whole sequence fits one column"
+        );
+        let longer = format!("{joined}abc");
+        assert_eq!(cut_to(&longer, 2), format!("{joined}…"));
+        for room in 0..8 {
+            assert!(
+                width_of(&cut_to(&longer, room)) <= room,
+                "the cut of {room} columns fits its room"
+            );
+        }
+    }
+
+    /// The settled width gives the same start as a reading of every
+    /// whole start.
+    ///
+    /// The texts of this case hold each rule of width that reads past
+    /// one character. These are a keycap, an emoji with a sign, and a
+    /// flag. A ligature, the Tifinagh joiner, marks, and wide characters
+    /// follow. Each text and each room give the same start in both
+    /// readings.
+    ///
+    /// Falsification: let a digit settle the width in
+    /// `settles_the_width`. The keycap then takes the width of its digit
+    /// alone, and the assertion goes RED. Drop the settled width from the
+    /// sum in `longest_start`: the assertion goes RED too.
+    #[test]
+    fn the_settled_width_matches_a_reading_of_every_start() {
+        let texts = [
+            "sleep 600 # wait",
+            "echo 1\u{fe0f}\u{20e3}2\u{fe0f}\u{20e3} done",
+            "x#\u{fe0f}\u{20e3}*\u{fe0f}\u{20e3}y",
+            "a\u{1f44d}\u{1f3fd}b \u{1f44d}\u{1f3fd}\u{1f44d}c",
+            "\u{1f1e9}\u{1f1ea}x\u{1f1eb}\u{1f1f7}\u{1f1ec} y",
+            "a\u{644}\u{627} b\u{644}\u{64e}\u{627}c",
+            "ⵏ\u{2d7f}ⴾ x ⵏ\u{2d7f}ⵏ\u{2d7f}ⴾ ⵏ\u{2d7f}",
+            "e\u{301} x\u{301}\u{302}y \u{301}",
+            "睡眠 六百秒 中文",
+            "\u{2764}\u{fe0e} a \u{2764}\u{fe0f}b",
+            "a\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} b",
+        ];
+        for text in texts {
+            for columns in 0..=24 {
+                assert_eq!(
+                    longest_start(text, columns),
+                    every_start_reading(text, columns),
+                    "the start of {text:?} in {columns} columns"
+                );
+            }
+        }
+    }
+
+    /// A long run without a plain character ends the cut at its bound.
+    ///
+    /// Another Point chose this command text: one letter, eight thousand
+    /// marks that take no column, and more letters. The cut reads the run
+    /// up to its bound and then stops. The row fits its room.
+    ///
+    /// Falsification: drop the run bound in `longest_start`. The cut
+    /// then keeps every mark, and the count assertion goes RED.
+    #[test]
+    fn a_long_unsettled_run_ends_the_cut() {
+        let hostile = format!("a{}bcdefghijklmno", "\u{301}".repeat(8000));
+        let cut = cut_to(&hostile, 10);
+        assert!(width_of(&cut) <= 10, "the cut fits its room");
+        assert!(cut.starts_with('a') && cut.ends_with(CUT_MARK), "{cut:?}");
+        // The letter, the marks up to the bound, and the cut mark.
+        assert_eq!(
+            cut.chars().count(),
+            UNSETTLED_RUN_LIMIT + 2,
+            "the cut reads no more of the run than its bound"
+        );
     }
 
     /// An escape never reads the same as the text of a command.

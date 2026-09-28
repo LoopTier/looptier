@@ -84,6 +84,12 @@ impl Service {
         self.daemon.identity().device_id().short()
     }
 
+    /// The loopback port of the channel listener, or 0 before
+    /// [`Service::listen`].
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// The public key of the service.
     fn spki(&self) -> SpkiDer {
         self.daemon.identity().public_key().clone()
@@ -186,6 +192,48 @@ impl Service {
             .expect("the record must be written");
     }
 
+    /// Write the record and the loopback address of a peer process.
+    ///
+    /// The peer runs as its own `lptr service run` process. Its identity
+    /// file names its Device, and `port` is its listener. This service
+    /// controls the peer.
+    pub fn seed_peer_process(&self, peer_dir: &Path, name: &str, port: u16) {
+        let (_, key) = super::seeded::identity_id(peer_dir);
+        let spki = data_encoding::BASE64
+            .decode(key.as_bytes())
+            .expect("the public key must be base64");
+        let device_id = DeviceId::from_spki(&spki);
+        let record = PeerRecord {
+            device_id: device_id.clone(),
+            public_key_spki: SpkiDer::from(spki),
+            display_name: name.to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+            control_link: Some(ControlLink { since: 1000 }),
+        };
+        let mut store = self
+            .daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold");
+        if store.get(&device_id).is_none() {
+            store.insert(record).expect("the record must be written");
+        }
+        drop(store);
+        self.daemon
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock must hold")
+            .insert(DiscoveredPoint {
+                device_id,
+                addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port,
+                target_capable: true,
+                seen_at: Instant::now(),
+            });
+    }
+
     /// Write the loopback address of a peer into the discovery cache.
     pub fn seed_discovery(&self, peer: &Service) {
         self.daemon
@@ -215,8 +263,13 @@ impl Drop for Service {
 }
 
 /// One Target and the Controllers that control it.
+///
+/// The guard of the session holder comes first. It thus ends the holder
+/// before the data directory of the Target goes.
 #[allow(dead_code)]
 pub struct Fixture {
+    /// The guard of the session holder of the Target.
+    _holder: super::holders::HolderGuard,
     /// The Point that runs the commands and holds the registry.
     pub target: Service,
     /// The Points that ask for the commands.
@@ -232,6 +285,12 @@ impl Fixture {
     /// its own display name.
     pub async fn start(controllers: usize) -> Self {
         let mut target = Service::start();
+        // The Target runs inside the test process. Its session holder
+        // runs from the `lptr` binary of this build.
+        target
+            .daemon()
+            .terminal()
+            .set_holder_exe(assert_cmd::cargo::cargo_bin("lptr"));
         target.listen().await;
         target.serve_ipc();
         let mut points = Vec::with_capacity(controllers);
@@ -244,6 +303,9 @@ impl Fixture {
             points.push(controller);
         }
         Self {
+            _holder: super::holders::HolderGuard {
+                data_dir: target.dir().to_path_buf(),
+            },
             target,
             controllers: points,
         }
@@ -270,7 +332,7 @@ impl Fixture {
     /// Start one command of a Controller on the Target.
     ///
     /// The command keeps running under the guard. The guard ends the
-    /// client, and the Target then ends the process group.
+    /// client, and the holder of the Target then ends the process group.
     pub fn start_exec(&self, controller: usize, arguments: &[&str]) -> Guard {
         let mut command = Self::command(self.controllers[controller].dir(), "C");
         command
@@ -322,14 +384,23 @@ impl Fixture {
         self.wait_entries(0).await;
     }
 
-    /// Wait until the registry of the Target holds a number of entries.
+    /// The number of rows in the registry of the Target.
+    ///
+    /// The rows hold the processes of the Service and the mirror of the
+    /// session holder. A command runs as a child of the holder, so its row
+    /// is a row of the mirror.
+    pub fn entry_count(&self) -> usize {
+        self.target.daemon().processes().rows(None).len()
+    }
+
+    /// Wait until the registry of the Target holds a number of rows.
     pub async fn wait_entries(&self, count: usize) {
         let deadline = Instant::now() + WAIT_BOUND;
-        while self.target.daemon().processes().len() != count {
+        while self.entry_count() != count {
             assert!(
                 Instant::now() < deadline,
                 "the registry must hold {count} entries, it holds {}",
-                self.target.daemon().processes().len()
+                self.entry_count()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -385,6 +456,13 @@ impl Guard {
         let mut child = self.0.take()?;
         let _ = child.kill();
         child.wait().ok().and_then(|status| status.code())
+    }
+
+    /// The process ID of the command, while it stands under the guard.
+    pub fn pid(&self) -> Option<i32> {
+        self.0
+            .as_ref()
+            .and_then(|child| i32::try_from(child.id()).ok())
     }
 
     /// Read the exit code of the command, when it ended.

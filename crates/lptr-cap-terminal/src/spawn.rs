@@ -1,12 +1,13 @@
-//! The spawn of one command and the end of its process group.
+//! The rules of the processes that the session holder starts, and the
+//! end of their process groups.
 //!
-//! The Target runs one command as the Service user. The shell comes
-//! from the passwd entry of that user. The command runs as
-//! `<shell> -l -c <text>`, so the login shell builds the environment of
-//! the child.
+//! The holder runs every shell and every exec child as the Service
+//! user. The shell comes from the passwd entry of that user. A child
+//! gets a checked directory, the default action of each signal, and no
+//! inherited descriptor above the standard three.
 //!
-//! Every command runs in a new process group. The end of the command
-//! therefore reaches every child of the shell. The Service never
+//! Every exec child runs in a new process group. The end of the child
+//! therefore reaches every process that it starts. The holder never
 //! elevates: the child keeps the user and the groups of the Service.
 
 use std::ffi::{CStr, OsStr};
@@ -14,15 +15,11 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::Child;
 use tokio::sync::Notify;
-
-use lptr_proto::{MIN_DATA_CHARGE, data_charge};
-
-use crate::wire::{MAX_OUTPUT_BYTES, OUTPUT_ENVELOPE};
 
 /// The shell of a user without a passwd entry.
 pub const FALLBACK_SHELL: &str = "/bin/sh";
@@ -93,9 +90,9 @@ const GROUP_SCAN_LIMIT: usize = 2;
 
 /// The bound of one wait for a read of the process table.
 ///
-/// The relay of a command reads the group between the steps of its
+/// The job of an exec child reads the group between the steps of its
 /// end. A read that waits for a place, or a system that answers late,
-/// must not hold that relay. The value stays under the margin of the
+/// must not hold that job. The value stays under the margin of the
 /// end deadline. The second signal of a group therefore comes on
 /// time.
 ///
@@ -108,7 +105,7 @@ static SCAN_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 
 /// Take every place of the process-table read. Test use only.
 ///
-/// A case of the relay holds the places while a command ends. Every
+/// A case of the job holds the places while a child ends. Every
 /// read of a group then waits for a place, and the bound of the wait
 /// answers. The places go back at the drop of the guard.
 ///
@@ -218,12 +215,6 @@ const MAX_SWEEP_BOUND: i32 = 1_048_576;
 /// the build needs no recent system header.
 #[cfg(target_os = "linux")]
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
-
-/// The credit that one full output block takes.
-///
-/// The block crosses the wire as one message. The charge of that
-/// message covers the bytes of the block and its envelope.
-const FULL_BLOCK_CHARGE: u32 = MAX_OUTPUT_BYTES as u32 + OUTPUT_ENVELOPE as u32;
 
 /// The first buffer of the passwd lookup, in bytes.
 const PASSWD_BUFFER: usize = 1024;
@@ -397,7 +388,16 @@ fn classify_cwd(error: &io::Error) -> CwdError {
 /// The path comes from the Controller. The check reads it as the
 /// Service user, so the answer is the answer that the child would get.
 pub fn check_cwd(path: &str) -> Result<PathBuf, CwdError> {
-    let path = PathBuf::from(path);
+    check_dir(Path::new(path))
+}
+
+/// Check a directory path before any process starts.
+///
+/// The check reads the path as the Service user, as [`check_cwd`] does.
+/// The path may hold bytes that are no UTF-8, such as the directory of a
+/// shell that the system reports.
+pub fn check_dir(path: &Path) -> Result<PathBuf, CwdError> {
+    let path = path.to_path_buf();
     match std::fs::metadata(&path) {
         Ok(entry) if entry.is_dir() => {}
         Ok(_) => return Err(CwdError::Missing),
@@ -409,28 +409,9 @@ pub fn check_cwd(path: &str) -> Result<PathBuf, CwdError> {
     }
 }
 
-/// Why one command did not start.
+/// Why the start of a child cannot close the inherited descriptors.
 #[derive(Debug, thiserror::Error)]
 pub enum SpawnError {
-    /// The working directory does not serve the command.
-    #[error("the working directory does not serve the command: {0}")]
-    Cwd(#[from] CwdError),
-
-    /// The shell did not start.
-    #[error("the shell did not start: {source}")]
-    Start {
-        /// What the operating system reported.
-        #[source]
-        source: io::Error,
-    },
-
-    /// The child started without a pipe or without a process ID.
-    #[error("the child started without {part}")]
-    NoHandle {
-        /// The part that the child did not carry.
-        part: &'static str,
-    },
-
     /// The descriptor bound of the Service is too large for a sweep.
     ///
     /// The kernel of this host holds no range operation. Each child
@@ -443,105 +424,6 @@ pub enum SpawnError {
         /// The largest sweep that a spawn runs.
         limit: i32,
     },
-}
-
-impl SpawnError {
-    /// The reason of this refusal, for a log line.
-    ///
-    /// The text names the fault and the numbers of the descriptor
-    /// bound. It never holds the command, the working directory, or
-    /// the shell of the user.
-    pub fn reason(&self) -> String {
-        match self {
-            SpawnError::Cwd(error) => format!("the working directory: {}", error.code()),
-            SpawnError::Start { .. } => "the shell did not start".to_string(),
-            SpawnError::NoHandle { part } => format!("the child started without {part}"),
-            SpawnError::DescriptorBound { bound, limit } => {
-                format!("the open descriptor bound {bound} passes the sweep limit {limit}")
-            }
-        }
-    }
-}
-
-/// One command that is ready to start.
-///
-/// The value holds the checked working directory and the joined text.
-/// No field comes from the peer after the check.
-#[derive(Debug, Clone)]
-pub struct SpawnRequest {
-    /// The login shell and the user of the Service.
-    user: LoginShell,
-    /// The working directory of the command.
-    cwd: PathBuf,
-    /// The joined command text.
-    command: String,
-}
-
-impl SpawnRequest {
-    /// Build the request of one command.
-    ///
-    /// The words join with one space. A named working directory passes
-    /// the check of [`check_cwd`] before this call returns, so a bad
-    /// path starts no process. Without a named directory the command
-    /// runs in the home of the user.
-    pub fn prepare(
-        user: LoginShell,
-        words: &[String],
-        cwd: Option<&str>,
-    ) -> Result<Self, SpawnError> {
-        let cwd = match cwd {
-            Some(path) => check_cwd(path)?,
-            None => user.home.clone(),
-        };
-        Ok(Self {
-            command: join_words(words),
-            user,
-            cwd,
-        })
-    }
-
-    /// The working directory of the command.
-    pub fn cwd(&self) -> &Path {
-        &self.cwd
-    }
-
-    /// The joined command text.
-    ///
-    /// No log line ever carries this text.
-    pub fn command(&self) -> &str {
-        &self.command
-    }
-
-    /// The arguments of the child, after the shell.
-    ///
-    /// The list is the login form with one command text.
-    pub fn shell_arguments(&self) -> [&str; 3] {
-        ["-l", "-c", &self.command]
-    }
-
-    /// The path of the shell that runs the command.
-    pub fn shell(&self) -> &Path {
-        &self.user.shell
-    }
-}
-
-/// One started command.
-///
-/// The value owns the guard of the command and both of its pipes. The
-/// whole process group ends when this value drops, so no exit path of
-/// the owner leaves a process.
-#[derive(Debug)]
-pub struct Spawned {
-    /// The shell of the command and its process group.
-    pub guard: GroupGuard,
-    /// The standard output pipe of the child.
-    pub stdout: ChildStdout,
-    /// The standard error pipe of the child.
-    pub stderr: ChildStderr,
-    /// The process ID of the shell.
-    pub pid: u32,
-    /// The process group of the command. The shell leads it.
-    pub pgid: i32,
 }
 
 /// The guard of one command and its process group.
@@ -568,7 +450,7 @@ pub struct GroupGuard {
 
 impl GroupGuard {
     /// Hold one started command.
-    fn new(child: Child, pgid: i32) -> Self {
+    pub(crate) fn new(child: Child, pgid: i32) -> Self {
         Self {
             child: Some(child),
             pgid,
@@ -765,6 +647,50 @@ fn sweep_plan(bound: i32, range_works: bool) -> Result<Option<i32>, SpawnError> 
     Ok(Some(bound))
 }
 
+/// The descriptor work of one child between its fork and its exec.
+///
+/// The parent plans the work before the fork, so the child reads no
+/// bound of its own. The child then marks every descriptor above the
+/// standard three close-on-exec. No child keeps the lock file, the local
+/// socket, or a live connection of its parent.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DescriptorSweep {
+    /// The bound of the sweep when the range operation fails.
+    bound: i32,
+}
+
+impl DescriptorSweep {
+    /// Plan the work of one child. The parent calls this before the fork.
+    ///
+    /// A kernel with the range operation needs no sweep. The child still
+    /// carries a bound for the case where that one call fails. The
+    /// practical limit covers every sweep that a child can run.
+    pub(crate) fn plan() -> Result<Self, SpawnError> {
+        let bound = descriptor_sweep_bound();
+        let bound = sweep_plan(bound, range_cloexec_works())?.unwrap_or(bound.min(MAX_SWEEP_BOUND));
+        Ok(Self { bound })
+    }
+
+    /// Mark every descriptor above the standard three close-on-exec.
+    ///
+    /// # Safety
+    ///
+    /// The caller runs this in the child, between the fork and the exec.
+    /// The call runs one range operation of the kernel, or `fcntl` in a
+    /// loop. POSIX names `fcntl` async-signal-safe, and the range
+    /// operation is one system call. The call allocates nothing and takes
+    /// no lock.
+    pub(crate) unsafe fn run(self) -> io::Result<()> {
+        // SAFETY: the caller runs this between the fork and the exec, the
+        // one place that both calls allow.
+        if let Some(answer) = unsafe { range_cloexec() } {
+            return answer;
+        }
+        // SAFETY: as above.
+        unsafe { sweep_cloexec(self.bound) }
+    }
+}
+
 /// Mark each descriptor of one range close-on-exec, one at a time.
 ///
 /// A descriptor that is not open answers `EBADF`, and the sweep passes
@@ -800,90 +726,156 @@ unsafe fn sweep_cloexec(bound: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// Start one command.
+/// One past the highest signal number of this system, as `NSIG` in C.
 ///
-/// The child reads nothing: its standard input is the null device. It
-/// writes its two outputs into pipes. It leads a new process group, so
-/// the end of the command reaches every process that it starts.
+/// Linux numbers its signals from 1 to 64.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SIGNAL_END: libc::c_int = 65;
+
+/// One past the highest signal number of this system, as `NSIG` in C.
 ///
-/// The environment starts clean. The child gets the home, the shell,
-/// the user, and a base search path. The login shell then builds the
-/// rest from the profile of the system and of the user. No variable of
-/// the Service reaches the child, so no secret of the Service leaks
-/// through the environment.
+/// macOS and the BSD systems number their signals from 1 to 31.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const SIGNAL_END: libc::c_int = 32;
+
+/// Give the child the default action of each signal and an empty signal
+/// mask.
 ///
-/// The child inherits no descriptor of the Service above the standard
-/// three. Such a descriptor would give the command the lock file, the
-/// local socket, or a live connection. The kernel of Linux marks the
-/// whole range with one call. Every other system sweeps to
-/// [`descriptor_sweep_bound`].
+/// tmux does the same for the child of a pane.
 ///
-/// A host without the range operation and with a bound above the
-/// practical limit starts no command. The error of that spawn names
-/// the bound and the limit.
-pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
-    // The bound of the sweep comes from the parent. The child then
-    // reads no bound of its own between the fork and the exec.
-    let bound = descriptor_sweep_bound();
-    // A kernel with the range operation needs no sweep. The child
-    // still carries a bound for the case where that one call fails.
-    // The practical limit covers every sweep that a child can run.
-    let sweep = sweep_plan(bound, range_cloexec_works())?.unwrap_or(bound.min(MAX_SWEEP_BOUND));
-    let mut command = Command::new(&request.user.shell);
-    command
-        .arg("-l")
-        .arg("-c")
-        .arg(&request.command)
-        .current_dir(&request.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_clear()
-        .env("HOME", &request.user.home)
-        .env("SHELL", &request.user.shell)
-        .env("USER", &request.user.name)
-        .env("LOGNAME", &request.user.name)
-        .env("PATH", DEFAULT_PATH)
-        .process_group(0)
-        .kill_on_drop(true);
-    // SAFETY: the closure runs in the child, between the fork and the
-    // exec. It calls one range operation of the kernel, or `fcntl` in a
-    // loop. POSIX names `fcntl` async-signal-safe, and the range
-    // operation is one system call. The closure allocates nothing, it
-    // takes no lock, and it reads one number of the parent. The
-    // standard input and the two outputs of the child carry the numbers
-    // 0, 1, and 2 at this point. The work starts above them.
-    unsafe {
-        command.pre_exec(move || {
-            if let Some(answer) = range_cloexec() {
-                return answer;
+/// A process keeps its ignored signals and its signal mask through fork
+/// and exec. A holder that starts with SIGHUP ignored, as under `nohup`,
+/// would pass that state to each shell. A shell that is not interactive
+/// cannot trap a signal that was ignored at its start. The close of the
+/// pty would then leave such a shell running. The reset also removes the
+/// handlers of the parent, whose pipes the child shares until the exec.
+///
+/// SIGKILL and SIGSTOP keep their action, which no process can change. The
+/// C library of Linux keeps two numbers for its threads. Their change
+/// answers `EINVAL`, and the reset passes over them.
+///
+/// # Safety
+///
+/// The caller runs this in the child, between the fork and the exec. The
+/// call runs `sigemptyset`, `sigaction`, and `sigprocmask`, which POSIX
+/// names async-signal-safe. It allocates nothing and takes no lock.
+pub(crate) unsafe fn reset_signals() -> io::Result<()> {
+    // SAFETY: `sigaction` holds a handler, a signal set, and plain
+    // numbers. A zeroed value of that shape is valid.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_DFL;
+    // SAFETY: the set is a live field of a local, of the shape that
+    // `sigemptyset` writes.
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    for signal in 1..SIGNAL_END {
+        if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+            continue;
+        }
+        // SAFETY: `action` is a live local of the shape that `sigaction`
+        // reads. The old action is null, which the call allows.
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINVAL) {
+                return Err(error);
             }
-            sweep_cloexec(sweep)
-        });
+        }
     }
-    let mut child = command
-        .spawn()
-        .map_err(|source| SpawnError::Start { source })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or(SpawnError::NoHandle { part: "an output" })?;
-    let stderr = child.stderr.take().ok_or(SpawnError::NoHandle {
-        part: "an error output",
-    })?;
-    let pid = child.id().ok_or(SpawnError::NoHandle {
-        part: "a process number",
-    })?;
-    let pgid = i32::try_from(pid).map_err(|_| SpawnError::NoHandle {
-        part: "a process number that fits",
-    })?;
-    Ok(Spawned {
-        guard: GroupGuard::new(child, pgid),
-        stdout,
-        stderr,
-        pid,
-        pgid,
-    })
+    let mut empty = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `empty` is a live local of the shape that `sigemptyset`
+    // writes. The call writes the whole set.
+    unsafe { libc::sigemptyset(empty.as_mut_ptr()) };
+    // SAFETY: `sigemptyset` wrote the set. `sigprocmask` reads it, and the
+    // old mask is null, which the call allows.
+    if unsafe { libc::sigprocmask(libc::SIG_SETMASK, empty.as_ptr(), std::ptr::null_mut()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The first wait between two reads of the process group.
+///
+/// The job reads the group once at the exit of the shell. Every
+/// later read follows this wait, and the wait grows to
+/// [`LAST_GROUP_SCAN`]. A command whose group ends at its first signal
+/// therefore ends inside one short wait.
+pub(crate) const FIRST_GROUP_SCAN: Duration = Duration::from_millis(50);
+
+/// The longest wait between two reads of the process group.
+pub(crate) const LAST_GROUP_SCAN: Duration = Duration::from_millis(250);
+
+/// The end sequence of one command.
+///
+/// The job starts this sequence at the first trigger of the end. The
+/// value holds the deadline of that end. Two times follow from it: the
+/// second signal and the next read of the process group.
+#[derive(Debug)]
+pub(crate) struct EndState {
+    /// Whether the end sequence runs.
+    pub(crate) running: bool,
+    /// When the second signal of the group is due.
+    pub(crate) kill_at: Option<tokio::time::Instant>,
+    /// When the whole end of the command is due.
+    pub(crate) at: Option<tokio::time::Instant>,
+    /// When the next read of the process group is due.
+    pub(crate) scan_at: Option<tokio::time::Instant>,
+    /// The wait before the next read of the process group.
+    scan_step: Duration,
+}
+
+impl EndState {
+    /// Build the sequence of a command that runs.
+    pub(crate) fn new() -> Self {
+        Self {
+            running: false,
+            kill_at: None,
+            at: None,
+            scan_at: None,
+            scan_step: FIRST_GROUP_SCAN,
+        }
+    }
+
+    /// Start the end of one process group.
+    ///
+    /// The first signal asks the group to end. The deadline comes from
+    /// the registry of the Service, so every step keeps one bound. The
+    /// second signal follows one last step before that deadline.
+    ///
+    /// A sequence that runs keeps its first deadline.
+    pub(crate) fn begin(&mut self, pgid: i32, deadline: tokio::time::Instant) {
+        if self.running {
+            return;
+        }
+        self.running = true;
+        let _ = signal_group(pgid, libc::SIGTERM);
+        self.kill_at = Some(deadline.checked_sub(END_LAST_STEP).unwrap_or(deadline));
+        self.at = Some(deadline);
+    }
+
+    /// Send the second signal to the process group.
+    ///
+    /// The call runs at the last step. It sends nothing when no second
+    /// signal is due.
+    pub(crate) fn kill(&mut self, pgid: i32) {
+        if self.kill_at.take().is_some() {
+            let _ = signal_group(pgid, libc::SIGKILL);
+        }
+    }
+
+    /// Read the process group again after the first short wait.
+    pub(crate) fn first_scan(&mut self) {
+        self.scan_step = FIRST_GROUP_SCAN;
+        self.scan_again();
+    }
+
+    /// Read the process group again after the next wait.
+    ///
+    /// Each wait is longer than the one before it, to
+    /// [`LAST_GROUP_SCAN`]. A long end therefore reads the process
+    /// table of the operating system a bounded number of times.
+    pub(crate) fn scan_again(&mut self) {
+        self.scan_at = Some(tokio::time::Instant::now() + self.scan_step);
+        self.scan_step = (self.scan_step * 2).min(LAST_GROUP_SCAN);
+    }
 }
 
 /// Send one signal to a process group.
@@ -1015,6 +1007,10 @@ async fn read_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
         let reading = read_table(taken, pgid);
         let answer = reading.answer(pgid, leader);
         *LAST_READING.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading);
+        // The count of a test leaves before the place goes back. A read
+        // that takes the place then never meets this count.
+        #[cfg(test)]
+        drop(_count);
         // The place of this read goes back here. It goes back at
         // the end of the work, not at the end of the caller.
         drop(permit);
@@ -1039,6 +1035,24 @@ fn last_reading(pgid: i32, leader: u32, max_age: Duration) -> Option<GroupScan> 
     reading
         .answers(pgid, max_age)
         .then(|| reading.answer(pgid, leader))
+}
+
+/// Store a shared reading of one group that holds the leader alone.
+/// Test use only.
+///
+/// A case stores the reading of a moment before a member joined the
+/// group. A caller that accepts a shared reading of that age then gets
+/// the answer "no member".
+#[cfg(test)]
+pub(crate) fn store_leader_only_reading(pgid: i32, leader: u32) {
+    let mut members = std::collections::HashMap::new();
+    members.insert(pgid, vec![leader]);
+    *LAST_READING.lock().unwrap_or_else(PoisonError::into_inner) = Some(GroupReading {
+        taken: tokio::time::Instant::now(),
+        only_group: None,
+        members,
+        uncertain: false,
+    });
 }
 
 /// One read of the process table of the operating system.
@@ -1311,24 +1325,6 @@ fn read_table(taken: tokio::time::Instant, pgid: i32) -> GroupReading {
     }
 }
 
-/// End one process group.
-///
-/// The call sends SIGTERM, waits the grace, and then sends SIGKILL to
-/// the group that still lives. The caller drops this future as soon as
-/// its child ends. A group that ends inside the grace therefore reads
-/// no SIGKILL.
-///
-/// The process group keeps its number while the caller holds the child.
-/// The leader of the group stays a process until the owner reads its
-/// end. The SIGKILL of this call therefore reaches no other group.
-pub async fn end_group(pgid: i32, grace: Duration) {
-    let _ = signal_group(pgid, libc::SIGTERM);
-    tokio::time::sleep(grace).await;
-    if group_lives(pgid) {
-        let _ = signal_group(pgid, libc::SIGKILL);
-    }
-}
-
 /// The process number that one `waitid` answer reports.
 ///
 /// The answer is zero when no child of the identifier ended.
@@ -1484,12 +1480,12 @@ impl ExecEnd {
     }
 }
 
-/// The send credit of one exec stream, in frame charges.
+/// The send credit of one terminal stream, in frame charges.
 ///
-/// The pipe readers take from this window before they read. The window
-/// grows again when the peer gives credit back. A window at zero stops
-/// every reader. The process then blocks on its pipe, and the Target
-/// holds one window of output.
+/// The relay of the Service takes from this window before it reads the
+/// holder connection. The window grows again when the peer gives credit
+/// back. A window at zero stops the reads. The holder then holds the
+/// output, and the Target holds one window of output.
 ///
 /// The window counts the charge of a frame, the unit of the credit of
 /// the wire. The reader takes the charge of the message that it builds,
@@ -1551,7 +1547,8 @@ impl CreditWindow {
     /// returns the charge that it took. The reader gives back the part
     /// that its frame does not cost.
     ///
-    /// The smallest frame of a stream costs [`MIN_DATA_CHARGE`], so a
+    /// The smallest frame of a stream costs
+    /// [`lptr_proto::MIN_DATA_CHARGE`], so a
     /// reader asks for that much before it reads. A window whose
     /// ceiling is under that number gives its whole ceiling instead.
     pub async fn take(&self, least: u32, most: u32) -> u32 {
@@ -1599,96 +1596,9 @@ impl CreditWindow {
         self.give(bytes);
     }
 
-    /// Open the window to its whole ceiling.
-    ///
-    /// The stream of the command is gone, so no grant of the peer
-    /// follows. The readers then drain the pipes of the command while
-    /// the group ends.
-    pub(crate) fn open(&self) {
-        self.give(self.ceiling);
-    }
-
     /// The charge that the window still holds.
     pub fn left_bytes(&self) -> u32 {
         *self.left()
-    }
-}
-
-/// One block of output of a command, as one message.
-///
-/// The reader of a pipe builds the message and pays its charge. The
-/// relay sends the body and needs no charge of its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutputBlock {
-    /// The body of one output message, ready for the wire.
-    pub body: Vec<u8>,
-    /// The credit that the frame of this body takes.
-    pub charge: u32,
-}
-
-/// Read one pipe of the child and send its blocks.
-///
-/// The reader takes the credit of a whole frame before every read. It
-/// reads no more bytes than that credit carries. It then builds the
-/// message and gives back the rest of that credit. A window under the
-/// charge of one frame therefore stops the reader, and the process
-/// blocks on its pipe.
-///
-/// The reader ends at the end of the pipe, at a read failure, and when
-/// the owner drops the receiver.
-pub async fn read_pipe<R>(
-    fd: u8,
-    mut pipe: R,
-    credit: std::sync::Arc<CreditWindow>,
-    blocks: tokio::sync::mpsc::Sender<OutputBlock>,
-) where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-
-    let mut buffer = vec![0u8; MAX_OUTPUT_BYTES];
-    loop {
-        let reserved = tokio::select! {
-            reserved = credit.take(MIN_DATA_CHARGE, FULL_BLOCK_CHARGE) => reserved,
-            () = blocks.closed() => return,
-        };
-        // The message carries the block and its envelope. The read
-        // therefore stops under the credit that the reader holds.
-        let room = usize::try_from(reserved.saturating_sub(OUTPUT_ENVELOPE as u32))
-            .unwrap_or(0)
-            .min(MAX_OUTPUT_BYTES);
-        if room == 0 {
-            // The window of this stream carries no message.
-            credit.give_back(reserved);
-            return;
-        }
-        let read = match pipe.read(&mut buffer[..room]).await {
-            Ok(read) => read,
-            Err(_) => {
-                credit.give_back(reserved);
-                return;
-            }
-        };
-        if read == 0 {
-            credit.give_back(reserved);
-            return;
-        }
-        let body = match crate::wire::encode(&crate::wire::ExecMsg::Output {
-            fd,
-            data: buffer[..read].to_vec(),
-        }) {
-            Ok(body) => body,
-            Err(_) => {
-                credit.give_back(reserved);
-                return;
-            }
-        };
-        let charge = data_charge(body.len());
-        credit.give_back(reserved.saturating_sub(charge));
-        if blocks.send(OutputBlock { body, charge }).await.is_err() {
-            credit.give_back(charge);
-            return;
-        }
     }
 }
 

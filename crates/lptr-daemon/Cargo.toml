@@ -29,6 +29,9 @@ libc = "0.2"
 lptr-cap-terminal = { path = "../lptr-cap-terminal" }
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
+# The relay of a terminal stream charges each holder message with the
+# credit unit of the wire.
+lptr-proto = { path = "../lptr-proto" }
 lptr-secure = { path = "../lptr-secure" }
 lptr-transport = { path = "../lptr-transport", default-features = false }
 lptr-trust = { path = "../lptr-trust" }
@@ -55,4 +58,3 @@ tokio = { version = "1", features = ["full", "test-util"] }
 tokio-rustls = { workspace = true }
 # The stream gate test reads the debug log of one refusal.
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-lptr-proto = { path = "../lptr-proto" }

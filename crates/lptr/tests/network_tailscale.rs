@@ -53,7 +53,7 @@ fn control_server_host(url: &str) -> String {
 /// `network show` handler of `lptr-daemon/src/router.rs` -> the client
 /// prints no tailnet line and the tailnet assertion fails.
 #[test]
-fn add_join() {
+fn lan_add_join() {
     let hs_bin = common::headscale_bin();
     let before_tun = count_tun_devices();
     let hs = HeadscaleFixture::start(&hs_bin);
@@ -140,7 +140,7 @@ fn add_join() {
 /// Falsification: remove the rejoin logic -> the profile vanishes after
 /// restart and the show assertion fails.
 #[test]
-fn rejoin_and_errors() {
+fn lan_rejoin_and_errors() {
     let hs_bin = common::headscale_bin();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key = hs.create_user_and_key(&hs_bin, "rejoinuser");
@@ -303,7 +303,7 @@ fn rejoin_and_errors() {
 /// the daemon router -> the message names the deadline only, and the
 /// endpoint assertion fails.
 #[test]
-fn unreachable_control_names_cause() {
+fn lan_unreachable_control_names_cause() {
     // Hold the port for the whole test. The socket binds and never
     // listens, so a connection gets a refusal.
     let closed = socket2::Socket::new(
@@ -447,7 +447,7 @@ fn unreachable_control_names_cause() {
 /// deadline arm of `rejoin_saved_profiles` -> the node log threads stay
 /// and the thread assertion fails.
 #[test]
-fn rejoin_of_unreachable_control_closes_node() {
+fn lan_rejoin_of_unreachable_control_closes_node() {
     // Hold the port for the whole test. The socket binds and never
     // listens, so a connection gets a refusal.
     let closed = socket2::Socket::new(
@@ -583,7 +583,7 @@ fn rejoin_of_unreachable_control_closes_node() {
 /// This case measures the ordinary stop. The close of a live node ends
 /// well inside the bound, so the pass proves the healthy path only. It
 /// does not prove the bound for a close that overruns the deadline.
-/// [`stop_bound_with_a_slow_close`] holds that positive control.
+/// [`lan_stop_bound_with_a_slow_close`] holds that positive control.
 ///
 /// Falsification: give the service the slow-close hook
 /// (`LPTR_TEST_SLOW_CLOSE_SECS=30`) and take the per-stack timeout out
@@ -591,7 +591,7 @@ fn rejoin_of_unreachable_control_closes_node() {
 /// and the time assertion fails. The hook alone leaves this case
 /// green: the service abandons the close at the deadline.
 #[test]
-fn stop_bound_with_one_joined_profile() {
+fn lan_stop_bound_with_one_joined_profile() {
     let hs_bin = common::headscale_bin();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key = hs.create_user_and_key(&hs_bin, "stopuser");
@@ -678,7 +678,7 @@ const SLOW_CLOSE_SECS: &str = "30";
 /// runs the close a second time, on the thread of the drop. The
 /// shutdown waits for that thread, and the time assertion fails.
 #[test]
-fn stop_bound_with_a_slow_close() {
+fn lan_stop_bound_with_a_slow_close() {
     let hs_bin = common::headscale_bin();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key = hs.create_user_and_key(&hs_bin, "slowuser");
@@ -757,17 +757,6 @@ fn stop_bound_with_a_slow_close() {
 /// The bound of one short overlay command of the live case.
 const OVERLAY_COMMAND_BOUND: std::time::Duration = std::time::Duration::from_secs(90);
 
-/// Start a service that reaches no local network.
-///
-/// An invalid D-Bus address stops the Avahi contact on Linux. Every
-/// candidate of the case then comes from the overlay.
-fn overlay_only_service(data_dir: &std::path::Path) -> ServiceProcess {
-    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
-    ServiceProcess::builder(data_dir)
-        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
-        .start()
-}
-
 /// Return the tailnet address of one joined profile.
 fn tailnet_address(show_out: &str) -> String {
     let ips = detail_field(show_out, "IPs")
@@ -817,8 +806,8 @@ fn lan_grant_add_over_headscale_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
     let tmp_b = tempfile::TempDir::new().expect("the data directory must exist");
 
-    let svc_a = overlay_only_service(tmp_a.path());
-    let _svc_b = overlay_only_service(tmp_b.path());
+    let svc_a = isolated_service(tmp_a.path());
+    let _svc_b = isolated_service(tmp_b.path());
     join_one(tmp_a.path(), "ts-a", "node-a", &hs.url, &key_a);
     join_one(tmp_b.path(), "ts-b", "node-b", &hs.url, &key_b);
 
@@ -900,7 +889,7 @@ fn lan_grant_add_over_headscale_then_ping() {
     // closes. The route file then moves aside. No source names the
     // Point behind the candidate, so the offer runs the ceremony.
     drop(svc_a);
-    let _svc_a = overlay_only_service(tmp_a.path());
+    let _svc_a = isolated_service(tmp_a.path());
     let rejoined = wait_for_joined(tmp_a.path(), "ts-a", 60);
     assert_eq!(
         detail_field(&rejoined, "State").as_deref(),
@@ -997,14 +986,16 @@ fn lan_grant_add_over_headscale_then_ping() {
         .output()
         .expect("the path list must run");
     let paths_out = String::from_utf8_lossy(&listed.stdout).into_owned();
-    // The invalid D-Bus address silences Avahi, not Bonjour. On Linux
-    // the overlay is the only path. On macOS the Local candidate can
-    // win, so the case asserts the overlay row alone.
+    // Both Services reach no discovery daemon, so the list holds no
+    // local row. The overlay row is the active row on every platform.
+    assert!(
+        !holds_local_row(&paths_out),
+        "the local network must reach no Point of this case: {paths_out}"
+    );
     let overlay_row = paths_out
         .lines()
         .find(|line| line.contains(&profile_a))
         .unwrap_or_else(|| panic!("the path list must hold the overlay row: {paths_out}"));
-    #[cfg(target_os = "linux")]
     assert!(
         overlay_row.starts_with('*'),
         "the overlay row must be the active path: [{overlay_row}]"
@@ -1062,6 +1053,9 @@ fn isolated_debug_service(data_dir: &std::path::Path) -> ServiceProcess {
 ///
 /// The field order ends both Services before the headscale server.
 struct LinkedTailnet {
+    /// The guard of the session holder of the Target. The holder runs the
+    /// command and outlives the Service, so the guard ends it first.
+    _holder: common::holders::HolderGuard,
     /// The Service of the Point that runs the command.
     target_service: ServiceProcess,
     /// The Service of the Point that runs the command line.
@@ -1168,6 +1162,9 @@ impl LinkedTailnet {
             .short();
 
         Self {
+            _holder: common::holders::HolderGuard {
+                data_dir: target_dir.path().to_path_buf(),
+            },
             target_service,
             _controller_service: controller_service,
             _fixture: fixture,
@@ -1376,9 +1373,10 @@ fn wait_bounded(
 /// ended the stream. The path list names the overlay row as the active
 /// path, so the tailnet carried the command.
 ///
-/// Falsification: drop one block of `relay`
-/// (`lptr-cap-terminal/src/provider.rs`) after the first megabyte. The
-/// count of the counted phase then falls short and the case goes RED.
+/// Falsification: drop one block of `read_blocks` of the holder job
+/// (`lptr-cap-terminal/src/holder/job.rs`) after the first megabyte.
+/// The count of the counted phase then falls short and the case goes
+/// RED.
 #[test]
 fn lan_one_gib_across_key_update_exact_count() {
     let linked = LinkedTailnet::start(ServiceLog::TargetDebug);
@@ -1593,18 +1591,26 @@ const SERVER_START_BOUND: std::time::Duration = std::time::Duration::from_secs(1
 struct ServerChild {
     /// The server process.
     child: std::process::Child,
+    /// The facts of the server for the fixture log.
+    tracked: common::fixture_log::Tracked,
 }
 
 impl ServerChild {
     /// Spawn one headscale server with the given configuration.
-    fn spawn(bin: &std::path::Path, config_path: &str) -> Self {
-        let child = Command::new(bin)
+    ///
+    /// The server listens on `port` of the loopback address.
+    fn spawn(bin: &std::path::Path, config_path: &str, port: u16) -> Self {
+        let mut command = Command::new(bin);
+        command
             .args(["serve", "--config", config_path])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the headscale server must start");
-        Self { child }
+            .stderr(Stdio::null());
+        let child = command.spawn().expect("the headscale server must start");
+        let tracked = common::fixture_log::Tracked::child(&command, &child)
+            .listen(format!("127.0.0.1:{port}"))
+            .config(std::path::Path::new(config_path));
+        tracked.log_start();
+        Self { child, tracked }
     }
 
     /// Report the end of the server, or `None` while it runs.
@@ -1613,13 +1619,15 @@ impl ServerChild {
     }
 }
 
-impl Drop for ServerChild {
-    fn drop(&mut self) {
+impl ServerChild {
+    /// End the server and reap it. The answer is the observed end.
+    fn stop(&mut self) -> common::fixture_log::End {
+        use common::fixture_log::End;
         // Check whether the process already exited before sending a
         // signal. This avoids killing a reused PID.
         match self.child.try_wait() {
-            Ok(Some(_)) => return,
-            Err(_) => return,
+            Ok(Some(status)) => return End::of(status),
+            Err(_) => return End::Unobserved,
             Ok(None) => {}
         }
         // Send SIGTERM for a clean shutdown.
@@ -1631,7 +1639,7 @@ impl Drop for ServerChild {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(status)) => return End::of(status),
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         break;
@@ -1643,7 +1651,14 @@ impl Drop for ServerChild {
         }
         // SIGKILL as a fallback.
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        End::of_wait(self.child.wait())
+    }
+}
+
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        let end = self.stop();
+        self.tracked.log_stop(end);
     }
 }
 
@@ -1699,6 +1714,7 @@ impl HeadscaleFixture {
             cfg_path
                 .to_str()
                 .expect("the configuration path must be text"),
+            port,
         );
         // The guard holds the server. A panic of the deadline therefore
         // ends it and reaps it.

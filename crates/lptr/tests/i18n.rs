@@ -724,3 +724,418 @@ fn help_text(data_dir: &std::path::Path, args: &[&str]) -> String {
         .success();
     String::from_utf8_lossy(&output.get_output().stdout).to_string()
 }
+
+// ---------------------------------------------------------------------------
+// Terminal session lines: the catalog in every locale, and remote text
+// ---------------------------------------------------------------------------
+
+/// The catalog keys of the terminal session lines.
+///
+/// The terminal commands, the attach client, and the process commands of
+/// a terminal session print these keys.
+const TERMINAL_KEYS: &[&str] = &[
+    "header-shell",
+    "header-directory",
+    "header-created",
+    "header-attached",
+    "msg-terminal-list-empty",
+    "msg-terminal-holder-needs-restart",
+    "error-session-not-found",
+    "error-result-not-found",
+    "error-name-in-use",
+    "error-shell-invalid",
+    "error-pty-unavailable",
+    "error-resource-exhausted",
+    "error-size-too-large",
+    "error-holder-version",
+    "error-holder-lost",
+    "error-holder-unavailable",
+    "error-control-client",
+    "error-not-a-terminal",
+    "error-detach-keys-invalid",
+    "error-config-invalid",
+    "msg-attach-hint",
+    "msg-attach-hint-off",
+    "msg-detach-pending",
+    "msg-detached",
+    "msg-session-ended-code",
+    "msg-session-ended-signal",
+    "msg-session-stopped",
+    "msg-session-ended-still-running",
+    "label-session-id",
+    "label-shell",
+    "label-created",
+    "label-attached",
+    "label-client",
+    "label-creator",
+    "kind-interactive",
+    "msg-process-exited",
+    "msg-process-still-running",
+    "label-session",
+];
+
+/// The values that keep the English word, as `(locale, key)`.
+///
+/// Each of these words is also the correct word in that language.
+const SAME_WORD_VALUES: &[(&str, &str)] = &[
+    ("de", "header-shell"),
+    ("de", "label-shell"),
+    ("de", "label-client"),
+    ("fr", "label-client"),
+    ("fr", "label-session"),
+    ("id", "header-shell"),
+    ("id", "label-shell"),
+    ("it", "header-directory"),
+    ("it", "label-client"),
+];
+
+/// The bound of one attach to the fake Target.
+const LINE_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A session name of a hostile Target.
+///
+/// The protocol takes it: it holds no character of the control category.
+/// It holds two bidirectional controls, a zero-width space, and a line
+/// separator. No terminal must receive one of them.
+const HIDDEN_NAME: &str = "evil\u{202e}txt\u{2066}\u{200b}name\u{2028}end";
+
+/// The visible form of [`HIDDEN_NAME`]: each hidden character is its escape.
+const SHOWN_NAME: &str = r"evil\u{202e}txt\u{2066}\u{200b}name\u{2028}end";
+
+/// A session name with terminal control characters: a title sequence and
+/// a bell.
+///
+/// The protocol refuses this name, so no terminal line may show it.
+const CONTROL_NAME: &str = "evil\u{1b}]0;owned\u{7}";
+
+/// The default detach key sequence, as the attach hint names it.
+const DEFAULT_KEYS: &str = "ctrl-\\,d";
+
+/// Return the value of one key in the text of a catalog.
+fn catalog_value(content: &str, key: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        line.strip_prefix(key)?
+            .strip_prefix(" = ")
+            .map(str::to_string)
+    })
+}
+
+/// Return the placeholder names of one catalog value, in their order.
+///
+/// A placeholder reads `{ $name }`. The spaces in the braces are optional.
+fn placeholders(value: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = value;
+    while let Some(open) = rest.find('{') {
+        rest = &rest[open + 1..];
+        if let Some(name) = rest.trim_start().strip_prefix('$') {
+            let end = name
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(name.len());
+            names.push(name[..end].to_string());
+        }
+    }
+    names
+}
+
+/// The marker value of one placeholder.
+///
+/// A line that shows the marker shows the placeholder.
+fn marker(name: &str) -> String {
+    format!("<value-of-{name}>")
+}
+
+/// Return a catalog value with the marker in place of each placeholder.
+///
+/// The result is the line that the catalog must give for that value. A
+/// brace that opens no placeholder stays as it is.
+fn fill(value: &str) -> String {
+    let mut line = String::new();
+    let mut rest = value;
+    while let Some(open) = rest.find('{') {
+        line.push_str(&rest[..open]);
+        let inner = &rest[open + 1..];
+        let placeholder = inner.find('}').and_then(|close| {
+            let name = inner[..close].trim().strip_prefix('$')?;
+            Some((name, close))
+        });
+        match placeholder {
+            Some((name, close)) => {
+                line.push_str(&marker(name));
+                rest = &inner[close + 1..];
+            }
+            None => {
+                line.push('{');
+                rest = inner;
+            }
+        }
+    }
+    line.push_str(rest);
+    line.trim_end().to_string()
+}
+
+/// Render one key through the catalog, with a marker for each placeholder.
+fn render(cat: &lptr::i18n::Catalog, key: &str, names: &[String]) -> String {
+    match names {
+        [] => cat.get(key),
+        [one] => cat.get1(key, one, &marker(one)),
+        [one, two] => cat.get2(key, one, &marker(one), two, &marker(two)),
+        more => panic!("{key}: {} placeholders; extend the render", more.len()),
+    }
+}
+
+/// The result of one attach to a fake Target.
+struct AttachRun {
+    /// The exit code of the client, or `None` when no end came.
+    code: Option<i32>,
+    /// Every byte that the client wrote to its terminal.
+    raw: String,
+    /// The screen of the terminal after the end of the client.
+    screen: String,
+    /// Whether the fake Target took the request and wrote its messages.
+    served: bool,
+}
+
+/// Serve one fake Target on the IPC socket of a data directory.
+///
+/// The fake Service takes one request. It writes each body as one update.
+/// It then reads until the client closes the connection. The accept waits
+/// at most [`LINE_BOUND`]. The answer tells whether it wrote every body.
+fn fake_target(data_dir: &std::path::Path, bodies: Vec<Vec<u8>>) -> std::thread::JoinHandle<bool> {
+    use std::io::{Read, Write};
+    let listener = std::os::unix::net::UnixListener::bind(data_dir.join("lptr.sock"))
+        .expect("the fake Service must bind");
+    listener
+        .set_nonblocking(true)
+        .expect("the listener must not block");
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + LINE_BOUND;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return false,
+            }
+        };
+        if stream.set_nonblocking(false).is_err()
+            || stream.set_read_timeout(Some(LINE_BOUND)).is_err()
+        {
+            return false;
+        }
+        let mut length = [0u8; 4];
+        if stream.read_exact(&mut length).is_err() {
+            return false;
+        }
+        let mut request = vec![0u8; u32::from_be_bytes(length) as usize];
+        if stream.read_exact(&mut request).is_err() {
+            return false;
+        }
+        for body in bodies {
+            let frame = lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Update { body })
+                .expect("the frame must encode");
+            if stream.write_all(&frame).is_err() {
+                return false;
+            }
+        }
+        // The client ends the attach; the read then meets the end.
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest);
+        true
+    })
+}
+
+/// Attach on a pty to a fake Target that sends the given bodies.
+///
+/// The client runs with `LC_ALL` set to `locale` on a terminal of 200 by
+/// 24. A client that does not end within [`LINE_BOUND`] is killed.
+fn attach_run(locale: &str, bodies: Vec<Vec<u8>>) -> AttachRun {
+    let tmp = TempDir::new().expect("the data directory must exist");
+    let service = fake_target(tmp.path(), bodies);
+    let mut client = common::pty::PtyClient::spawn(
+        tmp.path(),
+        &["terminal", "attach", "p0000000000", "s"],
+        &[("LC_ALL", locale)],
+        200,
+        24,
+    );
+    let status = client.wait_exit(LINE_BOUND);
+    let raw = client.raw_text();
+    let screen = client.screen_text();
+    drop(client);
+    let served = service.join().unwrap_or(false);
+    AttachRun {
+        code: status.and_then(|status| status.code()),
+        raw,
+        screen,
+        served,
+    }
+}
+
+/// The encoded `attached` answer of pane 3 for a session name.
+///
+/// The body skips the check of the protocol, so a test can send a name
+/// that the check refuses.
+fn attached_body(name: &str) -> Vec<u8> {
+    lptr_ipc::encode_body(&lptr_cap_terminal::session_msg::SessionMsg::Attached {
+        session: "0a1b2c3d".to_string(),
+        name: name.to_string(),
+        pane: 3,
+        client: 1,
+    })
+    .expect("the attached message must encode")
+}
+
+/// The encoded `detached` message of the Target.
+fn detached_body() -> Vec<u8> {
+    lptr_cap_terminal::session_msg::encode(&lptr_cap_terminal::session_msg::SessionMsg::Detached {
+        reason: "detach".to_string(),
+    })
+    .expect("the detached message must encode")
+}
+
+/// Every terminal session line comes from the catalog in the 16 launch
+/// locales. A remote session name is shown escaped.
+///
+/// First, each key of [`TERMINAL_KEYS`] is in the catalog file of each
+/// locale. The loader of the product gives the value of that file. A
+/// locale other than English gives a value that differs from English.
+/// [`SAME_WORD_VALUES`] names the only exceptions. Each placeholder of the
+/// English value appears in the value of every locale.
+///
+/// Second, an unsupported locale gives the English value of every key.
+///
+/// Third, a fake Target sends a session name with hidden characters. The
+/// attach hint and the detach line show the name escaped, in German. The
+/// unsupported locale gives the same two lines in English. A name with
+/// terminal control characters fails the protocol check. The client then
+/// ends with the code 1 and shows no part of the name.
+///
+/// Falsification: drop the locale selection of `Catalog::load`. The
+/// locales then give the text of one other catalog, and the first part
+/// goes RED. Let `resolve_locale` give German for an unknown locale. The
+/// second part goes RED. Print the name of the attach without its escape.
+/// The third part goes RED.
+#[test]
+fn terminal_lines_in_every_locale() {
+    use lptr::i18n::{Catalog, EXPECTED_LANGUAGE_COUNT, TRANSLATED_LOCALES, catalog_keys};
+
+    let english = Catalog::english();
+    let en_content = std::fs::read_to_string(en_catalog_path()).expect("read the English catalog");
+    let locales_dir = en_catalog_path()
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("the locales directory holds the English catalog")
+        .to_path_buf();
+
+    // The scan of placeholders reads the braces of a value.
+    let hint_value = catalog_value(&en_content, "msg-attach-hint").expect("the hint key");
+    assert_eq!(placeholders(&hint_value), ["name", "keys"]);
+
+    let mut launch = TRANSLATED_LOCALES.to_vec();
+    launch.sort_unstable();
+    assert_eq!(launch.len(), EXPECTED_LANGUAGE_COUNT, "the launch locales");
+    assert_eq!(
+        launch,
+        lptr::i18n::discover_languages(),
+        "the launch locales are the catalog folders"
+    );
+
+    // Part one: each key in each locale, translated, with its placeholders.
+    // The loader must give the value of the catalog file of that locale.
+    let mut faults: Vec<String> = Vec::new();
+    for locale in TRANSLATED_LOCALES {
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = catalog_keys(&content);
+        let cat = Catalog::load(&[locale.parse().expect("a valid language tag")]);
+        for key in TERMINAL_KEYS {
+            let own = catalog_value(&content, key).filter(|_| keys.contains(*key));
+            let Some(own) = own else {
+                faults.push(format!("{locale}: the key {key} is missing"));
+                continue;
+            };
+            let en_value = catalog_value(&en_content, key)
+                .unwrap_or_else(|| panic!("the English catalog holds {key}"));
+            let names = placeholders(&en_value);
+            let own_names = placeholders(&own);
+            for name in &names {
+                if !own_names.contains(name) {
+                    faults.push(format!("{locale}: {key} drops ${name}: {own}"));
+                }
+            }
+            let line = render(&cat, key, &names);
+            if line != fill(&own) {
+                faults.push(format!(
+                    "{locale}: {key} gives {line:?}, the catalog holds {own:?}"
+                ));
+            }
+            let en_line = render(&english, key, &names);
+            assert_ne!(en_line, *key, "English renders {key}");
+            let same_word = SAME_WORD_VALUES.contains(&(*locale, *key));
+            if *locale != "en" && !same_word && line == en_line {
+                faults.push(format!("{locale}: {key} gives the English text: {line}"));
+            }
+        }
+    }
+    assert!(
+        faults.is_empty(),
+        "the terminal lines of the catalog:\n  {}",
+        faults.join("\n  ")
+    );
+
+    // Part two: an unsupported locale gives English.
+    let unsupported = Catalog::load(&[lptr::i18n::resolve_locale("fi_FI.UTF-8")]);
+    for key in TERMINAL_KEYS {
+        let en_value = catalog_value(&en_content, key).expect("the English value");
+        let names = placeholders(&en_value);
+        assert_eq!(
+            render(&unsupported, key, &names),
+            render(&english, key, &names),
+            "fi_FI must give the English value of {key}"
+        );
+    }
+
+    // Part three: the name of a remote session, shown escaped.
+    let german = Catalog::load(&["de".parse().expect("a valid language tag")]);
+    for (locale, cat) in [("de_DE.UTF-8", &german), ("fi_FI.UTF-8", &english)] {
+        let run = attach_run(locale, vec![attached_body(HIDDEN_NAME), detached_body()]);
+        assert!(run.served, "{locale}: the fake Target served the attach");
+        assert_eq!(run.code, Some(0), "{locale}: the exit code: {}", run.raw);
+        let hint = cat.get2("msg-attach-hint", "name", SHOWN_NAME, "keys", DEFAULT_KEYS);
+        assert!(
+            run.raw.contains(&hint),
+            "{locale}: the hint {hint:?} with the escaped name: {:?}",
+            run.raw
+        );
+        let detached = cat.get1("msg-detached", "name", SHOWN_NAME);
+        assert!(
+            run.screen.contains(&detached),
+            "{locale}: the line {detached:?} on the screen: {}",
+            run.screen
+        );
+        for hidden in ['\u{202e}', '\u{2066}', '\u{200b}', '\u{2028}'] {
+            assert!(
+                !run.raw.contains(hidden),
+                "{locale}: the terminal received {hidden:?}: {:?}",
+                run.raw
+            );
+        }
+    }
+    let en_hint = english.get2("msg-attach-hint", "name", SHOWN_NAME, "keys", DEFAULT_KEYS);
+    let de_hint = german.get2("msg-attach-hint", "name", SHOWN_NAME, "keys", DEFAULT_KEYS);
+    assert_ne!(de_hint, en_hint, "the German hint is a translation");
+
+    let run = attach_run("de_DE.UTF-8", vec![attached_body(CONTROL_NAME)]);
+    assert!(run.served, "the fake Target sent the control name");
+    assert_eq!(run.code, Some(1), "the control name: {:?}", run.raw);
+    assert!(
+        !run.raw.contains("owned"),
+        "no part of the control name reaches the terminal: {:?}",
+        run.raw
+    );
+}

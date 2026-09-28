@@ -3,7 +3,9 @@
 //! Each case starts two services inside the test process. One is the
 //! Controller: it binds the standard IPC socket, so the real `lptr`
 //! binary talks to it. The other is the Target: it listens on the
-//! loopback address and runs the command.
+//! loopback address. Its session holder runs the command, from the
+//! `lptr` binary of this build. The command has no session, so it runs in
+//! an ephemeral terminal session. A guard ends the holder of each case.
 //!
 //! The trust store and the discovery cache of each service are seeded
 //! directly. No DNS-SD daemon takes part, so these cases run in the
@@ -247,7 +249,12 @@ enum TargetTrust {
 }
 
 /// One Controller and the Target that it controls.
+///
+/// The guard of the holder comes first, so it ends the holder before the
+/// data directory of the Target goes.
 struct Linked {
+    /// The guard of the session holder of the Target.
+    _holder: common::holders::HolderGuard,
     /// The Point that runs the command line.
     controller: Service,
     /// The Point that runs the command.
@@ -264,6 +271,11 @@ impl Linked {
     async fn start_with(trust: TargetTrust) -> Self {
         let mut controller = Service::start();
         let mut target = Service::start();
+        // The session holder of the Target runs from the `lptr` binary.
+        target
+            .daemon
+            .terminal()
+            .set_holder_exe(assert_cmd::cargo::cargo_bin("lptr"));
         target.listen().await;
         // The Controller controls the Target in every case. The record
         // of the Target carries the state of the case.
@@ -275,7 +287,13 @@ impl Linked {
         }
         controller.seed_discovery(&target);
         controller.serve_ipc();
-        Self { controller, target }
+        Self {
+            _holder: common::holders::HolderGuard {
+                data_dir: target.dir().to_path_buf(),
+            },
+            controller,
+            target,
+        }
     }
 
     /// The prefix of the Target for the command line.
@@ -304,6 +322,21 @@ impl Linked {
     async fn exec_in_locale(&self, locale: &str, args: &[&str]) -> Output {
         let child = self.spawn_exec(locale, args);
         wait_for_output(child, CLI_BOUND).await
+    }
+
+    /// Run `terminal list --json` against the Target.
+    async fn exec_list(&self) -> Output {
+        let mut command = self.command("C");
+        command
+            .arg("terminal")
+            .arg("list")
+            .arg(self.target_prefix())
+            .arg("--json");
+        wait_for_output(
+            Guard::new(command.spawn().expect("the lptr binary must start")),
+            CLI_BOUND,
+        )
+        .await
     }
 
     /// Run one command on the Target inside a bound.
@@ -335,6 +368,8 @@ impl Linked {
             point: self.target_prefix(),
             words: vec![args.command.to_string()],
             cwd: args.cwd.map(str::to_string),
+            session: None,
+            run_async: false,
         })
         .expect("the parameters must encode");
         let mut updates: Vec<Update> = Vec::new();
@@ -496,6 +531,15 @@ impl Drop for Guard {
 /// before it sends the last signal. The bound covers that work.
 const END_BOUND: Duration = Duration::from_secs(10);
 
+/// The number of rows in the process registry of the Target.
+///
+/// The rows hold the processes of the Service and the mirror of the
+/// session holder. A command runs as a child of the holder, so its row is
+/// a row of the mirror.
+fn process_count(target: &Service) -> usize {
+    target.daemon.processes().rows(None).len()
+}
+
 /// Wait until the Target holds no process.
 ///
 /// Every case that starts a long command ends that command before it
@@ -504,12 +548,12 @@ const END_BOUND: Duration = Duration::from_secs(10);
 async fn target_holds_no_process(target: &Service, bound: Duration) -> bool {
     let deadline = Instant::now() + bound;
     while Instant::now() < deadline {
-        if target.daemon.processes().is_empty() {
+        if process_count(target) == 0 {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    target.daemon.processes().is_empty()
+    process_count(target) == 0
 }
 
 /// The room that a case gives the scheduler of the host.
@@ -700,9 +744,9 @@ async fn lan_cwd_runs_there() {
 /// The Target answers before any process starts. The command line
 /// prints the catalog line and exits with the error code.
 ///
-/// Falsification: let `SpawnRequest::prepare`
-/// (`lptr-cap-terminal/src/spawn.rs`) keep a path that no directory
-/// holds. The command then starts and the case goes RED.
+/// Falsification: let `Holder::start_ephemeral`
+/// (`lptr-cap-terminal/src/holder/mod.rs`) skip the check of the
+/// directory. The command then starts and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_cwd_missing_exits_one() {
     let linked = Linked::start().await;
@@ -723,7 +767,7 @@ async fn lan_cwd_missing_exits_one() {
         output.stdout_text()
     );
     assert_eq!(
-        linked.target.daemon.processes().len(),
+        process_count(&linked.target),
         0,
         "the Target keeps no entry of a refused command"
     );
@@ -732,7 +776,7 @@ async fn lan_cwd_missing_exits_one() {
 /// A command without a word is a usage error.
 ///
 /// The command line sends no request at all, so the exit code is the
-/// usage code. The help output holds no terminal group.
+/// usage code.
 ///
 /// Falsification: drop the empty check of `Command::Terminal` in
 /// `src/main.rs`. The command line then sends a request and the exit
@@ -763,18 +807,159 @@ async fn empty_command_usage_exit_two() {
             "the line comes from the catalog: {stderr}"
         );
     }
+}
 
-    // The hidden group adds no line to the help output.
+/// The help rows of one help page: the first word of each command row.
+fn help_rows(dir: &Path, arguments: &[&str]) -> Vec<String> {
     let help = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
-        .env("LPTR_DATA_DIR", dir.path())
+        .env("LPTR_DATA_DIR", dir)
         .env("LC_ALL", "C")
+        .args(arguments)
         .arg("--help")
         .output()
         .expect("the lptr binary must start");
+    assert!(help.status.success(), "the help must exit with zero");
     let text = String::from_utf8_lossy(&help.stdout);
+    let mut rows = Vec::new();
+    let mut in_commands = false;
+    for line in text.lines() {
+        if line.starts_with("Commands:") {
+            in_commands = true;
+            continue;
+        }
+        if in_commands && !line.starts_with("  ") {
+            in_commands = false;
+        }
+        if in_commands && let Some(word) = line.split_whitespace().next() {
+            rows.push(word.to_string());
+        }
+    }
+    rows
+}
+
+/// The public `terminal exec` runs the cases of the earlier hidden form.
+///
+/// The help lists the `terminal` group, and the group lists `exec` and
+/// `result`. The help of `attach` holds no `--control`: that flag stays
+/// hidden. The cases of the earlier form then run through the public
+/// form, with no session, and keep their observations. Two outputs keep
+/// their order, and the code 3 passes. A missing command gives 127 with
+/// the line of the shell alone. A signal gives 143 and one catalog line.
+/// `--cwd` runs the command there, and a missing directory gives the
+/// catalog line, exit code 1, and no output. Binary bytes pass unchanged.
+/// A command without a word is a usage error. After every case the Target
+/// holds no process and the holder no ephemeral session: `terminal list`
+/// shows none.
+///
+/// The other cases of the earlier form are the `lan_` cases of this file.
+/// They run through the same public form.
+///
+/// Falsification: put `hide = true` back on the `Terminal` group in
+/// `src/main.rs`. The help rows then miss `terminal`, and the first
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn public_form_runs_it005_cases() {
+    let dir = tempfile::TempDir::new().expect("the data directory must exist");
     assert!(
-        !text.contains("terminal"),
-        "the help output must hide the group: {text}"
+        help_rows(dir.path(), &[]).contains(&"terminal".to_string()),
+        "the help lists the terminal group"
+    );
+    let terminal_rows = help_rows(dir.path(), &["terminal"]);
+    for command in ["exec", "result", "new", "list", "show", "attach", "stop"] {
+        assert!(
+            terminal_rows.contains(&command.to_string()),
+            "the terminal help lists {command}: {terminal_rows:?}"
+        );
+    }
+    let attach_help = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", dir.path())
+        .env("LC_ALL", "C")
+        .args(["terminal", "attach", "--help"])
+        .output()
+        .expect("the lptr binary must start");
+    assert!(
+        !String::from_utf8_lossy(&attach_help.stdout).contains("--control"),
+        "the control flag stays hidden"
+    );
+
+    let linked = Linked::start().await;
+    let cat = Catalog::load(&["en".parse().expect("a valid language tag")]);
+    let output = linked
+        .exec(&[
+            "--",
+            "echo one; echo first 1>&2; echo two; echo second 1>&2; exit 3",
+        ])
+        .await;
+    assert_eq!(output.stdout_text(), "one\ntwo\n", "the output order");
+    assert!(
+        output.stderr.contains("first\nsecond\n"),
+        "the error output order: {}",
+        output.stderr
+    );
+    assert_eq!(output.code, 3, "the code of the command");
+
+    let missing = linked.exec(&["--", "no-such-command-xyz"]).await;
+    assert_eq!(missing.code, 127, "the code of the shell");
+    assert!(!missing.stderr.is_empty(), "the line of the shell");
+    assert!(
+        !missing.stderr.contains("error:"),
+        "no line of the command line: {}",
+        missing.stderr
+    );
+
+    let signalled = linked.exec(&["--", "kill -TERM $$"]).await;
+    assert_eq!(signalled.code, 143, "128 plus the number");
+    assert!(
+        signalled
+            .stderr
+            .contains(&cat.msg_exec_ended_by_signal(15, "SIGTERM")),
+        "{}",
+        signalled.stderr
+    );
+    assert_eq!(stderr_lines(&signalled.stderr), 1, "one catalog line");
+
+    let here = linked.exec(&["--cwd", "/tmp", "--", "pwd"]).await;
+    assert_eq!(here.code, 0, "{}", here.stderr);
+    assert_eq!(
+        std::fs::canonicalize(here.stdout_text().trim_end()).expect("a directory"),
+        std::fs::canonicalize("/tmp").expect("the directory must stand"),
+        "the command runs in the named directory"
+    );
+    let nowhere = linked
+        .exec(&["--cwd", "/no-such-directory-of-a-case", "--", "pwd"])
+        .await;
+    assert_eq!(nowhere.code, 1, "a refused command exits with one");
+    assert!(
+        nowhere.stderr.contains(&cat.get("error-cwd-missing")),
+        "{}",
+        nowhere.stderr
+    );
+    assert!(nowhere.stdout.is_empty(), "no output");
+
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+    let file = dir.path().join("bytes.bin");
+    std::fs::write(&file, &bytes).expect("the bytes must be written");
+    let binary = linked
+        .exec(&["--", &format!("cat {}", file.display())])
+        .await;
+    assert_eq!(binary.code, 0, "{}", binary.stderr);
+    assert!(binary.stdout == bytes, "every byte passes unchanged");
+
+    let empty = linked.exec(&["--"]).await;
+    assert_eq!(empty.code, 2, "a command without a word");
+
+    assert!(
+        target_holds_no_process(&linked.target, END_BOUND).await,
+        "the Target holds no process after the cases"
+    );
+    let listed = linked.exec_list().await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).expect("the list must be JSON");
+    assert_eq!(
+        listed["sessions"].as_array().map(Vec::len),
+        Some(0),
+        "no terminal session remains: {listed}"
     );
 }
 
@@ -812,8 +997,8 @@ async fn lan_binary_output_unchanged() {
 /// then reads the first byte of the command line. The time between the
 /// two covers the spawn, the pipe, the wire, and the local socket.
 ///
-/// Falsification: hold every block until the exit in `relay`
-/// (`lptr-cap-terminal/src/provider.rs`). The first byte then arrives
+/// Falsification: hold every block until the exit in `run`
+/// (`lptr-cap-terminal/src/holder/job.rs`). The first byte then arrives
 /// after the command ends and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_first_byte_within_200ms_on_lan() {
@@ -839,7 +1024,7 @@ async fn lan_first_byte_within_200ms_on_lan() {
     // The entry of the registry stands just before the spawn of the
     // command.
     let deadline = Instant::now() + Duration::from_secs(20);
-    while linked.target.daemon.processes().is_empty() {
+    while process_count(&linked.target) == 0 {
         assert!(Instant::now() < deadline, "the command must start");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -900,7 +1085,7 @@ async fn lan_two_execs_at_once() {
         let mut seen = 0;
         let mut screen = String::new();
         while Instant::now() < deadline {
-            seen = seen.max(linked.target.daemon.processes().len());
+            seen = seen.max(process_count(&linked.target));
             if seen >= 2 {
                 // The status screen of the Target names the same count.
                 let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
@@ -933,7 +1118,7 @@ async fn lan_two_execs_at_once() {
         "the quick command ends first: {quick_at:?} and {slow_at:?}"
     );
     assert_eq!(
-        linked.target.daemon.processes().len(),
+        process_count(&linked.target),
         0,
         "both entries leave the registry"
     );
@@ -1027,12 +1212,12 @@ fn stream_line(text: &str) -> (usize, f64) {
 
 /// Wait until the Target holds the entry of a command.
 ///
-/// The entry stands just before the spawn, so the answer names the
-/// start of the command.
+/// The holder adds the entry at the spawn, so the answer names the start
+/// of the command.
 async fn wait_for_the_spawn(target: &Service) -> Instant {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if !target.daemon.processes().is_empty() {
+        if process_count(target) > 0 {
             return Instant::now();
         }
         assert!(Instant::now() < deadline, "the command must start");
@@ -1048,8 +1233,8 @@ async fn wait_for_the_spawn(target: &Service) -> Instant {
 /// write. No part of this path therefore holds the output back. No
 /// deadline ends the stream over the two minutes.
 ///
-/// Falsification: hold every block until the exit in `relay`
-/// (`lptr-cap-terminal/src/provider.rs`). The first line then arrives
+/// Falsification: hold every block until the exit in `run`
+/// (`lptr-cap-terminal/src/holder/job.rs`). The first line then arrives
 /// after two minutes and the case goes RED. A delay of three seconds
 /// on each block gives the same answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1100,6 +1285,9 @@ async fn lan_line_per_second_arrives_within_one_second() {
                     waited <= LINE_BOUND.as_secs_f64(),
                     "line {lines} must arrive inside one second of its write: {waited} s"
                 );
+            }
+            lptr_ipc::TerminalExecUpdate::Queued { .. } => {
+                panic!("a synchronous command gets no queued update")
             }
         }
     }
@@ -1287,6 +1475,9 @@ async fn lan_no_localized_text_on_ipc_stream() {
                     out.extend_from_slice(&data);
                 }
             }
+            lptr_ipc::TerminalExecUpdate::Queued { .. } => {
+                panic!("a synchronous command gets no queued update")
+            }
         }
     }
     assert_eq!(out, b"out\n", "the update carries the bytes of the command");
@@ -1397,7 +1588,7 @@ async fn lan_reverse_link_exec_exits_one_names_authorization() {
         output.stdout
     );
     assert_eq!(
-        linked.target.daemon.processes().len(),
+        process_count(&linked.target),
         0,
         "the refusal starts no process on the Target"
     );
@@ -1447,7 +1638,7 @@ async fn lan_no_record_handshake_refused_exits_one() {
         output.stdout
     );
     assert_eq!(
-        linked.target.daemon.processes().len(),
+        process_count(&linked.target),
         0,
         "the refusal starts no process on the Target"
     );
@@ -1481,7 +1672,7 @@ async fn lan_refusal_lines_localized() {
         output.stderr
     );
     assert_eq!(
-        linked.target.daemon.processes().len(),
+        process_count(&linked.target),
         0,
         "the refusal starts no process on the Target"
     );
@@ -1591,10 +1782,9 @@ async fn lan_ctrl_c_exits_130_and_ends_remote_sleep() {
 /// lost-connection line and exits with one. The Target ends the process
 /// group within five seconds.
 ///
-/// Falsification: drop the `end_for` call after the loop of
-/// `run_session_with_policy_inner` (`lptr-daemon/src/lib.rs`) and the
-/// closed arm of `inbound` (`lptr-cap-terminal/src/provider.rs`). The
-/// remote command then runs on and the case goes RED.
+/// Falsification: let `watch_controller` of the holder
+/// (`lptr-cap-terminal/src/holder/job.rs`) ask for no end. The remote
+/// command then runs on and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_network_cut_reports_lost_connection_and_ends_process() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -1647,8 +1837,8 @@ async fn lan_network_cut_reports_lost_connection_and_ends_process() {
 /// command line then reads the signal of that end and exits with 137.
 /// The whole revoke keeps the bound of six seconds.
 ///
-/// Falsification: drop the second signal of the relay
-/// (`lptr-cap-terminal/src/provider.rs`, the drain branch and the kill
+/// Falsification: drop the second signal of `run`
+/// (`lptr-cap-terminal/src/holder/job.rs`, the drain branch and the kill
 /// branch). The command then runs on and the case goes RED at its
 /// bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1717,10 +1907,10 @@ async fn lan_revoke_with_a_trapped_command_exits_137() {
 /// runs. The Target ends the process group, the exit message reaches
 /// the Controller, and the command line exits with 143.
 ///
-/// Falsification: move the `end_processes` call of
-/// `revoke_grant_by_prefix` (`lptr-daemon/src/session_lifecycle.rs`)
-/// behind the cancel of the connections. The command line then reports
-/// a lost connection and the case goes RED.
+/// Falsification: drop the `wait_flows_closed` call of
+/// `revoke_grant_by_prefix` (`lptr-daemon/src/session_lifecycle.rs`).
+/// The Session then closes before the end of the command. The command
+/// line reports a lost connection, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_revoke_while_running_exits_143_with_message() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -1783,18 +1973,24 @@ async fn lan_revoke_while_running_exits_143_with_message() {
 /// The stop of the Target ends every command of that Point.
 ///
 /// The Target of this case is a real service process. The person stops
-/// it with SIGTERM while two commands run. Nothing that the service
-/// started survives its exit, and the service exits with zero.
+/// it with SIGTERM while two commands run. The commands do not survive
+/// its exit, and the service exits with zero. The session holder stays,
+/// as it does for every stop of the Service, and the guard ends it.
 ///
-/// Falsification: drop the `end_all_processes` call of the shutdown
-/// order in `lptr/src/main.rs`. The two commands then survive the
-/// service and the case goes RED.
+/// Falsification: let `watch_controller` of the holder
+/// (`lptr-cap-terminal/src/holder/job.rs`) ask for no end. The two
+/// commands then survive the service and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_service_stop_on_target_ends_process() {
     use common::seeded::{Markers, identity_id};
 
     let files = tempfile::TempDir::new().expect("the directory must exist");
     let target_dir = tempfile::TempDir::new().expect("the target directory must exist");
+    // The session holder of the Target outlives its Service. The guard
+    // ends it with the case.
+    let _holder = common::holders::HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
     let mut controller = Service::start();
 
     // The Target writes its own identity on its first start.
@@ -1915,7 +2111,8 @@ async fn lan_service_stop_on_target_ends_process() {
 /// 000 refuses every other user, so that step runs for them.
 ///
 /// Falsification: let `classify_cwd` answer `Missing` for every
-/// failure (`lptr-cap-terminal/src/spawn.rs`). The Target then names
+/// failure (`lptr-cap-terminal/src/spawn.rs`), the check that the holder
+/// runs. The Target then names
 /// a missing directory and the first clause goes RED. Drop the read
 /// check of `check_cwd`, and the step of the mode 000 goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1947,7 +2144,7 @@ async fn lan_cwd_unreadable_exits_one() {
         output.stdout
     );
     assert_eq!(
-        linked.target.daemon.processes().len(),
+        process_count(&linked.target),
         0,
         "the refusal starts no process on the Target"
     );
@@ -1987,7 +2184,7 @@ async fn lan_cwd_unreadable_exits_one() {
             closed_output.stdout
         );
         assert_eq!(
-            linked.target.daemon.processes().len(),
+            process_count(&linked.target),
             0,
             "the refusal starts no process on the Target"
         );

@@ -1615,6 +1615,105 @@ async fn a_command_inside_the_prefix_keeps_the_codec_in_step() {
     a_ping_survives_an_interrupted_read(1).await;
 }
 
+/// Poll a future once in the task of the case.
+///
+/// The answer is the output when the future ended. The future runs only
+/// when the case calls this, so the case decides when it wakes.
+async fn poll_once<F>(future: &mut std::pin::Pin<Box<F>>) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(match future.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => Some(output),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
+}
+
+/// A late wake reads the frames that wait before it judges the silence.
+///
+/// The clock stands still, and the session task runs only when the case
+/// polls it. The task sends its PINGs after 15 and 30 seconds of silence.
+/// At 44 seconds the peer writes one PING. The clock then passes the close
+/// of the silence at 45 seconds. Only then the case polls the task again. That poll finds the frame and the passed deadline at the same
+/// time. The task reads the frame first: the Session stays, and it answers
+/// the PING. The select picks among its ready arms at random, so the case
+/// runs 24 rounds.
+///
+/// Falsification: drop the read without a wait from the timer arm of
+/// `run_session_with_policy_inner` (lib.rs). The select then takes the
+/// timer arm in about one round of four. The Session closes with
+/// `peer_silent`, and the case goes RED.
+#[tokio::test(start_paused = true)]
+async fn a_late_wake_reads_waiting_frames_first() {
+    for round in 0..24 {
+        let link = linked_ends().await;
+        let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
+        let sessions = Arc::new(Mutex::new(SessionTable::new(id_a)));
+        let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let session_id = link.dial_session.id();
+        let established = link.dial_session.established_at();
+        sessions.lock().unwrap().insert(link.dial_session);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+        channels
+            .lock()
+            .unwrap()
+            .insert(id_b.clone(), cmd_tx.clone());
+        let mut task = Box::pin(run_session_with_policy(
+            link.dial_stream,
+            id_b,
+            (session_id, established),
+            sessions,
+            channels,
+            cmd_rx,
+            lptr_secure::KeyUpdatePolicy::new(),
+        ));
+        let mut peer = SplitReadLink {
+            cmd_tx,
+            peer: link.listen_stream,
+            peer_session: link.listen_session,
+        };
+
+        assert!(poll_once(&mut task).await.is_none(), "the task starts");
+        // The two PINGs of the silence, at 15 and 30 seconds.
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            assert!(
+                poll_once(&mut task).await.is_none(),
+                "round {round}: a PING"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        let ping = peer
+            .peer_session
+            .mux_mut()
+            .build_ping(PEER_PING_TOKEN)
+            .expect("the ping frame must build");
+        lptr_secure::session::write_frame(&mut peer.peer, &ping)
+            .await
+            .expect("the ping must go out");
+        // The clock passes the close of the silence before the task wakes.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut ended = poll_once(&mut task).await.is_some();
+        for _ in 0..10 {
+            if ended {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            ended = poll_once(&mut task).await.is_some();
+        }
+        assert!(!ended, "round {round}: the Session must stay");
+        let answered = tokio::time::timeout(Duration::from_secs(5), wait_for_pong(&mut peer)).await;
+        assert!(
+            answered.is_ok(),
+            "round {round}: the Session answers the PING"
+        );
+    }
+}
+
 /// A command inside the body does not break the codec.
 ///
 /// The peer sends the whole prefix and one byte of the body. The command
@@ -2296,6 +2395,11 @@ async fn answer_the_ping(link: &mut SplitReadLink) {
 /// trigger. The task must then write one key update line. A ping of the
 /// peer after the update proves that the frames still flow.
 ///
+/// The task gets a time trigger of 10 seconds. The jump past it thus
+/// stays below the idle time of the liveness probe. The peer sends no
+/// frame in the jump. A jump of one hour would thus pass the close of a
+/// silent peer.
+///
 /// Falsification: remove the timer arm from the select of `run_session`
 /// (lib.rs). No update follows the trigger and the case goes RED. A
 /// second mutation: drop the `record_sent` call after the write of the
@@ -2308,7 +2412,10 @@ async fn the_session_task_updates_the_keys_on_the_timer() {
         observer: None,
     });
 
-    let mut link = split_read_link().await;
+    let time_trigger = Duration::from_secs(10);
+    let policy =
+        lptr_secure::KeyUpdatePolicy::with_triggers(lptr_secure::BYTES_TRIGGER, time_trigger);
+    let mut link = split_read_link_with_policy(policy).await;
 
     // The probe writes one frame, which arms the time trigger.
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -2329,7 +2436,7 @@ async fn the_session_task_updates_the_keys_on_the_timer() {
     );
 
     // The clock stands still. The case moves it past the time trigger.
-    tokio::time::advance(lptr_secure::TIME_TRIGGER + Duration::from_secs(1)).await;
+    tokio::time::advance(time_trigger + Duration::from_secs(1)).await;
     settle().await;
     assert_eq!(
         count_lines(&store, UPDATE_LINE),

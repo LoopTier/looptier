@@ -173,9 +173,9 @@ fn run_on_pty_in_locale(
 /// start order, and each row names its Controller. The header holds
 /// the six column words of the catalog.
 ///
-/// Falsification: answer the reverse order in `ProcessRegistry::list`
-/// (`lptr-daemon/src/process/registry.rs`). The order assertion then
-/// goes RED.
+/// Falsification: sort the rows by the reverse rank in
+/// `ProcessRegistry::rows` (`lptr-daemon/src/process/registry.rs`). The
+/// order assertion then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_two_controllers_two_rows() {
     let fixture = Fixture::start(2).await;
@@ -235,16 +235,18 @@ async fn lan_two_controllers_two_rows() {
     }
 
     // The order of the rows follows the two registrations.
-    let entries = fixture.target.daemon().processes().list(None);
+    let entries = fixture.target.daemon().processes().rows(None);
     assert_eq!(entries.len(), 2, "the registry holds one entry per command");
     assert_eq!(
         vec![table[0][0].clone(), table[1][0].clone()],
-        vec![entries[0].id.clone(), entries[1].id.clone()],
+        vec![entries[0].id().to_string(), entries[1].id().to_string()],
         "the rows come in start order"
     );
     assert_eq!(
         table[0][3],
-        lptr_daemon::format_unix_time(entries[0].started_at),
+        lptr_daemon::format_unix_time(match &entries[0] {
+            lptr_daemon::ProcessRow::Holder(entry) => entry.started_at,
+        }),
         "the start time of the row is the start time of the entry"
     );
 
@@ -358,13 +360,15 @@ async fn lan_show_full_fields() {
     assert_eq!(output.code, 0, "the show must end with zero");
     let text = output.stdout_text();
 
-    let entry = fixture
+    let pid = match fixture
         .target
         .daemon()
         .processes()
-        .get(&id)
-        .expect("the entry must stand");
-    let pid = entry.pid.expect("the entry carries the process number");
+        .row(&id)
+        .expect("the entry must stand")
+    {
+        lptr_daemon::ProcessRow::Holder(entry) => entry.pid,
+    };
 
     for line in [
         format!("{}:  {}", cat.label_process_id(), id),
@@ -426,11 +430,7 @@ async fn lan_show_unknown_id_exits_one() {
         "no field reaches the output: {}",
         output.stdout_text()
     );
-    assert_eq!(
-        fixture.target.daemon().processes().len(),
-        1,
-        "the running entry stays"
-    );
+    assert_eq!(fixture.entry_count(), 1, "the running entry stays");
 
     // The case ends its command and waits for the table. No
     // process of this case survives it.
@@ -468,9 +468,9 @@ async fn lan_type_terminal_filter() {
 /// No capability of this release registers an agent process. The
 /// command of the Controller stays in the table.
 ///
-/// Falsification: drop the kind filter in `ProcessRegistry::list`
-/// (`lptr-daemon/src/process/registry.rs`). The empty message then
-/// goes RED.
+/// Falsification: drop the kind check at the start of
+/// `ProcessRegistry::rows` (`lptr-daemon/src/process/registry.rs`). The
+/// empty message then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_type_agent_empty_exit_zero() {
     let fixture = Fixture::start(1).await;
@@ -674,10 +674,9 @@ async fn lan_show_json_shape() {
 /// The row stands before the command wrote one byte. It stands until
 /// the exit, and it leaves inside one second after it.
 ///
-/// Falsification: register the entry after the spawn in
-/// `TerminalProvider::handle` (`lptr-cap-terminal/src/provider.rs`).
-/// The first row sample then arrives after the spawn, and the byte
-/// assertion goes RED.
+/// Falsification: let `run_feed` of the registry mirror
+/// (`lptr-daemon/src/process/mirror.rs`) skip `child_added`. The row
+/// then never stands, and the first row assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_entry_present_from_spawn_to_exit() {
     let fixture = Fixture::start(1).await;
@@ -783,10 +782,9 @@ async fn lan_entry_present_from_spawn_to_exit() {
 
 /// A command that ended leaves the table.
 ///
-/// Falsification: keep the entry in the table in
-/// `ProcessRegistry::remove`
-/// (`lptr-daemon/src/process/registry.rs`). The empty message then
-/// goes RED.
+/// Falsification: drop the `mirror_remove` call of the `ChildRemoved`
+/// arm of `run_feed` (`lptr-daemon/src/process/mirror.rs`). The row of
+/// the ended child then stays, and the wait for an empty table goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_ended_process_leaves_list() {
     let fixture = Fixture::start(1).await;
@@ -809,9 +807,9 @@ async fn lan_ended_process_leaves_list() {
 
 /// The status count follows the rows of the table.
 ///
-/// Falsification: answer zero in `Daemon::process_count`
-/// (`lptr-daemon/src/lib.rs`). The first count assertion then goes
-/// RED.
+/// Falsification: answer zero in `ProcessRegistry::row_count`
+/// (`lptr-daemon/src/process/registry.rs`). The status reads that count,
+/// and the first count assertion then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_status_count_matches_rows() {
     let fixture = Fixture::start(2).await;

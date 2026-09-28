@@ -1,0 +1,1731 @@
+//! The pane: one pty, the shell in it, and its pane grid.
+//!
+//! A [`Pane`] owns the master end of the pty and the shell child. It
+//! reads the output of the shell, writes keys to the shell, sets the
+//! size, and closes the pty.
+//!
+//! One task owns each pane: `run`. The task feeds the output of the
+//! shell into the pane grid and writes the answers of the grid back to
+//! the pty, so the holder answers the queries of a program. It sends the
+//! output to every attached client as `output` events, cut on UTF-8
+//! edges. It sends a snapshot at an attach, after a `continue`, and after
+//! each size change. The rest of the holder reaches the task through
+//! `PaneCmd` messages, so the master end has one owner.
+//!
+//! The task never waits for a client. Each client has its own queue and
+//! its own writer. A client whose oldest unsent event is older than
+//! [`PAUSE_AFTER`] loses its backlog and gets `pause`; it gets no output
+//! until `continue`, and then a snapshot.
+//!
+//! A close drops the master end, and the kernel then hangs up the pty: the
+//! shell gets SIGHUP. The holder itself sends no signal to the shell. The
+//! answer of a close carries a watch of the shell end, so a stop can report
+//! how the shell ended.
+
+use std::collections::VecDeque;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
+use std::process::ExitStatus;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use lptr_grid::PaneGrid;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+use crate::holder::pty::{self, StartError};
+use crate::session_msg::{
+    self, Cursor, MAX_DATA_BYTES, SessionMsg, ShellEnd, SizeTooLarge, SnapshotHead,
+    check_pane_size, split_scrollback, split_snapshot,
+};
+
+/// A watch of the end of the shell of one pane.
+///
+/// The value is nothing while the shell runs. It becomes the code or the
+/// signal of the shell when the holder reaps it.
+pub(crate) type ShellWatch = watch::Receiver<Option<ShellEnd>>;
+
+/// The bytes for the pty input at which the pane waits for the shell.
+///
+/// The keys of the clients and the answers of the grid wait here. At the
+/// bound the pane takes no keys and reads no output until the shell reads
+/// its input. A client that types faster than the shell reads then meets
+/// back pressure. A program that sends queries and reads no answer stops
+/// at its next write, as with a real terminal. The store thus holds at
+/// most the bound plus the answers of one read. The commands of the pane
+/// never wait for this bound.
+pub(crate) const INPUT_QUEUE_LIMIT: usize = 64 * 1024;
+
+/// The largest pty input store of any pane of this process, for a test.
+#[cfg(test)]
+pub(crate) static INPUT_PEAK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The most bytes that waited in the queue of any client of this process,
+/// for a test.
+#[cfg(test)]
+pub(crate) static QUEUE_PEAK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The depth of the command channel of one pane.
+pub(crate) const COMMAND_DEPTH: usize = 16;
+
+/// The depth of the key channel of one pane.
+pub(crate) const KEY_DEPTH: usize = 16;
+
+/// The senders of one pane task.
+#[derive(Debug, Clone)]
+pub(crate) struct PaneHandle {
+    /// The commands. The task takes a command at any time.
+    pub commands: mpsc::Sender<PaneCmd>,
+    /// The keys for the shell. The task takes them while the pty input
+    /// has room.
+    pub keys: mpsc::Sender<Vec<u8>>,
+}
+
+/// The receivers of one pane task.
+#[derive(Debug)]
+pub(crate) struct PaneInbox {
+    /// The commands.
+    commands: mpsc::Receiver<PaneCmd>,
+    /// The keys for the shell.
+    keys: mpsc::Receiver<Vec<u8>>,
+}
+
+/// Build the channels of one pane task.
+pub(crate) fn channels() -> (PaneHandle, PaneInbox) {
+    let (commands, command_rx) = mpsc::channel(COMMAND_DEPTH);
+    let (keys, key_rx) = mpsc::channel(KEY_DEPTH);
+    (
+        PaneHandle { commands, keys },
+        PaneInbox {
+            commands: command_rx,
+            keys: key_rx,
+        },
+    )
+}
+
+/// One pane: the master end of a pty and the shell in it.
+#[derive(Debug)]
+pub struct Pane {
+    /// The master end of the pty and the size.
+    io: PaneIo,
+    /// The shell child.
+    child: tokio::process::Child,
+    /// The process ID of the shell.
+    shell_pid: u32,
+}
+
+/// The master end of the pty of a pane, with the size of the pane.
+#[derive(Debug)]
+pub struct PaneIo {
+    /// The master end of the pty. Reads and writes do not block.
+    master: AsyncFd<OwnedFd>,
+    /// The number of columns.
+    cols: u16,
+    /// The number of rows.
+    rows: u16,
+}
+
+impl Pane {
+    /// Start a shell in a new pty.
+    ///
+    /// The size check comes first, then the shell check. The pty and its
+    /// registration with the reactor follow, and the shell comes last. A failure starts
+    /// no process and leaves no descriptor open.
+    pub fn start(shell: &Path, cwd: &Path, cols: u16, rows: u16) -> Result<Self, StartError> {
+        check_pane_size(cols, rows)?;
+        pty::check_shell(shell)?;
+        let opened = pty::open_pty(cols, rows)?;
+        // The registration comes before the shell. A failed registration
+        // then leaves no process behind.
+        let master = register(opened.master)?;
+        let child = pty::spawn_shell(shell, cwd, opened.slave)?;
+        let shell_pid = child
+            .id()
+            .ok_or_else(|| StartError::ResourceExhausted(io::Error::other("no shell pid")))?;
+        Ok(Self {
+            io: PaneIo { master, cols, rows },
+            child,
+            shell_pid,
+        })
+    }
+
+    /// The process ID of the shell.
+    pub fn shell_pid(&self) -> u32 {
+        self.shell_pid
+    }
+
+    /// The size of the pane: columns, then rows.
+    pub fn size(&self) -> (u16, u16) {
+        self.io.size()
+    }
+
+    /// Read output of the shell. See [`PaneIo::read`].
+    pub async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.io.read(buf).await
+    }
+
+    /// Write keys to the shell. See [`PaneIo::write_some`].
+    pub async fn write_some(&self, data: &[u8]) -> io::Result<usize> {
+        self.io.write_some(data).await
+    }
+
+    /// Set a new size of the pane. See [`PaneIo::resize`].
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), ResizeError> {
+        self.io.resize(cols, rows)
+    }
+
+    /// Wait until the shell ends.
+    ///
+    /// The call is cancel safe.
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait().await
+    }
+
+    /// Close the pty and keep the shell child.
+    ///
+    /// The master end closes here. The kernel then hangs up the pty, and
+    /// the shell gets SIGHUP. The caller reaps the child that it gets
+    /// back.
+    pub fn close(self) -> tokio::process::Child {
+        drop(self.io);
+        self.child
+    }
+
+    /// Take the two parts of the pane: the pty end and the shell child.
+    fn into_parts(self) -> (PaneIo, tokio::process::Child) {
+        (self.io, self.child)
+    }
+}
+
+/// Register the master end of a pty with the reactor of the runtime.
+fn register(master: OwnedFd) -> Result<AsyncFd<OwnedFd>, StartError> {
+    #[cfg(test)]
+    if let Some(errno) = pty::tests::take_fault(pty::tests::Step::Register) {
+        return Err(StartError::PtyUnavailable(io::Error::from_raw_os_error(
+            errno,
+        )));
+    }
+    AsyncFd::new(master).map_err(StartError::PtyUnavailable)
+}
+
+impl PaneIo {
+    /// The size of the pane: columns, then rows.
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    /// Read output of the shell.
+    ///
+    /// The answer 0 means that the output ended: every slave end is
+    /// closed. The call is cancel safe.
+    pub async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut guard = self.master.readable().await?;
+            let answer = guard.try_io(|master| {
+                // SAFETY: `buf` is a live buffer of `buf.len()` bytes, and
+                // `read` writes at most that many.
+                let read =
+                    unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if read < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(read.unsigned_abs())
+            });
+            match answer {
+                Ok(Ok(read)) => return Ok(read),
+                // A pty whose slave ends are all closed answers EIO.
+                Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => return Ok(0),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(error)) => return Err(error),
+                // The readiness was stale. The loop waits again.
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// Write keys to the shell and return the number of bytes written.
+    ///
+    /// The call waits until the pty takes at least one byte. It is cancel
+    /// safe.
+    pub async fn write_some(&self, data: &[u8]) -> io::Result<usize> {
+        loop {
+            let mut guard = self.master.writable().await?;
+            let answer = guard.try_io(|master| {
+                // SAFETY: `data` is a live buffer of `data.len()` bytes, and
+                // `write` reads at most that many.
+                let written =
+                    unsafe { libc::write(master.as_raw_fd(), data.as_ptr().cast(), data.len()) };
+                if written < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(written.unsigned_abs())
+            });
+            match answer {
+                Ok(Ok(written)) => return Ok(written),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// Set a new size of the pane.
+    ///
+    /// A size outside the limits changes nothing: the pty keeps its size,
+    /// and the shell gets no SIGWINCH.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), ResizeError> {
+        check_pane_size(cols, rows)?;
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `size` is a live local of the shape that TIOCSWINSZ
+        // reads. The descriptor is the open master end.
+        let answer = unsafe {
+            libc::ioctl(
+                self.master.get_ref().as_raw_fd(),
+                libc::TIOCSWINSZ as _,
+                &size,
+            )
+        };
+        if answer == -1 {
+            return Err(ResizeError::Io(io::Error::last_os_error()));
+        }
+        self.cols = cols;
+        self.rows = rows;
+        Ok(())
+    }
+}
+
+/// Why a resize failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ResizeError {
+    /// The size is outside the limits of a pane.
+    #[error(transparent)]
+    Size(#[from] SizeTooLarge),
+
+    /// The pty refused the size.
+    #[error("the pty refused the size: {0}")]
+    Io(#[source] io::Error),
+}
+
+/// The age of the oldest unsent event that pauses a client.
+pub const PAUSE_AFTER: Duration = Duration::from_secs(5);
+
+/// How often the task checks the backlog of each client.
+const PAUSE_CHECK: Duration = Duration::from_millis(250);
+
+/// The bound of the read of the last output after the shell ended.
+const DRAIN_BOUND: Duration = Duration::from_millis(500);
+
+/// The wait for more output in the read of the last output.
+const DRAIN_STEP: Duration = Duration::from_millis(50);
+
+/// The events of one attached client that wait for its writer.
+///
+/// The pane task adds events and never waits. The writer of the client
+/// takes them in order. A queue that the pane closes ends the writer after
+/// the last event. The parts of a split message enter the queue together.
+/// A drop of the backlog keeps the rest of a split message that already
+/// started to leave. No other event thus comes between two parts.
+#[derive(Debug, Default)]
+pub(crate) struct ClientQueue {
+    /// The events and the state of the queue.
+    state: Mutex<QueueState>,
+    /// The wake-up of the writer.
+    ready: Notify,
+    /// The wake-up of a wait for events to leave the queue.
+    taken: Notify,
+}
+
+/// One encoded event in a [`ClientQueue`].
+#[derive(Debug)]
+struct QueueItem {
+    /// The time the event came.
+    at: Instant,
+    /// The encoded event.
+    body: Arc<[u8]>,
+    /// Whether the event is a later part of a split message.
+    continues: bool,
+}
+
+/// The inner state of a [`ClientQueue`].
+#[derive(Debug, Default)]
+struct QueueState {
+    /// The encoded events, oldest first.
+    items: VecDeque<QueueItem>,
+    /// The bytes of the events that wait.
+    bytes: usize,
+    /// The number of events that came in.
+    pushed: u64,
+    /// The number of events that left: sent or dropped.
+    left: u64,
+    /// Whether the pane closed the queue.
+    closed: bool,
+}
+
+impl ClientQueue {
+    /// Build an empty queue.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Take the lock of the queue.
+    fn state(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Add one encoded event. A closed queue takes none.
+    pub(crate) fn push(&self, body: Arc<[u8]>) {
+        self.push_items(vec![(body, false)]);
+    }
+
+    /// Add encoded events under one lock, in order.
+    ///
+    /// Each event carries whether it is a later part of a split message.
+    /// A closed queue takes none.
+    fn push_items(&self, bodies: Vec<(Arc<[u8]>, bool)>) {
+        {
+            let mut state = self.state();
+            if state.closed {
+                return;
+            }
+            let at = Instant::now();
+            for (body, continues) in bodies {
+                state.bytes += body.len();
+                state.pushed += 1;
+                state.items.push_back(QueueItem {
+                    at,
+                    body,
+                    continues,
+                });
+            }
+            #[cfg(test)]
+            QUEUE_PEAK.fetch_max(state.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.ready.notify_one();
+    }
+
+    /// The count of events that came in so far. A wait for this mark ends
+    /// when these events left the queue.
+    pub(crate) fn mark(&self) -> u64 {
+        self.state().pushed
+    }
+
+    /// Wait until the events up to `mark` left the queue, or the queue
+    /// closed.
+    pub(crate) async fn wait_taken(&self, mark: u64) {
+        loop {
+            let taken = self.taken.notified();
+            {
+                let state = self.state();
+                if state.left >= mark || state.closed {
+                    return;
+                }
+            }
+            taken.await;
+        }
+    }
+
+    /// The number of events that wait.
+    pub(crate) fn len(&self) -> usize {
+        self.state().items.len()
+    }
+
+    /// Add one message, encoded here.
+    pub(crate) fn push_msg(&self, msg: &SessionMsg) {
+        self.push_msgs(std::slice::from_ref(msg));
+    }
+
+    /// Add the parts of one split message, encoded here, under one lock.
+    ///
+    /// No event of another task thus comes between two parts. A part that
+    /// does not encode drops the whole message: a part alone would break
+    /// the stream of the client.
+    pub(crate) fn push_msgs(&self, parts: &[SessionMsg]) {
+        let bodies: Option<Vec<(Arc<[u8]>, bool)>> = parts
+            .iter()
+            .map(|part| encode(part).map(|body| (body, continues(part))))
+            .collect();
+        if let Some(bodies) = bodies {
+            self.push_items(bodies);
+        }
+    }
+
+    /// Report whether the backlog of the queue pauses its client.
+    ///
+    /// The age of the oldest event is the only bound, as in tmux. The
+    /// size of the backlog does not count.
+    fn over_bound(&self, now: Instant) -> bool {
+        self.state()
+            .items
+            .front()
+            .is_some_and(|item| now.duration_since(item.at) > PAUSE_AFTER)
+    }
+
+    /// Drop the events that wait.
+    ///
+    /// A split message whose first part already left keeps its later
+    /// parts. The client thus gets the whole message before the next
+    /// event. Every event after them drops.
+    fn drop_backlog(&self) {
+        {
+            let mut state = self.state();
+            let kept = state.items.iter().take_while(|item| item.continues).count();
+            let dropped: Vec<QueueItem> = state.items.drain(kept..).collect();
+            let bytes: usize = dropped.iter().map(|item| item.body.len()).sum();
+            state.bytes = state.bytes.saturating_sub(bytes);
+            state.left += u64::try_from(dropped.len()).unwrap_or(u64::MAX);
+        }
+        self.taken.notify_one();
+    }
+
+    /// Close the queue. The writer ends after the events that wait.
+    pub(crate) fn close(&self) {
+        self.state().closed = true;
+        self.ready.notify_one();
+        self.taken.notify_one();
+    }
+
+    /// Take the next event, or nothing after the close and the last event.
+    pub(crate) async fn next(&self) -> Option<Arc<[u8]>> {
+        loop {
+            let ready = self.ready.notified();
+            {
+                let mut state = self.state();
+                if let Some(item) = state.items.pop_front() {
+                    state.bytes = state.bytes.saturating_sub(item.body.len());
+                    state.left += 1;
+                    drop(state);
+                    self.taken.notify_one();
+                    return Some(item.body);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            ready.await;
+        }
+    }
+}
+
+/// A command for the task of one pane.
+#[derive(Debug)]
+pub(crate) enum PaneCmd {
+    /// A client attaches.
+    ///
+    /// The task puts `attached` first in the queue. Then comes `resized`
+    /// when the attach changed the size, then a snapshot, then the events of
+    /// the pane. It answers on `ack` when it took the client. After the end
+    /// of the pane the client gets the end of the session instead.
+    Attach {
+        /// The client ID.
+        id: u32,
+        /// Whether the client is a control client.
+        control: bool,
+        /// The size of the client terminal.
+        size: Option<(u16, u16)>,
+        /// The event queue of the client.
+        queue: Arc<ClientQueue>,
+        /// The `attached` message of the client.
+        attached: Box<SessionMsg>,
+        /// The answer after the task took the client.
+        ack: oneshot::Sender<()>,
+    },
+    /// A client leaves. With a reason, it gets `detached` first.
+    Leave {
+        /// The client ID.
+        id: u32,
+        /// The reason word of the `detached` event.
+        reason: Option<&'static str>,
+    },
+    /// A new size of a client terminal.
+    Resize {
+        /// The client ID.
+        id: u32,
+        /// The number of columns.
+        cols: u16,
+        /// The number of rows.
+        rows: u16,
+    },
+    /// A scrollback fetch of a client.
+    ///
+    /// The task puts the answer in the queue of the client. It then sends
+    /// the mark of the queue on `done`. The caller can then wait until the
+    /// answer left the queue. A client that left gets no answer.
+    Scrollback {
+        /// The client ID.
+        id: u32,
+        /// The request ID of the fetch.
+        request: u32,
+        /// The first line, counted from zero at the oldest line.
+        start: u32,
+        /// The number of lines.
+        count: u32,
+        /// The mark of the queue after the answer.
+        done: oneshot::Sender<u64>,
+    },
+    /// A paused client resumes.
+    Continue {
+        /// The client ID.
+        id: u32,
+    },
+    /// Close the pty.
+    ///
+    /// The answer comes after the close, when the session left the table.
+    /// It carries the watch of the shell end. A pane whose shell already
+    /// ended answers with the end of that shell.
+    Close {
+        /// The answer after the close.
+        done: oneshot::Sender<ShellWatch>,
+    },
+}
+
+/// How a pane ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneEnd {
+    /// The shell exited with this code.
+    Code(i32),
+    /// A signal ended the shell.
+    Signal(i32),
+    /// The holder closed the pty.
+    Closed,
+}
+
+/// The fixed facts of one pane task.
+#[derive(Debug, Clone)]
+pub(crate) struct PaneFacts {
+    /// The session ID.
+    pub session: String,
+    /// The pane ID.
+    pub pane: u32,
+    /// The scrollback cap of the grid, in lines.
+    pub scrollback_lines: usize,
+}
+
+/// One attached client of a pane.
+#[derive(Debug)]
+struct ClientSlot {
+    /// The client ID.
+    id: u32,
+    /// Whether the client is a control client.
+    control: bool,
+    /// The event queue of the client.
+    queue: Arc<ClientQueue>,
+    /// Whether the client is paused.
+    paused: bool,
+    /// The size of the client terminal, for an interactive client.
+    size: Option<(u16, u16)>,
+    /// The order of the attach. A later attach has a larger number.
+    order: u64,
+}
+
+/// The state of one pane task.
+struct PaneTask {
+    /// The fixed facts of the pane.
+    facts: PaneFacts,
+    /// The pty end and the size.
+    io: PaneIo,
+    /// The pane grid.
+    grid: PaneGrid,
+    /// The output that waits for the rest of a UTF-8 character.
+    pending: Vec<u8>,
+    /// The keys and the answers of the grid that wait for the pty.
+    input: Vec<u8>,
+    /// The attached clients.
+    clients: Vec<ClientSlot>,
+    /// The order of the next attach.
+    next_order: u64,
+}
+
+/// Run the task of one pane until the shell ends or the holder closes it.
+///
+/// The task calls `on_end` when the pane leaves. That is after the last
+/// events of the clients, and before it reaps a shell after a close.
+pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: impl FnOnce()) {
+    let PaneInbox {
+        mut commands,
+        mut keys,
+    } = inbox;
+    let (io, mut child) = pane.into_parts();
+    let (shell_end, shell_watch) = watch::channel(None);
+    let (cols, rows) = io.size();
+    let grid = PaneGrid::new(cols, rows, facts.scrollback_lines);
+    let mut task = PaneTask {
+        facts,
+        io,
+        grid,
+        pending: Vec::new(),
+        input: Vec::new(),
+        clients: Vec::new(),
+        next_order: 0,
+    };
+    let mut buf = vec![0u8; MAX_DATA_BYTES];
+    let mut output_open = true;
+    let mut keys_open = true;
+    let mut check = tokio::time::interval(PAUSE_CHECK);
+    let end = loop {
+        let mut had_output = false;
+        // At the bound the shell must read first. Commands never wait.
+        let room = task.input.len() < INPUT_QUEUE_LIMIT;
+        tokio::select! {
+            read = task.io.read(&mut buf), if output_open && room => match read {
+                Ok(read) if read > 0 => {
+                    task.output(&buf[..read]);
+                    had_output = true;
+                }
+                // The output ended. The shell end follows.
+                _ => {
+                    output_open = false;
+                    task.flush_pending();
+                }
+            },
+            written = task.io.write_some(&task.input), if !task.input.is_empty() => {
+                match written {
+                    Ok(count) => {
+                        task.input.drain(..count.min(task.input.len()));
+                    }
+                    // A pty that takes no keys drops them.
+                    Err(_) => task.input.clear(),
+                }
+            }
+            status = child.wait() => {
+                break match status {
+                    Ok(status) => {
+                        shell_end.send_replace(shell_end_of(status));
+                        status_end(status)
+                    }
+                    Err(_) => PaneEnd::Closed,
+                };
+            }
+            _ = check.tick(), if !task.clients.is_empty() => task.check_backlogs(),
+            data = keys.recv(), if keys_open && room => match data {
+                Some(data) => task.input.extend_from_slice(&data),
+                None => keys_open = false,
+            },
+            command = commands.recv() => {
+                match command {
+                    Some(PaneCmd::Close { done }) => {
+                        task.end_clients(PaneEnd::Closed);
+                        let facts = task.facts.clone();
+                        drop(task);
+                        drop(keys);
+                        on_end();
+                        let _ = done.send(shell_watch.clone());
+                        // The shell ends on its own time after the hang
+                        // up. A task of its own reaps it and tells the
+                        // watch. A shell that ignores SIGHUP keeps the
+                        // task, and nothing else.
+                        tokio::spawn(async move {
+                            if let Ok(status) = child.wait().await {
+                                shell_end.send_replace(shell_end_of(status));
+                            }
+                        });
+                        serve_after_end(&facts, PaneEnd::Closed, commands, &shell_watch).await;
+                        return;
+                    }
+                    Some(command) => task.command(command),
+                    // Every sender is gone: the session left the table.
+                    None => {
+                        task.end_clients(PaneEnd::Closed);
+                        drop(task);
+                        on_end();
+                        let _ = child.wait().await;
+                        return;
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        INPUT_PEAK.fetch_max(task.input.len(), std::sync::atomic::Ordering::Relaxed);
+        // A shell that writes without a pause keeps the pty ready at
+        // every turn. The yield lets the writers of the clients run: a
+        // task that this task woke waits on the same worker.
+        if had_output {
+            tokio::task::yield_now().await;
+        }
+    };
+    // The shell ended. The output that it wrote last still reaches the
+    // clients, within a bound. A background job can hold the pty open.
+    if output_open {
+        let deadline = Instant::now() + DRAIN_BOUND;
+        while Instant::now() < deadline {
+            match tokio::time::timeout(DRAIN_STEP, task.io.read(&mut buf)).await {
+                Ok(Ok(read)) if read > 0 => task.output(&buf[..read]),
+                _ => break,
+            }
+        }
+    }
+    task.flush_pending();
+    task.end_clients(end);
+    let facts = task.facts.clone();
+    drop(task);
+    drop(keys);
+    on_end();
+    serve_after_end(&facts, end, commands, &shell_watch).await;
+}
+
+/// Serve the commands that come after the end of a pane.
+///
+/// An attach that waited in the channel gets `attached` and then the end of
+/// the session, and its queue closes. A close gets the watch of the shell
+/// end. A stop of a session that just ended thus reports that end. Every
+/// other command goes nowhere. The call ends when every sender is gone: the
+/// table left the session, and each attached client left.
+async fn serve_after_end(
+    facts: &PaneFacts,
+    end: PaneEnd,
+    mut commands: mpsc::Receiver<PaneCmd>,
+    shell: &ShellWatch,
+) {
+    while let Some(command) = commands.recv().await {
+        match command {
+            PaneCmd::Attach {
+                queue,
+                attached,
+                ack,
+                ..
+            } => {
+                queue.push_msg(&attached);
+                push_end(&queue, facts, end);
+                queue.close();
+                let _ = ack.send(());
+            }
+            PaneCmd::Close { done } => {
+                let _ = done.send(shell.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Put the end of a pane in one queue: the exit of the shell, when it
+/// exited, and `session_exit`.
+fn push_end(queue: &ClientQueue, facts: &PaneFacts, end: PaneEnd) {
+    let (code, signal, reason) = match end {
+        PaneEnd::Code(code) => (Some(code), None, super::REASON_SHELL_EXIT),
+        PaneEnd::Signal(signal) => (None, Some(signal), super::REASON_SHELL_EXIT),
+        PaneEnd::Closed => (None, None, super::REASON_STOPPED),
+    };
+    if end != PaneEnd::Closed {
+        queue.push_msg(&SessionMsg::PaneExit {
+            pane: facts.pane,
+            code,
+            signal,
+        });
+    }
+    queue.push_msg(&SessionMsg::SessionExit {
+        session: facts.session.clone(),
+        reason: reason.to_string(),
+    });
+}
+
+impl PaneTask {
+    /// Feed output of the shell into the grid and to the clients.
+    fn output(&mut self, bytes: &[u8]) {
+        let replies = self.grid.feed(bytes);
+        self.input.extend_from_slice(replies.as_bytes());
+        self.pending.extend_from_slice(bytes);
+        let ready = self.pending.len() - incomplete_tail(&self.pending);
+        self.send_output(ready);
+    }
+
+    /// Send the output that waits, also a cut last character.
+    fn flush_pending(&mut self) {
+        self.send_output(self.pending.len());
+    }
+
+    /// Send the first `ready` bytes of the pending output as events.
+    ///
+    /// Each event holds at most [`MAX_DATA_BYTES`] and ends on a UTF-8
+    /// edge. A paused client gets none of them.
+    fn send_output(&mut self, ready: usize) {
+        let mut start = 0;
+        while start < ready {
+            let end = start + utf8_cut(&self.pending[start..ready], MAX_DATA_BYTES);
+            let event = SessionMsg::Output {
+                pane: self.facts.pane,
+                data: self.pending[start..end].to_vec(),
+            };
+            if let Some(body) = encode(&event) {
+                for client in self.clients.iter().filter(|client| !client.paused) {
+                    client.queue.push(Arc::clone(&body));
+                }
+            }
+            start = end;
+        }
+        self.pending.drain(..ready);
+        self.check_backlogs();
+    }
+
+    /// Pause every client whose backlog passed a bound.
+    fn check_backlogs(&mut self) {
+        let now = Instant::now();
+        let pause = SessionMsg::Pause {
+            pane: self.facts.pane,
+        };
+        for client in self.clients.iter_mut().filter(|client| !client.paused) {
+            if client.queue.over_bound(now) {
+                client.queue.drop_backlog();
+                client.queue.push_msg(&pause);
+                client.paused = true;
+            }
+        }
+    }
+
+    /// Act on one command of the holder.
+    fn command(&mut self, command: PaneCmd) {
+        match command {
+            PaneCmd::Attach {
+                id,
+                control,
+                size,
+                queue,
+                attached,
+                ack,
+            } => {
+                queue.push_msg(&attached);
+                self.clients.push(ClientSlot {
+                    id,
+                    control,
+                    queue: Arc::clone(&queue),
+                    paused: false,
+                    size: if control { None } else { size },
+                    order: self.next_order,
+                });
+                self.next_order += 1;
+                // A size change gives every client `resized` and a snapshot,
+                // this client too. Without a change this client gets its
+                // snapshot alone.
+                if !self.apply_size() {
+                    self.send_snapshot(&queue);
+                }
+                let _ = ack.send(());
+            }
+            PaneCmd::Leave { id, reason } => {
+                if let Some(index) = self.clients.iter().position(|client| client.id == id) {
+                    let client = self.clients.remove(index);
+                    if let Some(reason) = reason {
+                        client.queue.push_msg(&SessionMsg::Detached {
+                            reason: reason.to_string(),
+                        });
+                    }
+                    client.queue.close();
+                    self.apply_size();
+                }
+            }
+            PaneCmd::Resize { id, cols, rows } => {
+                let Some(index) = self.clients.iter().position(|client| client.id == id) else {
+                    return;
+                };
+                // A control client never sets the size.
+                if self.clients[index].control {
+                    return;
+                }
+                if let Err(refused) = check_pane_size(cols, rows) {
+                    self.clients[index]
+                        .queue
+                        .push_msg(&error(refused.code(), None));
+                    return;
+                }
+                self.clients[index].size = Some((cols, rows));
+                self.apply_size();
+            }
+            PaneCmd::Scrollback {
+                id,
+                request,
+                start,
+                count,
+                done,
+            } => {
+                let Some(client) = self.client(id) else {
+                    return;
+                };
+                // A range past the scrollback is cut to it, so the answer
+                // holds at most the scrollback.
+                let lines = self.grid.scrollback(usize_of(start), usize_of(count));
+                if let Ok(parts) = split_scrollback(request, self.facts.pane, &lines) {
+                    client.queue.push_msgs(&parts);
+                }
+                let _ = done.send(client.queue.mark());
+            }
+            PaneCmd::Continue { id } => {
+                let Some(index) = self.clients.iter().position(|client| client.id == id) else {
+                    return;
+                };
+                if self.clients[index].paused {
+                    self.clients[index].paused = false;
+                    let queue = Arc::clone(&self.clients[index].queue);
+                    self.send_snapshot(&queue);
+                }
+            }
+            // The loop of the task handles the close, so no close comes
+            // here. The answer drops, and the caller reads a gone pane.
+            PaneCmd::Close { .. } => {}
+        }
+    }
+
+    /// Find one client by ID.
+    fn client(&self, id: u32) -> Option<&ClientSlot> {
+        self.clients.iter().find(|client| client.id == id)
+    }
+
+    /// Apply the size rule.
+    ///
+    /// The most recently attached interactive client with a size sets the
+    /// size of the pane. A change reaches the pty and the grid. Every client
+    /// that is not paused then gets `resized` and a snapshot. The answer is
+    /// true when the size changed.
+    fn apply_size(&mut self) -> bool {
+        let wanted = self
+            .clients
+            .iter()
+            .filter(|client| !client.control)
+            .filter_map(|client| client.size.map(|size| (client.order, size)))
+            .max_by_key(|(order, _)| *order)
+            .map(|(_, size)| size);
+        let Some((cols, rows)) = wanted else {
+            return false;
+        };
+        if (cols, rows) == self.io.size() || self.io.resize(cols, rows).is_err() {
+            return false;
+        }
+        self.grid.resize(cols, rows);
+        let resized = SessionMsg::Resized {
+            pane: self.facts.pane,
+            cols,
+            rows,
+        };
+        let queues: Vec<Arc<ClientQueue>> = self
+            .clients
+            .iter()
+            .filter(|client| !client.paused)
+            .map(|client| Arc::clone(&client.queue))
+            .collect();
+        for queue in queues {
+            queue.push_msg(&resized);
+            self.send_snapshot(&queue);
+        }
+        true
+    }
+
+    /// Send a snapshot of the grid to one client.
+    fn send_snapshot(&self, queue: &ClientQueue) {
+        let snapshot = self.grid.snapshot();
+        let head = SnapshotHead {
+            pane: self.facts.pane,
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            cursor: Cursor {
+                col: snapshot.cursor.col,
+                row: snapshot.cursor.row,
+            },
+            modes: snapshot.modes,
+        };
+        if let Ok(parts) = split_snapshot(&head, &snapshot.data) {
+            queue.push_msgs(&parts);
+        }
+    }
+
+    /// Tell every client how the pane ended, and close the queues.
+    ///
+    /// A shell that ended gives its exit and `session_exit`. A pty that the
+    /// holder closed gives `session_exit` alone.
+    fn end_clients(&mut self, end: PaneEnd) {
+        for client in self.clients.drain(..) {
+            push_end(&client.queue, &self.facts, end);
+            client.queue.close();
+        }
+    }
+}
+
+/// Encode one message for the queues.
+fn encode(msg: &SessionMsg) -> Option<Arc<[u8]>> {
+    session_msg::encode(msg).ok().map(Arc::from)
+}
+
+/// Report whether a message is a later part of a split message.
+fn continues(msg: &SessionMsg) -> bool {
+    matches!(
+        msg,
+        SessionMsg::SnapshotMore { .. } | SessionMsg::ScrollbackMore { .. }
+    )
+}
+
+/// Build an error message.
+fn error(code: &str, id: Option<u32>) -> SessionMsg {
+    SessionMsg::Error {
+        code: code.to_string(),
+        id,
+    }
+}
+
+/// Widen a count of the wire.
+fn usize_of(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// The length of the cut UTF-8 character at the end of the bytes.
+///
+/// The answer is 0 when the bytes end on a character edge. Bytes that are
+/// no UTF-8 count as whole units, so the answer is at most 3.
+pub(crate) fn incomplete_tail(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        if byte & 0xC0 == 0x80 {
+            continue;
+        }
+        let need = match byte {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if need > back { back } else { 0 };
+    }
+    0
+}
+
+/// The length of the longest start of the bytes, at most `max`, that ends
+/// on a UTF-8 character edge.
+///
+/// Bytes that are no UTF-8 give a cut at `max`. The answer is at least 1
+/// for bytes that are not empty.
+pub(crate) fn utf8_cut(bytes: &[u8], max: usize) -> usize {
+    if bytes.len() <= max {
+        return bytes.len();
+    }
+    let mut cut = max;
+    for _ in 0..3 {
+        if cut == 0 || bytes[cut] & 0xC0 != 0x80 {
+            break;
+        }
+        cut -= 1;
+    }
+    if cut == 0 || bytes[cut] & 0xC0 == 0x80 {
+        max
+    } else {
+        cut
+    }
+}
+
+/// Map the exit status of a shell to the form of a stop answer.
+///
+/// A status without a code and without a signal cannot come from a POSIX
+/// system. It gives nothing, and the watch then waits on.
+fn shell_end_of(status: ExitStatus) -> Option<ShellEnd> {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => Some(ShellEnd::Code(code)),
+        (None, Some(signal)) => Some(ShellEnd::Signal(signal)),
+        (None, None) => None,
+    }
+}
+
+/// Map the exit status of a shell.
+fn status_end(status: ExitStatus) -> PaneEnd {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => PaneEnd::Code(code),
+        (None, Some(signal)) => PaneEnd::Signal(signal),
+        (None, None) => PaneEnd::Closed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_msg::{
+        ERR_SIZE_TOO_LARGE, MAX_PANE_DIMENSION, PANE_BUDGET_BYTES, check_pane_size,
+    };
+    use std::time::Duration;
+
+    /// Read the size of a pty through its master end.
+    fn pty_size(pane: &Pane) -> (u16, u16) {
+        // SAFETY: `winsize` holds four plain numbers. A zeroed value of
+        // that shape is valid, and TIOCGWINSZ writes every field.
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: `size` is a live local of the shape that TIOCGWINSZ
+        // writes. The descriptor is the open master end.
+        let answer = unsafe {
+            libc::ioctl(
+                pane.io.master.get_ref().as_raw_fd(),
+                libc::TIOCGWINSZ as _,
+                &mut size,
+            )
+        };
+        assert_eq!(answer, 0, "the size read must pass");
+        (size.ws_col, size.ws_row)
+    }
+
+    /// Read the output of a pane until it holds `needle`, with a bound.
+    async fn read_until(pane: &Pane, needle: &str) -> String {
+        let mut seen = Vec::new();
+        let mut buf = vec![0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(&seen).contains(needle) {
+            let read = tokio::time::timeout_at(deadline, pane.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "the pane must print {needle:?}: {}",
+                        String::from_utf8_lossy(&seen)
+                    )
+                })
+                .expect("the read must pass");
+            assert!(read > 0, "the output ended before {needle:?}");
+            seen.extend_from_slice(&buf[..read]);
+        }
+        String::from_utf8_lossy(&seen).into_owned()
+    }
+
+    /// Write every byte of a text to a pane.
+    async fn type_text(pane: &Pane, text: &str) {
+        let mut rest = text.as_bytes();
+        while !rest.is_empty() {
+            let written = pane.write_some(rest).await.expect("the write must pass");
+            rest = &rest[written..];
+        }
+    }
+
+    /// A backlog drop keeps the rest of a split answer that started.
+    ///
+    /// The queue takes output, a scrollback answer in three parts, and
+    /// more output. The writer takes the first output and the first part.
+    /// The pane then drops the backlog and adds `pause`. The client reads
+    /// the other two parts and then `pause`. No other event comes between
+    /// the parts, and the join gives the whole answer. The later output
+    /// drops. A second drop with no part in flight keeps nothing.
+    ///
+    /// Falsification: let `drop_backlog` drop every event again. The
+    /// `pause` then comes inside the answer, and the join assertion goes
+    /// RED.
+    #[tokio::test]
+    async fn a_backlog_drop_keeps_a_split_answer_whole() {
+        let output = |text: &str| SessionMsg::Output {
+            pane: 1,
+            data: text.as_bytes().to_vec(),
+        };
+        let lines = vec![vec![b'x'; 150_000], b"end".to_vec()];
+        let parts = split_scrollback(3, 1, &lines).expect("the split must pass");
+        assert_eq!(parts.len(), 3, "the answer takes three parts");
+        let queue = ClientQueue::new();
+        queue.push_msg(&output("before"));
+        queue.push_msgs(&parts);
+        queue.push_msg(&output("after"));
+        let mut read = Vec::new();
+        for _ in 0..2 {
+            read.push(queue.next().await.expect("an event waits"));
+        }
+        queue.drop_backlog();
+        queue.push_msg(&SessionMsg::Pause { pane: 1 });
+        queue.close();
+        while let Some(body) = queue.next().await {
+            read.push(body);
+        }
+        let mut join = session_msg::ScrollbackJoin::new();
+        let mut kinds = Vec::new();
+        let mut joined = None;
+        for body in &read {
+            let message = session_msg::decode(body).expect("an event must decode");
+            kinds.push(message.kind());
+            match join.take(&message) {
+                Ok(session_msg::Joined::Done(answer)) => joined = Some(answer),
+                Ok(_) => {}
+                Err(error) => panic!("the parts must join: {error}"),
+            }
+        }
+        assert_eq!(
+            kinds,
+            [
+                "output",
+                "scrollback_lines",
+                "scrollback_more",
+                "scrollback_more",
+                "pause"
+            ]
+        );
+        assert_eq!(joined.map(|answer| answer.lines), Some(lines));
+
+        let queue = ClientQueue::new();
+        queue.push_msgs(&parts);
+        queue.drop_backlog();
+        assert_eq!(queue.len(), 0, "an answer that did not start drops whole");
+    }
+
+    /// Output cuts keep UTF-8 characters whole.
+    ///
+    /// A cut at the bound moves back to the start of a character. A cut
+    /// character at the end of a read waits for its rest. Bytes that are
+    /// no UTF-8 cut at the bound.
+    ///
+    /// Falsification: let `utf8_cut` answer `max` at every bound. The cut
+    /// inside the character then goes RED.
+    #[test]
+    fn utf8_edges() {
+        let text = "ab漢字".as_bytes();
+        assert_eq!(utf8_cut(text, 100), text.len());
+        assert_eq!(utf8_cut(text, 3), 2, "the cut moves back before 漢");
+        assert_eq!(utf8_cut(text, 5), 5, "the cut after 漢 stays");
+        assert_eq!(utf8_cut(text, 4), 2);
+        assert_eq!(utf8_cut(&[0x80; 8], 4), 4, "bytes that are no UTF-8");
+        assert_eq!(incomplete_tail(b"ab"), 0);
+        assert_eq!(incomplete_tail(&text[..3]), 1, "the first byte of 漢 waits");
+        assert_eq!(incomplete_tail(&text[..4]), 2);
+        assert_eq!(incomplete_tail(&text[..5]), 0);
+        assert_eq!(incomplete_tail("✓".as_bytes()), 0);
+        assert_eq!(incomplete_tail(&[0xF0, 0x9F, 0x98]), 3, "a cut emoji waits");
+        assert_eq!(incomplete_tail(&[0x80, 0x80, 0x80, 0x80]), 0);
+    }
+
+    /// Sizes outside the limits give `size_too_large`, and a refused
+    /// resize changes nothing.
+    ///
+    /// The table covers a zero dimension, a dimension over 10 000, and a
+    /// grid over the budget. A start with such a size starts no shell. A
+    /// resize of a running pane to 65535 by 65535 keeps the pty size, and
+    /// the shell sees no SIGWINCH. A legal resize reaches the pty, and the
+    /// shell sees one SIGWINCH.
+    ///
+    /// Falsification: move the size check of `Pane::resize` after the
+    /// ioctl. The pty then takes the new size, and the size assertion
+    /// goes RED.
+    #[tokio::test]
+    async fn size_limits() {
+        let refused = [
+            (0, 24),
+            (80, 0),
+            (10_001, 24),
+            (24, 10_001),
+            (4000, 1000),
+            (65535, 65535),
+            (10_000, 10_000),
+        ];
+        for (cols, rows) in refused {
+            let error = check_pane_size(cols, rows).expect_err("the size must be refused");
+            assert_eq!(error.code(), ERR_SIZE_TOO_LARGE, "{cols}x{rows}");
+        }
+        let accepted = [
+            (1, 1),
+            (80, 24),
+            (MAX_PANE_DIMENSION, 1),
+            (1, MAX_PANE_DIMENSION),
+            (3355, 1000),
+        ];
+        for (cols, rows) in accepted {
+            assert_eq!(check_pane_size(cols, rows), Ok(()), "{cols}x{rows}");
+        }
+        // The budget line: 3 355 443 cells of 5 bytes fit, one more cell
+        // does not.
+        const { assert!(3356 * 1000 * 5 > PANE_BUDGET_BYTES) };
+        assert!(check_pane_size(3356, 1000).is_err());
+
+        let shell = Path::new("/bin/sh");
+        let cwd = std::env::temp_dir();
+        match Pane::start(shell, &cwd, 4000, 1000) {
+            Err(StartError::Size(refused)) => {
+                assert_eq!((refused.cols, refused.rows), (4000, 1000))
+            }
+            other => panic!("a start over the budget must fail, got {other:?}"),
+        }
+
+        let mut pane = Pane::start(shell, &cwd, 80, 24).expect("the pane must start");
+        assert_eq!(pty_size(&pane), (80, 24));
+        // The shell counts each SIGWINCH and prints the count on demand.
+        type_text(
+            &pane,
+            "n=0; trap 'n=$((n+1))' WINCH; echo ready-$((40+2))\n",
+        )
+        .await;
+        read_until(&pane, "ready-42").await;
+
+        match pane.resize(65535, 65535) {
+            Err(ResizeError::Size(refused)) => {
+                assert_eq!(refused.code(), ERR_SIZE_TOO_LARGE)
+            }
+            other => panic!("the resize must be refused, got {other:?}"),
+        }
+        assert_eq!(pane.size(), (80, 24), "the pane keeps its size");
+        assert_eq!(pty_size(&pane), (80, 24), "the pty keeps its size");
+        // The marker comes from the arithmetic of the shell, so the echo
+        // of the typed line never holds it.
+        type_text(&pane, "echo winch=$n first-$((6*7))\n").await;
+        let seen = read_until(&pane, "first-42").await;
+        assert!(
+            seen.contains("winch=0 first-42"),
+            "no SIGWINCH may reach the shell: {seen}"
+        );
+
+        pane.resize(100, 30).expect("a legal resize must pass");
+        assert_eq!(pty_size(&pane), (100, 30));
+        type_text(&pane, "echo winch=$n second-$((6*7))\n").await;
+        let seen = read_until(&pane, "second-42").await;
+        assert!(
+            seen.contains("winch=1 second-42"),
+            "the shell sees one SIGWINCH: {seen}"
+        );
+
+        let mut child = pane.close();
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the shell must end after the hang up")
+            .expect("the wait must pass");
+    }
+
+    /// The pty of a pane marks its input as UTF-8 after the start, as tmux
+    /// does.
+    ///
+    /// The shell is a script that sleeps, so no program changes the
+    /// settings of the pty. The input flags of the pty hold `IUTF8`.
+    ///
+    /// Falsification: drop the call of `set_utf8_input` in the hook of
+    /// `spawn_shell`. The flag then stays clear, and the assertion goes RED.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    #[tokio::test]
+    async fn pane_input_is_utf8() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let shell = dir.path().join("sleeper");
+        std::fs::write(&shell, "#!/bin/sh\nexec sleep 60\n").expect("the script must be written");
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700))
+            .expect("the script must run");
+        let pane = Pane::start(&shell, dir.path(), 80, 24).expect("the pane must start");
+        // SAFETY: `termios` holds plain numbers and arrays. A zeroed value
+        // of that shape is valid, and `tcgetattr` writes every field.
+        let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `settings` is a live local of the shape that `tcgetattr`
+        // writes. The descriptor is the open master end, whose settings
+        // are those of the pty.
+        let answer =
+            unsafe { libc::tcgetattr(pane.io.master.get_ref().as_raw_fd(), &mut settings) };
+        assert_eq!(answer, 0, "the settings must read");
+        assert_ne!(
+            settings.c_iflag & libc::IUTF8,
+            0,
+            "the pty input is UTF-8: {:#x}",
+            settings.c_iflag
+        );
+        let pid = i32::try_from(pane.shell_pid()).expect("the shell ID fits");
+        let mut child = pane.close();
+        // SAFETY: `kill` takes two numbers and touches no memory. The number
+        // names the shell that this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the shell must end")
+            .expect("the wait must pass");
+    }
+
+    /// SIGHUP of this process with SIG_IGN, until the drop.
+    ///
+    /// The drop puts the old action back.
+    struct IgnoredHangup {
+        /// The action before the change.
+        old: libc::sigaction,
+    }
+
+    impl IgnoredHangup {
+        /// Set SIGHUP of this process to SIG_IGN.
+        fn set() -> Self {
+            // SAFETY: `sigaction` holds a handler, a signal set, and plain
+            // numbers. A zeroed value of that shape is valid.
+            let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+            ignore.sa_sigaction = libc::SIG_IGN;
+            // SAFETY: as above.
+            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: both values are live locals of the shape that
+            // `sigaction` reads and writes.
+            let answer = unsafe { libc::sigaction(libc::SIGHUP, &ignore, &mut old) };
+            assert_eq!(answer, 0, "SIGHUP must take SIG_IGN");
+            Self { old }
+        }
+    }
+
+    impl Drop for IgnoredHangup {
+        fn drop(&mut self) {
+            // SAFETY: `old` holds the action that `sigaction` wrote.
+            unsafe { libc::sigaction(libc::SIGHUP, &self.old, std::ptr::null_mut()) };
+        }
+    }
+
+    /// SIGHUP blocked in the mask of this thread, until the drop.
+    ///
+    /// A child that this thread starts gets the mask of this thread. The
+    /// drop puts the old mask back.
+    struct BlockedHangup {
+        /// The mask before the change.
+        old: libc::sigset_t,
+    }
+
+    impl BlockedHangup {
+        /// Block SIGHUP in the mask of this thread.
+        fn set() -> Self {
+            // SAFETY: `sigset_t` holds plain numbers. A zeroed value of that
+            // shape is valid, and `sigemptyset` then writes it.
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: as above.
+            let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `set` is a live local of the shape that both calls
+            // write.
+            unsafe {
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGHUP);
+            }
+            // SAFETY: both sets are live locals of the shape that
+            // `pthread_sigmask` reads and writes.
+            let answer = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old) };
+            assert_eq!(answer, 0, "SIGHUP must be blocked");
+            Self { old }
+        }
+    }
+
+    impl Drop for BlockedHangup {
+        fn drop(&mut self) {
+            // SAFETY: `old` holds the mask that `pthread_sigmask` wrote.
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, std::ptr::null_mut()) };
+        }
+    }
+
+    /// Write a script for a pane and return its path.
+    fn script(dir: &Path, name: &str, text: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("the script must be written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("the script must run");
+        path
+    }
+
+    /// Close a pane and wait for its shell, with a bound.
+    ///
+    /// A shell that runs on past the bound gets SIGKILL, so no case leaves
+    /// it behind. The case then fails.
+    async fn close_and_reap(pane: Pane) -> ExitStatus {
+        let mut child = pane.close();
+        match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+            Ok(status) => status.expect("the wait must pass"),
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                panic!("the shell must end after the hang up");
+            }
+        }
+    }
+
+    /// A pane shell starts with the default action of each signal and an
+    /// empty signal mask. The state of SIGHUP in the holder has no effect.
+    ///
+    /// The case ignores SIGHUP in this process and blocks it in this
+    /// thread. A job runner can do the same for a holder. Two guards put
+    /// both back at the end. The first shell traps HUP and writes a mark. The
+    /// close of its pane hangs up the pty. The shell then writes the mark
+    /// and exits with code 0 within the bound. The second shell is a perl
+    /// script. It prints the state of SIGHUP at its start: not ignored, and
+    /// not blocked.
+    ///
+    /// Falsification: drop the call of `reset_signals` in the hook of
+    /// `spawn_shell`. The first shell then cannot trap HUP and runs on, so
+    /// the wait for its end goes RED. The second shell prints the ignored
+    /// and blocked state.
+    #[tokio::test]
+    async fn pane_child_resets_its_signals() {
+        let _ignored = IgnoredHangup::set();
+        let _blocked = BlockedHangup::set();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let mark = dir.path().join("hup");
+        let trapping = script(
+            dir.path(),
+            "trap-shell",
+            &format!(
+                "#!/bin/sh\ntrap 'echo hup > \"{}\"; exit 0' HUP\n\
+                 echo ready-$((40+2))\nwhile :; do sleep 0.1; done\n",
+                mark.display()
+            ),
+        );
+        let pane = Pane::start(&trapping, dir.path(), 80, 24).expect("the pane must start");
+        read_until(&pane, "ready-42").await;
+        let status = close_and_reap(pane).await;
+        assert_eq!(
+            std::fs::read_to_string(&mark)
+                .expect("the shell must write its mark")
+                .trim(),
+            "hup",
+            "the shell got SIGHUP"
+        );
+        assert_eq!(status.code(), Some(0), "the trap ends the shell");
+
+        let reporting = script(
+            dir.path(),
+            "report-shell",
+            "#!/usr/bin/perl\nuse POSIX qw(sigprocmask SIG_BLOCK SIGHUP);\n\
+             my $mask = POSIX::SigSet->new;\n\
+             sigprocmask(SIG_BLOCK, POSIX::SigSet->new, $mask);\n\
+             my $ignored = (($SIG{HUP} // '') eq 'IGNORE') ? 1 : 0;\n\
+             my $blocked = $mask->ismember(SIGHUP) ? 1 : 0;\n\
+             $| = 1;\nprint \"hup-ignored=$ignored hup-blocked=$blocked end\\n\";\n\
+             sleep 30;\n",
+        );
+        let pane = Pane::start(&reporting, dir.path(), 80, 24).expect("the pane must start");
+        let seen = read_until(&pane, " end").await;
+        assert!(
+            seen.contains("hup-ignored=0 hup-blocked=0 end"),
+            "the shell starts with the default action and no mask: {seen}"
+        );
+        close_and_reap(pane).await;
+    }
+
+    /// The attach command of one interactive client of 80 by 24.
+    fn late_attach(queue: Arc<ClientQueue>) -> PaneCmd {
+        PaneCmd::Attach {
+            id: 1,
+            control: false,
+            size: Some((80, 24)),
+            queue,
+            attached: Box::new(SessionMsg::Attached {
+                session: "late".to_string(),
+                name: "late".to_string(),
+                pane: 1,
+                client: 1,
+            }),
+            ack: oneshot::channel().0,
+        }
+    }
+
+    /// A client whose attach waits when the shell ends gets the end of the
+    /// session.
+    ///
+    /// The shell exits before the task of the pane starts, and an attach
+    /// waits in the command channel. The task then sees both at once. In
+    /// every run the client gets `session_exit`, and its queue closes.
+    ///
+    /// Falsification: let the task end without the attach commands that
+    /// wait. A run where the end comes first then leaves the queue open,
+    /// and its wait goes RED.
+    #[tokio::test]
+    async fn late_attach_gets_the_end() {
+        for round in 0..20 {
+            let dir = tempfile::tempdir().expect("the directory must open");
+            let pane = Pane::start(Path::new("/usr/bin/true"), dir.path(), 80, 24)
+                .expect("the pane must start");
+            // The shell ends at once. The task sees its end at the start.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (handle, inbox) = channels();
+            let queue = ClientQueue::new();
+            handle
+                .commands
+                .send(late_attach(Arc::clone(&queue)))
+                .await
+                .expect("the attach must wait in the channel");
+            let facts = PaneFacts {
+                session: "late".to_string(),
+                pane: 1,
+                scrollback_lines: 100,
+            };
+            let task = tokio::spawn(run(pane, facts, inbox, || {}));
+            let mut kinds = Vec::new();
+            let closed = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(body) = queue.next().await {
+                    if let Ok(message) = session_msg::decode(&body) {
+                        kinds.push(message.kind());
+                    }
+                }
+            })
+            .await;
+            assert!(
+                closed.is_ok(),
+                "round {round}: the queue must close: {kinds:?}"
+            );
+            assert!(
+                kinds.contains(&"session_exit"),
+                "round {round}: the end of the session: {kinds:?}"
+            );
+            drop(handle);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the task must end")
+                .expect("the task must not panic");
+        }
+    }
+
+    /// A close that meets a shell that already ended answers with that
+    /// end at once.
+    ///
+    /// The shell exits with code 1 before the task of the pane starts. A
+    /// close waits in the command channel. The task sees both at once. It
+    /// takes the close first, or it ends the pane first and then serves the
+    /// close after the end. In every round the answer comes, and its watch
+    /// holds code 1 within one second. It never waits for a running shell.
+    ///
+    /// Falsification: let `serve_after_end` answer a close with a watch
+    /// of its own that gets no value. The rounds that end the pane first
+    /// then read no end, and the assertion goes RED.
+    #[tokio::test]
+    async fn close_after_the_shell_end() {
+        for round in 0..20 {
+            let dir = tempfile::tempdir().expect("the directory must open");
+            let pane = Pane::start(Path::new("/usr/bin/false"), dir.path(), 80, 24)
+                .expect("the pane must start");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (handle, inbox) = channels();
+            let (done, answer) = oneshot::channel();
+            handle
+                .commands
+                .send(PaneCmd::Close { done })
+                .await
+                .expect("the close must wait in the channel");
+            let facts = PaneFacts {
+                session: "ended".to_string(),
+                pane: 1,
+                scrollback_lines: 100,
+            };
+            let task = tokio::spawn(run(pane, facts, inbox, || {}));
+            let mut shell = tokio::time::timeout(Duration::from_secs(5), answer)
+                .await
+                .expect("the close must be answered")
+                .expect("the pane must answer the close");
+            let end = tokio::time::timeout(Duration::from_secs(1), shell.wait_for(Option::is_some))
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the end must be known at once"))
+                .map(|end| *end)
+                .unwrap_or(None);
+            assert_eq!(end, Some(ShellEnd::Code(1)), "round {round}");
+            drop(handle);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the task must end")
+                .expect("the task must not panic");
+        }
+    }
+
+    /// A failed registration of the pty starts no shell.
+    ///
+    /// The test hook fails the registration of the master end with the
+    /// reactor. The start then gives `pty_unavailable`, and the count of
+    /// started shells of this thread stays the same.
+    ///
+    /// Falsification: register the master end after the start of the
+    /// shell. The count then grows by one, and its assertion goes RED.
+    #[tokio::test]
+    async fn failed_registration_starts_no_shell() {
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let before = pty::tests::spawn_count();
+        pty::tests::inject_fault(pty::tests::Step::Register, libc::ENOSPC);
+        let started = Pane::start(Path::new("/bin/sh"), dir.path(), 80, 24);
+        assert!(
+            matches!(started, Err(StartError::PtyUnavailable(_))),
+            "the start must fail: {started:?}"
+        );
+        assert_eq!(pty::tests::spawn_count(), before, "no shell started");
+    }
+}

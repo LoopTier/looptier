@@ -14,7 +14,7 @@ use lptr_trust::store::{TrustStore, TrustVersion};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::process::{PROCESS_END_DEADLINE, ProcessRegistry};
+use crate::process::PROCESS_END_DEADLINE;
 use crate::{Daemon, ProbeFailure, SessionCmd, SessionTaskContext};
 
 /// Errors from local session admission. None of these values contains TLS or frame data.
@@ -247,29 +247,6 @@ pub(crate) async fn wait_for_cancel(mut signal: watch::Receiver<bool>) {
     }
 }
 
-/// End every process of one peer and wait for the ends.
-///
-/// The Session of the peer ends. Every command that the peer started
-/// ends with it. The call waits. The owner of each process then writes
-/// the last message of its command while the Session still stands. A
-/// peer without a process returns at once.
-pub(crate) async fn end_peer_processes(processes: &ProcessRegistry, peer: &DeviceId) {
-    if processes.end_for(peer) == 0 {
-        return;
-    }
-    // The first ask of this end recorded its deadline. A revoke that
-    // already waited therefore adds no second bound here.
-    let deadline = processes
-        .end_deadline_for(peer)
-        .unwrap_or_else(|| tokio::time::Instant::now() + PROCESS_END_DEADLINE);
-    if !processes.wait_gone_until(peer, deadline).await {
-        tracing::warn!(
-            peer = %peer.short(),
-            "a process of the peer stayed past the end bound"
-        );
-    }
-}
-
 /// Errors from linked peer removal and from grant revocation.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PeerRemovalError {
@@ -324,7 +301,11 @@ pub(crate) struct GrantRevoked {
     /// The number of Sessions with the peer that ended at the cancel of
     /// the revocation, inside its deadline.
     pub(crate) sessions_closed: usize,
-    /// The number of processes of the peer that ended.
+    /// The number of synchronous exec children of the peer that the
+    /// revocation ended.
+    ///
+    /// The count comes at the close of the flows of the peer; see
+    /// [`crate::Daemon::process_count`].
     pub(crate) processes_ended: usize,
 }
 
@@ -1217,6 +1198,10 @@ impl Daemon {
             if trust.remove(&captured.peer)?.is_none() {
                 return Ok(false);
             }
+            // The record is gone, and the trust lock still stands. Every
+            // terminal flow of the peer closes now. Its terminal sessions
+            // stay in the holder.
+            self.terminal.close_flows_of(&captured.peer);
             cancel_captured(&mut manager, &captured.peer, &connections);
             captured
         };
@@ -1237,11 +1222,16 @@ impl Daemon {
     /// lock captures every connection of the peer: each linked Session,
     /// each waiting candidate, and each link-only flow.
     ///
-    /// The process hook then ends the processes of the peer, still
-    /// under both locks. The call cancels every connection after that
-    /// ask. It waits for the ends of those processes first. The last
-    /// message of every command therefore reaches the Controller
-    /// before the Session closes.
+    /// The terminal flows of the peer close first, still under both
+    /// locks. These are every attachment and every streamed exec. The
+    /// terminal sessions stay. A streamed exec asks the holder for the
+    /// end of its child and carries that end to the Controller. The call
+    /// cancels every connection after that ask. It waits for the ends of
+    /// those flows first. The last message of every command therefore
+    /// reaches the Controller before the Session closes.
+    ///
+    /// Lock order: the link manager, the trust store, the terminal flow
+    /// table, then the registry mirror.
     ///
     /// The call waits for the ends of the connections together under
     /// one deadline. It counts a Session as closed only after its
@@ -1258,8 +1248,8 @@ impl Daemon {
         prefix: &str,
     ) -> Result<Option<GrantRevoked>, PeerRemovalError> {
         // One deadline covers the whole revoke. It covers the ends of
-        // the processes, the last message of each command, and the
-        // ends of the connections. A peer that holds its credit
+        // the streamed exec children, the last message of each command,
+        // and the ends of the connections. A peer that holds its credit
         // therefore never adds the bounds of two stages.
         let deadline = tokio::time::Instant::now() + PROCESS_END_DEADLINE;
         let (peer, name, connections, row, processes_ended) = {
@@ -1292,23 +1282,32 @@ impl Daemon {
             // Both locks still stand, and the grant is gone. A failed
             // removal above therefore cancels nothing.
             //
+            // Every terminal flow of the peer closes at once: each
+            // attachment, and each streamed exec in a terminal session.
+            // No later key of the peer reaches a pane. The terminal
+            // sessions and their asynchronous children stay. One take of
+            // the flow table reads the count from the mirror and closes
+            // the flows. The count thus holds each child that the close
+            // ends.
+            let processes_ended = self.terminal.close_flows_counting(&peer);
+
             // The link request of the peer goes now. A link flow that
             // reaches its commit with no wait writes no marker. The
-            // connections stay open until the processes of the peer
-            // end. The last message of every command then reaches the
+            // connections stay open until the flows of the peer end.
+            // The last message of every command then reaches the
             // Controller.
-            let processes_ended = self.end_processes_by(&peer, deadline);
             cancel_link_request(&mut manager, &peer);
             (peer, name, connections, row, processes_ended)
         };
 
         // The gate of every Session already refuses the peer, so the
-        // wait opens no new capability. A process that keeps every
-        // signal holds the revoke no longer than the bound.
-        if processes_ended > 0 && !self.processes.wait_gone_until(&peer, deadline).await {
+        // wait opens no new capability. A streamed exec of the peer
+        // carries the end of its child to the Controller before the
+        // Session closes.
+        if !self.terminal.wait_flows_closed(&peer, deadline).await {
             tracing::warn!(
                 peer = %peer.short(),
-                "a process of the peer stayed past the end bound of the revoke"
+                "a terminal flow of the peer stayed past the end bound of the revoke"
             );
         }
         cancel_connections(&connections);

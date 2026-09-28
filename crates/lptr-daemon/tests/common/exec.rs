@@ -1,16 +1,18 @@
 //! A Target that serves one exec, with a Controller that drives it.
 //!
 //! The Target is a real Service: it holds the trust store, the stream
-//! gate, the provider registry, and the process registry. The
-//! Controller end of the Session is a raw peer that the case drives
-//! frame by frame.
+//! gate, the provider registry, and the process registry. Its session
+//! holder runs in this process and serves the data directory of the
+//! Service. The Controller end of the Session is a raw peer that the
+//! case drives frame by frame, with the messages of the session
+//! protocol. Each command runs as an exec child without a session.
 
 #![allow(dead_code)]
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use lptr_cap_terminal::ExecMsg;
+use lptr_cap_terminal::session_msg::{self, FD_STDERR, SessionMsg};
 use lptr_daemon::{Daemon, StreamMsg, decode_stream_msg};
 use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
@@ -46,7 +48,7 @@ pub struct ExecFixture {
     /// Two commands of one Session interleave their messages on the
     /// wire. The reader of one stream therefore keeps the messages of
     /// the other stream.
-    pending: std::collections::HashMap<u32, std::collections::VecDeque<ExecMsg>>,
+    pending: std::collections::HashMap<u32, std::collections::VecDeque<SessionMsg>>,
     /// The streams that the Target closed.
     closed: std::collections::HashSet<u32>,
     /// Whether every read gives the credit of its message back.
@@ -59,8 +61,58 @@ pub struct ExecFixture {
     /// The value stands only for a Target that holds the flush of a
     /// key update.
     refreshed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The stop of the session holder of the Target.
+    holder_stop: Option<tokio::sync::oneshot::Sender<()>>,
     /// The data directory of the Service.
     _dir: tempfile::TempDir,
+}
+
+impl Drop for ExecFixture {
+    fn drop(&mut self) {
+        // The holder closes every pty and ends each child of a stream.
+        if let Some(stop) = self.holder_stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+/// Run the session holder of a data directory in this process.
+///
+/// The call returns once the socket of the holder exists. The holder
+/// serves until the answer drops or sends.
+pub async fn start_holder(data_dir: &std::path::Path) -> tokio::sync::oneshot::Sender<()> {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let holder_dir = data_dir.to_path_buf();
+    tokio::spawn(async move {
+        let _ = lptr_cap_terminal::holder::serve_until(&holder_dir, async {
+            let _ = stopped.await;
+        })
+        .await;
+    });
+    let socket = lptr_cap_terminal::holder::socket::socket_path(data_dir);
+    let deadline = std::time::Instant::now() + STEP;
+    while !socket.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the holder must bind its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop
+}
+
+/// The start message of one command without a session.
+///
+/// The relay of the Target sets the Controller field, so the message
+/// carries none.
+pub fn exec_start(words: Vec<String>, cwd: Option<String>) -> SessionMsg {
+    SessionMsg::ExecStart {
+        session: None,
+        run_async: false,
+        words,
+        cwd,
+        controller: None,
+    }
 }
 
 impl ExecFixture {
@@ -174,6 +226,7 @@ impl ExecFixture {
         let dir = tempfile::TempDir::new().expect("the data directory must exist");
         let daemon =
             Arc::new(Daemon::start(dir.path().to_path_buf()).expect("the service must start"));
+        let holder_stop = Some(start_holder(dir.path()).await);
         let peer = Party::new();
         seed_trust(
             daemon.trust_store(),
@@ -254,6 +307,7 @@ impl ExecFixture {
             closed: std::collections::HashSet::new(),
             auto_credit: true,
             refreshed,
+            holder_stop,
             _dir: dir,
         }
     }
@@ -315,9 +369,9 @@ impl ExecFixture {
         stream_id
     }
 
-    /// Send one exec message on a stream.
-    pub async fn send(&mut self, stream_id: u32, message: &ExecMsg) {
-        let body = lptr_cap_terminal::wire::encode(message).expect("the message must encode");
+    /// Send one message of the session protocol on a stream.
+    pub async fn send(&mut self, stream_id: u32, message: &SessionMsg) {
+        let body = session_msg::encode(message).expect("the message must encode");
         self.send_body(stream_id, &body).await;
     }
 
@@ -335,14 +389,8 @@ impl ExecFixture {
 
     /// Send one start message with one command text.
     pub async fn start_command(&mut self, stream_id: u32, command: &str) {
-        self.send(
-            stream_id,
-            &ExecMsg::Start {
-                words: vec![command.to_string()],
-                cwd: None,
-            },
-        )
-        .await;
+        self.send(stream_id, &exec_start(vec![command.to_string()], None))
+            .await;
     }
 
     /// Give credit back to the Target for one message.
@@ -394,7 +442,7 @@ impl ExecFixture {
     /// The call returns nothing when the Target closes the stream. It
     /// gives the credit of each message back, so a long output keeps
     /// flowing.
-    pub async fn next_message(&mut self, stream_id: u32) -> Option<ExecMsg> {
+    pub async fn next_message(&mut self, stream_id: u32) -> Option<SessionMsg> {
         loop {
             if let Some(message) = self
                 .pending
@@ -411,8 +459,7 @@ impl ExecFixture {
                     stream_id: id,
                     data,
                 } => {
-                    let message =
-                        lptr_cap_terminal::wire::decode(&data).expect("the message must decode");
+                    let message = session_msg::decode(&data).expect("the message must decode");
                     if self.auto_credit {
                         // The charge of one frame returns, so the two
                         // ends hold the same number.
@@ -434,7 +481,11 @@ impl ExecFixture {
     ///
     /// The call returns nothing at the bound and at the close of the
     /// stream. A case of the flow control reads the stall with it.
-    pub async fn try_next_message(&mut self, stream_id: u32, bound: Duration) -> Option<ExecMsg> {
+    pub async fn try_next_message(
+        &mut self,
+        stream_id: u32,
+        bound: Duration,
+    ) -> Option<SessionMsg> {
         loop {
             if let Some(message) = self
                 .pending
@@ -461,8 +512,7 @@ impl ExecFixture {
                     stream_id: id,
                     data,
                 }) => {
-                    let message =
-                        lptr_cap_terminal::wire::decode(&data).expect("the message must decode");
+                    let message = session_msg::decode(&data).expect("the message must decode");
                     if self.auto_credit {
                         self.grant_credit(id, lptr_secure::mux::data_charge(data.len()))
                             .await;
@@ -485,19 +535,19 @@ impl ExecFixture {
         let mut result = ExecResult::default();
         while let Some(message) = self.next_message(stream_id).await {
             match message {
-                ExecMsg::Started { id } => result.id = Some(id),
-                ExecMsg::Output { fd, data } => {
-                    if fd == lptr_cap_terminal::wire::FD_STDERR {
+                SessionMsg::ExecStarted { id, .. } => result.id = Some(id),
+                SessionMsg::ExecOutput { fd, data } => {
+                    if fd == FD_STDERR {
                         result.stderr.extend_from_slice(&data);
                     } else {
                         result.stdout.extend_from_slice(&data);
                     }
                 }
-                ExecMsg::Error { code } => {
+                SessionMsg::Error { code, .. } => {
                     result.error = Some(code);
                     break;
                 }
-                ExecMsg::Exit { code, signal } => {
+                SessionMsg::ExecExit { code, signal } => {
                     result.code = code;
                     result.signal = signal;
                     break;
@@ -530,6 +580,22 @@ impl ExecFixture {
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
     }
 
+    /// Stop the Service as `service run` does, and keep the holder.
+    ///
+    /// The Service blocks new admissions and drops every Session. The
+    /// relay of each stream then ends, and the holder ends each streamed
+    /// child by the group rule.
+    pub async fn stop_the_service(&self) {
+        self.daemon.signal_shutdown();
+        if let Ok(mut channels) = self.daemon.session_channels().lock() {
+            channels.clear();
+        }
+        if let Ok(mut sessions) = self.daemon.sessions().lock() {
+            *sessions =
+                lptr_secure::session::SessionTable::new(self.daemon.identity().device_id().clone());
+        }
+    }
+
     /// Wait until the Session of the Target is gone.
     pub async fn session_ended(&self) -> bool {
         let deadline = std::time::Instant::now() + STEP;
@@ -549,23 +615,25 @@ impl ExecFixture {
         false
     }
 
-    /// Wait until the registry of the Target holds no process.
+    /// Wait until the registry of the Target holds no row.
+    ///
+    /// The rows of the exec children come from the mirror of the holder.
     pub async fn registry_empty_within(&self, bound: Duration) -> bool {
         let deadline = std::time::Instant::now() + bound;
         while std::time::Instant::now() < deadline {
-            if self.daemon.processes().is_empty() {
+            if self.daemon.processes().row_count() == 0 {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        self.daemon.processes().is_empty()
+        self.daemon.processes().row_count() == 0
     }
 
-    /// Wait until the registry of the Target holds a number of entries.
+    /// Wait until the registry of the Target holds a number of rows.
     pub async fn wait_for_processes(&self, count: usize) -> bool {
         let deadline = std::time::Instant::now() + STEP;
         while std::time::Instant::now() < deadline {
-            if self.daemon.processes().len() == count {
+            if self.daemon.processes().row_count() == count {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

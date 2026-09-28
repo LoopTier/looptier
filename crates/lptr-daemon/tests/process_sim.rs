@@ -1,15 +1,18 @@
 //! Simulation tests of the stop of one process of the Service.
 //!
 //! The Target is a real Service with its process registry and its
-//! terminal capability. The Controller end is a raw peer that the case
-//! drives frame by frame. No real network takes part, and every
-//! command is a real child process of the test.
+//! terminal capability. Its session holder runs in this process, and
+//! each command is an exec child of that holder. The registry mirrors
+//! each child as a row of the holder. The Controller end is a raw peer
+//! that the case drives frame by frame. No real network takes part, and
+//! every command is a real child process of the test.
 
 mod common;
 
 use common::exec::{ExecFixture, STEP};
 use lptr_cap_terminal::spawn::{END_BOUND, group_lives};
-use lptr_daemon::ProcessEntry;
+use lptr_daemon::{HolderEntry, ProcessRow};
+use lptr_ipc::ProcessEnd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,41 +67,54 @@ async fn group_gone_within(pgid: i32, bound: Duration) -> bool {
     !group_lives(pgid)
 }
 
-/// Every running entry of the registry of the Target.
+/// Every exec child row of the registry of the Target.
 ///
-/// An entry stands before the spawn, and it carries its process group
-/// after it. The call waits until `count` entries carry one.
-async fn running_entries(fixture: &ExecFixture, count: usize) -> Vec<ProcessEntry> {
+/// The mirror of the holder gives one row per running child. The call
+/// waits until `count` such rows stand.
+async fn running_entries(fixture: &ExecFixture, count: usize) -> Vec<HolderEntry> {
     let deadline = Instant::now() + STEP;
     loop {
-        let entries = fixture.daemon.processes().list(None);
-        let running: Vec<ProcessEntry> = entries
+        let running: Vec<HolderEntry> = fixture
+            .daemon
+            .processes()
+            .rows(None)
             .into_iter()
-            .filter(|entry| entry.pgid.is_some())
+            .filter_map(|row| match row {
+                ProcessRow::Holder(entry) if entry.child => Some(entry),
+                _ => None,
+            })
             .collect();
         if running.len() == count {
             return running;
         }
         assert!(
             Instant::now() < deadline,
-            "the registry must hold {count} running entries"
+            "the registry must hold {count} running children"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
-/// The one running entry of the registry of the Target.
-async fn only_entry(fixture: &ExecFixture) -> ProcessEntry {
+/// The one running child row of the registry of the Target.
+async fn only_entry(fixture: &ExecFixture) -> HolderEntry {
     running_entries(fixture, 1)
         .await
         .into_iter()
         .next()
-        .expect("the registry must hold one running entry")
+        .expect("the registry must hold one running child")
 }
 
-/// The process group of one running entry.
-fn group_of(entry: &ProcessEntry) -> i32 {
-    entry.pgid.expect("the running entry must carry its group")
+/// The process group of one running child.
+///
+/// The shell of the child leads its group, so the group carries the
+/// number of the shell.
+fn group_of(entry: &HolderEntry) -> i32 {
+    i32::try_from(entry.pid).expect("the process number must fit")
+}
+
+/// Whether the registry still holds the row of one child.
+fn row_stands(fixture: &ExecFixture, id: &str) -> bool {
+    fixture.daemon.processes().mirror_get(id).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -112,10 +128,10 @@ fn group_of(entry: &ProcessEntry) -> i32 {
 /// first signal. The exec of the Controller reads the same number,
 /// and the process group of the command is gone.
 ///
-/// Falsification: drop the `self.finish(id)` call of
-/// `ProcessRegistry::stop` (`src/process/registry.rs`). The Target
-/// then signals nothing, the stop waits to its bound, and the case
-/// goes RED at the exit message.
+/// Falsification: let `Holder::stop_child` of the terminal crate
+/// (`src/holder/mod.rs`) answer the end without the ask. The Target
+/// then signals nothing, the stop waits to its bound, and the case goes
+/// RED at the answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_delivers_signal_to_controller_exec() {
     let mut fixture = ExecFixture::start().await;
@@ -143,12 +159,14 @@ async fn stop_delivers_signal_to_controller_exec() {
     let took = started.elapsed();
     // The read below runs after the answer of the stop. The entry is
     // therefore gone when the stop answers.
-    let entry_stands = fixture.daemon.processes().get(&entry.id).is_some();
+    let entry_stands = row_stands(&fixture, &entry.id);
     let result = fixture.read_exec(stream_id).await;
 
     assert_eq!(
         answer,
-        Ok(SIGTERM_NUMBER),
+        Ok(ProcessEnd::Signal {
+            number: SIGTERM_NUMBER
+        }),
         "the stop answers the signal that ended the process"
     );
     assert!(
@@ -181,13 +199,9 @@ async fn stop_delivers_signal_to_controller_exec() {
 /// a command line takes no part in it. The answer of the stop
 /// therefore stands against the end bound itself, with no margin.
 ///
-/// Falsification: pass `Some(15)` to `remove_ended` in
-/// `RegistryPort::remove` (`src/process/terminal.rs`). The stop then
-/// answers the first signal and the case goes RED.
-///
-/// Second falsification: wait one more second before the answer of
-/// `ProcessRegistry::stop` (`src/process/registry.rs`). The bound
-/// assertion then goes RED.
+/// Falsification: let `EndState::kill` of the terminal crate
+/// (`src/spawn.rs`) and the last SIGKILL of its job send nothing. The
+/// group then keeps the first signal, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_trapped_process_sigkill_after_five_seconds() {
     let mut fixture = ExecFixture::start().await;
@@ -214,12 +228,14 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
     let took = started.elapsed();
     // The read below runs after the answer of the stop. The entry is
     // therefore gone when the stop answers.
-    let entry_stands = fixture.daemon.processes().get(&entry.id).is_some();
+    let entry_stands = row_stands(&fixture, &entry.id);
     let result = fixture.read_exec(stream_id).await;
 
     assert_eq!(
         answer,
-        Ok(SIGKILL_NUMBER),
+        Ok(ProcessEnd::Signal {
+            number: SIGKILL_NUMBER
+        }),
         "the stop answers the second signal"
     );
     assert!(
@@ -254,11 +270,12 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
 ///
 /// The list of this Point holds that entry while the group lives.
 /// The stop of the entry answers after the second signal ended the
-/// group. The Controller reads the code of the shell.
+/// group. The stop and the Controller both read the own code of the
+/// shell: no signal ended the shell.
 ///
-/// Falsification: answer `Err(ProcessNotFound)` for an end without a
-/// signal in `ProcessRegistry::stop` (`src/process/registry.rs`). The
-/// answer of the stop then goes RED.
+/// Falsification: map every code of a child to the signal 15 in
+/// `child_process_end` (`src/process/terminal.rs`). The answer of the
+/// stop then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_ends_the_group_of_an_ended_shell() {
     let mut fixture = ExecFixture::start().await;
@@ -276,7 +293,7 @@ async fn stop_ends_the_group_of_an_ended_shell() {
     tokio::time::sleep(SHELL_EXIT_WAIT).await;
     assert!(group_lives(group), "a member of the group runs");
     assert!(
-        fixture.daemon.processes().get(&entry.id).is_some(),
+        row_stands(&fixture, &entry.id),
         "the entry stands while the group holds the output"
     );
     // The list of the Point reads this table. The row of the command
@@ -285,9 +302,9 @@ async fn stop_ends_the_group_of_an_ended_shell() {
         fixture
             .daemon
             .processes()
-            .list(None)
+            .rows(None)
             .iter()
-            .any(|listed| listed.id == entry.id),
+            .any(|listed| listed.id() == entry.id),
         "the list holds the entry while the group lives"
     );
 
@@ -303,13 +320,13 @@ async fn stop_ends_the_group_of_an_ended_shell() {
     let took = started.elapsed();
     // The read below runs after the answer of the stop. The entry is
     // therefore gone when the stop answers.
-    let entry_stands = fixture.daemon.processes().get(&entry.id).is_some();
+    let entry_stands = row_stands(&fixture, &entry.id);
     let result = fixture.read_exec(stream_id).await;
 
     assert_eq!(
         answer,
-        Ok(SIGTERM_NUMBER),
-        "the shell ended with its own code, so the stop names the first signal"
+        Ok(ProcessEnd::Exited { code: 0 }),
+        "the shell ended with its own code, so the stop names that code"
     );
     assert!(
         took < END_BOUND,
@@ -333,9 +350,9 @@ async fn stop_ends_the_group_of_an_ended_shell() {
 /// answers the error, sends no signal, and leaves the entry in the
 /// registry.
 ///
-/// Falsification: answer `Ok(15)` for a missing entry in
-/// `ProcessRegistry::stop` (`src/process/registry.rs`). The first
-/// assertion then goes RED.
+/// Falsification: answer the signal 15 for a `process_not_found` of the
+/// holder in the child stop of `TerminalService`
+/// (`src/process/terminal.rs`). The first assertion then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_unknown_id_not_found() {
     let mut fixture = ExecFixture::start().await;
@@ -353,11 +370,11 @@ async fn stop_unknown_id_not_found() {
 
     // The running command keeps its entry and its process group.
     assert!(
-        fixture.daemon.processes().get(&entry.id).is_some(),
+        row_stands(&fixture, &entry.id),
         "the running entry must stand"
     );
     assert_eq!(
-        fixture.daemon.processes().len(),
+        fixture.daemon.processes().row_count(),
         1,
         "the registry holds the one entry"
     );
@@ -375,16 +392,17 @@ async fn stop_unknown_id_not_found() {
     );
 }
 
-/// The stop of the Service ends every entry of the registry.
+/// The stop of the Service ends every streamed child of the registry.
 ///
 /// Two commands of one Controller run, and one of them keeps the first
-/// signal. The stop of the Service ends both groups inside its bound,
-/// and the registry is empty after it.
+/// signal. The Service stops as `service run` does: it drops every
+/// Session. Each relay then ends, and the holder ends the group of each
+/// streamed child by the group rule. Both groups end inside the end
+/// bound, and the registry holds no row after it.
 ///
-/// Falsification: return zero before the wait in
-/// `Daemon::end_all_processes` (`src/lib.rs`). The call then answers
-/// before the ends and the case goes RED at the group of the trapped
-/// command.
+/// Falsification: let `watch_controller` of the holder job
+/// (`lptr-cap-terminal/src/holder/job.rs`) keep the child at the end of
+/// its connection. The groups then run on, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn service_stop_ends_every_entry() {
     let mut fixture = ExecFixture::start().await;
@@ -408,23 +426,15 @@ async fn service_stop_ends_every_entry() {
         .collect();
     assert_eq!(groups.len(), 2, "the registry holds two entries");
 
-    let started = Instant::now();
-    let asked = fixture.daemon.end_all_processes().await;
-    let took = started.elapsed();
-
-    assert_eq!(asked, 2, "the stop asks every process to end");
-    assert!(
-        took < END_BOUND,
-        "the stop of the Service ends inside its bound: {took:?}"
-    );
-    assert!(
-        fixture.daemon.processes().is_empty(),
-        "the registry must hold no entry"
-    );
+    fixture.stop_the_service().await;
     for group in groups {
         assert!(
-            group_gone_within(group, GROUP_REAP).await,
+            group_gone_within(group, END_BOUND + GROUP_REAP).await,
             "no process of the group survives the stop of the Service"
         );
     }
+    assert!(
+        fixture.registry_empty_within(GROUP_REAP).await,
+        "the registry must hold no row"
+    );
 }

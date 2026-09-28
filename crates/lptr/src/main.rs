@@ -65,16 +65,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run one command on a Point.
+    /// Run commands and terminal sessions on a Point.
     ///
-    /// The group is internal: it serves the acceptance of this
-    /// iteration and the test suites. The help output hides it, and no
-    /// graphical app shows it.
-    #[command(hide = true)]
+    /// Example: `lptr terminal exec <point> -- uname -a`.
     Terminal {
         #[command(subcommand)]
         action: TerminalAction,
     },
+    /// Run the session holder of this Point.
+    ///
+    /// The Service starts the holder at the first request that needs
+    /// one. The holder keeps the terminal sessions alive across a restart
+    /// of the Service. The help output hides the command.
+    #[command(hide = true)]
+    Holder,
     /// Removed. Use `control` instead.
     ///
     /// The group stays parseable so an old script gets the hint and not
@@ -168,15 +172,122 @@ impl ProcessKindArg {
 #[derive(Subcommand)]
 enum TerminalAction {
     /// Run one command on a Point and print its output.
+    ///
+    /// Example: `lptr terminal exec <point> --session build -- make test`.
     Exec {
         /// The Point (prefix or full Device ID).
         point: String,
+        /// Run the command in this terminal session, in the directory of
+        /// its shell. For a session ID, write `$` and the ID in shell
+        /// quotes, such as '$3fa9c01b'.
+        #[arg(long, value_parser = commands::terminal::parse_session_selector)]
+        session: Option<String>,
+        /// Return at once and print the handle of the command. Read its
+        /// result later with `terminal result`. Needs `--session`.
+        #[arg(long = "async", requires = "session")]
+        run_async: bool,
         /// The working directory on the Point.
         #[arg(long)]
         cwd: Option<String>,
+        /// Print one JSON line per event.
+        #[arg(long)]
+        json: bool,
         /// The command, after the `--` separator.
         #[arg(last = true, allow_hyphen_values = true, num_args = 0..)]
         words: Vec<String>,
+    },
+    /// Read the result of an asynchronous command once.
+    ///
+    /// The command waits until the command on the Point ends. It prints
+    /// the output and exits with the code of that command.
+    ///
+    /// Example: `lptr terminal result <point> build:1`.
+    Result {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The handle that `terminal exec --async` printed, such as
+        /// `build:1`.
+        #[arg(value_parser = commands::terminal::parse_handle)]
+        handle: String,
+        /// Print one JSON line per event.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a terminal session on a Point.
+    ///
+    /// Example: `lptr terminal new <point> -d --name build`.
+    New {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The session name: 1 to 64 characters, no `:`, no `.`, no
+        /// control character, and no leading `-` or `$`.
+        #[arg(long, value_parser = commands::terminal::parse_session_name)]
+        name: Option<String>,
+        /// The start directory on the Point.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// The shell on the Point.
+        #[arg(long)]
+        shell: Option<String>,
+        /// Create the session and return at once, without an attach.
+        #[arg(short = 'd', long = "detached")]
+        detached: bool,
+    },
+    /// Attach to a terminal session on a Point.
+    ///
+    /// Example: `lptr terminal attach <point> build`.
+    Attach {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The session name. For a session ID, write `$` and the ID in shell
+        /// quotes, such as '$3fa9c01b'.
+        session: String,
+        /// The detach key sequence in the docker format, or `none`.
+        #[arg(long, value_parser = commands::terminal::parse_detach_keys)]
+        detach_keys: Option<String>,
+        /// Read the session as data: one JSON line per event, and no keys.
+        ///
+        /// The flag serves programs. The help output hides it. A control
+        /// client has no detach key: the end of its input detaches.
+        #[arg(long, hide = true, conflicts_with = "detach_keys")]
+        control: bool,
+    },
+    /// List the terminal sessions of a Point.
+    ///
+    /// Example: `lptr terminal list <point> --json`.
+    List {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one terminal session of a Point with its attached clients.
+    ///
+    /// Example: `lptr terminal show <point> build --json`.
+    Show {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The session name. For a session ID, write `$` and the ID in shell
+        /// quotes, such as '$3fa9c01b'.
+        session: String,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop one terminal session of a Point.
+    ///
+    /// The Point closes the terminal of the session, and its shell gets
+    /// SIGHUP. The command reports how the shell ended, or that it still
+    /// runs.
+    ///
+    /// Example: `lptr terminal stop <point> build`.
+    Stop {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The session name. For a session ID, write `$` and the ID in shell
+        /// quotes, such as '$3fa9c01b'.
+        session: String,
     },
 }
 
@@ -427,15 +538,152 @@ fn main() {
             NetworkAction::Add { kind } => cmd_network_add(&cat, &data_dir, kind),
         },
         Command::Terminal { action } => match action {
-            TerminalAction::Exec { point, cwd, words } => {
+            TerminalAction::Exec {
+                point,
+                session,
+                run_async,
+                cwd,
+                json,
+                words,
+            } => {
                 // A command without a word is a usage error. The Point
                 // reads no request at all.
                 if words.is_empty() {
                     eprintln!("{}: {}", cat.error_prefix(), cat.error_exec_no_words());
                     process::exit(lptr_ipc::EXIT_CODE_USAGE);
                 }
-                let code = cmd_terminal_exec(&cat, &data_dir, point, cwd, words);
-                process::exit(code);
+                let args = commands::terminal::ExecArgs {
+                    point,
+                    session,
+                    run_async,
+                    cwd,
+                    json,
+                    words,
+                };
+                process::exit(cmd_terminal_exec(&cat, &data_dir, args));
+            }
+            TerminalAction::Result {
+                point,
+                handle,
+                json,
+            } => {
+                process::exit(cmd_terminal_result(&cat, &data_dir, point, handle, json));
+            }
+            TerminalAction::New {
+                point,
+                name,
+                cwd,
+                shell,
+                detached: false,
+            } => {
+                let target = lptr::attach::Target::New { name, cwd, shell };
+                process::exit(cmd_terminal_attach(&cat, &data_dir, point, target, None));
+            }
+            TerminalAction::Attach {
+                point,
+                session,
+                control: true,
+                ..
+            } => {
+                process::exit(cmd_terminal_control(&cat, &data_dir, point, session));
+            }
+            TerminalAction::Attach {
+                point,
+                session,
+                detach_keys,
+                control: false,
+            } => {
+                let target = lptr::attach::Target::Existing { session };
+                process::exit(cmd_terminal_attach(
+                    &cat,
+                    &data_dir,
+                    point,
+                    target,
+                    detach_keys,
+                ));
+            }
+            TerminalAction::New {
+                point,
+                name,
+                cwd,
+                shell,
+                detached: true,
+            } => {
+                let params = encode_body(&TerminalNewParams {
+                    point,
+                    name,
+                    cwd,
+                    shell,
+                    cols: commands::terminal::DEFAULT_COLS,
+                    rows: commands::terminal::DEFAULT_ROWS,
+                    attach: false,
+                })
+                .ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_TERMINAL_NEW,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: TerminalNewResult = decode_body(body)?;
+                        commands::terminal::print_started(&result);
+                        Ok(())
+                    },
+                )
+            }
+            TerminalAction::List { point, json } => {
+                let params = encode_body(&PointParams { point }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_TERMINAL_LIST,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: TerminalListResult = decode_body(body)?;
+                        if json {
+                            commands::terminal::print_session_list_json(&result);
+                        } else {
+                            commands::terminal::print_session_list(&cat, &result);
+                        }
+                        Ok(())
+                    },
+                )
+            }
+            TerminalAction::Show {
+                point,
+                session,
+                json,
+            } => {
+                let params = encode_body(&TerminalSessionParams { point, session }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_TERMINAL_SHOW,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: TerminalShowResult = decode_body(body)?;
+                        if json {
+                            commands::terminal::print_session_show_json(&result);
+                        } else {
+                            commands::terminal::print_session_show(&cat, &result);
+                        }
+                        Ok(())
+                    },
+                )
+            }
+            TerminalAction::Stop { point, session } => {
+                let params = encode_body(&TerminalSessionParams { point, session }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_TERMINAL_STOP,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: TerminalStopResult = decode_body(body)?;
+                        commands::terminal::print_session_stopped(&cat, &result);
+                        Ok(())
+                    },
+                )
             }
         },
         Command::Process { action } => match action {
@@ -493,6 +741,7 @@ fn main() {
                 )
             }
         },
+        Command::Holder => cmd_holder(&cat, &data_dir),
         Command::Status { json } => cmd_status(&cat, &data_dir, json),
         Command::Point { action } => match action {
             PointAction::SelfCmd => cmd_ipc_simple(&cat, &data_dir, CMD_SELF, |body| {
@@ -762,12 +1011,31 @@ fn cmd_ipc_with_params(
 ///
 /// The exit code is the code of the command. A signal gives 128 plus
 /// its number. A failure of this command line gives its own code.
-fn cmd_terminal_exec(
+fn cmd_terminal_exec(cat: &Catalog, data_dir: &Path, args: commands::terminal::ExecArgs) -> i32 {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Io(error))
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    runtime.block_on(commands::terminal::run_exec(cat, data_dir, args))
+}
+
+/// Read the result of one handle and return the exit code of the CLI.
+///
+/// The exit code is the code of the command. A signal gives 128 plus
+/// its number, and Ctrl-C gives 130.
+fn cmd_terminal_result(
     cat: &Catalog,
     data_dir: &Path,
     point: String,
-    cwd: Option<String>,
-    words: Vec<String>,
+    handle: String,
+    json: bool,
 ) -> i32 {
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -780,9 +1048,47 @@ fn cmd_terminal_exec(
             return lptr_ipc::EXIT_CODE_ERROR;
         }
     };
-    runtime.block_on(commands::terminal::run_exec(
-        cat, data_dir, point, cwd, words,
+    runtime.block_on(commands::terminal::run_result(
+        cat, data_dir, point, handle, json,
     ))
+}
+
+/// `terminal new` without `-d`, and `terminal attach`: run one attach.
+fn cmd_terminal_attach(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: String,
+    target: lptr::attach::Target,
+    detach_keys: Option<String>,
+) -> i32 {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Io(error))
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    runtime.block_on(lptr::attach::run(cat, data_dir, point, target, detach_keys))
+}
+
+/// `terminal attach --control`: run one control client.
+fn cmd_terminal_control(cat: &Catalog, data_dir: &Path, point: String, session: String) -> i32 {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Io(error))
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    runtime.block_on(lptr::attach::control::run(cat, data_dir, point, session))
 }
 
 /// Resolve the data directory.
@@ -897,6 +1203,21 @@ fn cmd_service_status(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 
     if exit_code != 0 {
         process::exit(exit_code);
+    }
+    Ok(())
+}
+
+/// `lptr holder`: run the session holder of the data directory.
+///
+/// The holder takes the data directory of `service run`. A second holder
+/// of the same directory loses the lock and exits with code 0. The
+/// Service starts the holder with the standard streams on the null
+/// device. An error line therefore reaches a person only on a manual
+/// start.
+fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
+    if let Err(error) = lptr_cap_terminal::holder::run(data_dir) {
+        eprintln!("{}: {error}", cat.error_prefix());
+        process::exit(EXIT_CODE_ERROR);
     }
     Ok(())
 }
@@ -1121,16 +1442,11 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             }
         }
 
-        // Shutdown order per spec: end every process, close sessions,
-        // drop discovery registration, remove socket, exit 0. The
-        // close of the overlay stacks runs beside the discovery
-        // teardown.
-
-        // 0. End every process that the service started. Nothing that
-        //    the service started survives it. The call waits for the
-        //    ends, so each command carries its last message out while
-        //    its session still stands.
-        daemon.end_all_processes().await;
+        // Shutdown order per spec: close sessions, drop discovery
+        // registration, remove socket, exit 0. The close of the overlay
+        // stacks runs beside the discovery teardown. The Service ends no
+        // process of the session holder. The close of a session ends the
+        // relay of each streamed exec, and the holder then ends its child.
 
         // Block pending admissions before removing active session metadata.
         daemon.signal_shutdown();

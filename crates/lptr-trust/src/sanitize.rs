@@ -68,16 +68,23 @@ pub fn visible(text: &str) -> String {
 fn render(text: &str, line_break: &str) -> String {
     let mut form = String::with_capacity(text.len());
     for character in text.chars() {
-        match character {
-            '\n' => form.push_str(line_break),
-            '\t' => form.push_str("\\t"),
-            '\r' => form.push_str("\\r"),
-            '\\' => form.push_str("\\\\"),
-            other if is_hidden(other) => form.push_str(&escape_of(other)),
-            other => form.push(other),
-        }
+        push_form(&mut form, character, line_break);
     }
     form
+}
+
+/// Add the visible form of one character to a form.
+///
+/// The rule is the rule of [`render`], for one character.
+fn push_form(form: &mut String, character: char, line_break: &str) {
+    match character {
+        '\n' => form.push_str(line_break),
+        '\t' => form.push_str("\\t"),
+        '\r' => form.push_str("\\r"),
+        '\\' => form.push_str("\\\\"),
+        other if is_hidden(other) => form.push_str(&escape_of(other)),
+        other => form.push(other),
+    }
 }
 
 /// Whether a terminal must never receive one character.
@@ -112,27 +119,38 @@ fn escape_of(character: char) -> String {
 }
 
 /// The mark at the end of a text that a line cut.
-pub const LOG_CUT_MARK: char = '…';
+const LOG_CUT_MARK: char = '…';
 
 /// Return the visible form of a text for one line of a log.
 ///
 /// The Service writes an operator line with a text that a peer chose.
 /// Such a text is the purpose of a stream or the first word of a
 /// command. The form holds no character that a terminal runs, and it
-/// keeps one line. It ends after `characters` characters with
-/// [`LOG_CUT_MARK`].
+/// keeps one line. It ends after `characters` characters with the cut
+/// mark `…`.
+///
+/// The call builds the form one character of the text at a time. It
+/// stops at the bound, so a long text of a peer costs no more work
+/// than a short one.
 ///
 /// The bound counts characters, not the columns of a terminal. A log
 /// line needs no table, and this crate then needs no width crate.
 pub fn visible_for_log(text: &str, characters: usize) -> String {
-    let form = visible_one_line(text);
-    let mut kept = String::with_capacity(form.len());
-    for (count, character) in form.chars().enumerate() {
-        if count == characters {
-            kept.push(LOG_CUT_MARK);
-            break;
+    let mut kept = String::new();
+    let mut count = 0usize;
+    // The form of one character of the text: at most one escape.
+    let mut piece = String::new();
+    for character in text.chars() {
+        piece.clear();
+        push_form(&mut piece, character, " ");
+        for shown in piece.chars() {
+            if count == characters {
+                kept.push(LOG_CUT_MARK);
+                return kept;
+            }
+            kept.push(shown);
+            count += 1;
         }
-        kept.push(character);
     }
     kept
 }
@@ -176,8 +194,7 @@ const HIDDEN_RANGES: &[(char, char)] = &[
     ('\u{17B4}', '\u{17B5}'),    // Khmer inherent vowels
     ('\u{180B}', '\u{180F}'),    // Mongolian selectors and vowel separator
     ('\u{200B}', '\u{200F}'),    // zero-width and directional marks
-    ('\u{2028}', '\u{2029}'),    // line and paragraph separators
-    ('\u{202A}', '\u{202E}'),    // bidirectional embedding and override
+    ('\u{2028}', '\u{202E}'),    // line separators, bidirectional embedding and override
     ('\u{2060}', '\u{206F}'),    // word joiner, invisible operators, isolates
     ('\u{3164}', '\u{3164}'),    // Hangul filler
     ('\u{E000}', '\u{F8FF}'),    // private use area
@@ -309,18 +326,73 @@ mod tests {
         assert_eq!(result.chars().count(), MAX_NAME_CODEPOINTS);
     }
 
+    /// The log form is the whole visible form, cut at its bound.
+    ///
+    /// The texts of this case hold escapes of each kind, a line break,
+    /// a backslash, and wide characters. The bound falls before, inside,
+    /// and after an escape. Each bound gives the bytes of the whole form
+    /// cut there. The cut mark follows only when the form goes on. A
+    /// purpose of 64 KiB of control bytes from a peer gives the same
+    /// short form.
+    ///
+    /// Falsification: let `visible_for_log` check the bound only between
+    /// two characters of the text. The escape at the bound then stays
+    /// whole, and the assertion goes RED.
+    #[test]
+    fn the_log_form_is_the_whole_form_cut_at_its_bound() {
+        fn whole_form_cut(text: &str, characters: usize) -> String {
+            let form = visible_one_line(text);
+            let mut kept: String = form.chars().take(characters).collect();
+            if form.chars().count() > characters {
+                kept.push(LOG_CUT_MARK);
+            }
+            kept
+        }
+        let texts = [
+            "",
+            "terminal",
+            "li\u{1b}[31mnk\n\u{202e}aaa",
+            "a\\b\tc\rd",
+            "中文\u{7}é",
+            "\u{e0001}\u{10ffff}x",
+        ];
+        for text in texts {
+            for characters in 0..40 {
+                assert_eq!(
+                    visible_for_log(text, characters),
+                    whole_form_cut(text, characters),
+                    "the form of {text:?} at {characters} characters"
+                );
+            }
+        }
+        assert_eq!(visible_for_log("ab\u{1b}c", 3), "ab\\…");
+        let hostile = "\u{1b}".repeat(65_536);
+        assert_eq!(visible_for_log(&hostile, 8), "\\x1b\\x1b…");
+    }
+
     /// The table of the hidden characters stands in order.
     ///
     /// A lookup reads the table as a list of closed ranges. Each range
     /// must start after the end of the range before it. Two ranges
-    /// that touch would say one thing twice.
+    /// that overlap would say one thing twice. Two ranges that touch
+    /// are one range, so the table holds a gap between any two.
+    ///
+    /// Falsification: split the range of the line separators in
+    /// `HIDDEN_RANGES` before U+202A. The two parts touch, and the gap
+    /// assertion goes RED.
     #[test]
     fn the_table_of_hidden_ranges_stands_in_order() {
+        for &(start, end) in HIDDEN_RANGES {
+            assert!(start <= end, "the range {start:?} to {end:?} is empty");
+        }
         for neighbours in HIDDEN_RANGES.windows(2) {
             let (_, last) = neighbours[0];
-            let (next, end) = neighbours[1];
+            let (next, _) = neighbours[1];
             assert!(last < next, "the range after {last:?} starts at {next:?}");
-            assert!(next <= end, "the range {next:?} to {end:?} is empty");
+            assert!(
+                u32::from(next) - u32::from(last) > 1,
+                "the range that ends at {last:?} touches the range at {next:?}"
+            );
         }
     }
 

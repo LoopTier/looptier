@@ -1,0 +1,782 @@
+//! The session table of the holder.
+//!
+//! The table holds every terminal session of the holder, keyed by its
+//! ID. It hands out the IDs, the default names, and the pane IDs. An ID
+//! is 8 hex characters and unique while the holder runs. A pane ID is a
+//! number that the holder never gives twice. A name without a request
+//! is the first free number from 0, as tmux does.
+//!
+//! The table also holds the ephemeral terminal sessions. Each one is the
+//! session of one exec child that names no session. It has no name and
+//! no pane, and no selector reaches it. The list and the watch feed never
+//! show it; the feed shows its child alone. It leaves the table with the
+//! end of its child.
+//!
+//! The handle numbers of the asynchronous children count per session
+//! name. A number never comes twice for one name while the holder runs,
+//! also after the session of that name ended. A handle of an ended
+//! session thus never reaches a later session of the same name. The table
+//! keeps the counters of at most [`HANDLE_NAME_LIMIT`] names. At that
+//! bound an asynchronous child of a new name does not start. Every
+//! counter stays.
+//!
+//! The table also holds the watchers of the registry mirror. Each change
+//! of the table reaches every watcher under the lock of the table. The
+//! events of a watcher thus keep the order of the changes, and a new
+//! watcher gets the list and then every later change.
+//!
+//! Each exec child that ends leaves an end record: its summary with its
+//! end. The record stays until the Service confirms the end line of the
+//! child. The list of a new watcher holds every running child and every
+//! end record, so no end is lost while no feed runs. A child whose
+//! session ended runs on until the group rule ends it, and it stays in the
+//! list in that time. At [`END_RECORD_LIMIT`] records the holder refuses a
+//! new exec child. It never drops a record.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+
+use crate::holder::job::{EndCell, ResultCell, StopSignal};
+use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
+use crate::session_msg::{
+    self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, ID_SELECTOR_PREFIX, SessionMsg,
+    SessionMsgError, SessionSummary, split_handle, split_watch_list,
+};
+
+/// The number of events that may wait for one watcher.
+///
+/// The Service reads its feed at once. An event comes only at the start or
+/// the end of a session. A watcher that falls this far behind loses its feed:
+/// the holder closes it after the events that wait. The Service then connects
+/// again and reads the whole list.
+pub(crate) const WATCH_BACKLOG: usize = 1024;
+
+/// The most end records that the holder keeps without a confirmation.
+///
+/// A Service with a live feed confirms each record at once. A feed that
+/// stays down lets the records grow. At this count the holder refuses a
+/// new exec child with `resource_exhausted`, and it drops no record. A
+/// child that runs at that time still leaves its record at its end.
+pub const END_RECORD_LIMIT: usize = 1024;
+
+/// The most session names whose handle counter the holder keeps.
+///
+/// A handle number never comes twice for a name while the holder runs. The
+/// table thus keeps the counter of a name after its session ended. A
+/// Controller that starts asynchronous children in many new names would
+/// grow the table without a bound. At this count a new name gets no
+/// counter, and its asynchronous start gets `resource_exhausted`. Every
+/// counter of the table stays.
+///
+/// One entry holds a name of at most
+/// [`MAX_NAME_BYTES`](crate::session_msg::MAX_NAME_BYTES) (256) bytes, the
+/// string header, and the counter: about 300 bytes. A full table thus
+/// holds about 3 MB. A person uses far fewer names in the life of one
+/// holder.
+pub const HANDLE_NAME_LIMIT: usize = 10_000;
+
+/// The number of random draws for one free session ID.
+const ID_ATTEMPTS: usize = 16;
+
+/// The length of a session ID in hex characters.
+pub const SESSION_ID_LEN: usize = 8;
+
+/// One terminal session of the table.
+#[derive(Debug)]
+pub(crate) struct SessionEntry {
+    /// The fields that a list answer shows.
+    pub summary: SessionSummary,
+    /// The pane ID.
+    pub pane_id: u32,
+    /// The channels of the pane task.
+    pub pane: PaneHandle,
+    /// The attached clients, in the order of their attach.
+    pub clients: Vec<ClientInfo>,
+    /// The exec children, keyed by child ID.
+    pub children: BTreeMap<String, ChildEntry>,
+}
+
+/// One exec child of a session.
+///
+/// A synchronous child leaves at its end. An asynchronous child stays
+/// with its end and its result. It leaves when one read takes the result,
+/// or when the session ends.
+#[derive(Debug)]
+pub(crate) struct ChildEntry {
+    /// The fields that a show answer and the watch feed carry.
+    pub summary: ChildSummary,
+    /// The ask for the end of the child.
+    pub stop: StopSignal,
+    /// The result of an asynchronous child.
+    pub result: Option<Arc<ResultCell>>,
+    /// The end of the child, for a `child_stop`.
+    pub ended: EndCell,
+}
+
+impl SessionEntry {
+    /// Count one attached client.
+    ///
+    /// The `attached` field of the summary follows the list of clients.
+    pub fn join(&mut self, client: ClientInfo) {
+        self.clients.push(client);
+        self.summary.attached = count_of(self.clients.len());
+    }
+
+    /// Remove one attached client by its client ID.
+    pub fn leave(&mut self, client: u32) {
+        self.clients.retain(|info| info.client != client);
+        self.summary.attached = count_of(self.clients.len());
+    }
+}
+
+/// Narrow a number of clients to the width of the protocol.
+fn count_of(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+/// One watcher of the registry mirror.
+#[derive(Debug)]
+struct Watcher {
+    /// The watcher ID.
+    id: u64,
+    /// The events that wait for the writer of the watcher.
+    queue: Arc<ClientQueue>,
+}
+
+/// The terminal sessions of one holder.
+#[derive(Debug, Default)]
+pub(crate) struct SessionTable {
+    /// The sessions, keyed by ID.
+    sessions: BTreeMap<String, SessionEntry>,
+    /// The ephemeral sessions, keyed by session ID. Each one holds its
+    /// one child.
+    ephemeral: BTreeMap<String, ChildEntry>,
+    /// The running exec children whose session ended, keyed by child ID.
+    /// The group rule ends each one, and it then leaves its end record.
+    orphans: BTreeMap<String, ChildEntry>,
+    /// The end records that the Service has not confirmed, in the order
+    /// of the ends. Each one is the summary of a child with its end.
+    ended: Vec<ChildSummary>,
+    /// The last handle number of each session name. The map keeps a name
+    /// after its session ended, so no number comes twice for a name. It
+    /// holds at most [`HANDLE_NAME_LIMIT`] names.
+    handles: HashMap<String, u64>,
+    /// The last pane ID that the table gave.
+    last_pane: u32,
+    /// The watchers of the registry mirror.
+    watchers: Vec<Watcher>,
+    /// The last watcher ID that the table gave.
+    last_watcher: u64,
+}
+
+impl SessionTable {
+    /// Build an empty table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The number of sessions.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Pick the name of a new session.
+    ///
+    /// A requested name must be free, else the answer is the code
+    /// `name_in_use`. Without a request the name is the first free number
+    /// from 0. The caller checked the name rules before.
+    pub fn pick_name(&self, requested: Option<&str>) -> Result<String, &'static str> {
+        match requested {
+            Some(name) if self.name_in_use(name) => Err(ERR_NAME_IN_USE),
+            Some(name) => Ok(name.to_string()),
+            None => Ok((0u64..)
+                .map(|number| number.to_string())
+                .find(|name| !self.name_in_use(name))
+                .unwrap_or_default()),
+        }
+    }
+
+    /// Report whether a session holds a name.
+    fn name_in_use(&self, name: &str) -> bool {
+        self.sessions
+            .values()
+            .any(|entry| entry.summary.name == name)
+    }
+
+    /// Pick a free ID for a session or an exec child.
+    ///
+    /// The ID holds four random bytes as lowercase hex. No session, no
+    /// child, and no end record of the table holds it, ephemeral ones
+    /// included. It thus names one registry entry. A confirmation thus
+    /// never reaches a later child. The answer is nothing when no free ID
+    /// came from the random source.
+    pub fn free_id(&self) -> Option<String> {
+        for _ in 0..ID_ATTEMPTS {
+            let mut bytes = [0u8; SESSION_ID_LEN / 2];
+            getrandom::fill(&mut bytes).ok()?;
+            let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            let taken = self.sessions.contains_key(&id)
+                || self
+                    .sessions
+                    .values()
+                    .any(|entry| entry.children.contains_key(&id))
+                || self.ephemeral.contains_key(&id)
+                || self.ephemeral.values().any(|child| child.summary.id == id)
+                || self.orphans.contains_key(&id)
+                || self.ended.iter().any(|record| record.id == id);
+            if !taken {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Report whether a session name can take a handle number.
+    ///
+    /// A name with a counter always can. A new name can while the table
+    /// holds fewer than [`HANDLE_NAME_LIMIT`] names. The caller checks
+    /// this before the start of an asynchronous child, so a refusal
+    /// starts no process.
+    pub fn handle_room(&self, name: &str) -> bool {
+        self.handles.contains_key(name) || self.handles.len() < HANDLE_NAME_LIMIT
+    }
+
+    /// Give the next handle number of a session name.
+    ///
+    /// The numbers count from 1 for each name. The count stays after the
+    /// session of that name ended. No number thus comes twice for a name
+    /// while the holder runs. A new name at the bound of the table gets no
+    /// number (see [`SessionTable::handle_room`]), and no counter changes.
+    pub fn next_handle(&mut self, name: &str) -> Option<u64> {
+        if !self.handle_room(name) {
+            return None;
+        }
+        let last = self.handles.entry(name.to_string()).or_insert(0);
+        *last = last.saturating_add(1);
+        Some(*last)
+    }
+
+    /// The number of names with a handle counter, for a test.
+    #[cfg(test)]
+    pub fn handle_name_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Give the next pane ID. No ID comes twice while the holder runs.
+    pub fn next_pane_id(&mut self) -> u32 {
+        self.last_pane = self.last_pane.wrapping_add(1);
+        self.last_pane
+    }
+
+    /// Add one session, and tell every watcher.
+    pub fn insert(&mut self, entry: SessionEntry) {
+        let added = SessionMsg::SessionAdded {
+            session: entry.summary.clone(),
+        };
+        self.sessions.insert(entry.summary.id.clone(), entry);
+        self.announce(&added);
+    }
+
+    /// Remove one session by ID, and tell every watcher.
+    ///
+    /// The children of the session end with it. Each one gets the ask for
+    /// its end, and each result goes. A child that still runs stays in the
+    /// table and in the watch feed until its end. Its end then leaves an
+    /// end record with the real end. The answer holds the session without
+    /// its children.
+    pub fn remove(&mut self, id: &str) -> Option<SessionEntry> {
+        let mut entry = self.sessions.remove(id)?;
+        for (child_id, child) in std::mem::take(&mut entry.children) {
+            child.stop.ask();
+            if let Some(result) = &child.result {
+                result.drop_result();
+            }
+            if child.summary.end.is_none() {
+                self.orphans.insert(child_id, child);
+            }
+        }
+        self.announce(&SessionMsg::SessionRemoved {
+            session: entry.summary.id.clone(),
+        });
+        Some(entry)
+    }
+
+    /// Add one exec child to its session, and tell every watcher.
+    ///
+    /// The answer is false when the session is gone. The caller then ends
+    /// the child.
+    pub fn add_child(&mut self, session: &str, child: ChildEntry) -> bool {
+        let added = SessionMsg::ChildAdded {
+            child: child.summary.clone(),
+        };
+        let Some(entry) = self.sessions.get_mut(session) else {
+            return false;
+        };
+        entry.children.insert(child.summary.id.clone(), child);
+        self.announce(&added);
+        true
+    }
+
+    /// Add one ephemeral session with its child, and tell every watcher.
+    ///
+    /// The watchers get the child alone. The session gets no event: the
+    /// list never shows it.
+    pub fn add_ephemeral(&mut self, session: String, child: ChildEntry) {
+        let added = SessionMsg::ChildAdded {
+            child: child.summary.clone(),
+        };
+        self.ephemeral.insert(session, child);
+        self.announce(&added);
+    }
+
+    /// The number of ephemeral sessions, for a test.
+    #[cfg(test)]
+    pub fn ephemeral_len(&self) -> usize {
+        self.ephemeral.len()
+    }
+
+    /// The children of the ephemeral sessions, for a test.
+    #[cfg(test)]
+    pub fn ephemeral_children(&self) -> Vec<ChildSummary> {
+        self.ephemeral
+            .values()
+            .map(|child| child.summary.clone())
+            .collect()
+    }
+
+    /// Record the end of one exec child, and tell every watcher.
+    ///
+    /// The child leaves an end record with its end, and the event carries
+    /// the end. The Service writes the end line from either. A synchronous
+    /// child leaves its session. An asynchronous child stays with its end
+    /// until its result is read. The ephemeral session of a child ends
+    /// with it. A child whose session ended leaves the table. The feed
+    /// thus never keeps a child that ended.
+    pub fn child_ended(&mut self, session: &str, child: &str, end: ChildEnd) {
+        let summary = if self
+            .ephemeral
+            .get(session)
+            .is_some_and(|entry| entry.summary.id == child)
+        {
+            self.ephemeral.remove(session).map(|entry| entry.summary)
+        } else if let Some(entry) = self.sessions.get_mut(session) {
+            match entry.children.get_mut(child) {
+                Some(kept) if kept.result.is_some() => {
+                    kept.summary.end = Some(end);
+                    Some(kept.summary.clone())
+                }
+                Some(_) => entry.children.remove(child).map(|entry| entry.summary),
+                None => None,
+            }
+        } else {
+            self.orphans.remove(child).map(|entry| entry.summary)
+        };
+        // No part of the table holds the child. It thus has no start line
+        // in the log, and it needs no end line.
+        let Some(mut summary) = summary else {
+            return;
+        };
+        summary.end = Some(end);
+        self.ended.push(summary);
+        self.announce(&SessionMsg::ChildRemoved {
+            id: child.to_string(),
+            end: Some(end),
+        });
+    }
+
+    /// Drop the end record of one child after the Service confirmed it.
+    ///
+    /// The answer is false for an ID that names no end record. Such a
+    /// confirmation changes nothing.
+    pub fn confirm_end(&mut self, id: &str) -> bool {
+        let before = self.ended.len();
+        self.ended.retain(|record| record.id != id);
+        self.ended.len() != before
+    }
+
+    /// Report whether the end records reach [`END_RECORD_LIMIT`].
+    ///
+    /// A new exec child then gets `resource_exhausted`.
+    pub fn end_records_full(&self) -> bool {
+        self.ended.len() >= END_RECORD_LIMIT
+    }
+
+    /// The number of end records, for a test.
+    #[cfg(test)]
+    pub fn end_record_count(&self) -> usize {
+        self.ended.len()
+    }
+
+    /// Add one end record without a child, for a test of the bound.
+    #[cfg(test)]
+    pub fn add_end_record(&mut self, record: ChildSummary) {
+        self.ended.push(record);
+    }
+
+    /// Find a running exec child by its ID, for a stop of the Service.
+    ///
+    /// The child runs in a terminal session or in an ephemeral one, or
+    /// its session ended before it. A child whose end is known, and an ID
+    /// of a session, give nothing. The answer is the ask for the end of
+    /// the child and its end cell.
+    pub fn running_child(&self, id: &str) -> Option<(StopSignal, EndCell)> {
+        self.sessions
+            .values()
+            .filter_map(|entry| entry.children.get(id))
+            .chain(
+                self.ephemeral
+                    .values()
+                    .filter(|child| child.summary.id == id),
+            )
+            .chain(self.orphans.get(id))
+            .find(|child| child.summary.end.is_none())
+            .map(|child| (child.stop.clone(), child.ended.clone()))
+    }
+
+    /// Find the result of an asynchronous child by its handle.
+    ///
+    /// The handle is `<name>:<n>`, and its name names a session by the
+    /// name alone. The answer is the session ID, the child ID, and the
+    /// result. A handle without a result gives nothing.
+    pub fn find_result(&self, handle: &str) -> Option<(String, String, Arc<ResultCell>)> {
+        let (name, _) = split_handle(handle).ok()?;
+        let entry = self
+            .sessions
+            .values()
+            .find(|entry| entry.summary.name == name)?;
+        entry.children.values().find_map(|child| {
+            let result = child.result.as_ref()?;
+            (child.summary.handle.as_deref() == Some(handle)).then(|| {
+                (
+                    entry.summary.id.clone(),
+                    child.summary.id.clone(),
+                    Arc::clone(result),
+                )
+            })
+        })
+    }
+
+    /// Take one exec child out of its session, for the read of its result.
+    pub fn take_child(&mut self, session: &str, child: &str) -> Option<ChildEntry> {
+        self.sessions.get_mut(session)?.children.remove(child)
+    }
+
+    /// Put a child back after a read of its result failed.
+    ///
+    /// A session that ended in between keeps nothing: the result went with
+    /// it.
+    pub fn restore_child(&mut self, session: &str, child: ChildEntry) {
+        match self.sessions.get_mut(session) {
+            Some(entry) => {
+                entry.children.insert(child.summary.id.clone(), child);
+            }
+            None => {
+                if let Some(result) = &child.result {
+                    result.drop_result();
+                }
+            }
+        }
+    }
+
+    /// Add one watcher of the registry mirror.
+    ///
+    /// The queue gets the list first, split as a list answer. The list
+    /// holds every session in the order of creation. It also holds every
+    /// running exec child. The child runs in a session or in an ephemeral
+    /// session, or its session ended before it. Every end record follows
+    /// them, in the order of the ends. The list holds no ephemeral session.
+    /// Every later change of the table follows the list. The list and the
+    /// registration happen under one lock, so no change falls between
+    /// them. The answer is the watcher ID.
+    pub fn watch(&mut self, queue: Arc<ClientQueue>) -> Result<u64, SessionMsgError> {
+        let mut entries: Vec<&SessionEntry> = self.sessions.values().collect();
+        entries.sort_by_key(|entry| entry.pane_id);
+        let running = entries
+            .iter()
+            .flat_map(|entry| entry.children.values())
+            .chain(self.ephemeral.values())
+            .chain(self.orphans.values())
+            .filter(|child| child.summary.end.is_none())
+            .map(|child| child.summary.clone());
+        let children: Vec<ChildSummary> = running.chain(self.ended.iter().cloned()).collect();
+        for part in split_watch_list(self.summaries(), children)? {
+            queue.push_msg(&part);
+        }
+        self.last_watcher = self.last_watcher.wrapping_add(1);
+        self.watchers.push(Watcher {
+            id: self.last_watcher,
+            queue,
+        });
+        Ok(self.last_watcher)
+    }
+
+    /// The number of watchers, for a test.
+    #[cfg(test)]
+    pub fn watcher_count(&self) -> usize {
+        self.watchers.len()
+    }
+
+    /// Remove one watcher. A watcher that left before is no error.
+    pub fn unwatch(&mut self, id: u64) {
+        self.watchers.retain(|watcher| watcher.id != id);
+    }
+
+    /// Put one event in the queue of every watcher.
+    ///
+    /// A watcher with [`WATCH_BACKLOG`] waiting events loses its feed:
+    /// its queue closes, and it leaves the table.
+    fn announce(&mut self, event: &SessionMsg) {
+        let Ok(body) = session_msg::encode(event) else {
+            return;
+        };
+        let body: Arc<[u8]> = Arc::from(body);
+        self.watchers.retain(|watcher| {
+            if watcher.queue.len() >= WATCH_BACKLOG {
+                watcher.queue.close();
+                return false;
+            }
+            watcher.queue.push(Arc::clone(&body));
+            true
+        });
+    }
+
+    /// Find the session that a selector names, for a change.
+    ///
+    /// A selector that starts with `$` names a session by its ID. Any other
+    /// selector is an exact name, and it never matches an ID. A name of 8
+    /// hex characters thus names one session only.
+    pub fn find_mut(&mut self, selector: &str) -> Option<&mut SessionEntry> {
+        match selector.strip_prefix(ID_SELECTOR_PREFIX) {
+            Some(id) => self.sessions.get_mut(id),
+            None => self
+                .sessions
+                .values_mut()
+                .find(|entry| entry.summary.name == selector),
+        }
+    }
+
+    /// Find one session by ID, for a change.
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut SessionEntry> {
+        self.sessions.get_mut(id)
+    }
+
+    /// The summaries of every session, in the order of creation.
+    pub fn summaries(&self) -> Vec<SessionSummary> {
+        let mut entries: Vec<&SessionEntry> = self.sessions.values().collect();
+        entries.sort_by_key(|entry| entry.pane_id);
+        entries
+            .into_iter()
+            .map(|entry| entry.summary.clone())
+            .collect()
+    }
+
+    /// The command channels of every pane.
+    pub fn pane_channels(&self) -> Vec<mpsc::Sender<PaneCmd>> {
+        self.sessions
+            .values()
+            .map(|entry| entry.pane.commands.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_msg::{ControllerInfo, id_selector};
+
+    /// Add a session of one name to a table, with a pane that is no
+    /// process.
+    fn add(table: &mut SessionTable, name: &str) -> String {
+        let id = table.free_id().expect("a free ID must come");
+        let pane_id = table.next_pane_id();
+        let (pane, _) = crate::holder::pane::channels();
+        table.insert(SessionEntry {
+            summary: SessionSummary {
+                id: id.clone(),
+                name: name.to_string(),
+                shell: "/bin/sh".to_string(),
+                start_dir: "/".to_string(),
+                created: 0,
+                creator: ControllerInfo {
+                    id: String::new(),
+                    short_id: String::new(),
+                    name: String::new(),
+                },
+                shell_pid: 1,
+                attached: 0,
+                state: "running".to_string(),
+            },
+            pane_id,
+            pane,
+            clients: Vec::new(),
+            children: BTreeMap::new(),
+        });
+        id
+    }
+
+    /// Default names are the first free number from 0.
+    ///
+    /// Three unnamed sessions get `0`, `1`, and `2`. After the stop of
+    /// `1`, the next unnamed session gets `1`. A requested name in use
+    /// gives `name_in_use`. IDs are 8 hex characters, and pane IDs never
+    /// come twice.
+    ///
+    /// Falsification: let `pick_name` count from the number of sessions.
+    /// The fourth session then gets `3`, and the name assertion goes RED.
+    #[test]
+    fn first_free_number() {
+        let mut table = SessionTable::new();
+        let mut ids = Vec::new();
+        for expected in ["0", "1", "2"] {
+            let name = table.pick_name(None).expect("a default name must come");
+            assert_eq!(name, expected);
+            ids.push(add(&mut table, &name));
+        }
+        table.remove(&ids[1]).expect("session 1 must leave");
+        assert_eq!(table.pick_name(None), Ok("1".to_string()));
+        let again = add(&mut table, "1");
+        assert_eq!(table.pick_name(None), Ok("3".to_string()));
+
+        assert_eq!(table.pick_name(Some("2")), Err(ERR_NAME_IN_USE));
+        assert_eq!(table.pick_name(Some("build")), Ok("build".to_string()));
+
+        for id in ids.iter().chain(std::iter::once(&again)) {
+            assert_eq!(id.len(), SESSION_ID_LEN);
+            assert!(
+                id.bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            );
+        }
+        let panes: Vec<u32> = table
+            .summaries()
+            .iter()
+            .map(|summary| {
+                table
+                    .find_mut(&id_selector(&summary.id))
+                    .expect("the session must be found")
+                    .pane_id
+            })
+            .collect();
+        assert_eq!(
+            panes,
+            vec![1, 3, 4],
+            "pane IDs keep their order and never repeat"
+        );
+        assert_eq!(
+            table.find_mut("1").map(|entry| entry.summary.id.clone()),
+            Some(again.clone()),
+            "a name finds its session"
+        );
+        assert_eq!(
+            table
+                .find_mut(&id_selector(&again))
+                .map(|entry| entry.summary.name.clone()),
+            Some("1".to_string()),
+            "an ID finds its session"
+        );
+    }
+
+    /// A selector is a name first. An ID needs the `$` prefix.
+    ///
+    /// Session A carries the name `20260925`: 8 hex characters, the form of
+    /// an ID. Session B carries another name. The word `20260925` selects A.
+    /// The word `$` plus the ID of B selects B. The bare ID of B selects
+    /// nothing. A word of `$` and a name selects nothing. A word of `$` and
+    /// no ID form selects nothing, and neither does `$` alone.
+    ///
+    /// Falsification: let `find_mut` match an ID for a bare word again. The
+    /// bare ID of B then selects B, and its assertion goes RED.
+    #[test]
+    fn selector_is_a_name_first() {
+        let mut table = SessionTable::new();
+        let first = add(&mut table, "20260925");
+        let second = add(&mut table, "other");
+        let name_of = |table: &mut SessionTable, selector: &str| {
+            table
+                .find_mut(selector)
+                .map(|entry| entry.summary.name.clone())
+        };
+        assert_eq!(
+            name_of(&mut table, "20260925"),
+            Some("20260925".to_string()),
+            "a name of the ID form selects its session"
+        );
+        assert_eq!(
+            name_of(&mut table, &id_selector(&second)),
+            Some("other".to_string()),
+            "$ and an ID select that session"
+        );
+        assert_eq!(
+            name_of(&mut table, &id_selector(&first)),
+            Some("20260925".to_string())
+        );
+        assert_eq!(
+            name_of(&mut table, &second),
+            None,
+            "a bare ID selects nothing"
+        );
+        assert_eq!(name_of(&mut table, "other"), Some("other".to_string()));
+        if first != "20260925" {
+            assert_eq!(
+                name_of(&mut table, "$20260925"),
+                None,
+                "$ and a name select nothing"
+            );
+        }
+        for word in ["$", "$xyz", "$other", "$0a1b2c3d0"] {
+            assert_eq!(name_of(&mut table, word), None, "{word:?} selects nothing");
+        }
+    }
+
+    /// A watcher that reads nothing loses its feed at the backlog bound.
+    ///
+    /// Watcher A reads nothing. Watcher B takes each event at once. The table
+    /// then gets [`WATCH_BACKLOG`] changes and one more. A holds the list and
+    /// every event up to the bound. Its queue closes, so its writer ends
+    /// after the events that wait. A leaves the table. B keeps its feed and
+    /// gets every change.
+    ///
+    /// Falsification: drop the bound check of `announce`. The queue of A
+    /// then stays open and grows, and the close assertion goes RED.
+    #[tokio::test]
+    async fn slow_watcher_loses_its_feed() {
+        let mut table = SessionTable::new();
+        add(&mut table, "first");
+        let slow = ClientQueue::new();
+        let quick = ClientQueue::new();
+        table
+            .watch(Arc::clone(&slow))
+            .expect("the watch must start");
+        table
+            .watch(Arc::clone(&quick))
+            .expect("the watch must start");
+        assert_eq!(slow.len(), 1, "the list comes first");
+        assert!(quick.next().await.is_some(), "the list comes first");
+
+        let mut ids = Vec::new();
+        for index in 0..=WATCH_BACKLOG {
+            let id = add(&mut table, &format!("s{index}"));
+            assert!(quick.next().await.is_some(), "B takes every event");
+            ids.push(id);
+        }
+        assert_eq!(table.watcher_count(), 1, "A left the table");
+        assert_eq!(
+            slow.len(),
+            WATCH_BACKLOG,
+            "A holds the events up to the bound"
+        );
+        for _ in 0..WATCH_BACKLOG {
+            assert!(slow.next().await.is_some());
+        }
+        assert!(slow.next().await.is_none(), "the queue of A is closed");
+
+        table.remove(&ids[0]).expect("the session must leave");
+        let removed = quick.next().await.expect("B gets the end");
+        assert!(matches!(
+            session_msg::decode(&removed),
+            Ok(SessionMsg::SessionRemoved { session }) if session == ids[0]
+        ));
+    }
+}

@@ -240,6 +240,22 @@ pub fn decode_frame<T: serde::de::DeserializeOwned>(buf: &[u8]) -> Result<(T, us
 pub async fn read_msg<T: serde::de::DeserializeOwned>(
     reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
 ) -> Result<T, CodecError> {
+    let payload = read_frame(reader).await?;
+    let value: T =
+        ciborium::de::from_reader_with_recursion_limit(payload.as_slice(), CBOR_RECURSION_LIMIT)
+            .map_err(|e| CodecError::CborDecode {
+                detail: e.to_string(),
+            })?;
+    Ok(value)
+}
+
+/// Read one length-prefixed frame from an async reader.
+///
+/// Reads the 4-byte length header, validates the size cap, and returns
+/// the payload bytes. The caller decodes the payload with its own codec.
+pub async fn read_frame(
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
+) -> Result<Vec<u8>, CodecError> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -263,12 +279,29 @@ pub async fn read_msg<T: serde::de::DeserializeOwned>(
         }
         Err(e) => return Err(CodecError::Io(e)),
     }
-    let value: T =
-        ciborium::de::from_reader_with_recursion_limit(payload.as_slice(), CBOR_RECURSION_LIMIT)
-            .map_err(|e| CodecError::CborDecode {
-                detail: e.to_string(),
-            })?;
-    Ok(value)
+    Ok(payload)
+}
+
+/// Write one payload as a length-prefixed frame to an async writer.
+///
+/// The payload is one encoded message of the caller's codec. The call
+/// checks the size cap, then writes the 4-byte length header and the
+/// payload in one write.
+pub async fn write_frame(
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    payload: &[u8],
+) -> Result<(), CodecError> {
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    if len > MAX_MESSAGE_SIZE {
+        return Err(CodecError::MessageTooLarge {
+            size: len,
+            limit: MAX_MESSAGE_SIZE,
+        });
+    }
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await.map_err(CodecError::Io)
 }
 
 /// Write one length-prefixed message to an async writer.
@@ -438,6 +471,32 @@ pub const CMD_NETWORK_ADD: &str = "network_add";
 ///
 /// The reply is a stream: zero or more updates and one final.
 pub const CMD_TERMINAL_EXEC: &str = "terminal_exec";
+/// Command name: create a terminal session on a Point.
+///
+/// Without an attach the reply is one final. With an attach the reply
+/// is a stream, as for [`CMD_TERMINAL_ATTACH`].
+pub const CMD_TERMINAL_NEW: &str = "terminal_new";
+/// Command name: attach to a terminal session on a Point.
+///
+/// The reply is a stream. Each update carries one body of the session
+/// protocol, unchanged. Each input of the client carries one body of the
+/// session protocol too. That body holds keys, a size, a scrollback
+/// fetch, a continue, or a detach.
+pub const CMD_TERMINAL_ATTACH: &str = "terminal_attach";
+/// Command name: list the terminal sessions of a Point.
+pub const CMD_TERMINAL_LIST: &str = "terminal_list";
+/// Command name: show one terminal session of a Point with its clients.
+pub const CMD_TERMINAL_SHOW: &str = "terminal_show";
+/// Command name: stop one terminal session of a Point.
+///
+/// The Target closes the pty of the session. The reply names how the
+/// shell ended, or the process ID of a shell that still runs.
+pub const CMD_TERMINAL_STOP: &str = "terminal_stop";
+/// Command name: read the result of an asynchronous exec child once.
+///
+/// The reply is a stream, as for [`CMD_TERMINAL_EXEC`]: output updates,
+/// then the final with the exit status.
+pub const CMD_TERMINAL_RESULT: &str = "terminal_result";
 /// Command name: list the processes that the Service runs.
 pub const CMD_PROCESS_LIST: &str = "process_list";
 /// Command name: show one process that the Service runs.
@@ -476,6 +535,12 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_NETWORK_PEERS,
     CMD_NETWORK_ADD,
     CMD_TERMINAL_EXEC,
+    CMD_TERMINAL_NEW,
+    CMD_TERMINAL_ATTACH,
+    CMD_TERMINAL_LIST,
+    CMD_TERMINAL_SHOW,
+    CMD_TERMINAL_STOP,
+    CMD_TERMINAL_RESULT,
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
     CMD_PROCESS_STOP,
@@ -1220,7 +1285,7 @@ pub struct StatusResult {
     pub requests: StatusRequests,
     /// The number of open Sessions.
     pub sessions: usize,
-    /// The number of running processes.
+    /// The number of processes: the rows of `process list`.
     pub processes: usize,
     /// The discovery state.
     pub discovery: StatusDiscovery,
@@ -1318,6 +1383,23 @@ pub struct TerminalExecParams {
     /// The working directory on the Target, when the client names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The selector of the terminal session that runs the command: a
+    /// name, or `$` and a session ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Whether the command runs on after the reply. Only a command in a
+    /// terminal session takes it.
+    #[serde(rename = "async", default)]
+    pub run_async: bool,
+}
+
+/// Parameters for the `terminal_result` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalResultParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The handle of the asynchronous child: `<session>:<n>`.
+    pub handle: String,
 }
 
 /// An update of the `terminal_exec` reply stream.
@@ -1345,6 +1427,204 @@ pub enum TerminalExecUpdate {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
+    /// The Target started an asynchronous child. An empty final follows.
+    #[serde(rename = "queued")]
+    Queued {
+        /// The registry ID of the child (8 hex characters).
+        id: String,
+        /// The handle of the child: `<session>:<n>`.
+        handle: String,
+    },
+}
+
+/// Parameters for the `terminal_new` command.
+///
+/// The name, the start directory, and the shell are optional. The size
+/// is the size of the client terminal, or 80 by 24 without one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalNewParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The session name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The start directory on the Target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The shell on the Target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// The first number of columns.
+    pub cols: u16,
+    /// The first number of rows.
+    pub rows: u16,
+    /// Whether the attach flow follows the start.
+    pub attach: bool,
+}
+
+/// The final reply of the `terminal_new` command without an attach.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalNewResult {
+    /// The session ID (8 hex characters).
+    pub session: String,
+    /// The session name.
+    pub name: String,
+    /// The pane ID.
+    pub pane: u32,
+}
+
+/// Parameters for the `terminal_attach` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalAttachParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The selector: a session name, or `$` and a session ID.
+    pub session: String,
+    /// The number of columns of the client terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    /// The number of rows of the client terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    /// Whether the client is a control client.
+    pub control: bool,
+}
+
+/// The final reply of the `terminal_list` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalListResult {
+    /// The state of the session holder: `running`, `absent`, or
+    /// `needs_restart`.
+    pub holder: String,
+    /// The terminal sessions, in the order of creation.
+    pub sessions: Vec<TerminalSessionEntry>,
+}
+
+/// One terminal session of a list reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalSessionEntry {
+    /// The session ID (8 hex characters).
+    pub id: String,
+    /// The session name.
+    pub name: String,
+    /// The shell path.
+    pub shell: String,
+    /// The start directory.
+    pub start_dir: String,
+    /// The creation time, in milliseconds since the Unix epoch.
+    pub created: u64,
+    /// The short Device ID of the Controller that created the session.
+    pub creator_short_id: String,
+    /// The display name of that Controller on the Target.
+    pub creator_name: String,
+    /// The process ID of the shell.
+    pub shell_pid: u32,
+    /// The number of attached clients.
+    pub attached: u32,
+    /// The state word of the session.
+    pub state: String,
+}
+
+/// Parameters for a command that names one terminal session of a Point.
+///
+/// `terminal_show` and `terminal_stop` take this body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalSessionParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The selector: a session name, or `$` and a session ID.
+    pub session: String,
+}
+
+/// The final reply of the `terminal_show` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalShowResult {
+    /// The terminal session, with the fields of a list row.
+    pub session: TerminalSessionEntry,
+    /// The attached clients, in the order of their attach.
+    pub clients: Vec<TerminalClientEntry>,
+    /// The exec children of the session.
+    pub children: Vec<TerminalChildEntry>,
+}
+
+/// One attached client of a terminal session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalClientEntry {
+    /// The client ID that the session holder gave.
+    pub client: u32,
+    /// The short Device ID of the Controller of the client.
+    pub short_id: String,
+    /// The display name of that Controller on the Target.
+    pub name: String,
+    /// The attach time, in milliseconds since the Unix epoch.
+    pub attached: u64,
+    /// The kind of the client: `interactive` or `control`.
+    pub kind: String,
+}
+
+/// One exec child of a terminal session.
+///
+/// A child that runs carries neither `code` nor `signal`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalChildEntry {
+    /// The child ID (8 hex characters), also its process ID in the
+    /// registry.
+    pub id: String,
+    /// The handle of an asynchronous child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// The short Device ID of the Controller that started the child.
+    pub controller_short_id: String,
+    /// The display name of that Controller on the Target.
+    pub controller_name: String,
+    /// The command text.
+    pub command: String,
+    /// The working directory of the child.
+    pub cwd: String,
+    /// The process ID of the child.
+    pub pid: u32,
+    /// The exit code, when the child ended by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    /// The signal number, when a signal ended the child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+}
+
+/// How a stopped process ended.
+///
+/// `process_stop` and `terminal_stop` name one of the three forms. The
+/// form is always true: no form stands in for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessEnd {
+    /// A signal with this number ended the process.
+    Signal {
+        /// The signal number.
+        number: i32,
+    },
+    /// The process ended by itself with this exit code.
+    Exited {
+        /// The exit code.
+        code: i32,
+    },
+    /// The terminal session ended, and its shell still runs.
+    ///
+    /// Only the stop of a terminal session gives this form: the shell
+    /// ignored the hang-up of its pty.
+    StillRunning {
+        /// The process ID of the shell.
+        pid: u32,
+    },
+}
+
+/// The final reply of the `terminal_stop` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalStopResult {
+    /// The ID of the session that ended.
+    pub session: String,
+    /// How the shell of the session ended.
+    pub end: ProcessEnd,
 }
 
 /// The final reply of the `terminal_exec` command.
@@ -1418,6 +1698,11 @@ pub struct ProcessInfo {
     /// The process ID of the operating system, after the spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// The ID of the terminal session of an exec child.
+    ///
+    /// The field is absent for every other entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// The result of the `process_list` command.
@@ -1432,8 +1717,8 @@ pub struct ProcessListResult {
 pub struct ProcessStopResult {
     /// The process ID of the entry that the command ended.
     pub id: String,
-    /// The number of the signal that ended the process.
-    pub signal: i32,
+    /// How the process ended.
+    pub end: ProcessEnd,
 }
 
 // ---------------------------------------------------------------------------
@@ -1869,6 +2154,48 @@ mod tests {
         }
     }
 
+    /// A raw frame round-trips, and the size cap holds in both directions.
+    ///
+    /// The session holder socket carries the payloads of its own codec in
+    /// these frames. The frame layer never reads the payload.
+    ///
+    /// Falsification: drop the size check of `write_frame`. The refusal
+    /// of the oversize payload then goes RED.
+    #[tokio::test]
+    async fn raw_frame_roundtrip_and_cap() {
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let payload = b"\xa1\x64type\x64ping".to_vec();
+        write_frame(&mut client, &payload).await.unwrap();
+        write_frame(&mut client, &[]).await.unwrap();
+        drop(client);
+        assert_eq!(read_frame(&mut server).await.unwrap(), payload);
+        assert_eq!(read_frame(&mut server).await.unwrap(), Vec::<u8>::new());
+        assert!(matches!(
+            read_frame(&mut server).await,
+            Err(CodecError::ConnectionClosed)
+        ));
+
+        let (mut client, _server) = tokio::io::duplex(8192);
+        let oversize = vec![0u8; MAX_MESSAGE_SIZE as usize + 1];
+        match write_frame(&mut client, &oversize).await {
+            Err(CodecError::MessageTooLarge { size, limit }) => {
+                assert_eq!(size, MAX_MESSAGE_SIZE + 1);
+                assert_eq!(limit, MAX_MESSAGE_SIZE);
+            }
+            other => panic!("expected MessageTooLarge, got: {other:?}"),
+        }
+
+        // A header over the cap fails before the payload is read.
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        tokio::io::AsyncWriteExt::write_all(&mut client, &(MAX_MESSAGE_SIZE + 1).to_be_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame(&mut server).await,
+            Err(CodecError::MessageTooLarge { .. })
+        ));
+    }
+
     /// A 30000-level nested body inside an envelope does not cause a stack
     /// overflow. The recursion-limited decoder must reject it with a decode
     /// error, not a crash.
@@ -2108,12 +2435,33 @@ mod tests {
             point: "abcdefghijkl".to_string(),
             words: vec!["echo".to_string(), "a  b".to_string()],
             cwd: Some("/tmp".to_string()),
+            session: Some("build".to_string()),
+            run_async: true,
         };
         let body = encode_body(&params).expect("the params must encode");
         let back: TerminalExecParams = decode_body(&body).expect("the params must decode");
         assert_eq!(back.point, params.point);
         assert_eq!(back.words, params.words);
         assert_eq!(back.cwd, params.cwd);
+        assert_eq!(back.session, params.session);
+        assert!(back.run_async, "the async flag crosses");
+        let old_form = encode_body(&TerminalResultParams {
+            point: "abcdefghijkl".to_string(),
+            handle: "build:1".to_string(),
+        })
+        .expect("the params must encode");
+        let result: TerminalResultParams = decode_body(&old_form).expect("the params must decode");
+        assert_eq!(result.handle, "build:1");
+        assert!(REQUEST_KINDS.contains(&CMD_TERMINAL_RESULT));
+        let queued = TerminalExecUpdate::Queued {
+            id: "0a1b2c3d".to_string(),
+            handle: "build:1".to_string(),
+        };
+        let body = encode_body(&queued).expect("the update must encode");
+        assert!(matches!(
+            decode_body::<TerminalExecUpdate>(&body),
+            Ok(TerminalExecUpdate::Queued { handle, .. }) if handle == "build:1"
+        ));
 
         let started = TerminalExecUpdate::Started {
             id: "0a1b2c3d".to_string(),
@@ -2205,6 +2553,7 @@ mod tests {
                     command: "echo \"a\nb\"".to_string(),
                     cwd: "/tmp".to_string(),
                     pid: Some(4242),
+                    session: Some("0a0b0c0d".to_string()),
                 }],
             })
             .expect("the result must encode"),
@@ -2222,14 +2571,121 @@ mod tests {
         );
         assert_eq!(entry.cwd, "/tmp");
         assert_eq!(entry.pid, Some(4242));
+        assert_eq!(
+            entry.session.as_deref(),
+            Some("0a0b0c0d"),
+            "the session field"
+        );
 
-        let stopped = ProcessStopResult {
-            id: "0a1b2c3d".to_string(),
-            signal: 15,
+        for end in [
+            ProcessEnd::Signal { number: 9 },
+            ProcessEnd::Exited { code: 0 },
+            ProcessEnd::StillRunning { pid: 77 },
+        ] {
+            let stopped = ProcessStopResult {
+                id: "0a1b2c3d".to_string(),
+                end,
+            };
+            let body = encode_body(&stopped).expect("the result must encode");
+            let back: ProcessStopResult = decode_body(&body).expect("the result must decode");
+            assert_eq!(back.id, "0a1b2c3d");
+            assert_eq!(back.end, end, "the end keeps its form");
+        }
+    }
+
+    /// The bodies of `terminal_show` and `terminal_stop` round-trip.
+    ///
+    /// The two kinds stand on the surface list. Each of the three forms
+    /// of a stop end keeps its form and its number. A running child
+    /// carries no end field.
+    ///
+    /// Falsification: give `ProcessEnd::StillRunning` the field name
+    /// `number`. The field assertion of the encoded form then goes RED.
+    #[test]
+    fn terminal_show_and_stop_round_trip() {
+        assert_eq!(CMD_TERMINAL_SHOW, "terminal_show");
+        assert_eq!(CMD_TERMINAL_STOP, "terminal_stop");
+        for kind in [CMD_TERMINAL_SHOW, CMD_TERMINAL_STOP] {
+            assert!(REQUEST_KINDS.contains(&kind), "the surface serves {kind}");
+        }
+        let params = TerminalSessionParams {
+            point: "abcdef012345".to_string(),
+            session: "build".to_string(),
         };
-        let body = encode_body(&stopped).expect("the result must encode");
-        let back: ProcessStopResult = decode_body(&body).expect("the result must decode");
-        assert_eq!(back.id, "0a1b2c3d");
-        assert_eq!(back.signal, 15);
+        let back: TerminalSessionParams =
+            decode_body(&encode_body(&params).expect("the params must encode"))
+                .expect("the params must decode");
+        assert_eq!(
+            (back.point.as_str(), back.session.as_str()),
+            ("abcdef012345", "build")
+        );
+
+        for (end, word, field) in [
+            (ProcessEnd::Signal { number: 1 }, "signal", "number"),
+            (ProcessEnd::Exited { code: 7 }, "exited", "code"),
+            (
+                ProcessEnd::StillRunning { pid: 4242 },
+                "still_running",
+                "pid",
+            ),
+        ] {
+            let result = TerminalStopResult {
+                session: "0a1b2c3d".to_string(),
+                end,
+            };
+            let body = encode_body(&result).expect("the result must encode");
+            let value: ciborium::Value =
+                ciborium::de::from_reader(body.as_slice()).expect("the body is CBOR");
+            let text = format!("{value:?}");
+            assert!(
+                text.contains(word) && text.contains(field),
+                "the form {word} with {field}: {text}"
+            );
+            let back: TerminalStopResult = decode_body(&body).expect("the result must decode");
+            assert_eq!(back.end, end);
+            assert_eq!(back.session, "0a1b2c3d");
+        }
+
+        let show = TerminalShowResult {
+            session: TerminalSessionEntry {
+                id: "0a1b2c3d".to_string(),
+                name: "build".to_string(),
+                shell: "/bin/sh".to_string(),
+                start_dir: "/tmp".to_string(),
+                created: 1_700_000_000_000,
+                creator_short_id: "abcdef012345".to_string(),
+                creator_name: "desk".to_string(),
+                shell_pid: 4242,
+                attached: 1,
+                state: "running".to_string(),
+            },
+            clients: vec![TerminalClientEntry {
+                client: 3,
+                short_id: "abcdef012345".to_string(),
+                name: "desk".to_string(),
+                attached: 1_700_000_001_000,
+                kind: "control".to_string(),
+            }],
+            children: vec![TerminalChildEntry {
+                id: "11223344".to_string(),
+                handle: Some("build:1".to_string()),
+                controller_short_id: "abcdef012345".to_string(),
+                controller_name: "desk".to_string(),
+                command: "make".to_string(),
+                cwd: "/tmp".to_string(),
+                pid: 4343,
+                code: None,
+                signal: None,
+            }],
+        };
+        let body = encode_body(&show).expect("the result must encode");
+        let back: TerminalShowResult = decode_body(&body).expect("the result must decode");
+        assert_eq!(back.session.name, "build");
+        assert_eq!(back.clients[0].kind, "control");
+        assert_eq!(back.children[0].handle.as_deref(), Some("build:1"));
+        assert_eq!(
+            back.children[0].code, None,
+            "a running child carries no end"
+        );
     }
 }

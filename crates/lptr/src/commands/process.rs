@@ -14,7 +14,8 @@
 use crate::commands::terminal::UNKNOWN_SIGNAL;
 use crate::commands::text::{COLUMN_GAP, cut_to, pad_to, visible, visible_one_line, width_of};
 use lptr::i18n::Catalog;
-use lptr_ipc::{ProcessInfo, ProcessListResult, ProcessStopResult};
+use lptr::output::print_line;
+use lptr_ipc::{ProcessEnd, ProcessInfo, ProcessListResult, ProcessStopResult};
 use std::io::IsTerminal;
 
 /// The width of the output when no source names one.
@@ -135,7 +136,8 @@ pub fn print_process_list_json(result: &ProcessListResult) {
 /// The lines hold every field of the table. The working directory, the
 /// process number of the system, and the full command text follow. The
 /// name line stands only when the record of the Controller holds a
-/// name.
+/// name. The session line stands only for an exec child of a terminal
+/// session.
 ///
 /// The name, the working directory, and the command text come from a
 /// remote party. Each one stands in its visible form.
@@ -174,6 +176,13 @@ pub fn print_process_show(cat: &Catalog, process: &ProcessInfo) {
     );
     println!("{}:  {}", cat.label_directory(), visible(&process.cwd));
     println!("{}:  {}", cat.label_command(), visible(&process.command));
+    if let Some(session) = &process.session {
+        print_line(format_args!(
+            "{}:  {}",
+            cat.get("label-session"),
+            visible(session)
+        ));
+    }
 }
 
 /// Print one process of the Service as JSON.
@@ -188,20 +197,33 @@ pub fn print_process_show_json(process: &ProcessInfo) {
 
 /// Print the line of the process that the stop ended.
 ///
-/// The line names the process, the number of the signal, and the name
-/// of that signal. A number outside the table of the Service keeps the
-/// word of an unknown signal.
+/// The line names the process and one of three ends. A signal comes with its
+/// number and its name. A number outside the table of the Service keeps the
+/// word of an unknown signal. An own exit code comes with the code. A
+/// terminal session whose shell still runs names the process ID of that
+/// shell.
 pub fn print_process_stopped(cat: &Catalog, result: &ProcessStopResult) {
-    let name = lptr_daemon::signal_name(result.signal).unwrap_or(UNKNOWN_SIGNAL);
-    println!(
-        "{}",
-        cat.msg_process_stopped(&result.id, i64::from(result.signal), name)
-    );
+    print_line(process_stopped_line(cat, result));
+}
+
+/// Build the line of the process that the stop ended.
+fn process_stopped_line(cat: &Catalog, result: &ProcessStopResult) -> String {
+    match result.end {
+        ProcessEnd::Signal { number } => {
+            let name = lptr_daemon::signal_name(number).unwrap_or(UNKNOWN_SIGNAL);
+            cat.msg_process_stopped(&result.id, i64::from(number), name)
+        }
+        ProcessEnd::Exited { code } => cat.msg_process_exited(&result.id, i64::from(code)),
+        ProcessEnd::StillRunning { pid } => cat.msg_process_still_running(&result.id, pid),
+    }
 }
 
 /// Build the JSON value of one process.
+///
+/// The `session` key stands only for an exec child of a named terminal
+/// session. The field of the interface is optional in the same way.
 fn process_json(process: &ProcessInfo) -> serde_json::Value {
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "id": process.id,
         "kind": process.kind,
         "controller_short_id": process.controller_short_id,
@@ -211,7 +233,11 @@ fn process_json(process: &ProcessInfo) -> serde_json::Value {
         "command": process.command,
         "cwd": process.cwd,
         "pid": process.pid,
-    })
+    });
+    if let (Some(session), Some(object)) = (&process.session, json.as_object_mut()) {
+        object.insert("session".to_string(), session.clone().into());
+    }
+    json
 }
 
 /// The width of the output in columns, when a cut applies.
@@ -282,6 +308,7 @@ mod tests {
             command: command.to_string(),
             cwd: "/tmp".to_string(),
             pid: Some(4242),
+            session: None,
         }
     }
 
@@ -573,5 +600,61 @@ mod tests {
                 "the row must hold the word {word}: {table}"
             );
         }
+    }
+
+    /// The stop line names each of the three ends, and no end stands in
+    /// for another.
+    ///
+    /// Falsification: print the signal line with the number 15 for an
+    /// own exit code in `process_stopped_line`, the earlier fallback. The
+    /// code assertion goes RED.
+    #[test]
+    fn stop_line_names_each_end() {
+        let cat = catalog("en");
+        let line = |end| {
+            process_stopped_line(
+                &cat,
+                &ProcessStopResult {
+                    id: "0a1b2c3d".to_string(),
+                    end,
+                },
+            )
+        };
+        assert_eq!(
+            line(ProcessEnd::Signal { number: 15 }),
+            cat.msg_process_stopped("0a1b2c3d", 15, "SIGTERM")
+        );
+        let exited = line(ProcessEnd::Exited { code: 0 });
+        assert_eq!(exited, cat.msg_process_exited("0a1b2c3d", 0));
+        assert!(!exited.contains("SIGTERM"), "an own code names no signal");
+        let running = line(ProcessEnd::StillRunning { pid: 1_234_567 });
+        assert_eq!(
+            running,
+            cat.msg_process_still_running("0a1b2c3d", 1_234_567)
+        );
+        assert!(
+            running.contains("1234567"),
+            "the PID stays one number: {running}"
+        );
+        assert!(running.contains("0a1b2c3d"), "the line names the process");
+    }
+
+    /// The JSON of a process carries the session field only when the
+    /// process names a session.
+    ///
+    /// Falsification: drop the `session` key from `process_json`. The
+    /// key assertion goes RED. Insert the key for every process: the
+    /// absence assertion goes RED.
+    #[test]
+    fn json_carries_the_session_field() {
+        let mut child = entry("running", "make");
+        child.session = Some("5e551010".to_string());
+        assert_eq!(process_json(&child)["session"], "5e551010");
+        assert!(
+            process_json(&entry("running", "make"))
+                .get("session")
+                .is_none(),
+            "a process without a session has no session key"
+        );
     }
 }

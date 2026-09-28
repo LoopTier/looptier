@@ -767,6 +767,32 @@ impl Catalog {
         args.insert("name", FluentValue::from(name));
         strip_bidi(&self.loader.get_args_concrete("msg-process-stopped", args))
     }
+    /// Message that names the process and its own exit code.
+    ///
+    /// `id` is the process ID, and `code` is the exit code of the
+    /// process.
+    pub fn msg_process_exited(&self, id: &str, code: i64) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("id", FluentValue::from(id));
+        args.insert("code", FluentValue::from(code));
+        strip_bidi(&self.loader.get_args_concrete("msg-process-exited", args))
+    }
+    /// Message that names a stopped terminal session whose shell still
+    /// runs.
+    ///
+    /// `id` is the process ID of the session, and `pid` is the process ID
+    /// of the shell. The PID stays one text: it names a process and
+    /// counts nothing.
+    pub fn msg_process_still_running(&self, id: &str, pid: u32) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("id", FluentValue::from(id));
+        args.insert("pid", FluentValue::from(pid.to_string()));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("msg-process-still-running", args),
+        )
+    }
     /// Hint for a removed command that `control` replaces.
     pub fn usage_removed_use_control(&self) -> String {
         self.get("usage-removed-use-control")

@@ -8,6 +8,7 @@ use crate::{
     Daemon, DaemonError, SessionCmd, StreamEvent, StreamHandle, StreamMsg, decode_stream_msg,
     router,
 };
+use lptr_cap_terminal::holder::socket::CloseWatch;
 use lptr_ipc::*;
 use std::collections::BTreeMap;
 use std::fs;
@@ -260,6 +261,15 @@ async fn handle_one_request(
                 handle_grant_add_flow(daemon, &params, &mut reader, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_EXEC {
                 handle_terminal_exec_flow(daemon, &params, reader, &mut writer).await?;
+            } else if cmd == CMD_TERMINAL_RESULT {
+                handle_terminal_result_flow(daemon, &params, reader, &mut writer).await?;
+            } else if cmd == CMD_TERMINAL_NEW
+                || cmd == CMD_TERMINAL_ATTACH
+                || cmd == CMD_TERMINAL_LIST
+                || cmd == CMD_TERMINAL_SHOW
+                || cmd == CMD_TERMINAL_STOP
+            {
+                handle_terminal_session_flow(daemon, &cmd, &params, reader, &mut writer).await?;
             } else {
                 let reply = router::route(daemon, &cmd, &params).await;
                 timed_write_msg(&mut writer, &reply).await?;
@@ -486,18 +496,16 @@ async fn session_end_msg(session: &crate::session_lifecycle::SessionRequest) -> 
 
 /// Handle the `terminal_exec` command with its streaming reply.
 ///
-/// The flow resolves the Point, opens one terminal stream of its
-/// Session, and sends the command. It then carries every message of the
-/// Target to the client. The client reads one started update, one
-/// update per block of output, and one final.
+/// The command runs as a child of the session holder of the Target. With
+/// a session it runs in that terminal session. Without one the holder runs
+/// it in an ephemeral terminal session that ends with it. The flow resolves
+/// the Point, opens one terminal stream of its Session, and relays the
+/// answer (see [`handle_child_flow`]). The client reads one started
+/// update, one update per block of output, and one final.
 ///
 /// The client can send one stop input. The flow then asks the Target to
 /// end the command and closes the stream. The loss of the client does
 /// the same.
-///
-/// The Service gives the credit of one message back after that message
-/// reaches the client. A client that reads slowly therefore holds the
-/// output of the Target, and no buffer of this Service grows.
 async fn handle_terminal_exec_flow(
     daemon: &Arc<Daemon>,
     params: &[u8],
@@ -511,22 +519,258 @@ async fn handle_terminal_exec_flow(
             return timed_write_msg(writer, &reply).await;
         }
     };
-    // The command of the client must carry one word. The command line
-    // checks it too, so this check covers another client.
-    let start = match lptr_cap_terminal::wire::encode(&lptr_cap_terminal::ExecMsg::Start {
+    if ep.run_async && ep.session.is_none() {
+        // Only a terminal session keeps the result of an asynchronous
+        // child. The command line checks it too, so this check covers
+        // another client.
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    }
+    let request = lptr_cap_terminal::session_msg::SessionMsg::ExecStart {
+        session: ep.session,
+        run_async: ep.run_async,
         words: ep.words,
         cwd: ep.cwd,
-    }) {
-        Ok(body) => body,
-        Err(_) => {
-            let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
-            return timed_write_msg(writer, &reply).await;
-        }
+        controller: None,
     };
+    handle_child_flow(daemon, &ep.point, &request, reader, writer).await
+}
 
-    let peer = match router::resolve_controlled_point(daemon, &ep.point) {
+/// Handle the `terminal_result` command with its streaming reply.
+///
+/// The flow asks the Target for the result of one handle. The client
+/// reads one update per block of output and one final with the exit
+/// status. A stop of the client ends the read only. The stream closes,
+/// and the child and its result stay on the Target.
+async fn handle_terminal_result_flow(
+    daemon: &Arc<Daemon>,
+    params: &[u8],
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let Ok(rp) = decode_body::<TerminalResultParams>(params) else {
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    };
+    let request = lptr_cap_terminal::session_msg::SessionMsg::ExecResult {
+        handle: rp.handle,
+        controller: None,
+    };
+    handle_child_flow(daemon, &rp.point, &request, reader, writer).await
+}
+
+/// Carry one exec child of a terminal session, or one result read.
+///
+/// The codec checks every bound of the request first, so a request over
+/// a bound reaches no Target. The flow then opens one terminal stream to
+/// the Point and relays the answer (see [`relay_child`]).
+async fn handle_child_flow(
+    daemon: &Arc<Daemon>,
+    point: &str,
+    request: &lptr_cap_terminal::session_msg::SessionMsg,
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let Ok(body) = lptr_cap_terminal::session_msg::encode(request) else {
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    };
+    let (mut handle, peer) = match open_terminal_stream(daemon, point).await {
+        Ok(opened) => opened,
+        Err(reply) => return timed_write_msg(writer, &reply).await,
+    };
+    if handle.send(body).await.is_err() {
+        return timed_write_msg(writer, &exec_session_lost()).await;
+    }
+    let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(read_exec_client(reader, actions_tx));
+    let result = relay_child(&mut handle, &mut actions_rx, writer, &peer, request).await;
+    client.abort();
+    result
+}
+
+/// The state of one exec flow of the Controller, by its request.
+///
+/// The Target answers each request in one order:
+///
+/// - A synchronous exec gets `exec_started`, `exec_output` messages, and
+///   `exec_exit`.
+/// - An asynchronous exec gets one `exec_queued`.
+/// - A result read gets `exec_output` messages and `exec_exit`.
+///
+/// A request that fails gets one `error` in place of its first answer.
+/// A holder can end during the flow. The Target then sends the error
+/// `holder_lost`, at any time. Every other message breaks the order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildFlow {
+    /// A synchronous exec before `exec_started`.
+    Starting,
+    /// A synchronous exec after `exec_started`.
+    Running,
+    /// An asynchronous exec before its answer.
+    Queuing,
+    /// A result read before its first output.
+    Reading,
+    /// A result read after its first output.
+    Delivering,
+}
+
+impl ChildFlow {
+    /// The flow of one request of the Controller.
+    fn of(request: &lptr_cap_terminal::session_msg::SessionMsg) -> Self {
+        use lptr_cap_terminal::session_msg::SessionMsg;
+        match request {
+            SessionMsg::ExecStart {
+                run_async: true, ..
+            } => Self::Queuing,
+            SessionMsg::ExecStart { .. } => Self::Starting,
+            _ => Self::Reading,
+        }
+    }
+
+    /// Take one message of the Target.
+    ///
+    /// The answer is the next state, or nothing when the message breaks
+    /// the order of the flow. After an end message the caller reads
+    /// nothing more: `exec_exit`, `exec_queued`, and `error` end a flow.
+    fn next(self, message: &lptr_cap_terminal::session_msg::SessionMsg) -> Option<Self> {
+        use lptr_cap_terminal::session_msg::{ERR_HOLDER_LOST, SessionMsg};
+        match (self, message) {
+            (Self::Starting, SessionMsg::ExecStarted { .. }) => Some(Self::Running),
+            (Self::Running, SessionMsg::ExecOutput { .. }) => Some(Self::Running),
+            (Self::Reading | Self::Delivering, SessionMsg::ExecOutput { .. }) => {
+                Some(Self::Delivering)
+            }
+            (Self::Running | Self::Reading | Self::Delivering, SessionMsg::ExecExit { .. })
+            | (Self::Queuing, SessionMsg::ExecQueued { .. })
+            | (Self::Starting | Self::Queuing | Self::Reading, SessionMsg::Error { .. }) => {
+                Some(self)
+            }
+            (_, SessionMsg::Error { code, .. }) if code == ERR_HOLDER_LOST => Some(self),
+            _ => None,
+        }
+    }
+
+    /// Report whether a stop of the client ends the child too.
+    ///
+    /// A stop of an exec ends its child. A stop of a result read ends
+    /// the read alone.
+    fn stops_child(self) -> bool {
+        !matches!(self, Self::Reading | Self::Delivering)
+    }
+}
+
+/// Carry the messages of one exec child or one result read to the client.
+///
+/// `exec_started` becomes the started update, and each `exec_output`
+/// becomes one output update. `exec_exit` becomes the final with the exit
+/// status. `exec_queued` becomes the queued update and an empty final. An
+/// error of the Target becomes the error final. The flow takes each
+/// message only in the order of its request (see [`ChildFlow`]). Every
+/// other message breaks the protocol: the Session closes, and the client
+/// gets the lost Session.
+///
+/// The credit of one message returns after its update reaches the client.
+/// A client that reads slowly therefore holds the Target. A stop of the
+/// client, and its end, close the stream. A stop of an exec first sends
+/// `exec_stop`, and the Target ends the child.
+async fn relay_child(
+    handle: &mut StreamHandle,
+    actions: &mut tokio::sync::mpsc::Receiver<ExecClient>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    peer: &lptr_identity::DeviceId,
+    request: &lptr_cap_terminal::session_msg::SessionMsg,
+) -> Result<(), CodecError> {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut flow = ChildFlow::of(request);
+    let stops_child = flow.stops_child();
+    loop {
+        let event = tokio::select! {
+            event = handle.recv() => event,
+            _ = actions.recv() => {
+                if stops_child
+                    && let Ok(body) = lptr_cap_terminal::session_msg::encode(&SessionMsg::ExecStop {})
+                {
+                    let _ = handle.send(body).await;
+                }
+                handle.close().await;
+                return Ok(());
+            }
+        };
+        let body = match event {
+            Some(StreamEvent::Data(body)) => body,
+            Some(StreamEvent::Credit(_)) => continue,
+            Some(StreamEvent::Closed) | None => {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        let message = match lptr_cap_terminal::session_msg::decode(&body) {
+            Ok(message) => message,
+            Err(_) => {
+                handle.report_violation().await;
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let Some(next) = flow.next(&message) else {
+            handle.report_violation().await;
+            return timed_write_msg(writer, &exec_session_lost()).await;
+        };
+        flow = next;
+        let update = match message {
+            SessionMsg::ExecStarted { id, .. } => TerminalExecUpdate::Started {
+                id,
+                peer_short_id: peer.short(),
+            },
+            SessionMsg::ExecOutput { fd, data } => TerminalExecUpdate::Output { fd, data },
+            SessionMsg::ExecQueued { id, handle: queued } => {
+                let body = encode_body(&TerminalExecUpdate::Queued { id, handle: queued })?;
+                write_msg(writer, &ServerMsg::Update { body }).await?;
+                handle.close().await;
+                return timed_write_msg(writer, &ServerMsg::ok_empty()).await;
+            }
+            SessionMsg::ExecExit { code, signal } => {
+                let result = TerminalExecResult {
+                    code,
+                    signal,
+                    signal_name: signal
+                        .and_then(lptr_cap_terminal::spawn::signal_name)
+                        .map(str::to_string),
+                };
+                let reply = ServerMsg::ok_result(encode_body(&result)?);
+                handle.close().await;
+                return timed_write_msg(writer, &reply).await;
+            }
+            SessionMsg::Error { code, .. } => {
+                handle.close().await;
+                return timed_write_msg(writer, &ServerMsg::err(terminal_error(&code))).await;
+            }
+            _ => {
+                handle.report_violation().await;
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        // The write carries no deadline. A client that reads slowly holds
+        // this update, and the credit below waits with it.
+        let body = encode_body(&update)?;
+        write_msg(writer, &ServerMsg::Update { body }).await?;
+        let _ = handle.grant_credit(taken).await;
+    }
+}
+
+/// Open one terminal stream to a Point and read the answer of its gate.
+///
+/// The call resolves the Point and takes or dials its Session. It opens
+/// one stream with the terminal purpose and reads the answer of the gate
+/// of the Target. The answer is the admitted stream and the Device of the
+/// Point. A failure gives the final reply for the client.
+async fn open_terminal_stream(
+    daemon: &Arc<Daemon>,
+    point: &str,
+) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
+    let peer = match router::resolve_controlled_point(daemon, point) {
         Ok(peer) => peer,
-        Err(error) => return timed_write_msg(writer, &ServerMsg::err(error)).await,
+        Err(error) => return Err(ServerMsg::err(error)),
     };
     // One command of this Point dials a peer at a time. A second
     // command waits at the gate and then opens its own stream on the
@@ -555,11 +799,11 @@ async fn handle_terminal_exec_flow(
             Some(session) => session,
             None => {
                 let error = crate::DialError::AdmissionBusy;
-                return timed_write_msg(writer, &router::dial_error_to_msg(error)).await;
+                return Err(router::dial_error_to_msg(error));
             }
         },
         Err(error) => {
-            return timed_write_msg(writer, &router::dial_error_to_msg(error)).await;
+            return Err(router::dial_error_to_msg(error));
         }
     };
 
@@ -573,16 +817,16 @@ async fn handle_terminal_exec_flow(
         })
         .is_err()
     {
-        return timed_write_msg(writer, &session_end_msg(&session).await).await;
+        return Err(session_end_msg(&session).await);
     }
     let mut handle = match tokio::time::timeout(EXEC_ACK_BOUND, reply_rx).await {
         Ok(Ok(Ok(handle))) => handle,
         // The Session ended under the command. A peer that refused
         // this Point at the handshake carries its own line.
         Ok(Ok(Err(error))) => {
-            return timed_write_msg(writer, &stream_error_msg(error, &session).await).await;
+            return Err(stream_error_msg(error, &session).await);
         }
-        _ => return timed_write_msg(writer, &session_end_msg(&session).await).await,
+        _ => return Err(session_end_msg(&session).await),
     };
 
     // The answer of the gate comes first. A refusal ends the command
@@ -600,27 +844,600 @@ async fn handle_terminal_exec_flow(
         }
         // The Session ended before the answer of the gate. A peer that
         // refused this Point at the handshake carries its own line.
-        _ => return timed_write_msg(writer, &session_end_msg(&session).await).await,
+        _ => return Err(session_end_msg(&session).await),
     };
     match answer {
         Ok(StreamMsg::StreamAck { ok: true, .. }) => {}
         Ok(StreamMsg::StreamAck { code, .. }) => {
             let code = code.unwrap_or_else(|| ERR_NO_GRANT.to_string());
-            return timed_write_msg(writer, &ServerMsg::err(exec_refusal(&code))).await;
+            return Err(ServerMsg::err(exec_refusal(&code)));
         }
-        Err(_) => return timed_write_msg(writer, &exec_session_lost()).await,
+        Err(_) => return Err(exec_session_lost()),
     }
-    if handle.send(start).await.is_err() {
+    Ok((handle, peer))
+}
+
+// ---------------------------------------------------------------------------
+// The terminal session flows
+// ---------------------------------------------------------------------------
+
+/// What one terminal session command waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionFlow {
+    /// A list: the sessions and their parts, then one final.
+    List,
+    /// A show: the session, its clients and children in parts, then one
+    /// final.
+    Show,
+    /// A stop: the end of the shell, then one final.
+    Stop,
+    /// A new session without an attach: the start, then one final.
+    Start,
+    /// An attach: every event goes to the client as one update.
+    Attach,
+}
+
+/// Handle `terminal_new`, `terminal_attach`, `terminal_list`,
+/// `terminal_show`, and `terminal_stop`.
+///
+/// The flow builds one request of the session protocol, opens one
+/// terminal stream to the Point, and sends the request. A list, a show,
+/// a stop, and a start end with one final. An attach carries every message of the
+/// Target to the client as one update, with the body unchanged. The
+/// inputs of the client go to the Target in the same way.
+async fn handle_terminal_session_flow(
+    daemon: &Arc<Daemon>,
+    cmd: &str,
+    params: &[u8],
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let Some((point, request, flow)) = session_request(cmd, params) else {
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    };
+    // The codec checks the name and every bound of the request. The
+    // command line checks them too, so this check covers another client.
+    let Ok(body) = lptr_cap_terminal::session_msg::encode(&request) else {
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    };
+    let (mut handle, _peer) = match open_terminal_stream(daemon, &point).await {
+        Ok(opened) => opened,
+        Err(reply) => return timed_write_msg(writer, &reply).await,
+    };
+    if handle.send(body).await.is_err() {
         return timed_write_msg(writer, &exec_session_lost()).await;
     }
+    match flow {
+        SessionFlow::List => {
+            let reply = collect_list(&mut handle).await;
+            handle.close().await;
+            timed_write_msg(writer, &reply).await
+        }
+        SessionFlow::Show => {
+            let reply = collect_show(&mut handle).await;
+            handle.close().await;
+            timed_write_msg(writer, &reply).await
+        }
+        SessionFlow::Stop => {
+            let reply = read_stop(&mut handle).await;
+            handle.close().await;
+            timed_write_msg(writer, &reply).await
+        }
+        SessionFlow::Start => {
+            let reply = read_start(&mut handle).await;
+            handle.close().await;
+            timed_write_msg(writer, &reply).await
+        }
+        SessionFlow::Attach => {
+            // The watch reads no byte of the client. The task below reads
+            // every message of it.
+            let client_closed = CloseWatch::new(reader.as_ref());
+            let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
+            let client = tokio::spawn(read_session_client(reader, actions_tx));
+            let result = relay_attach(
+                &mut handle,
+                &mut actions_rx,
+                writer,
+                &request,
+                &client_closed,
+            )
+            .await;
+            client.abort();
+            result
+        }
+    }
+}
 
-    // The client sends its stop on its own task. No message of it waits
-    // for a turn of the loop below.
-    let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
-    let client = tokio::spawn(read_exec_client(reader, actions_tx));
-    let result = relay_exec(&mut handle, &mut actions_rx, writer, &peer).await;
-    client.abort();
-    result
+/// Build the request of one terminal session command.
+fn session_request(
+    cmd: &str,
+    params: &[u8],
+) -> Option<(
+    String,
+    lptr_cap_terminal::session_msg::SessionMsg,
+    SessionFlow,
+)> {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    match cmd {
+        CMD_TERMINAL_NEW => {
+            let p: TerminalNewParams = decode_body(params).ok()?;
+            let flow = if p.attach {
+                SessionFlow::Attach
+            } else {
+                SessionFlow::Start
+            };
+            let request = SessionMsg::SessionNew {
+                name: p.name,
+                cwd: p.cwd,
+                shell: p.shell,
+                cols: p.cols,
+                rows: p.rows,
+                attach: p.attach,
+                controller: None,
+            };
+            Some((p.point, request, flow))
+        }
+        CMD_TERMINAL_ATTACH => {
+            let p: TerminalAttachParams = decode_body(params).ok()?;
+            let request = SessionMsg::SessionAttach {
+                session: p.session,
+                cols: p.cols,
+                rows: p.rows,
+                control: p.control,
+                controller: None,
+            };
+            Some((p.point, request, SessionFlow::Attach))
+        }
+        CMD_TERMINAL_LIST => {
+            let p: PointParams = decode_body(params).ok()?;
+            let request = SessionMsg::SessionList { controller: None };
+            Some((p.point, request, SessionFlow::List))
+        }
+        CMD_TERMINAL_SHOW => {
+            let p: TerminalSessionParams = decode_body(params).ok()?;
+            let request = SessionMsg::SessionShow {
+                session: p.session,
+                controller: None,
+            };
+            Some((p.point, request, SessionFlow::Show))
+        }
+        CMD_TERMINAL_STOP => {
+            let p: TerminalSessionParams = decode_body(params).ok()?;
+            let request = SessionMsg::SessionStop {
+                session: p.session,
+                controller: None,
+            };
+            Some((p.point, request, SessionFlow::Stop))
+        }
+        _ => None,
+    }
+}
+
+/// Read one message of the Target on a terminal stream.
+///
+/// The call gives the credit of the message back at once, because the
+/// flow keeps no queue. A body that does not decode breaks the protocol:
+/// the Session closes. The answer is nothing when the stream ends.
+async fn next_session_msg(
+    handle: &mut StreamHandle,
+) -> Option<Result<(lptr_cap_terminal::session_msg::SessionMsg, Vec<u8>), ()>> {
+    loop {
+        match handle.recv().await {
+            Some(StreamEvent::Data(body)) => {
+                let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                let message = lptr_cap_terminal::session_msg::decode(&body);
+                let _ = handle.grant_credit(taken).await;
+                return Some(match message {
+                    Ok(message) => Ok((message, body)),
+                    Err(_) => {
+                        handle.report_violation().await;
+                        Err(())
+                    }
+                });
+            }
+            Some(StreamEvent::Credit(_)) => continue,
+            Some(StreamEvent::Closed) | None => return None,
+        }
+    }
+}
+
+/// Collect a list answer and its parts into one final.
+async fn collect_list(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::{HolderState, SessionMsg};
+    let mut holder = None;
+    let mut sessions = Vec::new();
+    loop {
+        let (message, _) = match next_session_msg(handle).await {
+            Some(Ok(item)) => item,
+            _ => return exec_session_lost(),
+        };
+        let (list, more) = match (message, holder) {
+            (
+                SessionMsg::Sessions {
+                    holder: state,
+                    list,
+                    more,
+                    ..
+                },
+                None,
+            ) => {
+                holder = Some(state);
+                (list, more)
+            }
+            (SessionMsg::SessionsMore { list, more, .. }, Some(_)) => (list, more),
+            (SessionMsg::Error { code, .. }, None) => {
+                return ServerMsg::err(terminal_error(&code));
+            }
+            // Every other message breaks the order of a list answer.
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        sessions.extend(list.into_iter().map(session_entry));
+        if !more {
+            break;
+        }
+    }
+    let holder = match holder {
+        Some(HolderState::Running) => "running",
+        Some(HolderState::Absent) => "absent",
+        Some(HolderState::NeedsRestart) => "needs_restart",
+        None => return exec_session_lost(),
+    };
+    let result = TerminalListResult {
+        holder: holder.to_string(),
+        sessions,
+    };
+    match encode_body(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(_) => exec_session_lost(),
+    }
+}
+
+/// Map one session of a list answer to the entry of the IPC reply.
+fn session_entry(summary: lptr_cap_terminal::session_msg::SessionSummary) -> TerminalSessionEntry {
+    TerminalSessionEntry {
+        id: summary.id,
+        name: summary.name,
+        shell: summary.shell,
+        start_dir: summary.start_dir,
+        created: summary.created,
+        creator_short_id: summary.creator.short_id,
+        creator_name: summary.creator.name,
+        shell_pid: summary.shell_pid,
+        attached: summary.attached,
+        state: summary.state,
+    }
+}
+
+/// Collect a show answer and its parts into one final.
+///
+/// The first message is `session_info`, and `session_info_more` parts
+/// follow until one carries `more: false`. An error first ends the flow
+/// with that error. Every other message breaks the order of the answer:
+/// the Session closes, and the client gets the lost Session.
+async fn collect_show(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut session = None;
+    let mut clients = Vec::new();
+    let mut children = Vec::new();
+    loop {
+        let (message, _) = match next_session_msg(handle).await {
+            Some(Ok(item)) => item,
+            _ => return exec_session_lost(),
+        };
+        let (part_clients, part_children, more) = match (message, session.is_some()) {
+            (
+                SessionMsg::SessionInfo {
+                    session: summary,
+                    clients,
+                    children,
+                    more,
+                },
+                false,
+            ) => {
+                session = Some(session_entry(summary));
+                (clients, children, more)
+            }
+            (
+                SessionMsg::SessionInfoMore {
+                    clients,
+                    children,
+                    more,
+                },
+                true,
+            ) => (clients, children, more),
+            (SessionMsg::Error { code, .. }, false) => {
+                return ServerMsg::err(terminal_error(&code));
+            }
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        clients.extend(part_clients.into_iter().map(client_entry));
+        children.extend(part_children.into_iter().map(child_entry));
+        if !more {
+            break;
+        }
+    }
+    let Some(session) = session else {
+        return exec_session_lost();
+    };
+    let result = TerminalShowResult {
+        session,
+        clients,
+        children,
+    };
+    match encode_body(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(_) => exec_session_lost(),
+    }
+}
+
+/// Map one attached client of a show answer to the entry of the reply.
+fn client_entry(info: lptr_cap_terminal::session_msg::ClientInfo) -> TerminalClientEntry {
+    use lptr_cap_terminal::session_msg::ClientKind;
+    TerminalClientEntry {
+        client: info.client,
+        short_id: info.controller.short_id,
+        name: info.controller.name,
+        attached: info.attached,
+        kind: match info.kind {
+            ClientKind::Interactive => "interactive",
+            ClientKind::Control => "control",
+        }
+        .to_string(),
+    }
+}
+
+/// Map one exec child of a show answer to the entry of the reply.
+fn child_entry(child: lptr_cap_terminal::session_msg::ChildSummary) -> TerminalChildEntry {
+    use lptr_cap_terminal::session_msg::ChildEnd;
+    let (code, signal) = match child.end {
+        Some(ChildEnd::Code(code)) => (Some(code), None),
+        Some(ChildEnd::Signal(signal)) => (None, Some(signal)),
+        None => (None, None),
+    };
+    TerminalChildEntry {
+        id: child.id,
+        handle: child.handle,
+        controller_short_id: child.controller.short_id,
+        controller_name: child.controller.name,
+        command: child.command,
+        cwd: child.cwd,
+        pid: child.pid,
+        code,
+        signal,
+    }
+}
+
+/// Read the answer of a stop.
+///
+/// The answer is one `session_stopped` or one error. Every other message
+/// breaks the order of the answer: the Session closes, and the client
+/// gets the lost Session.
+async fn read_stop(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    match next_session_msg(handle).await {
+        Some(Ok((SessionMsg::SessionStopped { session, shell_end }, _))) => {
+            let result = TerminalStopResult {
+                session,
+                end: crate::process::terminal::process_end(shell_end),
+            };
+            match encode_body(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            }
+        }
+        Some(Ok((SessionMsg::Error { code, .. }, _))) => ServerMsg::err(terminal_error(&code)),
+        Some(Ok(_)) => {
+            handle.report_violation().await;
+            exec_session_lost()
+        }
+        _ => exec_session_lost(),
+    }
+}
+
+/// Read the answer of a start without an attach.
+async fn read_start(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    match next_session_msg(handle).await {
+        Some(Ok((
+            SessionMsg::SessionStarted {
+                session,
+                name,
+                pane,
+            },
+            _,
+        ))) => {
+            match encode_body(&TerminalNewResult {
+                session,
+                name,
+                pane,
+            }) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            }
+        }
+        Some(Ok((SessionMsg::Error { code, .. }, _))) => ServerMsg::err(terminal_error(&code)),
+        Some(Ok(_)) => {
+            handle.report_violation().await;
+            exec_session_lost()
+        }
+        _ => exec_session_lost(),
+    }
+}
+
+/// What the client of an attach asks for.
+enum AttachClient {
+    /// Send this body of the session protocol to the Target.
+    Forward(Vec<u8>),
+    /// The client is gone.
+    Gone,
+}
+
+/// Read the inputs of one attach client.
+///
+/// Each input carries one body of the session protocol that a Controller
+/// may send during an attach. A stop input of the exec form asks for a
+/// detach. Every other input, and the end of the connection, end the
+/// client.
+async fn read_session_client(
+    mut reader: tokio::net::unix::OwnedReadHalf,
+    actions: tokio::sync::mpsc::Sender<AttachClient>,
+) {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    loop {
+        let message: Result<ClientMsg, CodecError> = read_msg(&mut reader).await;
+        let action = match message {
+            Ok(ClientMsg::Input { body }) => match lptr_cap_terminal::session_msg::decode(&body) {
+                Ok(
+                    SessionMsg::Input { .. }
+                    | SessionMsg::Resize { .. }
+                    | SessionMsg::Scrollback { .. }
+                    | SessionMsg::Continue {}
+                    | SessionMsg::Detach {},
+                ) => AttachClient::Forward(body),
+                _ => match decode_body::<StopInput>(&body) {
+                    Ok(input) if input.stop => {
+                        match lptr_cap_terminal::session_msg::encode(&SessionMsg::Detach {}) {
+                            Ok(detach) => AttachClient::Forward(detach),
+                            Err(_) => AttachClient::Gone,
+                        }
+                    }
+                    _ => AttachClient::Gone,
+                },
+            },
+            Ok(ClientMsg::Request { .. }) | Err(_) => AttachClient::Gone,
+        };
+        let gone = matches!(action, AttachClient::Gone);
+        if actions.send(action).await.is_err() || gone {
+            return;
+        }
+    }
+}
+
+/// Carry the messages of one attach between the Target and the client.
+///
+/// Each message of the Target reaches the client as one update, with the
+/// body unchanged. The credit of a message returns after the update
+/// reaches the client. A client that reads slowly therefore holds the
+/// Target.
+/// An error before the attach, and a lost holder, end the flow with that
+/// error. A detach and the end of the session end it with a success.
+///
+/// A message of the client waits for the credit of the Target. A paste
+/// into a pane that reads no keys holds it without a time bound. The
+/// relay reads no message of the client in that wait. `client_closed`
+/// therefore watches the end of the client connection in the wait. At
+/// that end the stream closes at once, and the Target lets the client
+/// go.
+///
+/// A stream that ends in that wait can still hold its last messages,
+/// such as `holder_lost`. The relay then reads them, and the client gets
+/// the real end of the flow.
+async fn relay_attach(
+    handle: &mut StreamHandle,
+    actions: &mut tokio::sync::mpsc::Receiver<AttachClient>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    request: &lptr_cap_terminal::session_msg::SessionMsg,
+    client_closed: &CloseWatch,
+) -> Result<(), CodecError> {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut flow = crate::process::terminal::Flow::new(request);
+    // Whether the stream still takes the messages of the client.
+    let mut open = true;
+    loop {
+        let event = tokio::select! {
+            event = handle.recv() => event,
+            action = actions.recv(), if open => {
+                match action {
+                    Some(AttachClient::Forward(body)) => {
+                        tokio::select! {
+                            biased;
+                            sent = handle.send(body) => {
+                                // The stream is gone. Its last messages
+                                // still wait in the events of the stream.
+                                open = sent.is_ok();
+                            }
+                            // The client left while its message waited
+                            // for credit. The send drops the message.
+                            () = client_closed.closed() => {
+                                handle.close().await;
+                                return Ok(());
+                            }
+                        }
+                        continue;
+                    }
+                    // The client is gone. The stream closes, and the
+                    // Target ends the attach of this client.
+                    Some(AttachClient::Gone) | None => {
+                        handle.close().await;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let body = match event {
+            Some(StreamEvent::Data(body)) => body,
+            Some(StreamEvent::Credit(_)) => continue,
+            Some(StreamEvent::Closed) | None => {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        let message = match lptr_cap_terminal::session_msg::decode(&body) {
+            Ok(message) => message,
+            Err(_) => {
+                handle.report_violation().await;
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        flow.observe(&message);
+        if flow.finished
+            && let SessionMsg::Error { code, .. } = &message
+        {
+            handle.close().await;
+            return timed_write_msg(writer, &ServerMsg::err(terminal_error(code))).await;
+        }
+        // The write carries no deadline. A client that reads slowly holds
+        // this update, and the credit below waits with it.
+        write_msg(writer, &ServerMsg::Update { body }).await?;
+        let _ = handle.grant_credit(taken).await;
+        if flow.finished {
+            handle.close().await;
+            return timed_write_msg(writer, &ServerMsg::ok_empty()).await;
+        }
+    }
+}
+
+/// Map an error code of the session protocol to the error of the client.
+///
+/// The code crosses unchanged. A code that this build does not name gets
+/// the internal error with the word of an honest peer.
+pub(crate) fn terminal_error(code: &str) -> IpcError {
+    use lptr_cap_terminal::session_msg as msg;
+    let key = match code {
+        msg::ERR_SESSION_NOT_FOUND => "error-session-not-found",
+        msg::ERR_NAME_IN_USE => "error-name-in-use",
+        msg::ERR_CWD_MISSING => "error-cwd-missing",
+        msg::ERR_CWD_UNREADABLE => "error-cwd-unreadable",
+        msg::ERR_SHELL_INVALID => "error-shell-invalid",
+        msg::ERR_PTY_UNAVAILABLE => "error-pty-unavailable",
+        msg::ERR_RESOURCE_EXHAUSTED => "error-resource-exhausted",
+        msg::ERR_SIZE_TOO_LARGE => "error-size-too-large",
+        msg::ERR_HOLDER_VERSION => "error-holder-version",
+        msg::ERR_HOLDER_LOST => "error-holder-lost",
+        msg::ERR_HOLDER_UNAVAILABLE => "error-holder-unavailable",
+        msg::ERR_CONTROL_CLIENT => "error-control-client",
+        msg::ERR_RESULT_NOT_FOUND => "error-result-not-found",
+        other => return exec_error(other),
+    };
+    IpcError::simple(code, key)
 }
 
 /// Answer one command that did not take the dial gate.
@@ -652,99 +1469,6 @@ async fn wait_for_session(
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     }
     None
-}
-
-/// Carry the messages of one exec between the Target and the client.
-///
-/// The call returns after the final message reaches the client, or
-/// after the client leaves.
-async fn relay_exec(
-    handle: &mut StreamHandle,
-    actions: &mut tokio::sync::mpsc::Receiver<ExecClient>,
-    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
-    peer: &lptr_identity::DeviceId,
-) -> Result<(), CodecError> {
-    loop {
-        let event = tokio::select! {
-            event = handle.recv() => event,
-            _ = actions.recv() => {
-                // The client asked for the end, or it is gone. The
-                // Target ends the process group of the command, and
-                // the client reads no answer after its stop.
-                if let Ok(body) =
-                    lptr_cap_terminal::wire::encode(&lptr_cap_terminal::ExecMsg::Stop {})
-                {
-                    let _ = handle.send(body).await;
-                }
-                handle.close().await;
-                return Ok(());
-            }
-        };
-        let body = match event {
-            Some(StreamEvent::Data(body)) => body,
-            // The credit of the Target carries no work of this flow.
-            Some(StreamEvent::Credit(_)) => continue,
-            // The stream closed before the exit status.
-            Some(StreamEvent::Closed) | None => {
-                return timed_write_msg(writer, &exec_session_lost()).await;
-            }
-        };
-        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
-        let message = match lptr_cap_terminal::wire::decode(&body) {
-            Ok(message) => message,
-            Err(_) => {
-                handle.report_violation().await;
-                return timed_write_msg(writer, &exec_session_lost()).await;
-            }
-        };
-        match message {
-            lptr_cap_terminal::ExecMsg::Started { id } => {
-                let update = TerminalExecUpdate::Started {
-                    id,
-                    peer_short_id: peer.short(),
-                };
-                let body = encode_body(&update)?;
-                // The write carries no deadline. A client that reads
-                // slowly holds this update, and the credit below waits
-                // with it.
-                write_msg(writer, &ServerMsg::Update { body }).await?;
-                let _ = handle.grant_credit(taken).await;
-            }
-            lptr_cap_terminal::ExecMsg::Output { fd, data } => {
-                let update = TerminalExecUpdate::Output { fd, data };
-                let body = encode_body(&update)?;
-                write_msg(writer, &ServerMsg::Update { body }).await?;
-                // The bytes left this Service. The Target may send that
-                // much again.
-                let _ = handle.grant_credit(taken).await;
-            }
-            lptr_cap_terminal::ExecMsg::Error { code } => {
-                let reply = ServerMsg::err(exec_error(&code));
-                handle.close().await;
-                return timed_write_msg(writer, &reply).await;
-            }
-            lptr_cap_terminal::ExecMsg::Exit { code, signal } => {
-                let result = TerminalExecResult {
-                    code,
-                    signal,
-                    signal_name: signal
-                        .and_then(lptr_cap_terminal::spawn::signal_name)
-                        .map(str::to_string),
-                };
-                let reply = match encode_body(&result) {
-                    Ok(body) => ServerMsg::ok_result(body),
-                    Err(error) => return Err(error),
-                };
-                handle.close().await;
-                return timed_write_msg(writer, &reply).await;
-            }
-            // Every other message breaks the protocol of the stream.
-            _ => {
-                handle.report_violation().await;
-                return timed_write_msg(writer, &exec_session_lost()).await;
-            }
-        }
-    }
 }
 
 /// Map the refusal code of the Target to the error of the client.
@@ -3454,5 +4178,491 @@ mod tests {
             peer_code_detail(&"a".repeat(MAX_PEER_CODE_LEN + 1)),
             UNREADABLE_PEER_CODE
         );
+    }
+
+    /// The Target end of one terminal stream, driven by a test.
+    struct TargetEnd {
+        /// The events that the flow reads from the Target.
+        events: tokio::sync::mpsc::Sender<StreamEvent>,
+        /// The number of protocol violations that the flow reported.
+        violations: Arc<AtomicUsize>,
+    }
+
+    /// Build one terminal stream: the handle of the flow and the Target end.
+    fn target_stream() -> (StreamHandle, TargetEnd) {
+        use crate::{StreamControl, StreamReceiver, StreamSender};
+        let (data, _data_rx) = tokio::sync::mpsc::channel(crate::STREAM_OUTBOUND_DEPTH);
+        let (control, mut control_rx) = tokio::sync::mpsc::channel(crate::STREAM_CONTROL_DEPTH);
+        let (events, rx) = tokio::sync::mpsc::channel(crate::STREAM_INBOUND_DEPTH);
+        let violations = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&violations);
+        tokio::spawn(async move {
+            while let Some(message) = control_rx.recv().await {
+                if matches!(message, StreamControl::Violation) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let handle = StreamHandle {
+            id: 1,
+            sender: StreamSender { data, control },
+            receiver: StreamReceiver { rx },
+        };
+        (handle, TargetEnd { events, violations })
+    }
+
+    /// Send messages of the Target on a stream.
+    async fn target_says(end: &TargetEnd, messages: &[lptr_cap_terminal::session_msg::SessionMsg]) {
+        for message in messages {
+            let body =
+                lptr_cap_terminal::session_msg::encode(message).expect("the message must encode");
+            end.events
+                .send(StreamEvent::Data(body))
+                .await
+                .expect("the flow must take the message");
+        }
+    }
+
+    /// The number of violations of a stream, after the count task caught up.
+    ///
+    /// The flow reports a violation on the control channel, and a task of
+    /// the test counts it. The wait gives that task a bound to reach the
+    /// expected count.
+    async fn violations(end: &TargetEnd, expected: usize) -> usize {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while end.violations.load(Ordering::SeqCst) < expected
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        end.violations.load(Ordering::SeqCst)
+    }
+
+    /// The error code of a final, or nothing for a success.
+    fn final_code(reply: &ServerMsg) -> Option<String> {
+        match reply {
+            ServerMsg::Final {
+                error: Some(error), ..
+            } => Some(error.code.clone()),
+            _ => None,
+        }
+    }
+
+    /// The show and the stop of a Controller take the answers of the
+    /// Target in their order only.
+    ///
+    /// A hostile Target can send any message. A `session_info_more` as the
+    /// first part breaks the order. A list part inside a show and a list
+    /// answer to a stop break it too. For each, the flow reports a protocol
+    /// violation, and the client gets the lost Session. A show in two parts
+    /// gives one final with the clients of both parts. A stop answer of each
+    /// form gives its form. An error first gives that error.
+    ///
+    /// Falsification: let `collect_show` take a `session_info_more` as
+    /// the first part. The first violation assertion goes RED.
+    #[tokio::test]
+    async fn show_and_stop_answers_keep_their_order() {
+        use lptr_cap_terminal::session_msg::{
+            ClientInfo, ClientKind, ControllerInfo, HolderState, SessionMsg, SessionSummary,
+            ShellEnd,
+        };
+        let who = ControllerInfo {
+            id: "full".to_string(),
+            short_id: "short".to_string(),
+            name: "desk".to_string(),
+        };
+        let summary = SessionSummary {
+            id: "0a1b2c3d".to_string(),
+            name: "build".to_string(),
+            shell: "/bin/sh".to_string(),
+            start_dir: "/tmp".to_string(),
+            created: 1,
+            creator: who.clone(),
+            shell_pid: 42,
+            attached: 2,
+            state: "running".to_string(),
+        };
+        let client = |client: u32, kind: ClientKind| ClientInfo {
+            client,
+            controller: who.clone(),
+            attached: 2,
+            kind,
+        };
+        let more_part = SessionMsg::SessionInfoMore {
+            clients: vec![client(2, ClientKind::Control)],
+            children: Vec::new(),
+            more: false,
+        };
+        let first_part = SessionMsg::SessionInfo {
+            session: summary.clone(),
+            clients: vec![client(1, ClientKind::Interactive)],
+            children: Vec::new(),
+            more: true,
+        };
+        let list = SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: Vec::new(),
+            children: Vec::new(),
+            more: false,
+        };
+
+        let (mut handle, end) = target_stream();
+        target_says(&end, std::slice::from_ref(&more_part)).await;
+        let reply = collect_show(&mut handle).await;
+        assert_eq!(final_code(&reply).as_deref(), Some(ERR_SESSION_LOST));
+        assert_eq!(violations(&end, 1).await, 1, "a later part first");
+
+        let (mut handle, end) = target_stream();
+        target_says(&end, &[first_part.clone(), list.clone()]).await;
+        let reply = collect_show(&mut handle).await;
+        assert_eq!(final_code(&reply).as_deref(), Some(ERR_SESSION_LOST));
+        assert_eq!(violations(&end, 1).await, 1, "a list part in a show");
+
+        let (mut handle, end) = target_stream();
+        target_says(&end, &[first_part, more_part]).await;
+        let reply = collect_show(&mut handle).await;
+        let ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } = reply
+        else {
+            panic!("a show in two parts must pass: {reply:?}");
+        };
+        let shown: TerminalShowResult = decode_body(&body).expect("the result must decode");
+        assert_eq!(shown.session.name, "build");
+        let kinds: Vec<&str> = shown
+            .clients
+            .iter()
+            .map(|client| client.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["interactive", "control"]);
+        assert_eq!(end.violations.load(Ordering::SeqCst), 0);
+
+        let (mut handle, end) = target_stream();
+        target_says(&end, &[list]).await;
+        let reply = read_stop(&mut handle).await;
+        assert_eq!(final_code(&reply).as_deref(), Some(ERR_SESSION_LOST));
+        assert_eq!(violations(&end, 1).await, 1, "a list answer to a stop");
+
+        for (shell_end, form) in [
+            (ShellEnd::Signal(1), ProcessEnd::Signal { number: 1 }),
+            (ShellEnd::Code(7), ProcessEnd::Exited { code: 7 }),
+            (
+                ShellEnd::RunningPid(42),
+                ProcessEnd::StillRunning { pid: 42 },
+            ),
+        ] {
+            let (mut handle, end) = target_stream();
+            let stopped = SessionMsg::SessionStopped {
+                session: "0a1b2c3d".to_string(),
+                shell_end,
+            };
+            target_says(&end, &[stopped]).await;
+            let reply = read_stop(&mut handle).await;
+            let ServerMsg::Final {
+                ok: true,
+                result: Some(body),
+                ..
+            } = reply
+            else {
+                panic!("a stop answer must pass: {reply:?}");
+            };
+            let stopped: TerminalStopResult = decode_body(&body).expect("the result must decode");
+            assert_eq!(stopped.end, form);
+        }
+
+        let (mut handle, end) = target_stream();
+        let refused = SessionMsg::Error {
+            code: lptr_cap_terminal::session_msg::ERR_SESSION_NOT_FOUND.to_string(),
+            id: None,
+        };
+        target_says(&end, &[refused]).await;
+        let reply = read_stop(&mut handle).await;
+        assert_eq!(final_code(&reply).as_deref(), Some("session_not_found"));
+        assert_eq!(end.violations.load(Ordering::SeqCst), 0);
+    }
+
+    /// The messages of a Target for the exec tests.
+    mod exec_answers {
+        use lptr_cap_terminal::session_msg::{ERR_HOLDER_LOST, ERR_SESSION_NOT_FOUND, SessionMsg};
+
+        /// A synchronous exec request.
+        pub(super) fn sync_start() -> SessionMsg {
+            SessionMsg::ExecStart {
+                session: Some("s".to_string()),
+                run_async: false,
+                words: vec!["true".to_string()],
+                cwd: None,
+                controller: None,
+            }
+        }
+
+        /// An asynchronous exec request.
+        pub(super) fn async_start() -> SessionMsg {
+            SessionMsg::ExecStart {
+                session: Some("s".to_string()),
+                run_async: true,
+                words: vec!["true".to_string()],
+                cwd: None,
+                controller: None,
+            }
+        }
+
+        /// A result read.
+        pub(super) fn result_read() -> SessionMsg {
+            SessionMsg::ExecResult {
+                handle: "s:1".to_string(),
+                controller: None,
+            }
+        }
+
+        /// The start of a child.
+        pub(super) fn started() -> SessionMsg {
+            SessionMsg::ExecStarted {
+                id: "0a1b2c3d".to_string(),
+                handle: None,
+            }
+        }
+
+        /// One block of output.
+        pub(super) fn output() -> SessionMsg {
+            SessionMsg::ExecOutput {
+                fd: 1,
+                data: b"x".to_vec(),
+            }
+        }
+
+        /// The exit of a child with code 3.
+        pub(super) fn exit() -> SessionMsg {
+            SessionMsg::ExecExit {
+                code: Some(3),
+                signal: None,
+            }
+        }
+
+        /// The answer of an asynchronous start.
+        pub(super) fn queued() -> SessionMsg {
+            SessionMsg::ExecQueued {
+                id: "0a1b2c3d".to_string(),
+                handle: "s:1".to_string(),
+            }
+        }
+
+        /// A refusal of a request.
+        pub(super) fn refused() -> SessionMsg {
+            SessionMsg::Error {
+                code: ERR_SESSION_NOT_FOUND.to_string(),
+                id: None,
+            }
+        }
+
+        /// The loss of the holder.
+        pub(super) fn holder_lost() -> SessionMsg {
+            SessionMsg::Error {
+                code: ERR_HOLDER_LOST.to_string(),
+                id: None,
+            }
+        }
+    }
+
+    /// Run one exec flow of the Controller against scripted answers of a
+    /// Target. The stream closes after the last answer.
+    ///
+    /// The answer is the replies to the client and the number of protocol
+    /// violations that the flow reported.
+    async fn run_child_flow(
+        request: &lptr_cap_terminal::session_msg::SessionMsg,
+        answers: &[lptr_cap_terminal::session_msg::SessionMsg],
+    ) -> (Vec<ServerMsg>, usize) {
+        let (mut handle, end) = target_stream();
+        target_says(&end, answers).await;
+        end.events
+            .send(StreamEvent::Closed)
+            .await
+            .expect("the flow must take the close");
+        // The client stays connected for the whole flow.
+        let (_client, mut actions) = tokio::sync::mpsc::channel::<ExecClient>(4);
+        let peer = lptr_identity::DeviceId::from_spki(&[7u8; 91]);
+        let mut out: Vec<u8> = Vec::new();
+        relay_child(&mut handle, &mut actions, &mut out, &peer, request)
+            .await
+            .expect("the replies must go out");
+        let mut replies = Vec::new();
+        let mut reader = out.as_slice();
+        while let Ok(reply) = read_msg::<ServerMsg>(&mut reader).await {
+            replies.push(reply);
+        }
+        let reported = end.violations.load(Ordering::SeqCst);
+        let expected = usize::from(
+            replies
+                .last()
+                .and_then(final_code)
+                .is_some_and(|code| code == ERR_SESSION_LOST),
+        );
+        (replies, violations(&end, expected.max(reported)).await)
+    }
+
+    /// The exit code of the last reply of a flow that passed.
+    fn exit_code(replies: &[ServerMsg]) -> Option<i32> {
+        match replies.last() {
+            Some(ServerMsg::Final {
+                ok: true,
+                result: Some(body),
+                ..
+            }) => decode_body::<TerminalExecResult>(body)
+                .ok()
+                .and_then(|result| result.code),
+            _ => None,
+        }
+    }
+
+    /// Check that a flow broke the order: one violation and the lost
+    /// Session as the final.
+    async fn assert_broken(
+        request: &lptr_cap_terminal::session_msg::SessionMsg,
+        answers: &[lptr_cap_terminal::session_msg::SessionMsg],
+        rule: &str,
+    ) {
+        let (replies, reported) = run_child_flow(request, answers).await;
+        assert_eq!(
+            replies.last().and_then(final_code).as_deref(),
+            Some(ERR_SESSION_LOST),
+            "{rule}: the client gets the lost Session: {replies:?}"
+        );
+        assert_eq!(reported, 1, "{rule}: the flow reports one violation");
+    }
+
+    /// A synchronous exec takes the answers of the Target in their order
+    /// only.
+    ///
+    /// A hostile Target can send any message. The order is `exec_started`,
+    /// then `exec_output` messages, then `exec_exit`. An error comes only
+    /// in place of `exec_started`, and `holder_lost` at any time. Output
+    /// or an exit before the start reports a violation. So do a second
+    /// start, a queued answer, and a refusal after the start. The client
+    /// then gets the lost Session. The order passes with the exit
+    /// code. An early error gives that error, and `holder_lost` after the
+    /// start gives `holder_lost`.
+    ///
+    /// Falsification: let `ChildFlow::next` take every message in every
+    /// state. The first violation assertion goes RED.
+    #[tokio::test]
+    async fn a_sync_exec_takes_the_target_answers_in_order() {
+        use exec_answers::*;
+        let request = sync_start();
+        assert_broken(&request, &[output()], "output before the start").await;
+        assert_broken(&request, &[exit()], "an exit before the start").await;
+        assert_broken(&request, &[queued()], "a queued answer").await;
+        assert_broken(
+            &request,
+            &[started(), queued()],
+            "a queued answer after the start",
+        )
+        .await;
+        assert_broken(&request, &[started(), started()], "a second start").await;
+        assert_broken(
+            &request,
+            &[started(), output(), refused()],
+            "a refusal after the start",
+        )
+        .await;
+
+        let (replies, reported) =
+            run_child_flow(&request, &[started(), output(), output(), exit()]).await;
+        assert_eq!(exit_code(&replies), Some(3), "{replies:?}");
+        assert_eq!(replies.len(), 4, "two updates of output after the start");
+        assert_eq!(reported, 0);
+
+        let (replies, reported) = run_child_flow(&request, &[refused()]).await;
+        assert_eq!(
+            replies.last().and_then(final_code).as_deref(),
+            Some("session_not_found")
+        );
+        assert_eq!(reported, 0);
+
+        let (replies, reported) =
+            run_child_flow(&request, &[started(), output(), holder_lost()]).await;
+        assert_eq!(
+            replies.last().and_then(final_code).as_deref(),
+            Some("holder_lost")
+        );
+        assert_eq!(reported, 0);
+    }
+
+    /// An asynchronous exec takes one answer of the Target: `exec_queued`
+    /// or an error.
+    ///
+    /// A start, output, and an exit each report a violation, and the
+    /// client gets the lost Session. `exec_queued` gives the queued
+    /// update and an empty final. A refusal gives that error.
+    ///
+    /// Falsification: let `ChildFlow::of` give an asynchronous exec the
+    /// flow of a synchronous one. The first violation assertion goes RED.
+    #[tokio::test]
+    async fn an_async_exec_takes_one_answer() {
+        use exec_answers::*;
+        let request = async_start();
+        assert_broken(&request, &[started()], "a start").await;
+        assert_broken(&request, &[output()], "output").await;
+        assert_broken(&request, &[exit()], "an exit").await;
+
+        let (replies, reported) = run_child_flow(&request, &[queued()]).await;
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [ServerMsg::Update { .. }, ServerMsg::Final { ok: true, .. }]
+            ),
+            "the queued update and an empty final: {replies:?}"
+        );
+        assert_eq!(reported, 0);
+
+        let (replies, reported) = run_child_flow(&request, &[refused()]).await;
+        assert_eq!(
+            replies.last().and_then(final_code).as_deref(),
+            Some("session_not_found")
+        );
+        assert_eq!(reported, 0);
+    }
+
+    /// A result read takes the answers of the Target in their order only.
+    ///
+    /// The order is `exec_output` messages, then `exec_exit`, or one error
+    /// in place of the first output. A queued answer, the empty success of
+    /// a hostile Target, reports a violation. So do a start, and a refusal
+    /// after output. The client then gets the lost Session. Output and an
+    /// exit give the exit code, and an exit alone gives it too. An early
+    /// error gives that error.
+    ///
+    /// Falsification: let `ChildFlow::next` take `exec_queued` in a result
+    /// read. The first violation assertion goes RED.
+    #[tokio::test]
+    async fn a_result_read_takes_the_target_answers_in_order() {
+        use exec_answers::*;
+        let request = result_read();
+        assert_broken(&request, &[queued()], "a queued answer").await;
+        assert_broken(&request, &[started()], "a start").await;
+        assert_broken(&request, &[output(), refused()], "a refusal after output").await;
+        assert_broken(
+            &request,
+            &[output(), queued()],
+            "a queued answer after output",
+        )
+        .await;
+
+        let (replies, reported) = run_child_flow(&request, &[output(), output(), exit()]).await;
+        assert_eq!(exit_code(&replies), Some(3), "{replies:?}");
+        assert_eq!(reported, 0);
+
+        let (replies, reported) = run_child_flow(&request, &[exit()]).await;
+        assert_eq!(exit_code(&replies), Some(3), "{replies:?}");
+        assert_eq!(reported, 0);
+
+        let (replies, reported) = run_child_flow(&request, &[refused()]).await;
+        assert_eq!(
+            replies.last().and_then(final_code).as_deref(),
+            Some("session_not_found")
+        );
+        assert_eq!(reported, 0);
     }
 }

@@ -35,6 +35,12 @@ use lptr_transport::tailscale::{
 };
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+// The opt-in fixture log of the CLI tests serves this fixture too.
+#[path = "../../lptr/tests/common/fixture_log.rs"]
+mod fixture_log;
+
+use fixture_log::{End, Tracked};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The port of the listen calls and the dial calls of the tests.
@@ -172,6 +178,8 @@ struct ControlFixture {
     key1: String,
     key2: String,
     _dir: tempfile::TempDir,
+    /// The facts of the server for the fixture log.
+    tracked: Tracked,
 }
 
 impl ControlFixture {
@@ -249,22 +257,27 @@ impl ControlFixture {
         // The child binds the port at its start, so the probe socket
         // gives the port up here.
         drop(listener);
-        let mut child = Command::new(&bin)
+        let mut command = Command::new(&bin);
+        command
             .args([
                 "serve",
                 "--config",
                 cfg_path.to_str().expect("the path must be text"),
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::from(error_file))
-            .spawn()
-            .expect("the control server must start");
+            .stderr(Stdio::from(error_file));
+        let mut child = command.spawn().expect("the control server must start");
+        let tracked = Tracked::child(&command, &child)
+            .listen(format!("127.0.0.1:{port}"))
+            .config(&cfg_path);
+        tracked.log_start();
 
         let start = Instant::now();
         loop {
             // A failed bind ends the child. The exit therefore ends
             // this wait, and a new attempt takes another port.
             if let Ok(Some(status)) = child.try_wait() {
+                tracked.log_stop(End::of(status));
                 return Err(format!(
                     "the control server of port {port} left with {status} \
                      after {:?}. The error output holds:\n{}",
@@ -277,7 +290,7 @@ impl ControlFixture {
             }
             if start.elapsed() > CONTROL_WAIT {
                 let _ = child.kill();
-                let _ = child.wait();
+                tracked.log_stop(End::of_wait(child.wait()));
                 return Err(format!(
                     "the control server of port {port} answered on no port \
                      inside CONTROL_WAIT ({CONTROL_WAIT:?}). The wait took \
@@ -293,7 +306,7 @@ impl ControlFixture {
             Ok(keys) => keys,
             Err(failure) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                tracked.log_stop(End::of_wait(child.wait()));
                 return Err(format!(
                     "{failure} The error output of the control server \
                      holds:\n{}",
@@ -308,6 +321,7 @@ impl ControlFixture {
             key1,
             key2,
             _dir: dir,
+            tracked,
         })
     }
 
@@ -328,7 +342,7 @@ impl ControlFixture {
 impl Drop for ControlFixture {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.tracked.log_stop(End::of_wait(self.child.wait()));
     }
 }
 
@@ -696,7 +710,7 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
 /// `closeNode` in `go/looptier_node.go`. The close of the server then
 /// begins while the dial stands in its gate, and the mark rises.
 #[test]
-fn a_dial_in_flight_holds_the_close_of_its_node() {
+fn lan_a_dial_in_flight_holds_the_close_of_its_node() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let node = std::sync::Arc::new(
@@ -792,7 +806,7 @@ fn a_dial_in_flight_holds_the_close_of_its_node() {
 /// statement. The dial then stands in the hold of that close, and it
 /// reports nothing inside `DEFERRED_REPORT_WAIT`.
 #[test]
-fn a_dial_past_the_drain_bound_takes_the_close_of_the_server() {
+fn lan_a_dial_past_the_drain_bound_takes_the_close_of_the_server() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let node = std::sync::Arc::new(
@@ -913,7 +927,7 @@ fn a_dial_past_the_drain_bound_takes_the_close_of_the_server() {
 /// whatever the dial count says. No dial comes after that point, so
 /// the server never closes.
 #[test]
-fn a_dial_that_returns_at_the_recheck_leaves_the_close_in_the_call() {
+fn lan_a_dial_that_returns_at_the_recheck_leaves_the_close_in_the_call() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let node = std::sync::Arc::new(
@@ -1021,7 +1035,7 @@ fn a_dial_that_returns_at_the_recheck_leaves_the_close_in_the_call() {
 /// dial then takes the close of the server, and the transfer count
 /// rises after its report.
 #[test]
-fn the_last_dial_of_two_closes_the_server_of_the_node() {
+fn lan_the_last_dial_of_two_closes_the_server_of_the_node() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let node = std::sync::Arc::new(
@@ -1178,7 +1192,7 @@ fn the_last_dial_of_two_closes_the_server_of_the_node() {
 /// `finishDeferredClose` in `go/looptier_node.go`. The failed close
 /// then reaches no log route.
 #[test]
-fn the_deferred_close_of_a_node_ends_its_log_route_last() {
+fn lan_the_deferred_close_of_a_node_ends_its_log_route_last() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let readers = live_log_readers();

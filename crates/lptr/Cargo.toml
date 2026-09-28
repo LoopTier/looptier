@@ -26,7 +26,10 @@ close-test-hooks = [
 # The feature names the trust crate itself. The test feature of the
 # daemon crate also adds the test hooks of the daemon and the secure
 # crate. The tests of this crate call none of those hooks.
-test-util = ["lptr-trust/test-util"]
+#
+# The feature also adds the list padding of the session holder. A test
+# then reaches a list answer larger than one frame body.
+test-util = ["lptr-trust/test-util", "lptr-cap-terminal/test-util"]
 
 [lints]
 workspace = true
@@ -37,10 +40,17 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
+# The control client of an attach prints bytes that are no UTF-8 as
+# base64. The identity crate already brings this encoder into the tree.
+data-encoding = "2.11.1"
 dirs = "6.0.0"
 fluent-bundle = "0.16.0"
 i18n-embed = { version = "0.16", features = ["fluent-system"] }
 libc = "0.2"
+# The hidden `holder` command runs the session holder of this crate.
+lptr-cap-terminal = { path = "../lptr-cap-terminal" }
+# The attach client keeps a replica of the pane grid.
+lptr-grid = { path = "../lptr-grid" }
 lptr-daemon = { path = "../lptr-daemon", default-features = false }
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
@@ -58,14 +68,18 @@ unicode-width = "0.2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "time", "net"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 zeroize = "1.9.0"
+# The attach client rebuilds each sequence of a frame through the parser
+# of the pane grid. No byte passes unread.
+vte = { version = "=0.15.0", default-features = false }
 
 [dev-dependencies]
 assert_cmd = "2"
+# The pty harness reads its screen through the test view of the grid.
+lptr-grid = { path = "../lptr-grid", features = ["test-util"] }
 lptr = { path = ".", default-features = false, features = [
     "close-test-hooks",
     "test-util",
 ] }
-data-encoding = "2.11.1"
 fluent-bundle = "0.16.0"
 hostname = "0.4.2"
 lptr-identity = { path = "../lptr-identity" }
@@ -73,6 +87,8 @@ lptr-proto = { path = "../lptr-proto" }
 sha2 = "0.11.0"
 socket2 = "0.6.5"
 tempfile = "3"
+# The key tests run the release timer of the attach on paused time.
+tokio = { version = "1", features = ["test-util"] }
 toml = "1.1.4"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

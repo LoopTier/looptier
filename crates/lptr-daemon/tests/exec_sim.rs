@@ -1,15 +1,16 @@
 //! Simulation tests of one command on a gated stream.
 //!
 //! The Target is a real Service with its stream gate, its provider
-//! registry, and its process registry. The Controller end is a raw peer
-//! that the case drives frame by frame. No real network takes part, and
-//! every command is a real child process of the test.
+//! registry, and its process registry. Its session holder runs in this
+//! process, and each command is an exec child of that holder without a
+//! session. The Controller end is a raw peer that the case drives frame
+//! by frame with the messages of the session protocol. No real network
+//! takes part, and every command is a real child process of the test.
 
 mod common;
 
 use common::exec::{ExecFixture, STEP, TERMINAL};
-use lptr_cap_terminal::ExecMsg;
-use lptr_cap_terminal::wire::{FD_STDERR, FD_STDOUT};
+use lptr_cap_terminal::session_msg::{FD_STDERR, FD_STDOUT, SessionMsg};
 use lptr_secure::mux::MuxEvent;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -74,9 +75,10 @@ impl Write for LogSink {
 /// bytes of each descriptor in order. It reads the exit code of the
 /// command. The registry of the Target holds no entry after the exit.
 ///
-/// Falsification: drop the standard error reader of `relay`
-/// (`lptr-cap-terminal/src/provider.rs`). The error output then stays
-/// empty and the case goes RED.
+/// Falsification: let the error reader of `job::run`
+/// (`lptr-cap-terminal/src/holder/job.rs`) mark its blocks as the
+/// standard output. The error output then stays empty and the case goes
+/// RED.
 #[tokio::test]
 async fn exec_streams_stdout_and_stderr_in_order() {
     let mut fixture = ExecFixture::start().await;
@@ -171,10 +173,10 @@ async fn two_execs_run_on_two_streams() {
 /// Single quotes hold the same meaning in every such shell, so each
 /// one gives the same bytes.
 ///
-/// Falsification: in the relay `spawn.rs` of the terminal capability
-/// crate, change the data of `ExecMsg::Output`. Map each 0x0d byte of
+/// Falsification: in `read_blocks` of the holder job
+/// (`lptr-cap-terminal/src/holder/job.rs`), map each 0x0d byte of
 /// `buffer[..read]` to 0x0a. The case then fails at the first carriage
-/// return, index 13, with "every byte must cross unchanged".
+/// return, with "every byte must cross unchanged".
 #[tokio::test]
 async fn binary_bytes_unchanged() {
     let mut fixture = ExecFixture::start().await;
@@ -272,9 +274,10 @@ async fn exec_crosses_key_update() {
 /// The Target answers nothing, starts no process, and closes the whole
 /// Session of that Controller.
 ///
-/// Falsification: let the violation arm of `read_start`
-/// (`lptr-cap-terminal/src/provider.rs`) close the stream alone. The
-/// Session then stays open and the case goes RED.
+/// Falsification: let `TerminalService::serve`
+/// (`src/process/terminal.rs`) close a stream with a first message that
+/// is no request, without the violation. The Session then stays open
+/// and the case goes RED.
 #[tokio::test]
 async fn exec_before_start_closes_session() {
     let mut fixture = ExecFixture::start().await;
@@ -282,7 +285,7 @@ async fn exec_before_start_closes_session() {
     fixture
         .send(
             stream_id,
-            &ExecMsg::Output {
+            &SessionMsg::ExecOutput {
                 fd: FD_STDOUT,
                 data: b"from the controller".to_vec(),
             },
@@ -294,7 +297,7 @@ async fn exec_before_start_closes_session() {
         "a message before the start must close the Session"
     );
     assert_eq!(
-        fixture.daemon.processes().len(),
+        fixture.daemon.processes().row_count(),
         0,
         "the Target must start no process"
     );
@@ -305,9 +308,9 @@ async fn exec_before_start_closes_session() {
 /// The process of the first command ends with that Session, and the
 /// registry keeps no entry.
 ///
-/// Falsification: let the data arm of `inbound`
-/// (`lptr-cap-terminal/src/provider.rs`) ignore a second start. The
-/// Session then stays open and the case goes RED.
+/// Falsification: let `Flow::admits` (`src/process/terminal.rs`) admit
+/// a second `exec_start` of an exec flow. The Session then stays open
+/// and the case goes RED.
 #[tokio::test]
 async fn second_exec_start_closes_session() {
     let mut fixture = ExecFixture::start().await;
@@ -329,15 +332,20 @@ async fn second_exec_start_closes_session() {
     );
 }
 
-/// The log of one exec holds no command text and no output.
+/// The log of one exec holds no word of the command and no output.
 ///
 /// The Target writes one line at the start and one at the end. The
-/// start line names the peer, the process, the first word, and the
-/// length. No line holds the rest of the command, and no line holds one
-/// byte of the output.
+/// start line holds the peer, the process, and the byte length, and no
+/// other field. The end line holds the exit status. No line holds a word
+/// of the command, and no line holds one byte of the output.
 ///
-/// Falsification: log the command of the entry in `RegistryPort::register`
-/// (`src/process/terminal.rs`). The text assertion then goes RED.
+/// A second command starts with a secret assignment, `TOKEN=<marker>`.
+/// Its first word also holds an escape sequence and a direction
+/// override. No line holds a part of that word.
+///
+/// Falsification: put the first word of the command back in the start
+/// line (`log_exec_start` in `src/process/terminal.rs`). The field
+/// assertion and the secret assertion then go RED.
 #[tokio::test]
 async fn exec_log_lines_redacted() {
     let sink = LogSink::new();
@@ -363,61 +371,40 @@ async fn exec_log_lines_redacted() {
 
     drop(guard);
     let log = sink.text();
-    assert!(
-        log.contains("exec start"),
-        "the Target must write the start line: {log}"
-    );
-    assert!(
-        log.contains("exec end"),
-        "the Target must write the end line: {log}"
-    );
     assert_eq!(
         log.matches("exec start").count(),
         1,
-        "one command writes one start line"
+        "one command writes one start line: {log}"
     );
     assert_eq!(
         log.matches("exec end").count(),
         1,
-        "one command writes one end line"
+        "one command writes one end line: {log}"
     );
     assert!(
-        !log.contains("MARKER-7f3a"),
-        "no line holds the command text or the output: {log}"
+        !log.contains("MARKER-7f3a") && !log.contains("echo"),
+        "no line holds a word of the command or the output: {log}"
     );
+    let start = line_of(&log, "exec start");
     assert!(
-        log.contains("first=echo"),
-        "the start line names the first word: {log}"
+        start.ends_with(&format!(
+            "exec start peer={peer_short} process={process} bytes={}",
+            command.len()
+        )),
+        "the start line holds the peer, the process, and the length alone: {start}"
     );
+    let end = line_of(&log, "exec end");
     assert!(
-        log.contains(&format!("bytes={}", command.len())),
-        "the start line names the byte length: {log}"
+        end.ends_with(&format!(
+            "exec end peer={peer_short} process={process} status=code 0"
+        )),
+        "the end line holds the peer, the process, and the status alone: {end}"
     );
-    assert!(
-        log.contains("status=code 0"),
-        "the end line names the exit status: {log}"
-    );
-    for word in ["exec start", "exec end"] {
-        let line = log
-            .lines()
-            .find(|line| line.contains(word))
-            .unwrap_or_else(|| panic!("the Target must write the {word} line: {log}"));
-        assert!(
-            line.contains(&format!("peer={peer_short}")),
-            "the {word} line names the short identifier of the peer: {line}"
-        );
-        assert!(
-            line.contains(&format!("process={process}")),
-            "the {word} line names the registry identifier: {line}"
-        );
-    }
 
-    // The first word comes from the Controller. A word with an escape
-    // sequence, a line break, or an override reaches the line in its
-    // visible form alone. The field ends after the bound of the log
-    // with the cut mark.
-    let hostile = format!("ec\u{1b}[31m\u{202e}ho{}", "z".repeat(300));
-    let hostile_command = format!("{hostile} MARKER-8b2c");
+    // A secret as the first word. The word also holds an escape
+    // sequence, a direction override, and a long tail.
+    let secret = format!("TOKEN=SECRET-8b2c\u{1b}[31m\u{202e}{}", "z".repeat(300));
+    let hostile_command = format!("{secret} true");
     let sink2 = LogSink::new();
     let writer2 = sink2.clone();
     let subscriber2 = tracing_subscriber::fmt()
@@ -428,50 +415,39 @@ async fn exec_log_lines_redacted() {
     let guard2 = tracing::subscriber::set_default(subscriber2);
     let stream_id = fixture.open_exec().await;
     fixture.start_command(stream_id, &hostile_command).await;
-    let _ = fixture.read_exec(stream_id).await;
+    let hostile = fixture.read_exec(stream_id).await;
     drop(guard2);
+    assert_eq!(hostile.code, Some(0), "the command must run");
+    let process = hostile
+        .id
+        .clone()
+        .expect("the Controller must read the registry identifier");
 
     let log = sink2.text();
-    let start = log
-        .lines()
-        .find(|line| line.contains("exec start"))
-        .unwrap_or_else(|| panic!("the Target must write the start line: {log}"));
-    // The field holds 24 characters of the visible form and then the
-    // cut mark. The byte length of the whole text follows it.
-    let shown = "ec\\x1b[31m\\u{202e}hozzzz";
-    assert_eq!(
-        shown.chars().count(),
-        FIRST_WORD_LOG_CHARACTERS,
-        "the case names the bound of the field"
-    );
+    let start = line_of(&log, "exec start");
     assert!(
-        start.contains(&format!(
-            "first={shown}\u{2026} bytes={}",
+        start.ends_with(&format!(
+            "exec start peer={peer_short} process={process} bytes={}",
             hostile_command.len()
         )),
-        "the field holds the bounded visible word, then the length: {start}"
+        "the start line holds the peer, the process, and the length alone: {start}"
     );
+    for part in ["TOKEN", "SECRET-8b2c", "zzzz"] {
+        assert!(!log.contains(part), "no line holds {part}: {log}");
+    }
     assert!(!log.contains('\u{1b}'), "no escape reaches the log: {log}");
     assert!(
         !log.contains('\u{202e}'),
         "no override reaches the log: {log}"
     );
-    assert!(
-        !log.contains(&hostile),
-        "the whole word never stands in the log: {log}"
-    );
-    assert!(
-        !log.contains("MARKER-8b2c"),
-        "no line holds the command text: {log}"
-    );
 }
 
-/// How many characters of the visible first word a log line holds.
-///
-/// The value is the bound of `FIRST_WORD_LOG_LIMIT` in
-/// `lptr-daemon/src/process/terminal.rs`. The case names it here, so
-/// a change of the bound reaches this case.
-const FIRST_WORD_LOG_CHARACTERS: usize = 24;
+/// The one line of a log that holds a message.
+fn line_of<'a>(log: &'a str, message: &str) -> &'a str {
+    log.lines()
+        .find(|line| line.contains(message))
+        .unwrap_or_else(|| panic!("the Target must write the {message} line: {log}"))
+}
 
 /// The stream close ends the process group of the command.
 ///
@@ -481,9 +457,9 @@ const FIRST_WORD_LOG_CHARACTERS: usize = 24;
 /// The case reads the process of the operating system, not the entry
 /// alone. The registry holds an entry, and the group holds a process.
 ///
-/// Falsification: let the closed arm of `inbound`
-/// (`lptr-cap-terminal/src/provider.rs`) keep the command. The registry
-/// then holds its entry and the case goes RED.
+/// Falsification: let `watch_controller` of the holder job
+/// (`lptr-cap-terminal/src/holder/job.rs`) keep the child at the end of
+/// its connection. The group then runs on and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_close_ends_group_within_five_seconds() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -530,10 +506,10 @@ async fn stream_close_ends_group_within_five_seconds() {
 /// group of each command of that Controller. The Controller then reads
 /// the end of its connection.
 ///
-/// Falsification: drop the `end_for` call after the loop of
-/// `run_session_with_policy_inner` (`src/lib.rs`) and the
-/// `end_peer_processes` call of its ending path. The group then runs
-/// on and the case goes RED.
+/// Falsification: let `watch_controller` of the holder job
+/// (`lptr-cap-terminal/src/holder/job.rs`) keep the child at the end of
+/// its connection. The relay of the lost Session closes that
+/// connection, the group runs on, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_drop_ends_group_and_reports_loss() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -593,10 +569,10 @@ async fn session_drop_ends_group_and_reports_loss() {
 /// The Controller reads the exit message of its command, and the
 /// Session closes after that message. The registry keeps no entry.
 ///
-/// Falsification: move the `end_processes` call of
-/// `revoke_grant_by_prefix` (`src/session_lifecycle.rs`) back behind
-/// the wait for the ends of the connections. The Controller then reads
-/// no exit message and the case goes RED.
+/// Falsification: drop the `exec_stop` that the relay sends to the
+/// holder at the close of a streamed exec (`src/process/terminal.rs`).
+/// The Controller then reads no exit message before the close, and the
+/// case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoke_ends_process_then_closes_session() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -616,7 +592,7 @@ async fn revoke_ends_process_then_closes_session() {
         "the command must start"
     );
     match fixture.next_message(stream_id).await {
-        Some(ExecMsg::Started { .. }) => {}
+        Some(SessionMsg::ExecStarted { .. }) => {}
         other => panic!("the Target must report the start, got {other:?}"),
     }
 
@@ -647,7 +623,7 @@ async fn revoke_ends_process_then_closes_session() {
 
     assert_eq!(
         exit,
-        Some(ExecMsg::Exit {
+        Some(SessionMsg::ExecExit {
             code: None,
             signal: Some(15),
         }),
@@ -665,14 +641,16 @@ async fn revoke_ends_process_then_closes_session() {
     );
 }
 
-/// The stop of the Service ends every process first.
+/// The stop of the Service ends every streamed process.
 ///
-/// The Service asks every process to end and waits for the ends. No
-/// command of any Controller survives the stop.
+/// Two commands run on two streams. The Service stops as `service run`
+/// does and drops every Session. The relay of each stream ends, and the
+/// holder ends each group by the group rule. No command of any
+/// Controller survives the stop, and the registry holds no row.
 ///
-/// Falsification: drop the `wait_empty_until` call of
-/// `Daemon::end_all_processes` (`src/lib.rs`). The call then returns
-/// while the group still runs and the case goes RED.
+/// Falsification: let `watch_controller` of the holder job
+/// (`lptr-cap-terminal/src/holder/job.rs`) keep the child at the end of
+/// its connection. The groups then run on, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn service_stop_ends_every_process() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -701,30 +679,16 @@ async fn service_stop_ends_every_process() {
         "both commands must start"
     );
 
-    let asked = fixture.daemon.end_all_processes().await;
-    let first_gone = !process_lives(first_pid);
-    let second_gone = !process_lives(second_pid);
-    let empty = fixture.daemon.processes().is_empty();
-    // The Session of the peer still stands here. Both groups therefore
-    // met their signal before the Sessions close.
-    let session_open = fixture
-        .daemon
-        .sessions()
-        .lock()
-        .expect("the table lock must hold")
-        .get(&fixture.peer_id())
-        .is_some();
+    fixture.stop_the_service().await;
+    let first_gone = process_gone_within(first_pid, FIRST_SIGNAL_BOUND).await;
+    let second_gone = process_gone_within(second_pid, FIRST_SIGNAL_BOUND).await;
+    let empty = fixture.registry_empty_within(FIRST_SIGNAL_BOUND).await;
     end_process(first_pid);
     end_process(second_pid);
 
-    assert!(
-        session_open,
-        "the stop ends both groups before it closes the Sessions"
-    );
-    assert_eq!(asked, 2, "the stop asks every process of the Service");
     assert!(first_gone, "the first command must not survive the stop");
     assert!(second_gone, "the second command must not survive the stop");
-    assert!(empty, "the registry must be empty when the stop returns");
+    assert!(empty, "the registry must hold no row after the stop");
 }
 
 /// Every end path drops the entry within five seconds.
@@ -733,9 +697,9 @@ async fn service_stop_ends_every_process() {
 /// Session all end the command. The registry holds no entry after each
 /// of them.
 ///
-/// Falsification: drop the `remove` call at the end of
-/// `TerminalProvider::handle` (`lptr-cap-terminal/src/provider.rs`).
-/// The first step then holds its entry and the case goes RED.
+/// Falsification: let `watch_controller` of the holder job
+/// (`lptr-cap-terminal/src/holder/job.rs`) never ask for the end. The
+/// first step then holds its row and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entry_gone_within_five_seconds_on_each_end() {
     let mut fixture = ExecFixture::start().await;
@@ -747,7 +711,7 @@ async fn entry_gone_within_five_seconds_on_each_end() {
         fixture.wait_for_processes(1).await,
         "the first command must start"
     );
-    fixture.send(first, &ExecMsg::Stop {}).await;
+    fixture.send(first, &SessionMsg::ExecStop {}).await;
     assert!(
         fixture.registry_empty_within(Duration::from_secs(5)).await,
         "the stop must drop the entry within five seconds"
@@ -844,7 +808,7 @@ async fn no_grant_refused_within_five_seconds_no_entry() {
         "the Target must close the refused stream"
     );
     assert_eq!(
-        fixture.daemon.processes().len(),
+        fixture.daemon.processes().row_count(),
         0,
         "the refusal starts no process"
     );
@@ -919,7 +883,7 @@ async fn revoked_grant_refused_no_entry() {
         "the refused stream never reaches the provider"
     );
     assert_eq!(
-        fixture.daemon.processes().len(),
+        fixture.daemon.processes().row_count(),
         0,
         "the refusal starts no process"
     );
@@ -956,7 +920,7 @@ async fn a_revoked_first_contact_grant_refuses_the_handshake() {
         "the refusal leaves no entry"
     );
     assert_eq!(
-        fixture.daemon.processes().len(),
+        fixture.daemon.processes().row_count(),
         0,
         "the refusal starts no process"
     );
@@ -994,9 +958,10 @@ async fn revoke_the_grant(fixture: &ExecFixture) {
 /// The case covers the descriptor of the error output on its own. A
 /// reader that ends early cannot hide the exit status.
 ///
-/// Falsification: let `relay` (`lptr-cap-terminal/src/provider.rs`)
-/// wait for the standard output alone. The case then holds at the bound
-/// and goes RED.
+/// Falsification: let the error reader of `job::run`
+/// (`lptr-cap-terminal/src/holder/job.rs`) mark its blocks as the
+/// standard output. The error output then stays empty and the case goes
+/// RED.
 #[tokio::test]
 async fn stderr_only_command_ends() {
     let mut fixture = ExecFixture::start().await;
@@ -1070,9 +1035,8 @@ async fn wait_for_pid(path: &std::path::Path) -> i32 {
 /// runs on. The Target holds the timer of the second signal until the
 /// group is gone. No member of the group survives the command.
 ///
-/// Falsification: drop the `kill_at.is_some()` term of the loop
-/// condition in `relay` (`lptr-cap-terminal/src/provider.rs`). The
-/// relay then leaves at the exit of the first shell. The second shell
+/// Falsification: let `EndState::kill` (`lptr-cap-terminal/src/spawn.rs`)
+/// and the last SIGKILL of `job::run` send nothing. The member then
 /// keeps running, and the case goes RED at the end of the group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sigterm_ignored_gets_sigkill() {
@@ -1135,10 +1099,9 @@ async fn sigterm_ignored_gets_sigkill() {
 /// The Controller therefore reads that line and the exit code, not the
 /// exit alone.
 ///
-/// Falsification: put the `!ending` guard back on the block arm of
-/// `relay` (`lptr-cap-terminal/src/provider.rs`). The relay then stops
-/// reading the pipes at the stop, the line never arrives, and the case
-/// goes RED.
+/// Falsification: let the stop arm of `job::run`
+/// (`lptr-cap-terminal/src/holder/job.rs`) end the reads of the pipes.
+/// The line then never arrives, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn output_after_the_stop_reaches_the_controller() {
     let mut fixture = ExecFixture::start().await;
@@ -1152,7 +1115,7 @@ async fn output_after_the_stop_reaches_the_controller() {
     );
     // The command reaches its `sleep` before the stop.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    fixture.send(stream_id, &ExecMsg::Stop {}).await;
+    fixture.send(stream_id, &SessionMsg::ExecStop {}).await;
 
     let result = fixture.read_exec(stream_id).await;
     assert_eq!(
@@ -1174,10 +1137,10 @@ async fn output_after_the_stop_reaches_the_controller() {
 /// share that deadline. A Controller that grants no credit therefore
 /// holds the revoke for one bound, and no stage adds a second one.
 ///
-/// Falsification: give the last message and the drain of
-/// `TerminalProvider::handle` (`lptr-cap-terminal/src/provider.rs`)
-/// their own bounds again. The entry then stays past the deadline of
-/// the revoke and the case goes RED.
+/// Falsification: let `EndState::kill` (`lptr-cap-terminal/src/spawn.rs`)
+/// and the last SIGKILL of `job::run` send nothing. The group then keeps
+/// the first signal. The row stays past the deadline of the revoke, and
+/// the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -1258,10 +1221,10 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
 /// measures every clause from one ask time and adds the room of the
 /// scheduler.
 ///
-/// Falsification: build the deadline of the end in `begin_end`
-/// (`lptr-cap-terminal/src/provider.rs`) from the clock of the
-/// provider. The relay then holds its own bound and the case goes RED
-/// at the entry.
+/// Falsification: drop the `exec_stop` that the relay sends to the
+/// holder at the close of a streamed exec (`src/process/terminal.rs`).
+/// The child then runs until the drain bound of the relay, and the case
+/// goes RED at the row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoke_on_the_first_signal_holds_five_seconds() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -1359,7 +1322,7 @@ async fn a_revoke_waits_for_a_slow_end_before_it_closes() {
         "the command must start"
     );
     match fixture.next_message(stream_id).await {
-        Some(ExecMsg::Started { .. }) => {}
+        Some(SessionMsg::ExecStarted { .. }) => {}
         other => panic!("the Target must report the start, got {other:?}"),
     }
 
@@ -1381,7 +1344,7 @@ async fn a_revoke_waits_for_a_slow_end_before_it_closes() {
     let exit = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match fixture.next_message(stream_id).await {
-                Some(ExecMsg::Output { .. }) => continue,
+                Some(SessionMsg::ExecOutput { .. }) => continue,
                 other => return other,
             }
         }
@@ -1397,7 +1360,7 @@ async fn a_revoke_waits_for_a_slow_end_before_it_closes() {
 
     assert_eq!(
         exit,
-        Some(ExecMsg::Exit {
+        Some(SessionMsg::ExecExit {
             code: Some(7),
             signal: None,
         }),
@@ -1488,7 +1451,11 @@ async fn a_slow_reader_inside_the_bound_loses_no_output() {
     const PAUSE: Duration = Duration::from_secs(1);
 
     /// How many bytes the command of this case writes.
-    const BYTES: usize = 300_000;
+    ///
+    /// The count passes the credit window of the stream and every buffer
+    /// between the child and the Controller. The child thus still runs
+    /// when the case looks for its row.
+    const BYTES: usize = 4 * 1024 * 1024;
 
     let mut fixture = ExecFixture::start_with_write_stall(STALL).await;
     let stream_id = fixture.open_exec().await;
@@ -1590,6 +1557,96 @@ async fn a_key_update_on_a_stalled_reader_closes_the_session() {
     );
     assert!(entry_gone, "the entry must leave the registry");
     assert!(gone, "the process group of the command must end");
+}
+
+/// A key update that comes due inside a write turn keeps the bound of
+/// that turn.
+///
+/// The command writes without end, and the Controller reads nothing. One
+/// write of the Session therefore waits for room. The time trigger of the
+/// key update passes during that wait, so the refresh comes in the same
+/// turn. The Controller then reads again, and the write ends. The refresh
+/// writes its record, and the adapter holds its flush: the peer takes no
+/// more bytes.
+///
+/// The turn started before the trigger. The Session closes one write bound
+/// after that start: one bound, not two. The command then meets the end
+/// sequence.
+///
+/// Falsification: give the refresh of `write_session_frame`
+/// (`lptr-daemon/src/lib.rs`) a deadline of its own. The Session then
+/// closes one bound after the resumed read, and the bound assertion goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_update_due_inside_a_write_turn_keeps_one_bound() {
+    /// The write bound of the Session of this case.
+    const STALL: Duration = Duration::from_secs(4);
+
+    /// The time trigger of the key update of this case.
+    ///
+    /// The value stands well above the start of the command. The write
+    /// of the Session thus waits for room before the trigger passes.
+    const TRIGGER: Duration = Duration::from_secs(2);
+
+    /// How long after the trigger the Controller reads again.
+    ///
+    /// The trigger and this wait stay one second under the write bound.
+    /// The waiting write thus ends before its bound.
+    const RESUME_AFTER: Duration = Duration::from_secs(1);
+
+    /// The volume trigger of this case.
+    ///
+    /// The value is the trigger of the protocol. The bytes of this case
+    /// never reach it, so the time trigger alone fires.
+    const NO_VOLUME: u64 = 1 << 30;
+
+    let mut fixture = ExecFixture::start_with_key_update_stall((NO_VOLUME, TRIGGER), STALL).await;
+    // The key state of the Session started before this moment.
+    let opened = std::time::Instant::now();
+    let stream_id = fixture.open_exec().await;
+    fixture.start_command(stream_id, "exec cat /dev/zero").await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    let resume_at = opened + TRIGGER + RESUME_AFTER;
+    tokio::time::sleep_until(resume_at.into()).await;
+    // The trigger passed while the write waited. A Session between two
+    // turns would refresh on its timer, and the flag would stand now.
+    assert!(
+        !fixture.key_update_started(),
+        "the write of the Session waits over the trigger"
+    );
+
+    // The Controller reads until the Target sends no more.
+    let mut output = 0usize;
+    while let Some(message) = fixture
+        .try_next_message(stream_id, Duration::from_millis(300))
+        .await
+    {
+        if let SessionMsg::ExecOutput { data, .. } = message {
+            output += data.len();
+        }
+    }
+    let closed = fixture.session_ended().await;
+    let closed_at = std::time::Instant::now();
+    let refreshed = fixture.key_update_started();
+    let entry_gone = fixture
+        .registry_empty_within(SECOND_SIGNAL_BOUND + MARGIN)
+        .await;
+
+    assert!(output > 0, "the Controller reads the output of the write");
+    assert!(refreshed, "the turn must refresh the traffic keys");
+    assert!(closed, "the Target must close the Session of that peer");
+    // The turn started before the trigger, so one bound from the trigger
+    // covers it.
+    assert!(
+        closed_at < opened + TRIGGER + STALL + MARGIN,
+        "the Session closes one bound after the start of the turn: {:?} after the resumed read",
+        closed_at.duration_since(resume_at)
+    );
+    assert!(entry_gone, "the entry must leave the registry");
 }
 
 /// How many characters of a visible stream purpose a log line holds.

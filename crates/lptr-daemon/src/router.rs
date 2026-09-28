@@ -29,14 +29,18 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         return unknown_command(cmd);
     }
     match cmd {
-        CMD_STATUS => handle_status(daemon),
+        CMD_STATUS => handle_status(daemon).await,
         CMD_SERVICE_INFO => handle_service_info(daemon),
         CMD_SELF => handle_self(daemon),
         CMD_DISCOVER => handle_discover(daemon, params).await,
         CMD_PING => handle_ping(daemon, params).await,
         CMD_PATHS => handle_paths(daemon, params).await,
         // CMD_CONTROL_REQUEST is handled inline in ipc_server (streaming flow).
-        // CMD_TERMINAL_EXEC is handled inline in ipc_server (streaming reply).
+        // CMD_TERMINAL_EXEC and CMD_TERMINAL_RESULT are handled inline in
+        // ipc_server (streaming reply).
+        // CMD_TERMINAL_NEW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_LIST,
+        // CMD_TERMINAL_SHOW, and CMD_TERMINAL_STOP are handled inline in
+        // ipc_server (one terminal stream each).
         CMD_CONTROL_STATUS => handle_control_status(daemon, params),
         CMD_CONTROL_CANCEL => handle_control_cancel(daemon, params),
         CMD_CONTROL_LIST => handle_control_list(daemon),
@@ -51,8 +55,8 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_NETWORK_LOCAL => handle_network_local(daemon).await,
         CMD_NETWORK_SHOW => handle_network_show(daemon, params).await,
         CMD_NETWORK_PEERS => handle_network_peers(daemon, params).await,
-        CMD_PROCESS_LIST => handle_process_list(daemon, params),
-        CMD_PROCESS_SHOW => handle_process_show(daemon, params),
+        CMD_PROCESS_LIST => handle_process_list(daemon, params).await,
+        CMD_PROCESS_SHOW => handle_process_show(daemon, params).await,
         CMD_PROCESS_STOP => handle_process_stop(daemon, params).await,
         _ => unknown_command(cmd),
     }
@@ -92,7 +96,12 @@ pub fn check_version(v: u32) -> Option<ServerMsg> {
 // ---------------------------------------------------------------------------
 
 /// Handle the `status` command.
-fn handle_status(daemon: &Daemon) -> ServerMsg {
+///
+/// The process count equals the number of rows of `process list`. The
+/// handler thus brings the mirror of the local holder up to date first, as
+/// the list does. It never starts a holder.
+async fn handle_status(daemon: &Daemon) -> ServerMsg {
+    daemon.terminal().refresh_mirror().await;
     let result = daemon.status_result();
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
@@ -777,7 +786,9 @@ fn handle_grant_list(daemon: &Daemon) -> ServerMsg {
 ///
 /// The argument resolves against the records with a grant. A Point
 /// without a grant gets the `no_grant` error. The handler opens no
-/// connection.
+/// connection to the Point. The process count reads the mirror of the
+/// local holder. The handler thus brings the mirror up to date first, as
+/// `process list` does. It never starts a holder.
 async fn handle_grant_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let pp: PointParams = match decode_params(params) {
         Ok(v) => v,
@@ -799,6 +810,7 @@ async fn handle_grant_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     };
 
     let (address, network) = last_known_address(daemon, &point.id).await;
+    daemon.terminal().refresh_mirror().await;
     let result = GrantShowResult {
         id: point.id.full(),
         short_id: point.id.short(),
@@ -818,7 +830,7 @@ async fn handle_grant_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 /// Handle the `grant_revoke` command.
 ///
 /// The command removes the grant, closes every Session with the Point,
-/// and ends its processes. The record stays when this Point also
+/// and ends its streamed exec children. The record stays when this Point also
 /// controls the Point. A Point without a grant gets the `no_grant`
 /// error, and nothing changes.
 async fn handle_grant_revoke(daemon: &Daemon, params: &[u8]) -> ServerMsg {
@@ -1002,18 +1014,21 @@ fn process_not_found() -> ServerMsg {
 
 /// Handle the `process_list` command.
 ///
-/// The list holds the entries of the registry in start order. A kind
-/// word keeps the entries of that kind alone. A word that no entry
-/// carries gives the empty list. The reserved agent word is such a
-/// word in this release.
+/// The list holds the entries of the registry in start order. They are the
+/// processes of the Service and the terminal sessions of the holder. A kind
+/// word keeps the entries of that kind alone. A word that no entry carries
+/// gives the empty list. The reserved agent word is such a word in this
+/// release.
 ///
-/// The handler reads the local registry of this Service. It opens no
-/// connection, and no message of the wire reaches it.
-fn handle_process_list(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+/// The handler reads the local registry of this Service. It brings the
+/// mirror of the local holder up to date first, and it never starts a
+/// holder. No message of the wire reaches it.
+async fn handle_process_list(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let lp: ProcessListParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
+    daemon.terminal().refresh_mirror().await;
     let processes = match lp.kind.as_deref() {
         None => process_infos(daemon, None),
         Some(word) => match crate::ProcessKind::from_word(word) {
@@ -1032,15 +1047,16 @@ fn handle_process_list(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 /// The argument is the full process ID. An ID that no entry holds
 /// gives the not-found error, and an entry that already left gives the
 /// same error.
-fn handle_process_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+async fn handle_process_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let ip: IdParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
-    let Some(entry) = daemon.processes().get(&ip.id) else {
+    daemon.terminal().refresh_mirror().await;
+    let Some(row) = daemon.processes().row(&ip.id) else {
         return process_not_found();
     };
-    match encode_result(&daemon.process_info(&entry)) {
+    match encode_result(&daemon.row_info(&row)) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
     }
@@ -1048,22 +1064,28 @@ fn handle_process_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
 /// Handle the `process_stop` command.
 ///
-/// The argument is the full process ID. The Service ends the process
-/// group of that entry and waits for the exit. The reply carries the
-/// number of the signal that ended the process.
+/// The argument is the full process ID. The holder closes the pty of a
+/// terminal session, and it ends the process group of an exec child. The
+/// reply names one of three ends. It is the signal, the own exit code, or the
+/// process ID of a shell that still runs.
 ///
 /// An ID that no entry holds gives the not-found error, and an entry
 /// that already left gives the same error. The Service then signals
-/// nothing.
+/// nothing. A fault of the holder gives its error code.
 async fn handle_process_stop(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let ip: IdParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
-    let Ok(signal) = daemon.stop_process(&ip.id).await else {
-        return process_not_found();
+    daemon.terminal().refresh_mirror().await;
+    let end = match daemon.stop_process(&ip.id).await {
+        Ok(end) => end,
+        Err(crate::ProcessStopError::NotFound(_)) => return process_not_found(),
+        Err(crate::ProcessStopError::Holder { code }) => {
+            return ServerMsg::err(crate::ipc_server::terminal_error(&code));
+        }
     };
-    match encode_result(&ProcessStopResult { id: ip.id, signal }) {
+    match encode_result(&ProcessStopResult { id: ip.id, end }) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
     }
@@ -1076,9 +1098,9 @@ async fn handle_process_stop(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 fn process_infos(daemon: &Daemon, kind: Option<crate::ProcessKind>) -> Vec<ProcessInfo> {
     daemon
         .processes()
-        .list(kind)
+        .rows(kind)
         .iter()
-        .map(|entry| daemon.process_info(entry))
+        .map(|row| daemon.row_info(row))
         .collect()
 }
 
@@ -2671,7 +2693,7 @@ mod tests {
         );
         assert_eq!(
             revoked.processes_ended, 0,
-            "the process hook ends no process"
+            "no synchronous exec child of the peer runs"
         );
 
         assert!(

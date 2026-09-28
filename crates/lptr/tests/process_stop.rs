@@ -165,15 +165,20 @@ fn trapped_command(pid_file: &Path) -> String {
 
 /// The identifier and the process group of every entry of the table.
 ///
-/// An entry stands before the spawn, and it carries its process group
-/// after it. The call waits until every entry carries one.
+/// A command runs as a child of the session holder. Its shell leads its
+/// own process group, so the process ID of the row names the group. The
+/// call waits until every entry carries one.
 async fn entry_groups(fixture: &Fixture) -> Vec<(String, i32)> {
     let deadline = Instant::now() + WAIT_BOUND;
     loop {
-        let entries = fixture.target.daemon().processes().list(None);
+        let entries = fixture.target.daemon().processes().rows(None);
         let groups: Vec<(String, i32)> = entries
             .iter()
-            .filter_map(|entry| entry.pgid.map(|pgid| (entry.id.clone(), pgid)))
+            .filter_map(|row| match row {
+                lptr_daemon::ProcessRow::Holder(entry) => i32::try_from(entry.pid)
+                    .ok()
+                    .map(|pgid| (entry.id.clone(), pgid)),
+            })
             .collect();
         if !entries.is_empty() && groups.len() == entries.len() {
             return groups;
@@ -244,7 +249,7 @@ async fn lan_stop_ends_sleep_controller_exits_143() {
         "a command that ends on the first signal answers inside one second: {took:?}"
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_none(),
+        fixture.target.daemon().processes().row(&id).is_none(),
         "the entry must leave the table"
     );
     assert!(
@@ -273,9 +278,10 @@ async fn lan_stop_ends_sleep_controller_exits_143() {
 /// second signal five seconds later. The line of the stop names that
 /// signal, and the Controller reports 137.
 ///
-/// Falsification: pass `Some(15)` to `remove_ended` in
-/// `RegistryPort::remove` (`lptr-daemon/src/process/terminal.rs`). The
-/// line then names the first signal and the case goes RED.
+/// Falsification: answer `ProcessEnd::Signal { number: 15 }` in
+/// `TerminalService::stop_child` (`lptr-daemon/src/process/terminal.rs`),
+/// in place of the end that the holder reports. The line then names the
+/// first signal and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_stop_trapped_controller_exits_137() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -314,7 +320,7 @@ async fn lan_stop_trapped_controller_exits_137() {
         "the shell of the command must be gone"
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_none(),
+        fixture.target.daemon().processes().row(&id).is_none(),
         "the entry must leave the table"
     );
     assert!(
@@ -373,14 +379,10 @@ async fn lan_stop_unknown_id_exits_one() {
         stopped.stdout_text()
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_some(),
+        fixture.target.daemon().processes().row(&id).is_some(),
         "the running entry stays in the table"
     );
-    assert_eq!(
-        fixture.target.daemon().processes().len(),
-        1,
-        "the table holds the one entry"
-    );
+    assert_eq!(fixture.entry_count(), 1, "the table holds the one entry");
     assert!(group_lives(group), "the refusal sends no signal");
 
     // The case ends its command and waits for the table. No process
@@ -399,10 +401,12 @@ async fn lan_stop_unknown_id_exits_one() {
 /// one. The second command of the case keeps its entry and its
 /// process.
 ///
-/// Falsification: keep the entry in the table in
-/// `ProcessRegistry::remove_ended`
-/// (`lptr-daemon/src/process/registry.rs`). The stop then ends with
-/// zero and the case goes RED.
+/// Falsification: answer a signal end for an ID that no row holds in
+/// `ProcessRegistry::stop` (`lptr-daemon/src/process/registry.rs`). The
+/// stop then ends with zero and the case goes RED. Drop the
+/// `mirror_remove` call of the `ChildRemoved` arm of `run_feed`
+/// (`lptr-daemon/src/process/mirror.rs`). The wait for one row then goes
+/// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_stop_ended_id_exits_one() {
     let fixture = Fixture::start(2).await;
@@ -435,7 +439,7 @@ async fn lan_stop_ended_id_exits_one() {
         stopped.stderr
     );
     assert_eq!(
-        fixture.target.daemon().processes().len(),
+        fixture.entry_count(),
         1,
         "the other command keeps its entry"
     );
@@ -494,7 +498,7 @@ async fn lan_stop_from_other_same_user_process_works() {
         "the call of another user must reach no command"
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_some(),
+        fixture.target.daemon().processes().row(&id).is_some(),
         "the refused call leaves the entry"
     );
     assert!(group_lives(group), "the refused call sends no signal");
@@ -509,12 +513,14 @@ async fn lan_stop_from_other_same_user_process_works() {
 
     assert_eq!(result.id, id, "the reply names the process");
     assert_eq!(
-        i64::from(result.signal),
-        SIGTERM_NUMBER,
+        result.end,
+        lptr_ipc::ProcessEnd::Signal {
+            number: SIGTERM_NUMBER as i32
+        },
         "the reply carries the number of the first signal"
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_none(),
+        fixture.target.daemon().processes().row(&id).is_none(),
         "the entry must leave the table"
     );
     assert!(
@@ -667,15 +673,20 @@ async fn lan_stop_lines_localized() {
 /// the second one meets the second signal. The service then exits with
 /// zero inside its bound.
 ///
-/// Falsification: drop the `end_all_processes` call of the shutdown
-/// order in `lptr/src/main.rs`. The two commands then survive the
-/// service and the case goes RED.
+/// Falsification: let `watch_controller` of the holder
+/// (`lptr-cap-terminal/src/holder/job.rs`) ask for no end. The two
+/// commands then survive the service and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_service_stop_leaves_no_child() {
     use common::seeded::{Markers, identity_id};
 
     let files = tempfile::TempDir::new().expect("the directory must exist");
     let target_dir = tempfile::TempDir::new().expect("the target directory must exist");
+    // The session holder of the Target runs the commands and outlives the
+    // Service. The guard ends it with the case.
+    let _holder = common::holders::HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
     let mut controller = Service::start();
 
     // The Target writes its own identity on its first start.
@@ -784,4 +795,367 @@ async fn lan_service_stop_leaves_no_child() {
     let second = wait_for_output(trapped).await;
     assert_ne!(first.code, 0, "the first command line reports the end");
     assert_ne!(second.code, 0, "the second command line reports the end");
+}
+
+/// Run one `lptr` command against a data directory and collect the output.
+async fn run_in(dir: &Path, arguments: &[&str]) -> Output {
+    let mut command = Fixture::command(dir, "C");
+    command.args(arguments);
+    wait_for_output(Guard::new(
+        command.spawn().expect("the lptr binary must start"),
+    ))
+    .await
+}
+
+/// The `processes` array of a JSON process list that passed.
+fn process_rows(output: &Output) -> Vec<serde_json::Value> {
+    assert_eq!(output.code, 0, "the list must pass: {}", output.stderr);
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the list must be JSON");
+    json["processes"]
+        .as_array()
+        .expect("the list holds processes")
+        .clone()
+}
+
+/// The terminal sessions of the holder stand in the registry, and the
+/// stop of each names how its shell ended.
+///
+/// The Target is a real `lptr service run` process without local discovery.
+/// The Controller starts three sessions. The first runs a normal shell, and
+/// the second a shell that exits with code 7 on SIGHUP. The third runs a
+/// shell that ignores SIGHUP. `process list` on the Target shows one entry of
+/// the terminal kind per session. Its ID is the session ID. It names the
+/// creator, the shell PID, the shell as the command, and the start directory.
+/// It holds no `session` field. An asynchronous exec child of the first
+/// session gets one entry too. The entry names its own ID, the calling
+/// Controller, the command, and the directory of the pane shell. It also
+/// names its PID, and the `session` field holds the session ID. `process show` gives the same entry. After a stop
+/// and a start of the Service the list holds the same rows, the child
+/// included. `process stop` of the child entry ends it by the group rule
+/// and names signal 15. A second child exits with 9 on SIGTERM: its stop
+/// names the own code 9. A third child exits by itself with 4 at the
+/// instant of its stop. The test hook of the holder makes that race. Its
+/// stop names the
+/// own code 4, not a signal. Each stopped child leaves the list. `process
+/// stop` of each session entry then names its end. The ends are signal 1,
+/// the own code 7, and the shell that still runs as process N. No line of
+/// a session names signal 15. The sessions leave the list, and the shell
+/// of the third one runs on.
+///
+/// Falsification: let `ProcessRegistry::rows` leave the mirror out. The
+/// list then holds no entry, and the first count assertion goes RED. Let
+/// the start of a mirror feed read no children (`read_children` in
+/// `lptr-daemon/src/process/mirror.rs`). The list after the restart then
+/// lacks the child, and the restart assertion goes RED. Let
+/// `ProcessRegistry::stop` send a child to the session stop of the holder.
+/// The child stop then names no process, and its assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_entry_results() {
+    use common::holders::{HolderGuard, alive, send_signal, wait_until};
+    use common::seeded::{Markers, identity_id, write_trust_named};
+
+    let english = catalog("en");
+    let mut controller = Service::start();
+    controller.serve_ipc();
+    let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let _guard = HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
+    common::write_identity(target_dir.path());
+    write_trust_named(
+        target_dir.path(),
+        &[(
+            controller.dir(),
+            Markers {
+                grant: Some(1_789_000_000),
+                link: None,
+            },
+            "desk",
+        )],
+    );
+    let work = tempfile::TempDir::new().expect("the work directory must exist");
+    // While this file exists, a child stop of the holder waits for the
+    // own end of the child first.
+    let late_marker = work.path().join("late-stop");
+    let late_var = lptr_cap_terminal::holder::CHILD_STOP_LATE_VAR;
+    let mut target = common::ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .env(late_var, &late_marker.display().to_string())
+        .start();
+    controller.seed_peer_process(target_dir.path(), "target", target.port);
+    let (target_id, _) = identity_id(target_dir.path());
+    let prefix = target_id[..12].to_string();
+
+    let cwd = work.path().display().to_string();
+    let shell = |name: &str, body: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = work.path().join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n{body}\nwhile :; do sleep 1; done\n"),
+        )
+        .expect("the script must be written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("the script must run");
+        path.display().to_string()
+    };
+    let coded = shell("coded-shell", "trap 'exit 7' HUP");
+    // The shell that ignores SIGHUP outlives its stop. It writes its
+    // process ID at its start, and the guard ends it with the case.
+    let deaf_pid_file = work.path().join("deaf.pid");
+    let _left = common::holders::PidFileGuard(vec![deaf_pid_file.clone()]);
+    let deaf = shell(
+        "deaf-shell",
+        &format!("trap '' HUP\necho $$ > '{}'", deaf_pid_file.display()),
+    );
+    let sessions = [("plain", "/bin/sh"), ("coded", &coded), ("deaf", &deaf)];
+    for (name, shell) in sessions {
+        let started = run_in(
+            controller.dir(),
+            &[
+                "terminal", "new", &prefix, "-d", "--name", name, "--shell", shell, "--cwd", &cwd,
+            ],
+        )
+        .await;
+        assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    }
+    let listed = run_in(controller.dir(), &["terminal", "list", &prefix, "--json"]).await;
+    assert_eq!(listed.code, 0, "the list must pass: {}", listed.stderr);
+    let listed: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).expect("the list must be JSON");
+    let session = |name: &str| -> (String, i64) {
+        let row = listed["sessions"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["name"] == name))
+            .unwrap_or_else(|| panic!("the session {name} must run"));
+        (
+            row["id"].as_str().unwrap_or_default().to_string(),
+            row["shell_pid"].as_i64().unwrap_or_default(),
+        )
+    };
+
+    let queued = run_in(
+        controller.dir(),
+        &[
+            "terminal",
+            "exec",
+            &prefix,
+            "--session",
+            "plain",
+            "--async",
+            "--",
+            "sleep",
+            "600",
+        ],
+    )
+    .await;
+    assert_eq!(queued.code, 0, "the child must start: {}", queued.stderr);
+    assert_eq!(queued.stdout_text(), "plain:1\n");
+    // The feed of the holder brings the child to the registry.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let rows = loop {
+        let rows = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
+        if rows.len() == 4 || std::time::Instant::now() >= deadline {
+            break rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        rows.len(),
+        4,
+        "one entry per session and per child: {rows:?}"
+    );
+    let child = &rows[3];
+    let (plain_id, _) = session("plain");
+    assert_eq!(
+        child["session"],
+        plain_id.as_str(),
+        "the session of the child"
+    );
+    assert_eq!(child["kind"], "terminal");
+    assert_eq!(child["controller_short_id"], controller.short_id());
+    assert_eq!(child["command"], "sleep 600", "the command text");
+    // The kernel reports the canonical path of the directory. On macOS
+    // the temporary directory stands behind a link.
+    let canonical = |path: &str| std::fs::canonicalize(path).expect("the path must resolve");
+    assert_eq!(
+        canonical(child["cwd"].as_str().unwrap_or_default()),
+        canonical(&cwd),
+        "the directory of the pane shell"
+    );
+    assert_eq!(child["state"], "running");
+    let child_id = child["id"]
+        .as_str()
+        .expect("the child has an ID")
+        .to_string();
+    assert_ne!(child_id, plain_id, "the child has an ID of its own");
+    let child_pid = i32::try_from(child["pid"].as_i64().expect("the child has a PID"))
+        .expect("the pid must fit");
+    assert!(alive(child_pid), "the child runs");
+    let child_shown = run_in(target_dir.path(), &["process", "show", &child_id, "--json"]).await;
+    let child_shown: serde_json::Value =
+        serde_json::from_slice(&child_shown.stdout).expect("the show must be JSON");
+    assert_eq!(&child_shown, child, "the show gives the entry of the child");
+    for (index, (name, shell)) in sessions.iter().enumerate() {
+        let (id, pid) = session(name);
+        let row = &rows[index];
+        assert_eq!(row["id"], id.as_str(), "the entry ID is the session ID");
+        assert_eq!(row["kind"], "terminal");
+        assert_eq!(
+            row["controller_short_id"],
+            controller.short_id(),
+            "the creator"
+        );
+        assert_eq!(row["controller_name"], "desk", "the name of the creator");
+        assert_eq!(row["pid"], pid, "the shell PID");
+        assert_eq!(row["command"], *shell, "the shell is the command");
+        assert_eq!(row["cwd"], cwd.as_str(), "the start directory");
+        assert_eq!(row["state"], "running");
+        assert!(
+            row["session"].is_null(),
+            "a session entry holds no session field"
+        );
+    }
+    let (deaf_id, deaf_pid) = session("deaf");
+    let deaf_pid = i32::try_from(deaf_pid).expect("the pid must fit");
+    let shown = run_in(target_dir.path(), &["process", "show", &deaf_id, "--json"]).await;
+    assert_eq!(shown.code, 0, "the show must pass: {}", shown.stderr);
+    let shown: serde_json::Value =
+        serde_json::from_slice(&shown.stdout).expect("the show must be JSON");
+    assert_eq!(shown, rows[2], "the show gives the entry of the list");
+
+    // The stop of the Service: SIGINT, as Ctrl-C sends it.
+    send_signal(target.pid(), libc::SIGINT);
+    assert!(
+        target.wait(Duration::from_secs(20)).is_some(),
+        "the Service must stop on SIGINT"
+    );
+    let target_again = common::ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .env(late_var, &late_marker.display().to_string())
+        .start();
+    let again = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
+    assert_eq!(again, rows, "the same rows after the restart");
+    // The restarted Service can listen on another port.
+    controller.seed_peer_process(target_dir.path(), "target", target_again.port);
+
+    // The stop of a child entry names the true end of the child.
+    let queue_child = |command: &'static str| {
+        let (dir, prefix) = (controller.dir().to_path_buf(), prefix.clone());
+        async move {
+            let queued = run_in(
+                &dir,
+                &[
+                    "terminal",
+                    "exec",
+                    &prefix,
+                    "--session",
+                    "plain",
+                    "--async",
+                    "--",
+                    command,
+                ],
+            )
+            .await;
+            assert_eq!(queued.code, 0, "the child must start: {}", queued.stderr);
+        }
+    };
+    let child_row = |command: &'static str| {
+        let dir = target_dir.path().to_path_buf();
+        async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let rows = process_rows(&run_in(&dir, &["process", "list", "--json"]).await);
+                if let Some(row) = rows.iter().find(|row| row["command"] == command) {
+                    return row["id"].as_str().unwrap_or_default().to_string();
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the list must show {command}: {rows:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let stop_line = |id: String| {
+        let dir = target_dir.path().to_path_buf();
+        async move {
+            let stopped = run_in(&dir, &["process", "stop", &id]).await;
+            assert_eq!(stopped.code, 0, "the stop must pass: {}", stopped.stderr);
+            stopped.stdout_text().trim_end().to_string()
+        }
+    };
+    assert_eq!(
+        stop_line(child_id.clone()).await,
+        english.msg_process_stopped(&child_id, 15, SIGTERM_NAME),
+        "the stop of the child names the signal of the group rule"
+    );
+    assert!(!alive(child_pid), "the child ended");
+    let trapped = "trap 'exit 9' TERM; while :; do sleep 0.1; done";
+    queue_child(trapped).await;
+    let trapped_id = child_row(trapped).await;
+    // The shell sets its trap before the stop.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        stop_line(trapped_id.clone()).await,
+        english.msg_process_exited(&trapped_id, 9),
+        "the stop names the own code of a child that ends on SIGTERM"
+    );
+    let racing = "sleep 2; exit 4";
+    queue_child(racing).await;
+    let racing_id = child_row(racing).await;
+    std::fs::write(&late_marker, b"").expect("the marker must be written");
+    let racing_line = stop_line(racing_id.clone()).await;
+    std::fs::remove_file(&late_marker).expect("the marker must go");
+    assert_eq!(
+        racing_line,
+        english.msg_process_exited(&racing_id, 4),
+        "a child that exits at the instant of its stop names its own code"
+    );
+    let left = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
+    assert_eq!(
+        left.iter().filter(|row| !row["session"].is_null()).count(),
+        0,
+        "every stopped child left the list: {left:?}"
+    );
+
+    let stops = [
+        (
+            "plain",
+            english.msg_process_stopped(&session("plain").0, 1, "SIGHUP"),
+        ),
+        ("coded", english.msg_process_exited(&session("coded").0, 7)),
+        (
+            "deaf",
+            english.msg_process_still_running(&deaf_id, deaf_pid.unsigned_abs()),
+        ),
+    ];
+    for (name, line) in stops {
+        let stopped = run_in(target_dir.path(), &["process", "stop", &session(name).0]).await;
+        assert_eq!(
+            stopped.code, 0,
+            "the stop of {name} must pass: {}",
+            stopped.stderr
+        );
+        let text = stopped.stdout_text();
+        assert_eq!(text.trim_end(), line, "the stop of {name} names its end");
+        assert!(
+            !text.contains(SIGTERM_NAME),
+            "no fallback to signal 15: {text}"
+        );
+    }
+    assert!(alive(deaf_pid), "the shell that ignores SIGHUP runs on");
+    let after = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
+    assert!(
+        after.is_empty(),
+        "the stopped sessions leave the list: {after:?}"
+    );
+
+    // The case ends the shell that it left behind, with its group.
+    drop(_left);
+    assert!(
+        wait_until(Duration::from_secs(10), || !alive(deaf_pid)),
+        "the case leaves no shell behind"
+    );
 }

@@ -305,8 +305,45 @@ pub async fn call_stream<F>(
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
+    on_update: F,
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<StreamEnd, ClientError>
+where
+    F: FnMut(&[u8]) -> Result<(), ClientError>,
+{
+    stream_with(data_dir, cmd, params, on_update, stop, true).await
+}
+
+/// Send a command and read its stream with no deadline at all.
+///
+/// A result read waits for the end of a remote command before its first
+/// message. That end can come after any time. The call is
+/// [`call_stream`] without the deadline of the first message. The person
+/// ends a wait with the stop.
+pub async fn call_stream_unbounded<F>(
+    data_dir: &Path,
+    cmd: &str,
+    params: &[u8],
+    on_update: F,
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<StreamEnd, ClientError>
+where
+    F: FnMut(&[u8]) -> Result<(), ClientError>,
+{
+    stream_with(data_dir, cmd, params, on_update, stop, false).await
+}
+
+/// Send a command and read its stream of updates and its final.
+///
+/// With `first_bound`, the first server message carries the deadline of
+/// a simple call.
+async fn stream_with<F>(
+    data_dir: &Path,
+    cmd: &str,
+    params: &[u8],
     mut on_update: F,
     mut stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    first_bound: bool,
 ) -> Result<StreamEnd, ClientError>
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
@@ -315,7 +352,7 @@ where
     let (mut reader, mut writer) = stream.into_split();
     send_request(&mut writer, cmd, params).await?;
 
-    let mut first = true;
+    let mut first = first_bound;
     loop {
         let message = match stop.as_mut() {
             Some(asked) => {
