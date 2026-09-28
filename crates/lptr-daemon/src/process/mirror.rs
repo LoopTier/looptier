@@ -36,10 +36,14 @@ use tokio::task::JoinHandle;
 use crate::process::registry::{HolderEntry, ProcessRegistry};
 use crate::process::terminal::{log_exec_end, log_session_end};
 
-/// The bound of the read of the list at the start of a feed.
+/// The bound of the start of a feed.
 ///
-/// The holder writes the list at once, from its own table. A holder that
-/// passes this bound is stalled, and the mirror keeps its rows.
+/// The bound covers the read of the list and the confirmations of its end
+/// records.
+///
+/// The holder writes the list at once, from its own table, and it reads
+/// each confirmation at once. A holder that passes this bound is stalled.
+/// The feed then ends, and the mirror keeps its rows.
 const LIST_BOUND: Duration = Duration::from_secs(10);
 
 /// The bound of the wait for one change of the mirror.
@@ -185,7 +189,8 @@ impl HolderMirror {
     /// At most one connect runs. A call that finds a connect in progress
     /// joins it. The call takes the answer of that connect and starts no
     /// connect of its own. No call thus waits longer than one connect:
-    /// the hello bound of the holder client, then [`LIST_BOUND`]. The
+    /// the hello bound of the holder client, then [`LIST_BOUND`]. That
+    /// bound covers the list and the confirmations of its end records. The
     /// connect runs in its task, so a caller that goes away does not stop
     /// it.
     ///
@@ -256,8 +261,9 @@ impl Drop for HolderMirror {
 ///
 /// The task reports each state to the callers of [`HolderMirror::ensure`].
 /// The list replaces the rows of the mirror. The task then writes the end
-/// line of each record in the list and confirms it. A holder that does not
-/// run empties the mirror. Any other failure leaves the last rows.
+/// line of each record in the list and confirms it. The list and the
+/// confirmations share [`LIST_BOUND`]. A holder that does not run empties
+/// the mirror. Any other failure leaves the last rows.
 async fn follow_holder(
     data_dir: PathBuf,
     processes: Arc<ProcessRegistry>,
@@ -265,12 +271,25 @@ async fn follow_holder(
     report: watch::Sender<FeedState>,
 ) {
     match open_feed(&data_dir).await {
-        Ok((mut connection, list)) => {
+        Ok((mut connection, list, deadline)) => {
             processes.mirror_replace(list.entries);
-            // A confirmation that did not go out ends the feed at once.
-            if end_listed(&mut connection, &list.ended, &unconfirmed).await {
-                report.send_replace(FeedState::Running);
-                run_feed(connection, &processes, &unconfirmed).await;
+            // A confirmation that did not go out ends the feed at once. So
+            // does a holder that reads no confirmation before the bound.
+            let confirmed = tokio::time::timeout_at(
+                deadline,
+                end_listed(&mut connection, &list.ended, &unconfirmed),
+            )
+            .await;
+            match confirmed {
+                Ok(true) => {
+                    report.send_replace(FeedState::Running);
+                    run_feed(connection, &processes, &unconfirmed).await;
+                }
+                Ok(false) => {}
+                Err(_) => tracing::debug!(
+                    "the holder did not read the confirmations within {} s",
+                    LIST_BOUND.as_secs()
+                ),
             }
         }
         Err(FeedError::Holder(HolderError::NotRunning { .. })) => processes.mirror_clear(),
@@ -280,13 +299,19 @@ async fn follow_holder(
 }
 
 /// Connect to the holder, ask for the feed, and read its list.
-async fn open_feed(data_dir: &std::path::Path) -> Result<(HolderConnection, FeedList), FeedError> {
+///
+/// The answer also holds the end of [`LIST_BOUND`], which the list and its
+/// confirmations share.
+async fn open_feed(
+    data_dir: &std::path::Path,
+) -> Result<(HolderConnection, FeedList, tokio::time::Instant), FeedError> {
     let mut connection = connect(data_dir).await?;
     connection.send(&SessionMsg::Watch {}).await?;
-    let list = tokio::time::timeout(LIST_BOUND, read_list(&mut connection))
+    let deadline = tokio::time::Instant::now() + LIST_BOUND;
+    let list = tokio::time::timeout_at(deadline, read_list(&mut connection))
         .await
         .map_err(|_| FeedError::Timeout)??;
-    Ok((connection, list))
+    Ok((connection, list, deadline))
 }
 
 /// Read the list at the start of a feed: `sessions`, then its parts.
@@ -336,6 +361,10 @@ async fn read_list(connection: &mut HolderConnection) -> Result<FeedList, FeedEr
 /// A record whose line this Service wrote and could not confirm gets no
 /// second line: the call confirms it alone. The answer is false when a
 /// confirmation did not go out. The feed then ends.
+///
+/// The ID of a record waits for its confirmation from its line on. A bound
+/// that stops this call thus keeps the ID, and the next list gives no
+/// second line.
 async fn end_listed(
     connection: &mut HolderConnection,
     ended: &[(ChildSummary, ChildEnd)],
@@ -349,6 +378,10 @@ async fn end_listed(
     };
     for (record, end) in ended {
         if !written.contains(&record.id) {
+            unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(record.id.clone());
             log_exec_end(&record.controller.short_id, &record.id, *end);
         }
         if !confirm(connection, &record.id, unconfirmed).await {
@@ -480,7 +513,7 @@ pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
 mod tests {
     use super::*;
     use lptr_cap_terminal::holder::socket;
-    use lptr_cap_terminal::session_msg::{ControllerInfo, HolderState};
+    use lptr_cap_terminal::session_msg::{ControllerInfo, HolderState, split_watch_list};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
@@ -867,6 +900,101 @@ mod tests {
             sink.lines("process=0000000f"),
             vec!["status=code 4"],
             "one line of the new record"
+        );
+    }
+
+    /// A holder that reads no confirmation holds `ensure` for one bound at
+    /// most.
+    ///
+    /// The list of a feed holds session 1 and many end records. The holder
+    /// reads nothing after `watch`, so the confirmations fill the socket and
+    /// a write stalls. The work of a registry list ends within `LIST_BOUND`
+    /// and 3 seconds from its start. It gives no feed and the rows of the
+    /// list. The ID of the last line waits for its confirmation. A new list
+    /// holds that record again. The Service confirms it with no second
+    /// line, and the feed runs.
+    ///
+    /// Falsification: drop the bound of the confirmations in
+    /// `follow_holder`. The call then waits with no end, and its bound goes
+    /// RED. Let `end_listed` keep the ID only after a failed confirmation.
+    /// The bound then loses the ID, and the assertion of the waiting ID
+    /// goes RED.
+    #[tokio::test]
+    async fn a_holder_that_reads_no_confirmation_holds_ensure_one_bound() {
+        const SLACK: Duration = Duration::from_secs(3);
+        // The confirmations pass any default socket buffer many times.
+        const RECORDS: usize = 16_384;
+        let sink = LogSink::default();
+        let writer = sink.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        let records: Vec<ChildSummary> = (0..RECORDS)
+            .map(|index| feed_child(&format!("{index:08x}"), "p", None, Some(ChildEnd::Code(3))))
+            .collect();
+        let parts =
+            split_watch_list(vec![summary("00000001")], records).expect("the list must split");
+
+        let start = tokio::time::Instant::now();
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        for part in parts {
+            let _ = script.send(Some(part));
+        }
+        // The work of a registry list: bring the mirror up to date, then
+        // read the rows.
+        let feed = tokio::time::timeout_at(start + LIST_BOUND + SLACK, ensure)
+            .await
+            .unwrap_or_else(|_| panic!("ensure must end within its bound: {:?}", start.elapsed()))
+            .expect("the task must end");
+        assert!(!feed, "a holder that reads no confirmation gives no feed");
+        assert_eq!(mirrored(&processes), ["00000001"], "the rows of the list");
+        let waiting: Vec<String> = mirror
+            .unconfirmed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            waiting.len(),
+            1,
+            "the ID of the last line waits for its confirmation: {waiting:?}"
+        );
+        let last = waiting[0].clone();
+        let pattern = format!("process={last}");
+        assert_eq!(sink.lines(&pattern), vec!["status=code 3"], "one line");
+
+        drop(script);
+        assert!(wait_feed_ended(&mirror).await, "the feed attempt ended");
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001")],
+            children: vec![feed_child(&last, "p", None, Some(ChildEnd::Code(3)))],
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "a new feed runs");
+        assert!(
+            mirror
+                .unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "the new feed confirmed the ID"
+        );
+        assert_eq!(
+            sink.lines(&pattern),
+            vec!["status=code 3"],
+            "no second line of the record"
         );
     }
 
