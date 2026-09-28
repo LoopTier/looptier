@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::ServiceProcess;
-use common::fixture_log::{End, LOG_VAR, ROUND_VAR, Settings, Tracked, rfc3339};
+use common::fixture_log::{End, LOG_VAR, ROUND_VAR, Settings, Tracked, rfc3339, running_program};
 use serde_json::{Map, Value, json};
 
 /// The variable that lets the inner case run.
@@ -229,6 +229,120 @@ fn lines_carry_every_field() {
     let gone = found.stop_line(&settings, End::NotAChild);
     assert_eq!(gone["end"], "not_a_child");
     assert_eq!(gone["still_alive"], false);
+}
+
+/// The sandbox tool of macOS names the program that it wraps.
+///
+/// The macOS form `sandbox-exec -p <profile> <lptr> service run` gives
+/// the absolute `lptr` and `service run`. A form with `-f` and `-D` gives
+/// the program after the options. The Linux form without the tool stays
+/// as it is. A tool command without a program stays as it is too.
+///
+/// Falsification: let `running_program` give every command as it is.
+/// The macOS form then keeps the tool, and its assertion goes RED.
+#[test]
+fn the_sandbox_tool_names_the_wrapped_program() {
+    let words = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let lptr = "/Users/dev/core/target/debug/lptr";
+    let profile = "(version 1)(allow default)\
+         (deny network-outbound (literal \"/private/var/run/mDNSResponder\"))";
+    assert_eq!(
+        running_program(
+            Path::new("/usr/bin/sandbox-exec"),
+            &words(&["-p", profile, lptr, "service", "run"])
+        ),
+        (PathBuf::from(lptr), words(&["service", "run"])),
+        "the macOS form of a Service without local discovery"
+    );
+    assert_eq!(
+        running_program(
+            Path::new("sandbox-exec"),
+            &words(&["-f", "rule.sb", "-D", "HOME=/x", "sleep", "30"])
+        ),
+        (PathBuf::from("sleep"), words(&["30"])),
+        "each option of the tool takes one value"
+    );
+    assert_eq!(
+        running_program(Path::new(lptr), &words(&["service", "run"])),
+        (PathBuf::from(lptr), words(&["service", "run"])),
+        "the Linux form stays as it is"
+    );
+    let no_program = words(&["-p", profile]);
+    assert_eq!(
+        running_program(Path::new("/usr/bin/sandbox-exec"), &no_program),
+        (PathBuf::from("/usr/bin/sandbox-exec"), no_program.clone()),
+        "a tool command without a program stays as it is"
+    );
+}
+
+/// A child that the sandbox tool wraps logs the wrapped program.
+///
+/// The sandbox tool of macOS replaces itself with the program that it
+/// wraps. A script of the same file name does the same on every host. It
+/// drops the option and its value, and it runs the rest. The fixture
+/// starts `sandbox-exec -p <profile> sleep 30` through the script. The
+/// start line then names the program of a start of `sleep 30` without
+/// the tool. It names the argument `30` alone. On Linux the kernel shows
+/// that program for the process ID of the line.
+///
+/// Falsification: let `Tracked::child` take the program of the command as
+/// it is. The line then names the script, and the program assertion goes
+/// RED.
+#[test]
+fn a_wrapped_child_logs_the_wrapped_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("the directory must open");
+    let settings = Settings::from_values(Some(dir.path().join("log.jsonl").into()), None)
+        .expect("a path turns the log on");
+    let tool = dir.path().join("sandbox-exec");
+    std::fs::write(&tool, "#!/bin/sh\nshift 2\nexec \"$@\"\n").expect("the script must be written");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+        .expect("the script must be executable");
+    let mut command = Command::new(&tool);
+    command
+        .args(["-p", "(version 1)(allow default)", "sleep", "30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().expect("the script must start");
+    let line = Tracked::child(&command, &child).start_line(&settings);
+    let (plain_command, mut plain) = start_sleep();
+    let plain_line = Tracked::child(&plain_command, &plain).start_line(&settings);
+    let _ = plain.kill();
+    let _ = plain.wait();
+
+    assert!(
+        plain_line["exe"]
+            .as_str()
+            .is_some_and(|exe| Path::new(exe).is_absolute() && exe.ends_with("sleep")),
+        "{plain_line:?}"
+    );
+    assert_eq!(
+        line["exe"], plain_line["exe"],
+        "the wrapped program: {line:?}"
+    );
+    assert_eq!(line["args"], json!(["30"]), "its own arguments: {line:?}");
+    assert_eq!(line["pid"], child.id());
+    if cfg!(target_os = "linux") {
+        let pid = i32::try_from(child.id()).expect("the process ID must fit");
+        // The script replaces itself a moment after the start. The case
+        // thus waits for the kernel with a bound.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let running = loop {
+            let running = Tracked::found(pid).start_line(&settings);
+            if running["exe"] == line["exe"] || std::time::Instant::now() > deadline {
+                break running;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            running["exe"], line["exe"],
+            "the kernel shows the same program"
+        );
+        assert_eq!(running["args"], json!(["30"]), "{running:?}");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Run the inner case in a process of its own, with a log path.

@@ -19,7 +19,8 @@
 //! - `pid`: the process ID.
 //! - `start_time`: the kernel start time of the process in UTC RFC 3339.
 //!   Linux reads it from `/proc`. Other systems give null.
-//! - `exe`: the absolute path of the program.
+//! - `exe`: the absolute path of the program. A start through the sandbox
+//!   tool of macOS names the program that the tool runs.
 //! - `args`: the arguments after the program.
 //! - `listen`: the `address:port` values that the fixture knows.
 //! - `config`: the configuration file of the process, or null.
@@ -53,6 +54,15 @@ pub const ROUND_VAR: &str = "LOOPTIER_FIXTURE_ROUND";
 
 /// The variable of the test runner that names the running test.
 const TEST_NAME_VAR: &str = "NEXTEST_TEST_NAME";
+
+/// The file name of the sandbox tool of macOS.
+///
+/// A fixture starts a Service without local discovery through this tool.
+/// The tool replaces itself with the program that it wraps.
+const SANDBOX_TOOL_NAME: &str = "sandbox-exec";
+
+/// The options of the sandbox tool that take one value each.
+const SANDBOX_VALUE_OPTIONS: [&str; 4] = ["-f", "-n", "-p", "-D"];
 
 /// The settings of the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,13 +180,17 @@ pub struct Tracked {
 
 impl Tracked {
     /// Take the facts of a child that a fixture started.
+    ///
+    /// A child that the sandbox tool wraps runs the wrapped program. The
+    /// facts thus name that program and its own arguments.
     pub fn child(command: &Command, child: &Child) -> Self {
         let pid = i32::try_from(child.id()).unwrap_or(-1);
-        let exe = absolute_program(Path::new(command.get_program()));
-        let args = command
+        let args: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
+        let (program, args) = running_program(Path::new(command.get_program()), &args);
+        let exe = absolute_program(&program);
         Self {
             pid,
             start_ticks: process_state(pid).map(|state| state.start_ticks),
@@ -332,6 +346,35 @@ fn fallback_alive(pid: i32) -> bool {
     let state = String::from_utf8_lossy(&output.stdout);
     let state = state.trim();
     !state.is_empty() && !state.starts_with('Z')
+}
+
+/// The program and the arguments that a started command runs.
+///
+/// The sandbox tool of macOS replaces itself with the program that it
+/// wraps. A command `sandbox-exec [option value]... <program> [arg]...`
+/// thus runs `<program>` with its own arguments. The answer names that
+/// program and those arguments. Each option of the tool takes one value.
+/// Every other command, and a tool command without a program, stays as
+/// it is.
+pub fn running_program(program: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
+    let unchanged = || (program.to_path_buf(), args.to_vec());
+    if program
+        .file_name()
+        .is_none_or(|name| name != SANDBOX_TOOL_NAME)
+    {
+        return unchanged();
+    }
+    let mut rest = args;
+    while let [option, _value, tail @ ..] = rest {
+        if !SANDBOX_VALUE_OPTIONS.contains(&option.as_str()) {
+            break;
+        }
+        rest = tail;
+    }
+    match rest {
+        [wrapped, own @ ..] if !wrapped.starts_with('-') => (PathBuf::from(wrapped), own.to_vec()),
+        _ => unchanged(),
+    }
 }
 
 /// The absolute path of the program of a command.
