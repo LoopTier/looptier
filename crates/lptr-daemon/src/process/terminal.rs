@@ -2742,9 +2742,10 @@ mod tests {
     /// its real end. No end line lacks a status.
     ///
     /// Falsification: let `SessionTable::watch` leave the end records out
-    /// of the list. The children then get no end line, and the count of
-    /// the end lines goes RED. Let `end_listed` write no line. The same
-    /// count goes RED.
+    /// of the list. The holder then shows no end of the first child, and
+    /// the wait for it goes RED. Let `end_listed` write no line. The
+    /// children then get no end line, and the count of the end lines goes
+    /// RED.
     #[tokio::test]
     async fn each_exec_child_gets_one_real_end_line_across_a_feed_break() {
         let (sink, _guard) = capture_log();
@@ -2845,8 +2846,8 @@ mod tests {
     ///
     /// Falsification: let `end_listed` write no line. Y then has no end
     /// line, and its count goes RED. Let `SessionTable::watch` leave the
-    /// running children out of the list. The line of X then names no peer,
-    /// and its peer check goes RED.
+    /// running children out of the list. The mirror of B then lacks X, and
+    /// that assertion goes RED.
     #[tokio::test]
     async fn a_service_restart_writes_each_end_line_once() {
         let (sink, _guard) = capture_log();

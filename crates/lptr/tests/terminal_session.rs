@@ -1631,9 +1631,10 @@ fn pauses_in(path: &std::path::Path) -> usize {
 ///
 /// Falsification: drop the `log_session_end` call of the mirror feed. The
 /// end lines stay missing, and their count goes RED. Let the drop of
-/// `AttachLog` write nothing. The detach count goes RED. Give every
-/// `child_removed` of the holder table no end. The feed then writes no end
-/// line, and the code 3 count goes RED. Log the whole command text in the
+/// `AttachLog` write nothing. The detach count goes RED. Let
+/// `SessionTable::remove` drop the running children of a session. The
+/// child of a stopped session then has no end line, and the signal 15
+/// count goes RED. Log the whole command text in the
 /// exec start line. The marker check goes RED. Let the feed write the end
 /// lines of asynchronous children only. The child whose stream closed
 /// first then has no end line, and the code 7 count goes RED.

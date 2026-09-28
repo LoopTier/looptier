@@ -615,8 +615,7 @@ mod tests {
     /// empties the mirror.
     ///
     /// Falsification: let `run_feed` pass over a message out of order. The
-    /// feed then takes the later session, and the wait for its end goes
-    /// RED. Let `run_feed` empty the mirror at its end. The rows after the
+    /// feed then goes on, and the wait for its end goes RED. Let `run_feed` empty the mirror at its end. The rows after the
     /// feed out of order then go, and that assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_mirror_follows_the_feed() {
