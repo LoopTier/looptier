@@ -371,7 +371,7 @@ async fn range_mismatch_needs_restart() {
         data_dir: data_dir.clone(),
     };
     let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
-    command
+    common::with_test_history(&mut command)
         .arg("--data-dir")
         .arg(&data_dir)
         .arg("holder")

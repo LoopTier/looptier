@@ -48,7 +48,7 @@ const PADDING: usize = 2000;
 /// of the holder for the fixture log.
 fn start_padded_holder(data_dir: &Path) -> (std::process::Child, common::fixture_log::Tracked) {
     let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
-    command
+    common::with_test_history(&mut command)
         .arg("--data-dir")
         .arg(data_dir)
         .arg("holder")

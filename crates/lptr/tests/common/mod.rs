@@ -540,6 +540,23 @@ pub enum LocalDiscovery {
     Blocked,
 }
 
+/// The history file of every shell under a Service or a holder of a test.
+///
+/// An interactive shell writes its history file at its end. A pane shell
+/// keeps the environment of its holder. The null device therefore keeps
+/// the typed keys of a test out of the history of the user.
+#[allow(dead_code)]
+pub const TEST_HISTFILE: &str = "/dev/null";
+
+/// Give the shells under one child the history file of the tests.
+///
+/// The value goes on this command alone. A variable of the whole test
+/// process would reach every test that runs beside this one.
+#[allow(dead_code)]
+pub fn with_test_history(command: &mut std::process::Command) -> &mut std::process::Command {
+    command.env("HISTFILE", TEST_HISTFILE)
+}
+
 /// The sandbox tool of macOS.
 #[cfg(target_os = "macos")]
 const SANDBOX_TOOL: &str = "/usr/bin/sandbox-exec";
@@ -641,6 +658,7 @@ impl ServiceProcess {
         discovery: LocalDiscovery,
     ) -> Self {
         let mut cmd = service_command(discovery);
+        with_test_history(&mut cmd);
         cmd.env("LPTR_DATA_DIR", data_dir)
             .args(["service", "run"])
             .stdout(Stdio::piped())

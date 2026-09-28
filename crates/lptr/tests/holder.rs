@@ -252,7 +252,7 @@ fn outlives_its_starter() {
     let reaper = orphan_parent();
 
     let exe = std::env::current_exe().expect("the test binary must have a path");
-    let mut starter = Command::new(exe)
+    let mut starter = common::with_test_history(&mut Command::new(exe))
         .args([
             "--exact",
             "starter_process",
