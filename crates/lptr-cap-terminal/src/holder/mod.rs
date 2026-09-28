@@ -216,6 +216,36 @@ pub(crate) struct Started {
     pub pane: u32,
 }
 
+/// Where an exec child runs.
+#[derive(Debug)]
+enum Place {
+    /// A terminal session: its ID and its shell.
+    Session {
+        /// The session ID.
+        id: String,
+        /// The shell of the session, which reads the command.
+        shell: PathBuf,
+    },
+    /// A new ephemeral terminal session, with the login shell of the
+    /// holder user.
+    Ephemeral,
+}
+
+/// An exec child that passed its first checks and waits for its admission.
+#[derive(Debug)]
+struct PreparedChild {
+    /// Where the child runs.
+    place: Place,
+    /// Whether the child runs on after the answer.
+    run_async: bool,
+    /// The working directory, after its check.
+    cwd: PathBuf,
+    /// The command text.
+    command: String,
+    /// The Controller that asked.
+    controller: ControllerInfo,
+}
+
 /// One client that counts in the `attached` field of its session.
 ///
 /// The count goes up in the same lock of the table that finds or inserts
@@ -469,13 +499,13 @@ impl Holder {
 
     /// Start one exec child in the session that a selector names.
     ///
-    /// The checks run in this order: the bound of the end records, the
-    /// session, the directory, the start. The directory is the one that the Controller named, else the
-    /// current directory of the pane shell at this call. The child starts
-    /// outside the lock of the table. A session that ended in between ends
-    /// the child at once and gives `session_not_found`. The child then
-    /// enters its session with a new ID. An asynchronous child also gets
-    /// the next handle number of the session name.
+    /// The first checks run in this order: the bound of the end records,
+    /// the session, the directory. The directory is the one that the
+    /// Controller named, else the current directory of the pane shell at
+    /// this call. The directory check runs outside the lock of the table,
+    /// so a slow directory holds no other session. The admission then
+    /// starts the child (see [`Holder::admit`]). An asynchronous child also
+    /// gets the next handle number of the session name.
     ///
     /// The child runs `<shell> -c <command>` with the shell of its session.
     /// That is the shell that the start named, else the login shell of the
@@ -487,9 +517,12 @@ impl Holder {
     ///
     /// A failure gives the error code of the session protocol and leaves
     /// no child.
-    pub(crate) fn start_child(&self, request: ChildRequest) -> Result<StartedChild, &'static str> {
+    pub(crate) async fn start_child(
+        &self,
+        request: ChildRequest,
+    ) -> Result<StartedChild, &'static str> {
         let Some(selector) = request.selector.as_deref() else {
-            return self.start_ephemeral(request);
+            return self.start_ephemeral(request).await;
         };
         let (session, shell_pid, shell) = {
             let mut table = self.table();
@@ -511,56 +544,14 @@ impl Holder {
                 check_dir(&current).map_err(|error| error.code())?
             }
         };
-        let command = join_words(&request.words);
-        // The shell of the session reads the command, as it reads the
-        // keys of the pane. It is the `--shell` of the session, or else
-        // the login shell.
-        let job = Job::start(&shell, &cwd, &command, JobEnv::Pane).map_err(|error| error.code())?;
-        let mut table = self.table();
-        let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
-        let Some(name) = table
-            .get_mut(&session)
-            .map(|entry| entry.summary.name.clone())
-        else {
-            // The drop of the child ends its group.
-            return Err(ERR_SESSION_NOT_FOUND);
-        };
-        let handle = request
-            .run_async
-            .then(|| format!("{name}:{}", table.next_handle(&name)));
-        let stop = StopSignal::new();
-        let ended = EndCell::new();
-        let result = request.run_async.then(ResultCell::new);
-        let summary = ChildSummary {
-            id: id.clone(),
-            session: session.clone(),
-            handle: handle.clone(),
+        self.admit(PreparedChild {
+            place: Place::Session { id: session, shell },
+            run_async: request.run_async,
+            cwd,
+            command: join_words(&request.words),
             controller: request.controller,
-            command,
-            cwd: cwd.display().to_string(),
-            pid: job.pid(),
-            created: now_millis(),
-            end: None,
-            ephemeral: false,
-        };
-        let child = ChildEntry {
-            summary,
-            stop: stop.clone(),
-            result: result.clone(),
-            ended: ended.clone(),
-        };
-        if !table.add_child(&session, child) {
-            return Err(ERR_SESSION_NOT_FOUND);
-        }
-        Ok(StartedChild {
-            session,
-            id,
-            handle,
-            job,
-            stop,
-            result,
-            ended,
         })
+        .await
     }
 
     /// Start one exec child in a new ephemeral terminal session.
@@ -568,12 +559,14 @@ impl Holder {
     /// The child is the only process of the session. It runs in the
     /// directory that the Controller named, else in the home of the holder
     /// user. It runs in the login shell of that user, with the environment
-    /// that the login shell builds (see [`JobEnv::Login`]). The session has no name and no pane, and no selector reaches
-    /// it. It leaves the table with the end of its child. An asynchronous
-    /// child needs a named session for its result, so it gets
-    /// `session_not_found`. The codec refuses that request before it
-    /// reaches this call. At the bound of the end records no child starts.
-    fn start_ephemeral(&self, request: ChildRequest) -> Result<StartedChild, &'static str> {
+    /// that the login shell builds (see [`JobEnv::Login`]). The session has
+    /// no name and no pane, and no selector reaches it. It leaves the table
+    /// with the end of its child. An asynchronous child needs a named
+    /// session for its result, so it gets `session_not_found`. The codec
+    /// refuses that request before it reaches this call. At the bound of
+    /// the end records no child starts. The admission then starts the
+    /// child (see [`Holder::admit`]).
+    async fn start_ephemeral(&self, request: ChildRequest) -> Result<StartedChild, &'static str> {
         if request.run_async {
             return Err(ERR_SESSION_NOT_FOUND);
         }
@@ -585,45 +578,107 @@ impl Holder {
             None => check_cwd(&self.user.home.to_string_lossy()),
         }
         .map_err(|error| error.code())?;
-        let command = join_words(&request.words);
-        let job = Job::start(&self.user.shell, &cwd, &command, JobEnv::Login(&self.user))
-            .map_err(|error| error.code())?;
+        self.admit(PreparedChild {
+            place: Place::Ephemeral,
+            run_async: false,
+            cwd,
+            command: join_words(&request.words),
+            controller: request.controller,
+        })
+        .await
+    }
+
+    /// Admit one exec child that passed its first checks.
+    ///
+    /// The admission is one step under one lock of the table. The step
+    /// checks the bound of the end records again, finds the session again,
+    /// starts the child, and registers it. The end of a child records its
+    /// end record under the same lock. An end record thus comes before or
+    /// after the whole step. A child that passes the check thus runs, and
+    /// the table lists it, before the next end record. The step holds no
+    /// wait: the start forks and runs the shell, and nothing more.
+    ///
+    /// A session that ended after the first checks gives
+    /// `session_not_found`, and no child starts. The child enters its
+    /// session, or a new ephemeral session, with a new ID.
+    async fn admit(&self, prepared: PreparedChild) -> Result<StartedChild, &'static str> {
+        // A test holds the start here, after its first check.
+        #[cfg(test)]
+        tests::pause_after_check(&prepared.command).await;
+        let PreparedChild {
+            place,
+            run_async,
+            cwd,
+            command,
+            controller,
+        } = prepared;
         let mut table = self.table();
+        // An end can fill the bound after the first check. At the bound no
+        // child starts, and no end record goes.
+        if table.end_records_full() {
+            return Err(ERR_RESOURCE_EXHAUSTED);
+        }
         let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
-        let session = table
-            .free_id()
-            .filter(|session| *session != id)
-            .ok_or(ERR_RESOURCE_EXHAUSTED)?;
+        let (session, handle, job, ephemeral) = match place {
+            Place::Session { id: session, shell } => {
+                let name = table
+                    .get_mut(&session)
+                    .map(|entry| entry.summary.name.clone())
+                    .ok_or(ERR_SESSION_NOT_FOUND)?;
+                // The shell of the session reads the command, as it reads
+                // the keys of the pane. It is the `--shell` of the session,
+                // or else the login shell.
+                let job = Job::start(&shell, &cwd, &command, JobEnv::Pane)
+                    .map_err(|error| error.code())?;
+                // Only a child that started takes a handle number.
+                let handle = run_async.then(|| format!("{name}:{}", table.next_handle(&name)));
+                (session, handle, job, false)
+            }
+            Place::Ephemeral => {
+                let session = table
+                    .free_id()
+                    .filter(|session| *session != id)
+                    .ok_or(ERR_RESOURCE_EXHAUSTED)?;
+                let job = Job::start(&self.user.shell, &cwd, &command, JobEnv::Login(&self.user))
+                    .map_err(|error| error.code())?;
+                (session, None, job, true)
+            }
+        };
         let stop = StopSignal::new();
         let ended = EndCell::new();
+        let result = run_async.then(ResultCell::new);
         let summary = ChildSummary {
             id: id.clone(),
             session: session.clone(),
-            handle: None,
-            controller: request.controller,
+            handle: handle.clone(),
+            controller,
             command,
             cwd: cwd.display().to_string(),
             pid: job.pid(),
             created: now_millis(),
             end: None,
-            ephemeral: true,
+            ephemeral,
         };
-        table.add_ephemeral(
-            session.clone(),
-            ChildEntry {
-                summary,
-                stop: stop.clone(),
-                result: None,
-                ended: ended.clone(),
-            },
-        );
+        let child = ChildEntry {
+            summary,
+            stop: stop.clone(),
+            result: result.clone(),
+            ended: ended.clone(),
+        };
+        if ephemeral {
+            table.add_ephemeral(session.clone(), child);
+        } else if !table.add_child(&session, child) {
+            // The session stands under this lock, so this path does not
+            // run. The drop of the job would end its group.
+            return Err(ERR_SESSION_NOT_FOUND);
+        }
         Ok(StartedChild {
             session,
             id,
-            handle: None,
+            handle,
             job,
             stop,
-            result: None,
+            result,
             ended,
         })
     }
@@ -657,6 +712,10 @@ impl Holder {
     }
 
     /// Record the end of one exec child.
+    ///
+    /// The end record goes in under the lock of the table, as the admission
+    /// of a child does (see [`Holder::admit`]). An end record thus never
+    /// falls inside an admission.
     pub(crate) fn child_ended(&self, session: &str, child: &str, end: ChildEnd) {
         self.table().child_ended(session, child, end);
     }
@@ -1572,6 +1631,42 @@ mod tests {
         while holder.table().get_mut(session).is_some() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// The exec starts that wait after their first check.
+    ///
+    /// Each test runs in a process of its own under the test runner. A
+    /// run of every test in one process only holds the starts of the
+    /// command text of [`CheckPause`].
+    static CHECK_PAUSE: Mutex<Option<CheckPause>> = Mutex::new(None);
+
+    /// A hold of the exec starts of one command text, for a test.
+    #[derive(Debug, Clone)]
+    struct CheckPause {
+        /// The command text of the starts that wait.
+        command: String,
+        /// The number of starts that wait.
+        waiting: Arc<tokio::sync::watch::Sender<usize>>,
+        /// Whether the starts go on.
+        open: Arc<tokio::sync::watch::Sender<bool>>,
+    }
+
+    /// Hold one exec start after its first check, until the test opens
+    /// the hold.
+    ///
+    /// The hold applies to the command text of [`CHECK_PAUSE`]. The wait
+    /// has a bound, so a test that fails never stops the start.
+    pub(super) async fn pause_after_check(command: &str) {
+        let armed = CHECK_PAUSE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(pause) = armed.filter(|pause| pause.command == command) else {
+            return;
+        };
+        let mut open = pause.open.subscribe();
+        pause.waiting.send_modify(|count| *count += 1);
+        let _ = tokio::time::timeout(Duration::from_secs(30), open.wait_for(|open| *open)).await;
     }
 
     /// The number of attached clients of one session in the list.
@@ -3939,30 +4034,9 @@ mod tests {
         holder.close_all().await;
     }
 
-    /// At the bound of the end records a new exec child gets
-    /// `resource_exhausted`, and no record goes.
-    ///
-    /// No feed runs. A child of `work` waits for a gate. The table holds
-    /// one record short of the bound, and a child that ends with 2 fills
-    /// it. A synchronous, an asynchronous, and an ephemeral start then each
-    /// get `resource_exhausted`, and no child starts. The gate opens: the
-    /// waiting child ends with 5, and its record passes the bound. A feed
-    /// lists every record. Two confirmations free one place, and the next
-    /// child starts.
-    ///
-    /// Falsification: drop the bound check of `start_child`. The
-    /// synchronous start then passes, and its assertion goes RED. Let
-    /// `child_ended` drop the oldest record at the bound. The count of the
-    /// records then stays at the bound, and its wait goes RED.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_end_record_bound_refuses_a_new_child() {
-        let holder = Holder::for_tests();
-        let dir = tempfile::tempdir().expect("the directory must open");
-        start(&holder, "work");
-        let gate = dir.path().join("gate");
-        let command = format!("{}; exit 5", wait_for_file(&gate));
-        let waiting_id = started_id(&exec(&holder, "work", true, &command).await);
-        let synthetic = |index: usize| ChildSummary {
+    /// One end record without a child, for a test of the bound.
+    fn synthetic_record(index: usize) -> ChildSummary {
+        ChildSummary {
             // The letter keeps each ID apart from the hex IDs of the table.
             id: format!("r{index:07}"),
             session: "00000000".to_string(),
@@ -3974,7 +4048,36 @@ mod tests {
             created: 0,
             end: Some(ChildEnd::Code(0)),
             ephemeral: false,
-        };
+        }
+    }
+
+    /// At the bound of the end records a new exec child gets
+    /// `resource_exhausted`, and no record goes.
+    ///
+    /// No feed runs. A child of `work` waits for a gate. The table holds
+    /// one record short of the bound, and a child that ends with 2 fills
+    /// it. A synchronous, an asynchronous, and an ephemeral start then each
+    /// get `resource_exhausted`, and no child starts. A start with a
+    /// missing directory gets `resource_exhausted` too: the bound comes
+    /// before the directory. The gate opens: the waiting child ends with 5,
+    /// and its record passes the bound. A feed lists every record. Two
+    /// confirmations free one place, and the next child starts.
+    ///
+    /// Falsification: drop the first bound check of `start_child`. The
+    /// start with a missing directory then gets `cwd_missing`, and its
+    /// assertion goes RED. Drop both bound checks of a start in a session.
+    /// The synchronous start then passes, and its assertion goes RED. Let
+    /// `child_ended` drop the oldest record at the bound. The count of the
+    /// records then stays at the bound, and its wait goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_end_record_bound_refuses_a_new_child() {
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        start(&holder, "work");
+        let gate = dir.path().join("gate");
+        let command = format!("{}; exit 5", wait_for_file(&gate));
+        let waiting_id = started_id(&exec(&holder, "work", true, &command).await);
+        let synthetic = synthetic_record;
         for index in 0..table::END_RECORD_LIMIT - 1 {
             holder.table().add_end_record(synthetic(index));
         }
@@ -4004,6 +4107,18 @@ mod tests {
             exec_ephemeral(&holder, "true").await,
             exhausted,
             "an ephemeral start at the bound"
+        );
+        let missing = SessionMsg::ExecStart {
+            session: Some("work".to_string()),
+            run_async: false,
+            words: vec!["true".to_string()],
+            cwd: Some(dir.path().join("missing").display().to_string()),
+            controller: Some(controller("desk")),
+        };
+        assert_eq!(
+            ask(&holder, &missing).await,
+            exhausted,
+            "the bound comes before the directory"
         );
         let running: Vec<String> = children_of(&holder, "work")
             .await
@@ -4069,6 +4184,151 @@ mod tests {
             }),
             "a free place lets the next child start"
         );
+        holder.close_all().await;
+    }
+
+    /// A start that passed its first check meets the bound again at its
+    /// admission.
+    ///
+    /// No feed runs. Child A of `work` starts before the bound fills: it
+    /// waits for gate `last`, then ends with 6. Child F waits for gate
+    /// `fill`, then ends with 2. The table holds one record short of the
+    /// bound. A hostile Controller sends four starts at once: two
+    /// synchronous, one asynchronous, and one ephemeral. Each passes its
+    /// first check, and the test hook holds it there. F then ends and
+    /// fills the bound, and the hook lets the four starts go on. Each gets
+    /// `resource_exhausted`, and no child starts. The count of the records
+    /// stays at the bound. A then ends. A ran before the fill, so its
+    /// record passes the bound by one, and by no more.
+    ///
+    /// Falsification: drop the bound check of `admit`. The held starts
+    /// then run, and the assertion of their answers goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_start_meets_the_bound_again() {
+        const HELD: &str = ": held";
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        start(&holder, "work");
+        let last = dir.path().join("last");
+        let before = started_id(
+            &exec(
+                &holder,
+                "work",
+                true,
+                &format!("{}; exit 6", wait_for_file(&last)),
+            )
+            .await,
+        );
+        let fill = dir.path().join("fill");
+        let filling = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            let command = format!("{}; exit 2", wait_for_file(&fill));
+            async move { exec(&holder, "work", false, &command).await }
+        });
+        let mut filler = None;
+        for _ in 0..500 {
+            filler = children_of(&holder, "work")
+                .await
+                .into_iter()
+                .find(|child| child.id != before)
+                .map(|child| child.id);
+            if filler.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let filler = filler.expect("the filling child must start");
+        for index in 0..table::END_RECORD_LIMIT - 1 {
+            holder.table().add_end_record(synthetic_record(index));
+        }
+
+        let waiting = Arc::new(tokio::sync::watch::channel(0usize).0);
+        let open = Arc::new(tokio::sync::watch::channel(false).0);
+        *CHECK_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = Some(CheckPause {
+            command: HELD.to_string(),
+            waiting: Arc::clone(&waiting),
+            open: Arc::clone(&open),
+        });
+        let held: Vec<_> = [
+            (Some("work"), false),
+            (Some("work"), false),
+            (Some("work"), true),
+            (None, false),
+        ]
+        .into_iter()
+        .map(|(session, run_async)| {
+            let holder = Arc::clone(&holder);
+            let request = SessionMsg::ExecStart {
+                session: session.map(str::to_string),
+                run_async,
+                words: vec![HELD.to_string()],
+                cwd: None,
+                controller: Some(controller("mallory")),
+            };
+            tokio::spawn(async move { ask(&holder, &request).await })
+        })
+        .collect();
+        let mut count = waiting.subscribe();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), count.wait_for(|count| *count == 4))
+                .await
+                .is_ok(),
+            "the four starts pass their first check"
+        );
+
+        std::fs::write(&fill, b"").expect("the gate must open");
+        let filled = filling.await.expect("the filling exec must end");
+        assert_eq!(
+            filled.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(2),
+                signal: None
+            }),
+            "F ends with 2: {filled:?}"
+        );
+        assert_eq!(started_id(&filled), filler);
+        assert_eq!(
+            holder.table().end_record_count(),
+            table::END_RECORD_LIMIT,
+            "F fills the bound"
+        );
+
+        open.send_replace(true);
+        for start in held {
+            assert_eq!(
+                start.await.expect("the held start must end"),
+                vec![error(ERR_RESOURCE_EXHAUSTED)],
+                "a held start meets the bound at its admission"
+            );
+        }
+        let running: Vec<String> = children_of(&holder, "work")
+            .await
+            .into_iter()
+            .map(|child| child.id)
+            .collect();
+        assert_eq!(running, vec![before.clone()], "no held start runs");
+        assert_eq!(holder.table().ephemeral_len(), 0, "no ephemeral child");
+        assert_eq!(
+            holder.table().end_record_count(),
+            table::END_RECORD_LIMIT,
+            "no held start leaves a record"
+        );
+
+        std::fs::write(&last, b"").expect("the gate must open");
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                holder.table().end_record_count() == table::END_RECORD_LIMIT + 1
+            })
+            .await,
+            "A ran before the fill and leaves its record past the bound"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            holder.table().end_record_count(),
+            table::END_RECORD_LIMIT + 1,
+            "the records pass the bound by the one child that ran"
+        );
+        *CHECK_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         holder.close_all().await;
     }
 

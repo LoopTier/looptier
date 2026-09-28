@@ -609,7 +609,7 @@ pub(crate) struct StartedChild {
 /// on in its own task. The end of a child reaches the registry mirror
 /// before `exec_exit` leaves.
 pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, request: ChildRequest) {
-    let started = match holder.start_child(request) {
+    let started = match holder.start_child(request).await {
         Ok(started) => started,
         Err(code) => {
             send(&mut stream, &error(code)).await;
