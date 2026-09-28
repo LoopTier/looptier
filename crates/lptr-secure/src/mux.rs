@@ -866,8 +866,8 @@ mod tests {
     ///
     /// Mux A sends 10 000 PINGs, and mux B answers each one. Each PONG
     /// gives its event with its token and sets the last latency. After
-    /// each round no probe of A waits. The mux keeps no history of the
-    /// round-trip times, so nothing else grows with the rounds.
+    /// each round no probe of A waits. The `ping_memory` test observes
+    /// that no other state of the mux grows with the rounds.
     ///
     /// Falsification: let `handle_pong` keep the entry of an answered
     /// probe. The count of waiting probes then grows with each round, and
