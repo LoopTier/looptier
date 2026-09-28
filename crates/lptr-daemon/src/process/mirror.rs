@@ -904,11 +904,12 @@ mod tests {
     }
 
     /// A holder that reads no confirmation holds `ensure` for one bound at
-    /// most.
+    /// most. The list and the confirmations share that bound.
     ///
     /// The list of a feed holds session 1 and many end records. The holder
-    /// reads nothing after `watch`, so the confirmations fill the socket and
-    /// a write stalls. The work of a registry list ends within `LIST_BOUND`
+    /// sends the last part of the list 4 seconds after the start. It reads
+    /// nothing after `watch`, so the confirmations fill the socket and a
+    /// write stalls. The work of a registry list ends within `LIST_BOUND`
     /// and 3 seconds from its start. It gives no feed and the rows of the
     /// list. The ID of the last line waits for its confirmation. A new list
     /// holds that record again. The Service confirms it with no second
@@ -916,12 +917,17 @@ mod tests {
     ///
     /// Falsification: drop the bound of the confirmations in
     /// `follow_holder`. The call then waits with no end, and its bound goes
-    /// RED. Let `end_listed` keep the ID only after a failed confirmation.
-    /// The bound then loses the ID, and the assertion of the waiting ID
-    /// goes RED.
+    /// RED. Start a new `LIST_BOUND` for the confirmations after the list.
+    /// The call then ends 4 seconds after the bound, and its bound goes RED.
+    /// Let `end_listed` keep the ID only after a failed confirmation. The
+    /// bound then loses the ID, and the assertion of the waiting ID goes
+    /// RED.
     #[tokio::test]
     async fn a_holder_that_reads_no_confirmation_holds_ensure_one_bound() {
         const SLACK: Duration = Duration::from_secs(3);
+        // The last part of the list comes after the slack. A second bound
+        // from the end of the list then passes the bound of this test.
+        const LAST_PART_DELAY: Duration = Duration::from_secs(4);
         // The confirmations pass any default socket buffer many times.
         const RECORDS: usize = 16_384;
         let sink = LogSink::default();
@@ -941,14 +947,19 @@ mod tests {
         let records: Vec<ChildSummary> = (0..RECORDS)
             .map(|index| feed_child(&format!("{index:08x}"), "p", None, Some(ChildEnd::Code(3))))
             .collect();
-        let parts =
+        let mut parts =
             split_watch_list(vec![summary("00000001")], records).expect("the list must split");
+        let last_part = parts.pop().expect("the list has a part");
+        assert!(!parts.is_empty(), "the list has two parts at least");
 
         let start = tokio::time::Instant::now();
         let (ensure, script) = start_feed(&mirror, &mut scripts).await;
         for part in parts {
             let _ = script.send(Some(part));
         }
+        tokio::time::sleep_until(start + LAST_PART_DELAY).await;
+        assert!(!ensure.is_finished(), "the list waits for its last part");
+        let _ = script.send(Some(last_part));
         // The work of a registry list: bring the mirror up to date, then
         // read the rows.
         let feed = tokio::time::timeout_at(start + LIST_BOUND + SLACK, ensure)
