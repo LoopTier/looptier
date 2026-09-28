@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::ServiceProcess;
-use common::holders::{HolderGuard, alive, holder_pids, send_signal, wait_until};
+use common::holders::{HolderGuard, PidFileGuard, alive, holder_pids, send_signal, wait_until};
 use common::pty::{PTY_BOUND, PtyClient};
 use common::seeded::{Markers, write_trust};
-use common::services::{Fixture, Service};
+use common::services::{Fixture, Guard, Service};
 use common::write_identity;
 use lptr::client::{open_connection, read_server_msg, send_input, send_request};
 use lptr::i18n::Catalog;
@@ -651,6 +651,222 @@ async fn session_survives_service_restart() {
     );
     let now = count(&counter);
     assert!(count_passes(&counter, now), "the shell still counts");
+    drop(target_again);
+}
+
+/// Wait until a file holds a process ID, and return the ID.
+fn wait_for_pid(path: &Path) -> i32 {
+    let read = || -> Option<i32> { std::fs::read_to_string(path).ok()?.trim().parse().ok() };
+    assert!(
+        wait_until(WAIT_BOUND, || read().is_some()),
+        "{} must hold a process ID",
+        path.display()
+    );
+    read().expect("the process ID must stay in the file")
+}
+
+/// Find one session by its name in the JSON list of the Target.
+///
+/// A list that fails gives nothing, as a Service that is not up yet.
+async fn listed(controller: &Service, prefix: &str, name: &str) -> Option<serde_json::Value> {
+    let listed = run(controller, &["terminal", "list", prefix, "--json"]).await;
+    if listed.status.code() != Some(0) {
+        return None;
+    }
+    let list: serde_json::Value = serde_json::from_slice(&listed.stdout).ok()?;
+    list["sessions"]
+        .as_array()?
+        .iter()
+        .find(|session| session["name"] == name)
+        .cloned()
+}
+
+/// A stop of the Service ends a synchronous exec child. An asynchronous
+/// child runs on, and its result stays for one read.
+///
+/// The Target runs as its own `lptr service run` process. Session `keep`
+/// runs `/bin/sh`. An asynchronous child of it prints one line and waits
+/// for a go file. It then prints a second line and exits with 7. A
+/// synchronous child starts a member of its process group and waits.
+/// SIGINT stops the Service. The synchronous child and the member of its
+/// group end: the group rule. The holder, the shell of the session, and
+/// the asynchronous child run on. After a new start of the Service, the
+/// list shows the session with the same shell. The asynchronous child
+/// still runs. The go file lets it end. One read gives both lines and
+/// the code 7. A second read gives `result_not_found` with the code 1.
+///
+/// Falsification: let `SessionTable::unwatch` ask every child of a
+/// session for its end. The close of the Service feed at the stop then
+/// ends the asynchronous child, and its assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_stop_keeps_async_child() {
+    let mut controller = Service::start();
+    controller.serve_ipc();
+    let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let _guard = HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
+    write_identity(target_dir.path());
+    write_trust(
+        target_dir.path(),
+        &[(
+            controller.dir(),
+            Markers {
+                grant: Some(1_789_000_000),
+                link: None,
+            },
+        )],
+    );
+    let mut target = ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .start();
+    controller.seed_peer_process(target_dir.path(), "target", target.port);
+    let (target_id, _) = common::seeded::identity_id(target_dir.path());
+    let prefix = target_id[..12].to_string();
+
+    let work = tempfile::TempDir::new().expect("the work directory must exist");
+    let async_file = work.path().join("async.pid");
+    let sync_file = work.path().join("sync.pid");
+    let member_file = work.path().join("member.pid");
+    let go = work.path().join("go");
+    // The children end with the case, also after a failed assertion.
+    let _children = PidFileGuard(vec![
+        async_file.clone(),
+        sync_file.clone(),
+        member_file.clone(),
+    ]);
+
+    let started = run(
+        &controller,
+        &[
+            "terminal", "new", &prefix, "-d", "--name", "keep", "--shell", "/bin/sh",
+        ],
+    )
+    .await;
+    assert_eq!(
+        started.status.code(),
+        Some(0),
+        "the start must pass: {}",
+        text(&started.stderr)
+    );
+    let shell_pid = listed(&controller, &prefix, "keep")
+        .await
+        .and_then(|session| session["shell_pid"].as_i64())
+        .and_then(|pid| i32::try_from(pid).ok())
+        .expect("the list must name the shell of the session");
+
+    let async_command = format!(
+        "echo $$ > {}; echo before-stop; while [ ! -e {} ]; do sleep 0.1; done; \
+         echo after-restart; exit 7",
+        async_file.display(),
+        go.display()
+    );
+    let queued = run(
+        &controller,
+        &[
+            "terminal",
+            "exec",
+            &prefix,
+            "--session",
+            "keep",
+            "--async",
+            "--",
+            &async_command,
+        ],
+    )
+    .await;
+    assert_eq!(
+        queued.status.code(),
+        Some(0),
+        "the asynchronous start must pass: {}",
+        text(&queued.stderr)
+    );
+    assert_eq!(text(&queued.stdout), "keep:1\n", "only the handle");
+    let async_child = wait_for_pid(&async_file);
+
+    let sync_command = format!(
+        "sleep 1000 & echo $! > {}; echo $$ > {}; wait",
+        member_file.display(),
+        sync_file.display()
+    );
+    let mut sync_exec = Fixture::command(controller.dir(), "C");
+    sync_exec.args([
+        "terminal",
+        "exec",
+        &prefix,
+        "--session",
+        "keep",
+        "--",
+        &sync_command,
+    ]);
+    let mut sync_client = Guard::new(sync_exec.spawn().expect("the lptr binary must start"));
+    let sync_child = wait_for_pid(&sync_file);
+    let member = wait_for_pid(&member_file);
+    let holder = holder_pids(target_dir.path());
+    assert_eq!(holder.len(), 1, "one holder runs");
+
+    // The stop of the Service: SIGINT, as Ctrl-C sends it.
+    send_signal(target.pid(), libc::SIGINT);
+    assert!(
+        target.wait(WAIT_BOUND).is_some(),
+        "the Service must stop on SIGINT"
+    );
+    assert!(
+        wait_until(WAIT_BOUND, || !alive(sync_child) && !alive(member)),
+        "the synchronous child and the member of its group end"
+    );
+    assert!(
+        wait_until(WAIT_BOUND, || sync_client.try_code().is_some()),
+        "the command line of the synchronous child ends"
+    );
+    assert_eq!(holder_pids(target_dir.path()), holder, "the holder runs on");
+    assert!(alive(shell_pid), "the shell of the session runs on");
+    assert!(alive(async_child), "the asynchronous child runs on");
+
+    let target_again = ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .start();
+    controller.seed_peer_process(target_dir.path(), "target", target_again.port);
+    let deadline = Instant::now() + WAIT_BOUND;
+    let mut session = None;
+    while session.is_none() && Instant::now() < deadline {
+        session = listed(&controller, &prefix, "keep").await;
+        if session.is_none() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    let session = session.expect("the list shows the session after the new start");
+    assert_eq!(
+        session["shell_pid"].as_i64(),
+        Some(i64::from(shell_pid)),
+        "the same shell runs the session"
+    );
+    assert!(
+        alive(async_child),
+        "the asynchronous child runs across the new start"
+    );
+
+    std::fs::write(&go, b"").expect("the go file must be written");
+    let read = run(&controller, &["terminal", "result", &prefix, "keep:1"]).await;
+    assert_eq!(
+        read.status.code(),
+        Some(7),
+        "the read gives the code of the child: {}",
+        text(&read.stderr)
+    );
+    assert_eq!(
+        text(&read.stdout),
+        "before-stop\nafter-restart\n",
+        "the read gives the whole output"
+    );
+    let again = run(&controller, &["terminal", "result", &prefix, "keep:1"]).await;
+    assert_eq!(again.status.code(), Some(1), "a second read fails");
+    assert!(
+        squash(&text(&again.stderr)).contains(&squash(&english().get("error-result-not-found"))),
+        "a second read gives result_not_found: {}",
+        text(&again.stderr)
+    );
+    assert!(again.stdout.is_empty(), "a second read prints no output");
     drop(target_again);
 }
 
