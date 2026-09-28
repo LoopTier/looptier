@@ -2148,3 +2148,365 @@ async fn a_peer_expiry_with_the_pick_expires_the_dialer() {
         failures.join("\n")
     );
 }
+
+// ---------------------------------------------------------------------------
+// A closed peer at a write
+// ---------------------------------------------------------------------------
+
+/// A connection whose peer closes after some frames of this end.
+///
+/// The wrapper passes the first frames of the runner under test. Each
+/// frame ends with one flush. After the last passed frame every write
+/// fails with a broken pipe, as a write to a peer that closed the
+/// stream. Reads pass through, so the runner reads every frame that the
+/// peer sent before the close.
+struct ClosedAfter {
+    /// The connection under the wrapper.
+    inner: DuplexStream,
+    /// The frames that still pass.
+    frames: usize,
+}
+
+impl ClosedAfter {
+    /// Report whether the peer closed the stream.
+    fn closed(&self) -> bool {
+        self.frames == 0
+    }
+}
+
+/// The error of a write to a peer that closed the stream.
+fn broken_pipe() -> std::io::Error {
+    std::io::Error::from(std::io::ErrorKind::BrokenPipe)
+}
+
+impl tokio::io::AsyncRead for ClosedAfter {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ClosedAfter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.closed() {
+            return std::task::Poll::Ready(Err(broken_pipe()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.closed() {
+            return std::task::Poll::Ready(Err(broken_pipe()));
+        }
+        let flushed = std::pin::Pin::new(&mut this.inner).poll_flush(cx);
+        if let std::task::Poll::Ready(Ok(())) = flushed {
+            this.frames -= 1;
+        }
+        flushed
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// A write of the runner that meets a closed peer.
+#[derive(Clone, Copy, Debug)]
+enum AtWrite {
+    /// The `link_info` of a control responder.
+    ResponderInfo,
+    /// The `verify_start` of a control responder.
+    ControlStart,
+    /// The `verify_start` of a grant responder.
+    GrantStart,
+    /// The result of a correct pick at a control responder.
+    ControlResult,
+    /// The `link_ack` of a grant responder.
+    GrantAck,
+    /// The `link_ack` of a control dialer.
+    ControlAck,
+    /// The result of a correct pick at a grant dialer.
+    GrantResult,
+    /// The `link_deny` of an owner that denies.
+    OwnerDeny,
+    /// The `link_deny` of a record that holds the marker of the flow.
+    LinkExists,
+    /// The result of a wrong pick at a control responder.
+    WrongPick,
+    /// The result of a pick window that ran out at a control responder.
+    PickExpiry,
+    /// The result of a wrong pick at a grant dialer.
+    DialerWrongPick,
+}
+
+impl AtWrite {
+    /// The end of the flow that runs the production runner.
+    fn role(self) -> Role {
+        match self {
+            AtWrite::ControlAck | AtWrite::GrantResult | AtWrite::DialerWrongPick => {
+                Role::Initiator
+            }
+            _ => Role::Responder,
+        }
+    }
+
+    /// The kind of the flow.
+    fn kind(self) -> LinkKind {
+        match self {
+            AtWrite::GrantStart
+            | AtWrite::GrantAck
+            | AtWrite::GrantResult
+            | AtWrite::DialerWrongPick => LinkKind::Grant,
+            _ => LinkKind::Control,
+        }
+    }
+
+    /// The frames of the runner that pass before the close.
+    fn passed(self) -> usize {
+        match self {
+            AtWrite::ResponderInfo => 0,
+            AtWrite::ControlStart
+            | AtWrite::GrantStart
+            | AtWrite::OwnerDeny
+            | AtWrite::LinkExists => 1,
+            // A responder sends its link_info and its verify_start
+            // first. A dialer sends the open frame and its link_info.
+            _ => 2,
+        }
+    }
+
+    /// The end that the flow must name.
+    ///
+    /// A write that moves the flow on names the close of the peer. A
+    /// write that tells the peer an end that the flow reached keeps
+    /// that end.
+    fn expected(self) -> FlowEnd {
+        match self {
+            AtWrite::OwnerDeny | AtWrite::LinkExists => FlowEnd::Denied,
+            AtWrite::WrongPick | AtWrite::DialerWrongPick => FlowEnd::Failed,
+            AtWrite::PickExpiry => FlowEnd::Expired,
+            _ => FlowEnd::ClosedByPeer,
+        }
+    }
+
+    /// The card that the person picks, as an offset from the true card.
+    fn pick(self) -> Option<usize> {
+        match self {
+            AtWrite::ControlResult | AtWrite::GrantResult => Some(0),
+            AtWrite::WrongPick | AtWrite::DialerWrongPick => Some(1),
+            _ => None,
+        }
+    }
+}
+
+/// Drive the peer of one write case against the production end.
+///
+/// The peer takes each step that brings the runner to its write. It
+/// then reads until the connection ends.
+async fn drive_write_peer(io: DuplexStream, local: DeviceId, case: AtWrite) -> Option<()> {
+    let kind = case.kind();
+    let mut script = match case.role() {
+        Role::Responder => Script::dial(io, &local, kind).await?,
+        Role::Initiator => {
+            let mut script = Script::answer(io, &local, kind).await?;
+            script.send(&LinkMsg::VerifyStart {}).await?;
+            if kind == LinkKind::Control {
+                script
+                    .send(&LinkMsg::VerifyResult {
+                        ok: true,
+                        reason: None,
+                        nonce: None,
+                    })
+                    .await?;
+            }
+            script
+        }
+    };
+    while let Some(msg) = script.read().await {
+        // The dialer of a grant flow admits the link after the start.
+        if case.role() == Role::Responder && kind == LinkKind::Grant && is_start(&msg) {
+            script
+                .send(&LinkMsg::VerifyResult {
+                    ok: true,
+                    reason: None,
+                    nonce: Some(LinkNonce::from_bytes(SCRIPT_NONCE)),
+                })
+                .await?;
+        }
+    }
+    Some(())
+}
+
+/// Run one write case and return every problem of its end.
+async fn problems_at_write(case: AtWrite, lines: &Lines) -> Vec<String> {
+    /// How long the flow may run.
+    const CASE_BOUND: Duration = Duration::from_secs(5);
+
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    if matches!(case, AtWrite::LinkExists) {
+        stores
+            .trust
+            .lock()
+            .expect("the trust lock must hold")
+            .add_grant(&peer.id, &peer.spki, "Peer", 0)
+            .expect("the grant must save");
+    }
+    if matches!(case, AtWrite::PickExpiry) {
+        stores
+            .manager
+            .lock()
+            .expect("the manager lock must hold")
+            .set_verification_window(Duration::ZERO);
+    }
+    let (local_io, peer_io) = duplex(DUPLEX_SIZE);
+    let mut io = ClosedAfter {
+        inner: local_io,
+        frames: case.passed(),
+    };
+    let script = tokio::spawn(drive_write_peer(peer_io, local.id.clone(), case));
+    let outcome = outcome_with(&peer, Some(MATERIAL));
+    let pick = case.pick();
+    let gives_up = matches!(case, AtWrite::PickExpiry);
+    let decide = move |_id: String, _cards: [[u8; 3]; 3], true_index: usize| async move {
+        match pick {
+            Some(offset) => Some((true_index + offset) % 3),
+            None if gives_up => None,
+            None => std::future::pending().await,
+        }
+    };
+    let returned = match case.role() {
+        Role::Responder => {
+            let decision = async move {
+                if matches!(case, AtWrite::OwnerDeny) {
+                    ResponderDecision::Deny
+                } else {
+                    ResponderDecision::Allow
+                }
+            };
+            tokio::time::timeout(
+                CASE_BOUND,
+                wire::run_responder(
+                    &mut io,
+                    outcome,
+                    "Local",
+                    &stores.manager,
+                    decision,
+                    decide,
+                    |_| {},
+                ),
+            )
+            .await
+            .is_ok()
+        }
+        Role::Initiator => {
+            let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::time::timeout(
+                CASE_BOUND,
+                wire::run_initiator_with_pick(
+                    &mut io,
+                    outcome,
+                    &peer.id,
+                    "Local",
+                    case.kind(),
+                    &stores.manager,
+                    cancel_rx,
+                    |_| {},
+                    |_, _| {},
+                    decide,
+                ),
+            )
+            .await
+            .is_ok()
+        }
+    };
+    drop(io);
+    let _ = tokio::time::timeout(CASE_BOUND, script).await;
+
+    let mut problems = Vec::new();
+    if !returned {
+        problems.push(format!("the flow still ran after {CASE_BOUND:?}"));
+    }
+    let expected = case.expected();
+    let role = match case.role() {
+        Role::Responder => "role=\"responder\"",
+        Role::Initiator => "role=\"initiator\"",
+    };
+    let named = format!("end={expected} ");
+    let logged = lines_with(lines, &["link flow ended", role, &named]);
+    let all = lines_with(lines, &["link flow ended"]);
+    if logged.len() != 1 || all.len() != 1 {
+        problems.push(format!("one log line must name {expected}: {all:?}"));
+    }
+    if open_requests(&stores) != 0 {
+        problems.push("a request stays open".to_string());
+    }
+    problems
+}
+
+/// A closed peer at a write names the true end of the flow.
+///
+/// The peer closes the stream before one write of the runner, so that
+/// write fails with a broken pipe. The case covers each write that
+/// moves a flow on. A control responder sends `link_info`,
+/// `verify_start`, and the result of a correct pick. A grant responder
+/// sends `verify_start` and `link_ack`. A control dialer sends
+/// `link_ack`, and a grant dialer sends the result of a correct pick.
+/// Each of those flows ends as closed by the peer.
+///
+/// A write that tells the peer an end that the flow reached keeps that
+/// end. The `link_deny` of an owner and of an existing marker keeps the
+/// deny. The result of a wrong pick keeps the failure, at both ends
+/// that take a pick. The result of a pick window that ran out keeps the
+/// expiry. Each flow writes one log line with its role and its end, and
+/// no request stays open.
+///
+/// Falsification: in `lptr-trust/src/wire.rs`, let `write_failed` name
+/// every error as failed. The rows of the writes that move a flow on
+/// then go RED. Let `report_failed` name a closed peer as closed by the
+/// peer. The rows of the reached ends then go RED.
+#[tokio::test]
+async fn a_closed_peer_at_a_write_names_the_end() {
+    let (lines, _guard) = capture();
+    let mut failures = Vec::new();
+    for case in [
+        AtWrite::ResponderInfo,
+        AtWrite::ControlStart,
+        AtWrite::GrantStart,
+        AtWrite::ControlResult,
+        AtWrite::GrantAck,
+        AtWrite::ControlAck,
+        AtWrite::GrantResult,
+        AtWrite::OwnerDeny,
+        AtWrite::LinkExists,
+        AtWrite::WrongPick,
+        AtWrite::PickExpiry,
+        AtWrite::DialerWrongPick,
+    ] {
+        clear(&lines);
+        for problem in problems_at_write(case, &lines).await {
+            failures.push(format!("{case:?}: {problem}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "every closed peer at a write must name the true end:\n{}",
+        failures.join("\n")
+    );
+}

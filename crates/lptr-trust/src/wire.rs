@@ -730,28 +730,63 @@ impl From<TrustError> for FlowError {
     }
 }
 
+/// Report whether an error names a stream that the peer closed.
+///
+/// A read of such a stream ends early. A write to it fails with a
+/// broken pipe or a reset.
+fn is_peer_close(error: &TrustError) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        TrustError::Io { source, .. } => matches!(
+            source.kind(),
+            ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+        ),
+        _ => false,
+    }
+}
+
 /// Return the end of a flow whose read of the peer failed.
 ///
 /// A closed stream is the close of the peer. A read bound is the end of
 /// a window. Every other error is a failure of the flow.
 fn read_failure_end(error: &TrustError) -> FlowEnd {
-    use std::io::ErrorKind;
-    match error {
-        TrustError::Io { source, .. } => match source.kind() {
-            ErrorKind::UnexpectedEof
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::BrokenPipe => FlowEnd::ClosedByPeer,
-            ErrorKind::TimedOut => FlowEnd::Expired,
-            _ => FlowEnd::Failed,
-        },
-        _ => FlowEnd::Failed,
+    if is_peer_close(error) {
+        FlowEnd::ClosedByPeer
+    } else if is_read_timeout(error) {
+        FlowEnd::Expired
+    } else {
+        FlowEnd::Failed
     }
 }
 
 /// Build the flow error of a failed read of the peer.
 fn read_failed(error: TrustError) -> FlowError {
     FlowError::new(read_failure_end(&error), error)
+}
+
+/// Build the flow error of a failed write that moves the flow on.
+///
+/// A peer that closed the stream fails the write, so the flow ends as
+/// closed by the peer. Every other error is a failure of the flow.
+fn write_failed(error: TrustError) -> FlowError {
+    let end = if is_peer_close(&error) {
+        FlowEnd::ClosedByPeer
+    } else {
+        FlowEnd::Failed
+    };
+    FlowError::new(end, error)
+}
+
+/// Build the flow error of a failed write that reports a reached end.
+///
+/// The flow reached `end` before the write, for example at a wrong pick
+/// or at a deny. The write only tells the peer. Its failure therefore
+/// keeps that end, also when the peer closed the stream.
+fn report_failed(end: FlowEnd) -> impl FnOnce(TrustError) -> FlowError {
+    move |error| FlowError::new(end, error)
 }
 
 /// Write the log line of the end of one link flow.
@@ -1155,7 +1190,8 @@ where
         link_stream_id,
         &LinkMsg::link_info(local_display_name, kind),
     )
-    .await?;
+    .await
+    .map_err(write_failed)?;
 
     // Create the inbound pending request. A record that already holds
     // the marker of this flow denies the request with that reason. The
@@ -1178,7 +1214,8 @@ where
                     reason: Some(DENY_REASON_LINK_EXISTS.to_string()),
                 },
             )
-            .await?;
+            .await
+            .map_err(report_failed(FlowEnd::Denied))?;
             return Ok(ResponderResult::ended(String::new(), FlowEnd::Denied));
         }
         Err(other) => return Err(other.into()),
@@ -1299,7 +1336,8 @@ where
             link_stream_id,
             &LinkMsg::LinkDeny { reason },
         )
-        .await?;
+        .await
+        .map_err(report_failed(end))?;
         return Ok(ResponderResult::ended(request_id, end));
     }
 
@@ -1342,7 +1380,8 @@ where
         link_stream_id,
         &LinkMsg::VerifyStart {},
     )
-    .await?;
+    .await
+    .map_err(write_failed)?;
 
     // Call the async decision callback (the human pick over IPC) while
     // also polling the link stream for a LinkCancel from the
@@ -1514,7 +1553,8 @@ where
                         nonce: None,
                     },
                 )
-                .await?;
+                .await
+                .map_err(write_failed)?;
 
                 // Wait for LinkAck, LinkCancel, or EOF/timeout.
                 let remaining = {
@@ -1616,7 +1656,8 @@ where
                         nonce: None,
                     },
                 )
-                .await?;
+                .await
+                .map_err(report_failed(FlowEnd::Failed))?;
 
                 Ok(ResponderResult::ended(request_id, FlowEnd::Failed))
             }
@@ -1657,7 +1698,8 @@ where
                     nonce: None,
                 },
             )
-            .await?;
+            .await
+            .map_err(report_failed(end))?;
 
             Ok(ResponderResult::ended(request_id, end))
         }
@@ -1721,7 +1763,9 @@ where
     on_symbols(&request_id, &triple);
 
     // The message tells the dialer to show its cards.
-    send_link_msg(stream, session, link_stream_id, &LinkMsg::VerifyStart {}).await?;
+    send_link_msg(stream, session, link_stream_id, &LinkMsg::VerifyStart {})
+        .await
+        .map_err(write_failed)?;
 
     let remaining = {
         let mgr = manager.lock().map_err(|_| TrustError::Io {
@@ -1866,7 +1910,8 @@ where
         link_stream_id,
         &LinkMsg::LinkAck { nonce: Some(nonce) },
     )
-    .await?;
+    .await
+    .map_err(write_failed)?;
 
     // The flow is committed at this end. The read below holds the
     // stream open until the dialer ends it, and no answer can undo the
@@ -2329,7 +2374,8 @@ where
                 nonce: None,
             },
         )
-        .await?;
+        .await
+        .map_err(report_failed(FlowEnd::Failed))?;
         return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed)
             .with_triple(triple)
             .with_pick(false));
@@ -2355,7 +2401,8 @@ where
             nonce: Some(nonce),
         },
     )
-    .await?;
+    .await
+    .map_err(write_failed)?;
 
     let ack_bound = {
         let mgr = manager.lock().map_err(|_| TrustError::Io {
@@ -2811,7 +2858,8 @@ where
                         link_stream_id,
                         &LinkMsg::LinkAck { nonce: None },
                     )
-                    .await?;
+                    .await
+                    .map_err(write_failed)?;
 
                     Ok(InitiatorResult::ended(request_id, FlowEnd::Linked).with_triple(triple))
                 }
