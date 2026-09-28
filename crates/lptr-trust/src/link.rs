@@ -728,7 +728,8 @@ impl LinkManager {
     /// Returns `Ok(true)` on a correct pick. A wrong pick records the
     /// failure, transitions the request to [`RequestState::Failed`], and
     /// clears the slot so the true card is not findable in subsequent
-    /// calls.
+    /// calls. `Ok(false)` therefore always follows the end of the
+    /// request.
     pub fn validate_pick(
         &mut self,
         request_id: &str,
@@ -765,15 +766,7 @@ impl LinkManager {
         } else {
             // Wrong pick: record failure, transition to Failed, clear slot.
             req.state = RequestState::Failed;
-            let mut fc = self
-                .failure_counter
-                .lock()
-                .map_err(|_| crate::TrustError::Io {
-                    context: "lock failure counter".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                })?;
-            let _ = fc.record_failure();
-            drop(fc);
+            count_failure(&self.failure_counter);
             let finished = match direction {
                 Direction::Inbound => self.inbound.take(),
                 Direction::Outbound => self.outbound.take(),
@@ -888,6 +881,9 @@ impl LinkManager {
     /// The window of the request can run out at the same moment. The
     /// lookup of the kind therefore reads the archive too. A failure at
     /// the end of the window still counts.
+    ///
+    /// `Ok` means that the request left its slot. Only a request that the
+    /// manager does not know gives an error.
     pub fn record_failure(
         &mut self,
         request_id: &str,
@@ -896,14 +892,7 @@ impl LinkManager {
         let kind = self.kind_of(request_id, direction)?;
 
         if grants_control(direction, kind) {
-            let mut fc = self
-                .failure_counter
-                .lock()
-                .map_err(|_| crate::TrustError::Io {
-                    context: "lock failure counter".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                })?;
-            let _ = fc.record_failure();
+            count_failure(&self.failure_counter);
         }
 
         // The slot of the direction still holds the request. A window
@@ -1202,6 +1191,28 @@ impl std::fmt::Debug for LinkManager {
             .field("outbound", &self.outbound)
             .field("inbound", &self.inbound)
             .finish_non_exhaustive()
+    }
+}
+
+/// Count one verification failure and save the counter.
+///
+/// The count in memory rises even when the save fails, so the cooldown
+/// of this run holds. A failed save reaches the log at warn level with
+/// the path of the state file. The next save writes the whole counter
+/// again.
+///
+/// A panic under the lock of the counter leaves its state readable. A
+/// skipped count would open the cooldown, so the call takes that state
+/// and counts. The caller then always ends the request.
+fn count_failure(counter: &Mutex<FailureCounter>) {
+    let mut counter = counter
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(error) = counter.record_failure() {
+        tracing::warn!(
+            path = %counter.state_file().display(),
+            "failed to save the link failure counter: {error}"
+        );
     }
 }
 

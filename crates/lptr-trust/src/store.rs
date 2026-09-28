@@ -591,11 +591,6 @@ impl TrustStore {
         Ok(removed)
     }
 
-    /// Return the set of linked Device IDs (as full strings).
-    pub fn linked_ids(&self) -> std::collections::HashSet<String> {
-        self.peers.keys().map(|id| id.full()).collect()
-    }
-
     /// Return all peer records.
     pub fn peers(&self) -> impl Iterator<Item = &PeerRecord> {
         self.peers.values()
@@ -798,6 +793,11 @@ impl FailureCounter {
             Some(deadline) => deadline.duration_since(SystemTime::now()).ok(),
             None => None,
         }
+    }
+
+    /// Return the path of the state file of the counter.
+    pub fn state_file(&self) -> PathBuf {
+        self.data_dir.join(LINK_STATE_FILE)
     }
 
     /// Save the failure counter to disk with an atomic write.

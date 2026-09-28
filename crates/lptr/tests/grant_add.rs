@@ -12,8 +12,8 @@ mod common;
 
 use common::link::{Pick, drive_grant_add, drive_link, self_device_id};
 use common::{
-    LINK_STATE_BOUND, SeededMarker, ServiceProcess, link_state, lptr_cmd, record_of, trust_file,
-    wait_for_link_failures, write_identity, write_seeded_record,
+    LINK_STATE_BOUND, SeededMarker, ServiceProcess, link_state, lptr_cmd, record_of, request_ids,
+    trust_file, wait_for_link_failures, write_identity, write_seeded_record,
 };
 use data_encoding::BASE64;
 use lptr_identity::DeviceSigner;
@@ -45,6 +45,10 @@ const SLOW_SAVE_VAR: &str = "LPTR_TEST_SLOW_LINK_STATE_SECS";
 /// The value stays under the grace of the prompt of `grant add`. The
 /// last message of the service therefore still ends that prompt.
 const SLOW_SAVE_SECS: u64 = 2;
+
+/// How long both ends may hold a request after the client of the pick
+/// went away.
+const VANISH_BOUND: Duration = Duration::from_secs(5);
 
 /// Return how many records the trust file of one service holds.
 fn record_count(data_dir: &Path) -> usize {
@@ -795,5 +799,181 @@ fn lan_grant_add_prompt_ends_at_the_expiry() {
     assert_eq!(
         state["consecutive_failures"], 1,
         "the counter must stand in the file at the exit of the command: {state}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A client that ends at the card prompt
+// ---------------------------------------------------------------------------
+
+/// Return the number of open link requests that `lptr status` reports.
+///
+/// The status line reads `requests: N pending`. The count holds both
+/// directions of the Point.
+fn open_request_count(data_dir: &Path) -> Option<u64> {
+    let output = run_lptr(data_dir, &["status"]);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("requests: "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse().ok())
+}
+
+/// Wait until neither Point holds a link request.
+///
+/// The wait ends at `deadline`. Each end must report no open request,
+/// and the peer must list no inbound request. The call panics at the
+/// deadline and names the last reading.
+fn wait_for_no_request(dialer: &Path, peer: &Path, deadline: Instant, flow: &str) {
+    loop {
+        let at_dialer = open_request_count(dialer);
+        let at_peer = open_request_count(peer);
+        let listed = request_ids(peer);
+        if at_dialer == Some(0) && at_peer == Some(0) && listed.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{flow}: no request may stay {VANISH_BOUND:?} after the client went away; \
+             dialer={at_dialer:?} peer={at_peer:?} listed={listed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A client that ends with an open pick counts one failure.
+///
+/// The grant flow runs first. The dialer validates the pick, so its
+/// command shows the cards. The driver kills that command at the card
+/// prompt. Within five seconds neither end holds a request, and the
+/// peer lists none. The counter of the dialer grows by one, and the
+/// counter of the peer stays. The peer reads the cancel of the
+/// requester, and no end writes a record. The next `grant add` then
+/// runs the whole ceremony and grants.
+///
+/// The control flow follows with the same steps. The target validates
+/// the pick there, so its `grant allow` shows the cards, and the driver
+/// kills that command. Within five seconds neither end holds a request.
+/// The counter of the target grows by one, and the command of the
+/// dialer ends with the failed flow. The next `control request` then
+/// links.
+///
+/// Falsification: drop the signal of the vanished client unsent in
+/// `stream_outbound_flow` of `lptr-daemon/src/ipc_server.rs`. The
+/// counter of the dialer then stays at zero, and the case goes RED.
+#[test]
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn lan_vanished_client_counts_a_failure() {
+    let tmp_dialer = TempDir::new().expect("the data directory must exist");
+    let tmp_peer = TempDir::new().expect("the data directory must exist");
+    let _dialer = ServiceProcess::start(tmp_dialer.path());
+    let _peer = ServiceProcess::start(tmp_peer.path());
+    std::thread::sleep(DISCOVERY_WAIT);
+
+    let id_dialer = self_device_id(tmp_dialer.path());
+    let id_peer = self_device_id(tmp_peer.path());
+
+    // The grant flow. The dialer shows the cards, and its client ends.
+    let run = drive_grant_add(tmp_dialer.path(), tmp_peer.path(), &id_peer, Pick::Vanish);
+    let vanished_at = run
+        .vanished_at
+        .expect("the driver must end the command at the card prompt");
+    let deadline = vanished_at + VANISH_BOUND;
+    wait_for_no_request(
+        tmp_dialer.path(),
+        tmp_peer.path(),
+        deadline,
+        "the grant flow",
+    );
+    wait_for_link_failures(
+        tmp_dialer.path(),
+        1,
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    wait_for_link_failures(tmp_peer.path(), 0, LINK_STATE_BOUND);
+    assert!(
+        run.allow.success() && run.allow.stdout_text().contains("cancelled"),
+        "the peer must read the cancel of the requester: {}; stdout={} stderr={}",
+        run.allow.end_text(),
+        run.allow.stdout_text(),
+        run.allow.stderr_text()
+    );
+    assert_eq!(
+        record_count(tmp_dialer.path()),
+        0,
+        "the dialer must write no record"
+    );
+    assert_eq!(
+        record_count(tmp_peer.path()),
+        0,
+        "the peer must write no record"
+    );
+
+    // The next offer starts clean and grants.
+    let next = drive_grant_add(tmp_dialer.path(), tmp_peer.path(), &id_peer, Pick::True);
+    assert!(
+        next.request.success() && next.allow.success(),
+        "the next offer must grant: {} {}; {}",
+        next.request.stdout_text(),
+        next.request.stderr_text(),
+        next.allow.stderr_text()
+    );
+    let at_dialer = record_of(tmp_dialer.path(), &id_peer).expect("the dialer must hold the grant");
+    assert!(
+        !at_dialer["control_grant"].is_null(),
+        "the next offer must write the grant: {at_dialer}"
+    );
+
+    // The control flow. The target shows the cards, and its client ends.
+    let run = drive_link(
+        tmp_dialer.path(),
+        tmp_peer.path(),
+        &id_peer,
+        None,
+        Pick::Vanish,
+    );
+    let vanished_at = run
+        .vanished_at
+        .expect("the driver must end the command at the card prompt");
+    let deadline = vanished_at + VANISH_BOUND;
+    wait_for_no_request(
+        tmp_dialer.path(),
+        tmp_peer.path(),
+        deadline,
+        "the control flow",
+    );
+    wait_for_link_failures(
+        tmp_peer.path(),
+        1,
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    assert!(
+        run.request.exited_with_failure(),
+        "the command of the dialer must end with the failed flow: {}; stdout={} stderr={}",
+        run.request.end_text(),
+        run.request.stdout_text(),
+        run.request.stderr_text()
+    );
+
+    // The next control request starts clean and links.
+    let next = drive_link(
+        tmp_dialer.path(),
+        tmp_peer.path(),
+        &id_peer,
+        None,
+        Pick::True,
+    );
+    assert!(
+        next.request.success() && next.allow.success(),
+        "the next control request must link: {} {}; {}",
+        next.request.stdout_text(),
+        next.request.stderr_text(),
+        next.allow.stderr_text()
+    );
+    let at_peer = record_of(tmp_peer.path(), &id_dialer).expect("the peer must hold the record");
+    assert!(
+        !at_peer["control_grant"].is_null() && !at_peer["control_link"].is_null(),
+        "the peer must hold both markers after the two flows: {at_peer}"
     );
 }

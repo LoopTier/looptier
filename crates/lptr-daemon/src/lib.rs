@@ -265,8 +265,19 @@ pub enum AllowView {
 pub struct ResponderOutcome {
     /// Whether the link succeeded.
     pub linked: bool,
-    /// Whether the requester cancelled the flow.
-    pub cancelled_by_requester: bool,
+    /// How the flow ended.
+    pub end: lptr_trust::wire::FlowEnd,
+}
+
+impl ResponderOutcome {
+    /// Report whether the requester ended the flow with `link_cancel`.
+    ///
+    /// Only that end reads as a cancel at the command of this end. A
+    /// closed stream of the requester is a failed flow. The command then
+    /// reports the failure and exits with code 1.
+    pub fn cancelled_by_requester(&self) -> bool {
+        self.end == lptr_trust::wire::FlowEnd::CancelledByRequester
+    }
 }
 
 /// The channel handles that the IPC `grant allow` handler uses after
@@ -2245,11 +2256,16 @@ impl Daemon {
             let outcome = match &responded {
                 Some(Ok(Ok(result))) => ResponderOutcome {
                     linked: result.linked,
-                    cancelled_by_requester: result.cancelled_by_requester,
+                    end: result.end,
+                },
+                // The safety bound ended the flow.
+                Some(Err(_)) => ResponderOutcome {
+                    linked: false,
+                    end: lptr_trust::wire::FlowEnd::Expired,
                 },
                 _ => ResponderOutcome {
                     linked: false,
-                    cancelled_by_requester: false,
+                    end: lptr_trust::wire::FlowEnd::Failed,
                 },
             };
             let _ = result_tx.send(outcome);
@@ -3181,7 +3197,7 @@ impl std::fmt::Debug for LinkOnlyEnd {
             LinkOnlyEnd::Done(result) => f
                 .debug_struct("Done")
                 .field("linked", &result.linked)
-                .field("cancelled_by_requester", &result.cancelled_by_requester)
+                .field("end", &result.end)
                 .finish(),
             LinkOnlyEnd::Failed(error) => {
                 f.debug_tuple("Failed").field(&error.to_string()).finish()

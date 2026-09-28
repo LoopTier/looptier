@@ -58,6 +58,11 @@ pub enum Pick {
     Wrong,
     /// Send no pick, and hold the command open past the window.
     None,
+    /// End the command at the card prompt.
+    ///
+    /// The driver kills the command that shows the cards. Its connection
+    /// to the Service then ends while the pick is open.
+    Vanish,
 }
 
 /// The end of one command of the flow.
@@ -152,6 +157,10 @@ pub struct LinkRun {
     /// leak scan reads them. A lossy text of the last call alone can drop
     /// a raw byte. It can also drop a whole earlier call.
     pub request_polls: Vec<(String, Vec<u8>)>,
+    /// When the driver killed the command at the card prompt.
+    ///
+    /// The value is `None` unless the pick was [`Pick::Vanish`].
+    pub vanished_at: Option<Instant>,
 }
 
 /// Which command the dialer runs.
@@ -282,7 +291,7 @@ fn drive_flow(
             )
         });
 
-    {
+    let vanished_at = {
         let picker = if dialer_picks {
             &mut request
         } else {
@@ -292,8 +301,10 @@ fn drive_flow(
             Pick::True => picker.write_pick(true_pick),
             Pick::Wrong => picker.write_pick(true_pick % 3 + 1),
             Pick::None => {}
+            Pick::Vanish => picker.vanish(),
         }
-    }
+        matches!(pick, Pick::Vanish).then(Instant::now)
+    };
 
     // Each outcome carries its own bound. A pick ends both commands at
     // once. Without a pick the end that shows the symbols waits out the
@@ -325,6 +336,7 @@ fn drive_flow(
         request_id,
         requests_view,
         request_polls: poll.captures,
+        vanished_at,
     }
 }
 
@@ -477,6 +489,15 @@ impl RunningCommand {
             .lock()
             .unwrap_or_else(|held| held.into_inner())
             .clone()
+    }
+
+    /// Kill the command and reap it.
+    ///
+    /// The kill ends the process at once, so its connection to the
+    /// Service closes with no last message.
+    fn vanish(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     /// Write one card number to the standard input of the command.

@@ -2678,3 +2678,291 @@ async fn a_linked_peer_fills_no_admission_queue() {
         .expect("the candidate task must not panic")
         .expect("the waiting candidate must take the released slot");
 }
+
+/// A link-only flow that the Service closes writes its end line.
+///
+/// The peer holds a grant and nothing else. It offers control of itself
+/// on a link-only connection, and the request waits in its pending
+/// window. `point remove` removes the record and closes the flow. The
+/// Service then drops the responder of the flow.
+///
+/// The log of the Service holds one line of the flow end of that
+/// responder. The line names the request and the failed end.
+///
+/// Falsification: mark the log of the flow as written at its creation
+/// in `FlowLog::new` of `lptr-trust/src/wire.rs`. The closed flow then
+/// writes no line, and the case goes RED.
+#[tokio::test]
+async fn a_closed_link_only_flow_writes_its_end_line() {
+    let sink = LogSink::new();
+    let writer = sink.clone();
+    let _guard = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("info"))
+        .with_writer(move || writer.clone())
+        .with_target(false)
+        .with_ansi(false)
+        .finish()
+        .set_default();
+
+    let fixture = Fixture::start(Relation::Grant);
+    let peer = fixture.peer.device_id();
+    let (flow, offer) = fixture.start_flow(LinkKind::Grant).await;
+    let request_id = fixture
+        .daemon
+        .link_manager()
+        .lock()
+        .expect("the link manager lock must hold")
+        .inbound_requests()
+        .first()
+        .map(|request| request.id_hex())
+        .expect("the request of the peer must wait");
+
+    let reply = point_reply(
+        Arc::clone(&fixture.daemon),
+        lptr_ipc::CMD_POINT_REMOVE,
+        peer.clone(),
+    )
+    .await;
+    let end = tokio::time::timeout(ANSWER_DEADLINE, flow)
+        .await
+        .ok()
+        .map(|joined| joined.expect("the flow task must not panic"));
+    drop(offer);
+
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the remove must succeed: {reply:?}"
+    );
+    assert!(
+        matches!(end, Some(LinkOnlyEnd::Closed)),
+        "the remove must close the link-only flow: {end:?}"
+    );
+    let log = sink.text();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("link flow ended") && line.contains("role=\"responder\""))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "the closed flow must write one end line of the responder: {log}"
+    );
+    assert!(
+        lines[0].contains(&request_id) && lines[0].contains("end=failed"),
+        "the line must name the request and the failed end: {}",
+        lines[0]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A requester that closes after the pick
+// ---------------------------------------------------------------------------
+
+/// Send one link message of the peer on the link stream.
+async fn send_peer_link_message(
+    stream: &mut client::TlsStream<tokio::io::DuplexStream>,
+    session: &mut Session,
+    stream_id: u32,
+    msg: &lptr_trust::wire::LinkMsg,
+) {
+    let body = lptr_trust::wire::encode_msg(msg).expect("the message must encode");
+    let frame = session
+        .mux_mut()
+        .build_data_frame(stream_id, &body)
+        .expect("the data frame must build");
+    write_frame(stream, &frame)
+        .await
+        .expect("the message must reach the Target");
+}
+
+/// Read the next link message of the Target at the peer.
+async fn read_target_link_message(
+    stream: &mut client::TlsStream<tokio::io::DuplexStream>,
+    session: &mut Session,
+) -> lptr_trust::wire::LinkMsg {
+    loop {
+        let frame = tokio::time::timeout(ANSWER_DEADLINE, read_frame(stream))
+            .await
+            .expect("the Target must answer inside the deadline")
+            .expect("the Target must send a frame");
+        if let Ok(Some(MuxEvent::Data { data, .. })) = session.mux_mut().process_frame(&frame) {
+            return lptr_trust::wire::decode_msg(&data).expect("the message must decode");
+        }
+    }
+}
+
+/// A requester that closes after the pick reads as a failure.
+///
+/// The peer asks for control of the Target, and the person there allows
+/// the request with `grant allow`. The person picks the card of the
+/// symbols of the peer. The Target therefore sends a result that admits
+/// the link. The peer then closes its stream and sends no `link_ack`.
+///
+/// The flow of the Target ends with the close of the peer, not with a
+/// cancel of the requester. `grant allow` therefore gets the final of a
+/// failed link and no cancelled state. Its command then exits with
+/// code 1. The Target writes no grant, and no request stays.
+///
+/// Falsification: count a closed stream as the cancel of the requester
+/// in `ResponderOutcome::cancelled_by_requester` of
+/// `lptr-daemon/src/lib.rs`. The state assertion then goes RED.
+#[tokio::test]
+async fn a_requester_close_after_the_pick_is_no_cancel() {
+    let fixture = Fixture::start(Relation::ControlLink);
+    let peer = fixture.peer.device_id();
+    let (stream, outcome, mut peer_stream, peer_outcome) = fixture
+        .handshake_with_peer_outcome(lptr_secure::DialKind::Link)
+        .await;
+    let daemon = Arc::clone(&fixture.daemon);
+    let flow = tokio::spawn(async move { daemon.serve_link_only(stream, outcome, None).await });
+
+    // The peer opens the link stream and asks for control.
+    let mut peer_session = Session::new(
+        fixture.daemon.identity().device_id().clone(),
+        SessionMode::LinkOnly,
+        true,
+    );
+    let stream_id = peer_session
+        .mux_mut()
+        .open_stream("link")
+        .expect("the stream must open");
+    let open = peer_session
+        .mux()
+        .build_open_stream(stream_id, "link")
+        .expect("the open frame must build");
+    write_frame(&mut peer_stream, &open)
+        .await
+        .expect("the open frame must reach the Target");
+    send_peer_link_message(
+        &mut peer_stream,
+        &mut peer_session,
+        stream_id,
+        &lptr_trust::wire::LinkMsg::link_info("controller", LinkKind::Control),
+    )
+    .await;
+    assert!(
+        wait_until(STATE_WAIT, || pending_requests(&fixture.daemon) == 1).await,
+        "the request of the peer must wait in its pending window"
+    );
+    let request_id = fixture
+        .daemon
+        .link_manager()
+        .lock()
+        .expect("the link manager lock must hold")
+        .inbound_requests()
+        .first()
+        .map(|request| request.id_hex())
+        .expect("the request of the peer must wait");
+
+    // The person at the Target runs `grant allow` over the IPC socket.
+    let socket_dir = tempfile::TempDir::new().expect("the socket directory must exist");
+    let socket = socket_dir.path().join("allow.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("the socket must bind");
+    // SAFETY: getuid has no precondition and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&fixture.daemon), uid);
+    let mut client = tokio::net::UnixStream::connect(&socket)
+        .await
+        .expect("the client must connect");
+    let (accepted, _) = listener.accept().await.expect("the server must accept");
+    server.handle_connection(accepted).await;
+    let params = lptr_ipc::encode_body(&lptr_ipc::IdParams {
+        id: request_id.clone(),
+    })
+    .expect("the params must encode");
+    lptr_ipc::write_msg(
+        &mut client,
+        &lptr_ipc::ClientMsg::Request {
+            v: lptr_ipc::PROTOCOL_VERSION,
+            cmd: lptr_ipc::CMD_GRANT_ALLOW.to_string(),
+            params,
+        },
+    )
+    .await
+    .expect("the request must go out");
+    let cards = match tokio::time::timeout(ANSWER_DEADLINE, lptr_ipc::read_msg(&mut client))
+        .await
+        .expect("the cards must arrive inside the deadline")
+        .expect("the message must decode")
+    {
+        lptr_ipc::ServerMsg::Update { body } => {
+            lptr_ipc::decode_body::<lptr_ipc::GrantAllowResult>(&body)
+                .expect("the update must carry the cards")
+                .cards
+        }
+        other => panic!("the command must show the cards: {other:?}"),
+    };
+
+    // The person picks the card of the symbols of the peer.
+    let material = peer_outcome
+        .sas_material()
+        .expect("the handshake must give the material of the symbols");
+    let symbols = lptr_trust::verify::triple_from_material(material);
+    let pick = cards
+        .iter()
+        .position(|card| card.as_slice() == symbols.as_slice())
+        .expect("one card must show the symbols of the peer");
+    let input = lptr_ipc::encode_body(&lptr_ipc::PickInput { pick }).expect("the pick must encode");
+    lptr_ipc::write_msg(&mut client, &lptr_ipc::ClientMsg::Input { body: input })
+        .await
+        .expect("the pick must go out");
+
+    // The peer reads the result that admits the link, then closes.
+    let admitted = loop {
+        match read_target_link_message(&mut peer_stream, &mut peer_session).await {
+            lptr_trust::wire::LinkMsg::VerifyResult { ok, .. } => break ok,
+            _ => continue,
+        }
+    };
+    drop(peer_stream);
+
+    let answer = tokio::time::timeout(ANSWER_DEADLINE, lptr_ipc::read_msg(&mut client))
+        .await
+        .expect("the final must arrive inside the deadline")
+        .expect("the final must decode");
+    let end = tokio::time::timeout(ANSWER_DEADLINE, flow)
+        .await
+        .expect("the flow must end inside the deadline")
+        .expect("the flow task must not panic");
+    let record = fixture
+        .daemon
+        .trust_store()
+        .lock()
+        .expect("the trust store lock must hold")
+        .get(&peer)
+        .cloned();
+
+    assert!(admitted, "the right pick must admit the link");
+    match &end {
+        LinkOnlyEnd::Done(result) => assert_eq!(
+            result.end,
+            lptr_trust::wire::FlowEnd::ClosedByPeer,
+            "the flow must name the close of the peer"
+        ),
+        other => panic!("the flow must run to its end: {other:?}"),
+    }
+    let result = match answer {
+        lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => lptr_ipc::decode_body::<lptr_ipc::GrantPickResult>(&body)
+            .expect("the final must carry the result of the pick"),
+        other => panic!("the command must end with a final result: {other:?}"),
+    };
+    assert_ne!(
+        result.state.as_deref(),
+        Some("cancelled"),
+        "a closed stream must not read as the cancel of the requester"
+    );
+    assert!(!result.correct, "the command must report no link");
+    assert!(
+        record.is_some_and(|record| record.control_grant.is_none()),
+        "the Target must write no grant for the peer"
+    );
+    assert_eq!(
+        pending_requests(&fixture.daemon),
+        0,
+        "no request may stay after the flow"
+    );
+}
