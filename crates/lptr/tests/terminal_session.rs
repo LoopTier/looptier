@@ -1611,7 +1611,8 @@ fn pauses_in(path: &std::path::Path) -> usize {
 /// The terminal of the harness stalls during a large output, so the
 /// holder pauses it; the client then detaches. Session `side` starts with
 /// `-d` and `/bin/sh`. A synchronous exec in `logs` ends with 3 (the flow
-/// of `sync_in_pane_directory`). An asynchronous exec ends with 5, and its
+/// of `sync_in_pane_directory`). Its first word is a secret assignment,
+/// `TOKEN=<marker>`. An asynchronous exec ends with 5, and its
 /// result read gives the output (the flow of `async_handle_and_result`).
 /// A second asynchronous exec runs when both sessions stop. A third
 /// synchronous exec traps SIGTERM, and Ctrl-C of its command line closes
@@ -1624,19 +1625,22 @@ fn pauses_in(path: &std::path::Path) -> usize {
 /// Each attach and each detach has one line. That line holds the session
 /// ID, the short ID of the Controller, and the kind. `-d` gives no
 /// attach. Each pause that the client received has one line. Each exec
-/// child has one start line with its first word. It has one end line
-/// with its real end: code 3, code 5, code 7, or signal 15. The child
-/// that ran when its session stopped gives signal 15: the group rule ends
-/// it. The child whose stream closed first gives code 7.
+/// child has one start line with the peer, the child ID, and the byte
+/// length alone. No start line holds a word of the command. The child
+/// has one end line with its real end: code 3, code 5, code 7, or
+/// signal 15. The child that ran when its session stopped gives signal
+/// 15: the group rule ends it. The child whose stream closed first gives
+/// code 7.
 ///
 /// Falsification: drop the `log_session_end` call of the mirror feed. The
 /// end lines stay missing, and their count goes RED. Let the drop of
 /// `AttachLog` write nothing. The detach count goes RED. Let
 /// `SessionTable::remove` drop the running children of a session. The
 /// child of a stopped session then has no end line, and the signal 15
-/// count goes RED. Log the whole command text in the
-/// exec start line. The marker check goes RED. Let the feed write the end
-/// lines of asynchronous children only. The child whose stream closed
+/// count goes RED. Log the whole command text in the exec start line. The
+/// marker check goes RED. Put the first word back in the exec start line.
+/// The marker check and the field check go RED. Let the feed write the
+/// end lines of asynchronous children only. The child whose stream closed
 /// first then has no end line, and the code 7 count goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn logs_hold_no_content() {
@@ -1726,23 +1730,18 @@ async fn logs_hold_no_content() {
     assert_eq!(side.code, 0, "the side session starts: {}", side.stderr);
     stderr.push(side.stderr);
 
-    let sync = fixture
-        .controller_run(
-            0,
-            &[
-                "terminal",
-                "exec",
-                &prefix,
-                "--session",
-                "logs",
-                "--",
-                "echo",
-                &format!("{CONTENT_MARKER}-sync;"),
-                "exit",
-                "3",
-            ],
-        )
-        .await;
+    // The first word of the command is a secret assignment.
+    let sync_words = [
+        format!("TOKEN={CONTENT_MARKER}-token"),
+        "echo".to_string(),
+        format!("{CONTENT_MARKER}-sync;"),
+        "exit".to_string(),
+        "3".to_string(),
+    ];
+    let sync_bytes = format!("bytes={}", sync_words.join(" ").len());
+    let mut sync_args = vec!["terminal", "exec", &prefix, "--session", "logs", "--"];
+    sync_args.extend(sync_words.iter().map(String::as_str));
+    let sync = fixture.controller_run(0, &sync_args).await;
     assert_eq!(sync.code, 3, "the child code: {}", sync.stderr);
     assert!(
         sync.stdout_text()
@@ -1828,10 +1827,9 @@ async fn logs_hold_no_content() {
         "done",
     ]);
     let cut = Guard::new(command.spawn().expect("the lptr binary must start"));
-    let started = sink
-        .wait_lines("exec start", &[&peer, "first=trap"], 1)
-        .await;
-    assert_eq!(started.len(), 1, "the child starts: {}", sink.text());
+    // The start line of this child is the fourth one of the Controller.
+    let started = sink.wait_lines("exec start", &[&peer], 4).await;
+    assert_eq!(started.len(), 4, "the child starts: {}", sink.text());
     send_signal(cut.pid().expect("the command runs"), libc::SIGINT);
     let cut = wait_for_output(cut).await;
     assert_eq!(cut.code, 130, "Ctrl-C exits with 130: {}", cut.stderr);
@@ -1877,7 +1875,7 @@ async fn logs_hold_no_content() {
 
     // Each count first reaches its number within the bound. A quiet time
     // then shows that no line comes twice.
-    let counts: [(&str, Vec<&str>, usize); 12] = [
+    let counts: [(&str, Vec<&str>, usize); 10] = [
         ("terminal session start", vec![&logs_id, &logs_shell], 1),
         ("terminal session start", vec![&side_id, "shell=sh"], 1),
         ("terminal session end", vec![&logs_id, &logs_shell], 1),
@@ -1899,9 +1897,7 @@ async fn logs_hold_no_content() {
             vec![&logs_id, &peer, "kind=interactive"],
             pauses,
         ),
-        ("exec start", vec![&peer, "first=echo"], 2),
-        ("exec start", vec![&peer, "first=sleep"], 1),
-        ("exec start", vec![&peer, "first=trap"], 1),
+        ("exec start", vec![&peer, &sync_bytes], 1),
     ];
     let ends: [(&str, usize); 4] = [
         ("status=code 3", 1),
@@ -1944,6 +1940,26 @@ async fn logs_hold_no_content() {
             sink.lines_of(message, &[&peer]).len(),
             total,
             "every {message} line of the Controller"
+        );
+    }
+
+    // A start line holds three fields after its message, and no word of
+    // the command.
+    for line in sink.lines_of("exec start", &[&peer]) {
+        let fields: Vec<&str> = line
+            .split(": exec start ")
+            .nth(1)
+            .map(|tail| tail.split_whitespace().collect())
+            .unwrap_or_default();
+        assert!(
+            matches!(
+                fields.as_slice(),
+                [peer_field, process, bytes]
+                    if *peer_field == peer
+                        && process.starts_with("process=")
+                        && bytes.starts_with("bytes=")
+            ),
+            "the peer, the child, and the length alone: {line}"
         );
     }
 

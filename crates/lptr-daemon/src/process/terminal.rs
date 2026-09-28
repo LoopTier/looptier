@@ -578,11 +578,12 @@ impl TerminalService {
         early_credit: u32,
         entry: &FlowEntry,
     ) {
-        // The log lines of an exec name the peer, never the command.
+        // The log lines of an exec name the peer, never a word of the
+        // command. The start line holds the byte length of the text alone.
         let peer = controller.short_id.clone();
-        let command = match &request {
-            SessionMsg::ExecStart { words, .. } => Some(ExecText::of(words)),
-            _ => None,
+        let command_bytes = match &request {
+            SessionMsg::ExecStart { words, .. } => joined_len(words),
+            _ => 0,
         };
         // The shell that a new session names, for its start line.
         let requested_shell = match &request {
@@ -757,7 +758,7 @@ impl TerminalService {
                         // The relay writes the start line of a child. The
                         // feed writes its end line.
                         SessionMsg::ExecStarted { id, .. } => {
-                            log_exec_start(&peer, id, command.as_ref());
+                            log_exec_start(&peer, id, command_bytes);
                             exec_child = Some(id.clone());
                         }
                         // The holder puts the end of the child in its feed
@@ -770,7 +771,7 @@ impl TerminalService {
                             }
                         }
                         SessionMsg::ExecQueued { id, .. } => {
-                            log_exec_start(&peer, id, command.as_ref());
+                            log_exec_start(&peer, id, command_bytes);
                             // A close met the start of an asynchronous
                             // child. The child of a closed flow does not
                             // run on: the group rule ends it before the
@@ -996,58 +997,27 @@ async fn answer_without_holder(sender: &StreamSender, request: &SessionMsg, erro
     sender.close().await;
 }
 
-/// The longest part of the first word of a command that a log line holds.
+/// The byte length of the joined text of one `exec_start`.
 ///
-/// The first word comes from the peer. The log keeps a bounded part of
-/// it, so one line stays one line. No line ever holds the rest of the
-/// command.
-const FIRST_WORD_LOG_LIMIT: usize = 24;
-
-/// The facts of a command text that the log lines of an exec may hold.
-///
-/// The value keeps the visible form of the first word, cut to
-/// [`FIRST_WORD_LOG_LIMIT`] characters. It also keeps the byte length of
-/// the joined text. It never keeps the rest of the text.
-#[derive(Debug, Clone)]
-struct ExecText {
-    /// The first word of the joined text, in its visible form.
-    first: String,
-    /// The byte length of the joined text.
-    bytes: usize,
-}
-
-impl ExecText {
-    /// The facts of the words of one `exec_start`.
-    ///
-    /// The holder joins the words with one space, so the length counts
-    /// one space between two words.
-    fn of(words: &[String]) -> Self {
-        let bytes = words
-            .iter()
-            .map(String::len)
-            .sum::<usize>()
-            .saturating_add(words.len().saturating_sub(1));
-        let first = words
-            .iter()
-            .flat_map(|word| word.split_whitespace())
-            .next()
-            .unwrap_or_default();
-        Self {
-            first: lptr_trust::sanitize::visible_for_log(first, FIRST_WORD_LOG_LIMIT),
-            bytes,
-        }
-    }
+/// The holder joins the words with one space, so the length counts one
+/// space between two words. The start line of a child holds this length.
+/// It never holds a word of the command: a first word such as
+/// `TOKEN=value` can carry a secret.
+fn joined_len(words: &[String]) -> usize {
+    words
+        .iter()
+        .map(String::len)
+        .sum::<usize>()
+        .saturating_add(words.len().saturating_sub(1))
 }
 
 /// Write the log line of the start of one exec child.
 ///
 /// The line holds the short ID of the peer and the process ID of the
-/// child. It also holds the first word and the byte length of the
-/// command. It never holds the command itself, and never one byte of the
-/// output.
-fn log_exec_start(peer: &str, id: &str, command: Option<&ExecText>) {
-    let (first, bytes) = command.map_or(("", 0), |text| (text.first.as_str(), text.bytes));
-    tracing::debug!(peer = %peer, process = %id, first = %first, bytes, "exec start");
+/// child. It also holds the byte length of the command. It never holds a
+/// word of the command, and never one byte of the output.
+fn log_exec_start(peer: &str, id: &str, bytes: usize) {
+    tracing::debug!(peer = %peer, process = %id, bytes, "exec start");
 }
 
 /// Write the log line of the end of one exec child.
@@ -2329,22 +2299,23 @@ mod tests {
     }
 
     /// An exec child writes one start line and one end line, and no line
-    /// holds the command or the output.
+    /// holds a word of the command or the output.
     ///
     /// A streamed child and an asynchronous child run in the session
-    /// `load`. Each command carries a marker in its second word, and the
-    /// streamed child prints its marker. The debug log then holds one
-    /// `exec start` line per child. The line names the peer and the child.
-    /// It also holds the first word and the byte length. It holds one
-    /// `exec end` line per child with its exit code. The line of the
-    /// streamed child comes before its exit reaches the Controller. No
-    /// line holds a marker.
+    /// `load`. The streamed child prints the marker of its second word.
+    /// The first word of the asynchronous child is a secret assignment,
+    /// `TOKEN=<marker>`. The debug log then holds one `exec start` line per
+    /// child. The line holds the peer, the child, and the byte length, and
+    /// no other field. It holds one `exec end` line per child with its exit
+    /// code. The line of the streamed child comes before its exit reaches
+    /// the Controller. No line holds a marker or a first word.
     ///
     /// Falsification: drop the `log_exec_start` call of `exec_started`.
     /// The streamed child then has no start line, and the count assertion
     /// goes RED. Let the feed follow the asynchronous children only. The
     /// streamed child then has no end line, and the first end assertion
-    /// goes RED.
+    /// goes RED. Put the first word back in the start line. The field
+    /// assertion goes RED.
     #[tokio::test]
     async fn exec_children_log_their_start_and_end() {
         let sink = LogSink::default();
@@ -2378,7 +2349,7 @@ mod tests {
         let mut ids = Vec::new();
         for (run_async, words) in [
             (false, ["echo", "streamed-marker-42"]),
-            (true, ["true", "queued-marker-42"]),
+            (true, ["TOKEN=queued-marker-42", "true"]),
         ] {
             let (handle, mut controller) = stream(1);
             service.serve(handle, peer.clone(), "peer".to_string());
@@ -2439,20 +2410,23 @@ mod tests {
             .collect();
         assert_eq!(starts.len(), 2, "one start line per child: {text}");
         assert_eq!(ends.len(), 2, "one end line per child: {text}");
-        for (line, (id, first, bytes)) in starts.iter().zip([
-            (&ids[0], "echo", "echo streamed-marker-42".len()),
-            (&ids[1], "true", "true queued-marker-42".len()),
+        // The line ends with its three fields: no other field follows the
+        // message.
+        for (line, (id, bytes)) in starts.iter().zip([
+            (&ids[0], "echo streamed-marker-42".len()),
+            (&ids[1], "TOKEN=queued-marker-42 true".len()),
         ]) {
-            assert!(line.contains(&peer.short()), "the peer: {line}");
-            assert!(line.contains(&format!("process={id}")), "the child: {line}");
-            assert!(
-                line.contains(&format!("first={first}")),
-                "the first word: {line}"
+            let fields = format!(
+                "exec start peer={} process={id} bytes={bytes}",
+                peer.short()
             );
             assert!(
-                line.contains(&format!("bytes={bytes}")),
-                "the length: {line}"
+                line.ends_with(&fields),
+                "the peer, the child, and the length alone: {line}"
             );
+            for word in ["echo", "TOKEN", "true"] {
+                assert!(!line.contains(word), "no word of the command: {line}");
+            }
         }
         for id in &ids {
             let lines: Vec<&&str> = ends
@@ -2468,8 +2442,8 @@ mod tests {
             );
         }
         assert!(
-            !text.contains("marker-42"),
-            "no line holds a marker: {text}"
+            !text.contains("marker-42") && !text.contains("TOKEN"),
+            "no line holds a marker or the secret word: {text}"
         );
     }
 
