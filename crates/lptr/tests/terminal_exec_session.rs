@@ -660,7 +660,7 @@ fn assert_group_rule(log: &Path, pid: i32, asked: Instant) {
 ///
 /// A synchronous child keeps SIGTERM: it logs the signal and runs on.
 /// Ctrl-C of the command line exits with 130 at once. The child logs
-/// SIGTERM, still runs 4.5 seconds after it, and SIGKILL ends it within
+/// SIGTERM and still runs 4.5 seconds after it. SIGKILL ends it within
 /// the end bound of six seconds. A second child of the same kind loses its Session: the
 /// Controller drops the row of its Session table. The command line
 /// reports the lost Session and exits with 1, and the child ends in the

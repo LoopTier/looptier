@@ -415,8 +415,8 @@ async fn confirm(connection: &mut HolderConnection, id: &str, unconfirmed: &Unco
 /// The feed writes two debug lines. The end of a terminal session in the
 /// mirror gives its session end line. Only a removal of a mirrored entry
 /// writes one, so each line comes at most once. The end of an exec child
-/// gives its end line with the end of the event, and the confirmation of
-/// that line follows.
+/// gives its end line with the end of the event. The confirmation of that
+/// line follows.
 ///
 /// The end line comes before the removal of the row. A relay that waits
 /// for the removal thus finds the line written.

@@ -50,8 +50,8 @@ async fn new_detached(fixture: &Fixture, arguments: &[&str]) -> Output {
 /// of 65 characters are usage errors, exit code 2. A missing directory, an
 /// unreadable directory, and a missing shell give `cwd_missing`,
 /// `cwd_unreadable`, and `shell_invalid`, exit code 1. No refusal leaves
-/// a session, a registry entry, or a process: the only child of the
-/// holder stays the shell of `build`, and the process list of the Target
+/// a session, a registry entry, or a process. The only child of the
+/// holder stays the shell of `build`. The process list of the Target
 /// holds the entry of `build` alone.
 ///
 /// Falsification: let `SessionTable::pick_name` accept a name in use. The
