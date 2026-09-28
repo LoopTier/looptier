@@ -595,8 +595,13 @@ impl Holder {
     /// starts the child, and registers it. The end of a child records its
     /// end record under the same lock. An end record thus comes before or
     /// after the whole step. A child that passes the check thus runs, and
-    /// the table lists it, before the next end record. The step holds no
-    /// wait: the start forks and runs the shell, and nothing more.
+    /// the table lists it, before the next end record.
+    ///
+    /// The step waits under the table lock for the exec of the child. The
+    /// spawn of the standard library reads the exec result through a
+    /// close-on-exec pipe. A shell or a directory on a hung file system
+    /// thus holds every session of the holder. This is a known limit. The
+    /// start of a pane shell has the same limit.
     ///
     /// A session that ended after the first checks gives
     /// `session_not_found`, and no child starts. The child enters its
