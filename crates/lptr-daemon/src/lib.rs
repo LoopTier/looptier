@@ -6105,6 +6105,85 @@ mod tests {
             );
         }
 
+        /// Report that the child runs on after the close of its flow.
+        ///
+        /// Its process lives, and its registry row stays while it runs.
+        /// It then reaches its marker after its delay.
+        async fn assert_child_stays(&self, pid: i32, delay: u32) {
+            // SAFETY: signal 0 checks that the process exists. It sends
+            // nothing.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(alive, "the child {pid} must run on");
+            let rows: Vec<String> = self
+                .daemon
+                .processes()
+                .rows(None)
+                .into_iter()
+                .filter_map(|row| match row {
+                    ProcessRow::Holder(entry) if entry.command.contains("marker") => Some(entry.id),
+                    ProcessRow::Holder(_) => None,
+                })
+                .collect();
+            assert_eq!(rows.len(), 1, "the registry row of the child stays");
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs(u64::from(delay))
+                + Duration::from_secs(10);
+            while !self.file("marker").exists() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the child must reach its marker"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        /// Read the result of an asynchronous child by its handle on the
+        /// holder socket. The answer ends with the exit or an error.
+        async fn read_result(
+            &self,
+            handle: &str,
+        ) -> Vec<lptr_cap_terminal::session_msg::SessionMsg> {
+            use lptr_cap_terminal::session_msg::SessionMsg;
+            let mut reader = lptr_cap_terminal::client::connect(self.tmp.path())
+                .await
+                .expect("the holder must answer");
+            reader
+                .send(&SessionMsg::ExecResult {
+                    handle: handle.to_string(),
+                    controller: None,
+                })
+                .await
+                .expect("the request must go out");
+            let mut messages = Vec::new();
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(15), reader.recv())
+                    .await
+                    .expect("the result must come within its bound")
+                    .expect("the holder must answer");
+                let last = matches!(
+                    message,
+                    SessionMsg::ExecExit { .. } | SessionMsg::Error { .. }
+                );
+                messages.push(message);
+                if last {
+                    return messages;
+                }
+            }
+        }
+
+        /// Report that the gate gives the peer no new terminal flow.
+        fn assert_no_new_flow(&self) {
+            let mut open = OpenStreams::new();
+            let handle = hand_out_stream(&mut open, 5);
+            assert!(
+                !self
+                    .daemon
+                    .stream_gate()
+                    .serve(Capability::Terminal, handle, &self.peer),
+                "the peer gets no new flow after the close"
+            );
+        }
+
         /// Stop the holder.
         async fn stop(self) {
             let _ = self.stop.send(());
@@ -6122,11 +6201,13 @@ mod tests {
     /// holder for the end of the child. The group rule ends it with
     /// SIGTERM, and the Controller reads that end. At the end of the
     /// revoke no process and no registry row of the child stay. The child
-    /// never reaches its marker.
+    /// never reaches its marker. The peer gets no new flow.
     ///
     /// Falsification: let `FlowEntry::admit` put no flow in flight. The
     /// revoke then ends while the relay waits at the hold, and the wait
-    /// assertion goes RED.
+    /// assertion goes RED. Let the relay send no `exec_stop` at the close
+    /// of a streamed exec. The child then runs to its own end, and the
+    /// assertion of the group rule goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_revoke_at_the_exec_handoff_ends_the_child() {
         use crate::process::terminal::HandoffPoint;
@@ -6152,6 +6233,7 @@ mod tests {
             matches!(revoked, Ok(Some(_))),
             "the grant must go: {revoked:?}"
         );
+        fixture.assert_no_new_flow();
         fixture.assert_nothing_runs(Some(pid), 0).await;
 
         let messages = fixture.messages_to_end().await;
@@ -6228,21 +6310,82 @@ mod tests {
         fixture.stop().await;
     }
 
+    /// A revoke that meets an asynchronous start after its hand-over to
+    /// the holder keeps the child.
+    ///
+    /// The relay holds the start after the write of the request. The
+    /// holder starts the child, and the revoke runs. The revoke must wait
+    /// for the flow in flight. When the test lets the relay go, the relay
+    /// sends the answer of the start, and the stream ends. The revoke then
+    /// ends, and the peer gets no new flow. The child runs on: its process
+    /// lives, its registry row stays, and it reaches its marker. Its result
+    /// stays readable by its handle.
+    ///
+    /// Falsification: let the relay stop an asynchronous child whose start
+    /// a close met. The child then ends at the answer, and the process
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_revoke_at_the_exec_handoff_keeps_an_async_child() {
+        use crate::process::terminal::HandoffPoint;
+        use lptr_cap_terminal::session_msg::SessionMsg;
+        let mut fixture = HandoffFixture::start(HandoffPoint::AfterWrite).await;
+        fixture.start_exec(true, 3).await;
+        let pid = fixture.child_pid().await;
+
+        let daemon = Arc::clone(&fixture.daemon);
+        let prefix = fixture.peer.full();
+        let revoke = tokio::spawn(async move { daemon.revoke_grant_by_prefix(&prefix).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !revoke.is_finished(),
+            "the revoke must wait for the start in flight"
+        );
+        fixture.hold.release.notify_one();
+        let revoked = tokio::time::timeout(Duration::from_secs(10), revoke)
+            .await
+            .expect("the revoke must end within its bound")
+            .expect("the revoke task must end");
+        assert!(
+            matches!(revoked, Ok(Some(_))),
+            "the grant must go: {revoked:?}"
+        );
+        let messages = fixture.messages_to_end().await;
+        let handle = match messages.as_slice() {
+            [SessionMsg::ExecQueued { handle, .. }] => handle.clone(),
+            other => panic!("the answer of the start goes on: {other:?}"),
+        };
+        assert_eq!(handle, "s:1", "the child has its handle");
+        fixture.assert_no_new_flow();
+        fixture.assert_child_stays(pid, 3).await;
+        let result = fixture.read_result(&handle).await;
+        assert!(
+            matches!(
+                result.last(),
+                Some(SessionMsg::ExecExit {
+                    code: Some(0),
+                    signal: None
+                })
+            ),
+            "the result stays readable by its handle: {result:?}"
+        );
+        fixture.stop().await;
+    }
+
     /// A removal that meets an asynchronous start after its hand-over to
-    /// the holder ends the child by the group rule.
+    /// the holder keeps the child.
     ///
     /// The relay holds the start after the write of the request. The
     /// holder starts the child, and the removal of the peer runs. When
-    /// the test lets the relay go, the relay reads the answer and asks
-    /// the holder to stop that child. The stream then ends. No process
-    /// and no registry row of the child stay, and the child never
-    /// reaches its marker.
+    /// the test lets the relay go, the relay sends the answer of the
+    /// start, and the stream ends. The peer gets no new flow. The child
+    /// runs on: its process lives, its registry row stays, and it reaches
+    /// its marker. Its result stays readable by its handle.
     ///
-    /// Falsification: drop the stop of an asynchronous child whose start
-    /// a close met in the relay. The child then runs on, and the process
+    /// Falsification: let the relay stop an asynchronous child whose start
+    /// a close met. The child then ends at the answer, and the process
     /// assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_removal_after_the_exec_handoff_ends_the_async_child() {
+    async fn a_removal_after_the_exec_handoff_keeps_the_async_child() {
         use crate::process::terminal::HandoffPoint;
         use lptr_cap_terminal::session_msg::SessionMsg;
         let mut fixture = HandoffFixture::start(HandoffPoint::AfterWrite).await;
@@ -6258,11 +6401,23 @@ mod tests {
         );
         fixture.hold.release.notify_one();
         let messages = fixture.messages_to_end().await;
+        let handle = match messages.as_slice() {
+            [SessionMsg::ExecQueued { handle, .. }] => handle.clone(),
+            other => panic!("the answer of the start goes on: {other:?}"),
+        };
+        fixture.assert_no_new_flow();
+        fixture.assert_child_stays(pid, 3).await;
+        let result = fixture.read_result(&handle).await;
         assert!(
-            matches!(messages.as_slice(), [SessionMsg::ExecQueued { .. }]),
-            "the answer of the start goes on: {messages:?}"
+            matches!(
+                result.last(),
+                Some(SessionMsg::ExecExit {
+                    code: Some(0),
+                    signal: None
+                })
+            ),
+            "the result stays readable by its handle: {result:?}"
         );
-        fixture.assert_nothing_runs(Some(pid), 3).await;
         fixture.stop().await;
     }
 

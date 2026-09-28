@@ -559,10 +559,12 @@ impl TerminalService {
     /// A flow in flight reads the answer of its start first. A streamed
     /// exec asks the holder for the end of its child. It relays the
     /// output and the end of the child, and then it closes. An
-    /// asynchronous child whose start the close met ends by the group
-    /// rule before its answer goes on. The end bound of a process bounds
-    /// that wait. The relay takes no message of the Controller in that
-    /// time. The end of the stream does not end the wait.
+    /// asynchronous child whose start the close met stays, as every
+    /// asynchronous child stays after a revoke. The relay sends its answer
+    /// and closes, and the result stays readable by its handle. The end
+    /// bound of a process bounds the wait for the last message. The relay
+    /// takes no message of the Controller in that time. The end of the
+    /// stream does not end the wait.
     ///
     /// A holder that ends before the flow ends gives `holder_lost`. The
     /// relay sees that end in two ways. The reader reads the end of the
@@ -702,8 +704,8 @@ impl TerminalService {
                     // streamed child. The group rule thus ends a child
                     // that starts now. A full channel holds an ask of the
                     // Controller, and a closed one meets the writer end.
-                    // The holder reads no message of an asynchronous start:
-                    // its child ends at its answer (below).
+                    // The holder reads no message of an asynchronous
+                    // start. Its child stays after the close.
                     if streamed_exec
                         && let Ok(body) = session_msg::encode(&SessionMsg::ExecStop {})
                     {
@@ -770,15 +772,10 @@ impl TerminalService {
                                 self.mirror.settle(child, false).await;
                             }
                         }
+                        // An asynchronous child stays also when a close met
+                        // its start: its answer goes on, and the flow ends.
                         SessionMsg::ExecQueued { id, .. } => {
                             log_exec_start(&peer, id, command_bytes);
-                            // A close met the start of an asynchronous
-                            // child. The child of a closed flow does not
-                            // run on: the group rule ends it before the
-                            // answer goes on.
-                            if let Some(until) = drain_until {
-                                let _ = tokio::time::timeout_at(until, self.stop_child(id)).await;
-                            }
                         }
                         _ => {}
                     }
