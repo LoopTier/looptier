@@ -1505,6 +1505,11 @@ mod tests {
     /// output event on B holds at most 32 768 bytes and ends on a UTF-8
     /// edge.
     ///
+    /// The typed keys are ASCII, and octal escapes give the UTF-8 text.
+    /// A shell with readline and no UTF-8 locale reads a high byte as a
+    /// Meta key. The bash of macOS as `/bin/sh` then edits the typed line
+    /// and never runs it.
+    ///
     /// B looks for the end mark in the tail of its output alone. The end
     /// mark ends the output, so the last event and the few bytes before
     /// it hold it. A scan of the whole output at each event costs time in
@@ -1617,7 +1622,8 @@ mod tests {
                 }
                 SessionMsg::Snapshot { .. } if !typed => {
                     typed = true;
-                    let command = "yes 'text é 漢字 ✓' | head -n 200000; echo END-$((6*7))\r";
+                    // The octal escapes give each line the text `text é 漢字 ✓`.
+                    let command = "yes \"$(printf 'text \\303\\251 \\346\\274\\242\\345\\255\\227 \\342\\234\\223')\" | head -n 200000; echo END-$((6*7))\r";
                     let input = SessionMsg::Input {
                         pane: 1,
                         data: command.as_bytes().to_vec(),
@@ -1655,6 +1661,11 @@ mod tests {
             output.len()
         );
         assert!(events > 100, "the output came in many events");
+        let line = "text é 漢字 ✓\r\n".as_bytes();
+        assert!(
+            output.windows(line.len()).any(|window| window == line),
+            "the pane wrote the UTF-8 line"
+        );
 
         // Stream A carried the start window at most, and nearly all of it.
         tokio::time::sleep(Duration::from_secs(1)).await;
