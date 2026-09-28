@@ -1847,10 +1847,10 @@ impl WithPick {
 /// Run a control responder whose dialer sends one frame with the pick.
 ///
 /// The dialer hands its stream to the pick callback. The callback
-/// writes the frame and then returns the true card, so the frame and
-/// the pick are ready in one poll of the flow. The dialer then reads
-/// the flow to its end. It answers a result that admits the link with
-/// a valid `link_ack`.
+/// writes the frame and then returns the true card. The frame and the
+/// pick are therefore ready in one poll of the flow. The dialer then
+/// reads the flow to its end. It answers a result that admits the link
+/// with a valid `link_ack`.
 async fn problems_with_pick(case: WithPick, lines: &Lines) -> Vec<String> {
     /// How long the flow and the dialer may run.
     const CASE_BOUND: Duration = Duration::from_secs(5);
@@ -2011,7 +2011,7 @@ async fn a_frame_with_the_pick_names_its_end() {
 ///
 /// The target starts its verification window first. The person at the
 /// dialer picks the true card one second before the window of the
-/// dialer ends. The window of the target ends at that moment, and its
+/// dialer ends. The window of the target ends at that moment. Its
 /// result with the timeout reason arrives in the same poll as the pick.
 /// The pick wins the select, and the result of the peer comes next.
 ///
@@ -2157,9 +2157,9 @@ async fn a_peer_expiry_with_the_pick_expires_the_dialer() {
 ///
 /// The wrapper passes the first frames of the runner under test. Each
 /// frame ends with one flush. After the last passed frame every write
-/// fails with a broken pipe, as a write to a peer that closed the
-/// stream. Reads pass through, so the runner reads every frame that the
-/// peer sent before the close.
+/// fails with a broken pipe. A write to a peer that closed the stream
+/// fails the same way. Reads pass through, so the runner reads every
+/// frame that the peer sent before the close.
 struct ClosedAfter {
     /// The connection under the wrapper.
     inner: DuplexStream,
