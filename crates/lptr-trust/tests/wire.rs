@@ -7,8 +7,8 @@
 mod common;
 
 use common::{
-    MATERIAL, Point, Stores, break_file, capture, clear, lines_with, make_point, make_stores,
-    outcome_with,
+    Lines, MATERIAL, Point, Stores, break_file, capture, clear, lines_with, make_point,
+    make_stores, outcome_with,
 };
 use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
@@ -104,6 +104,12 @@ impl Script {
             .mux_mut()
             .build_data_frame(self.stream_id, body)
             .ok()?;
+        write_frame(&mut self.io, &frame).await.ok().map(|_| ())
+    }
+
+    /// Close the link stream and keep the connection open.
+    async fn close_stream(&mut self) -> Option<()> {
+        let frame = self.session.mux().build_close_stream(self.stream_id).ok()?;
         write_frame(&mut self.io, &frame).await.ok().map(|_| ())
     }
 
@@ -1791,4 +1797,208 @@ fn link_nonce_forms() {
             .collect();
         assert_eq!(bytes, expected, "the array must hold the bytes in order");
     }
+}
+
+// ---------------------------------------------------------------------------
+// A frame of the requester with the pick
+// ---------------------------------------------------------------------------
+
+/// A frame of the dialer that arrives with the pick of the person.
+#[derive(Clone, Copy, Debug)]
+enum WithPick {
+    /// The dialer cancels.
+    Cancel,
+    /// The dialer sends a body that decodes as no link message.
+    Malformed,
+    /// The dialer sends a message that the verification does not take.
+    Unexpected,
+    /// The dialer sends its `link_ack` before the result of the pick.
+    EarlyAck,
+    /// The dialer closes the link stream and keeps the connection.
+    StreamClose,
+    /// The dialer ends its side of the connection.
+    ConnectionEnd,
+}
+
+impl WithPick {
+    /// The end that the flow must name.
+    fn expected(self) -> FlowEnd {
+        match self {
+            WithPick::Cancel => FlowEnd::CancelledByRequester,
+            WithPick::Malformed | WithPick::Unexpected | WithPick::EarlyAck => FlowEnd::Failed,
+            WithPick::StreamClose | WithPick::ConnectionEnd => FlowEnd::ClosedByPeer,
+        }
+    }
+
+    /// Send the frame of this case.
+    async fn send(self, script: &mut Script) -> Option<()> {
+        use tokio::io::AsyncWriteExt;
+        match self {
+            WithPick::Cancel => script.send(&LinkMsg::LinkCancel {}).await,
+            WithPick::Malformed => script.send_raw(&UNDECODABLE).await,
+            WithPick::Unexpected => script.send(&LinkMsg::VerifyStart {}).await,
+            WithPick::EarlyAck => script.send(&LinkMsg::LinkAck { nonce: None }).await,
+            WithPick::StreamClose => script.close_stream().await,
+            WithPick::ConnectionEnd => script.io.shutdown().await.ok(),
+        }
+    }
+}
+
+/// Run a control responder whose dialer sends one frame with the pick.
+///
+/// The dialer hands its stream to the pick callback. The callback
+/// writes the frame and then returns the true card, so the frame and
+/// the pick are ready in one poll of the flow. The dialer then reads
+/// the flow to its end. It answers a result that admits the link with
+/// a valid `link_ack`.
+async fn problems_with_pick(case: WithPick, lines: &Lines) -> Vec<String> {
+    /// How long the flow and the dialer may run.
+    const CASE_BOUND: Duration = Duration::from_secs(5);
+
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let (mut io, peer_io) = duplex(DUPLEX_SIZE);
+    let target = local.id.clone();
+    let (hand_tx, hand_rx) = tokio::sync::oneshot::channel::<Script>();
+    let (back_tx, back_rx) = tokio::sync::oneshot::channel::<Script>();
+    let dialer = tokio::spawn(async move {
+        let mut script = Script::dial(peer_io, &target, LinkKind::Control).await?;
+        script.expect(is_info).await?;
+        script.expect(is_start).await?;
+        hand_tx.send(script).ok()?;
+        let mut script = back_rx.await.ok()?;
+        let mut admitted = false;
+        while let Some(msg) = script.read().await {
+            if is_ok_result(&msg) {
+                admitted = true;
+                let _ = script.send(&LinkMsg::LinkAck { nonce: None }).await;
+            }
+        }
+        Some(admitted)
+    });
+    let decide = move |_id: String, _cards: [[u8; 3]; 3], true_index: usize| async move {
+        let mut script = hand_rx.await.ok()?;
+        // The write ends inside this poll. The frame therefore waits in
+        // the stream when the pick leaves this callback.
+        let _ = case.send(&mut script).await;
+        let _ = back_tx.send(script);
+        Some(true_index)
+    };
+    let created = id_holder();
+    let holder = Arc::clone(&created);
+    let flow = tokio::time::timeout(
+        CASE_BOUND,
+        wire::run_responder(
+            &mut io,
+            outcome_with(&peer, Some(MATERIAL)),
+            "Local",
+            &stores.manager,
+            async { ResponderDecision::Allow },
+            decide,
+            move |id: &str| {
+                if let Ok(mut held) = holder.lock() {
+                    *held = Some(id.to_string());
+                }
+            },
+        ),
+    )
+    .await;
+    // The end of this side ends the read loop of the dialer.
+    drop(io);
+    let admitted = tokio::time::timeout(CASE_BOUND, dialer).await;
+
+    let mut problems = Vec::new();
+    let expected = case.expected();
+    match flow {
+        Err(_) => problems.push(format!("the flow still ran after {CASE_BOUND:?}")),
+        Ok(Ok(result)) if result.linked || result.end != expected => problems.push(format!(
+            "the result names {} with linked {}, not {expected}",
+            result.end, result.linked
+        )),
+        // An error result names its end in the log line alone.
+        Ok(_) => {}
+    }
+    let named = format!("end={expected} ");
+    let logged = lines_with(lines, &["link flow ended", "role=\"responder\"", &named]);
+    let all = lines_with(lines, &["link flow ended"]);
+    if logged.len() != 1 || all.len() != 1 {
+        problems.push(format!("one log line must name {expected}: {all:?}"));
+    }
+    match admitted {
+        Ok(Ok(Some(false))) => {}
+        Ok(Ok(Some(true))) => problems.push("the dialer read a result that admits it".to_string()),
+        other => problems.push(format!("the dialer did not read to the end: {other:?}")),
+    }
+    if !stores
+        .trust
+        .lock()
+        .expect("the trust lock must hold")
+        .is_empty()
+    {
+        problems.push("the responder wrote a trust record".to_string());
+    }
+    let Some(id) = held_id(&created) else {
+        problems.push("the flow never created its request".to_string());
+        return problems;
+    };
+    let state = stores
+        .manager
+        .lock()
+        .expect("the manager lock must hold")
+        .find(&id)
+        .map(|request| request.state);
+    if state.is_some_and(|state| state.is_open()) {
+        problems.push(format!("the request stays {state:?}"));
+    }
+    if open_requests(&stores) != 0 {
+        problems.push("a request stays open".to_string());
+    }
+    if !inbound_slot_free(&stores, LinkKind::Control) {
+        problems.push("the inbound slot takes no new request".to_string());
+    }
+    problems
+}
+
+/// A frame of the requester with the pick names the true end.
+///
+/// The person at a control responder picks the true card. One frame of
+/// the dialer arrives in the same poll, so the pick wins the select. A
+/// `link_cancel` then ends the flow as the cancel of the requester. A
+/// body that decodes as no message, an unexpected message, and an early
+/// `link_ack` are protocol violations. Each ends the flow as failed. A
+/// close of the link stream and an end of the connection end it as
+/// closed by the peer.
+///
+/// In each case the responder sends no result that admits the link. The
+/// dialer answers such a result with a valid `link_ack`, and it reads
+/// none. The responder writes no trust record, and one log line names
+/// the end. The request ends, and the inbound slot takes a new one.
+///
+/// Falsification: in `respond` of `lptr-trust/src/wire.rs`, let the
+/// drain after the pick end the flow on a `link_cancel` alone. The
+/// three protocol violations then link, and the two closes send a
+/// result that admits the link. The case goes RED.
+#[tokio::test]
+async fn a_frame_with_the_pick_names_its_end() {
+    let (lines, _guard) = capture();
+    let mut failures = Vec::new();
+    for case in [
+        WithPick::Cancel,
+        WithPick::Malformed,
+        WithPick::Unexpected,
+        WithPick::EarlyAck,
+        WithPick::StreamClose,
+        WithPick::ConnectionEnd,
+    ] {
+        clear(&lines);
+        for problem in problems_with_pick(case, &lines).await {
+            failures.push(format!("{case:?}: {problem}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "every frame with the pick must name its end:\n{}",
+        failures.join("\n")
+    );
 }

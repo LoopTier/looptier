@@ -1432,9 +1432,9 @@ where
                     }
                 }
 
-                // Non-blocking drain: if the decide arm won the same
-                // poll as a buffered LinkCancel, check before sending
-                // the result.
+                // Non-blocking drain: the pick can win the same poll as
+                // a frame of the requester. The drain reads that frame
+                // before the result leaves, and every frame has an end.
                 {
                     use tokio::time::Duration;
                     let drain = tokio::time::timeout(
@@ -1442,14 +1442,46 @@ where
                         frame_reader.read_event(stream, &mut session),
                     )
                     .await;
-                    if let Ok(Ok(Some(MuxEvent::Data { data, .. }))) = drain
-                        && let Ok(LinkMsg::LinkCancel {}) = decode_msg(&data)
-                    {
-                        guard.cancel();
-                        return Ok(ResponderResult::ended(
-                            request_id,
-                            FlowEnd::CancelledByRequester,
-                        ));
+                    match drain {
+                        // No frame waits in the stream.
+                        Err(_) => {}
+                        Ok(Ok(Some(MuxEvent::Data { data, .. }))) => {
+                            // A link_cancel is the one message of the
+                            // requester here.
+                            if let Ok(LinkMsg::LinkCancel {}) = decode_msg(&data) {
+                                guard.cancel();
+                                return Ok(ResponderResult::ended(
+                                    request_id,
+                                    FlowEnd::CancelledByRequester,
+                                ));
+                            }
+                            // Every other body is a protocol error, an
+                            // early link_ack too. The guard ends the
+                            // request, so no later link_ack completes it.
+                            return Err(TrustError::Io {
+                                context: "unexpected data with the pick".to_string(),
+                                source: std::io::Error::other("protocol error"),
+                            }
+                            .into());
+                        }
+                        Ok(Ok(Some(MuxEvent::StreamClosed { .. }))) => {
+                            guard.cancel();
+                            return Ok(ResponderResult::ended(request_id, FlowEnd::ClosedByPeer));
+                        }
+                        Ok(Err(error)) => {
+                            guard.cancel();
+                            let end = read_failure_end(&error);
+                            return Ok(ResponderResult::ended(request_id, end));
+                        }
+                        // A link-only session carries no other frame.
+                        // The guard ends the request.
+                        Ok(Ok(_)) => {
+                            return Err(TrustError::Io {
+                                context: "unexpected frame with the pick".to_string(),
+                                source: std::io::Error::other("protocol error"),
+                            }
+                            .into());
+                        }
                     }
                 }
 
