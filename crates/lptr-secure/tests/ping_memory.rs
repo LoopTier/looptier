@@ -17,8 +17,8 @@ const ROUNDS: u64 = 10_000;
 
 /// The growth of the live bytes that the measure accepts.
 ///
-/// A history that keeps one token of eight bytes per round grows by at
-/// least 80 000 bytes over the measure.
+/// A history of one token of eight bytes per round grows by 80 000 bytes
+/// or more.
 const SLACK: usize = 1024;
 
 /// The bytes that every allocation of this process took.
