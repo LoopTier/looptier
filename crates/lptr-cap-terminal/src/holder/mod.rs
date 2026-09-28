@@ -4294,12 +4294,15 @@ mod tests {
     /// synchronous, one asynchronous, and one ephemeral. Each passes its
     /// first check, and the test hook holds it there. F then ends and
     /// fills the bound, and the hook lets the four starts go on. Each gets
-    /// `resource_exhausted`, and no child starts. The count of the records
-    /// stays at the bound. A then ends. A ran before the fill, so its
-    /// record passes the bound by one, and by no more.
+    /// `resource_exhausted`, and no child starts. The fork count of the
+    /// held command stays at zero after each answer. The count of the
+    /// records stays at the bound. A then ends. A ran before the fill, so
+    /// its record passes the bound by one, and by no more.
     ///
     /// Falsification: drop the bound check of `admit`. The held starts
-    /// then run, and the assertion of their answers goes RED.
+    /// then run, and the assertion of their answers goes RED. Call
+    /// `Job::start` before the bound check of `admit`. The fork count then
+    /// grows, and its assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_held_start_meets_the_bound_again() {
         const HELD: &str = ": held";
@@ -4390,12 +4393,18 @@ mod tests {
             "F fills the bound"
         );
 
+        assert_eq!(job::tests::start_count(HELD), 0, "no held start forked");
         open.send_replace(true);
         for start in held {
             assert_eq!(
                 start.await.expect("the held start must end"),
                 vec![error(ERR_RESOURCE_EXHAUSTED)],
                 "a held start meets the bound at its admission"
+            );
+            assert_eq!(
+                job::tests::start_count(HELD),
+                0,
+                "a refused start forks nothing"
             );
         }
         let running: Vec<String> = children_of(&holder, "work")

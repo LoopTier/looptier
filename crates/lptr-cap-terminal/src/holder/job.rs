@@ -180,6 +180,9 @@ impl Job {
                 sweep.run()
             });
         }
+        // A test counts each fork of its command text.
+        #[cfg(test)]
+        tests::count_start(command);
         let mut child = child.spawn().map_err(JobError::Start)?;
         let stdout = child.stdout.take().ok_or(JobError::NoHandle("an output"))?;
         let stderr = child
@@ -748,8 +751,35 @@ async fn deliver(stream: &mut UnixStream, blocks: &[(u8, Vec<u8>)], end: ChildEn
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    /// The forks of [`Job::start`], counted for each command text.
+    ///
+    /// The count is global, because a start runs on any worker thread. A
+    /// test reads the count of its own command text. Other tests thus do
+    /// not change it.
+    static STARTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    /// Count one fork of a command text.
+    pub(crate) fn count_start(command: &str) {
+        *STARTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(command.to_string())
+            .or_default() += 1;
+    }
+
+    /// The number of forks of a command text.
+    pub(crate) fn start_count(command: &str) -> usize {
+        STARTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(command)
+            .copied()
+            .unwrap_or(0)
+    }
 
     /// A signal of this process set to SIG_IGN until the drop.
     struct Ignored {
