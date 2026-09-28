@@ -1918,8 +1918,8 @@ fn session_info_split_fills_each_body() {
 /// equal the parts of a list answer.
 ///
 /// Falsification: let `split_watch_list` leave the field out of its
-/// plan (drop the `field` term). A part with children then passes the
-/// body bound, and the encode assertion goes RED.
+/// plan (drop the `field` term). The part with commands of 109 bytes
+/// then passes the body bound, and the fit assertion goes RED.
 #[test]
 fn watch_list_split_fills_each_body() {
     let list: Vec<SessionSummary> = (0..300u32)
@@ -1983,6 +1983,24 @@ fn watch_list_split_fills_each_body() {
         split_sessions(HolderState::Running, list).expect("the split must pass"),
         "without children the parts equal a list answer"
     );
+
+    // Each length of the command moves the end of a full part. Some parts
+    // thus end inside the bytes of the field.
+    for length in 100..400 {
+        let children: Vec<ChildSummary> = (0..300u32)
+            .map(|index| ChildSummary {
+                id: format!("{index:08x}"),
+                command: "y".repeat(length),
+                ..child(None)
+            })
+            .collect();
+        for part in split_watch_list(Vec::new(), children).expect("the split must pass") {
+            assert!(
+                encode(&part).is_ok(),
+                "a part with commands of {length} bytes must fit one body"
+            );
+        }
+    }
 }
 
 /// `child_removed` carries the end of a child in the form of the stop

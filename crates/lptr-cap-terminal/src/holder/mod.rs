@@ -3120,7 +3120,9 @@ mod tests {
     ///
     /// Falsification: let `SessionTable::take_child` leave the child in
     /// its session. Both readers then get the result, and the reader
-    /// assertion goes RED.
+    /// assertion goes RED. Let `SessionTable::remove` drop the running
+    /// children of a session. The end of the stopped child then never
+    /// comes, and its wait goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn exec_children_over_the_socket() {
         let holder = Holder::for_tests();
