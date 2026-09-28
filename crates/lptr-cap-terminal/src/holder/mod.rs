@@ -505,7 +505,9 @@ impl Holder {
     /// this call. The directory check runs outside the lock of the table,
     /// so a slow directory holds no other session. The admission then
     /// starts the child (see [`Holder::admit`]). An asynchronous child also
-    /// gets the next handle number of the session name.
+    /// gets the next handle number of the session name. At the bound of
+    /// the handle names, an asynchronous child of a new name gets
+    /// `resource_exhausted` (see [`table::HANDLE_NAME_LIMIT`]).
     ///
     /// The child runs `<shell> -c <command>` with the shell of its session.
     /// That is the shell that the start named, else the login shell of the
@@ -592,7 +594,8 @@ impl Holder {
     ///
     /// The admission is one step under one lock of the table. The step
     /// checks the bound of the end records again, finds the session again,
-    /// starts the child, and registers it. The end of a child records its
+    /// and checks the bound of the handle names. It then starts the child
+    /// and registers it. The end of a child records its
     /// end record under the same lock. An end record thus comes before or
     /// after the whole step. A child that passes the check thus runs, and
     /// the table lists it, before the next end record.
@@ -630,13 +633,26 @@ impl Holder {
                     .get_mut(&session)
                     .map(|entry| entry.summary.name.clone())
                     .ok_or(ERR_SESSION_NOT_FOUND)?;
+                // A new name needs a place in the table of the handle
+                // counters. At its bound no child starts, and every counter
+                // stays.
+                if run_async && !table.handle_room(&name) {
+                    return Err(ERR_RESOURCE_EXHAUSTED);
+                }
                 // The shell of the session reads the command, as it reads
                 // the keys of the pane. It is the `--shell` of the session,
                 // or else the login shell.
                 let job = Job::start(&shell, &cwd, &command, JobEnv::Pane)
                     .map_err(|error| error.code())?;
-                // Only a child that started takes a handle number.
-                let handle = run_async.then(|| format!("{name}:{}", table.next_handle(&name)));
+                // Only a child that started takes a handle number. The
+                // check above holds under this lock, so a number comes. A
+                // refusal here drops the job, and the drop ends its group.
+                let handle = if run_async {
+                    let number = table.next_handle(&name).ok_or(ERR_RESOURCE_EXHAUSTED)?;
+                    Some(format!("{name}:{number}"))
+                } else {
+                    None
+                };
                 (session, handle, job, false)
             }
             Place::Ephemeral => {
@@ -4285,6 +4301,94 @@ mod tests {
                 signal: None
             }),
             "a free place lets the next child start"
+        );
+        holder.close_all().await;
+    }
+
+    /// At the bound of the handle names an asynchronous child of a new
+    /// name gets `resource_exhausted`, and every counter stays.
+    ///
+    /// A hostile Controller starts asynchronous children in many new
+    /// names. Session `kept` takes the first counter: its child gets
+    /// `kept:1`. The test fills the rest of the table with the counters of
+    /// names whose sessions ended. An asynchronous start in the new name
+    /// `fresh` then gets `resource_exhausted`, and its command never forks.
+    /// A second start in `kept` gets `kept:2`: its counter stays and counts
+    /// on. A synchronous start in `fresh` takes no counter, so it runs. The
+    /// table still holds the bound of names, and an old name counts on.
+    ///
+    /// Falsification: drop the room check of `admit`. The start in `fresh`
+    /// then forks before its refusal, and the fork count goes RED. Let
+    /// `handle_room` admit every name. The start in `fresh` then passes,
+    /// and the refusal assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_handle_name_bound_refuses_a_new_name() {
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        start(&holder, "kept");
+        start(&holder, "fresh");
+        let handle_of = |answers: &[SessionMsg]| match answers.first() {
+            Some(SessionMsg::ExecQueued { handle, .. }) => handle.clone(),
+            other => panic!("the child must queue: {other:?}"),
+        };
+        assert_eq!(
+            handle_of(&exec(&holder, "kept", true, "true").await),
+            "kept:1",
+            "the first name takes a counter"
+        );
+        for index in 1..table::HANDLE_NAME_LIMIT {
+            let number = holder.table().next_handle(&format!("gone-{index}"));
+            assert_eq!(number, Some(1), "the ended name {index} takes a counter");
+        }
+        assert_eq!(
+            holder.table().handle_name_count(),
+            table::HANDLE_NAME_LIMIT,
+            "the table is full"
+        );
+
+        let marker = dir.path().join("fresh-ran");
+        let refused = format!("touch {}", marker.display());
+        assert_eq!(
+            exec(&holder, "fresh", true, &refused).await,
+            vec![error(ERR_RESOURCE_EXHAUSTED)],
+            "an asynchronous start of a new name at the bound"
+        );
+        assert_eq!(
+            job::tests::start_count(&refused),
+            0,
+            "the refused start forks no process"
+        );
+        assert!(
+            children_of(&holder, "fresh").await.is_empty(),
+            "no child enters the session"
+        );
+
+        assert_eq!(
+            handle_of(&exec(&holder, "kept", true, "true").await),
+            "kept:2",
+            "the counter of a known name stays and counts on"
+        );
+        let ran = dir.path().join("sync-ran");
+        let sync = exec(&holder, "fresh", false, &format!("touch {}", ran.display())).await;
+        assert_eq!(
+            sync.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(0),
+                signal: None
+            }),
+            "a synchronous start takes no counter"
+        );
+        assert!(ran.exists(), "the synchronous child runs");
+        assert!(!marker.exists(), "the refused command never runs");
+        assert_eq!(
+            holder.table().handle_name_count(),
+            table::HANDLE_NAME_LIMIT,
+            "the table keeps every counter and gets no new one"
+        );
+        assert_eq!(
+            holder.table().next_handle("gone-1"),
+            Some(2),
+            "an ended name keeps its counter"
         );
         holder.close_all().await;
     }

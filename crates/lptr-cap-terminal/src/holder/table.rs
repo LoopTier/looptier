@@ -15,7 +15,10 @@
 //! The handle numbers of the asynchronous children count per session
 //! name. A number never comes twice for one name while the holder runs,
 //! also after the session of that name ended. A handle of an ended
-//! session thus never reaches a later session of the same name.
+//! session thus never reaches a later session of the same name. The table
+//! keeps the counters of at most [`HANDLE_NAME_LIMIT`] names. At that
+//! bound an asynchronous child of a new name does not start. Every
+//! counter stays.
 //!
 //! The table also holds the watchers of the registry mirror. Each change
 //! of the table reaches every watcher under the lock of the table. The
@@ -57,6 +60,22 @@ pub(crate) const WATCH_BACKLOG: usize = 1024;
 /// new exec child with `resource_exhausted`, and it drops no record. A
 /// child that runs at that time still leaves its record at its end.
 pub const END_RECORD_LIMIT: usize = 1024;
+
+/// The most session names whose handle counter the holder keeps.
+///
+/// A handle number never comes twice for a name while the holder runs. The
+/// table thus keeps the counter of a name after its session ended. A
+/// Controller that starts asynchronous children in many new names would
+/// grow the table without a bound. At this count a new name gets no
+/// counter, and its asynchronous start gets `resource_exhausted`. Every
+/// counter of the table stays.
+///
+/// One entry holds a name of at most
+/// [`MAX_NAME_BYTES`](crate::session_msg::MAX_NAME_BYTES) (256) bytes, the
+/// string header, and the counter: about 300 bytes. A full table thus
+/// holds about 3 MB. A person uses far fewer names in the life of one
+/// holder.
+pub const HANDLE_NAME_LIMIT: usize = 10_000;
 
 /// The number of random draws for one free session ID.
 const ID_ATTEMPTS: usize = 16;
@@ -141,7 +160,8 @@ pub(crate) struct SessionTable {
     /// of the ends. Each one is the summary of a child with its end.
     ended: Vec<ChildSummary>,
     /// The last handle number of each session name. The map keeps a name
-    /// after its session ended, so no number comes twice for a name.
+    /// after its session ended, so no number comes twice for a name. It
+    /// holds at most [`HANDLE_NAME_LIMIT`] names.
     handles: HashMap<String, u64>,
     /// The last pane ID that the table gave.
     last_pane: u32,
@@ -213,15 +233,35 @@ impl SessionTable {
         None
     }
 
+    /// Report whether a session name can take a handle number.
+    ///
+    /// A name with a counter always can. A new name can while the table
+    /// holds fewer than [`HANDLE_NAME_LIMIT`] names. The caller checks
+    /// this before the start of an asynchronous child, so a refusal
+    /// starts no process.
+    pub fn handle_room(&self, name: &str) -> bool {
+        self.handles.contains_key(name) || self.handles.len() < HANDLE_NAME_LIMIT
+    }
+
     /// Give the next handle number of a session name.
     ///
     /// The numbers count from 1 for each name. The count stays after the
     /// session of that name ended. No number thus comes twice for a name
-    /// while the holder runs.
-    pub fn next_handle(&mut self, name: &str) -> u64 {
+    /// while the holder runs. A new name at the bound of the table gets no
+    /// number (see [`SessionTable::handle_room`]), and no counter changes.
+    pub fn next_handle(&mut self, name: &str) -> Option<u64> {
+        if !self.handle_room(name) {
+            return None;
+        }
         let last = self.handles.entry(name.to_string()).or_insert(0);
         *last = last.saturating_add(1);
-        *last
+        Some(*last)
+    }
+
+    /// The number of names with a handle counter, for a test.
+    #[cfg(test)]
+    pub fn handle_name_count(&self) -> usize {
+        self.handles.len()
     }
 
     /// Give the next pane ID. No ID comes twice while the holder runs.
