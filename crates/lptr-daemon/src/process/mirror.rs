@@ -267,9 +267,9 @@ async fn follow_holder(
     match open_feed(&data_dir).await {
         Ok((mut connection, list)) => {
             processes.mirror_replace(list.entries);
-            let confirmed = end_listed(&mut connection, &list.ended, &unconfirmed).await;
-            report.send_replace(FeedState::Running);
-            if confirmed {
+            // A confirmation that did not go out ends the feed at once.
+            if end_listed(&mut connection, &list.ended, &unconfirmed).await {
+                report.send_replace(FeedState::Running);
                 run_feed(connection, &processes, &unconfirmed).await;
             }
         }
