@@ -1,27 +1,39 @@
 //! Hostile-peer tests of the terminal session path.
 //!
 //! A test Controller sends what the command line never sends: pane sizes
-//! outside the limits. The Target must refuse each one itself.
+//! outside the limits, a forged Controller field, bodies that do not
+//! decode, and keys from a control client. The Target must refuse each
+//! one itself.
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use common::holders::{HolderGuard, wait_until};
-use common::services::Fixture;
+use common::services::{Fixture, Service, controller_name};
 use lptr::client::{
     ClientError, call_with_params, open_connection, read_server_msg, send_input, send_request,
 };
 use lptr_cap_terminal::session_msg::{
-    ControllerInfo, ERR_SIZE_TOO_LARGE, HolderState, SessionMsg, SessionMsgError, SessionSummary,
-    decode, encode,
+    ControllerInfo, ERR_CONTROL_CLIENT, ERR_SIZE_TOO_LARGE, HolderState, SessionMsg,
+    SessionMsgError, SessionSummary, decode, encode,
 };
+use lptr_daemon::process::ProcessRow;
+use lptr_daemon::{StreamMsg, decode_stream_msg};
 use lptr_ipc::{
     CMD_TERMINAL_ATTACH, CMD_TERMINAL_NEW, ServerMsg, TerminalAttachParams, TerminalNewParams,
     encode_body,
 };
+use lptr_secure::mux::MuxEvent;
+use lptr_secure::session::{FrameReader, Session, write_frame};
+use lptr_secure::{ClientPolicy, DialKind, SessionMode};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// The bound of every wait of these cases.
 const WAIT_BOUND: Duration = Duration::from_secs(20);
@@ -779,5 +791,502 @@ fn a_fetch_flood_waits_at_the_bound() {
     assert!(
         printed.contains("\"scrollback_lines\""),
         "the answer line: {printed}"
+    );
+}
+
+/// A capture of every log line of the test process.
+#[derive(Clone, Default)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl LogSink {
+    /// The whole capture as text.
+    fn text(&self) -> String {
+        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// The number of lines of one message that hold every one of some
+    /// fields.
+    fn count(&self, message: &str, fields: &[&str]) -> usize {
+        let head = format!(": {message} ");
+        self.text()
+            .lines()
+            .filter(|line| line.contains(&head) && fields.iter().all(|field| line.contains(field)))
+            .count()
+    }
+
+    /// Wait until the capture holds a number of lines of one message, and
+    /// return the number within the bound.
+    async fn wait_count(&self, message: &str, fields: &[&str], count: usize) -> usize {
+        let deadline = Instant::now() + WAIT_BOUND;
+        loop {
+            let seen = self.count(message, fields);
+            if seen >= count || Instant::now() >= deadline {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One hostile Controller on a linked Session of its own.
+///
+/// The Controller dials the Target with the key of a real Controller. The
+/// Target thus admits the Session. The Controller writes the frames of the
+/// Session itself, on one terminal stream. It thus sends bodies that the
+/// Service of a Controller never sends. It answers each PING, so the
+/// Session never closes as silent.
+struct HostileController<S> {
+    /// The TLS connection to the Target.
+    stream: S,
+    /// The reader of the frames of the connection.
+    frames: FrameReader,
+    /// The Session state of this end: the stream table and the credit.
+    session: Session,
+    /// The ID of the terminal stream.
+    id: u32,
+}
+
+/// Dial the Target with the key of one Controller, open a terminal
+/// stream, and read the answer of the gate.
+async fn dial_hostile(
+    controller: &Service,
+    target: &Service,
+) -> HostileController<impl AsyncRead + AsyncWrite + Unpin> {
+    let config = lptr_secure::client_config(
+        controller.daemon().identity().signer(),
+        ClientPolicy::Target(target.device_id()),
+    )
+    .expect("the dialer configuration must build");
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", target.port()))
+        .await
+        .expect("the Target must accept the connection");
+    let (mut stream, outcome) = lptr_secure::connect(tcp, config, DialKind::Linked)
+        .await
+        .expect("the linked dial must complete");
+    let mut session = Session::new(outcome.peer_device_id().clone(), SessionMode::Linked, true);
+    let id = session
+        .mux_mut()
+        .open_stream("terminal")
+        .expect("the terminal stream must open");
+    let open = session
+        .mux()
+        .build_open_stream(id, "terminal")
+        .expect("the open frame must build");
+    write_frame(&mut stream, &open)
+        .await
+        .expect("the open frame must go out");
+    let mut hostile = HostileController {
+        stream,
+        frames: FrameReader::new(),
+        session,
+        id,
+    };
+    let answer = tokio::time::timeout(WAIT_BOUND, hostile.next_body())
+        .await
+        .expect("the gate must answer within the bound")
+        .expect("the gate must answer");
+    assert!(
+        matches!(
+            decode_stream_msg(&answer),
+            Ok(StreamMsg::StreamAck { ok: true, .. })
+        ),
+        "the gate admits the stream"
+    );
+    hostile
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> HostileController<S> {
+    /// Send one body on the terminal stream.
+    async fn send(&mut self, body: &[u8]) {
+        let frame = self
+            .session
+            .mux_mut()
+            .build_data_frame(self.id, body)
+            .expect("the data frame must build");
+        write_frame(&mut self.stream, &frame)
+            .await
+            .expect("the body must go out");
+    }
+
+    /// Read the next body of the terminal stream.
+    ///
+    /// The end of the connection gives nothing.
+    async fn next_body(&mut self) -> Option<Vec<u8>> {
+        loop {
+            let frame = self.frames.read_frame(&mut self.stream).await.ok()?;
+            match self.session.mux_mut().process_frame(&frame) {
+                Ok(Some(MuxEvent::Data { stream_id, data })) if stream_id == self.id => {
+                    return Some(data);
+                }
+                Ok(Some(MuxEvent::Ping { token })) => {
+                    let pong = self
+                        .session
+                        .mux()
+                        .build_pong(token)
+                        .expect("the pong must build");
+                    write_frame(&mut self.stream, &pong).await.ok()?;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("the Target must send valid frames: {error}"),
+            }
+        }
+    }
+
+    /// Read the next message that is no screen event, within the bound.
+    async fn next_msg(&mut self) -> SessionMsg {
+        let read = async {
+            loop {
+                let body = self.next_body().await.expect("the Session must stay open");
+                match decode(&body).expect("the message must decode") {
+                    SessionMsg::Snapshot { .. }
+                    | SessionMsg::SnapshotMore { .. }
+                    | SessionMsg::Output { .. } => {}
+                    other => return other,
+                }
+            }
+        };
+        tokio::time::timeout(WAIT_BOUND, read)
+            .await
+            .expect("a message must come within the bound")
+    }
+
+    /// Report whether the Target ends the connection within the bound.
+    ///
+    /// The bodies that come before the end are read and dropped.
+    async fn closed_within(&mut self, bound: Duration) -> bool {
+        let drain = async { while self.next_body().await.is_some() {} };
+        tokio::time::timeout(bound, drain).await.is_ok()
+    }
+}
+
+/// A body of one CBOR map that holds the `type` text alone.
+///
+/// A message without fields, such as `detach`, has this form. A type that
+/// the protocol does not name gives an unknown message.
+fn type_only(kind: &str) -> Vec<u8> {
+    let len = u8::try_from(kind.len())
+        .ok()
+        .filter(|len| *len < 24)
+        .expect("the type text must be short");
+    // A map of one pair, then the key: a text of four bytes.
+    let mut body = vec![0xa1, 0x64];
+    body.extend_from_slice(b"type");
+    // The value: a text of `len` bytes.
+    body.push(0x60 | len);
+    body.extend_from_slice(kind.as_bytes());
+    body
+}
+
+/// A hostile Controller cannot name another Controller. An unknown message
+/// and a malformed body each close its Session.
+///
+/// The hostile Controller dials the Target with the key of Controller 0.
+/// It sends `session_new` with the `controller` field of Controller 1. The
+/// registry of the Target names Controller 0 for the new session. The
+/// Controller then sends a message of an unknown type. The connection ends
+/// at the Controller. The Target logs the protocol violation of the stream
+/// and the close of the Session for that reason. A new Session attaches to
+/// the session with the forged field again. It sends an `input` body that
+/// lacks its last byte. That Session closes the same way.
+///
+/// Falsification: drop the `set_controller` call of `relay` in
+/// `process/terminal.rs`. The registry then names Controller 1, and its
+/// assertion goes RED. Let the relay skip a body of an unknown type. The
+/// first close then does not come, and its assertion goes RED. Let the
+/// relay skip every other body that fails the decode. The second close
+/// then does not come, and its assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forged_controller_field() {
+    let sink = LogSink::default();
+    let writer = sink.clone();
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("lptr_daemon=debug"))
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish()
+        .try_init()
+        .expect("the case sets the only log capture of its process");
+
+    let fixture = Fixture::start(2).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let real = &fixture.controllers[0];
+    let other = &fixture.controllers[1];
+    let forged = ControllerInfo {
+        id: other.device_id().full(),
+        short_id: other.short_id(),
+        name: controller_name(1),
+    };
+    let peer = format!("peer={}", real.short_id());
+    let violation = "the owner of the stream reported a protocol violation";
+    let closed = "linked session closed";
+    let closed_fields = [peer.as_str(), "protocol_violation"];
+
+    // The first Session: a new session with the field of Controller 1.
+    let mut hostile = dial_hostile(real, &fixture.target).await;
+    let request = SessionMsg::SessionNew {
+        name: Some("forged".to_string()),
+        cwd: None,
+        shell: Some("/bin/sh".to_string()),
+        cols: 80,
+        rows: 24,
+        attach: true,
+        controller: Some(forged.clone()),
+    };
+    hostile
+        .send(&encode(&request).expect("the request must encode"))
+        .await;
+    let session = match hostile.next_msg().await {
+        SessionMsg::SessionStarted { session, .. } => session,
+        other => panic!("the session must start, got {other:?}"),
+    };
+    let pane = match hostile.next_msg().await {
+        SessionMsg::Attached { pane, .. } => pane,
+        other => panic!("the attach must follow, got {other:?}"),
+    };
+    // The relay settles the registry before `session_started` goes out.
+    let entry = fixture
+        .target
+        .daemon()
+        .processes()
+        .rows(None)
+        .into_iter()
+        .map(|row| match row {
+            ProcessRow::Holder(entry) => entry,
+        })
+        .find(|entry| entry.id == session)
+        .expect("the registry holds the new session");
+    assert_eq!(
+        (
+            entry.controller_id.as_str(),
+            entry.controller_short_id.as_str(),
+            entry.controller_name.as_str(),
+        ),
+        (
+            real.device_id().full().as_str(),
+            real.short_id().as_str(),
+            controller_name(0).as_str(),
+        ),
+        "the registry names the authenticated Controller"
+    );
+    assert_ne!(entry.controller_id, forged.id, "the forged ID is replaced");
+
+    // An unknown message closes the Session.
+    assert_eq!(
+        type_only("detach"),
+        encode(&SessionMsg::Detach {}).expect("the detach must encode"),
+        "the body form is the form of the codec"
+    );
+    let unknown = type_only("exec_spawn");
+    assert!(decode(&unknown).is_err(), "the codec names no such type");
+    hostile.send(&unknown).await;
+    assert!(
+        hostile.closed_within(WAIT_BOUND).await,
+        "the Target ends the connection of an unknown message"
+    );
+    assert_eq!(
+        sink.wait_count(closed, &closed_fields, 1).await,
+        1,
+        "the Target closes the Session as a protocol violation: {}",
+        sink.text()
+    );
+    assert_eq!(
+        sink.count(violation, &[peer.as_str()]),
+        1,
+        "the relay reports the unknown message"
+    );
+
+    // The second Session: a malformed body closes it too.
+    let mut hostile = dial_hostile(real, &fixture.target).await;
+    let request = SessionMsg::SessionAttach {
+        session: "forged".to_string(),
+        cols: None,
+        rows: None,
+        control: false,
+        controller: Some(forged),
+    };
+    hostile
+        .send(&encode(&request).expect("the request must encode"))
+        .await;
+    match hostile.next_msg().await {
+        SessionMsg::Attached { pane: attached, .. } => assert_eq!(attached, pane),
+        other => panic!("the attach must pass, got {other:?}"),
+    }
+    let mut cut = encode(&SessionMsg::Input {
+        pane,
+        data: b"cut".to_vec(),
+    })
+    .expect("the keys must encode");
+    cut.pop();
+    assert!(decode(&cut).is_err(), "the cut body does not decode");
+    hostile.send(&cut).await;
+    assert!(
+        hostile.closed_within(WAIT_BOUND).await,
+        "the Target ends the connection of a malformed body"
+    );
+    assert_eq!(
+        sink.wait_count(closed, &closed_fields, 2).await,
+        2,
+        "the Target closes the second Session as a protocol violation: {}",
+        sink.text()
+    );
+    assert_eq!(
+        sink.count(violation, &[peer.as_str()]),
+        2,
+        "the relay reports the malformed body"
+    );
+}
+
+/// Write a pane program that records every byte that it reads.
+///
+/// The program puts its pty in raw mode without echo. It then writes the
+/// ready mark and copies each byte of its input to the record file.
+fn recording_shell(dir: &Path, record: &Path, ready: &Path) -> PathBuf {
+    let path = dir.join("record-shell");
+    let script = format!(
+        "#!/bin/sh\n: > '{}'\nstty raw -echo\necho ok > '{}'\nexec cat -u >> '{}'\n",
+        record.display(),
+        ready.display(),
+        record.display()
+    );
+    std::fs::write(&path, script).expect("the script must be written");
+    let mut mode = std::fs::metadata(&path)
+        .expect("the script must exist")
+        .permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o700);
+    std::fs::set_permissions(&path, mode).expect("the script must run");
+    path
+}
+
+/// Attach one client to a session over the CLI socket of Controller 0.
+///
+/// The answer is the connection and the pane of the session.
+async fn attach_client(
+    fixture: &Fixture,
+    session: &str,
+    control: bool,
+) -> (OwnedReadHalf, OwnedWriteHalf, u32) {
+    let (mut reader, mut writer) = open_connection(fixture.controllers[0].dir())
+        .await
+        .expect("the Controller must answer");
+    let params = encode_body(&TerminalAttachParams {
+        point: fixture.target_prefix(),
+        session: session.to_string(),
+        cols: None,
+        rows: None,
+        control,
+    })
+    .expect("the params must encode");
+    send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)
+        .await
+        .expect("the request must go out");
+    let pane = match tokio::time::timeout(WAIT_BOUND, next_event(&mut reader))
+        .await
+        .expect("the attach must answer within the bound")
+    {
+        SessionMsg::Attached { pane, .. } => pane,
+        other => panic!("the attach must pass, got {other:?}"),
+    };
+    (reader, writer, pane)
+}
+
+/// Keys from a control client get `control_client`, and the pane reads
+/// none of them.
+///
+/// The pane program of session `rec` records every byte that it reads.
+/// A test client attaches with `control` set, over the CLI socket of the
+/// Controller. It sends `input`. The Service of the Controller carries
+/// that body to the Target, so the holder decides. The client gets
+/// `error { code: control_client }`. After one second the record holds no
+/// byte. An interactive client then sends keys, and the record holds
+/// exactly those keys.
+///
+/// Falsification: drop the `continue` of the control check in
+/// `holder/mod.rs`. The holder then writes the keys of a control client
+/// to the pty after its error. The error still comes, and the empty
+/// record assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_client_input_refused() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let work = tempfile::TempDir::new().expect("the work directory must exist");
+    let record = work.path().join("record");
+    let ready = work.path().join("ready");
+    let shell = recording_shell(work.path(), &record, &ready);
+    let shell = shell.display().to_string();
+    let prefix = fixture.target_prefix();
+    let started = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal", "new", &prefix, "-d", "--name", "rec", "--shell", &shell,
+            ],
+        )
+        .await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    assert_eq!(wait_for_text(&ready), "ok", "the pane program reads keys");
+
+    let (mut reader, mut writer, pane) = attach_client(&fixture, "rec", true).await;
+    send_msg(
+        &mut writer,
+        &SessionMsg::Input {
+            pane,
+            data: b"control-keys".to_vec(),
+        },
+    )
+    .await;
+    match tokio::time::timeout(WAIT_BOUND, next_event(&mut reader))
+        .await
+        .expect("an answer must come within the bound")
+    {
+        SessionMsg::Error { code, .. } => assert_eq!(code, ERR_CONTROL_CLIENT),
+        other => panic!("the keys must be refused, got {other:?}"),
+    }
+    // The bounded wait: a byte that reached the pty reaches the record.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        std::fs::read(&record).expect("the record must read"),
+        b"",
+        "the pane receives no byte of the control client"
+    );
+
+    let (_interactive_reader, mut interactive, pane) = attach_client(&fixture, "rec", false).await;
+    send_msg(
+        &mut interactive,
+        &SessionMsg::Input {
+            pane,
+            data: b"interactive-keys".to_vec(),
+        },
+    )
+    .await;
+    let expected = b"interactive-keys";
+    assert!(
+        wait_until(WAIT_BOUND, || std::fs::read(&record)
+            .map(|bytes| bytes.len() >= expected.len())
+            .unwrap_or(false)),
+        "the record takes the keys of an interactive client"
+    );
+    assert_eq!(
+        std::fs::read(&record).expect("the record must read"),
+        expected,
+        "the record holds the keys of the interactive client alone"
     );
 }
