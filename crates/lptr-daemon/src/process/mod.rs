@@ -7,7 +7,6 @@
 //!
 //! The registry lives in memory. No file holds it.
 
-pub(crate) mod exec_ends;
 pub mod registry;
 pub mod terminal;
 

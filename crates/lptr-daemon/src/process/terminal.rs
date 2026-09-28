@@ -42,7 +42,6 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::watch;
 
-use crate::process::exec_ends::ExecEnds;
 use crate::process::mirror::HolderMirror;
 use crate::process::registry::{HolderStop, ProcessRegistry, ProcessStopError};
 use crate::{Capability, Provider, StreamEvent, StreamHandle, StreamReceiver, StreamSender};
@@ -611,15 +610,12 @@ impl TerminalService {
         };
         // A holder answers, so the mirror can follow it. The start of a
         // feed runs beside the flow: a stalled holder holds no request.
-        // An exec start waits for the feed first, so the feed follows the
-        // holder before the child starts. A failed feed holds no start:
-        // the once rule of the end lines covers a child without a feed.
+        // An exec start waits for the feed first, so the grant count
+        // holds the child from its start. A failed feed holds no start:
+        // the holder keeps the end of the child for a later feed.
         let mirror = Arc::clone(&self.mirror);
         if matches!(request, SessionMsg::ExecStart { .. }) {
             mirror.ensure().await;
-            // The list of a later feed can now hold a child of this
-            // Service.
-            mirror.exec_ends().own_start();
         } else {
             tokio::spawn(async move {
                 mirror.ensure().await;
@@ -673,10 +669,6 @@ impl TerminalService {
         )));
         // The exec child of this flow, from its start on.
         let mut exec_child: Option<String> = None;
-        // The mark of a streamed child whose exit this relay still reads.
-        // Its drop tells the once rule of the end lines that the relay
-        // ended. A path without the exit drops it too.
-        let mut _relayed_child: Option<RelayedChild> = None;
         // The end of the wait after a close of the flow. The answer of a
         // start and the last messages of a child come before it.
         let mut drain_until: Option<tokio::time::Instant> = None;
@@ -762,33 +754,23 @@ impl TerminalService {
                         | SessionMsg::SessionExit { session, .. } => {
                             self.mirror.settle(session, false).await;
                         }
+                        // The relay writes the start line of a child. The
+                        // feed writes its end line.
                         SessionMsg::ExecStarted { id, .. } => {
                             log_exec_start(&peer, id, command.as_ref());
-                            let ends = self.mirror.exec_ends();
-                            ends.started(id, &peer, streamed_exec);
-                            if streamed_exec {
-                                _relayed_child = Some(RelayedChild {
-                                    ends: Arc::clone(ends),
-                                    id: id.clone(),
-                                });
-                            }
                             exec_child = Some(id.clone());
                         }
-                        // The relay writes the end line of the child when
-                        // the feed has not. The holder drops the child from
-                        // its feed before the end, so the wait is short.
-                        SessionMsg::ExecExit { code, signal } => {
+                        // The holder puts the end of the child in its feed
+                        // before the exit. The feed writes the end line
+                        // before it drops the row. This wait thus puts the
+                        // line before the exit, while the feed runs.
+                        SessionMsg::ExecExit { .. } => {
                             if let Some(child) = &exec_child {
-                                let end = exit_end(*code, *signal);
-                                self.mirror.exec_ends().relay_ended(child, end);
                                 self.mirror.settle(child, false).await;
                             }
                         }
                         SessionMsg::ExecQueued { id, .. } => {
                             log_exec_start(&peer, id, command.as_ref());
-                            // Only the feed reads the end of an
-                            // asynchronous child.
-                            self.mirror.exec_ends().started(id, &peer, false);
                             // A close met the start of an asynchronous
                             // child. The child of a closed flow does not
                             // run on: the group rule ends it before the
@@ -1068,50 +1050,19 @@ fn log_exec_start(peer: &str, id: &str, command: Option<&ExecText>) {
     tracing::debug!(peer = %peer, process = %id, first = %first, bytes, "exec start");
 }
 
-/// The mark of a streamed exec child whose exit a relay still reads.
-///
-/// The drop tells the once rule of the end lines that the relay ended.
-/// The feed then writes the end line of the child, or the next start of
-/// a feed does.
-#[derive(Debug)]
-struct RelayedChild {
-    /// The once rule of the end lines.
-    ends: Arc<ExecEnds>,
-    /// The child ID.
-    id: String,
-}
-
-impl Drop for RelayedChild {
-    fn drop(&mut self) {
-        self.ends.relay_gone(&self.id);
-    }
-}
-
-/// The end of a child from the status of its `exec_exit`.
-///
-/// The codec admits one status: a signal or a code.
-fn exit_end(code: Option<i32>, signal: Option<i32>) -> Option<ChildEnd> {
-    match (signal, code) {
-        (Some(signal), _) => Some(ChildEnd::Signal(signal)),
-        (None, Some(code)) => Some(ChildEnd::Code(code)),
-        (None, None) => None,
-    }
-}
-
 /// Write the log line of the end of one exec child.
 ///
 /// The line holds the short ID of the peer and the process ID of the
-/// child. It also holds the exit status alone. The status is a code, a
-/// signal, or `none` for a child whose end is not known. The once rule of
-/// [`ExecEnds`] writes the line of each child one time. The feed or the
-/// relay writes it at the end of the child. The line thus also comes when
-/// the stream of a child closed before its exit. It comes when the feed
-/// was down too.
-pub(crate) fn log_exec_end(peer: &str, id: &str, end: Option<ChildEnd>) {
+/// child. It also holds the exit status alone: a code or a signal. The
+/// holder feed alone writes the line (see [`crate::process::mirror`]). The
+/// holder keeps the end of each child until the feed confirms the line.
+/// The line thus also comes when the stream of a child closed before its
+/// exit. It comes after a break of the feed and after a restart of the
+/// Service too.
+pub(crate) fn log_exec_end(peer: &str, id: &str, end: ChildEnd) {
     let status = match end {
-        Some(ChildEnd::Signal(signal)) => format!("signal {signal}"),
-        Some(ChildEnd::Code(code)) => format!("code {code}"),
-        None => "none".to_string(),
+        ChildEnd::Signal(signal) => format!("signal {signal}"),
+        ChildEnd::Code(code) => format!("code {code}"),
     };
     tracing::debug!(peer = %peer, process = %id, status = %status, "exec end");
 }
@@ -1491,7 +1442,7 @@ impl HolderStop for TerminalService {
 mod tests {
     use super::*;
     use crate::{STREAM_CONTROL_DEPTH, STREAM_INBOUND_DEPTH, STREAM_OUTBOUND_DEPTH, StreamControl};
-    use lptr_cap_terminal::session_msg::{MAX_DATA_BYTES, encode};
+    use lptr_cap_terminal::session_msg::{ChildSummary, MAX_DATA_BYTES, encode};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::oneshot;
@@ -2621,13 +2572,14 @@ mod tests {
         stop_holder(stop_tx, holder).await;
     }
 
-    /// Start one exec child in the session `load` and read its start.
+    /// Start one exec child through the relay and read its start.
     ///
-    /// The answer is the child ID and the stream. The rest of the stream
-    /// stays unread.
-    async fn exec_in_load(
+    /// `session` of `None` asks for an ephemeral session. The answer is
+    /// the child ID and the stream. The rest of the stream stays unread.
+    async fn exec_in(
         service: &Arc<TerminalService>,
         peer: &DeviceId,
+        session: Option<&str>,
         run_async: bool,
         command: &str,
     ) -> (String, FakeSession) {
@@ -2636,7 +2588,7 @@ mod tests {
         controller
             .events
             .send(StreamEvent::Data(body(&SessionMsg::ExecStart {
-                session: Some("load".to_string()),
+                session: session.map(str::to_string),
                 run_async,
                 words: vec![command.to_string()],
                 cwd: None,
@@ -2663,57 +2615,67 @@ mod tests {
         }
     }
 
-    /// Wait until the holder no longer runs one child of `load`.
+    /// Read the list of one watch feed of the holder, and close the feed.
     ///
-    /// The show answer of the session tells it. An asynchronous child
-    /// keeps its row there with its end, and a synchronous child leaves.
-    async fn wait_child_ended(data_dir: &Path, id: &str) {
+    /// The feed confirms nothing, so every end record stays. No feed of a
+    /// Service may run at the call: a new watch waits for it.
+    async fn holder_children(data_dir: &Path) -> Vec<ChildSummary> {
+        let mut watch = connect(data_dir).await.expect("the holder must answer");
+        watch
+            .send(&SessionMsg::Watch {})
+            .await
+            .expect("the watch must go out");
+        let mut children = Vec::new();
+        loop {
+            let part = tokio::time::timeout(Duration::from_secs(10), watch.recv())
+                .await
+                .expect("the list must come")
+                .expect("the list must decode");
+            let more = match part {
+                SessionMsg::Sessions {
+                    children: part,
+                    more,
+                    ..
+                }
+                | SessionMsg::SessionsMore {
+                    children: part,
+                    more,
+                    ..
+                } => {
+                    children.extend(part);
+                    more
+                }
+                other => panic!("the list must come first: {other:?}"),
+            };
+            if !more {
+                return children;
+            }
+        }
+    }
+
+    /// Wait until the holder keeps the end record of one child, and give
+    /// its end.
+    async fn wait_record(data_dir: &Path, id: &str) -> ChildEnd {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let mut show = connect(data_dir).await.expect("the holder must answer");
-            show.send(&SessionMsg::SessionShow {
-                session: "load".to_string(),
-                controller: None,
-            })
-            .await
-            .expect("the show must go out");
-            if let Ok(SessionMsg::SessionInfo { children, .. }) = show.recv().await
-                && !children
-                    .iter()
-                    .any(|child| child.id == id && child.end.is_none())
-            {
-                return;
+            let end = holder_children(data_dir)
+                .await
+                .into_iter()
+                .find(|child| child.id == id)
+                .and_then(|child| child.end);
+            if let Some(end) = end {
+                return end;
             }
             assert!(Instant::now() < deadline, "the child {id} must end");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
-    /// Each exec child gets one start line and one end line across a loss
-    /// of the holder feed.
-    ///
-    /// A real holder runs in this process with the session `load`. Four
-    /// children run, each with one loss of the feed:
-    ///
-    /// 1. No feed starts before a synchronous child. It ends with 3.
-    /// 2. No feed starts before an asynchronous child. It ends with 4.
-    /// 3. The feed ends during a synchronous child. It then ends with 5.
-    /// 4. The feed ends during an asynchronous child. It then ends with 6.
-    ///
-    /// A new feed runs after each asynchronous case. Each child has one
-    /// start line and one end line. The relay writes the end of a
-    /// synchronous child with its code. The new feed no longer lists an
-    /// asynchronous child, so its end reads `none`.
-    ///
-    /// Falsification: drop the `relay_ended` call of the relay at
-    /// `exec_exit`. The next feed then writes the end of case 1 with
-    /// `none`, and its status check goes RED. Let `feed_started` close no
-    /// child. Case 2 then has no end line, and its count goes RED.
-    #[tokio::test]
-    async fn exec_end_lines_come_once_across_a_feed_loss() {
+    /// Capture the debug log of one test in memory.
+    fn capture_log() -> (LogSink, tracing::subscriber::DefaultGuard) {
         let sink = LogSink::default();
         let writer = sink.clone();
-        let _guard = tracing::subscriber::set_default(
+        let guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
                 .with_writer(move || writer.clone())
@@ -2721,6 +2683,71 @@ mod tests {
                 .with_ansi(false)
                 .finish(),
         );
+        (sink, guard)
+    }
+
+    impl LogSink {
+        /// The lines of one kind of one child.
+        fn lines_of(&self, word: &str, id: &str) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+                .lines()
+                .filter(|line| line.contains(word) && line.contains(&format!("process={id}")))
+                .map(ToString::to_string)
+                .collect()
+        }
+
+        /// The whole captured log.
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+                .into_owned()
+        }
+
+        /// Check the lines of each child: one start line, and one end line
+        /// with the peer and the real end. No end line lacks a status.
+        fn check_ends(&self, peer: &DeviceId, children: &[(&String, &str)]) {
+            let text = self.text();
+            for (id, status) in children {
+                assert_eq!(
+                    self.lines_of("exec start", id).len(),
+                    1,
+                    "one start line of {id}: {text}"
+                );
+                let ends = self.lines_of("exec end", id);
+                assert_eq!(ends.len(), 1, "one end line of {id}: {text}");
+                assert!(ends[0].contains(status), "the end of {id}: {}", ends[0]);
+                assert!(ends[0].contains(&peer.short()), "the peer: {}", ends[0]);
+            }
+            assert!(
+                !text.contains("status=none"),
+                "no end line lacks a status: {text}"
+            );
+        }
+    }
+
+    /// Each exec child gets one end line with its real end across a break
+    /// of the holder feed.
+    ///
+    /// A real holder runs in this process with the session `load`. Six
+    /// children run, each with one break of the feed:
+    ///
+    /// 1. No feed runs before a synchronous child. It ends with 3.
+    /// 2. No feed runs before an asynchronous child. It ends with 4.
+    /// 3. No feed runs before an ephemeral child. It ends with 8.
+    /// 4. The feed breaks during a synchronous child. It then ends with 5.
+    /// 5. The feed breaks during an asynchronous child. It then ends with 6.
+    /// 6. The feed breaks during an ephemeral child. SIGTERM then ends it.
+    ///
+    /// The holder keeps each end while no feed runs. A new feed runs after
+    /// each case. Each child then has one start line and one end line with
+    /// its real end. No end line lacks a status.
+    ///
+    /// Falsification: let `SessionTable::watch` leave the end records out
+    /// of the list. The children then get no end line, and the count of
+    /// the end lines goes RED. Let `end_listed` write no line. The same
+    /// count goes RED.
+    #[tokio::test]
+    async fn each_exec_child_gets_one_real_end_line_across_a_feed_break() {
+        let (sink, _guard) = capture_log();
         let tmp = tempfile::tempdir().expect("the directory must open");
         let data_dir = tmp.path().join("data");
         let (stop_tx, holder) = run_holder(&data_dir).await;
@@ -2739,77 +2766,236 @@ mod tests {
             )
         };
         let in_ten = || Instant::now() + Duration::from_secs(10);
+        let load = Some("load");
 
-        // 1 and 2: no feed runs from the start.
+        // 1, 2, and 3: no feed runs from the start.
         mirror.refuse_feeds(true);
-        let (sync_before, mut controller) = exec_in_load(&service, &peer, false, "exit 3").await;
+        let (sync_before, mut controller) = exec_in(&service, &peer, load, false, "exit 3").await;
         drain_to_end(&mut controller).await;
-        let (async_before, mut controller) = exec_in_load(&service, &peer, true, "exit 4").await;
+        let (async_before, mut controller) = exec_in(&service, &peer, load, true, "exit 4").await;
         drain_to_end(&mut controller).await;
-        wait_child_ended(&data_dir, &async_before).await;
-        mirror.refuse_feeds(false);
-        assert!(mirror.ensure().await, "a new feed runs");
-
-        // 3: the feed ends during a synchronous child.
-        let command = format!("{}; exit 5", wait_gate("gate3"));
-        let (sync_during, mut controller) = exec_in_load(&service, &peer, false, &command).await;
-        assert!(
-            service
-                .processes()
-                .wait_mirror(&sync_during, true, in_ten())
-                .await,
-            "the feed shows the child"
-        );
-        mirror.refuse_feeds(true);
-        mirror.cut_feed().await;
-        std::fs::write(gate("gate3"), b"").expect("the gate must open");
+        let (ephemeral_before, mut controller) =
+            exec_in(&service, &peer, None, false, "exit 8").await;
         drain_to_end(&mut controller).await;
-
-        // 4: the feed ends during an asynchronous child.
-        mirror.refuse_feeds(false);
-        assert!(mirror.ensure().await, "a new feed runs");
-        let command = format!("{}; exit 6", wait_gate("gate4"));
-        let (async_during, mut controller) = exec_in_load(&service, &peer, true, &command).await;
-        drain_to_end(&mut controller).await;
-        assert!(
-            service
-                .processes()
-                .wait_mirror(&async_during, true, in_ten())
-                .await,
-            "the feed shows the child"
-        );
-        mirror.refuse_feeds(true);
-        mirror.cut_feed().await;
-        std::fs::write(gate("gate4"), b"").expect("the gate must open");
-        wait_child_ended(&data_dir, &async_during).await;
-        mirror.refuse_feeds(false);
-        assert!(mirror.ensure().await, "a new feed runs");
-        stop_holder(stop_tx, holder).await;
-
-        let text = String::from_utf8_lossy(&sink.0.lock().unwrap_or_else(PoisonError::into_inner))
-            .into_owned();
-        let lines = |word: &str, id: &str| -> Vec<String> {
-            text.lines()
-                .filter(|line| line.contains(word) && line.contains(&format!("process={id}")))
-                .map(ToString::to_string)
-                .collect()
-        };
-        for (id, status) in [
-            (&sync_before, "status=code 3"),
-            (&async_before, "status=none"),
-            (&sync_during, "status=code 5"),
-            (&async_during, "status=none"),
+        for (id, end) in [
+            (&sync_before, ChildEnd::Code(3)),
+            (&async_before, ChildEnd::Code(4)),
+            (&ephemeral_before, ChildEnd::Code(8)),
         ] {
             assert_eq!(
-                lines("exec start", id).len(),
-                1,
-                "one start line of {id}: {text}"
+                wait_record(&data_dir, id).await,
+                end,
+                "the holder keeps {id}"
             );
-            let ends = lines("exec end", id);
-            assert_eq!(ends.len(), 1, "one end line of {id}: {text}");
-            assert!(ends[0].contains(status), "the end of {id}: {}", ends[0]);
-            assert!(ends[0].contains(&peer.short()), "the peer: {}", ends[0]);
         }
+        mirror.refuse_feeds(false);
+        assert!(mirror.ensure().await, "a new feed runs");
+
+        // 4, 5, and 6: the feed breaks during the run.
+        let mut during = Vec::new();
+        for (index, (session, run_async, last)) in [
+            (load, false, "exit 5"),
+            (load, true, "exit 6"),
+            (None, false, "kill -TERM $$"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("gate{index}");
+            let command = format!("{}; {last}", wait_gate(&name));
+            let (id, mut controller) = exec_in(&service, &peer, session, run_async, &command).await;
+            assert!(
+                service.processes().wait_mirror(&id, true, in_ten()).await,
+                "the feed shows the child"
+            );
+            mirror.refuse_feeds(true);
+            mirror.cut_feed().await;
+            std::fs::write(gate(&name), b"").expect("the gate must open");
+            drain_to_end(&mut controller).await;
+            wait_record(&data_dir, &id).await;
+            mirror.refuse_feeds(false);
+            assert!(mirror.ensure().await, "a new feed runs");
+            during.push(id);
+        }
+        // The last feed wrote its lines before its report.
+        stop_holder(stop_tx, holder).await;
+
+        sink.check_ends(
+            &peer,
+            &[
+                (&sync_before, "status=code 3"),
+                (&async_before, "status=code 4"),
+                (&ephemeral_before, "status=code 8"),
+                (&during[0], "status=code 5"),
+                (&during[1], "status=code 6"),
+                (&during[2], "status=signal 15"),
+            ],
+        );
+    }
+
+    /// A restart of the Service writes each end line once, with the real
+    /// end.
+    ///
+    /// A real holder runs in this process with the session `load`. Service
+    /// A starts two asynchronous children, and each waits for a gate. A
+    /// then ends. Child Y ends while no Service runs. Service B starts, and
+    /// its first list holds child X as running and the end of Y. B writes
+    /// the end line of Y. X then ends, and B writes its end line. Each
+    /// child has one end line with its code and the peer.
+    ///
+    /// Falsification: let `end_listed` write no line. Y then has no end
+    /// line, and its count goes RED. Let `SessionTable::watch` leave the
+    /// running children out of the list. The line of X then names no peer,
+    /// and its peer check goes RED.
+    #[tokio::test]
+    async fn a_service_restart_writes_each_end_line_once() {
+        let (sink, _guard) = capture_log();
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, holder) = run_holder(&data_dir).await;
+        new_load_session(&data_dir, tmp.path()).await;
+        let peer = DeviceId::from_spki(&[31u8; 91]);
+        let gate = |name: &str| tmp.path().join(name);
+        let wait_gate = |name: &str, code: u8| {
+            format!(
+                "while [ ! -e {} ]; do sleep 0.02; done; exit {code}",
+                gate(name).display()
+            )
+        };
+        let in_ten = || Instant::now() + Duration::from_secs(10);
+
+        let first = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let (x, mut controller) =
+            exec_in(&first, &peer, Some("load"), true, &wait_gate("x", 6)).await;
+        drain_to_end(&mut controller).await;
+        let (y, mut controller) =
+            exec_in(&first, &peer, Some("load"), true, &wait_gate("y", 7)).await;
+        drain_to_end(&mut controller).await;
+        assert!(
+            first.processes().wait_mirror(&y, true, in_ten()).await,
+            "the feed shows the children"
+        );
+        first.mirror.refuse_feeds(true);
+        first.mirror.cut_feed().await;
+        drop(first);
+
+        std::fs::write(gate("y"), b"").expect("the gate must open");
+        assert_eq!(wait_record(&data_dir, &y).await, ChildEnd::Code(7));
+
+        let second = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        second.refresh_mirror().await;
+        assert!(
+            second.processes().mirror_get(&x).is_some(),
+            "the list holds the running child"
+        );
+        std::fs::write(gate("x"), b"").expect("the gate must open");
+        assert!(
+            second.processes().wait_mirror(&x, false, in_ten()).await,
+            "the feed names the end"
+        );
+        stop_holder(stop_tx, holder).await;
+
+        sink.check_ends(&peer, &[(&x, "status=code 6"), (&y, "status=code 7")]);
+    }
+
+    /// A Controller cannot confirm the end of a child.
+    ///
+    /// A real holder runs in this process with the session `load`, and the
+    /// Service runs no feed. An asynchronous child ends with 7, and the
+    /// holder keeps its end. A hostile Controller sends `child_end_seen` of
+    /// that child as its first message. The Session closes with a protocol
+    /// violation, and no answer comes. It then starts a synchronous child
+    /// and sends `child_end_seen` during that exec. The Session closes
+    /// again, and the holder ends the child with SIGTERM. The holder still
+    /// keeps both ends. A feed then starts, and each child gets one end
+    /// line with its real end.
+    ///
+    /// Falsification: let `is_request` take `child_end_seen`. The first
+    /// message then gets no violation, and its assertion goes RED. Let
+    /// `Flow::admits` take `child_end_seen` during an exec. The second
+    /// violation assertion goes RED.
+    #[tokio::test]
+    async fn a_controller_cannot_confirm_an_end() {
+        let (sink, _guard) = capture_log();
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, holder) = run_holder(&data_dir).await;
+        new_load_session(&data_dir, tmp.path()).await;
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        service.mirror.refuse_feeds(true);
+        let peer = DeviceId::from_spki(&[37u8; 91]);
+        let (ended, mut controller) = exec_in(&service, &peer, Some("load"), true, "exit 7").await;
+        drain_to_end(&mut controller).await;
+        assert_eq!(wait_record(&data_dir, &ended).await, ChildEnd::Code(7));
+        let seen = body(&SessionMsg::ChildEndSeen { id: ended.clone() });
+        let wait_violation = |session: &FakeSession| {
+            let violations = Arc::clone(&session.violations);
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while violations.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                violations.load(Ordering::SeqCst)
+            }
+        };
+
+        let (handle, mut hostile) = stream(3);
+        service.serve(handle, peer.clone(), "peer".to_string());
+        hostile
+            .events
+            .send(StreamEvent::Data(seen.clone()))
+            .await
+            .expect("the message must reach the relay");
+        assert_eq!(
+            wait_violation(&hostile).await,
+            1,
+            "a confirmation as the first message breaks the protocol"
+        );
+        let quiet = tokio::time::timeout(Duration::from_millis(300), hostile.data.recv()).await;
+        assert!(
+            matches!(quiet, Err(_) | Ok(None)),
+            "no answer reaches the Controller: {quiet:?}"
+        );
+
+        let (running, hostile) =
+            exec_in(&service, &peer, Some("load"), false, "exec sleep 30").await;
+        hostile
+            .events
+            .send(StreamEvent::Data(seen))
+            .await
+            .expect("the message must reach the relay");
+        assert_eq!(
+            wait_violation(&hostile).await,
+            1,
+            "a confirmation during an exec breaks the protocol"
+        );
+        assert_eq!(
+            wait_record(&data_dir, &running).await,
+            ChildEnd::Signal(libc::SIGTERM),
+            "the end of the Session ends the child"
+        );
+        assert_eq!(
+            wait_record(&data_dir, &ended).await,
+            ChildEnd::Code(7),
+            "the holder still keeps the first end"
+        );
+
+        service.mirror.refuse_feeds(false);
+        assert!(service.mirror.ensure().await, "a feed runs");
+        stop_holder(stop_tx, holder).await;
+        sink.check_ends(
+            &peer,
+            &[(&ended, "status=code 7"), (&running, "status=signal 15")],
+        );
     }
 
     /// Read the bodies of a stream until its end, with a bound.

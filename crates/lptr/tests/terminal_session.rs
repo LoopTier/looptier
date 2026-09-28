@@ -1625,20 +1625,18 @@ fn pauses_in(path: &std::path::Path) -> usize {
 /// ID, the short ID of the Controller, and the kind. `-d` gives no
 /// attach. Each pause that the client received has one line. Each exec
 /// child has one start line with its first word. It has one end line
-/// with its end: code 3, code 5, code 7, or `none`. The child that left
-/// with its session gives `none`. The child whose stream closed first
-/// gives code 7.
+/// with its real end: code 3, code 5, code 7, or signal 15. The child
+/// that ran when its session stopped gives signal 15: the group rule ends
+/// it. The child whose stream closed first gives code 7.
 ///
 /// Falsification: drop the `log_session_end` call of the mirror feed. The
 /// end lines stay missing, and their count goes RED. Let the drop of
 /// `AttachLog` write nothing. The detach count goes RED. Give every
-/// `child_removed` of the holder table no end. The end line of the
-/// asynchronous child then reads `none`, and its check goes RED. Log the
-/// whole command text in the exec start line. The marker check goes RED.
-/// Let the feed write the end lines of asynchronous children only. Let
-/// the relay write the line of a streamed child at its exit. The child whose
-/// stream closed first then has no end line, and the code 7 count goes
-/// RED.
+/// `child_removed` of the holder table no end. The feed then writes no end
+/// line, and the code 3 count goes RED. Log the whole command text in the
+/// exec start line. The marker check goes RED. Let the feed write the end
+/// lines of asynchronous children only. The child whose stream closed
+/// first then has no end line, and the code 7 count goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn logs_hold_no_content() {
     use tracing_subscriber::util::SubscriberInitExt;
@@ -1908,7 +1906,7 @@ async fn logs_hold_no_content() {
         ("status=code 3", 1),
         ("status=code 5", 1),
         ("status=code 7", 1),
-        ("status=none", 1),
+        ("status=signal 15", 1),
     ];
     for (message, fields, count) in &counts {
         sink.wait_lines(message, fields, *count).await;
