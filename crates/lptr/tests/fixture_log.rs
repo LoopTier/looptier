@@ -310,6 +310,25 @@ fn a_wrapped_child_logs_the_wrapped_program() {
     let plain_line = Tracked::child(&plain_command, &plain).start_line(&settings);
     let _ = plain.kill();
     let _ = plain.wait();
+    // On Linux the kernel shows the program of the process. The script
+    // replaces itself a moment after the start, so the case waits for the
+    // kernel with a bound.
+    let running = cfg!(target_os = "linux").then(|| {
+        let pid = i32::try_from(child.id()).unwrap_or(-1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let running = Tracked::found(pid).start_line(&settings);
+            if running["exe"] == line["exe"] || std::time::Instant::now() > deadline {
+                break running;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    // Both children end before the first assertion, so a failure leaves
+    // no process behind.
+    let pid = child.id();
+    let _ = child.kill();
+    let _ = child.wait();
 
     assert!(
         plain_line["exe"]
@@ -322,27 +341,14 @@ fn a_wrapped_child_logs_the_wrapped_program() {
         "the wrapped program: {line:?}"
     );
     assert_eq!(line["args"], json!(["30"]), "its own arguments: {line:?}");
-    assert_eq!(line["pid"], child.id());
-    if cfg!(target_os = "linux") {
-        let pid = i32::try_from(child.id()).expect("the process ID must fit");
-        // The script replaces itself a moment after the start. The case
-        // thus waits for the kernel with a bound.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let running = loop {
-            let running = Tracked::found(pid).start_line(&settings);
-            if running["exe"] == line["exe"] || std::time::Instant::now() > deadline {
-                break running;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+    assert_eq!(line["pid"], pid);
+    if let Some(running) = running {
         assert_eq!(
             running["exe"], line["exe"],
             "the kernel shows the same program"
         );
         assert_eq!(running["args"], json!(["30"]), "{running:?}");
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Run the inner case in a process of its own, with a log path.
