@@ -983,7 +983,7 @@ fn type_only(kind: &str) -> Vec<u8> {
         .ok()
         .filter(|len| *len < 24)
         .expect("the type text must be short");
-    // A map of one pair, then the key: a text of four bytes.
+    // A map of one entry. Its key is a text of four bytes.
     let mut body = vec![0xa1, 0x64];
     body.extend_from_slice(b"type");
     // The value: a text of `len` bytes.
