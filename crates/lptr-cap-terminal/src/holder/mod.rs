@@ -2953,7 +2953,9 @@ mod tests {
     /// The close of a feed takes its watcher out of the table.
     ///
     /// Falsification: let `SessionTable::remove` skip the announce. The
-    /// feed then gets no `session_removed`, and its wait goes RED.
+    /// feed then gets no `session_removed`, and its wait goes RED. Drop the
+    /// wait of `serve_watch` for the earlier feeds. The second list then
+    /// comes at once, and the wait assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn watch_feeds_every_change() {
         let holder = Holder::for_tests();
@@ -3801,8 +3803,8 @@ mod tests {
     /// feed lists the records of 4 and 7 alone. The result of 4 stays
     /// readable.
     ///
-    /// Falsification: let `confirm_end` keep every record. The second list
-    /// then holds the record of 3, and its assertion goes RED. Let
+    /// Falsification: let `confirm_end` keep every record. The count of the
+    /// records then stays 3, and its wait goes RED. Let
     /// `SessionTable::remove` drop the running children of a session. The
     /// first list then lacks the trapped child, and its assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3948,8 +3950,8 @@ mod tests {
     ///
     /// Falsification: drop the bound check of `start_child`. The
     /// synchronous start then passes, and its assertion goes RED. Let
-    /// `child_ended` drop the oldest record at the bound. The list then
-    /// holds one record less, and its count goes RED.
+    /// `child_ended` drop the oldest record at the bound. The count of the
+    /// records then stays at the bound, and its wait goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_end_record_bound_refuses_a_new_child() {
         let holder = Holder::for_tests();
@@ -4080,8 +4082,8 @@ mod tests {
     ///
     /// Falsification: drop the wait of `serve_watch` for the earlier feeds.
     /// The list of B then comes while A stays open, and that assertion goes
-    /// RED. Let `serve_watch` stop the read of A at the end of its feed.
-    /// The confirmation then stays unread, and the record check goes RED.
+    /// RED. Let `confirm_end` keep every record. The list of B then holds
+    /// the record, and the record check goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_new_watch_reads_the_last_confirmations_first() {
         let holder = Holder::for_tests();
@@ -4117,7 +4119,8 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(500), socket::read_msg(&mut second)).await;
         assert!(
             early.is_err(),
-            "no list comes while the earlier feed stays open: {early:?}"
+            "no list comes while the earlier feed stays open: {:?}",
+            early.map(|read| read.map(|message| message.kind()))
         );
         drop(first);
         let mut children = Vec::new();
