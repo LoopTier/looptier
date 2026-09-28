@@ -446,9 +446,8 @@ impl SessionTable {
     /// holds every session in the order of creation. It also holds every
     /// running exec child. The child runs in a session or in an ephemeral
     /// session, or its session ended before it. Every end record follows
-    /// them, in
-    /// the order of the ends. The list holds no ephemeral session. Every
-    /// later change of the table follows the list. The list and the
+    /// them, in the order of the ends. The list holds no ephemeral session.
+    /// Every later change of the table follows the list. The list and the
     /// registration happen under one lock, so no change falls between
     /// them. The answer is the watcher ID.
     pub fn watch(&mut self, queue: Arc<ClientQueue>) -> Result<u64, SessionMsgError> {
