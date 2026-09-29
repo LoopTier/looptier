@@ -411,6 +411,29 @@ fn assert_peer_rejected(reply: lptr_ipc::ServerMsg) {
     }
 }
 
+/// The time that a Session task gets to remove its row after a reply.
+const TABLE_CLEANUP_BOUND: Duration = Duration::from_secs(2);
+
+/// Wait until the Session table holds no row, or until the bound passes.
+///
+/// A Session task publishes its terminal result before it removes its
+/// row. A request in that gap takes the result at once. Its reply can
+/// therefore reach the test before the removal. The call returns the
+/// last read of the table.
+///
+/// Falsification: skip `remove_if_id` at the end of the Session task
+/// (lib.rs). The row stays, and the assertion after this wait goes RED.
+async fn table_empty_within(daemon: &Daemon, bound: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + bound;
+    while tokio::time::Instant::now() < deadline {
+        if daemon.sessions().lock().unwrap().is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    daemon.sessions().lock().unwrap().is_empty()
+}
+
 /// Check that a reply carries the failed dial of the message catalog.
 fn assert_dial_failed(reply: lptr_ipc::ServerMsg) {
     match reply {
@@ -635,8 +658,9 @@ async fn peer_rejected_maps_to_catalog_key() {
     let (reply, daemon, _tmp) =
         route_to_a_refusing_listener(lptr_ipc::CMD_PING, Duration::ZERO).await;
     assert_peer_rejected(reply);
+    // The reply can arrive before the task removes its row.
     assert!(
-        daemon.sessions().lock().unwrap().is_empty(),
+        table_empty_within(&daemon, TABLE_CLEANUP_BOUND).await,
         "a refused dial must leave no session in the table"
     );
 }
