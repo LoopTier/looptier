@@ -857,8 +857,9 @@ async fn a_late_refusal_still_reports_the_peer_refusal() {
     let (reply, daemon, _tmp) =
         route_to_a_refusing_listener(lptr_ipc::CMD_PING, Duration::from_millis(400)).await;
     assert_peer_rejected(reply);
+    // The reply can arrive before the task removes its row.
     assert!(
-        daemon.sessions().lock().unwrap().is_empty(),
+        table_empty_within(&daemon, TABLE_CLEANUP_BOUND).await,
         "a refused dial must leave no session in the table"
     );
 }
