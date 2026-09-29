@@ -28,6 +28,15 @@ const DUPLEX_SIZE: usize = 256 * 1024;
 /// The bound of one step of a case.
 const STEP: Duration = Duration::from_secs(5);
 
+/// The bytes of the connection of a case whose peer stops reading.
+///
+/// Each TLS record is larger. A write of the Service therefore waits
+/// until the peer reads.
+const FULL_DUPLEX_SIZE: usize = 16;
+
+/// How long the peer of such a case reads nothing.
+const READ_PAUSE: Duration = Duration::from_millis(300);
+
 /// The purpose of the streams of these cases.
 const PURPOSE: &str = "terminal";
 
@@ -48,12 +57,17 @@ struct Fixture {
 impl Fixture {
     /// Run one handshake and start the session task of the Service.
     async fn start() -> Self {
+        Self::start_with(DUPLEX_SIZE).await
+    }
+
+    /// Start the fixture over a connection that holds `size` bytes.
+    async fn start_with(size: usize) -> Self {
         let dialer = Party::new();
         let listener = Party::new();
         let peer_id = dialer.device_id();
         let service_id = listener.device_id();
 
-        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let (client_io, server_io) = duplex(size);
         let known = vec![dialer.spki.clone()];
         let listen =
             tokio::spawn(async move { accept_as(server_io, &listener, known, false).await });
@@ -807,6 +821,63 @@ async fn a_returned_close_is_on_the_wire() {
         ),
         "the peer reads the last body and the close before the end: {events:?}"
     );
+}
+
+/// A close waits for its frame, also behind a full connection.
+///
+/// The connection holds less than one record, and the peer reads
+/// nothing for a while. The write of the close frame then waits. The
+/// close of the owner also watches the drop of the slot. It must still
+/// wait until the frame left.
+///
+/// Falsification: drop the control end before the write in
+/// `close_handed_stream` (`src/lib.rs`). The close then returns while
+/// its frame waits, and the first assertion goes RED.
+#[tokio::test]
+async fn a_close_waits_for_its_frame_behind_a_full_connection() {
+    let mut fixture = Fixture::start_with(FULL_DUPLEX_SIZE).await;
+    // The open frame also waits for a read of the peer. The case
+    // therefore reads that frame while the command waits.
+    let commands = fixture.commands.clone();
+    let opening = async move {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        commands
+            .send(SessionCmd::OpenStream {
+                purpose: PURPOSE.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .expect("the command must reach the session");
+        tokio::time::timeout(STEP, reply_rx)
+            .await
+            .expect("the session must answer inside the bound")
+            .expect("the reply channel must stay")
+            .expect("the stream must open")
+    };
+    let (handle, opened) = tokio::join!(opening, fixture.next_event());
+    let stream_id = handle.id;
+    assert!(
+        matches!(opened, MuxEvent::StreamOpened { stream_id: id, .. } if id == stream_id),
+        "the peer reads the open of the stream: {opened:?}"
+    );
+
+    let closing = tokio::spawn(async move { handle.close().await });
+    tokio::time::sleep(READ_PAUSE).await;
+    assert!(
+        !closing.is_finished(),
+        "the close must wait while its frame waits for the peer"
+    );
+
+    match fixture.next_event().await {
+        MuxEvent::StreamClosed { stream_id: id } => {
+            assert_eq!(id, stream_id, "the close names the stream");
+        }
+        other => panic!("expected the close of the stream, got {other:?}"),
+    }
+    tokio::time::timeout(STEP, closing)
+        .await
+        .expect("the close must return after its frame left")
+        .expect("the close task must finish");
 }
 
 /// Many small frames of an honest peer keep the Session.
