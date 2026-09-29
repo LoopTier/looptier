@@ -1383,16 +1383,28 @@ impl StreamSender {
     /// session wrote that frame. An owner that then ends its Session
     /// thus loses no frame of the stream. A Session that already ended
     /// needs no close, and the call returns at once. A Session that ends
-    /// during the wait ends the wait too.
+    /// during the wait ends the wait too. So does a Session that drops
+    /// the stream.
     pub async fn close(&self) {
+        let Ok(permit) = self.control.reserve().await else {
+            return;
+        };
+        self.close_with(permit).await;
+    }
+
+    /// Send the close on a reserved place, and wait for its answer.
+    ///
+    /// The Session can drop the slot of the stream after the reserve.
+    /// It does that when its peer closes the stream at the same moment.
+    /// The send then still puts the message in the channel, but nobody
+    /// reads it, and no answer comes. The wait therefore also ends when
+    /// the Session dropped its end of the channel.
+    async fn close_with(&self, permit: tokio::sync::mpsc::Permit<'_, StreamControl>) {
         let (written, answer) = tokio::sync::oneshot::channel();
-        if self
-            .control
-            .send(StreamControl::Close(Some(written)))
-            .await
-            .is_ok()
-        {
-            let _ = answer.await;
+        permit.send(StreamControl::Close(Some(written)));
+        tokio::select! {
+            _ = answer => {}
+            () = self.control.closed() => {}
         }
     }
 
@@ -3950,17 +3962,27 @@ where
     let Some(slot) = open.remove(&stream_id) else {
         return Ok(());
     };
+    let StreamSlot {
+        data,
+        control,
+        events,
+        ..
+    } = slot;
     // The owner reads the close when it has room. A dropped sender
     // ends its stream in every case.
-    let _ = slot.events.try_send(StreamEvent::Closed);
-    drop(slot);
+    let _ = events.try_send(StreamEvent::Closed);
+    drop((data, events));
     let frame = with_mux(live, |mux| {
         let frame = mux.build_close_stream(stream_id);
         mux.close_stream(stream_id);
         frame
     })?
     .map_err(|_| SessionCloseReason::ProtocolViolation)?;
-    write_session_frame(stream, key_update, &frame, live.write_stall).await
+    let written = write_session_frame(stream, key_update, &frame, live.write_stall).await;
+    // The control end drops after the write. A close of the owner also
+    // watches this drop, so it returns only after the frame left.
+    drop(control);
+    written
 }
 
 /// Build the slot of one stream and return its handle.
@@ -5888,6 +5910,33 @@ mod tests {
             "a peer whose grant went gets no flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+    }
+
+    /// A close that meets the drop of its slot returns.
+    ///
+    /// The Session drops the slot of a stream when the peer closes the
+    /// stream. The owner can reserve its place in the control channel
+    /// just before that drop. The send on that place still succeeds after
+    /// the drop. Nobody then reads the message, and no answer comes.
+    ///
+    /// Falsification: wait for the answer alone in
+    /// `StreamSender::close_with`. The close then never returns, and the
+    /// bound goes RED with `Elapsed`.
+    #[tokio::test]
+    async fn a_close_that_meets_a_dropped_slot_returns() {
+        let mut open = OpenStreams::new();
+        let (sender, _receiver) = hand_out_stream(&mut open, 3).split();
+        let permit = sender
+            .control
+            .reserve()
+            .await
+            .expect("the slot of the stream stands");
+        // The close of the peer arrives. The Session removes the slot, as
+        // its arm for that close does.
+        drop(open.remove(&3));
+        tokio::time::timeout(Duration::from_secs(2), sender.close_with(permit))
+            .await
+            .expect("the close returns after the drop of the slot");
     }
 
     /// A Service with a holder in this process and one granted peer.
