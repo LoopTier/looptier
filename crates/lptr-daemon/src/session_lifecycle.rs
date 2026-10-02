@@ -1567,7 +1567,8 @@ impl Daemon {
     /// The Session entry keeps the profile of the dial walk, so the entry
     /// names the network. The multiplexer of the entry holds every open
     /// stream, so the count needs no record of its own. The answer is
-    /// nothing when the table holds another Session for the peer.
+    /// nothing when the table holds no Session of the peer, or another
+    /// Session of the peer.
     pub fn session_path(
         &self,
         request: &SessionRequest,

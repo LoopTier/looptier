@@ -5508,7 +5508,8 @@ pub async fn dial_session_on(
                         stream = Some(Box::new(tcp));
                         break;
                     }
-                    // Local failed; fall through to overlay candidates.
+                    // This Local candidate failed. The walk tries the next
+                    // candidate of the kept list.
                 }
                 Candidate::Overlay(profile_id, addr, port) => {
                     let stack = daemon
