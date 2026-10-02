@@ -1228,3 +1228,23 @@ fn terminal_lines_in_every_locale() {
         run.raw
     );
 }
+
+/// No English key waits for its translation.
+///
+/// The parity tests exempt the keys of the pending list in the 15 other
+/// locales. This case fails while the list holds a key, so the release
+/// check sees every waiting key. The translation step empties the list
+/// and removes the ignore mark.
+///
+/// Falsification: none needed. The list holds keys now, so the case
+/// fails when the release check runs it with `--run-ignored`.
+#[test]
+#[ignore = "fails until the translation step empties the pending list; the release check runs it"]
+fn pending_translation_list_is_empty() {
+    assert!(
+        lptr::i18n::PENDING_TRANSLATION_KEYS.is_empty(),
+        "{} English keys wait for the 15 other locales: {:?}",
+        lptr::i18n::PENDING_TRANSLATION_KEYS.len(),
+        lptr::i18n::PENDING_TRANSLATION_KEYS
+    );
+}

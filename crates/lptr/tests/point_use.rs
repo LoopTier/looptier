@@ -178,8 +178,13 @@ async fn clear_removes_the_default() {
 /// but the last. The shared prefix names both. A prefix of no Point
 /// names that prefix.
 ///
+/// The two IDs share their short form, so the error names each match
+/// by its name too. The case reads both names.
+///
 /// Falsification: store the first match of an ambiguous prefix in
 /// `set_default`. The exit assertion of the shared prefix goes RED.
+/// Name one match alone in `report_prefix_error` (a `.take(1)` after
+/// the filter). The `twin-1` assertion then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ambiguous_prefix_writes_nothing() {
     let points = Points::start(&[]).await;
@@ -214,6 +219,13 @@ async fn ambiguous_prefix_writes_nothing() {
             ambiguous.stderr.contains(&id[..12]),
             "the error names {}: {}",
             &id[..12],
+            ambiguous.stderr
+        );
+    }
+    for name in ["twin-0", "twin-1"] {
+        assert!(
+            ambiguous.stderr.contains(name),
+            "the error names the match {name}: {}",
             ambiguous.stderr
         );
     }
@@ -270,5 +282,69 @@ async fn remove_clears_the_default() {
         list.stderr.contains("lptr point use"),
         "the hint: {}",
         list.stderr
+    );
+}
+
+/// The remove hook compares the removed Device ID, not the typed prefix.
+///
+/// The stored default is a stale ID that shares the 8-character prefix
+/// of Point `beta`. The remove of `beta` by that prefix keeps the
+/// stale default. A config that does not load then makes a remove exit
+/// with 1 after the record is gone.
+///
+/// Falsification: compare the stored ID with the prefix of the remove
+/// in `clear_after_remove` (the earlier form). The stale default then
+/// goes, and the first assertion goes RED. Let `clear_after_remove`
+/// answer true after a load error. The exit 1 assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_compares_the_removed_id() {
+    let points = Points::start(&["alpha", "beta"]).await;
+    let config = points.config();
+    std::fs::create_dir_all(&config).expect("the config directory");
+    let beta = points.full_id(1);
+    let last = if beta.ends_with('a') { 'b' } else { 'a' };
+    let stale = format!("{}{last}", &beta[..beta.len() - 1]);
+    let text = format!(
+        "[default_point]\nid = \"{stale}\"\nname = \"gone\"\nset_at = \"2026-10-02T00:00:00Z\"\n"
+    );
+    std::fs::write(config.join("config.toml"), &text).expect("the config file");
+
+    let removed = points.run(&["point", "remove", &points.prefix(1, 8)]).await;
+    assert_eq!(removed.code, 0, "the remove passes: {}", removed.stderr);
+    assert_eq!(
+        config_text(&config).as_deref(),
+        Some(text.as_str()),
+        "a stale default with the same prefix stays"
+    );
+    assert!(
+        !removed.stdout_text().contains("default Point"),
+        "no line of a removed default: {}",
+        removed.stdout_text()
+    );
+
+    std::fs::write(config.join("config.toml"), "[default_point\n").expect("the broken config");
+    let broken = points.run(&["point", "remove", &points.prefix(0, 8)]).await;
+    assert_eq!(
+        broken.code, 1,
+        "a config error fails the remove: {}",
+        broken.stderr
+    );
+    assert!(
+        broken
+            .stderr
+            .contains(&config.join("config.toml").display().to_string()),
+        "the error names the config file: {}",
+        broken.stderr
+    );
+    let again = points.run(&["point", "remove", &points.prefix(0, 8)]).await;
+    assert_eq!(
+        again.code, 1,
+        "the record of alpha is gone: {}",
+        again.stderr
+    );
+    assert!(
+        again.stderr.contains("no link"),
+        "the second remove finds no record: {}",
+        again.stderr
     );
 }

@@ -35,8 +35,11 @@ fn help_of(data_dir: &std::path::Path, row: &[&str]) -> String {
 /// paths` shows `[<point>]` and no `--network`. `point use` shows
 /// `[<point>]` and `--clear`.
 ///
-/// Falsification: drop the network argument of `terminal list` in
-/// `main.rs`. Its row then goes RED.
+/// The usage line of a row is a fixed text. The case therefore reads
+/// the option line of the flag, which clap writes from the argument.
+///
+/// Falsification: rename the flag of `NetworkArg` in `main.rs` to
+/// `--net`. Every connect row then goes RED on the option line.
 #[test]
 fn default_point_rows() {
     let tmp = TempDir::new().expect("a data directory");
@@ -49,6 +52,11 @@ fn default_point_rows() {
         assert!(
             text.contains("--network <name>"),
             "{row:?}: the network flag: {text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.trim_start().starts_with("--network <name>")),
+            "{row:?}: the option line of the network flag: {text}"
         );
     }
 
