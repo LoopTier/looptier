@@ -66,9 +66,9 @@ threads-required = "num-test-threads"
 # prefix rule selects them. The binary entry covers the three older
 # names of the same binary. It ends with the round that renames them.
 #
-# The three network flag cases of the terminal_overlay binary start an
-# EasyTier seed too. Their names come from the case file, so the filter
-# names them one by one.
+# The network flag cases of the terminal_overlay binary start an
+# EasyTier seed too. They carry the prefix, so the prefix rule selects
+# them.
 #
 # The LINK case of an overlay list starts an EasyTier seed. That seed
 # binds the fixed overlay port. The case carries the prefix, so it
@@ -78,7 +78,7 @@ threads-required = "num-test-threads"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_link) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(/^lan_/) | test(=verify_timeout_aborts) | test(=remove_then_refused) | test(=overlay_link_learn) | test(=active_path) | test(=failure_states) | test(=found_points_branch) | binary_id(=lptr::overlay) | test(=empty_list_exit_zero) | test(=network_flag_validation) | (binary_id(=lptr::point_discover) & test(=localized_output)) | (binary_id(=lptr::terminal_overlay) & test(/^(network_flag_picks_the_overlay|open_stream_blocks_the_switch|unused_session_is_replaced)$/))"
+filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_link) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(/^lan_/) | test(=verify_timeout_aborts) | test(=remove_then_refused) | test(=overlay_link_learn) | test(=active_path) | test(=failure_states) | test(=found_points_branch) | binary_id(=lptr::overlay) | test(=empty_list_exit_zero) | test(=network_flag_validation) | (binary_id(=lptr::point_discover) & test(=localized_output))"
 test-group = "dnssd"
 threads-required = "num-test-threads"
 
@@ -108,7 +108,7 @@ filter = "test(=port_fallback_when_taken)"
 threads-required = "num-test-threads"
 
 [[profile.evidence.overrides]]
-filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_link) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(/^lan_/) | test(=verify_timeout_aborts) | test(=remove_then_refused) | test(=overlay_link_learn) | test(=active_path) | test(=failure_states) | test(=found_points_branch) | binary_id(=lptr::overlay) | test(=empty_list_exit_zero) | test(=network_flag_validation) | (binary_id(=lptr::point_discover) & test(=localized_output)) | (binary_id(=lptr::terminal_overlay) & test(/^(network_flag_picks_the_overlay|open_stream_blocks_the_switch|unused_session_is_replaced)$/))"
+filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_link) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(/^lan_/) | test(=verify_timeout_aborts) | test(=remove_then_refused) | test(=overlay_link_learn) | test(=active_path) | test(=failure_states) | test(=found_points_branch) | binary_id(=lptr::overlay) | test(=empty_list_exit_zero) | test(=network_flag_validation) | (binary_id(=lptr::point_discover) & test(=localized_output))"
 test-group = "dnssd"
 threads-required = "num-test-threads"
 

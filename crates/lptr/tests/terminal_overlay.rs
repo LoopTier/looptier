@@ -1006,7 +1006,7 @@ const REPLACED: &str = "closed a session with no open stream";
 /// log and the active row assertions go RED.
 #[cfg(feature = "net-easytier")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn network_flag_picks_the_overlay() {
+async fn lan_network_flag_picks_the_overlay() {
     let log = common::log_sink::LogSink::install();
     let ends = TwoPaths::start().await;
     assert_eq!(ends.session(), None, "no Session before the command");
@@ -1067,7 +1067,7 @@ async fn network_flag_picks_the_overlay() {
 /// goes RED.
 #[cfg(feature = "net-easytier")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn open_stream_blocks_the_switch() {
+async fn lan_open_stream_blocks_the_switch() {
     let ends = TwoPaths::start().await;
     let mut shell = PtyClient::spawn(
         ends.controller.dir(),
@@ -1135,7 +1135,7 @@ async fn open_stream_blocks_the_switch() {
 /// active row assertions go RED.
 #[cfg(feature = "net-easytier")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unused_session_is_replaced() {
+async fn lan_unused_session_is_replaced() {
     let log = common::log_sink::LogSink::install();
     let ends = TwoPaths::start().await;
     let pinged = ends.run(&["point", "ping", &ends.target]).await;
