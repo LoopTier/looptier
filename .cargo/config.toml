@@ -1,3 +1,7 @@
 # Tests start real shells. This setting points the history file of every test shell to /dev/null.
 [env]
 HISTFILE = { value = "/dev/null", force = true }
+# Tests run the CLI. These settings keep the CLI away from the config and the default Point of the user.
+# A test that needs a config sets its own directory. An empty LPTR_POINT counts as unset.
+LPTR_CONFIG_DIR = { value = "/nonexistent/looptier-test-config", force = true }
+LPTR_POINT = { value = "", force = true }

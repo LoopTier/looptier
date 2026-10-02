@@ -649,6 +649,9 @@ fn no_old_command_word_in_en_catalog() {
 /// Every key-complete locale holds the full English key set, and no
 /// locale holds a key that English does not hold.
 ///
+/// A key of [`lptr::i18n::PENDING_TRANSLATION_KEYS`] waits for its
+/// translation, so it may still miss in a locale other than English.
+///
 /// A locale outside [`KEY_COMPLETE_LOCALES`] may miss a key: the loader
 /// falls back to English. A key that English does not hold is a stale
 /// key of an earlier name.
@@ -676,11 +679,97 @@ fn all_keys_in_sixteen_locales() {
         assert!(extra.is_empty(), "{name}: keys outside English: {extra:?}");
 
         if KEY_COMPLETE_LOCALES.contains(&name.as_str()) {
-            let missing: Vec<_> = en_keys.difference(&keys).collect();
+            let missing: Vec<_> = en_keys
+                .difference(&keys)
+                .filter(|key| !lptr::i18n::PENDING_TRANSLATION_KEYS.contains(&key.as_str()))
+                .collect();
             assert!(missing.is_empty(), "{name}: missing keys: {missing:?}");
         }
     }
     assert!(count >= 16, "at least 16 locales must exist, found {count}");
+}
+
+/// The catalog keys of the default Point and of the network choice.
+const DEFAULT_POINT_KEYS: &[&str] = &[
+    "error-no-config-dir",
+    "error-config-read",
+    "error-config-syntax",
+    "error-config-write",
+    "error-no-default-point",
+    "msg-point-from-config",
+    "msg-point-from-env",
+    "error-point-source-env",
+    "error-point-source-config",
+    "msg-default-point-set",
+    "msg-default-point-show",
+    "msg-default-point-show-env",
+    "msg-default-point-none",
+    "msg-default-point-cleared",
+    "msg-default-point-none-set",
+    "msg-default-point-removed",
+    "error-point-unknown",
+    "error-point-ambiguous",
+    "error-no-path-on-network",
+    "error-session-on-other-network",
+];
+
+/// The keys of the default Point exist in the catalogs, and an unknown
+/// locale shows English.
+///
+/// English holds every key. Each other launch locale holds each key, or
+/// the key waits in [`lptr::i18n::PENDING_TRANSLATION_KEYS`]. The test
+/// prints the count of waiting keys, so a run shows the skip. The
+/// translation step empties that list, and the check is then strict.
+///
+/// `point use` under an unsupported locale prints the English line.
+///
+/// Falsification: remove `msg-default-point-none` from the English
+/// catalog. The first assertion goes RED.
+#[test]
+fn default_point_keys_in_every_locale() {
+    let en_keys = en_catalog_keys();
+    for key in DEFAULT_POINT_KEYS {
+        assert!(en_keys.contains(*key), "English misses {key}");
+    }
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let mut waiting = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in DEFAULT_POINT_KEYS {
+            if keys.contains(*key) {
+                continue;
+            }
+            assert!(
+                lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key),
+                "{locale} misses {key}, and the key waits for no translation"
+            );
+            waiting += 1;
+        }
+    }
+    eprintln!("default Point keys that wait for a translation: {waiting}");
+
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config");
+    let output = lptr_cmd(tmp.path())
+        .env("LPTR_CONFIG_DIR", &config)
+        .env_remove("LPTR_POINT")
+        .env("LC_ALL", "xx_XX.UTF-8")
+        .env("LANG", "xx_XX.UTF-8")
+        .args(["point", "use"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("point use must run");
+    assert_eq!(output.status.code(), Some(0), "point use exits 0");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        "no default Point is set",
+        "the unsupported locale shows English"
+    );
 }
 
 /// The help output names the link commands and no retired command.

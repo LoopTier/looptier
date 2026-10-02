@@ -1,5 +1,6 @@
 //! Shared test helpers for `lptr` CLI tests.
 
+pub mod default_point;
 pub mod fixture_log;
 pub mod headscale;
 pub mod holders;
