@@ -1,0 +1,3 @@
+# Tests start real shells. This setting points the history file of every test shell to /dev/null.
+[env]
+HISTFILE = { value = "/dev/null", force = true }
