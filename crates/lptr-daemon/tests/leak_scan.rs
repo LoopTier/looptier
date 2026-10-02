@@ -380,6 +380,7 @@ async fn one_reply(service: &Service, cmd: &str, params: Vec<u8>) -> Reply {
 async fn every_reply(service: &Service, state: &ReplyState) -> Vec<Reply> {
     let point = encode_body(&PointParams {
         point: state.peer_prefix.clone(),
+        network: None,
     })
     .expect("the parameters must encode");
     let discover = encode_body(&DiscoverParams {
@@ -571,6 +572,7 @@ async fn no_secret_in_the_log_or_a_reply() {
     // The removal closes the session of the peer, so it runs last.
     let removal = encode_body(&PointParams {
         point: requester_state.peer_prefix.clone(),
+        network: None,
     })
     .expect("the parameters must encode");
     replies.push(one_reply(&requester, CMD_POINT_REMOVE, removal).await);

@@ -416,6 +416,20 @@ pub const ERR_SESSION_LOST: &str = "session_lost";
 /// An identifier that no entry holds, and an entry that already left
 /// the registry, both give this code.
 pub const ERR_PROCESS_NOT_FOUND: &str = "process_not_found";
+/// Error code: the named network has no path to the Point.
+///
+/// No candidate of that network exists, or every candidate failed. The
+/// args name the network and the networks that have a path.
+pub const ERR_NO_PATH_ON_NETWORK: &str = "no_path_on_network";
+/// The message key of [`ERR_NO_PATH_ON_NETWORK`].
+pub const KEY_NO_PATH_ON_NETWORK: &str = "error-no-path-on-network";
+/// Error code: the live Session runs over another network.
+///
+/// The Session carries an open stream, so the Service keeps it. The
+/// args name the network of the live Session.
+pub const ERR_SESSION_ON_OTHER_NETWORK: &str = "session_on_other_network";
+/// The message key of [`ERR_SESSION_ON_OTHER_NETWORK`].
+pub const KEY_SESSION_ON_OTHER_NETWORK: &str = "error-session-on-other-network";
 
 // ---------------------------------------------------------------------------
 // Well-known command names
@@ -598,6 +612,11 @@ pub struct DiscoverParams {
 pub struct PointParams {
     /// A prefix or full Device ID of the target Point.
     pub point: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 /// Parameters for the `control_request` command.
@@ -1172,6 +1191,12 @@ pub struct ControlListResult {
 /// One Point that this Point controls.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlledPointInfo {
+    /// The full Device ID.
+    ///
+    /// A Service of an earlier version sends no value, and the field is
+    /// then empty.
+    #[serde(default)]
+    pub id: String,
     /// The short (12-character) Device ID.
     pub short_id: String,
     /// The display name that the record holds.
@@ -1391,6 +1416,11 @@ pub struct TerminalExecParams {
     /// terminal session takes it.
     #[serde(rename = "async", default)]
     pub run_async: bool,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 /// Parameters for the `terminal_result` command.
@@ -1400,6 +1430,11 @@ pub struct TerminalResultParams {
     pub point: String,
     /// The handle of the asynchronous child: `<session>:<n>`.
     pub handle: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 /// An update of the `terminal_exec` reply stream.
@@ -1460,6 +1495,11 @@ pub struct TerminalNewParams {
     pub rows: u16,
     /// Whether the attach flow follows the start.
     pub attach: bool,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 /// The final reply of the `terminal_new` command without an attach.
@@ -1488,6 +1528,11 @@ pub struct TerminalAttachParams {
     pub rows: Option<u16>,
     /// Whether the client is a control client.
     pub control: bool,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 /// The final reply of the `terminal_list` command.
@@ -1534,6 +1579,11 @@ pub struct TerminalSessionParams {
     pub point: String,
     /// The selector: a session name, or `$` and a session ID.
     pub session: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 /// The final reply of the `terminal_show` command.
@@ -2437,6 +2487,7 @@ mod tests {
             cwd: Some("/tmp".to_string()),
             session: Some("build".to_string()),
             run_async: true,
+            network: None,
         };
         let body = encode_body(&params).expect("the params must encode");
         let back: TerminalExecParams = decode_body(&body).expect("the params must decode");
@@ -2448,6 +2499,7 @@ mod tests {
         let old_form = encode_body(&TerminalResultParams {
             point: "abcdefghijkl".to_string(),
             handle: "build:1".to_string(),
+            network: None,
         })
         .expect("the params must encode");
         let result: TerminalResultParams = decode_body(&old_form).expect("the params must decode");
@@ -2611,6 +2663,7 @@ mod tests {
         let params = TerminalSessionParams {
             point: "abcdef012345".to_string(),
             session: "build".to_string(),
+            network: None,
         };
         let back: TerminalSessionParams =
             decode_body(&encode_body(&params).expect("the params must encode"))
@@ -2687,5 +2740,65 @@ mod tests {
             back.children[0].code, None,
             "a running child carries no end"
         );
+    }
+
+    /// The network field and the full ID keep the old wire form.
+    ///
+    /// Params without `network` decode with no network, and params with
+    /// no network encode no field. A `control_list` row of an earlier
+    /// Service has no `id`, and it decodes with an empty ID.
+    ///
+    /// Falsification: drop `skip_serializing_if` from the network field
+    /// of `PointParams`. The second assertion then goes RED.
+    #[test]
+    fn network_field_and_full_id_keep_the_old_form() {
+        #[derive(Serialize)]
+        struct OldPoint {
+            point: String,
+        }
+        let body = encode_body(&OldPoint {
+            point: "abcd".to_string(),
+        })
+        .expect("the old params must encode");
+        let back: PointParams = decode_body(&body).expect("the old params must decode");
+        assert_eq!(back.network, None, "old params carry no network");
+
+        let none = PointParams {
+            point: "abcd".to_string(),
+            network: None,
+        };
+        let plain: ciborium::Value =
+            decode_body(&encode_body(&none).expect("the params must encode"))
+                .expect("the params must decode as a value");
+        let fields = plain.as_map().expect("the params are a map");
+        assert_eq!(fields.len(), 1, "no network gives no field: {fields:?}");
+
+        let named = TerminalSessionParams {
+            point: "abcd".to_string(),
+            session: "build".to_string(),
+            network: Some("local".to_string()),
+        };
+        let back: TerminalSessionParams =
+            decode_body(&encode_body(&named).expect("the params must encode"))
+                .expect("the params must decode");
+        assert_eq!(back.network.as_deref(), Some("local"));
+
+        #[derive(Serialize)]
+        struct OldRow {
+            short_id: String,
+            name: String,
+            since: u64,
+            online: bool,
+        }
+        let body = encode_body(&OldRow {
+            short_id: "abcdefghijkl".to_string(),
+            name: "office".to_string(),
+            since: 1,
+            online: false,
+        })
+        .expect("the old row must encode");
+        let back: ControlledPointInfo = decode_body(&body).expect("the old row must decode");
+        assert_eq!(back.id, "", "an old row has no full ID");
+        assert_eq!(back.short_id, "abcdefghijkl");
     }
 }

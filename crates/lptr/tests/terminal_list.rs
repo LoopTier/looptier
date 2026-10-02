@@ -155,6 +155,7 @@ async fn attach_control(fixture: &Fixture, controller: usize, name: &str) -> Con
         cols: None,
         rows: None,
         control: true,
+        network: None,
     })
     .expect("the params must encode");
     send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)

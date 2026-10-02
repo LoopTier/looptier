@@ -388,6 +388,7 @@ pub async fn run_exec(cat: &Catalog, data_dir: &Path, args: ExecArgs) -> i32 {
         cwd: args.cwd,
         session: args.session,
         run_async: args.run_async,
+        network: None,
     };
     let params = match encode_body(&params) {
         Ok(params) => params,
@@ -408,7 +409,11 @@ pub async fn run_result(
     handle: String,
     json: bool,
 ) -> i32 {
-    let params = match encode_body(&TerminalResultParams { point, handle }) {
+    let params = match encode_body(&TerminalResultParams {
+        point,
+        handle,
+        network: None,
+    }) {
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
     };

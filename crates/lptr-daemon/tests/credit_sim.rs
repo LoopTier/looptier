@@ -1462,6 +1462,7 @@ impl ControllerFixture {
             cwd: None,
             session: None,
             run_async: false,
+            network: None,
         })
         .expect("the parameters must encode");
         lptr_ipc::write_msg(

@@ -1009,6 +1009,7 @@ async fn revoke_reply(daemon: Arc<Daemon>, point: DeviceId) -> lptr_ipc::ServerM
 async fn point_reply(daemon: Arc<Daemon>, command: &str, point: DeviceId) -> lptr_ipc::ServerMsg {
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: point.full(),
+        network: None,
     })
     .expect("the params must encode");
     lptr_daemon::router::route(&daemon, command, &params).await

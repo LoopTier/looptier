@@ -617,6 +617,7 @@ fn main() {
                     cols: commands::terminal::DEFAULT_COLS,
                     rows: commands::terminal::DEFAULT_ROWS,
                     attach: false,
+                    network: None,
                 })
                 .ok();
                 cmd_ipc_with_params(
@@ -632,7 +633,11 @@ fn main() {
                 )
             }
             TerminalAction::List { point, json } => {
-                let params = encode_body(&PointParams { point }).ok();
+                let params = encode_body(&PointParams {
+                    point,
+                    network: None,
+                })
+                .ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -654,7 +659,12 @@ fn main() {
                 session,
                 json,
             } => {
-                let params = encode_body(&TerminalSessionParams { point, session }).ok();
+                let params = encode_body(&TerminalSessionParams {
+                    point,
+                    session,
+                    network: None,
+                })
+                .ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -672,7 +682,12 @@ fn main() {
                 )
             }
             TerminalAction::Stop { point, session } => {
-                let params = encode_body(&TerminalSessionParams { point, session }).ok();
+                let params = encode_body(&TerminalSessionParams {
+                    point,
+                    session,
+                    network: None,
+                })
+                .ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -768,7 +783,11 @@ fn main() {
                 )
             }
             PointAction::Ping { point } => {
-                let params = encode_body(&PointParams { point }).ok();
+                let params = encode_body(&PointParams {
+                    point,
+                    network: None,
+                })
+                .ok();
                 // The exit code follows the count of the summary. The
                 // closure keeps it here, because the reply lives only
                 // inside that closure.
@@ -793,7 +812,11 @@ fn main() {
                 }
             }
             PointAction::Paths { point } => {
-                let params = encode_body(&PointParams { point }).ok();
+                let params = encode_body(&PointParams {
+                    point,
+                    network: None,
+                })
+                .ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -811,7 +834,11 @@ fn main() {
                 process::exit(lptr_ipc::EXIT_CODE_USAGE);
             }
             PointAction::Remove { point } => {
-                let params = encode_body(&PointParams { point }).ok();
+                let params = encode_body(&PointParams {
+                    point,
+                    network: None,
+                })
+                .ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -879,7 +906,11 @@ fn main() {
                 Ok(())
             }),
             GrantAction::Show { point, json } => {
-                let params = encode_body(&PointParams { point }).ok();
+                let params = encode_body(&PointParams {
+                    point,
+                    network: None,
+                })
+                .ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -900,7 +931,11 @@ fn main() {
                 cmd_grant_add(&cat, &data_dir, &point, network.as_deref())
             }
             GrantAction::Revoke { point } => {
-                let params = encode_body(&PointParams { point }).ok();
+                let params = encode_body(&PointParams {
+                    point,
+                    network: None,
+                })
+                .ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,

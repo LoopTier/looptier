@@ -370,6 +370,7 @@ impl Linked {
             cwd: args.cwd.map(str::to_string),
             session: None,
             run_async: false,
+            network: None,
         })
         .expect("the parameters must encode");
         let mut updates: Vec<Update> = Vec::new();

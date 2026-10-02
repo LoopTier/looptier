@@ -603,8 +603,11 @@ async fn revoke_ends_process_then_closes_session() {
     // The Target takes the grant of the Controller back.
     let peer = fixture.peer_id();
     let daemon = Arc::clone(&fixture.daemon);
-    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams { point: peer.full() })
-        .expect("the parameters must encode");
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer.full(),
+        network: None,
+    })
+    .expect("the parameters must encode");
     let revoke = tokio::spawn(async move {
         lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
     });
@@ -939,6 +942,7 @@ async fn a_revoked_first_contact_grant_refuses_the_handshake() {
 async fn revoke_the_grant(fixture: &ExecFixture) {
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: fixture.peer_id().full(),
+        network: None,
     })
     .expect("the parameters must encode");
     let reply = tokio::time::timeout(
@@ -1174,8 +1178,11 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
 
     let peer = fixture.peer_id();
     let daemon = Arc::clone(&fixture.daemon);
-    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams { point: peer.full() })
-        .expect("the parameters must encode");
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer.full(),
+        network: None,
+    })
+    .expect("the parameters must encode");
     let started = std::time::Instant::now();
     let revoke = tokio::spawn(async move {
         lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
@@ -1250,8 +1257,11 @@ async fn a_revoke_on_the_first_signal_holds_five_seconds() {
 
     let peer = fixture.peer_id();
     let daemon = Arc::clone(&fixture.daemon);
-    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams { point: peer.full() })
-        .expect("the parameters must encode");
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer.full(),
+        network: None,
+    })
+    .expect("the parameters must encode");
     let started = std::time::Instant::now();
     let revoke = tokio::spawn(async move {
         lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
@@ -1332,8 +1342,11 @@ async fn a_revoke_waits_for_a_slow_end_before_it_closes() {
 
     let peer = fixture.peer_id();
     let daemon = Arc::clone(&fixture.daemon);
-    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams { point: peer.full() })
-        .expect("the parameters must encode");
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer.full(),
+        network: None,
+    })
+    .expect("the parameters must encode");
     let started = std::time::Instant::now();
     let revoke = tokio::spawn(async move {
         lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await

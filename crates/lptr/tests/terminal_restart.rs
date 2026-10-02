@@ -108,6 +108,7 @@ async fn holder_death_is_reported() {
         cols: None,
         rows: None,
         control: false,
+        network: None,
     })
     .expect("the params must encode");
     send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)
@@ -253,6 +254,7 @@ async fn holder_death_under_a_paste_is_reported() {
         cols: None,
         rows: None,
         control: false,
+        network: None,
     })
     .expect("the params must encode");
     send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)

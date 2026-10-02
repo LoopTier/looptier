@@ -5621,24 +5621,63 @@ pub fn format_unix_time(unix: u64) -> String {
     if unix == 0 {
         return "never".to_string();
     }
-    let total_secs = unix;
-    let secs_in_day: u64 = 86400;
-    let mut days = total_secs / secs_in_day;
-    let day_secs = total_secs % secs_in_day;
-    let hours = day_secs / 3600;
-    let minutes = (day_secs % 3600) / 60;
+    let t = UtcFields::from_unix(unix);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        t.year, t.month, t.day, t.hour, t.minute
+    )
+}
 
-    days += 719_468;
-    let era = days / 146_097;
-    let doe = days - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02} {hours:02}:{minutes:02} UTC")
+/// Format a Unix timestamp as an RFC 3339 date-time in UTC.
+///
+/// The form is `YYYY-MM-DDTHH:MM:SSZ`. A zero timestamp gives the
+/// start of the Unix epoch.
+pub fn format_rfc3339_utc(unix: u64) -> String {
+    let t = UtcFields::from_unix(unix);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// The calendar fields of one Unix timestamp in UTC.
+struct UtcFields {
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+}
+
+impl UtcFields {
+    /// Split a Unix timestamp into its calendar fields.
+    ///
+    /// The method is the `civil_from_days` algorithm of Howard Hinnant.
+    fn from_unix(unix: u64) -> Self {
+        let secs_in_day: u64 = 86400;
+        let mut days = unix / secs_in_day;
+        let day_secs = unix % secs_in_day;
+
+        days += 719_468;
+        let era = days / 146_097;
+        let doe = days - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if month <= 2 { y + 1 } else { y };
+        Self {
+            year,
+            month,
+            day,
+            hour: day_secs / 3600,
+            minute: (day_secs % 3600) / 60,
+            second: day_secs % 60,
+        }
+    }
 }
 
 /// Whether this platform can control other devices.
@@ -6905,6 +6944,20 @@ mod tests {
             formatted.contains("2024") && formatted.contains("UTC"),
             "must contain year and UTC: {formatted}"
         );
+    }
+
+    /// The RFC 3339 form carries the date, the time, and the zone mark.
+    ///
+    /// 1 704 067 200 is 2024-01-01 00:00:00 UTC. 951 827 696 is
+    /// 2000-02-29 12:34:56 UTC, a leap day.
+    ///
+    /// Falsification: drop the second field from `UtcFields::from_unix`.
+    /// The second assertion then goes RED.
+    #[test]
+    fn format_rfc3339_utc_values() {
+        assert_eq!(format_rfc3339_utc(1_704_067_200), "2024-01-01T00:00:00Z");
+        assert_eq!(format_rfc3339_utc(951_827_696), "2000-02-29T12:34:56Z");
+        assert_eq!(format_unix_time(951_827_696), "2000-02-29 12:34 UTC");
     }
 
     /// Cache-only and neither: the online computation includes the

@@ -177,6 +177,7 @@ pub async fn run(
                 cols,
                 rows,
                 attach: true,
+                network: None,
             }),
         ),
         Target::Existing { session } => (
@@ -187,6 +188,7 @@ pub async fn run(
                 cols: Some(cols),
                 rows: Some(rows),
                 control: false,
+                network: None,
             }),
         ),
     };

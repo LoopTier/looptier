@@ -822,6 +822,7 @@ pub async fn run(cat: &Catalog, data_dir: &Path, point: String, session: String)
         cols: None,
         rows: None,
         control: true,
+        network: None,
     }) {
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),

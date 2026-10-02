@@ -678,6 +678,7 @@ fn handle_control_list(daemon: &Daemon) -> ServerMsg {
     let points = controlled
         .into_iter()
         .map(|point| ControlledPointInfo {
+            id: point.id.full(),
             short_id: point.id.short(),
             online: daemon.is_peer_online(&point.id),
             name: point.name,
@@ -2408,6 +2409,7 @@ mod tests {
     async fn route_point(daemon: &Arc<crate::Daemon>, cmd: &str, point: &str) -> ServerMsg {
         let params = encode_body(&PointParams {
             point: point.to_string(),
+            network: None,
         })
         .expect("the params must encode");
         route(daemon, cmd, &params).await
