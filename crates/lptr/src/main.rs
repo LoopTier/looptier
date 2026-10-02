@@ -1051,18 +1051,30 @@ fn main() {
                     network: None,
                 })
                 .ok();
+                // The reply names the removed Device ID. A Service of an
+                // earlier version sends no body, so no default goes.
+                let mut removed_id: Option<String> = None;
                 let removed = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_POINT_REMOVE,
                     params.as_deref().unwrap_or(&[]),
-                    |_body| {
+                    |body| {
+                        if !body.is_empty() {
+                            let result: lptr_ipc::PointRemoveResult = decode_body(body)?;
+                            removed_id = Some(result.id);
+                        }
                         commands::point_remove::print_point_removed(&cat);
                         Ok(())
                     },
                 );
-                if removed.is_ok() {
-                    commands::point_use::clear_after_remove(&cat, &point);
+                // The remove stands. A config that does not load or save
+                // still makes the command fail, so a script sees it.
+                if removed.is_ok()
+                    && let Some(id) = removed_id.as_deref()
+                    && !commands::point_use::clear_after_remove(&cat, id)
+                {
+                    process::exit(1);
                 }
                 removed
             }

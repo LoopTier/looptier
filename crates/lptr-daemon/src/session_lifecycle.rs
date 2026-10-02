@@ -1172,10 +1172,13 @@ impl Daemon {
     ///
     /// Trust removal finishes before this method waits for per-peer admission state.
     /// A later Session with another identifier remains active.
+    ///
+    /// The answer is the Device ID of the removed record, or nothing when
+    /// no record matches the prefix.
     pub(crate) async fn remove_peer_by_prefix(
         &self,
         prefix: &str,
-    ) -> Result<bool, PeerRemovalError> {
+    ) -> Result<Option<DeviceId>, PeerRemovalError> {
         let captured = {
             // A test can stop the removal at the end of this scope. The
             // guard drops after both lock guards below.
@@ -1191,12 +1194,12 @@ impl Daemon {
                 .map_err(|_| PeerRemovalError::LockPoisoned)?;
             let known: Vec<DeviceId> = trust.peers().map(|peer| peer.device_id.clone()).collect();
             let Ok(index) = DeviceId::resolve_prefix(prefix, &known) else {
-                return Ok(false);
+                return Ok(None);
             };
             let connections = self.capture_connections(&known[index])?;
             let captured = self.capture_session(&known[index])?;
             if trust.remove(&captured.peer)?.is_none() {
-                return Ok(false);
+                return Ok(None);
             }
             // The record is gone, and the trust lock still stands. Every
             // terminal flow of the peer closes now. Its terminal sessions
@@ -1206,8 +1209,9 @@ impl Daemon {
             captured
         };
 
+        let removed = captured.peer.clone();
         self.retire_captured(captured).await?;
-        Ok(true)
+        Ok(Some(removed))
     }
 
     /// Revoke the grant of one peer and close every Session with it.

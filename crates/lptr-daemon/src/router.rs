@@ -1117,6 +1117,9 @@ fn count_value(count: usize) -> u64 {
 }
 
 /// Handle the `point_remove` command.
+///
+/// The reply names the full Device ID of the removed record. The client
+/// compares that ID with its default Point.
 async fn handle_point_remove(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let pp: PointParams = match decode_params(params) {
         Ok(v) => v,
@@ -1128,8 +1131,11 @@ async fn handle_point_remove(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 
     match daemon.remove_peer_by_prefix(&pp.point).await {
-        Ok(true) => ServerMsg::ok_empty(),
-        Ok(false) => ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link")),
+        Ok(Some(removed)) => match encode_result(&PointRemoveResult { id: removed.full() }) {
+            Ok(body) => ServerMsg::ok_result(body),
+            Err(e) => internal_error(&e),
+        },
+        Ok(None) => ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link")),
         Err(crate::session_lifecycle::PeerRemovalError::Trust(error)) => {
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), error.to_string());

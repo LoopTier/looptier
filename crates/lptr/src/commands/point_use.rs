@@ -40,34 +40,34 @@ pub fn run(cat: &Catalog, data_dir: &Path, point: Option<String>, clear: bool, j
 
 /// Remove the default Point after `point remove` of that Point.
 ///
-/// `prefix` is the argument of the remove. The Service resolved it to
-/// exactly one record, and that record is gone now. A stored default
-/// that the prefix matches is that record, so the call removes it and
-/// prints one line. A config that does not load prints its error line,
-/// and the remove still counts as done.
-pub fn clear_after_remove(cat: &Catalog, prefix: &str) {
+/// `removed` is the full Device ID that the Service reports for the
+/// removed record. A stored default with that ID goes, and the call
+/// prints one line. The answer is false when the config does not load
+/// or does not save. The call then prints the error line.
+pub fn clear_after_remove(cat: &Catalog, removed: &str) -> bool {
     let loaded = defaults::config_dir().and_then(|dir| CliConfig::load(&dir));
     let mut config = match loaded {
         Ok(config) => config,
         Err(error) => {
             error.report(cat);
-            return;
+            return false;
         }
     };
-    let matches = config.default_point().is_some_and(|point| {
-        point
-            .id
-            .to_ascii_lowercase()
-            .starts_with(&prefix.to_ascii_lowercase())
-    });
+    let matches = config
+        .default_point()
+        .is_some_and(|point| point.id.eq_ignore_ascii_case(removed));
     if !matches {
-        return;
+        return true;
     }
     config.clear_default_point();
     match config.save() {
-        Ok(()) => print_line(cat.get("msg-default-point-removed")),
+        Ok(()) => {
+            print_line(cat.get("msg-default-point-removed"));
+            true
+        }
         Err(error) => {
             error.report(cat);
+            false
         }
     }
 }

@@ -1188,6 +1188,16 @@ pub struct ControlListResult {
     pub points: Vec<ControlledPointInfo>,
 }
 
+/// The result of the `point_remove` command.
+///
+/// A Service of an earlier version answers with no body. The client
+/// then knows no removed Device ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointRemoveResult {
+    /// The full Device ID of the removed record.
+    pub id: String,
+}
+
 /// One Point that this Point controls.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlledPointInfo {

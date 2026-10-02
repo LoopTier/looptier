@@ -6503,7 +6503,7 @@ mod tests {
             .remove_peer_by_prefix(&fixture.peer.full())
             .await;
         assert!(
-            matches!(removed, Ok(true)),
+            matches!(removed, Ok(Some(ref id)) if *id == fixture.peer),
             "the record must go: {removed:?}"
         );
         fixture.hold.release.notify_one();
@@ -6619,7 +6619,7 @@ mod tests {
             .remove_peer_by_prefix(&fixture.peer.full())
             .await;
         assert!(
-            matches!(removed, Ok(true)),
+            matches!(removed, Ok(Some(ref id)) if *id == fixture.peer),
             "the record must go: {removed:?}"
         );
         fixture.hold.release.notify_one();
