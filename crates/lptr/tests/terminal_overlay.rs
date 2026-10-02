@@ -835,3 +835,341 @@ async fn lost_session_keeps_session() {
         "the same session with the same shell"
     );
 }
+
+// -- The network flag with Local and EasyTier ------------------------------
+
+/// One Controller inside the test process and one Target process.
+///
+/// The Controller finds the Target on the loopback address, so the
+/// Local network gives a path. Both ends also join one EasyTier
+/// network, and the Controller holds a route hint of the Target on it.
+/// The fields drop in their order: the Target goes before its holder
+/// and its data directory.
+#[cfg(feature = "net-easytier")]
+struct TwoPaths {
+    /// The Service of the Target.
+    _target_service: common::ServiceProcess,
+    /// The guard of the holder of the Target.
+    _holder: HolderGuard,
+    /// The data directory of the Target.
+    _target_dir: tempfile::TempDir,
+    /// The Controller, inside the test process.
+    controller: common::services::Service,
+    /// The short Device ID of the Target.
+    target: String,
+    /// The Device of the Target.
+    target_id: lptr_identity::DeviceId,
+    /// The profile ID of the EasyTier profile of the Controller.
+    profile: String,
+}
+
+#[cfg(feature = "net-easytier")]
+impl TwoPaths {
+    /// Start both ends, join the overlay, and record the route hint.
+    async fn start() -> Self {
+        use common::seeded::{Markers, write_trust_named};
+        let mut controller = common::services::Service::start();
+        controller.serve_ipc();
+        let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let holder = HolderGuard {
+            data_dir: target_dir.path().to_path_buf(),
+        };
+        common::write_identity(target_dir.path());
+        write_trust_named(
+            target_dir.path(),
+            &[(
+                controller.dir(),
+                Markers {
+                    grant: Some(1_789_000_000),
+                    link: None,
+                },
+                "desk",
+            )],
+        );
+        let target_service = isolated_service(target_dir.path());
+        controller.seed_peer_process(target_dir.path(), "target", target_service.port);
+
+        add_easytier_profile(controller.dir(), "et-a", SEED_ADDR, None);
+        assert!(
+            poll_seconds(15, || std::net::TcpStream::connect((
+                "127.0.0.1",
+                SEED_PORT
+            ))
+            .is_ok()),
+            "the seed profile must open a listener on port {SEED_PORT}"
+        );
+        let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+        add_easytier_profile(target_dir.path(), "et-b", JOIN_ADDR, Some(&peer_url));
+        for (dir, name, address) in [
+            (controller.dir(), "et-a", JOIN_ADDR),
+            (target_dir.path(), "et-b", SEED_ADDR),
+        ] {
+            assert!(
+                poll_seconds(30, || network_text(dir, &["network", "show", name])
+                    .contains("joined")),
+                "the profile {name} must reach the joined state"
+            );
+            assert!(
+                poll_seconds(30, || network_text(dir, &["network", "peers", name])
+                    .contains(address)),
+                "the peer list of {name} must hold {address}"
+            );
+        }
+
+        let target_id =
+            lptr_identity::DeviceId::parse(&common::link::self_device_id(target_dir.path()))
+                .expect("the Device ID must parse");
+        let profile = common::profile_id_of(controller.dir(), "easytier");
+        let mut hints = lptr_daemon::network::hints::HintStore::load(controller.dir());
+        hints.put(
+            &target_id.full(),
+            &profile,
+            JOIN_ADDR,
+            lptr_transport::DEFAULT_PORT,
+            1000,
+            1000,
+        );
+        hints.save().expect("the route hint must be saved");
+        Self {
+            _target_service: target_service,
+            _holder: holder,
+            _target_dir: target_dir,
+            controller,
+            target: target_id.short(),
+            target_id,
+            profile,
+        }
+    }
+
+    /// Run one command of the Controller and collect its output.
+    async fn run(&self, arguments: &[&str]) -> common::services::Output {
+        let mut command = common::services::Fixture::command(self.controller.dir(), "C");
+        command.args(arguments);
+        common::services::wait_for_output(common::services::Guard::new(
+            command.spawn().expect("the lptr binary must start"),
+        ))
+        .await
+    }
+
+    /// The live Session of the Controller with the Target.
+    fn session(&self) -> Option<(lptr_secure::session::SessionId, Option<String>)> {
+        self.controller
+            .daemon()
+            .sessions()
+            .lock()
+            .expect("the session table lock")
+            .get(&self.target_id)
+            .map(|session| {
+                (
+                    session.id(),
+                    session.connected_profile().map(str::to_string),
+                )
+            })
+    }
+
+    /// The rows of `point paths --json`: the network and the active mark.
+    async fn paths(&self) -> Vec<(String, bool)> {
+        let listed = self.run(&["point", "paths", &self.target, "--json"]).await;
+        assert_eq!(listed.code, 0, "the path list: {}", listed.stderr);
+        let json: serde_json::Value =
+            serde_json::from_slice(&listed.stdout).expect("the path list must be JSON");
+        json["paths"]
+            .as_array()
+            .expect("the path list holds rows")
+            .iter()
+            .map(|row| {
+                (
+                    row["network"].as_str().unwrap_or_default().to_string(),
+                    row["active"].as_bool().expect("each row holds active"),
+                )
+            })
+            .collect()
+    }
+}
+
+/// The log line of a dial of the Service.
+#[cfg(feature = "net-easytier")]
+const DIALED: &str = "session dialed";
+
+/// The log line of a closed unused Session.
+#[cfg(feature = "net-easytier")]
+const REPLACED: &str = "closed a session with no open stream";
+
+/// `--network` opens the Session over the named overlay with Local up.
+///
+/// No Session exists. `terminal list --network et-a` dials over the
+/// overlay, and the log of the Controller names `et-a`. The path list
+/// then marks the overlay row active, in the table and in the JSON.
+///
+/// Falsification: let `dial_session_on` ignore the network (pass `None`
+/// to `filter_candidates`). The walk then takes Local first, and the
+/// log and the active row assertions go RED.
+#[cfg(feature = "net-easytier")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_flag_picks_the_overlay() {
+    let log = common::log_sink::LogSink::install();
+    let ends = TwoPaths::start().await;
+    assert_eq!(ends.session(), None, "no Session before the command");
+
+    let listed = ends
+        .run(&["terminal", "list", &ends.target, "--network", "et-a"])
+        .await;
+    assert_eq!(
+        listed.code, 0,
+        "the list over the overlay: {}",
+        listed.stderr
+    );
+    let dials = log.lines_with(DIALED);
+    assert_eq!(dials.len(), 1, "one dial: {dials:?}");
+    assert!(
+        dials[0].contains("network=et-a"),
+        "the log names the overlay: {dials:?}"
+    );
+    assert_eq!(
+        ends.session().and_then(|(_, profile)| profile),
+        Some(ends.profile.clone()),
+        "the Session runs over the overlay"
+    );
+
+    let table = ends.run(&["point", "paths", &ends.target]).await;
+    assert_eq!(table.code, 0, "the path table: {}", table.stderr);
+    let text = table.stdout_text();
+    let overlay = text
+        .lines()
+        .find(|line| line.contains(&ends.profile))
+        .unwrap_or_else(|| panic!("the overlay row: {text}"));
+    assert!(
+        overlay.starts_with('*') && overlay.trim_end().ends_with("yes"),
+        "the overlay row is active: [{overlay}]"
+    );
+    let local = text
+        .lines()
+        .find(|line| {
+            line.trim_start_matches('*')
+                .trim_start()
+                .starts_with("local")
+        })
+        .unwrap_or_else(|| panic!("the local row: {text}"));
+    assert!(
+        local.trim_end().ends_with("no"),
+        "the local row is not active: [{local}]"
+    );
+}
+
+/// An open stream over Local stops a switch to the overlay.
+///
+/// An attach over Local holds the Session. `terminal list --network
+/// et-a` exits 1 and names `local`. The attach still answers, and the
+/// path list still marks Local active.
+///
+/// Falsification: let `LiveSessionChoice::decide` ignore the stream
+/// count. The list then replaces the Session, and the exit assertion
+/// goes RED.
+#[cfg(feature = "net-easytier")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_stream_blocks_the_switch() {
+    let ends = TwoPaths::start().await;
+    let mut shell = PtyClient::spawn(
+        ends.controller.dir(),
+        &[
+            "terminal",
+            "new",
+            &ends.target,
+            "--name",
+            "held",
+            "--shell",
+            "/bin/sh",
+        ],
+        &[],
+        80,
+        24,
+    );
+    wait_marker(&mut shell, "ready", OVERLAY_BOUND);
+    let (first, profile) = ends.session().expect("the attach holds a Session");
+    assert_eq!(profile, None, "the attach runs over Local");
+
+    let refused = ends
+        .run(&["terminal", "list", &ends.target, "--network", "et-a"])
+        .await;
+    assert_eq!(refused.code, 1, "the switch is refused: {}", refused.stderr);
+    assert!(
+        refused
+            .stderr
+            .contains("runs over the network local and has an open stream"),
+        "the message names local: {}",
+        refused.stderr
+    );
+    wait_marker(&mut shell, "after", PTY_BOUND);
+    assert_eq!(
+        ends.session().map(|(id, _)| id),
+        Some(first),
+        "the Session stays"
+    );
+    let rows = ends.paths().await;
+    let active: Vec<&(String, bool)> = rows.iter().filter(|(_, active)| *active).collect();
+    assert_eq!(
+        active,
+        vec![&("local".to_string(), true)],
+        "Local stays the active path: {rows:?}"
+    );
+
+    shell.type_bytes(DETACH);
+    assert_eq!(
+        shell.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+        Some(0),
+        "the detach exits with 0"
+    );
+    let stopped = ends.run(&["terminal", "stop", &ends.target, "held"]).await;
+    assert_eq!(stopped.code, 0, "the stop: {}", stopped.stderr);
+}
+
+/// An unused Session over Local is replaced by one over the overlay.
+///
+/// A ping opens a Session over Local and leaves no stream. `terminal
+/// list --network et-a` closes that Session and dials the overlay. The
+/// log names the close. Exactly one path row is active, and it is the
+/// overlay row.
+///
+/// Falsification: let `keep_or_close` answer the old Session for
+/// `Replace`. The list then runs over Local, and the identifier and
+/// active row assertions go RED.
+#[cfg(feature = "net-easytier")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unused_session_is_replaced() {
+    let log = common::log_sink::LogSink::install();
+    let ends = TwoPaths::start().await;
+    let pinged = ends.run(&["point", "ping", &ends.target]).await;
+    assert_eq!(pinged.code, 0, "the ping over Local: {}", pinged.stderr);
+    let (first, profile) = ends.session().expect("the ping leaves a Session");
+    assert_eq!(profile, None, "the ping runs over Local");
+
+    let listed = ends
+        .run(&["terminal", "list", &ends.target, "--network", "et-a"])
+        .await;
+    assert_eq!(
+        listed.code, 0,
+        "the list over the overlay: {}",
+        listed.stderr
+    );
+    let (second, profile) = ends.session().expect("the list leaves a Session");
+    assert_ne!(second, first, "the old Session closed");
+    assert_eq!(
+        profile,
+        Some(ends.profile.clone()),
+        "the new Session runs over the overlay"
+    );
+    let closed = log.lines_with(REPLACED);
+    assert_eq!(closed.len(), 1, "one close: {closed:?}");
+    assert!(
+        closed[0].contains("network=local") && closed[0].contains("wanted=et-a"),
+        "the log names both networks: {closed:?}"
+    );
+
+    let rows = ends.paths().await;
+    let active: Vec<&(String, bool)> = rows.iter().filter(|(_, active)| *active).collect();
+    assert_eq!(
+        active,
+        vec![&(ends.profile.clone(), true)],
+        "exactly the overlay row is active: {rows:?}"
+    );
+}

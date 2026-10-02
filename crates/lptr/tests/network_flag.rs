@@ -8,11 +8,10 @@
 
 mod common;
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use common::default_point::{config_text, run_in};
+use common::log_sink::LogSink;
 use common::pty::{PTY_BOUND, PtyClient};
 use common::services::Fixture;
 use lptr_daemon::network::NetworkType;
@@ -69,52 +68,6 @@ fn session_of(fixture: &Fixture) -> Option<SessionId> {
         .expect("the session table lock")
         .get(&target)
         .map(|session| session.id())
-}
-
-/// A writer that appends every log byte to a shared buffer.
-#[derive(Clone)]
-struct LogSink(Arc<Mutex<Vec<u8>>>);
-
-impl LogSink {
-    /// Capture the log of every thread of this test process.
-    ///
-    /// The runner gives each test its own process, so the global
-    /// subscriber reaches this case alone.
-    fn install() -> Self {
-        use tracing_subscriber::util::SubscriberInitExt;
-        let sink = Self(Arc::new(Mutex::new(Vec::new())));
-        let writer = sink.clone();
-        tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish()
-            .try_init()
-            .expect("the log capture must install");
-        sink
-    }
-
-    /// The lines of the captured log that hold a text.
-    fn lines_with(&self, text: &str) -> Vec<String> {
-        let bytes = self.0.lock().unwrap_or_else(|held| held.into_inner());
-        String::from_utf8_lossy(&bytes)
-            .lines()
-            .filter(|line| line.contains(text))
-            .map(str::to_string)
-            .collect()
-    }
-}
-
-impl Write for LogSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut out = self.0.lock().unwrap_or_else(|held| held.into_inner());
-        out.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 /// A named network with no path fails within the walk budget.
