@@ -123,6 +123,34 @@ async fn no_path_on_network() {
     );
 }
 
+/// `point ping` dials over the named network only.
+///
+/// The Target is reachable over Local. `point ping --network et-down`
+/// exits 1 and names `et-down`, and no Session opens.
+///
+/// Falsification: let `handle_ping` pass no network to `get_or_dial`.
+/// The ping then reaches the Target over Local, and the exit assertion
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ping_takes_the_named_network() {
+    let fixture = Fixture::start(1).await;
+    add_down_profile(&fixture);
+    let prefix = fixture.target_prefix();
+
+    let pinged = fixture
+        .controller_run(0, &["point", "ping", &prefix, "--network", DOWN])
+        .await;
+    assert_eq!(pinged.code, 1, "no path: {}", pinged.stderr);
+    assert!(
+        pinged
+            .stderr
+            .contains("no path to the Point on the network et-down"),
+        "the message names the network: {}",
+        pinged.stderr
+    );
+    assert_eq!(session_of(&fixture), None, "no Session at the Controller");
+}
+
 /// An unknown network name lists the known networks.
 ///
 /// Falsification: let `resolve_network` map an unknown name to the
@@ -198,11 +226,12 @@ async fn local_commands_refuse_the_flag() {
 ///
 /// The default Point is stored. `point ping --network local` reaches it
 /// over Local while `LPTR_NETWORK` names an unknown network. The config
-/// file stays byte for byte, and it holds no `default_network` key.
+/// file stays byte for byte, and it holds no `default_network` key. A
+/// second ping with no flag and the same variable reaches the Point too.
 ///
-/// Falsification: let the Service read `LPTR_NETWORK` as the network of
-/// the dial. The ping then fails with an unknown network, and the exit
-/// assertion goes RED.
+/// Falsification: let the CLI read `LPTR_NETWORK` as the default of the
+/// flag of `point ping`. The second ping then names an unknown network,
+/// and its exit assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_no_config() {
     let fixture = Fixture::start(1).await;
@@ -231,6 +260,25 @@ async fn writes_no_config() {
     assert_eq!(before, after, "the config stays byte for byte");
     let text = config_text(&config).unwrap_or_default();
     assert!(!text.contains("default_network"), "no network key: {text}");
+
+    // With no flag the variable must not act as a default network.
+    let unflagged = run_in(
+        data_dir,
+        &config,
+        &[("LPTR_NETWORK", "nosuch")],
+        &["point", "ping"],
+    )
+    .await;
+    assert_eq!(
+        unflagged.code, 0,
+        "the ping with no flag: {}",
+        unflagged.stderr
+    );
+    assert!(
+        unflagged.stdout_text().contains("4 received"),
+        "the ping with no flag reaches the default Point: {}",
+        unflagged.stdout_text()
+    );
 }
 
 /// The named network of the live Session reuses that Session.
