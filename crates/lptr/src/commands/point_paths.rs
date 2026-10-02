@@ -42,7 +42,8 @@ pub fn print_paths_json(result: &PathsResult) {
 
 /// Format the paths table as a displayable string.
 ///
-/// Each path produces one row. The active path is marked with `*`.
+/// Each path produces one row. The active path is marked with `*`, and
+/// its ACTIVE cell reads yes. Every other row reads no.
 ///
 /// The network cell and the address cell hold the visible form of
 /// their value, on one line. Every column keeps the columns of its
@@ -59,6 +60,7 @@ pub fn format_paths(cat: &Catalog, result: &PathsResult) -> String {
     let h_addr = cat.header_address();
     let h_port = cat.header_port();
     let h_lat = cat.header_latency();
+    let h_active = cat.header_active();
 
     let mut w_net = width_of(&h_net);
     let mut w_addr = width_of(&h_addr);
@@ -80,24 +82,25 @@ pub fn format_paths(cat: &Catalog, result: &PathsResult) -> String {
         w_addr = w_addr.max(width_of(&address));
         w_port = w_port.max(width_of(&port));
         w_lat = w_lat.max(width_of(&latency));
-        cells.push((network, address, port, latency));
+        cells.push((network, address, port, latency, cat.format_bool(p.active)));
     }
 
     let gap = " ".repeat(COLUMN_GAP);
     let _ = writeln!(
         buf,
-        "  {}{gap}{}{gap}{}{gap}{}",
+        "  {}{gap}{}{gap}{}{gap}{}{gap}{}",
         pad_to(&h_net, w_net),
         pad_to(&h_addr, w_addr),
         pad_to(&h_port, w_port),
         pad_to(&h_lat, w_lat),
+        h_active,
     );
 
-    for (p, (network, address, port, latency)) in result.paths.iter().zip(&cells) {
+    for (p, (network, address, port, latency, active)) in result.paths.iter().zip(&cells) {
         let marker = if p.active { "*" } else { " " };
         let _ = writeln!(
             buf,
-            "{marker} {}{gap}{}{gap}{}{gap}{}",
+            "{marker} {}{gap}{}{gap}{}{gap}{}{gap}{active}",
             pad_to(network, w_net),
             pad_to(address, w_addr),
             pad_to(port, w_port),
@@ -106,4 +109,41 @@ pub fn format_paths(cat: &Catalog, result: &PathsResult) -> String {
     }
 
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lptr_ipc::PathInfo;
+
+    /// One row of the paths table.
+    fn row(network: &str, active: bool) -> PathInfo {
+        PathInfo {
+            network: network.to_string(),
+            address: "127.0.0.1".to_string(),
+            port: 47100,
+            latency_us: None,
+            active,
+        }
+    }
+
+    /// The ACTIVE column reads yes on the active path and no elsewhere.
+    ///
+    /// Falsification: print `p.active` as `no` on every row. The yes
+    /// assertion then goes RED.
+    #[test]
+    fn active_column_marks_the_active_path() {
+        let cat = Catalog::load(&["en".parse().expect("a valid language tag")]);
+        let result = PathsResult {
+            paths: vec![row("local", false), row("et-1", true)],
+        };
+        let text = format_paths(&cat, &result);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "the header and two rows: {text}");
+        assert!(lines[0].trim_end().ends_with("ACTIVE"), "{text}");
+        assert!(lines[1].trim_end().ends_with("no"), "{text}");
+        assert!(lines[1].starts_with("  local"), "{text}");
+        assert!(lines[2].trim_end().ends_with("yes"), "{text}");
+        assert!(lines[2].starts_with("* et-1"), "{text}");
+    }
 }

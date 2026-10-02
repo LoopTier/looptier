@@ -52,6 +52,7 @@ msg-ping-no-answer = the peer did not answer
 # -- Paths output --
 header-network = NETWORK
 header-latency = LATENCY
+header-active = ACTIVE
 msg-no-paths = no paths
 
 # -- IPC errors --

@@ -528,6 +528,10 @@ impl Catalog {
     pub fn header_latency(&self) -> String {
         self.get("header-latency")
     }
+    /// Column header for the active mark of `point paths`.
+    pub fn header_active(&self) -> String {
+        self.get("header-active")
+    }
     /// Message when `point paths` finds no paths.
     pub fn msg_no_paths(&self) -> String {
         self.get("msg-no-paths")
@@ -985,6 +989,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-point-ambiguous",
     "error-no-path-on-network",
     "error-session-on-other-network",
+    "header-active",
 ];
 
 /// Collect the message keys of one Fluent catalog.
