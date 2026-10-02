@@ -962,36 +962,6 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
     "zh-Hans", "zh-Hant",
 ];
 
-/// The English keys that wait for their translation.
-///
-/// The keys of the default Point and of the network choice exist in
-/// English first. The other locales receive them in one later step.
-/// A key of this list may miss in a locale other than English, and
-/// every other key may not. The translation step empties the list.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
-    "error-no-config-dir",
-    "error-config-read",
-    "error-config-syntax",
-    "error-config-write",
-    "error-no-default-point",
-    "msg-point-from-config",
-    "msg-point-from-env",
-    "error-point-source-env",
-    "error-point-source-config",
-    "msg-default-point-set",
-    "msg-default-point-show",
-    "msg-default-point-show-env",
-    "msg-default-point-none",
-    "msg-default-point-cleared",
-    "msg-default-point-none-set",
-    "msg-default-point-removed",
-    "error-point-unknown",
-    "error-point-ambiguous",
-    "error-no-path-on-network",
-    "error-session-on-other-network",
-    "header-active",
-];
-
 /// Collect the message keys of one Fluent catalog.
 ///
 /// A Fluent message key starts at column zero. A single-line message
@@ -1600,8 +1570,7 @@ mod tests {
     /// A locale of [`TRANSLATED_LOCALES`] must hold the full English key
     /// set. Every other locale may miss a key: the loader then falls back
     /// to English. No locale may hold a key that English does not hold.
-    /// A stale key after a rename fails here. A key of
-    /// [`PENDING_TRANSLATION_KEYS`] may still miss in a translated locale.
+    /// A stale key after a rename fails here.
     #[test]
     fn all_locales_have_identical_key_set() {
         let langs = discover_languages();
@@ -1632,10 +1601,7 @@ mod tests {
             assert!(extra.is_empty(), "{lang}: extra keys: {extra:?}");
 
             if TRANSLATED_LOCALES.contains(&lang.as_str()) {
-                let missing: Vec<_> = en_keys
-                    .difference(&keys)
-                    .filter(|key| !PENDING_TRANSLATION_KEYS.contains(&key.as_str()))
-                    .collect();
+                let missing: Vec<_> = en_keys.difference(&keys).collect();
                 assert!(missing.is_empty(), "{lang}: missing keys: {missing:?}");
             }
         }
