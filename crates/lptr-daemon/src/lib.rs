@@ -16,7 +16,9 @@ pub use process::{
     HolderEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow, ProcessState,
     ProcessStopError, TerminalService,
 };
-pub use session_lifecycle::{AdmissionError, SessionRequest};
+pub use session_lifecycle::{
+    AdmissionError, LiveSessionChoice, PathNetwork, SessionPath, SessionRequest,
+};
 
 use lptr_identity::keystore::{
     DeviceIdentity, FileKeyStore, HostnameProvider, KeyStore, KeyStoreError, SystemHostname,
@@ -5203,6 +5205,20 @@ pub enum DialError {
     WalkTimeout(u64),
     /// A lock was poisoned.
     LockPoisoned,
+    /// The named network gave no path to the peer.
+    ///
+    /// No candidate of that network exists, or each one failed.
+    NoPathOnNetwork {
+        /// The name of the network of the command.
+        network: String,
+        /// The names of the other networks that have a candidate.
+        available: Vec<String>,
+    },
+    /// The live Session runs over another network and carries a stream.
+    SessionOnOtherNetwork {
+        /// The name of the network of the live Session.
+        network: String,
+    },
 }
 
 impl std::fmt::Display for DialError {
@@ -5223,6 +5239,14 @@ impl std::fmt::Display for DialError {
                 write!(f, "no candidate answered within {secs} seconds")
             }
             Self::LockPoisoned => write!(f, "lock poisoned"),
+            Self::NoPathOnNetwork { network, available } => write!(
+                f,
+                "no path on the network {network}; networks with a path: {}",
+                available.join(", ")
+            ),
+            Self::SessionOnOtherNetwork { network } => {
+                write!(f, "the session runs over the network {network}")
+            }
         }
     }
 }
@@ -5339,6 +5363,78 @@ pub async fn dial_session_by_id(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
 ) -> Result<SessionRequest, DialError> {
+    dial_session_on(daemon, peer_id, None).await
+}
+
+/// One dial candidate of a peer.
+enum Candidate {
+    /// An address of the Local network.
+    Local(std::net::IpAddr, u16),
+    /// A route hint: the profile ID, the address, and the port.
+    Overlay(String, String, u16),
+}
+
+impl Candidate {
+    /// The network of the candidate.
+    fn network(&self) -> PathNetwork {
+        match self {
+            Self::Local(..) => PathNetwork::Local,
+            Self::Overlay(profile, ..) => PathNetwork::Profile(profile.clone()),
+        }
+    }
+}
+
+/// Keep the candidates of one network, and name the other networks.
+///
+/// With no network every candidate stays. The second value lists the
+/// networks of the dropped candidates once each, in the walk order.
+fn filter_candidates(
+    candidates: Vec<Candidate>,
+    wanted: Option<&PathNetwork>,
+) -> (Vec<Candidate>, Vec<PathNetwork>) {
+    let Some(wanted) = wanted else {
+        return (candidates, Vec::new());
+    };
+    let mut others: Vec<PathNetwork> = Vec::new();
+    let mut kept = Vec::new();
+    for candidate in candidates {
+        let network = candidate.network();
+        if network == *wanted {
+            kept.push(candidate);
+        } else if !others.contains(&network) {
+            others.push(network);
+        }
+    }
+    (kept, others)
+}
+
+impl Daemon {
+    /// The name of a network for the user: `local` or the profile name.
+    ///
+    /// A profile that left the registry keeps its ID as the name.
+    pub fn network_name(&self, network: &PathNetwork) -> String {
+        match network {
+            PathNetwork::Local => "local".to_string(),
+            PathNetwork::Profile(id) => self
+                .network_registry()
+                .lock()
+                .ok()
+                .and_then(|reg| reg.file_profile(id).map(|fp| fp.display_name.clone()))
+                .unwrap_or_else(|| id.clone()),
+        }
+    }
+}
+
+/// Dial a linked peer, over one network when the caller names it.
+///
+/// With a network, the walk tries the candidates of that network only.
+/// No candidate, a failure of each, or the end of the walk budget gives
+/// [`DialError::NoPathOnNetwork`]. No other network takes over.
+pub async fn dial_session_on(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
+) -> Result<SessionRequest, DialError> {
     // The peer must be linked. The TLS policy pins its key.
     {
         let ts = daemon
@@ -5352,12 +5448,6 @@ pub async fn dial_session_by_id(
 
     // Build an ordered candidate list (transport order: Local first,
     // then overlay paths ordered by most recent hint).
-
-    enum Candidate {
-        Local(std::net::IpAddr, u16),
-        Overlay(String, String, u16), // profile_id, address, port
-    }
-
     let mut candidates: Vec<Candidate> = Vec::new();
 
     // Local candidates from the discovery cache.
@@ -5380,6 +5470,17 @@ pub async fn dial_session_by_id(
                 hint.port,
             ));
         }
+    }
+
+    let (candidates, others) = filter_candidates(candidates, network);
+    let no_path = |network: &PathNetwork| DialError::NoPathOnNetwork {
+        network: daemon.network_name(network),
+        available: others.iter().map(|n| daemon.network_name(n)).collect(),
+    };
+    if let Some(wanted) = network
+        && candidates.is_empty()
+    {
+        return Err(no_path(wanted));
     }
 
     // Try each candidate in order until one connects. The whole walk
@@ -5434,10 +5535,20 @@ pub async fn dial_session_by_id(
     let (stream, connected_profile, connected_addr) = match tokio::time::timeout(budget, walk).await
     {
         Ok(v) => v,
-        Err(_) => return Err(DialError::WalkTimeout(budget.as_secs())),
+        Err(_) => {
+            return Err(match network {
+                Some(wanted) => no_path(wanted),
+                None => DialError::WalkTimeout(budget.as_secs()),
+            });
+        }
     };
 
-    let stream = stream.ok_or(DialError::NoAddress)?;
+    let Some(stream) = stream else {
+        return Err(match network {
+            Some(wanted) => no_path(wanted),
+            None => DialError::NoAddress,
+        });
+    };
 
     // Run the TLS handshake as the dialer. The policy pins the target key.
     let config = daemon
@@ -5472,10 +5583,18 @@ pub async fn dial_session_by_id(
         tracing::warn!("overlay hint save: {error}");
     }
 
-    daemon
+    let admitted = daemon
         .admit_session(stream, outcome, session)
         .await
-        .map_err(admission_error_to_dial)
+        .map_err(admission_error_to_dial)?;
+    // The log names the network of the new Session and no address.
+    let path = PathNetwork::from_profile(connected_profile.as_deref());
+    tracing::info!(
+        peer = %peer_id.short(),
+        network = %daemon.network_name(&path),
+        "session dialed"
+    );
+    Ok(admitted)
 }
 
 /// Keep admission failures within the existing dial and IPC error categories.
@@ -7085,5 +7204,51 @@ mod tests {
         assert_eq!(counts.control, 1, "the record counts one control link");
         assert_eq!(counts.grant, 1, "the record counts one grant");
         assert_eq!(counts.online, 1, "the record counts one online Point");
+    }
+
+    /// The candidate filter keeps one network and names the others.
+    ///
+    /// Without a network every candidate stays in the walk order. With
+    /// a network only its candidates stay. The other networks appear
+    /// once each, in the walk order.
+    ///
+    /// Falsification: let `filter_candidates` keep every candidate. The
+    /// filtered rows then hold the Local candidate.
+    #[test]
+    fn candidate_filter_keeps_one_network() {
+        let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let walk = || {
+            vec![
+                Candidate::Local(local, 47100),
+                Candidate::Local(local, 47101),
+                Candidate::Overlay("ts-1".into(), "100.64.0.2".into(), 47100),
+                Candidate::Overlay("et-1".into(), "198.51.100.2".into(), 47100),
+            ]
+        };
+        let tailnet = PathNetwork::Profile("ts-1".to_string());
+        let networks = |kept: &[Candidate]| kept.iter().map(Candidate::network).collect::<Vec<_>>();
+
+        let (kept, others) = filter_candidates(walk(), None);
+        assert_eq!(kept.len(), 4, "no network keeps every candidate");
+        assert!(others.is_empty(), "no network names no other network");
+
+        let (kept, others) = filter_candidates(walk(), Some(&tailnet));
+        assert_eq!(networks(&kept), vec![tailnet.clone()]);
+        assert_eq!(
+            others,
+            vec![PathNetwork::Local, PathNetwork::Profile("et-1".to_string())]
+        );
+
+        let (kept, others) = filter_candidates(walk(), Some(&PathNetwork::Local));
+        assert_eq!(
+            networks(&kept),
+            vec![PathNetwork::Local, PathNetwork::Local]
+        );
+        assert_eq!(others.len(), 2, "both profiles are other networks");
+
+        let absent = PathNetwork::Profile("nosuch".to_string());
+        let (kept, others) = filter_candidates(walk(), Some(&absent));
+        assert!(kept.is_empty(), "a network with no candidate keeps none");
+        assert_eq!(others.len(), 3, "every walk network is another network");
     }
 }

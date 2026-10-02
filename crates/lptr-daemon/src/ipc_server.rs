@@ -533,7 +533,8 @@ async fn handle_terminal_exec_flow(
         cwd: ep.cwd,
         controller: None,
     };
-    handle_child_flow(daemon, &ep.point, &request, reader, writer).await
+    let network = ep.network.as_deref();
+    handle_child_flow(daemon, &ep.point, network, &request, reader, writer).await
 }
 
 /// Handle the `terminal_result` command with its streaming reply.
@@ -556,7 +557,8 @@ async fn handle_terminal_result_flow(
         handle: rp.handle,
         controller: None,
     };
-    handle_child_flow(daemon, &rp.point, &request, reader, writer).await
+    let network = rp.network.as_deref();
+    handle_child_flow(daemon, &rp.point, network, &request, reader, writer).await
 }
 
 /// Carry one exec child of a terminal session, or one result read.
@@ -567,6 +569,7 @@ async fn handle_terminal_result_flow(
 async fn handle_child_flow(
     daemon: &Arc<Daemon>,
     point: &str,
+    network: Option<&str>,
     request: &lptr_cap_terminal::session_msg::SessionMsg,
     reader: tokio::net::unix::OwnedReadHalf,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
@@ -575,7 +578,7 @@ async fn handle_child_flow(
         let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
         return timed_write_msg(writer, &reply).await;
     };
-    let (mut handle, peer) = match open_terminal_stream(daemon, point).await {
+    let (mut handle, peer) = match open_terminal_stream(daemon, point, network).await {
         Ok(opened) => opened,
         Err(reply) => return timed_write_msg(writer, &reply).await,
     };
@@ -760,16 +763,22 @@ async fn relay_child(
 
 /// Open one terminal stream to a Point and read the answer of its gate.
 ///
-/// The call resolves the Point and takes or dials its Session. It opens
+/// The call resolves the Point and takes or dials its Session. A named
+/// network applies the rules of [`router::get_or_dial`]. The call opens
 /// one stream with the terminal purpose and reads the answer of the gate
 /// of the Target. The answer is the admitted stream and the Device of the
 /// Point. A failure gives the final reply for the client.
 async fn open_terminal_stream(
     daemon: &Arc<Daemon>,
     point: &str,
+    network: Option<&str>,
 ) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
     let peer = match router::resolve_controlled_point(daemon, point) {
         Ok(peer) => peer,
+        Err(error) => return Err(ServerMsg::err(error)),
+    };
+    let network = match router::resolve_network(daemon, network) {
+        Ok(network) => network,
         Err(error) => return Err(ServerMsg::err(error)),
     };
     // One command of this Point dials a peer at a time. A second
@@ -779,8 +788,8 @@ async fn open_terminal_stream(
     let opened = match tokio::time::timeout(EXEC_DIAL_WAIT, gate.lock()).await {
         Ok(hold) => {
             let opened = match daemon.session_request(&peer) {
-                Ok(Some(session)) => Ok(session),
-                _ => router::get_or_dial(daemon, &peer).await,
+                Ok(Some(session)) if network.is_none() => Ok(session),
+                _ => router::get_or_dial(daemon, &peer, network.as_ref()).await,
             };
             drop(hold);
             opened
@@ -790,6 +799,16 @@ async fn open_terminal_stream(
         // beside the gate: two dials of one Point fight for the one
         // admission place of that Point.
         Err(_) => session_or_busy(daemon.session_request(&peer).ok().flatten()),
+    };
+    // The Session of another command can run over another network. The
+    // named network then applies to it too.
+    let opened = match (opened, network.as_ref()) {
+        (Ok(session), Some(wanted)) => match router::keep_or_close(daemon, session, wanted) {
+            Ok(Some(session)) => Ok(session),
+            Ok(None) => router::get_or_dial(daemon, &peer, Some(wanted)).await,
+            Err(error) => Err(error),
+        },
+        (opened, _) => opened,
     };
     let session = match opened {
         Ok(session) => session,
@@ -892,7 +911,7 @@ async fn handle_terminal_session_flow(
     reader: tokio::net::unix::OwnedReadHalf,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
 ) -> Result<(), CodecError> {
-    let Some((point, request, flow)) = session_request(cmd, params) else {
+    let Some((point, network, request, flow)) = session_request(cmd, params) else {
         let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
         return timed_write_msg(writer, &reply).await;
     };
@@ -902,7 +921,7 @@ async fn handle_terminal_session_flow(
         let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
         return timed_write_msg(writer, &reply).await;
     };
-    let (mut handle, _peer) = match open_terminal_stream(daemon, &point).await {
+    let (mut handle, _peer) = match open_terminal_stream(daemon, &point, network.as_deref()).await {
         Ok(opened) => opened,
         Err(reply) => return timed_write_msg(writer, &reply).await,
     };
@@ -956,6 +975,7 @@ fn session_request(
     params: &[u8],
 ) -> Option<(
     String,
+    Option<String>,
     lptr_cap_terminal::session_msg::SessionMsg,
     SessionFlow,
 )> {
@@ -977,7 +997,7 @@ fn session_request(
                 attach: p.attach,
                 controller: None,
             };
-            Some((p.point, request, flow))
+            Some((p.point, p.network, request, flow))
         }
         CMD_TERMINAL_ATTACH => {
             let p: TerminalAttachParams = decode_body(params).ok()?;
@@ -988,12 +1008,12 @@ fn session_request(
                 control: p.control,
                 controller: None,
             };
-            Some((p.point, request, SessionFlow::Attach))
+            Some((p.point, p.network, request, SessionFlow::Attach))
         }
         CMD_TERMINAL_LIST => {
             let p: PointParams = decode_body(params).ok()?;
             let request = SessionMsg::SessionList { controller: None };
-            Some((p.point, request, SessionFlow::List))
+            Some((p.point, p.network, request, SessionFlow::List))
         }
         CMD_TERMINAL_SHOW => {
             let p: TerminalSessionParams = decode_body(params).ok()?;
@@ -1001,7 +1021,7 @@ fn session_request(
                 session: p.session,
                 controller: None,
             };
-            Some((p.point, request, SessionFlow::Show))
+            Some((p.point, p.network, request, SessionFlow::Show))
         }
         CMD_TERMINAL_STOP => {
             let p: TerminalSessionParams = decode_body(params).ok()?;
@@ -1009,7 +1029,7 @@ fn session_request(
                 session: p.session,
                 controller: None,
             };
-            Some((p.point, request, SessionFlow::Stop))
+            Some((p.point, p.network, request, SessionFlow::Stop))
         }
         _ => None,
     }

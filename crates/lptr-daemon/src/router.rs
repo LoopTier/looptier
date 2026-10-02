@@ -5,8 +5,8 @@
 //! params, runs the logic, and returns a server message.
 
 use crate::{
-    Daemon, DialError, SessionCmd, SessionRequest, dial_session_by_id, transport_error_to_info,
-    trust_error_to_ipc,
+    Daemon, DialError, LiveSessionChoice, PathNetwork, SessionCmd, SessionRequest, dial_session_on,
+    transport_error_to_info, trust_error_to_ipc,
 };
 use lptr_identity::DeviceId;
 use lptr_identity::device_id::MIN_PREFIX_LEN;
@@ -294,8 +294,13 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
+    let network = match resolve_network(daemon, pp.network.as_deref()) {
+        Ok(network) => network,
+        Err(error) => return ServerMsg::err(error),
+    };
+
     // Get or create a session command channel.
-    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
+    let cmd_tx = match get_or_dial(daemon, &peer_id, network.as_ref()).await {
         Ok(streams) => streams,
         Err(e) => return dial_error_to_msg(e),
     };
@@ -428,8 +433,9 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
-    // Get or create a session.
-    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
+    // Get or create a session. The path list takes no network: it shows
+    // the paths of every network.
+    let cmd_tx = match get_or_dial(daemon, &peer_id, None).await {
         Ok(streams) => streams,
         Err(e) => return dial_error_to_msg(e),
     };
@@ -1177,20 +1183,102 @@ pub(crate) fn internal_ipc_error(detail: &str) -> IpcError {
 
 /// Get the command channel for an existing session, or dial the peer.
 ///
-/// When a live session task exists for the peer, returns its command
-/// channel sender. Otherwise, dials the peer and returns the new
-/// channel.
+/// With no network, a live Session serves the command, and with no live
+/// Session the walk dials every network. A named network gives four
+/// transitions:
+///
+/// 1. No live Session: the walk dials the named network only.
+/// 2. A live Session on the named network: the command uses it.
+/// 3. A live Session elsewhere with no open stream: the Service closes
+///    it, then dials as in step 1.
+/// 4. A live Session elsewhere with an open stream: the command fails
+///    with [`DialError::SessionOnOtherNetwork`].
 pub(crate) async fn get_or_dial(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
 ) -> Result<SessionRequest, DialError> {
     if let Some(request) = daemon
         .session_request(peer_id)
         .map_err(crate::admission_error_to_dial)?
     {
-        return Ok(request);
+        let Some(wanted) = network else {
+            return Ok(request);
+        };
+        if let Some(request) = keep_or_close(daemon, request, wanted)? {
+            return Ok(request);
+        }
     }
-    dial_session_by_id(daemon, peer_id).await
+    dial_session_on(daemon, peer_id, network).await
+}
+
+/// Apply a named network to a live Session.
+///
+/// The answer is the Session when it runs over the named network. It is
+/// nothing when the Session closed, so the caller dials. A Session with
+/// an open stream on another network gives an error and stays.
+pub(crate) fn keep_or_close(
+    daemon: &Daemon,
+    request: SessionRequest,
+    wanted: &PathNetwork,
+) -> Result<Option<SessionRequest>, DialError> {
+    let Some(live) = daemon
+        .session_path(&request)
+        .map_err(crate::admission_error_to_dial)?
+    else {
+        // The table holds no Session of this request any more.
+        return Ok(None);
+    };
+    match LiveSessionChoice::decide(&live, wanted) {
+        LiveSessionChoice::Use => Ok(Some(request)),
+        LiveSessionChoice::Refuse => Err(DialError::SessionOnOtherNetwork {
+            network: daemon.network_name(&live.network),
+        }),
+        LiveSessionChoice::Replace => {
+            daemon
+                .invalidate_session(&request)
+                .map_err(crate::admission_error_to_dial)?;
+            tracing::info!(
+                network = %daemon.network_name(&live.network),
+                wanted = %daemon.network_name(wanted),
+                "closed a session with no open stream for a dial over another network"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Resolve the `network` param of a connect command.
+///
+/// `local` names the Local network. Every other value names a network
+/// profile. An unknown name gives `unknown_network` with the known names.
+pub(crate) fn resolve_network(
+    daemon: &Daemon,
+    name: Option<&str>,
+) -> Result<Option<PathNetwork>, IpcError> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let reg = daemon
+        .network_registry()
+        .lock()
+        .map_err(|_| internal_ipc_error("lock poisoned"))?;
+    match reg.find_by_name(name) {
+        Some(profile) if profile.network_type == crate::network::NetworkType::Local => {
+            Ok(Some(PathNetwork::Local))
+        }
+        Some(profile) => Ok(Some(PathNetwork::Profile(profile.id))),
+        None => {
+            let mut args = BTreeMap::new();
+            args.insert("name".to_string(), name.to_string());
+            args.insert("known".to_string(), reg.known_names().join(", "));
+            Err(IpcError::with_args(
+                ERR_UNKNOWN_NETWORK,
+                "error-unknown-network-name",
+                args,
+            ))
+        }
+    }
 }
 
 /// Convert a failed handshake of a dial to an IPC server message.
@@ -1252,6 +1340,26 @@ pub fn dial_error_to_ipc(err: DialError) -> IpcError {
             IpcError::with_args("handshake_error", "error-handshake", args)
         }
         DialError::LockPoisoned => internal_ipc_error("lock poisoned"),
+        DialError::NoPathOnNetwork { network, available } => {
+            let mut args = BTreeMap::new();
+            args.insert("network".to_string(), network);
+            let available = if available.is_empty() {
+                "-".to_string()
+            } else {
+                available.join(", ")
+            };
+            args.insert("available".to_string(), available);
+            IpcError::with_args(ERR_NO_PATH_ON_NETWORK, KEY_NO_PATH_ON_NETWORK, args)
+        }
+        DialError::SessionOnOtherNetwork { network } => {
+            let mut args = BTreeMap::new();
+            args.insert("network".to_string(), network);
+            IpcError::with_args(
+                ERR_SESSION_ON_OTHER_NETWORK,
+                KEY_SESSION_ON_OTHER_NETWORK,
+                args,
+            )
+        }
     }
 }
 
@@ -2819,5 +2927,61 @@ mod tests {
             }
             _ => panic!("expected error final"),
         }
+    }
+
+    /// The `network` param names `local` or a profile, and nothing else.
+    ///
+    /// No param gives no network. `local` in any case gives the Local
+    /// network. An unknown name gives `unknown_network`, and the message
+    /// args list the known names with `Local`.
+    ///
+    /// Falsification: let `resolve_network` map an unknown name to the
+    /// Local network. The last assertion then goes RED.
+    #[test]
+    fn resolve_network_names_local_and_refuses_unknown() {
+        let (daemon, _tmp) = test_daemon();
+        assert_eq!(resolve_network(&daemon, None).unwrap(), None);
+        for name in ["local", "Local", "LOCAL"] {
+            assert_eq!(
+                resolve_network(&daemon, Some(name)).unwrap(),
+                Some(PathNetwork::Local),
+                "{name}"
+            );
+        }
+        let error = resolve_network(&daemon, Some("nosuch")).unwrap_err();
+        assert_eq!(error.code, ERR_UNKNOWN_NETWORK);
+        assert_eq!(error.args.get("name").map(String::as_str), Some("nosuch"));
+        assert_eq!(error.args.get("known").map(String::as_str), Some("Local"));
+    }
+
+    /// The two dial errors of a named network keep their codes and args.
+    ///
+    /// Falsification: map `NoPathOnNetwork` to `dial_failed`. The code
+    /// assertion then goes RED.
+    #[test]
+    fn named_network_errors_keep_their_codes() {
+        let error = dial_error_to_ipc(DialError::NoPathOnNetwork {
+            network: "et-a".to_string(),
+            available: vec!["local".to_string(), "ts-a".to_string()],
+        });
+        assert_eq!(error.code, ERR_NO_PATH_ON_NETWORK);
+        assert_eq!(error.key, KEY_NO_PATH_ON_NETWORK);
+        assert_eq!(error.args.get("network").map(String::as_str), Some("et-a"));
+        assert_eq!(
+            error.args.get("available").map(String::as_str),
+            Some("local, ts-a")
+        );
+        let none = dial_error_to_ipc(DialError::NoPathOnNetwork {
+            network: "et-a".to_string(),
+            available: Vec::new(),
+        });
+        assert_eq!(none.args.get("available").map(String::as_str), Some("-"));
+
+        let busy = dial_error_to_ipc(DialError::SessionOnOtherNetwork {
+            network: "local".to_string(),
+        });
+        assert_eq!(busy.code, ERR_SESSION_ON_OTHER_NETWORK);
+        assert_eq!(busy.key, KEY_SESSION_ON_OTHER_NETWORK);
+        assert_eq!(busy.args.get("network").map(String::as_str), Some("local"));
     }
 }
