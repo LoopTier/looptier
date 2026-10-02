@@ -1277,7 +1277,16 @@ pub(crate) fn resolve_network(
         None => {
             let mut args = BTreeMap::new();
             args.insert("name".to_string(), name.to_string());
-            args.insert("known".to_string(), reg.known_names().join(", "));
+            // The flag names the Local network `local`, so the list does too.
+            let known: Vec<String> = reg
+                .profiles()
+                .into_iter()
+                .map(|profile| match profile.network_type {
+                    crate::network::NetworkType::Local => "local".to_string(),
+                    _ => profile.display_name,
+                })
+                .collect();
+            args.insert("known".to_string(), known.join(", "));
             Err(IpcError::with_args(
                 ERR_UNKNOWN_NETWORK,
                 "error-unknown-network-name",
@@ -2939,7 +2948,7 @@ mod tests {
     ///
     /// No param gives no network. `local` in any case gives the Local
     /// network. An unknown name gives `unknown_network`, and the message
-    /// args list the known names with `Local`.
+    /// args list the known names with `local`.
     ///
     /// Falsification: let `resolve_network` map an unknown name to the
     /// Local network. The last assertion then goes RED.
@@ -2957,7 +2966,7 @@ mod tests {
         let error = resolve_network(&daemon, Some("nosuch")).unwrap_err();
         assert_eq!(error.code, ERR_UNKNOWN_NETWORK);
         assert_eq!(error.args.get("name").map(String::as_str), Some("nosuch"));
-        assert_eq!(error.args.get("known").map(String::as_str), Some("Local"));
+        assert_eq!(error.args.get("known").map(String::as_str), Some("local"));
     }
 
     /// The two dial errors of a named network keep their codes and args.
