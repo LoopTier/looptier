@@ -1242,9 +1242,9 @@ fn connect_point(cat: &Catalog, positional: Option<String>) -> defaults::Resolve
 
 /// Add the source of the Point to a failure that names the Point.
 ///
-/// A Point from `LPTR_POINT` or the config that the Service does not
-/// know gives the error line and a second line that names the source.
-/// Every other result passes unchanged.
+/// The Service may not know a Point from `LPTR_POINT` or the config.
+/// The error line then gets a second line that names the source. Every
+/// other result passes unchanged.
 fn with_point_note(
     cat: &Catalog,
     point: &defaults::ResolvedPoint,
