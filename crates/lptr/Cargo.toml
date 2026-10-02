@@ -62,6 +62,9 @@ rust-embed = "8"
 serde_json = "1"
 thiserror = { workspace = true }
 unic-langid = "0.9"
+# The CLI config file holds the default Point. The terminal config
+# of the cap crate already brings this parser into the tree.
+toml = "1.1.4"
 # The width of a text on a terminal. The table of `process list` cuts
 # by the columns that a character takes, not by its length.
 unicode-width = "0.2"
@@ -89,7 +92,6 @@ socket2 = "0.6.5"
 tempfile = "3"
 # The key tests run the release timer of the attach on paused time.
 tokio = { version = "1", features = ["test-util"] }
-toml = "1.1.4"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }

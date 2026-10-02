@@ -2,6 +2,7 @@
 
 pub mod attach;
 pub mod client;
+pub mod defaults;
 pub mod i18n;
 pub mod output;
 pub mod text;
