@@ -7,7 +7,8 @@
 //!    live one.
 //!
 //! One scenario for the walk budget: a candidate that never answers
-//! must not hold the walk past `DIAL_WALK_DEADLINE`.
+//! must not hold the walk past `DIAL_WALK_DEADLINE`. The same budget
+//! ends the walk of a named network with the no-path error.
 
 mod common;
 
@@ -450,5 +451,67 @@ async fn walk_stops_at_the_budget() {
     assert!(
         elapsed < std::time::Duration::from_secs(5),
         "the walk must end at the budget, not at the slow candidate, took {elapsed:?}"
+    );
+}
+
+/// The walk of a named network stops at the budget with no path.
+///
+/// The named overlay holds one candidate that never answers. A second
+/// overlay holds a live candidate. The budget expires while the slow
+/// dial is in flight. The walk must name the network and list the other
+/// overlay, and it must never dial that overlay.
+///
+/// Falsification: map the expiry of a named walk to the walk-timeout
+/// error in `dial_session_on`. The error match then goes RED.
+#[tokio::test]
+async fn named_walk_stops_at_the_budget_with_no_path() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (daemon, peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    let local_key = daemon.identity().public_key().clone();
+    let budget = std::time::Duration::from_secs(1);
+    daemon.set_dial_walk_deadline(budget);
+
+    let slow = Arc::new(SlowStack::new(std::time::Duration::from_secs(10)));
+    assert!(
+        daemon.insert_test_stack("slow-overlay".to_string(), Arc::clone(&slow) as _),
+        "insert_test_stack must succeed"
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let live = Arc::new(LoopbackStack::new(port));
+    assert!(
+        daemon.insert_test_stack("live-overlay".to_string(), Arc::clone(&live) as _),
+        "insert_test_stack must succeed"
+    );
+    if let Ok(reg) = daemon.network_registry().lock() {
+        let mut hints = lptr_daemon::network::hints::HintStore::load(reg.data_dir());
+        hints.put(&id_b.full(), "slow-overlay", "10.99.0.98", 47100, 3000, 2);
+        hints.put(&id_b.full(), "live-overlay", "10.99.0.1", 47100, 2000, 1);
+        let _ = hints.save();
+    }
+    let responder = spawn_responder(listener, Arc::clone(&peer), vec![local_key]);
+
+    let wanted = lptr_daemon::PathNetwork::Profile("slow-overlay".to_string());
+    let start = Instant::now();
+    let result = lptr_daemon::dial_session_on(&daemon, &id_b, Some(&wanted)).await;
+    let elapsed = start.elapsed();
+    responder.abort();
+
+    match result {
+        Err(lptr_daemon::DialError::NoPathOnNetwork { network, available }) => {
+            assert_eq!(network, "slow-overlay", "the error must name the network");
+            assert_eq!(
+                available,
+                vec!["live-overlay".to_string()],
+                "the error must list the other network"
+            );
+        }
+        other => panic!("the named walk must end with no path, got: {other:?}"),
+    }
+    assert_eq!(slow.dials(), 1, "the walk must start the named candidate");
+    assert_eq!(live.dials(), 0, "the walk must never dial another network");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the walk must end at the budget, took {elapsed:?}"
     );
 }
