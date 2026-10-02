@@ -18,6 +18,7 @@
 //! its visible form in a human line.
 
 use lptr::client::{self, ClientError, StreamEnd};
+use lptr::defaults::ResolvedPoint;
 use lptr::i18n::Catalog;
 use lptr::output::{eprint_line, print_line};
 use lptr::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
@@ -360,8 +361,10 @@ const INTERRUPT_SIGNAL: i32 = 2;
 /// What `terminal exec` asks for.
 #[derive(Debug, Clone)]
 pub struct ExecArgs {
-    /// The Point (prefix or full Device ID).
-    pub point: String,
+    /// The Point (prefix or full Device ID) and its source.
+    pub point: ResolvedPoint,
+    /// The network of the Session, when the command line names one.
+    pub network: Option<String>,
     /// The selector of the terminal session that runs the command.
     pub session: Option<String>,
     /// Whether the command runs on after the reply.
@@ -383,18 +386,18 @@ pub struct ExecArgs {
 pub async fn run_exec(cat: &Catalog, data_dir: &Path, args: ExecArgs) -> i32 {
     let json = args.json;
     let params = TerminalExecParams {
-        point: args.point,
+        point: args.point.value.clone(),
         words: args.words,
         cwd: args.cwd,
         session: args.session,
         run_async: args.run_async,
-        network: None,
+        network: args.network,
     };
     let params = match encode_body(&params) {
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
     };
-    run_stream(cat, data_dir, CMD_TERMINAL_EXEC, &params, json).await
+    run_stream(cat, data_dir, &args.point, CMD_TERMINAL_EXEC, &params, json).await
 }
 
 /// Read the result of one handle and return the exit code of the CLI.
@@ -405,26 +408,35 @@ pub async fn run_exec(cat: &Catalog, data_dir: &Path, args: ExecArgs) -> i32 {
 pub async fn run_result(
     cat: &Catalog,
     data_dir: &Path,
-    point: String,
+    point: &ResolvedPoint,
+    network: Option<String>,
     handle: String,
     json: bool,
 ) -> i32 {
     let params = match encode_body(&TerminalResultParams {
-        point,
+        point: point.value.clone(),
         handle,
-        network: None,
+        network,
     }) {
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
     };
-    run_stream(cat, data_dir, CMD_TERMINAL_RESULT, &params, json).await
+    run_stream(cat, data_dir, point, CMD_TERMINAL_RESULT, &params, json).await
 }
 
 /// Run one streamed command of the exec family and return its exit code.
 ///
 /// A result read has no deadline for its first message: the end of the
-/// child can come after any time.
-async fn run_stream(cat: &Catalog, data_dir: &Path, cmd: &str, params: &[u8], json: bool) -> i32 {
+/// child can come after any time. A failure names the source of the
+/// Point when the Service does not know the Point.
+async fn run_stream(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: &ResolvedPoint,
+    cmd: &str,
+    params: &[u8],
+    json: bool,
+) -> i32 {
     // The person ends the command with Ctrl-C. The task below turns
     // that signal into the stop input of the flow. The Service then
     // asks the Target to end the process group, or it ends the read.
@@ -466,7 +478,11 @@ async fn run_stream(cat: &Catalog, data_dir: &Path, cmd: &str, params: &[u8], js
             flush_output();
             SIGNAL_EXIT_BASE.saturating_add(INTERRUPT_SIGNAL)
         }
-        Err(error) => report(cat, &error),
+        Err(error) => {
+            let code = report(cat, &error);
+            point.print_error_note(cat, &error);
+            code
+        }
     }
 }
 

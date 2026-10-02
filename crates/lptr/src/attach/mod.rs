@@ -40,6 +40,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::client::{self, ClientError};
+use crate::defaults::ResolvedPoint;
 use crate::i18n::Catalog;
 use crate::output::eprint_line;
 use crate::text::visible_one_line;
@@ -149,7 +150,8 @@ enum Outcome {
 pub async fn run(
     cat: &Catalog,
     data_dir: &Path,
-    point: String,
+    point: &ResolvedPoint,
+    network: Option<String>,
     target: Target,
     detach_keys: Option<String>,
 ) -> i32 {
@@ -170,25 +172,25 @@ pub async fn run(
         Target::New { name, cwd, shell } => (
             CMD_TERMINAL_NEW,
             encode_body(&TerminalNewParams {
-                point,
+                point: point.value.clone(),
                 name,
                 cwd,
                 shell,
                 cols,
                 rows,
                 attach: true,
-                network: None,
+                network: network.clone(),
             }),
         ),
         Target::Existing { session } => (
             CMD_TERMINAL_ATTACH,
             encode_body(&TerminalAttachParams {
-                point,
+                point: point.value.clone(),
                 session,
                 cols: Some(cols),
                 rows: Some(rows),
                 control: false,
-                network: None,
+                network: network.clone(),
             }),
         ),
     };
@@ -215,7 +217,11 @@ pub async fn run(
     .await
     {
         Ok(joined) => joined,
-        Err(error) => return report(cat, &error),
+        Err(error) => {
+            let code = report(cat, &error);
+            point.print_error_note(cat, &error);
+            return code;
+        }
     };
     log.record(&joined.message());
     let pane = joined.pane;

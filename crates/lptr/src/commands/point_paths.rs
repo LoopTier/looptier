@@ -15,6 +15,31 @@ pub fn print_paths(cat: &Catalog, result: &PathsResult) {
     print!("{}", format_paths(cat, result));
 }
 
+/// Print the paths as JSON.
+///
+/// The keys are stable English words, and the values stay raw. A path
+/// without a measured latency carries `null`.
+pub fn print_paths_json(result: &PathsResult) {
+    let paths: Vec<serde_json::Value> = result
+        .paths
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "network": p.network,
+                "address": p.address,
+                "port": p.port,
+                "latency_us": p.latency_us,
+                "active": p.active,
+            })
+        })
+        .collect();
+    let json = serde_json::json!({ "paths": paths });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json).unwrap_or_default()
+    );
+}
+
 /// Format the paths table as a displayable string.
 ///
 /// Each path produces one row. The active path is marked with `*`.
