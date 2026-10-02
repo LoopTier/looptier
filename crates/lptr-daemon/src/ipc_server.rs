@@ -800,30 +800,9 @@ async fn open_terminal_stream(
         // admission place of that Point.
         Err(_) => session_or_busy(daemon.session_request(&peer).ok().flatten()),
     };
-    // The Session of another command can run over another network. The
-    // named network then applies to it too.
-    let opened = match (opened, network.as_ref()) {
-        (Ok(session), Some(wanted)) => match router::keep_or_close(daemon, session, wanted) {
-            Ok(Some(session)) => Ok(session),
-            Ok(None) => router::get_or_dial(daemon, &peer, Some(wanted)).await,
-            Err(error) => Err(error),
-        },
-        (opened, _) => opened,
-    };
-    let session = match opened {
+    let session = match settle_session(daemon, &peer, opened, network.as_ref()).await {
         Ok(session) => session,
-        // Another command of this Point dials the same peer. The
-        // Session of that dial carries this command too.
-        Err(crate::DialError::AdmissionBusy) => match wait_for_session(daemon, &peer).await {
-            Some(session) => session,
-            None => {
-                let error = crate::DialError::AdmissionBusy;
-                return Err(router::dial_error_to_msg(error));
-            }
-        },
-        Err(error) => {
-            return Err(router::dial_error_to_msg(error));
-        }
+        Err(error) => return Err(router::dial_error_to_msg(error)),
     };
 
     // One stream of that Session carries the command. The gate of the
@@ -1470,6 +1449,33 @@ fn session_or_busy(
     open: Option<crate::session_lifecycle::SessionRequest>,
 ) -> Result<crate::session_lifecycle::SessionRequest, crate::DialError> {
     open.ok_or(crate::DialError::AdmissionBusy)
+}
+
+/// Settle the Session of a terminal command after the gate.
+///
+/// A busy admission means that another command of this Point dials the
+/// same peer. The Session of that dial then carries this command. That
+/// Session can run over another network, so the wait comes first. The
+/// named network then applies to the Session that the command uses.
+async fn settle_session(
+    daemon: &Arc<Daemon>,
+    peer: &lptr_identity::DeviceId,
+    opened: Result<crate::session_lifecycle::SessionRequest, crate::DialError>,
+    network: Option<&crate::PathNetwork>,
+) -> Result<crate::session_lifecycle::SessionRequest, crate::DialError> {
+    let session = match opened {
+        Err(crate::DialError::AdmissionBusy) => wait_for_session(daemon, peer)
+            .await
+            .ok_or(crate::DialError::AdmissionBusy)?,
+        opened => opened?,
+    };
+    let Some(wanted) = network else {
+        return Ok(session);
+    };
+    match router::keep_or_close(daemon, session, wanted)? {
+        Some(session) => Ok(session),
+        None => router::get_or_dial(daemon, peer, Some(wanted)).await,
+    }
 }
 
 /// Wait for the Session that another command of this Point opens.
@@ -4684,5 +4690,118 @@ mod tests {
             Some("session_not_found")
         );
         assert_eq!(reported, 0);
+    }
+
+    /// Put one Session over Local in the table with a command channel.
+    ///
+    /// The receiver keeps the channel open.
+    fn local_session(
+        daemon: &Daemon,
+        peer: &lptr_identity::DeviceId,
+        streams: usize,
+    ) -> tokio::sync::mpsc::Receiver<SessionCmd> {
+        let mut session = lptr_secure::session::Session::new(
+            peer.clone(),
+            lptr_secure::SessionMode::Linked,
+            true,
+        );
+        for _ in 0..streams {
+            session
+                .mux_mut()
+                .open_stream("terminal")
+                .expect("the stream must open");
+        }
+        daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .insert(session);
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        daemon
+            .session_channels()
+            .lock()
+            .expect("the channel lock must hold")
+            .insert(peer.clone(), sender);
+        receiver
+    }
+
+    /// The Session of a busy wait passes the check of the named network.
+    ///
+    /// Another command of the Point dialed, so the admission was busy.
+    /// Its Session runs over Local. With no network the command takes
+    /// it. With an overlay and an open stream the command stops, and the
+    /// Session stays. With an overlay and no stream the Session closes,
+    /// and the dial of the overlay finds no path.
+    ///
+    /// Falsification: run the check of the named network before the busy
+    /// wait in `settle_session`. The wait then gives the Local Session
+    /// with no check, and the second case goes RED.
+    #[tokio::test]
+    async fn busy_wait_meets_the_named_network() {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon =
+            Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon must start"));
+        let key = lptr_identity::SpkiDer::from(vec![41u8; 91]);
+        let peer = lptr_identity::DeviceId::from_spki(key.as_bytes());
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: peer.clone(),
+                public_key_spki: key.clone(),
+                display_name: "target".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+            })
+            .expect("the record must go in");
+        let overlay = crate::PathNetwork::Profile("et-x".to_string());
+        let busy = || Err(crate::DialError::AdmissionBusy);
+
+        let _held = local_session(&daemon, &peer, 1);
+        let taken = settle_session(&daemon, &peer, busy(), None).await;
+        assert!(taken.is_ok(), "with no network the wait gives the Session");
+
+        let refused = settle_session(&daemon, &peer, busy(), Some(&overlay)).await;
+        match refused {
+            Err(crate::DialError::SessionOnOtherNetwork { network }) => {
+                assert_eq!(network, "local", "the error must name the live network");
+            }
+            other => panic!("a Session with a stream must stop the command: {other:?}"),
+        }
+        assert!(
+            daemon
+                .sessions()
+                .lock()
+                .expect("the table lock must hold")
+                .get(&peer)
+                .is_some(),
+            "the Session with a stream must stay"
+        );
+
+        daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .remove(&peer);
+        let _idle = local_session(&daemon, &peer, 0);
+        let replaced = settle_session(&daemon, &peer, busy(), Some(&overlay)).await;
+        match replaced {
+            Err(crate::DialError::NoPathOnNetwork { network, .. }) => {
+                assert_eq!(network, "et-x", "the error must name the overlay");
+            }
+            other => panic!("the overlay has no path: {other:?}"),
+        }
+        assert!(
+            daemon
+                .sessions()
+                .lock()
+                .expect("the table lock must hold")
+                .get(&peer)
+                .is_none(),
+            "the unused Local Session must close"
+        );
     }
 }

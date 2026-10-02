@@ -1199,6 +1199,8 @@ pub(crate) fn internal_ipc_error(detail: &str) -> IpcError {
 ///    it, then dials as in step 1.
 /// 4. A live Session elsewhere with an open stream: the command fails
 ///    with [`DialError::SessionOnOtherNetwork`].
+///
+/// The Session of a dial passes the same check (see [`dial_named`]).
 pub(crate) async fn get_or_dial(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
@@ -1215,7 +1217,42 @@ pub(crate) async fn get_or_dial(
             return Ok(request);
         }
     }
-    dial_session_on(daemon, peer_id, network).await
+    let Some(wanted) = network else {
+        return dial_session_on(daemon, peer_id, None).await;
+    };
+    dial_named(daemon, wanted, || {
+        dial_session_on(daemon, peer_id, Some(wanted))
+    })
+    .await
+}
+
+/// The number of dials of one call of [`dial_named`].
+const NAMED_DIAL_ATTEMPTS: usize = 2;
+
+/// Dial for a named network, and apply that network to the result.
+///
+/// A dial that overlaps another dial of the peer can end on the Session
+/// of the other dial. That Session can run over another network. The
+/// named network therefore applies to each Session that a dial gives,
+/// through [`keep_or_close`]. A Session that closed gives one more dial.
+/// When each dial ends on a closed Session, the answer is
+/// [`DialError::AdmissionBusy`]: another dial of the peer holds it.
+async fn dial_named<F, Fut>(
+    daemon: &Daemon,
+    wanted: &PathNetwork,
+    mut dial: F,
+) -> Result<SessionRequest, DialError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<SessionRequest, DialError>>,
+{
+    for _ in 0..NAMED_DIAL_ATTEMPTS {
+        let request = dial().await?;
+        if let Some(request) = keep_or_close(daemon, request, wanted)? {
+            return Ok(request);
+        }
+    }
+    Err(DialError::AdmissionBusy)
 }
 
 /// Apply a named network to a live Session.
@@ -2998,5 +3035,115 @@ mod tests {
         assert_eq!(busy.code, ERR_SESSION_ON_OTHER_NETWORK);
         assert_eq!(busy.key, KEY_SESSION_ON_OTHER_NETWORK);
         assert_eq!(busy.args.get("network").map(String::as_str), Some("local"));
+    }
+
+    /// Put one Session in the table with a command channel.
+    ///
+    /// The answer is the request of the Session. The receiver keeps the
+    /// channel open.
+    fn register_session(
+        daemon: &crate::Daemon,
+        session: lptr_secure::session::Session,
+    ) -> (SessionRequest, tokio::sync::mpsc::Receiver<SessionCmd>) {
+        let peer = session.peer().clone();
+        open_session(daemon, session);
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        daemon
+            .session_channels()
+            .lock()
+            .expect("the channel lock must hold")
+            .insert(peer.clone(), sender);
+        let request = daemon
+            .session_request(&peer)
+            .expect("the lookup must work")
+            .expect("the table must hold the Session");
+        (request, receiver)
+    }
+
+    /// The Session of a dial passes the check of the named network.
+    ///
+    /// An overlapping dial can give this dial the Session of the other
+    /// dial. A Session on Local with an open stream stops a command for
+    /// an overlay, and it stays. A Session on Local with no stream
+    /// closes, and one more dial gives the overlay Session.
+    ///
+    /// Falsification: let `dial_named` answer the dialed Session with no
+    /// check. The first call then answers the Local Session and goes RED.
+    #[tokio::test]
+    async fn dialed_session_meets_the_named_network() {
+        let (daemon, _tmp) = test_daemon();
+        let key = lptr_identity::SpkiDer::from(vec![31u8; 91]);
+        let peer = DeviceId::from_spki(key.as_bytes());
+        let wanted = PathNetwork::Profile("et-x".to_string());
+        let new_session = || {
+            lptr_secure::session::Session::new(peer.clone(), lptr_secure::SessionMode::Linked, true)
+        };
+
+        // The other dial made a Session over Local that carries a stream.
+        let mut busy = new_session();
+        busy.mux_mut()
+            .open_stream("terminal")
+            .expect("the stream must open");
+        let (busy, _busy_rx) = register_session(&daemon, busy);
+        let mut dials = 0;
+        let refused = dial_named(&daemon, &wanted, || {
+            dials += 1;
+            let request = busy.clone();
+            async move { Ok(request) }
+        })
+        .await;
+        match refused {
+            Err(DialError::SessionOnOtherNetwork { network }) => {
+                assert_eq!(network, "local", "the error must name the live network");
+            }
+            other => panic!("a Session with a stream must stop the command: {other:?}"),
+        }
+        assert_eq!(dials, 1, "a refusal must end the dials");
+        assert!(
+            daemon.session_path(&busy).expect("the lookup").is_some(),
+            "the Session with a stream must stay"
+        );
+
+        // The other dial made a Session over Local with no stream.
+        let (idle, _idle_rx) = register_session(&daemon, new_session());
+        let mut overlay = new_session();
+        overlay.set_connected_via("et-x".to_string(), "100.64.0.9".to_string(), 47_100);
+        let overlay_id = overlay.id();
+        let mut overlay = Some(overlay);
+        let mut first = Some(idle.clone());
+        let mut receivers = Vec::new();
+        let mut closed_before_redial = None;
+        let answered = dial_named(&daemon, &wanted, || {
+            let request = match first.take() {
+                Some(request) => request,
+                None => {
+                    closed_before_redial = Some(
+                        daemon
+                            .sessions()
+                            .lock()
+                            .expect("the table lock must hold")
+                            .get(&peer)
+                            .is_none(),
+                    );
+                    let session = overlay.take().expect("two dials at most");
+                    let (request, receiver) = register_session(&daemon, session);
+                    receivers.push(receiver);
+                    request
+                }
+            };
+            async move { Ok(request) }
+        })
+        .await;
+        let answered = answered.expect("the second dial must give the overlay Session");
+        assert_eq!(
+            answered.id(),
+            overlay_id,
+            "the answer is the overlay Session"
+        );
+        assert_eq!(
+            closed_before_redial,
+            Some(true),
+            "the unused Local Session must close before the next dial"
+        );
     }
 }
