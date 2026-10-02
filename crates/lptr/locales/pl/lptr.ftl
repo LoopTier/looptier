@@ -341,3 +341,26 @@ msg-process-stopped = proces { $id } zakończył się sygnałem { $number } ({ $
 msg-process-exited = proces { $id } zakończył się samoczynnie z kodem { $code }
 msg-process-still-running = sesja terminalowa { $id } zakończyła się, ale jej powłoka nadal działa jako proces { $pid }
 label-session = Sesja terminalowa
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = nie można odczytać pliku konfiguracji { $path }: { $detail }
+error-config-syntax = plik konfiguracji { $path } nie jest prawidłowym dokumentem TOML. Popraw go lub usuń.
+error-config-write = nie można zapisać pliku konfiguracji { $path }: { $detail }
+error-no-config-dir = nie można określić katalogu konfiguracji. Ustaw zmienną LPTR_CONFIG_DIR na katalog.
+error-no-default-point = nie podano punktu, zmienna LPTR_POINT nie jest ustawiona i nie ustawiono punktu domyślnego. Podaj punkt lub ustaw punkt domyślny za pomocą `lptr point use <point>`.
+error-no-path-on-network = brak trasy do punktu w sieci { $network }. Sieci z trasą: { $available }
+error-point-ambiguous = "{ $prefix }" pasuje do więcej niż jednego punktu: { $matches }. Podaj więcej znaków ID urządzenia.
+error-point-source-config = wybrano punkt domyślny z pliku { $path }. Uruchom `lptr point use <point>`, aby ustawić inny punkt domyślny, lub `lptr point use --clear`.
+error-point-source-env = punkt "{ $value }" pochodzi ze zmiennej LPTR_POINT. Zmień zmienną lub usuń jej ustawienie.
+error-point-unknown = żaden punkt sterowany przez ten punkt nie pasuje do "{ $prefix }". Uruchom `lptr control list`, aby zobaczyć listę.
+error-session-on-other-network = sesja z punktem działa w sieci { $network } i ma otwarty strumień. Najpierw zakończ ten strumień lub pomiń --network.
+header-active = AKTYWNA
+msg-default-point-cleared = usunięto ustawienie punktu domyślnego { $name } ({ $short }). Obecnie nie ustawiono punktu domyślnego.
+msg-default-point-none = nie ustawiono punktu domyślnego
+msg-default-point-none-set = punkt domyślny nie był ustawiony
+msg-default-point-removed = usunięty punkt był punktem domyślnym. Obecnie nie ustawiono punktu domyślnego.
+msg-default-point-set = punktem domyślnym jest teraz { $name } ({ $short })
+msg-default-point-show = punkt domyślny: { $name } ({ $short }), źródło: { $source }
+msg-default-point-show-env = punkt domyślny: { $value }, źródło: { $source }
+msg-point-from-config = punkt: { $name } ({ $short })
+msg-point-from-env = punkt: { $value } (LPTR_POINT)

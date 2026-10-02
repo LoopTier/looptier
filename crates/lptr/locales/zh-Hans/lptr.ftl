@@ -334,3 +334,26 @@ msg-process-stopped = 进程 { $id } 因信号 { $number }（{ $name }）而结�
 msg-process-exited = 进程 { $id } 自行结束，退出代码为 { $code }
 msg-process-still-running = 终端会话 { $id } 已结束，其命令解释器仍作为进程 { $pid } 运行
 label-session = 会话
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = 无法读取配置文件 { $path }：{ $detail }
+error-config-syntax = 配置文件 { $path } 不是有效的 TOML 文档。请修正或移除该文件。
+error-config-write = 无法写入配置文件 { $path }：{ $detail }
+error-no-config-dir = 无法确定配置目录。请将 LPTR_CONFIG_DIR 设置为一个目录。
+error-no-default-point = 未指定节点，LPTR_POINT 未设置，且未设置默认设备。请指定节点，或使用 `lptr point use <point>` 设置默认设备。
+error-no-path-on-network = 网络 { $network } 上没有通往该节点的连接路径。有连接路径的网络：{ $available }
+error-point-ambiguous = “{ $prefix }”与多个节点匹配：{ $matches }。请提供更多设备 ID 字符。
+error-point-source-config = 此节点由 { $path } 中的默认设备指定。请执行 `lptr point use <point>` 设置其他默认设备，或执行 `lptr point use --clear`。
+error-point-source-env = 节点“{ $value }”来自变量 LPTR_POINT。请更改或取消设置该变量。
+error-point-unknown = 此节点控制的节点中，没有与“{ $prefix }”匹配的节点。请执行 `lptr control list` 查看这些节点。
+error-session-on-other-network = 与该节点的会话通过网络 { $network } 运行，并且有一个打开的流。请先结束该流，或省略 --network。
+header-active = 使用中
+msg-default-point-cleared = 默认设备 { $name }（{ $short }）已移除。当前未设置默认设备。
+msg-default-point-none = 未设置默认设备
+msg-default-point-none-set = 之前未设置默认设备
+msg-default-point-removed = 被移除的节点是默认设备。当前未设置默认设备。
+msg-default-point-set = 默认设备现为 { $name }（{ $short }）
+msg-default-point-show = 默认设备：{ $name }（{ $short }），来源：{ $source }
+msg-default-point-show-env = 默认设备：{ $value }，来源：{ $source }
+msg-point-from-config = 节点：{ $name }（{ $short }）
+msg-point-from-env = 节点：{ $value }（LPTR_POINT）

@@ -341,3 +341,26 @@ msg-process-stopped = o processo { $id } terminou com o sinal { $number } ({ $na
 msg-process-exited = o processo { $id } terminou por conta própria com o código { $code }
 msg-process-still-running = a sessão de terminal { $id } terminou, mas seu interpretador de comandos ainda está em execução como o processo { $pid }
 label-session = Sessão de terminal
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = não é possível ler o arquivo de configuração { $path }: { $detail }
+error-config-syntax = o arquivo de configuração { $path } não é um documento TOML válido. Corrija ou remova o arquivo.
+error-config-write = não é possível gravar o arquivo de configuração { $path }: { $detail }
+error-no-config-dir = não é possível determinar o diretório de configuração. Defina LPTR_CONFIG_DIR como um diretório.
+error-no-default-point = nenhum ponto foi informado, LPTR_POINT não está definida e nenhum ponto padrão está definido. Informe um ponto ou defina um ponto padrão com `lptr point use <point>`.
+error-no-path-on-network = não há caminho até o ponto pela rede { $network }. Redes com um caminho: { $available }
+error-point-ambiguous = "{ $prefix }" corresponde a mais de um ponto: { $matches }. Informe mais caracteres do ID do dispositivo.
+error-point-source-config = o ponto foi obtido da configuração de ponto padrão em { $path }. Execute `lptr point use <point>` para definir outro ponto padrão ou `lptr point use --clear`.
+error-point-source-env = o ponto "{ $value }" veio da variável LPTR_POINT. Altere a variável ou remova sua definição.
+error-point-unknown = nenhum ponto controlado por este ponto corresponde a "{ $prefix }". Execute `lptr control list` para vê-los.
+error-session-on-other-network = a sessão com o ponto usa a rede { $network } e tem um fluxo aberto. Encerre esse fluxo primeiro ou omita --network.
+header-active = ATIVO
+msg-default-point-cleared = a configuração do ponto padrão { $name } ({ $short }) foi removida. Agora não há ponto padrão definido.
+msg-default-point-none = nenhum ponto padrão está definido
+msg-default-point-none-set = nenhum ponto padrão estava definido
+msg-default-point-removed = o ponto removido era o ponto padrão. Agora não há ponto padrão definido.
+msg-default-point-set = o ponto padrão agora é { $name } ({ $short })
+msg-default-point-show = ponto padrão: { $name } ({ $short }), origem: { $source }
+msg-default-point-show-env = ponto padrão: { $value }, origem: { $source }
+msg-point-from-config = ponto: { $name } ({ $short })
+msg-point-from-env = ponto: { $value } (LPTR_POINT)

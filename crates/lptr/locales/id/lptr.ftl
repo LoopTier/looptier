@@ -333,3 +333,26 @@ msg-process-stopped = proses { $id } berakhir dengan sinyal { $number } ({ $name
 msg-process-exited = proses { $id } berakhir dengan sendirinya dengan kode { $code }
 msg-process-still-running = sesi terminal { $id } berakhir dan shell-nya masih berjalan sebagai proses { $pid }
 label-session = Sesi
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = berkas konfigurasi { $path } tidak dapat dibaca: { $detail }
+error-config-syntax = berkas konfigurasi { $path } bukan dokumen TOML yang valid. Perbaiki atau hapus berkas tersebut.
+error-config-write = berkas konfigurasi { $path } tidak dapat ditulis: { $detail }
+error-no-config-dir = direktori konfigurasi tidak dapat ditentukan. Tetapkan LPTR_CONFIG_DIR ke sebuah direktori.
+error-no-default-point = tidak ada titik yang ditentukan, LPTR_POINT tidak ditetapkan, dan tidak ada titik default yang ditetapkan. Tentukan titik atau tetapkan titik default dengan `lptr point use <point>`.
+error-no-path-on-network = tidak ada jalur ke titik melalui jaringan { $network }. Jaringan yang memiliki jalur: { $available }
+error-point-ambiguous = "{ $prefix }" cocok dengan lebih dari satu titik: { $matches }. Tambahkan karakter dari ID Titik.
+error-point-source-config = titik berasal dari titik default dalam { $path }. Jalankan `lptr point use <point>` untuk menetapkan titik default lain, atau `lptr point use --clear`.
+error-point-source-env = titik "{ $value }" berasal dari variabel LPTR_POINT. Ubah variabel tersebut atau hapus dari lingkungan.
+error-point-unknown = tidak ada titik yang dikontrol oleh titik ini yang cocok dengan "{ $prefix }". Jalankan `lptr control list` untuk melihat titik tersebut.
+error-session-on-other-network = sesi dengan titik berjalan melalui jaringan { $network } dan memiliki aliran terbuka. Akhiri aliran tersebut terlebih dahulu atau jangan gunakan --network.
+header-active = AKTIF
+msg-default-point-cleared = titik default { $name } ({ $short }) telah dihapus. Kini tidak ada titik default yang ditetapkan.
+msg-default-point-none = tidak ada titik default yang ditetapkan
+msg-default-point-none-set = sebelumnya tidak ada titik default yang ditetapkan
+msg-default-point-removed = titik yang dihapus adalah titik default. Kini tidak ada titik default yang ditetapkan.
+msg-default-point-set = titik default sekarang adalah { $name } ({ $short })
+msg-default-point-show = titik default: { $name } ({ $short }), sumber: { $source }
+msg-default-point-show-env = titik default: { $value }, sumber: { $source }
+msg-point-from-config = Titik: { $name } ({ $short })
+msg-point-from-env = Titik: { $value } (LPTR_POINT)

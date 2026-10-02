@@ -334,3 +334,26 @@ msg-process-stopped = { $id } süreci { $number } ({ $name }) sinyaliyle sona er
 msg-process-exited = { $id } süreci kendiliğinden { $code } koduyla sona erdi
 msg-process-still-running = { $id } uçbirim oturumu sona erdi ve kabuğu { $pid } süreci olarak çalışmaya devam ediyor
 label-session = Oturum
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = { $path } yapılandırma dosyası okunamıyor: { $detail }
+error-config-syntax = { $path } yapılandırma dosyası geçerli bir TOML belgesi değil. Dosyayı düzeltin veya kaldırın.
+error-config-write = { $path } yapılandırma dosyası yazılamıyor: { $detail }
+error-no-config-dir = yapılandırma dizini belirlenemiyor. LPTR_CONFIG_DIR değişkenini bir dizine ayarlayın.
+error-no-default-point = bir nokta belirtilmedi, LPTR_POINT ayarlı değil ve varsayılan nokta ayarlı değil. Bir nokta belirtin veya `lptr point use <point>` ile varsayılan noktayı ayarlayın.
+error-no-path-on-network = { $network } ağında noktaya giden yol yok. Yol bulunan ağlar: { $available }
+error-point-ambiguous = "{ $prefix }" birden fazla noktayla eşleşiyor: { $matches }. Cihaz kimliğinin daha fazla karakterini belirtin.
+error-point-source-config = nokta { $path } içindeki varsayılan noktadan alındı. Başka bir varsayılan nokta ayarlamak için `lptr point use <point>` veya `lptr point use --clear` komutunu çalıştırın.
+error-point-source-env = "{ $value }" noktası LPTR_POINT değişkeninden alındı. Değişkeni değiştirin veya ayarını kaldırın.
+error-point-unknown = bu noktanın kontrol ettiği hiçbir nokta "{ $prefix }" ile eşleşmiyor. Bunları görmek için `lptr control list` komutunu çalıştırın.
+error-session-on-other-network = noktayla olan oturum { $network } ağı üzerinden çalışıyor ve açık bir akışı var. Önce bu akışı sonlandırın veya --network seçeneğini kullanmayın.
+header-active = ETKİN
+msg-default-point-cleared = varsayılan nokta { $name } ({ $short }) kaldırıldı. Artık varsayılan nokta ayarlı değil.
+msg-default-point-none = varsayılan nokta ayarlı değil
+msg-default-point-none-set = varsayılan nokta ayarlı değildi
+msg-default-point-removed = kaldırılan nokta varsayılan noktaydı. Artık varsayılan nokta ayarlı değil.
+msg-default-point-set = varsayılan nokta artık { $name } ({ $short })
+msg-default-point-show = varsayılan nokta: { $name } ({ $short }), kaynak: { $source }
+msg-default-point-show-env = varsayılan nokta: { $value }, kaynak: { $source }
+msg-point-from-config = Nokta: { $name } ({ $short })
+msg-point-from-env = Nokta: { $value } (LPTR_POINT)

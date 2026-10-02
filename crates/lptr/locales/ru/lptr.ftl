@@ -344,3 +344,26 @@ msg-process-stopped = процесс { $id } завершился по сигн�
 msg-process-exited = процесс { $id } завершился самостоятельно с кодом { $code }
 msg-process-still-running = сеанс терминала { $id } завершился, но его оболочка продолжает работать как процесс { $pid }
 label-session = Сеанс терминала
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = не удаётся прочитать файл конфигурации { $path }: { $detail }
+error-config-syntax = файл конфигурации { $path } не является допустимым документом TOML. Исправьте или удалите файл.
+error-config-write = не удаётся записать файл конфигурации { $path }: { $detail }
+error-no-config-dir = не удаётся определить каталог конфигурации. Укажите каталог в LPTR_CONFIG_DIR.
+error-no-default-point = точка не указана, LPTR_POINT не задана, и точка по умолчанию не задана. Укажите точку или задайте точку по умолчанию с помощью `lptr point use <point>`.
+error-no-path-on-network = нет пути к точке в сети { $network }. Сети, в которых есть путь: { $available }
+error-point-ambiguous = "{ $prefix }" соответствует нескольким точкам: { $matches }. Укажите больше символов ID устройства.
+error-point-source-config = использована точка по умолчанию из { $path }. Выполните `lptr point use <point>`, чтобы задать другую точку по умолчанию, или `lptr point use --clear`.
+error-point-source-env = точка "{ $value }" взята из переменной LPTR_POINT. Измените переменную или удалите её из окружения.
+error-point-unknown = ни одна точка под управлением этой точки не соответствует "{ $prefix }". Выполните `lptr control list`, чтобы увидеть список.
+error-session-on-other-network = сеанс с точкой работает через сеть { $network }, и в нём открыт поток. Сначала завершите этот поток или не указывайте --network.
+header-active = АКТИВЕН
+msg-default-point-cleared = настройка точки по умолчанию { $name } ({ $short }) удалена. Теперь точка по умолчанию не задана.
+msg-default-point-none = точка по умолчанию не задана
+msg-default-point-none-set = точка по умолчанию не была задана
+msg-default-point-removed = удалённая точка была точкой по умолчанию. Теперь точка по умолчанию не задана.
+msg-default-point-set = точкой по умолчанию теперь является { $name } ({ $short })
+msg-default-point-show = точка по умолчанию: { $name } ({ $short }), источник: { $source }
+msg-default-point-show-env = точка по умолчанию: { $value }, источник: { $source }
+msg-point-from-config = точка: { $name } ({ $short })
+msg-point-from-env = точка: { $value } (LPTR_POINT)
