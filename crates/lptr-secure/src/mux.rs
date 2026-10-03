@@ -182,6 +182,8 @@ pub struct Mux {
     /// The last measured latency. The mux keeps no history of the
     /// round-trip times: each PONG event carries its own result.
     last_latency: Option<std::time::Duration>,
+    /// Whether the Session drains. A draining mux takes no new stream.
+    draining: bool,
 }
 
 /// The result of one completed PING/PONG round-trip.
@@ -223,6 +225,16 @@ pub enum MuxEvent {
     },
     /// A PONG was received.
     Pong(PingResult),
+    /// The peer opened a stream on a draining Session.
+    ///
+    /// The mux keeps no entry for the stream. The caller answers the
+    /// refusal and closes the stream. Nothing starts for it.
+    OpenRefused {
+        /// The stream ID.
+        stream_id: u32,
+        /// The purpose label.
+        purpose: String,
+    },
     /// The peer raised the send credit of one stream.
     Credit {
         /// The stream that gained the credit.
@@ -247,7 +259,29 @@ impl Mux {
             peer_high_water: 0,
             pending_pings: HashMap::new(),
             last_latency: None,
+            draining: false,
         }
+    }
+
+    /// Mark the Session of this mux as draining.
+    ///
+    /// The mark is final. A draining mux refuses every new stream of
+    /// both ends. Its open streams, PING, PONG, and CREDIT stay.
+    pub fn set_draining(&mut self) {
+        self.draining = true;
+    }
+
+    /// Whether the Session of this mux drains.
+    pub fn is_draining(&self) -> bool {
+        self.draining
+    }
+
+    /// Whether a draining mux carries no data stream any more.
+    ///
+    /// This is the signal of the last data stream: the Session then
+    /// closes. A mux that does not drain never reports it.
+    pub fn is_drained(&self) -> bool {
+        self.draining && self.data_stream_count() == 0
     }
 
     /// Whether this is a link-only session.
@@ -264,8 +298,13 @@ impl Mux {
     ///
     /// In link-only mode, only the first data stream is allowed (the
     /// link stream). Returns an error when the cap is reached or the
-    /// stream ID space is exhausted.
+    /// stream ID space is exhausted. A draining Session gives
+    /// [`SecureError::SessionDraining`].
     pub fn open_stream(&mut self, purpose: &str) -> Result<u32, SecureError> {
+        // A draining Session takes no new stream of this end.
+        if self.draining {
+            return Err(SecureError::SessionDraining);
+        }
         if self.link_only && self.data_stream_count() > 0 {
             return Err(SecureError::ProtocolViolation {
                 detail: "only one stream is allowed on a link-only session".to_string(),
@@ -600,6 +639,14 @@ impl Mux {
 
         let msg: OpenStreamMsg = decode_cbor(payload)?;
         self.peer_high_water = stream_id;
+        // A draining Session takes no new stream of the peer. The ID is
+        // spent, so a later frame of it drops as a closed stream.
+        if self.draining {
+            return Ok(Some(MuxEvent::OpenRefused {
+                stream_id,
+                purpose: msg.purpose,
+            }));
+        }
         let entry = self.new_stream(stream_id, &msg.purpose);
         self.streams.insert(stream_id, entry);
         Ok(Some(MuxEvent::StreamOpened {
@@ -822,6 +869,7 @@ impl std::fmt::Debug for Mux {
             .field("stream_count", &self.streams.len())
             .field("next_id", &self.next_id)
             .field("peer_high_water", &self.peer_high_water)
+            .field("draining", &self.draining)
             .finish_non_exhaustive()
     }
 }
@@ -1847,5 +1895,110 @@ mod tests {
             matches!(result, Err(SecureError::PayloadTooLarge { .. })),
             "oversize payload must be rejected: {result:?}"
         );
+    }
+
+    /// A draining mux refuses a new stream of both ends and keeps the
+    /// open stream.
+    ///
+    /// The local open fails with the drain error. The open of the peer
+    /// gives the refusal event and adds no table entry. A later frame of
+    /// the refused stream drops. The open stream still carries data,
+    /// credit, and the liveness probe.
+    ///
+    /// Falsification: remove the drain check from `handle_open_stream`.
+    /// The open of the peer then gives a normal open event, and the
+    /// match goes RED.
+    #[test]
+    fn a_draining_mux_refuses_a_new_stream_of_both_ends() {
+        let (mut opener, mut drainer, stream_id) = credited_pair("terminal");
+        drainer.set_draining();
+        assert!(drainer.is_draining());
+        assert!(!opener.is_draining(), "the mark belongs to one mux");
+
+        // A local open never picks a draining Session.
+        let local = drainer.open_stream("terminal");
+        assert!(
+            matches!(local, Err(SecureError::SessionDraining)),
+            "a local open must meet the drain: {local:?}"
+        );
+        assert_eq!(drainer.data_stream_count(), 1);
+
+        // The peer opens a stream on the draining Session.
+        let late = opener.open_stream("terminal").expect("the peer opens");
+        let open = opener.build_open_stream(late, "terminal").unwrap();
+        match drainer.process_frame(&open) {
+            Ok(Some(MuxEvent::OpenRefused {
+                stream_id: refused,
+                purpose,
+            })) => {
+                assert_eq!(refused, late);
+                assert_eq!(purpose, "terminal");
+            }
+            other => panic!("the open of the peer must be refused: {other:?}"),
+        }
+        assert_eq!(
+            drainer.data_stream_count(),
+            1,
+            "a refused stream adds no entry"
+        );
+        // The ID is spent. A data frame of it drops, and a reopen fails.
+        let result = drainer.process_frame(&raw_data(late, b"late"));
+        assert!(matches!(result, Ok(None)), "late data drops: {result:?}");
+        let reopen = drainer.process_frame(&open);
+        assert!(
+            matches!(reopen, Err(SecureError::ProtocolViolation { .. })),
+            "the peer must not reuse the refused ID: {reopen:?}"
+        );
+
+        // The open stream still carries data both ways.
+        let data = opener.build_data_frame(stream_id, b"ping").unwrap();
+        match drainer.process_frame(&data) {
+            Ok(Some(MuxEvent::Data {
+                stream_id: id,
+                data,
+            })) => {
+                assert_eq!(id, stream_id);
+                assert_eq!(data, b"ping");
+            }
+            other => panic!("the open stream must carry data: {other:?}"),
+        }
+        let back = drainer.build_data_frame(stream_id, b"pong").unwrap();
+        assert!(matches!(
+            opener.process_frame(&back),
+            Ok(Some(MuxEvent::Data { .. }))
+        ));
+        let credit = drainer.build_credit(stream_id, 4).unwrap();
+        assert!(credit.is_some(), "the drain keeps the credit");
+        assert!(drainer.build_ping(7).is_ok(), "the drain keeps the probe");
+    }
+
+    /// The last data stream of a draining mux gives the drained signal.
+    ///
+    /// The signal waits while one stream lives. It comes after the close
+    /// of the last stream, by this end or by the peer. A mux that does
+    /// not drain never gives it.
+    ///
+    /// Falsification: drop the drain mark from `is_drained`. An idle mux
+    /// then reports the signal, and the first assertion goes RED.
+    #[test]
+    fn the_last_data_stream_gives_the_drained_signal() {
+        let idle = Mux::new(true, false);
+        assert!(!idle.is_drained(), "an idle mux that does not drain");
+
+        let (mut opener, mut drainer, first) = credited_pair("terminal");
+        let second = opener.open_stream("terminal").unwrap();
+        let open = opener.build_open_stream(second, "terminal").unwrap();
+        drainer.process_frame(&open).unwrap();
+        drainer.set_draining();
+        assert!(!drainer.is_drained(), "two streams live");
+
+        // This end closes the first stream.
+        assert!(drainer.close_stream(first));
+        assert!(!drainer.is_drained(), "one stream still lives");
+
+        // The peer closes the second stream.
+        let close = opener.build_close_stream(second).unwrap();
+        drainer.process_frame(&close).unwrap();
+        assert!(drainer.is_drained(), "the last stream ended");
     }
 }

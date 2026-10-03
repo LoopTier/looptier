@@ -129,6 +129,13 @@ pub enum SecureError {
         max: usize,
     },
 
+    /// The Session drains, so it takes no new stream.
+    ///
+    /// The loser of a simultaneous dial keeps its open streams until they
+    /// end. A new stream goes to the active Session of the peer.
+    #[error("the session drains and takes no new stream")]
+    SessionDraining,
+
     /// The send credit of a stream is too small for the data.
     ///
     /// The sender waits for the CREDIT of the peer. The error stops the
