@@ -535,7 +535,7 @@ pub fn split_point(mut positionals: Vec<String>, trailing: usize) -> (Option<Str
 /// Split one remote argument of a Files command by the colon rule.
 ///
 /// The text before the first `:` names the Point when it is a valid
-/// Device ID prefix: 4 to 52 base32 characters. The rest is the path on
+/// Device ID prefix. Such a prefix has 4 to 52 base32 characters. The rest is the path on
 /// that Point, and it can be empty. Every other argument is a path on
 /// the default Point, whole. A path whose first part looks like a prefix
 /// takes `./` or `/` in front, as with scp. The rule reads no trust

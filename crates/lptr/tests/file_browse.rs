@@ -176,7 +176,7 @@ async fn ls_lists_the_home_folders_first() {
     );
 }
 
-/// Each sort key orders the rows with the folders first, `--reverse`
+/// Each sort key orders the rows with the folders first. `--reverse`
 /// flips the order inside each group, and a tie orders by name.
 ///
 /// Falsification: compare the names with case in `compare_names`. The

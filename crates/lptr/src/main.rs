@@ -76,8 +76,8 @@ enum Command {
     /// Browse the files of a Point.
     ///
     /// A remote argument is `[<point>:]<path>`. The text before the first
-    /// `:` names the Point when it is a Device ID prefix of 4 or more
-    /// base32 characters. Else the whole argument is a path on the default
+    /// `:` names the Point when it is a Device ID prefix. Such a prefix has
+    /// 4 or more base32 characters. Else the whole argument is a path on the default
     /// Point. Write `./` or `/` before a path whose first part looks like
     /// a prefix. A relative path and `~/` start at the home of the Point
     /// user. An empty path is that home.

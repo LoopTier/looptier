@@ -853,10 +853,10 @@ async fn open_terminal_stream_after(
 /// Open one stream of a capability, with the bounds of the Session
 /// settle.
 ///
-/// The flow is the flow of a terminal command: the dial gate of the
-/// Point, the settle of the Session, the stream open, and the answer of
-/// the gate of the Target. The stream carries the purpose of
-/// `capability`.
+/// The flow is the flow of a terminal command. It takes the dial gate
+/// of the Point and settles the Session. Then it opens the stream and
+/// reads the answer of the Target gate. The stream carries the purpose
+/// of `capability`.
 async fn open_capability_stream_after(
     daemon: &Arc<Daemon>,
     capability: crate::Capability,
@@ -1144,9 +1144,9 @@ pub(crate) async fn other_active_session(
 /// Handle `file_ls` and `file_stat`.
 ///
 /// The flow builds one request of the files protocol and opens one
-/// `files` stream to the Point. The open is the open of a terminal
-/// command: the dial gate of the Point, the settle of the Session, and
-/// the answer of the gate of the Target. A listing sends one update per
+/// `files` stream to the Point. The open follows a terminal command. It
+/// takes the dial gate of the Point, settles the Session, and reads the
+/// answer of the Target gate. A listing sends one update per
 /// part and one final. A stat sends one final.
 async fn handle_files_flow(
     daemon: &Arc<Daemon>,

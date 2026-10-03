@@ -168,8 +168,10 @@ pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, reverse: bool) {
     });
 }
 
-/// The visible form of a name: an escape for every byte that is no
-/// UTF-8, and the escapes of [`visible_one_line`] for the rest.
+/// The visible form of a name.
+///
+/// A byte that is no UTF-8 takes an escape. The rest takes the escapes
+/// of [`visible_one_line`].
 pub fn visible_bytes(bytes: &[u8]) -> String {
     let mut text = String::new();
     for chunk in bytes.utf8_chunks() {
@@ -404,8 +406,8 @@ mod tests {
             .collect()
     }
 
-    /// The folders come first in every order, the key orders each
-    /// group, and the reverse flips the order inside each group.
+    /// The folders come first in every order. The key orders each group,
+    /// and the reverse flips the order inside each group.
     ///
     /// Falsification: sort by the key alone, without the group. A file
     /// then comes before a folder, and the test goes RED.
