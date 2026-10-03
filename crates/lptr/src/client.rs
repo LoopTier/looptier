@@ -29,7 +29,7 @@ use tokio::time::Duration;
 /// That is 88 seconds. The other simple calls stay below it.
 /// `point paths` waits at the gate, dials, and sends one latency probe.
 /// That is 70 seconds. The reverse path of `grant add` waits at the
-/// gate, dials, and waits 20 seconds for the answer of the peer
+/// gate and dials. Then it waits 20 seconds for the answer of the peer
 /// (`GRANT_STREAM_ANSWER_SECS`). That is 85 seconds. `network add` runs
 /// alone under the 25-second join deadline (`NETWORK_JOIN_DEADLINE`).
 /// The remainder is the margin.

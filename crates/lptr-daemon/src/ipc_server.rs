@@ -5260,8 +5260,8 @@ mod tests {
         if gate.try_lock().is_ok() {
             return Some("the terminal command must dial behind the gate".to_string());
         }
-        // The ping takes a reference to the gate in the same step that
-        // puts it in the queue of the gate.
+        // The ping takes a reference to the gate. In the same step it
+        // goes into the queue of the gate.
         let others = Arc::strong_count(&gate);
         let ping = {
             let daemon = Arc::clone(&ends.controller);
@@ -5325,8 +5325,8 @@ mod tests {
     /// The Session stays open with its stream, and the overlay gets no
     /// dial. Both commands run through their production entries, on
     /// four worker threads, for 50 rounds. The Target holds the dial of
-    /// the terminal command until the ping waits at the gate, so each
-    /// round meets the queued order.
+    /// the terminal command until the ping waits at the gate. Each round
+    /// therefore meets the queued order.
     ///
     /// Falsification: let `open_terminal_stream` drop the hold before it
     /// sends the open of its stream. Most rounds then lose the stream,

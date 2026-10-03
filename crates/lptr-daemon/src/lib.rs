@@ -5466,8 +5466,8 @@ impl Daemon {
 ///
 /// The call takes no dial gate. A command of the Service dials through
 /// `router::gated_session`, which takes the gate of the Point first.
-/// Two dials of one Point without the gate meet in admission, and the
-/// later one retires the Session of the earlier one.
+/// Two dials of one Point without the gate meet in admission. The later
+/// one then retires the Session of the earlier one.
 pub async fn dial_session_on(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
