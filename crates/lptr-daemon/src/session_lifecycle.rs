@@ -1081,7 +1081,7 @@ impl Daemon {
                 let live =
                     !current.retired && !current.request.is_closed() && !current.task.is_finished();
                 if live && table.draining(&peer).is_some() {
-                    // A third Session of the pair. The older loser keeps
+                    // A third Session of the peer. The older loser keeps
                     // draining, and the candidate closes.
                     return Ok(current.request.clone());
                 }

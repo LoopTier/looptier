@@ -6522,7 +6522,7 @@ const ECHO_ROUNDS: usize = 10;
 /// Each Service holds a record of the other with a grant and a control
 /// link. Each serves a terminal stream with an echo, so a case reads
 /// the bytes of a stream back.
-struct DrainPair {
+struct DrainServices {
     /// The Service whose dial wins the tie-break: the smaller Device ID.
     winner: Arc<Daemon>,
     /// The other Service.
@@ -6550,7 +6550,7 @@ struct DrainCandidate<S> {
     session: Session,
 }
 
-impl DrainPair {
+impl DrainServices {
     /// Start two Services that control each other.
     fn start() -> Self {
         let dir_one = tempfile::TempDir::new().unwrap();
@@ -6742,7 +6742,7 @@ async fn drain_ends_within(daemon: &Daemon, peer: &DeviceId, bound: Duration) ->
 
 /// The drain of a simultaneous dial with streams on both Sessions.
 struct DrainRace {
-    pair: DrainPair,
+    services: DrainServices,
     /// The connection that the loser dialed: it drains.
     lost: DrainLink,
     /// The connection that the winner dialed: it is active.
@@ -6761,28 +6761,28 @@ impl DrainRace {
     /// The winner admits its Session and opens one stream when
     /// `winner_stream` is set. The hold then releases.
     async fn run(loser_streams: usize, winner_stream: bool) -> Self {
-        let pair = DrainPair::start();
-        let winner_id = pair.winner.identity().device_id().clone();
-        let lost = DrainPair::link(&pair.loser, &pair.winner).await;
+        let services = DrainServices::start();
+        let winner_id = services.winner.identity().device_id().clone();
+        let lost = DrainServices::link(&services.loser, &services.winner).await;
         let mut opened = Vec::new();
         for _ in 0..loser_streams {
             opened.push(open_echo(&lost.dialer).await);
         }
-        let (dial, listen) = DrainPair::handshake(&pair.winner, &pair.loser).await;
+        let (dial, listen) = DrainServices::handshake(&services.winner, &services.loser).await;
         let dialer_id = dial.session.id();
         let listener_id = listen.session.id();
-        let hold = pair
+        let hold = services
             .loser
             .hold_admission_for_test(winner_id.clone())
             .await
             .unwrap();
-        let loser = Arc::clone(&pair.loser);
+        let loser = Arc::clone(&services.loser);
         let held = tokio::spawn(async move {
             loser
                 .admit_session(listen.stream, listen.outcome, listen.session)
                 .await
         });
-        let dialer = pair
+        let dialer = services
             .winner
             .admit_session(dial.stream, dial.outcome, dial.session)
             .await
@@ -6811,7 +6811,7 @@ impl DrainRace {
             read_admission(stream).await;
         }
         Self {
-            pair,
+            services,
             lost,
             won: DrainLink {
                 dialer,
@@ -6825,11 +6825,11 @@ impl DrainRace {
     }
 
     fn winner_id(&self) -> DeviceId {
-        self.pair.winner.identity().device_id().clone()
+        self.services.winner.identity().device_id().clone()
     }
 
     fn loser_id(&self) -> DeviceId {
-        self.pair.loser.identity().device_id().clone()
+        self.services.loser.identity().device_id().clone()
     }
 }
 
@@ -6871,17 +6871,17 @@ async fn a_simultaneous_dial_keeps_both_streams() {
     assert!(!race.won.listener.is_closed());
     // Each table holds one active and one draining Session.
     assert_eq!(
-        slots(&race.pair.winner, &loser),
+        slots(&race.services.winner, &loser),
         (Some(race.won.dialer_id), Some(race.lost.listener_id)),
         "the winner end: the winner active, the loser draining"
     );
     assert_eq!(
-        slots(&race.pair.loser, &winner),
+        slots(&race.services.loser, &winner),
         (Some(race.won.listener_id), Some(race.lost.dialer_id)),
         "the loser end: the winner active, the loser draining"
     );
-    assert_eq!(race.pair.winner.sessions().lock().unwrap().len(), 1);
-    assert_eq!(race.pair.loser.sessions().lock().unwrap().len(), 1);
+    assert_eq!(race.services.winner.sessions().lock().unwrap().len(), 1);
+    assert_eq!(race.services.loser.sessions().lock().unwrap().len(), 1);
 }
 
 /// Both ends name the same winner, and new streams go to it.
@@ -6904,7 +6904,10 @@ async fn both_ends_name_the_same_winner() {
     );
     // A local open of each end takes the active Session of the peer.
     let mut fresh = Vec::new();
-    for (daemon, peer) in [(&race.pair.winner, &loser), (&race.pair.loser, &winner)] {
+    for (daemon, peer) in [
+        (&race.services.winner, &loser),
+        (&race.services.loser, &winner),
+    ] {
         let sender = daemon
             .session_channels()
             .lock()
@@ -6927,33 +6930,33 @@ async fn both_ends_name_the_same_winner() {
     // The winner is active on both ends, and it is the Session that the
     // smaller ID dialed.
     {
-        let table = race.pair.winner.sessions().lock().unwrap();
+        let table = race.services.winner.sessions().lock().unwrap();
         let active = table.get(&loser).unwrap();
         assert_eq!(active.id(), race.won.dialer_id);
         assert!(active.is_initiator(), "the smaller ID dialed it");
     }
     {
-        let table = race.pair.loser.sessions().lock().unwrap();
+        let table = race.services.loser.sessions().lock().unwrap();
         let active = table.get(&winner).unwrap();
         assert_eq!(active.id(), race.won.listener_id);
         assert!(!active.is_initiator());
     }
     // The winner carries its first stream and the two new ones.
     assert_eq!(
-        stream_count(&race.pair.winner, &loser, race.won.dialer_id),
+        stream_count(&race.services.winner, &loser, race.won.dialer_id),
         Some(3)
     );
     assert_eq!(
-        stream_count(&race.pair.loser, &winner, race.won.listener_id),
+        stream_count(&race.services.loser, &winner, race.won.listener_id),
         Some(3)
     );
     // No new stream runs on the loser.
     assert_eq!(
-        stream_count(&race.pair.winner, &loser, race.lost.listener_id),
+        stream_count(&race.services.winner, &loser, race.lost.listener_id),
         Some(1)
     );
     assert_eq!(
-        stream_count(&race.pair.loser, &winner, race.lost.dialer_id),
+        stream_count(&race.services.loser, &winner, race.lost.dialer_id),
         Some(1)
     );
     assert!(echo_round(&mut race.loser_streams[0], 1).await);
@@ -6978,11 +6981,11 @@ async fn a_streamed_loser_closes_after_its_last_stream() {
     drop(first);
     // One stream still lives: the loser stays on both ends.
     assert!(
-        !drain_ends_within(&race.pair.winner, &loser, Duration::from_millis(300)).await,
+        !drain_ends_within(&race.services.winner, &loser, Duration::from_millis(300)).await,
         "the loser stays open while one stream lives"
     );
     assert_eq!(
-        slots(&race.pair.loser, &winner).1,
+        slots(&race.services.loser, &winner).1,
         Some(race.lost.dialer_id)
     );
     assert!(!race.lost.dialer.is_closed());
@@ -6991,11 +6994,11 @@ async fn a_streamed_loser_closes_after_its_last_stream() {
     // The liveness interval of a Session is 15 seconds.
     let bound = Duration::from_secs(15);
     assert!(
-        drain_ends_within(&race.pair.loser, &winner, bound).await,
+        drain_ends_within(&race.services.loser, &winner, bound).await,
         "the loser closes on the end that ended the stream"
     );
     assert!(
-        drain_ends_within(&race.pair.winner, &loser, bound).await,
+        drain_ends_within(&race.services.winner, &loser, bound).await,
         "the loser closes on the other end"
     );
     wait_task(&race.lost.dialer).await;
@@ -7019,11 +7022,11 @@ async fn a_streamed_loser_closes_after_its_last_stream() {
     }
     // The winner stays active on both ends.
     assert_eq!(
-        slots(&race.pair.winner, &loser),
+        slots(&race.services.winner, &loser),
         (Some(race.won.dialer_id), None)
     );
     assert_eq!(
-        slots(&race.pair.loser, &winner),
+        slots(&race.services.loser, &winner),
         (Some(race.won.listener_id), None)
     );
 }
@@ -7043,11 +7046,11 @@ async fn a_loser_with_no_stream_closes_at_once() {
     let race = DrainRace::run(0, false).await;
     let (winner, loser) = (race.winner_id(), race.loser_id());
     assert_eq!(
-        slots(&race.pair.winner, &loser),
+        slots(&race.services.winner, &loser),
         (Some(race.won.dialer_id), None)
     );
     assert_eq!(
-        slots(&race.pair.loser, &winner),
+        slots(&race.services.loser, &winner),
         (Some(race.won.listener_id), None)
     );
     // The admission waited for the end of the old task.
@@ -7056,8 +7059,8 @@ async fn a_loser_with_no_stream_closes_at_once() {
         "the loser closed at once"
     );
     assert!(race.lost.listener.task_is_finished());
-    assert_eq!(race.pair.winner.sessions().lock().unwrap().len(), 1);
-    assert_eq!(race.pair.loser.sessions().lock().unwrap().len(), 1);
+    assert_eq!(race.services.winner.sessions().lock().unwrap().len(), 1);
+    assert_eq!(race.services.loser.sessions().lock().unwrap().len(), 1);
     // One end retires the loser with the released reason. The other end
     // retires it too, or reads the close of its peer first.
     let mut replaced = 0;
