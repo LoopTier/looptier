@@ -2,8 +2,9 @@
 //! simultaneous-connect tie-break, and the frame codec of the inner protocol.
 //!
 //! A session pairs a peer identity with a multiplexer. The TLS stream carries
-//! the bytes; the session holds no key material of its own. One session
-//! exists per peer at a time.
+//! the bytes; the session holds no key material of its own. One active
+//! session exists per peer at a time. One draining session can stand next
+//! to it: the loser of a simultaneous dial that still carries streams.
 
 use crate::SecureError;
 use crate::mux::Mux;
@@ -392,18 +393,25 @@ pub fn tiebreak_keep_initiator(local: &DeviceId, remote: &DeviceId) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Session table: one session per peer
+// Session table: one active session per peer
 // ---------------------------------------------------------------------------
 
-/// A table that holds at most one session per remote peer.
+/// A table that holds at most one active session per remote peer.
 ///
 /// When a simultaneous connect produces two sessions for the same peer,
 /// [`insert`](SessionTable::insert) resolves the tie: it keeps the session
 /// whose initiator has the smaller Device ID and drops the other. Both ends
-/// compute the same winner, so exactly one session survives on both ends.
+/// compute the same winner, so exactly one session is active on both ends.
+///
+/// A loser that still carries streams can drain instead of closing. The
+/// table then holds it in the draining slot of the peer, next to the
+/// active session. The slot holds one session per peer at most. A
+/// draining session takes no new stream and never becomes active again.
 pub struct SessionTable {
     /// Active sessions indexed by remote peer.
     sessions: HashMap<DeviceId, Session>,
+    /// Draining sessions indexed by remote peer, one per peer at most.
+    draining: HashMap<DeviceId, Session>,
     /// This device's own Device ID, used for tie-break comparisons.
     local_id: DeviceId,
 }
@@ -413,8 +421,104 @@ impl SessionTable {
     pub fn new(local_id: DeviceId) -> Self {
         Self {
             sessions: HashMap::new(),
+            draining: HashMap::new(),
             local_id,
         }
+    }
+
+    /// Move the active session with this identifier to the draining slot.
+    ///
+    /// The session keeps its task, its streams, and its invalidation
+    /// signal. Its mux takes no new stream from now on. The call sends no
+    /// invalidation, so the task of the session keeps running.
+    ///
+    /// The call returns `false` and changes nothing in two cases. The
+    /// active session of the peer has another identifier, or the
+    /// draining slot of the peer is full.
+    pub fn start_drain(&mut self, peer: &DeviceId, id: SessionId) -> bool {
+        if self.draining.contains_key(peer)
+            || !self
+                .sessions
+                .get(peer)
+                .is_some_and(|session| session.id() == id)
+        {
+            return false;
+        }
+        let Some(mut session) = self.sessions.remove(peer) else {
+            return false;
+        };
+        session.mux.set_draining();
+        self.draining.insert(peer.clone(), session);
+        true
+    }
+
+    /// Put a session that never became active into the draining slot.
+    ///
+    /// A candidate that loses the tie-break with open streams drains this
+    /// way. A full slot refuses the session and gives it back to the
+    /// caller, which then closes it.
+    pub fn insert_draining(&mut self, mut session: Session) -> Result<(), Session> {
+        if self.draining.contains_key(session.peer()) {
+            return Err(session);
+        }
+        session.mux.set_draining();
+        self.draining.insert(session.peer().clone(), session);
+        Ok(())
+    }
+
+    /// Return the draining session of a peer, if one exists.
+    pub fn draining(&self, peer: &DeviceId) -> Option<&Session> {
+        self.draining.get(peer)
+    }
+
+    /// Return every draining session of the table in no fixed order.
+    pub fn iter_draining(&self) -> impl Iterator<Item = &Session> {
+        self.draining.values()
+    }
+
+    /// Remove the draining session of a peer and signal its task.
+    ///
+    /// The caller retires a loser this way when a newer session needs
+    /// the slot. The task reads the replacement signal and ends.
+    pub fn retire_draining(&mut self, peer: &DeviceId) -> Option<Session> {
+        let session = self.draining.remove(peer)?;
+        session
+            .invalidation
+            .send_replace(Some(SessionInvalidation::Replaced));
+        Some(session)
+    }
+
+    /// Return the session with this identifier, active or draining.
+    pub fn get_by_id(&self, peer: &DeviceId, id: SessionId) -> Option<&Session> {
+        self.sessions
+            .get(peer)
+            .filter(|session| session.id() == id)
+            .or_else(|| self.draining.get(peer).filter(|session| session.id() == id))
+    }
+
+    /// Return the session with this identifier mutably, active or
+    /// draining.
+    ///
+    /// The task of a session reaches its mux through this call. A move
+    /// to the draining slot therefore does not cut the task off.
+    pub fn get_by_id_mut(&mut self, peer: &DeviceId, id: SessionId) -> Option<&mut Session> {
+        if self
+            .sessions
+            .get(peer)
+            .is_some_and(|session| session.id() == id)
+        {
+            return self.sessions.get_mut(peer);
+        }
+        self.draining
+            .get_mut(peer)
+            .filter(|session| session.id() == id)
+    }
+
+    /// Return whether the session with this identifier drains.
+    pub fn is_draining(&self, peer: &DeviceId, id: SessionId) -> bool {
+        self.draining
+            .get(peer)
+            .is_some_and(|session| session.id() == id)
     }
 
     /// Apply the existing selection rule without changing either session.
@@ -475,21 +579,26 @@ impl SessionTable {
 
     /// Invalidate only the session that owns the operation.
     ///
-    /// The signal requests cleanup. The caller must separately observe task completion.
+    /// The session can be active or draining. The signal requests
+    /// cleanup. The caller must separately observe task completion.
     pub fn invalidate_if_id(
         &mut self,
         peer: &DeviceId,
         id: SessionId,
         reason: SessionInvalidation,
     ) -> bool {
-        if !self
+        let slot = if self
             .sessions
             .get(peer)
             .is_some_and(|session| session.id() == id)
         {
+            &mut self.sessions
+        } else if self.is_draining(peer, id) {
+            &mut self.draining
+        } else {
             return false;
-        }
-        if let Some(session) = self.sessions.remove(peer) {
+        };
+        if let Some(session) = slot.remove(peer) {
             session.invalidation.send_replace(Some(reason));
         }
         true
@@ -538,12 +647,12 @@ impl SessionTable {
         self.sessions.values()
     }
 
-    /// The number of active sessions.
+    /// The number of active sessions. Draining sessions do not count.
     pub fn len(&self) -> usize {
         self.sessions.len()
     }
 
-    /// Return `true` when the table holds no sessions.
+    /// Return `true` when the table holds no active sessions.
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
     }
@@ -554,6 +663,7 @@ impl std::fmt::Debug for SessionTable {
         f.debug_struct("SessionTable")
             .field("local_id", &self.local_id)
             .field("session_count", &self.sessions.len())
+            .field("draining_count", &self.draining.len())
             .finish_non_exhaustive()
     }
 }
@@ -1089,5 +1199,120 @@ mod tests {
         );
         assert_eq!(old_metadata.id(), old_id);
         assert_eq!(old_metadata.established_at(), shared_at);
+    }
+
+    /// A loser with streams moves to the draining slot and keeps its task.
+    ///
+    /// The winner then takes the active slot with no eviction. The move
+    /// sends no invalidation, and the task reaches the loser by its ID.
+    /// The tie-break rule stays as it was.
+    ///
+    /// Falsification: send the replacement signal in `start_drain`. The
+    /// assertion on the loser signal then goes RED.
+    #[test]
+    fn a_streamed_loser_moves_to_the_draining_slot() {
+        let local = test_id(40);
+        let peer = test_id(41);
+        let keep_initiator = tiebreak_keep_initiator(&local, &peer);
+        let mut table = SessionTable::new(local);
+        let mut loser = Session::new(peer.clone(), SessionMode::Linked, !keep_initiator);
+        loser.mux_mut().open_stream("terminal").unwrap();
+        let loser_id = loser.id();
+        let loser_signal = loser.invalidation_receiver();
+        assert!(table.insert(loser).is_none());
+
+        let winner = Session::new(peer.clone(), SessionMode::Linked, keep_initiator);
+        let winner_id = winner.id();
+        assert!(
+            table.permits_replacement(&winner),
+            "the tie-break names the winner"
+        );
+
+        assert!(table.start_drain(&peer, loser_id));
+        assert!(table.get(&peer).is_none(), "the active slot is free");
+        assert!(table.is_draining(&peer, loser_id));
+        let draining = table.draining(&peer).expect("the loser drains");
+        assert_eq!(draining.id(), loser_id);
+        assert!(draining.mux().is_draining());
+        assert_eq!(draining.mux().data_stream_count(), 1);
+        assert_eq!(*loser_signal.borrow(), None, "the drain sends no signal");
+        assert!(table.get_by_id_mut(&peer, loser_id).is_some());
+
+        assert!(table.insert(winner).is_none(), "the winner evicts nothing");
+        assert_eq!(table.get(&peer).map(Session::id), Some(winner_id));
+        assert_eq!(
+            table.get_by_id(&peer, winner_id).map(Session::id),
+            Some(winner_id)
+        );
+        assert_eq!(
+            table.get_by_id(&peer, loser_id).map(Session::id),
+            Some(loser_id)
+        );
+        assert!(!table.is_draining(&peer, winner_id));
+        assert_eq!(table.len(), 1, "the count names active sessions");
+        assert_eq!(table.iter_draining().count(), 1);
+
+        // The task of the loser removes it by its ID at its end.
+        assert!(table.remove_if_id(&peer, loser_id));
+        assert_eq!(*loser_signal.borrow(), Some(SessionInvalidation::Removed));
+        assert!(table.draining(&peer).is_none());
+        assert_eq!(table.get(&peer).map(Session::id), Some(winner_id));
+    }
+
+    /// A peer has one draining session at most.
+    ///
+    /// A second drain and a second draining insert both fail and change
+    /// nothing. A retired loser frees the slot. The removal of the peer
+    /// leaves the draining session to its own end.
+    ///
+    /// Falsification: drop the full-slot check from `start_drain`. The
+    /// second drain then succeeds, and the first assertion on it goes RED.
+    #[test]
+    fn a_peer_has_one_draining_session_at_most() {
+        let local = test_id(42);
+        let peer = test_id(43);
+        let mut table = SessionTable::new(local);
+        let older = Session::new(peer.clone(), SessionMode::Linked, true);
+        let older_id = older.id();
+        let older_signal = older.invalidation_receiver();
+        table.insert(older);
+        assert!(table.start_drain(&peer, older_id));
+
+        let newer = Session::new(peer.clone(), SessionMode::Linked, true);
+        let newer_id = newer.id();
+        table.insert(newer);
+        assert!(
+            !table.start_drain(&peer, newer_id),
+            "the slot holds the older loser"
+        );
+        assert_eq!(table.get(&peer).map(Session::id), Some(newer_id));
+        assert_eq!(table.draining(&peer).map(Session::id), Some(older_id));
+        assert!(
+            !table.start_drain(&peer, older_id),
+            "no active session has that ID"
+        );
+
+        let third = Session::new(peer.clone(), SessionMode::Linked, false);
+        let third_id = third.id();
+        let refused = table
+            .insert_draining(third)
+            .expect_err("the full slot gives the session back");
+        assert_eq!(refused.id(), third_id);
+        assert_eq!(table.draining(&peer).map(Session::id), Some(older_id));
+
+        let retired = table.retire_draining(&peer).expect("the loser retires");
+        assert_eq!(retired.id(), older_id);
+        assert_eq!(*older_signal.borrow(), Some(SessionInvalidation::Replaced));
+        table
+            .insert_draining(refused)
+            .expect("the free slot takes the session");
+        assert!(table.is_draining(&peer, third_id));
+        assert!(table.draining(&peer).unwrap().mux().is_draining());
+
+        // The removal of the peer takes the active session only.
+        assert_eq!(table.remove(&peer).map(|s| s.id()), Some(newer_id));
+        assert!(table.is_draining(&peer, third_id));
+        assert!(table.invalidate_if_id(&peer, third_id, SessionInvalidation::Removed));
+        assert!(table.draining(&peer).is_none());
     }
 }
