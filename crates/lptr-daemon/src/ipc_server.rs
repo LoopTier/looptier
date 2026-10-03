@@ -5708,8 +5708,8 @@ mod tests {
     /// error. It sends nothing to the Session, so it opens no stream.
     ///
     /// Falsification: let `grant_add_over_session` take the live Session
-    /// with no hold. The command then sends the open of the grant stream,
-    /// and the channel check goes RED.
+    /// with no hold. The command then sends the open of the grant stream
+    /// and waits for an answer. The first assertion goes RED.
     #[tokio::test(start_paused = true)]
     async fn a_reverse_grant_after_a_gate_timeout_opens_no_stream() {
         let (daemon, peer, _tmp) = controller_with_point(53);
