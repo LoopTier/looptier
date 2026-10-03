@@ -5753,6 +5753,75 @@ mod tests {
         assert!(has_session(&daemon, &peer), "the live Session stays");
     }
 
+    /// The reverse grant opens the gate before it writes the grant.
+    ///
+    /// A live Session serves the reverse grant. A plain thread holds the
+    /// lock of the trust store. The Target then answers that it wrote its
+    /// marker, and the write of the grant waits for the store. Another
+    /// command of the Point takes the gate in that time. After the thread
+    /// opens the store, the grant goes in.
+    ///
+    /// Falsification: keep the hold of `grant_add_over_session` to its
+    /// end. The gate then stays held through the write, and the take of
+    /// the gate goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reverse_grant_opens_the_gate_before_its_disk_write() {
+        let (daemon, peer, _tmp) = controller_with_point(57);
+        let mut commands = local_session(&daemon, &peer, 0);
+        let grant = {
+            let daemon = Arc::clone(&daemon);
+            let peer = peer.clone();
+            tokio::spawn(async move { crate::grant_add_over_session(&daemon, &peer).await })
+        };
+        let bound = tokio::time::Duration::from_secs(5);
+        let reply = match tokio::time::timeout(bound, commands.recv()).await {
+            Ok(Some(SessionCmd::OpenGrantStream { reply })) => reply,
+            other => panic!("the reverse grant must open its stream: {other:?}"),
+        };
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (open_tx, open_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let store = Arc::clone(daemon.trust_store());
+            std::thread::spawn(move || {
+                let _locked = store.lock().expect("the store lock must hold");
+                let _ = locked_tx.send(());
+                let _ = open_rx.recv_timeout(std::time::Duration::from_secs(30));
+            })
+        };
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the thread must hold the store");
+        reply
+            .send(crate::GrantStreamAnswer::Written)
+            .expect("the reverse grant must wait for the answer");
+
+        let gate = daemon.dial_gate(&peer);
+        let taken = tokio::time::timeout(bound, gate.lock()).await.is_ok();
+        let _ = open_tx.send(());
+        holder.join().expect("the store thread must end");
+        assert!(
+            taken,
+            "another command must take the gate while the grant waits for the store"
+        );
+
+        let answer = tokio::time::timeout(bound, grant)
+            .await
+            .expect("the reverse grant must end")
+            .expect("the grant task must not fail");
+        assert!(
+            matches!(answer, Ok(crate::GrantStreamAnswer::Written)),
+            "the reverse grant must succeed: {answer:?}"
+        );
+        let granted = daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .grant_for(&peer)
+            .is_some();
+        assert!(granted, "this Point holds the grant of the peer");
+    }
+
     /// The terminal command opens the gate before the answer of the
     /// Target.
     ///

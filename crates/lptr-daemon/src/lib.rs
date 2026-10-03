@@ -5357,7 +5357,7 @@ pub async fn grant_add_over_session(
     // The dial gate of the Point stays held to the answer of the peer.
     // The grant stream has no local open reply, so only that answer
     // proves the stream. A command that waits at the gate then reads it.
-    let Some((opened, _hold)) =
+    let Some((opened, hold)) =
         router::dial_under_gate(daemon, peer, None, PING_DIAL_GATE_WAIT).await
     else {
         return Err(ReverseGrantError::Dial(DialError::GateBusy));
@@ -5384,6 +5384,9 @@ pub async fn grant_add_over_session(
         Err(_) => GrantStreamAnswer::NoAnswer,
         Ok(Ok(answer)) => answer,
     };
+    // The answer ends the use of the Session. The gate opens before the
+    // disk write of the grant, so a slow disk holds no other command.
+    drop(hold);
 
     if answer != GrantStreamAnswer::Written {
         return Ok(answer);
