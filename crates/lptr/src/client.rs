@@ -220,12 +220,14 @@ pub async fn call_simple(data_dir: &Path, cmd: &str) -> Result<Option<Vec<u8>>, 
 ///
 /// A terminal command gets [`TERMINAL_FIRST_READ_TIMEOUT_SECS`]. Every
 /// other command gets [`CLIENT_REPLY_TIMEOUT_SECS`]. `terminal result`
-/// reads its stream with no deadline, through [`call_stream_unbounded`].
-pub fn first_reply_deadline(cmd: &str) -> u64 {
+/// gets no deadline, because a result read waits for the end of a
+/// remote command. It reads its stream through [`call_stream_unbounded`].
+pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
     match cmd {
+        CMD_TERMINAL_RESULT => None,
         CMD_TERMINAL_EXEC | CMD_TERMINAL_NEW | CMD_TERMINAL_ATTACH | CMD_TERMINAL_LIST
-        | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => TERMINAL_FIRST_READ_TIMEOUT_SECS,
-        _ => CLIENT_REPLY_TIMEOUT_SECS,
+        | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
+        _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
 }
 
@@ -233,14 +235,17 @@ pub fn first_reply_deadline(cmd: &str) -> u64 {
 ///
 /// The wait for the reply is bounded by [`first_reply_deadline`]. A
 /// service that accepts the connection and never answers produces
-/// [`ClientError::NoReply`].
+/// [`ClientError::NoReply`]. A command with no deadline waits for its
+/// reply.
 pub async fn call_with_params(
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
 ) -> Result<Option<Vec<u8>>, ClientError> {
     let stream = connect(data_dir).await?;
-    let secs = first_reply_deadline(cmd);
+    let Some(secs) = first_reply_deadline(cmd) else {
+        return exchange(stream, cmd, params).await;
+    };
     let deadline = Duration::from_secs(secs);
     match tokio::time::timeout(deadline, exchange(stream, cmd, params)).await {
         Ok(result) => result,
@@ -350,7 +355,7 @@ pub async fn call_stream<F>(
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
-    let first_bound = Some(first_reply_deadline(cmd));
+    let first_bound = first_reply_deadline(cmd);
     stream_with(data_dir, cmd, params, on_update, stop, first_bound).await
 }
 
@@ -1037,15 +1042,49 @@ mod tests {
         ] {
             assert_eq!(
                 first_reply_deadline(cmd),
-                TERMINAL_FIRST_READ_TIMEOUT_SECS,
+                Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
                 "{cmd} reads its first reply under the terminal deadline"
             );
         }
         assert_eq!(
             first_reply_deadline(CMD_NETWORK_LIST),
-            CLIENT_REPLY_TIMEOUT_SECS,
+            Some(CLIENT_REPLY_TIMEOUT_SECS),
             "a simple call keeps its deadline"
         );
+    }
+
+    /// Each terminal command of the IPC surface has its listed deadline.
+    ///
+    /// Six terminal commands wait 150 seconds for their first reply.
+    /// `terminal result` has no deadline. `ping` keeps 90 seconds. A
+    /// terminal command that the surface adds must enter this list.
+    ///
+    /// Falsification: give `terminal result` the deadline of a simple
+    /// call in `first_reply_deadline`. The assertion then goes RED.
+    #[test]
+    fn every_terminal_command_has_its_listed_deadline() {
+        let listed = [
+            (CMD_TERMINAL_EXEC, Some(150)),
+            (CMD_TERMINAL_NEW, Some(150)),
+            (CMD_TERMINAL_ATTACH, Some(150)),
+            (CMD_TERMINAL_LIST, Some(150)),
+            (CMD_TERMINAL_SHOW, Some(150)),
+            (CMD_TERMINAL_STOP, Some(150)),
+            (CMD_TERMINAL_RESULT, None),
+        ];
+        let mut surface: Vec<&str> = REQUEST_KINDS
+            .iter()
+            .copied()
+            .filter(|kind| kind.starts_with("terminal_"))
+            .collect();
+        let mut names: Vec<&str> = listed.iter().map(|(cmd, _)| *cmd).collect();
+        surface.sort_unstable();
+        names.sort_unstable();
+        assert_eq!(surface, names, "the list names each terminal command");
+        for (cmd, deadline) in listed {
+            assert_eq!(first_reply_deadline(cmd), deadline, "the deadline of {cmd}");
+        }
+        assert_eq!(first_reply_deadline(CMD_PING), Some(90), "ping keeps 90 s");
     }
 
     /// One service that reads the request and then stays silent.
@@ -1127,6 +1166,43 @@ mod tests {
         assert!(
             matches!(end, Ok(StreamEnd::Final(None))),
             "the client must wait for the final after the first update: {end:?}"
+        );
+        service.await.expect("the service task must finish");
+    }
+
+    /// A result read has no deadline, also for its first reply.
+    ///
+    /// The service reads the request of `terminal result`. It then stays
+    /// silent for twice the terminal deadline, and it sends the final.
+    /// The client reads that final. The clock of the test is paused, so
+    /// the test takes no real time.
+    ///
+    /// Falsification: let `call_stream_unbounded` pass the deadline of a
+    /// simple call. The read then ends with no reply, and the test goes
+    /// RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_read_waits_for_a_silent_service() {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let silence = Duration::from_secs(TERMINAL_FIRST_READ_TIMEOUT_SECS * 2);
+        let listener =
+            UnixListener::bind(dir.path().join("lptr.sock")).expect("the socket must bind");
+        let service = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("the client must connect");
+            let _request: ClientMsg = read_msg(&mut stream).await.expect("the request must read");
+            tokio::time::sleep(silence).await;
+            let _ = write_msg(&mut stream, &ServerMsg::ok_empty()).await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let end =
+            call_stream_unbounded(dir.path(), CMD_TERMINAL_RESULT, &[], |_| Ok(()), None).await;
+        assert!(
+            matches!(end, Ok(StreamEnd::Final(None))),
+            "the result read must wait for the final: {end:?}"
+        );
+        assert!(
+            started.elapsed() >= silence,
+            "the result read waits through the silence"
         );
         service.await.expect("the service task must finish");
     }

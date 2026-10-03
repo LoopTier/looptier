@@ -71,7 +71,9 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(30);
 /// The Service may dial the Point and start the holder first. The bound
 /// is the first-reply deadline of a terminal command.
 fn attach_bound() -> Duration {
-    Duration::from_secs(client::first_reply_deadline(CMD_TERMINAL_ATTACH))
+    let secs = client::first_reply_deadline(CMD_TERMINAL_ATTACH)
+        .unwrap_or(client::TERMINAL_FIRST_READ_TIMEOUT_SECS);
+    Duration::from_secs(secs)
 }
 
 /// The variable that names the event log of a test build.
@@ -843,6 +845,34 @@ mod tests {
             attach_bound().as_secs(),
             client::TERMINAL_FIRST_READ_TIMEOUT_SECS,
             "the attach wait covers the open phase of the Service"
+        );
+    }
+
+    /// The attach wait on a silent Service ends at the terminal deadline.
+    ///
+    /// The reply channel stays open and carries nothing. The wait then
+    /// ends with no reply, and the error names the terminal deadline.
+    /// The clock of the test is paused, so the test takes no real time.
+    ///
+    /// Falsification: let `wait_attached` take the deadline of a simple
+    /// call. The error then names 90 seconds, and the test goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_attach_wait_ends_at_the_terminal_deadline() {
+        let (_service, mut server) = mpsc::channel(1);
+        let started = Instant::now();
+        let waited = wait_attached(&mut server, |_| {}).await;
+        match waited {
+            Err(ClientError::NoReply(secs)) => assert_eq!(
+                secs,
+                client::TERMINAL_FIRST_READ_TIMEOUT_SECS,
+                "the error names the terminal deadline"
+            ),
+            Err(error) => panic!("the wait must end with no reply: {error:?}"),
+            Ok(_) => panic!("a silent Service sends no attach answer"),
+        }
+        assert!(
+            started.elapsed() >= Duration::from_secs(client::TERMINAL_FIRST_READ_TIMEOUT_SECS),
+            "the wait lasts the whole terminal deadline"
         );
     }
 
