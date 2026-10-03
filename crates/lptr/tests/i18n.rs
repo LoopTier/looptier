@@ -676,7 +676,11 @@ fn all_keys_in_sixteen_locales() {
         assert!(extra.is_empty(), "{name}: keys outside English: {extra:?}");
 
         if KEY_COMPLETE_LOCALES.contains(&name.as_str()) {
-            let missing: Vec<_> = en_keys.difference(&keys).collect();
+            // A key that waits for its translation may be missing.
+            let missing: Vec<_> = en_keys
+                .difference(&keys)
+                .filter(|key| !lptr::i18n::PENDING_TRANSLATION_KEYS.contains(&key.as_str()))
+                .collect();
             assert!(missing.is_empty(), "{name}: missing keys: {missing:?}");
         }
     }

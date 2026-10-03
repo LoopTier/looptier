@@ -218,8 +218,9 @@ pub async fn call_simple(data_dir: &Path, cmd: &str) -> Result<Option<Vec<u8>>, 
 
 /// The deadline for the first reply of a command, in seconds.
 ///
-/// A terminal command gets [`TERMINAL_FIRST_READ_TIMEOUT_SECS`]. Every
-/// other command gets [`CLIENT_REPLY_TIMEOUT_SECS`]. `terminal result`
+/// A terminal command and a files command get
+/// [`TERMINAL_FIRST_READ_TIMEOUT_SECS`]. Every other command gets
+/// [`CLIENT_REPLY_TIMEOUT_SECS`]. `terminal result`
 /// gets no deadline, because a result read waits for the end of a
 /// remote command. It reads its stream through [`call_stream_unbounded`].
 pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
@@ -227,6 +228,9 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         CMD_TERMINAL_RESULT => None,
         CMD_TERMINAL_EXEC | CMD_TERMINAL_NEW | CMD_TERMINAL_ATTACH | CMD_TERMINAL_LIST
         | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
+        // A files command opens its stream the way a terminal command
+        // does, so the same open bounds apply.
+        CMD_FILE_LS | CMD_FILE_STAT => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
 }
@@ -1085,6 +1089,31 @@ mod tests {
             assert_eq!(first_reply_deadline(cmd), deadline, "the deadline of {cmd}");
         }
         assert_eq!(first_reply_deadline(CMD_PING), Some(90), "ping keeps 90 s");
+    }
+
+    /// Each files command of the IPC surface has its listed deadline.
+    ///
+    /// A files command opens its stream on the open path of a terminal
+    /// command. Its first reply therefore waits 150 seconds. A files
+    /// command that the surface adds must enter this list.
+    ///
+    /// Falsification: drop `CMD_FILE_STAT` from the files arm of
+    /// `first_reply_deadline`. The assertion then goes RED.
+    #[test]
+    fn every_files_command_has_its_listed_deadline() {
+        let listed = [(CMD_FILE_LS, Some(150)), (CMD_FILE_STAT, Some(150))];
+        let mut surface: Vec<&str> = REQUEST_KINDS
+            .iter()
+            .copied()
+            .filter(|kind| kind.starts_with("file_"))
+            .collect();
+        let mut names: Vec<&str> = listed.iter().map(|(cmd, _)| *cmd).collect();
+        surface.sort_unstable();
+        names.sort_unstable();
+        assert_eq!(surface, names, "the list names each files command");
+        for (cmd, deadline) in listed {
+            assert_eq!(first_reply_deadline(cmd), deadline, "the deadline of {cmd}");
+        }
     }
 
     /// One service that reads the request and then stays silent.

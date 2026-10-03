@@ -73,6 +73,20 @@ enum Command {
         #[command(subcommand)]
         action: TerminalAction,
     },
+    /// Browse the files of a Point.
+    ///
+    /// A remote argument is `[<point>:]<path>`. The text before the first
+    /// `:` names the Point when it is a Device ID prefix of 4 or more
+    /// base32 characters. Else the whole argument is a path on the default
+    /// Point. Write `./` or `/` before a path whose first part looks like
+    /// a prefix. A relative path and `~/` start at the home of the Point
+    /// user. An empty path is that home.
+    ///
+    /// Example: `lptr file ls <point>:~ --sort size --reverse`.
+    File {
+        #[command(subcommand)]
+        action: FileAction,
+    },
     /// Run the session holder of this Point.
     ///
     /// The Service starts the holder at the first request that needs
@@ -376,6 +390,56 @@ enum TerminalAction {
         args: Vec<String>,
         #[command(flatten)]
         network: NetworkArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum FileAction {
+    /// List one folder of a Point.
+    ///
+    /// The folders come first in every order. Names that start with `.`
+    /// are hidden without `--all`. `--json` holds every entry with its
+    /// hidden flag.
+    ///
+    /// Example: `lptr file ls <point>:~/docs --sort modified --reverse`.
+    #[command(
+        override_usage = "lptr file ls [<point>:]<path> [--sort name|modified|size|kind] [--reverse] [--all] [--network <name>] [--json]"
+    )]
+    Ls {
+        /// `[<point>:]<path>`: the folder on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// The sort key inside each group.
+        #[arg(long, value_enum, default_value_t = commands::files::SortKey::Name)]
+        sort: commands::files::SortKey,
+        /// Reverse the order inside each group.
+        #[arg(long)]
+        reverse: bool,
+        /// Show the names that start with `.`.
+        #[arg(long)]
+        all: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the kind, size, mode, time, and absolute path of one path.
+    ///
+    /// A folder adds the number of its direct children. A link shows its
+    /// target and is never followed.
+    ///
+    /// Example: `lptr file stat <point>:~/notes.txt --json`.
+    #[command(override_usage = "lptr file stat [<point>:]<path> [--network <name>] [--json]")]
+    Stat {
+        /// `[<point>:]<path>`: the path on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1197,6 +1261,47 @@ fn main() {
                 )
             }
         },
+        Command::File { action } => match action {
+            FileAction::Ls {
+                remote,
+                network,
+                sort,
+                reverse,
+                all,
+                json,
+            } => {
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let args = commands::files::LsArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    path,
+                    sort,
+                    reverse,
+                    all,
+                    json,
+                };
+                let result = run_async(commands::files::run_ls(&cat, &data_dir, args));
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Stat {
+                remote,
+                network,
+                json,
+            } => {
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let result = run_async(commands::files::run_stat(
+                    &cat,
+                    &data_dir,
+                    point.value.clone(),
+                    network.network,
+                    path,
+                    json,
+                ));
+                with_point_note(&cat, &point, result)
+            }
+        },
         // The two removed groups print the catalog hint that names the
         // new group. The exit code is the usage code.
         Command::RetiredControlGroup { .. } => {
@@ -1226,6 +1331,15 @@ fn main() {
         }
         process::exit(lptr_ipc::EXIT_CODE_ERROR);
     }
+}
+
+/// Run one client call on a runtime of its own.
+fn run_async(
+    call: impl std::future::Future<Output = Result<(), ClientError>>,
+) -> Result<(), CliError> {
+    let runtime =
+        tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
+    runtime.block_on(call).map_err(CliError::Client)
 }
 
 /// Helper: decode a body or return an error string.

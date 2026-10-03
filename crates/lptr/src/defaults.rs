@@ -532,9 +532,70 @@ pub fn split_point(mut positionals: Vec<String>, trailing: usize) -> (Option<Str
     }
 }
 
+/// Split one remote argument of a Files command by the colon rule.
+///
+/// The text before the first `:` names the Point when it is a valid
+/// Device ID prefix: 4 to 52 base32 characters. The rest is the path on
+/// that Point, and it can be empty. Every other argument is a path on
+/// the default Point, whole. A path whose first part looks like a prefix
+/// takes `./` or `/` in front, as with scp. The rule reads no trust
+/// store, so it never asks which Points exist.
+///
+/// The Point that the split gives goes to [`resolve_point_here`] as the
+/// positional value.
+pub fn split_remote(argument: &str) -> (Option<String>, String) {
+    if let Some((prefix, path)) = argument.split_once(':') {
+        let length = prefix.len();
+        let base32 = prefix
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'2'..=b'7'));
+        if base32
+            && (lptr_identity::device_id::MIN_PREFIX_LEN..=lptr_identity::device_id::FULL_LEN)
+                .contains(&length)
+        {
+            return (Some(prefix.to_string()), path.to_string());
+        }
+    }
+    (None, argument.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A valid prefix before the first colon names the Point. Every
+    /// other argument is a path on the default Point.
+    ///
+    /// Falsification: take the text before any colon as the Point. The
+    /// `./abcd:x` case then names the Point `./abcd`, and the test goes
+    /// RED.
+    #[test]
+    fn split_remote_reads_the_colon_rule() {
+        let split = |text: &str| split_remote(text);
+        assert_eq!(split("abcd:"), (Some("abcd".to_string()), String::new()));
+        assert_eq!(
+            split("abcd:~/x"),
+            (Some("abcd".to_string()), "~/x".to_string())
+        );
+        assert_eq!(
+            split("ABCD:x:y"),
+            (Some("ABCD".to_string()), "x:y".to_string())
+        );
+        assert_eq!(split("abcd"), (None, "abcd".to_string()));
+        assert_eq!(split("./abcd:x"), (None, "./abcd:x".to_string()));
+        assert_eq!(split("/abcd:x"), (None, "/abcd:x".to_string()));
+        assert_eq!(split("abc:x"), (None, "abc:x".to_string()));
+        assert_eq!(split("abc1:x"), (None, "abc1:x".to_string()));
+        assert_eq!(
+            split(&format!("{FULL_ID}:x")),
+            (Some(FULL_ID.to_string()), "x".to_string())
+        );
+        assert_eq!(
+            split(&format!("{FULL_ID}a:x")),
+            (None, format!("{FULL_ID}a:x"))
+        );
+        assert_eq!(split(""), (None, String::new()));
+    }
 
     /// A full Device ID for the cases.
     const FULL_ID: &str = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst";
