@@ -124,6 +124,7 @@ mod tests {
             port: 47100,
             latency_us: None,
             active,
+            draining: false,
         }
     }
 

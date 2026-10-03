@@ -3374,6 +3374,8 @@ enum SessionCloseReason {
     CommandChannelClosed,
     LockPoisoned,
     PeerSilent,
+    /// The draining Session lost its last data stream.
+    Drained,
 }
 
 impl SessionCloseReason {
@@ -3410,6 +3412,7 @@ impl SessionCloseReason {
             Self::CommandChannelClosed => "command_channel_closed",
             Self::LockPoisoned => "lock_poisoned",
             Self::PeerSilent => "peer_silent",
+            Self::Drained => "drained",
         }
     }
 }
@@ -3797,12 +3800,16 @@ struct GatedSession<'a> {
 /// The return value names the capability of an admitted stream. The
 /// caller then gives that stream to its provider. An error is the
 /// reason that ends the session.
+///
+/// A `refusal` code skips the gate and refuses the stream with that
+/// code. A draining Session answers every open of the peer this way.
 async fn answer_stream_open<S>(
     stream: &mut S,
     key_update: &mut lptr_secure::KeyUpdatePolicy,
     live: &GatedSession<'_>,
     stream_id: u32,
     purpose: &str,
+    refusal: Option<&'static str>,
 ) -> Result<Option<Capability>, SessionCloseReason>
 where
     S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
@@ -3814,11 +3821,12 @@ where
         gate,
         write_stall,
     } = *live;
-    let answer = match gate {
-        Some(gate) => gate.answer(peer_id, purpose),
+    let answer = match (refusal, gate) {
+        (Some(code), _) => GateAnswer::Refuse(code),
+        (None, Some(gate)) => gate.answer(peer_id, purpose),
         // A session that no Service admitted holds no state to decide
         // with. It serves no stream.
-        None => GateAnswer::NoGate,
+        (None, None) => GateAnswer::NoGate,
     };
 
     // Every answer writes one line, and one line only.
@@ -3869,11 +3877,7 @@ where
         let mut table = sessions
             .lock()
             .map_err(|_| SessionCloseReason::LockPoisoned)?;
-        let session = match table.get_mut(peer_id) {
-            Some(session) if Some(session.id()) == session_id => session,
-            Some(_) => return Err(SessionCloseReason::SessionReplaced),
-            None => return Err(SessionCloseReason::SessionRemoved),
-        };
+        let session = session_by_id(&mut table, peer_id, session_id)?;
         let body = match answer {
             GateAnswer::Admit | GateAnswer::GrantWritten => Some(StreamMsg::admit()),
             GateAnswer::Refuse(code) => Some(StreamMsg::refuse(code)),
@@ -3918,6 +3922,27 @@ where
     })
 }
 
+/// Find the Session of one task by its ID, active or draining.
+///
+/// A Session that left both slots gives the reason of its end. Another
+/// active Session of the peer means a replacement. No active Session
+/// means a removal.
+fn session_by_id<'a>(
+    table: &'a mut lptr_secure::session::SessionTable,
+    peer: &DeviceId,
+    id: Option<lptr_secure::session::SessionId>,
+) -> Result<&'a mut lptr_secure::session::Session, SessionCloseReason> {
+    let gone = if table.get(peer).is_some() {
+        SessionCloseReason::SessionReplaced
+    } else {
+        SessionCloseReason::SessionRemoved
+    };
+    match id {
+        Some(id) => table.get_by_id_mut(peer, id).ok_or(gone),
+        None => Err(gone),
+    }
+}
+
 /// Run one call on the mux of a live session.
 ///
 /// The call holds the table lock while it works on the mux. The work is
@@ -3934,11 +3959,7 @@ fn with_mux<T>(
         .sessions
         .lock()
         .map_err(|_| SessionCloseReason::LockPoisoned)?;
-    let session = match table.get_mut(live.peer_id) {
-        Some(session) if Some(session.id()) == live.session_id => session,
-        Some(_) => return Err(SessionCloseReason::SessionReplaced),
-        None => return Err(SessionCloseReason::SessionRemoved),
-    };
+    let session = session_by_id(&mut table, live.peer_id, live.session_id)?;
     Ok(work(session.mux_mut()))
 }
 
@@ -4382,14 +4403,10 @@ where
     let state = match (is_dialer, invalidation) {
         (Some(is_dialer), Some(invalidation)) => Ok((is_dialer, invalidation)),
         _ => (|| {
-            let st = sessions
+            let mut st = sessions
                 .lock()
                 .map_err(|_| SessionCloseReason::LockPoisoned)?;
-            let session = match st.get(&peer_id) {
-                Some(session) if Some(session.id()) == session_id => session,
-                Some(_) => return Err(SessionCloseReason::SessionReplaced),
-                None => return Err(SessionCloseReason::SessionRemoved),
-            };
+            let session = session_by_id(&mut st, &peer_id, session_id)?;
             let ch = session_channels
                 .lock()
                 .map_err(|_| SessionCloseReason::LockPoisoned)?;
@@ -4436,6 +4453,12 @@ where
                             gate: gate.as_ref(),
                             write_stall,
                         };
+                        // A draining Session closes after its last data
+                        // stream. Every event that ends a stream passes
+                        // this loop, so the check here sees each end.
+                        if matches!(with_mux(&live, |mux| mux.is_drained()), Ok(true)) {
+                            break SessionCloseReason::Drained;
+                        }
                         if let Err(reason) = flush_stream_bodies(
                             &mut stream,
                             &mut key_update,
@@ -4474,10 +4497,9 @@ where
                                     Ok(g) => g,
                                     Err(_) => break SessionCloseReason::LockPoisoned,
                                 };
-                                let session = match st.get_mut(&peer_id) {
-                                    Some(s) if Some(s.id()) == session_id => s,
-                                    Some(_) => break SessionCloseReason::SessionReplaced,
-                                    None => break SessionCloseReason::SessionRemoved,
+                                let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                    Ok(s) => s,
+                                    Err(reason) => break reason,
                                 };
                                 session.mux_mut().process_frame(&frame)
                             };
@@ -4490,10 +4512,9 @@ where
                                             Ok(g) => g,
                                             Err(_) => break SessionCloseReason::LockPoisoned,
                                         };
-                                        let session = match st.get_mut(&peer_id) {
-                                            Some(s) if Some(s.id()) == session_id => s,
-                                            Some(_) => break SessionCloseReason::SessionReplaced,
-                                            None => break SessionCloseReason::SessionRemoved,
+                                        let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                            Ok(s) => s,
+                                            Err(reason) => break reason,
                                         };
                                         session.mux_mut().build_pong(token)
                                     };
@@ -4543,6 +4564,7 @@ where
                                         &live,
                                         stream_id,
                                         &purpose,
+                                        None,
                                     )
                                     .await;
                                     let admitted = match gated {
@@ -4575,6 +4597,33 @@ where
                                         }
                                     }
                                 }
+                                Ok(Some(lptr_secure::mux::MuxEvent::OpenRefused {
+                                    stream_id,
+                                    purpose,
+                                })) => {
+                                    // The peer opened a stream on this
+                                    // draining Session. The gate refuses
+                                    // it, and nothing starts for it.
+                                    let live = GatedSession {
+                                        sessions: sessions.as_ref(),
+                                        peer_id: &peer_id,
+                                        session_id,
+                                        gate: gate.as_ref(),
+                                        write_stall,
+                                    };
+                                    if let Err(reason) = answer_stream_open(
+                                        &mut stream,
+                                        &mut key_update,
+                                        &live,
+                                        stream_id,
+                                        &purpose,
+                                        Some(lptr_ipc::ERR_SESSION_DRAINING),
+                                    )
+                                    .await
+                                    {
+                                        break reason;
+                                    }
+                                }
                                 Ok(Some(lptr_secure::mux::MuxEvent::Data { stream_id, data }))
                                     if grant_waiter
                                         .as_ref()
@@ -4592,10 +4641,9 @@ where
                                             Ok(g) => g,
                                             Err(_) => break SessionCloseReason::LockPoisoned,
                                         };
-                                        let session = match st.get_mut(&peer_id) {
-                                            Some(s) if Some(s.id()) == session_id => s,
-                                            Some(_) => break SessionCloseReason::SessionReplaced,
-                                            None => break SessionCloseReason::SessionRemoved,
+                                        let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                            Ok(s) => s,
+                                            Err(reason) => break reason,
                                         };
                                         let frame = session.mux().build_close_stream(stream_id);
                                         session.mux_mut().close_stream(stream_id);
@@ -4795,10 +4843,9 @@ where
                                             Ok(g) => g,
                                             Err(_) => break SessionCloseReason::LockPoisoned,
                                         };
-                                        let session = match st.get_mut(&peer_id) {
-                                            Some(s) if Some(s.id()) == session_id => s,
-                                            Some(_) => break SessionCloseReason::SessionReplaced,
-                                            None => break SessionCloseReason::SessionRemoved,
+                                        let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                            Ok(s) => s,
+                                            Err(reason) => break reason,
                                         };
                                         session.mux_mut().build_ping(token)
                                     };
@@ -4872,10 +4919,9 @@ where
                                             Ok(g) => g,
                                             Err(_) => break SessionCloseReason::LockPoisoned,
                                         };
-                                        let session = match st.get_mut(&peer_id) {
-                                            Some(s) if Some(s.id()) == session_id => s,
-                                            Some(_) => break SessionCloseReason::SessionReplaced,
-                                            None => break SessionCloseReason::SessionRemoved,
+                                        let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                            Ok(s) => s,
+                                            Err(reason) => break reason,
                                         };
                                         session
                                             .mux_mut()

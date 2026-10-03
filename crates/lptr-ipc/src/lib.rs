@@ -348,6 +348,10 @@ impl IpcError {
 pub const ERR_NO_LINK: &str = "no_link";
 /// Error code: the peer holds no grant on this Point.
 pub const ERR_NO_GRANT: &str = "no_grant";
+/// Error code: the Session drains and takes no new stream.
+///
+/// The opener retries the stream on the active Session of the peer.
+pub const ERR_SESSION_DRAINING: &str = "session_draining";
 /// Error code: no provider serves the asked capability.
 pub const ERR_NO_PROVIDER: &str = "no_provider";
 /// Error code: the point prefix argument is empty.
@@ -883,6 +887,12 @@ pub struct PathInfo {
     pub latency_us: Option<u64>,
     /// Whether this is the currently active path.
     pub active: bool,
+    /// Whether this path is a draining Session.
+    ///
+    /// A draining Session takes no new stream. It closes after its last
+    /// stream ends. An older Service omits the field, which reads false.
+    #[serde(default)]
+    pub draining: bool,
 }
 
 // ---------------------------------------------------------------------------

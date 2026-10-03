@@ -530,6 +530,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 // Mark Local active only when a session exists AND its
                 // connected_profile is None (Local path).
                 active: matches!(session_profile, Some(None)),
+                draining: false,
             });
         }
     }
@@ -566,6 +567,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             port: *p,
             latency_us: None,
             active: session_profile.as_ref().and_then(|sp| sp.as_deref()) == Some(pid.as_str()),
+            draining: false,
         });
     }
 
@@ -585,6 +587,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 port,
                 latency_us: None,
                 active: true,
+                draining: false,
             });
         }
     }
