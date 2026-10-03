@@ -33,6 +33,9 @@ use tokio::time::Duration;
 /// (`GRANT_STREAM_ANSWER_SECS`). That is 85 seconds. `network add` runs
 /// alone under the 25-second join deadline (`NETWORK_JOIN_DEADLINE`).
 /// The remainder is the margin.
+///
+/// A terminal command reads its first reply under
+/// [`TERMINAL_FIRST_READ_TIMEOUT_SECS`].
 pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 
 /// Read deadline for the first message of the link stream, in
@@ -54,6 +57,23 @@ pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 ///
 /// The remainder is the margin.
 pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
+
+/// Read deadline for the first reply of a terminal command, in seconds.
+///
+/// The commands are `exec`, `new`, `attach`, `list`, `show`, and `stop`.
+/// `terminal result` has no deadline for its first reply. The Service
+/// writes the first reply only after it opens the terminal stream. The
+/// bounds of that open phase are these:
+///
+/// - The settle of the Session: 120 seconds
+///   (`TERMINAL_SETTLE_DEADLINE` in `lptr-daemon`). The gate waits, the
+///   dials, and the wait for the Session of another dial share it.
+/// - The reply of the Session to the stream open: 10 seconds
+///   (`EXEC_ACK_BOUND` in `lptr-daemon`).
+/// - The answer of the gate of the Target: 10 seconds, the same bound.
+///
+/// That is 140 seconds. The remainder is the margin.
+pub const TERMINAL_FIRST_READ_TIMEOUT_SECS: u64 = 150;
 
 /// Read deadline for one later message of the link stream, in
 /// seconds.
@@ -206,11 +226,25 @@ pub async fn call_with_params(
     cmd: &str,
     params: &[u8],
 ) -> Result<Option<Vec<u8>>, ClientError> {
+    call_within(data_dir, cmd, params, CLIENT_REPLY_TIMEOUT_SECS).await
+}
+
+/// Send a command with CBOR-encoded parameters, with its own deadline.
+///
+/// The call is [`call_with_params`] with a reply deadline of
+/// `deadline_secs` seconds. A terminal command passes
+/// [`TERMINAL_FIRST_READ_TIMEOUT_SECS`].
+pub async fn call_within(
+    data_dir: &Path,
+    cmd: &str,
+    params: &[u8],
+    deadline_secs: u64,
+) -> Result<Option<Vec<u8>>, ClientError> {
     let stream = connect(data_dir).await?;
-    let deadline = Duration::from_secs(CLIENT_REPLY_TIMEOUT_SECS);
+    let deadline = Duration::from_secs(deadline_secs);
     match tokio::time::timeout(deadline, exchange(stream, cmd, params)).await {
         Ok(result) => result,
-        Err(_) => Err(ClientError::NoReply(CLIENT_REPLY_TIMEOUT_SECS)),
+        Err(_) => Err(ClientError::NoReply(deadline_secs)),
     }
 }
 
@@ -294,10 +328,10 @@ pub enum StreamEnd {
 /// message. `on_update` reads the body of each update. The call
 /// returns the result body of the final message.
 ///
-/// The deadline of a simple call covers the first server message
-/// alone. That message reports the start of the command, or it
-/// refuses it. After it no deadline applies, because a silent command
-/// can run for any time.
+/// The deadline [`TERMINAL_FIRST_READ_TIMEOUT_SECS`] covers the first
+/// server message alone. That message reports the start of the command,
+/// or it refuses it. After it no deadline applies, because a silent
+/// command can run for any time.
 ///
 /// The service can stop under the stream. The connection then closes
 /// with no final message, and the call returns
@@ -316,7 +350,8 @@ pub async fn call_stream<F>(
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
-    stream_with(data_dir, cmd, params, on_update, stop, true).await
+    let first_bound = Some(TERMINAL_FIRST_READ_TIMEOUT_SECS);
+    stream_with(data_dir, cmd, params, on_update, stop, first_bound).await
 }
 
 /// Send a command and read its stream with no deadline at all.
@@ -335,20 +370,20 @@ pub async fn call_stream_unbounded<F>(
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
-    stream_with(data_dir, cmd, params, on_update, stop, false).await
+    stream_with(data_dir, cmd, params, on_update, stop, None).await
 }
 
 /// Send a command and read its stream of updates and its final.
 ///
-/// With `first_bound`, the first server message carries the deadline of
-/// a simple call.
+/// With `first_bound`, the first server message carries that deadline in
+/// seconds.
 async fn stream_with<F>(
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
     mut on_update: F,
     mut stop: Option<tokio::sync::oneshot::Receiver<()>>,
-    first_bound: bool,
+    first_bound: Option<u64>,
 ) -> Result<StreamEnd, ClientError>
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
@@ -357,7 +392,7 @@ where
     let (mut reader, mut writer) = stream.into_split();
     send_request(&mut writer, cmd, params).await?;
 
-    let mut first = first_bound;
+    let mut bound = first_bound;
     loop {
         let message = match stop.as_mut() {
             Some(asked) => {
@@ -367,12 +402,12 @@ where
                         send_stop_input(&mut writer).await?;
                         return Ok(StreamEnd::Stopped);
                     }
-                    message = read_reply(&mut reader, first) => message?,
+                    message = read_reply(&mut reader, bound) => message?,
                 }
             }
-            None => read_reply(&mut reader, first).await?,
+            None => read_reply(&mut reader, bound).await?,
         };
-        first = false;
+        bound = None;
         match message {
             ServerMsg::Update { body } => on_update(&body)?,
             ServerMsg::Final {
@@ -399,19 +434,18 @@ async fn send_stop_input(writer: &mut tokio::net::unix::OwnedWriteHalf) -> Resul
 
 /// Read one message of a reply stream.
 ///
-/// The first message carries the deadline of a simple call. Every
-/// later message carries none.
+/// The first message carries the deadline `bound` in seconds. Every
+/// later message carries none, so the caller passes nothing.
 async fn read_reply(
     reader: &mut tokio::net::unix::OwnedReadHalf,
-    first: bool,
+    bound: Option<u64>,
 ) -> Result<ServerMsg, ClientError> {
-    if !first {
+    let Some(secs) = bound else {
         return read_msg(reader).await.map_err(stream_read_error);
-    }
-    let bound = Duration::from_secs(CLIENT_REPLY_TIMEOUT_SECS);
-    match tokio::time::timeout(bound, read_msg(reader)).await {
+    };
+    match tokio::time::timeout(Duration::from_secs(secs), read_msg(reader)).await {
         Ok(result) => result.map_err(stream_read_error),
-        Err(_) => Err(ClientError::NoReply(CLIENT_REPLY_TIMEOUT_SECS)),
+        Err(_) => Err(ClientError::NoReply(secs)),
     }
 }
 
@@ -913,7 +947,10 @@ mod tests {
     /// path sums to 104 -> RED. Raise `lptr_daemon::NAMED_DIAL_DEADLINE`
     /// to 110 s, the time of two dials -> RED. Raise
     /// `lptr_daemon::GRANT_STREAM_ANSWER_SECS` to 30, so the grant path
-    /// sums to 95 -> RED.
+    /// sums to 95 -> RED. The reverse grant waits at the gate once and
+    /// never waits again. `grant add` reads its first reply under the
+    /// first-read deadline of the link stream, so that deadline covers
+    /// the grant path too.
     #[test]
     fn reply_deadline_stays_above_the_service_bounds() {
         let join = lptr_daemon::NETWORK_JOIN_DEADLINE.as_secs();
@@ -948,5 +985,66 @@ mod tests {
              the reverse grant path: the gate wait, the dial bound, \
              and the answer bound ({grant} s)"
         );
+        assert!(
+            LINK_STREAM_FIRST_READ_TIMEOUT_SECS > grant,
+            "the first read of `grant add` ({LINK_STREAM_FIRST_READ_TIMEOUT_SECS} s) \
+             must stay above the reverse grant path ({grant} s)"
+        );
+    }
+
+    /// The first-reply deadline of a terminal command stays above the
+    /// open phase of the Service.
+    ///
+    /// A terminal command gets its first reply after the Service opens
+    /// the terminal stream. The settle bound covers the gate waits, the
+    /// dials, and the wait for the Session of another dial. Then the
+    /// Session answers the stream open, and the gate of the Target
+    /// answers. Each of the two answers has its own bound. All three
+    /// bounds add up. Without the settle bound, the waits and dials of
+    /// the Service chain to more than the deadline.
+    ///
+    /// Falsification: set `TERMINAL_FIRST_READ_TIMEOUT_SECS` to 90 ->
+    /// RED. Raise `lptr_daemon::TERMINAL_SETTLE_DEADLINE` to 140 s, so
+    /// the open phase sums to 160 -> RED.
+    #[test]
+    fn terminal_first_read_deadline_covers_the_open_phase() {
+        let settle = lptr_daemon::TERMINAL_SETTLE_DEADLINE.as_secs();
+        let stream_open = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let gate_answer = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let open = settle + stream_open + gate_answer;
+        assert!(
+            TERMINAL_FIRST_READ_TIMEOUT_SECS > open,
+            "the first-reply deadline of a terminal command \
+             ({TERMINAL_FIRST_READ_TIMEOUT_SECS} s) must stay above the open phase: \
+             the settle bound, the stream open, and the gate answer ({open} s)"
+        );
+    }
+
+    /// The first reply of a stream has a deadline, and a later reply has
+    /// none.
+    ///
+    /// The service sends the first update at once. It then stays silent
+    /// for longer than the first-reply deadline, and it sends the final.
+    /// The client reads the final. The clock of the test is paused, so
+    /// the test takes no real time.
+    ///
+    /// Falsification: apply the first-reply deadline to every read in
+    /// `stream_with`. The silent wait then ends with no reply, and the
+    /// test goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn stream_reply_has_no_deadline_after_the_first_message() {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let silence = Duration::from_secs(TERMINAL_FIRST_READ_TIMEOUT_SECS * 2);
+        let service = serve_stream(dir.path(), move |mut stream| async move {
+            tokio::time::sleep(silence).await;
+            let _ = write_msg(&mut stream, &ServerMsg::ok_empty()).await;
+        });
+
+        let end = call_stream(dir.path(), "terminal_exec", &[], |_| Ok(()), None).await;
+        assert!(
+            matches!(end, Ok(StreamEnd::Final(None))),
+            "the client must wait for the final after the first update: {end:?}"
+        );
+        service.await.expect("the service task must finish");
     }
 }

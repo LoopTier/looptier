@@ -68,8 +68,9 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(30);
 
 /// The bound of the wait for the attach answer.
 ///
-/// The Service may dial the Point and start the holder first.
-const ATTACH_BOUND: Duration = Duration::from_secs(90);
+/// The Service may dial the Point and start the holder first. The bound
+/// is the first-reply deadline of a terminal command.
+const ATTACH_BOUND: Duration = Duration::from_secs(client::TERMINAL_FIRST_READ_TIMEOUT_SECS);
 
 /// The variable that names the event log of a test build.
 ///
