@@ -80,6 +80,7 @@ async fn new_with_size(fixture: &Fixture, name: &str, cols: u16, rows: u16) -> R
         cols,
         rows,
         attach: false,
+        network: None,
     })
     .expect("the params must encode");
     match call_with_params(fixture.controllers[0].dir(), CMD_TERMINAL_NEW, &params).await {
@@ -213,6 +214,7 @@ async fn oversize_pane_refused() {
         cols: None,
         rows: None,
         control: false,
+        network: None,
     })
     .expect("the params must encode");
     send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)
@@ -296,6 +298,7 @@ async fn oversize_pane_refused() {
         cols: Some(10_000),
         rows: Some(10_000),
         control: false,
+        network: None,
     })
     .expect("the params must encode");
     match call_with_params(fixture.controllers[0].dir(), CMD_TERMINAL_ATTACH, &params).await {
@@ -1191,6 +1194,7 @@ async fn attach_client(
         cols: None,
         rows: None,
         control,
+        network: None,
     })
     .expect("the params must encode");
     send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)

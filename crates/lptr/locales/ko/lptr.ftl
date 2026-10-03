@@ -342,3 +342,26 @@ msg-process-stopped = 프로세스 { $id }이(가) 시그널 { $number } ({ $nam
 msg-process-exited = 프로세스 { $id }이(가) 종료 코드 { $code }로 스스로 종료되었습니다
 msg-process-still-running = 터미널 세션 { $id }은(는) 종료되었지만 셸은 프로세스 { $pid }로 계속 실행 중입니다
 label-session = 터미널 세션
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = 구성 파일 { $path }을(를) 읽을 수 없습니다: { $detail }
+error-config-syntax = 구성 파일 { $path }은(는) 올바른 TOML 문서가 아닙니다. 파일을 수정하거나 제거하세요.
+error-config-write = 구성 파일 { $path }에 쓸 수 없습니다: { $detail }
+error-no-config-dir = 구성 디렉터리를 확인할 수 없습니다. LPTR_CONFIG_DIR을(를) 디렉터리로 설정하세요.
+error-no-default-point = 포인트가 지정되지 않았고 LPTR_POINT와 기본 포인트도 설정되지 않았습니다. 포인트를 지정하거나 `lptr point use <point>`로 기본 포인트를 설정하세요.
+error-no-path-on-network = 네트워크 { $network }에 포인트로 가는 경로가 없습니다. 경로가 있는 네트워크: { $available }
+error-point-ambiguous = "{ $prefix }"와(과) 일치하는 포인트가 둘 이상입니다: { $matches }. 장치 ID를 더 길게 지정하세요.
+error-point-source-config = { $path }에 설정된 기본 포인트를 사용했습니다. `lptr point use <point>`를 실행하여 다른 기본 포인트를 설정하거나 `lptr point use --clear`를 실행하세요.
+error-point-source-env = 포인트 "{ $value }"은(는) 환경 변수 LPTR_POINT에서 가져왔습니다. 환경 변수를 변경하거나 설정을 해제하세요.
+error-point-unknown = 이 포인트가 제어하는 포인트 중 "{ $prefix }"와(과) 일치하는 포인트가 없습니다. `lptr control list`를 실행하여 목록을 확인하세요.
+error-session-on-other-network = 포인트와의 세션은 네트워크 { $network }을(를) 통해 연결되어 있으며 열린 스트림이 있습니다. 먼저 해당 스트림을 종료하거나 --network 플래그를 생략하세요.
+header-active = 활성
+msg-default-point-cleared = 기본 포인트 { $name } ({ $short })의 설정을 해제했습니다. 현재 설정된 기본 포인트가 없습니다.
+msg-default-point-none = 설정된 기본 포인트가 없습니다
+msg-default-point-none-set = 기본 포인트가 설정되어 있지 않았습니다
+msg-default-point-removed = 제거된 포인트가 기본 포인트였습니다. 현재 설정된 기본 포인트가 없습니다.
+msg-default-point-set = 기본 포인트를 { $name } ({ $short })으(로) 설정했습니다
+msg-default-point-show = 기본 포인트: { $name } ({ $short }), 출처: { $source }
+msg-default-point-show-env = 기본 포인트: { $value }, 출처: { $source }
+msg-point-from-config = 포인트: { $name } ({ $short })
+msg-point-from-env = 포인트: { $value } (LPTR_POINT)

@@ -16,7 +16,9 @@ pub use process::{
     HolderEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow, ProcessState,
     ProcessStopError, TerminalService,
 };
-pub use session_lifecycle::{AdmissionError, SessionRequest};
+pub use session_lifecycle::{
+    AdmissionError, LiveSessionChoice, PathNetwork, SessionPath, SessionRequest,
+};
 
 use lptr_identity::keystore::{
     DeviceIdentity, FileKeyStore, HostnameProvider, KeyStore, KeyStoreError, SystemHostname,
@@ -118,6 +120,42 @@ pub const OVERLAY_LISTEN_RETRY_MAX: Duration = Duration::from_secs(30);
 /// deadline, so the user sees the daemon reason and not a client
 /// timeout.
 pub const DIAL_WALK_DEADLINE: Duration = Duration::from_secs(45);
+
+/// The time bound for the whole dial of a command that names a network.
+///
+/// Such a dial can end on the Session of another dial of the peer. That
+/// Session can close, and the command then dials once more. Both dials
+/// together stay inside one dial: the walk budget plus the handshake
+/// bound. The client reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the
+/// `lptr` crate) covers this bound, so the constant is public.
+pub const NAMED_DIAL_DEADLINE: Duration =
+    Duration::from_secs(DIAL_WALK_DEADLINE.as_secs() + lptr_secure::HANDSHAKE_TIMEOUT_SECS);
+
+/// The time bound for a terminal command to settle its Session.
+///
+/// A terminal command waits at the dial gate of its Point and then
+/// takes or dials the Session. A wait that runs out makes it wait at
+/// the gate again and dial under the new hold. A busy admission makes
+/// it wait for the Session of another dial. All these steps share this
+/// one bound. At its end in a wait at the gate, the command fails with
+/// the gate error. At its end in a dial, it fails as a dial that ran
+/// past the bound.
+///
+/// The client reads the first reply of a terminal command with its own
+/// deadline (`TERMINAL_FIRST_READ_TIMEOUT_SECS` in the `lptr` crate).
+/// That deadline covers this bound and two [`EXEC_ACK_BOUND`] waits, so
+/// the constant is public.
+pub const TERMINAL_SETTLE_DEADLINE: Duration = Duration::from_secs(120);
+
+/// How long the Service waits for one answer of a terminal stream open.
+///
+/// A terminal command waits this long for the reply of its Session to
+/// the stream open. It then waits this long again for the answer of the
+/// gate of the Target. The gate answers from its own state, so the
+/// answer comes at once. The bound covers a Target that stops under the
+/// request. The client deadline of a terminal command covers both
+/// waits, so the constant is public.
+pub const EXEC_ACK_BOUND: Duration = Duration::from_secs(10);
 
 /// Close the node of a Tailscale join that the service gave up.
 ///
@@ -1857,10 +1895,12 @@ impl Daemon {
 
     /// Return the dial gate of one peer.
     ///
-    /// The caller holds the gate while it opens a Session of that peer.
-    /// A second caller then finds the Session of the first. A poisoned
-    /// map gives a gate of its own, which is the answer of a Service
-    /// without the map.
+    /// A command of this Point holds the gate while it opens a Session of
+    /// that peer. A command with a stream keeps the hold until the
+    /// Session holds that stream. A reverse grant keeps it until the
+    /// answer of the peer. A second caller then finds the Session and
+    /// its streams. A poisoned map gives a gate of its own, which is the
+    /// answer of a Service without the map.
     pub fn dial_gate(&self, peer: &DeviceId) -> Arc<tokio::sync::Mutex<()>> {
         let Ok(mut gates) = self.dial_gates.lock() else {
             return Arc::new(tokio::sync::Mutex::new(()));
@@ -3015,6 +3055,15 @@ impl Daemon {
 /// (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr` crate) covers the sum, so
 /// the constant is public.
 pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// How long a ping waits at the dial gate of its Point.
+///
+/// Another command of the Point can dial at the same time. The ping
+/// waits for the end of that dial, so the two dials never overlap. A
+/// path list and the reverse path of `grant add` wait the same time.
+/// The client reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr`
+/// crate) covers this wait, so the constant is public.
+pub const PING_DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
 
 /// The bound of one write of a session, in seconds.
 ///
@@ -5174,12 +5223,19 @@ where
 // ---------------------------------------------------------------------------
 
 /// Errors from the outbound dial.
+///
+/// A later release can add a variant, so a match outside this crate
+/// needs a wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DialError {
-    /// Another request of this Point holds the admission of the peer.
+    /// Another dial of the peer holds its admission or its Session.
     ///
-    /// One candidate of a peer runs its admission at a time. A second
-    /// request of the same Point waits for the Session of the first.
+    /// One candidate of a peer runs its admission at a time. The error
+    /// comes when the admission place is taken. It also comes when the
+    /// wait for the Session of another dial ends with no Session. A dial
+    /// for a named network gives it when each of its dials ended on a
+    /// Session that closed.
     AdmissionBusy,
     /// The peer is not in the trust store.
     NoLink,
@@ -5203,6 +5259,25 @@ pub enum DialError {
     WalkTimeout(u64),
     /// A lock was poisoned.
     LockPoisoned,
+    /// The named network gave no path to the peer.
+    ///
+    /// No candidate of that network exists, or each one failed.
+    NoPathOnNetwork {
+        /// The name of the network of the command.
+        network: String,
+        /// The names of the other networks that have a candidate.
+        available: Vec<String>,
+    },
+    /// The live Session runs over another network and carries a stream.
+    SessionOnOtherNetwork {
+        /// The name of the network of the live Session.
+        network: String,
+    },
+    /// Another command of this Point held the dial gate past the bound.
+    ///
+    /// No Session served the command without a dial, so the command
+    /// stopped. It never dials beside the gate.
+    GateBusy,
 }
 
 impl std::fmt::Display for DialError {
@@ -5223,6 +5298,15 @@ impl std::fmt::Display for DialError {
                 write!(f, "no candidate answered within {secs} seconds")
             }
             Self::LockPoisoned => write!(f, "lock poisoned"),
+            Self::NoPathOnNetwork { network, available } => write!(
+                f,
+                "no path on the network {network}; networks with a path: {}",
+                available.join(", ")
+            ),
+            Self::SessionOnOtherNetwork { network } => {
+                write!(f, "the session runs over the network {network}")
+            }
+            Self::GateBusy => write!(f, "{}", router::GATE_BUSY_DETAIL),
         }
     }
 }
@@ -5256,24 +5340,31 @@ pub enum ReverseGrantError {
 /// person acts at the peer, and no request appears there.
 ///
 /// The call uses the open Session, or dials the peer in the order of
-/// the dial walk. It then opens the `grant` stream. The peer checks its
+/// the dial walk, behind the dial gate of the Point. It then opens the
+/// `grant` stream. The peer checks its
 /// own grant of this Point, writes its control-link marker, and answers.
 /// This Point writes the grant of the peer on that answer, and on
 /// nothing else.
 ///
 /// The answer of the peer reaches the caller as
 /// [`GrantStreamAnswer`]. Only [`GrantStreamAnswer::Written`] writes.
+///
+/// Another command of this Point can hold the dial gate past the bound
+/// of the wait. The error is then [`DialError::GateBusy`], and the call
+/// opens no stream, even on a live Session.
 pub async fn grant_add_over_session(
     daemon: &Arc<Daemon>,
     peer: &DeviceId,
 ) -> Result<GrantStreamAnswer, ReverseGrantError> {
-    let request = match daemon.session_request(peer) {
-        Ok(Some(request)) => request,
-        Ok(None) => dial_session_by_id(daemon, peer)
-            .await
-            .map_err(ReverseGrantError::Dial)?,
-        Err(error) => return Err(ReverseGrantError::Dial(admission_error_to_dial(error))),
+    // The dial gate of the Point stays held to the answer of the peer.
+    // The grant stream has no local open reply, so only that answer
+    // proves the stream. A command that waits at the gate then reads it.
+    let Some((opened, hold)) =
+        router::dial_under_gate(daemon, peer, None, PING_DIAL_GATE_WAIT).await
+    else {
+        return Err(ReverseGrantError::Dial(DialError::GateBusy));
     };
+    let request = opened.map_err(ReverseGrantError::Dial)?;
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     if request
@@ -5295,6 +5386,9 @@ pub async fn grant_add_over_session(
         Err(_) => GrantStreamAnswer::NoAnswer,
         Ok(Ok(answer)) => answer,
     };
+    // The answer ends the use of the Session. The gate opens before the
+    // disk write of the grant, so a slow disk holds no other command.
+    drop(hold);
 
     if answer != GrantStreamAnswer::Written {
         return Ok(answer);
@@ -5320,6 +5414,9 @@ pub async fn grant_add_over_session(
 /// Dial a peer and return the original low-level command sender.
 ///
 /// Use [`dial_session_by_id`] to retain terminal error mapping after the network task finishes.
+///
+/// The call takes no dial gate. A command of the Service dials through
+/// `router::gated_session`, which takes the gate of the Point first.
 pub async fn dial_peer_by_id(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
@@ -5335,9 +5432,89 @@ pub async fn dial_peer_by_id(
 /// discovery cache and the hint store, opens a connection, runs the TLS
 /// handshake with the target policy, inserts the session into the table, and
 /// spawns the shared session task.
+///
+/// The call takes no dial gate. A command of the Service dials through
+/// `router::gated_session`, which takes the gate of the Point first.
 pub async fn dial_session_by_id(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
+) -> Result<SessionRequest, DialError> {
+    dial_session_on(daemon, peer_id, None).await
+}
+
+/// One dial candidate of a peer.
+enum Candidate {
+    /// An address of the Local network.
+    Local(std::net::IpAddr, u16),
+    /// A route hint: the profile ID, the address, and the port.
+    Overlay(String, String, u16),
+}
+
+impl Candidate {
+    /// The network of the candidate.
+    fn network(&self) -> PathNetwork {
+        match self {
+            Self::Local(..) => PathNetwork::Local,
+            Self::Overlay(profile, ..) => PathNetwork::Profile(profile.clone()),
+        }
+    }
+}
+
+/// Keep the candidates of one network, and name the other networks.
+///
+/// With no network every candidate stays. The second value lists the
+/// networks of the dropped candidates once each, in the walk order.
+fn filter_candidates(
+    candidates: Vec<Candidate>,
+    wanted: Option<&PathNetwork>,
+) -> (Vec<Candidate>, Vec<PathNetwork>) {
+    let Some(wanted) = wanted else {
+        return (candidates, Vec::new());
+    };
+    let mut others: Vec<PathNetwork> = Vec::new();
+    let mut kept = Vec::new();
+    for candidate in candidates {
+        let network = candidate.network();
+        if network == *wanted {
+            kept.push(candidate);
+        } else if !others.contains(&network) {
+            others.push(network);
+        }
+    }
+    (kept, others)
+}
+
+impl Daemon {
+    /// The name of a network for the user: `local` or the profile name.
+    ///
+    /// A profile that left the registry keeps its ID as the name.
+    pub fn network_name(&self, network: &PathNetwork) -> String {
+        match network {
+            PathNetwork::Local => "local".to_string(),
+            PathNetwork::Profile(id) => self
+                .network_registry()
+                .lock()
+                .ok()
+                .and_then(|reg| reg.file_profile(id).map(|fp| fp.display_name.clone()))
+                .unwrap_or_else(|| id.clone()),
+        }
+    }
+}
+
+/// Dial a linked peer, over one network when the caller names it.
+///
+/// With a network, the walk tries the candidates of that network only.
+/// No candidate, a failure of each, or the end of the walk budget gives
+/// [`DialError::NoPathOnNetwork`]. No other network takes over.
+///
+/// The call takes no dial gate. A command of the Service dials through
+/// `router::gated_session`, which takes the gate of the Point first.
+/// Two dials of one Point without the gate meet in admission. The later
+/// one then retires the Session of the earlier one.
+pub async fn dial_session_on(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
 ) -> Result<SessionRequest, DialError> {
     // The peer must be linked. The TLS policy pins its key.
     {
@@ -5352,12 +5529,6 @@ pub async fn dial_session_by_id(
 
     // Build an ordered candidate list (transport order: Local first,
     // then overlay paths ordered by most recent hint).
-
-    enum Candidate {
-        Local(std::net::IpAddr, u16),
-        Overlay(String, String, u16), // profile_id, address, port
-    }
-
     let mut candidates: Vec<Candidate> = Vec::new();
 
     // Local candidates from the discovery cache.
@@ -5380,6 +5551,17 @@ pub async fn dial_session_by_id(
                 hint.port,
             ));
         }
+    }
+
+    let (candidates, others) = filter_candidates(candidates, network);
+    let no_path = |network: &PathNetwork| DialError::NoPathOnNetwork {
+        network: daemon.network_name(network),
+        available: others.iter().map(|n| daemon.network_name(n)).collect(),
+    };
+    if let Some(wanted) = network
+        && candidates.is_empty()
+    {
+        return Err(no_path(wanted));
     }
 
     // Try each candidate in order until one connects. The whole walk
@@ -5407,7 +5589,8 @@ pub async fn dial_session_by_id(
                         stream = Some(Box::new(tcp));
                         break;
                     }
-                    // Local failed; fall through to overlay candidates.
+                    // This Local candidate failed. The walk tries the next
+                    // candidate of the kept list.
                 }
                 Candidate::Overlay(profile_id, addr, port) => {
                     let stack = daemon
@@ -5434,10 +5617,20 @@ pub async fn dial_session_by_id(
     let (stream, connected_profile, connected_addr) = match tokio::time::timeout(budget, walk).await
     {
         Ok(v) => v,
-        Err(_) => return Err(DialError::WalkTimeout(budget.as_secs())),
+        Err(_) => {
+            return Err(match network {
+                Some(wanted) => no_path(wanted),
+                None => DialError::WalkTimeout(budget.as_secs()),
+            });
+        }
     };
 
-    let stream = stream.ok_or(DialError::NoAddress)?;
+    let Some(stream) = stream else {
+        return Err(match network {
+            Some(wanted) => no_path(wanted),
+            None => DialError::NoAddress,
+        });
+    };
 
     // Run the TLS handshake as the dialer. The policy pins the target key.
     let config = daemon
@@ -5472,10 +5665,18 @@ pub async fn dial_session_by_id(
         tracing::warn!("overlay hint save: {error}");
     }
 
-    daemon
+    let admitted = daemon
         .admit_session(stream, outcome, session)
         .await
-        .map_err(admission_error_to_dial)
+        .map_err(admission_error_to_dial)?;
+    // The log names the network of the new Session and no address.
+    let path = PathNetwork::from_profile(connected_profile.as_deref());
+    tracing::info!(
+        peer = %peer_id.short(),
+        network = %daemon.network_name(&path),
+        "session dialed"
+    );
+    Ok(admitted)
 }
 
 /// Keep admission failures within the existing dial and IPC error categories.
@@ -5621,24 +5822,63 @@ pub fn format_unix_time(unix: u64) -> String {
     if unix == 0 {
         return "never".to_string();
     }
-    let total_secs = unix;
-    let secs_in_day: u64 = 86400;
-    let mut days = total_secs / secs_in_day;
-    let day_secs = total_secs % secs_in_day;
-    let hours = day_secs / 3600;
-    let minutes = (day_secs % 3600) / 60;
+    let t = UtcFields::from_unix(unix);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        t.year, t.month, t.day, t.hour, t.minute
+    )
+}
 
-    days += 719_468;
-    let era = days / 146_097;
-    let doe = days - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02} {hours:02}:{minutes:02} UTC")
+/// Format a Unix timestamp as an RFC 3339 date-time in UTC.
+///
+/// The form is `YYYY-MM-DDTHH:MM:SSZ`. A zero timestamp gives the
+/// start of the Unix epoch.
+pub fn format_rfc3339_utc(unix: u64) -> String {
+    let t = UtcFields::from_unix(unix);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+/// The calendar fields of one Unix timestamp in UTC.
+struct UtcFields {
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+}
+
+impl UtcFields {
+    /// Split a Unix timestamp into its calendar fields.
+    ///
+    /// The method is the `civil_from_days` algorithm of Howard Hinnant.
+    fn from_unix(unix: u64) -> Self {
+        let secs_in_day: u64 = 86400;
+        let mut days = unix / secs_in_day;
+        let day_secs = unix % secs_in_day;
+
+        days += 719_468;
+        let era = days / 146_097;
+        let doe = days - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if month <= 2 { y + 1 } else { y };
+        Self {
+            year,
+            month,
+            day,
+            hour: day_secs / 3600,
+            minute: (day_secs % 3600) / 60,
+            second: day_secs % 60,
+        }
+    }
 }
 
 /// Whether this platform can control other devices.
@@ -6345,7 +6585,7 @@ mod tests {
             .remove_peer_by_prefix(&fixture.peer.full())
             .await;
         assert!(
-            matches!(removed, Ok(true)),
+            matches!(removed, Ok(Some(ref id)) if *id == fixture.peer),
             "the record must go: {removed:?}"
         );
         fixture.hold.release.notify_one();
@@ -6461,7 +6701,7 @@ mod tests {
             .remove_peer_by_prefix(&fixture.peer.full())
             .await;
         assert!(
-            matches!(removed, Ok(true)),
+            matches!(removed, Ok(Some(ref id)) if *id == fixture.peer),
             "the record must go: {removed:?}"
         );
         fixture.hold.release.notify_one();
@@ -6907,6 +7147,20 @@ mod tests {
         );
     }
 
+    /// The RFC 3339 form carries the date, the time, and the zone mark.
+    ///
+    /// 1 704 067 200 is 2024-01-01 00:00:00 UTC. 951 827 696 is
+    /// 2000-02-29 12:34:56 UTC, a leap day.
+    ///
+    /// Falsification: drop the second field from `UtcFields::from_unix`.
+    /// The second assertion then goes RED.
+    #[test]
+    fn format_rfc3339_utc_values() {
+        assert_eq!(format_rfc3339_utc(1_704_067_200), "2024-01-01T00:00:00Z");
+        assert_eq!(format_rfc3339_utc(951_827_696), "2000-02-29T12:34:56Z");
+        assert_eq!(format_unix_time(951_827_696), "2000-02-29 12:34 UTC");
+    }
+
     /// Cache-only and neither: the online computation includes the
     /// discovery cache.
     ///
@@ -7032,5 +7286,51 @@ mod tests {
         assert_eq!(counts.control, 1, "the record counts one control link");
         assert_eq!(counts.grant, 1, "the record counts one grant");
         assert_eq!(counts.online, 1, "the record counts one online Point");
+    }
+
+    /// The candidate filter keeps one network and names the others.
+    ///
+    /// Without a network every candidate stays in the walk order. With
+    /// a network only its candidates stay. The other networks appear
+    /// once each, in the walk order.
+    ///
+    /// Falsification: let `filter_candidates` keep every candidate. The
+    /// filtered rows then hold the Local candidate.
+    #[test]
+    fn candidate_filter_keeps_one_network() {
+        let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let walk = || {
+            vec![
+                Candidate::Local(local, 47100),
+                Candidate::Local(local, 47101),
+                Candidate::Overlay("ts-1".into(), "100.64.0.2".into(), 47100),
+                Candidate::Overlay("et-1".into(), "198.51.100.2".into(), 47100),
+            ]
+        };
+        let tailnet = PathNetwork::Profile("ts-1".to_string());
+        let networks = |kept: &[Candidate]| kept.iter().map(Candidate::network).collect::<Vec<_>>();
+
+        let (kept, others) = filter_candidates(walk(), None);
+        assert_eq!(kept.len(), 4, "no network keeps every candidate");
+        assert!(others.is_empty(), "no network names no other network");
+
+        let (kept, others) = filter_candidates(walk(), Some(&tailnet));
+        assert_eq!(networks(&kept), vec![tailnet.clone()]);
+        assert_eq!(
+            others,
+            vec![PathNetwork::Local, PathNetwork::Profile("et-1".to_string())]
+        );
+
+        let (kept, others) = filter_candidates(walk(), Some(&PathNetwork::Local));
+        assert_eq!(
+            networks(&kept),
+            vec![PathNetwork::Local, PathNetwork::Local]
+        );
+        assert_eq!(others.len(), 2, "both profiles are other networks");
+
+        let absent = PathNetwork::Profile("nosuch".to_string());
+        let (kept, others) = filter_candidates(walk(), Some(&absent));
+        assert!(kept.is_empty(), "a network with no candidate keeps none");
+        assert_eq!(others.len(), 3, "every walk network is another network");
     }
 }

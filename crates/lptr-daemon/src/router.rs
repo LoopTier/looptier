@@ -5,8 +5,8 @@
 //! params, runs the logic, and returns a server message.
 
 use crate::{
-    Daemon, DialError, SessionCmd, SessionRequest, dial_session_by_id, transport_error_to_info,
-    trust_error_to_ipc,
+    Daemon, DialError, LiveSessionChoice, PathNetwork, SessionCmd, SessionRequest, dial_session_on,
+    transport_error_to_info, trust_error_to_ipc,
 };
 use lptr_identity::DeviceId;
 use lptr_identity::device_id::MIN_PREFIX_LEN;
@@ -294,8 +294,22 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
-    // Get or create a session command channel.
-    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
+    let network = match resolve_network(daemon, pp.network.as_deref()) {
+        Ok(network) => network,
+        Err(error) => return ServerMsg::err(error),
+    };
+
+    // Get or create a session command channel behind the dial gate.
+    // The probes open no stream, so the gate opens before them.
+    let (opened, hold) = gated_session(
+        daemon,
+        &peer_id,
+        network.as_ref(),
+        crate::PING_DIAL_GATE_WAIT,
+    )
+    .await;
+    drop(hold);
+    let cmd_tx = match opened {
         Ok(streams) => streams,
         Err(e) => return dial_error_to_msg(e),
     };
@@ -428,8 +442,12 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
-    // Get or create a session.
-    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
+    // Get or create a session behind the dial gate. The path list takes
+    // no network: it shows the paths of every network. The probe opens
+    // no stream, so the gate opens before it.
+    let (opened, hold) = gated_session(daemon, &peer_id, None, crate::PING_DIAL_GATE_WAIT).await;
+    drop(hold);
+    let cmd_tx = match opened {
         Ok(streams) => streams,
         Err(e) => return dial_error_to_msg(e),
     };
@@ -678,6 +696,7 @@ fn handle_control_list(daemon: &Daemon) -> ServerMsg {
     let points = controlled
         .into_iter()
         .map(|point| ControlledPointInfo {
+            id: point.id.full(),
             short_id: point.id.short(),
             online: daemon.is_peer_online(&point.id),
             name: point.name,
@@ -1110,6 +1129,9 @@ fn count_value(count: usize) -> u64 {
 }
 
 /// Handle the `point_remove` command.
+///
+/// The reply names the full Device ID of the removed record. The client
+/// compares that ID with its default Point.
 async fn handle_point_remove(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let pp: PointParams = match decode_params(params) {
         Ok(v) => v,
@@ -1121,8 +1143,11 @@ async fn handle_point_remove(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 
     match daemon.remove_peer_by_prefix(&pp.point).await {
-        Ok(true) => ServerMsg::ok_empty(),
-        Ok(false) => ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link")),
+        Ok(Some(removed)) => match encode_result(&PointRemoveResult { id: removed.full() }) {
+            Ok(body) => ServerMsg::ok_result(body),
+            Err(e) => internal_error(&e),
+        },
+        Ok(None) => ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link")),
         Err(crate::session_lifecycle::PeerRemovalError::Trust(error)) => {
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), error.to_string());
@@ -1176,20 +1201,291 @@ pub(crate) fn internal_ipc_error(detail: &str) -> IpcError {
 
 /// Get the command channel for an existing session, or dial the peer.
 ///
-/// When a live session task exists for the peer, returns its command
-/// channel sender. Otherwise, dials the peer and returns the new
-/// channel.
+/// With no network, a live Session serves the command, and with no live
+/// Session the walk dials every network. A named network gives four
+/// transitions:
+///
+/// 1. No live Session: the walk dials the named network only.
+/// 2. A live Session on the named network: the command uses it.
+/// 3. A live Session elsewhere with no open stream: the Service closes
+///    it, then dials as in step 1.
+/// 4. A live Session elsewhere with an open stream: the command fails
+///    with [`DialError::SessionOnOtherNetwork`].
+///
+/// The Session of a dial passes the same check (see [`dial_named`]).
 pub(crate) async fn get_or_dial(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
 ) -> Result<SessionRequest, DialError> {
     if let Some(request) = daemon
         .session_request(peer_id)
         .map_err(crate::admission_error_to_dial)?
     {
-        return Ok(request);
+        let Some(wanted) = network else {
+            return Ok(request);
+        };
+        if let Some(request) = keep_or_close(daemon, request, wanted)? {
+            return Ok(request);
+        }
     }
-    dial_session_by_id(daemon, peer_id).await
+    let Some(wanted) = network else {
+        return dial_session_on(daemon, peer_id, None).await;
+    };
+    dial_named(daemon, wanted, || {
+        dial_session_on(daemon, peer_id, Some(wanted))
+    })
+    .await
+}
+
+/// The detail of the gate error for the user.
+///
+/// [`DialError::GateBusy`] reaches the client as `dial_failed` with this
+/// detail.
+pub(crate) const GATE_BUSY_DETAIL: &str = "another command of this Point dials the peer";
+
+/// A hold of the dial gate of one Point.
+///
+/// The gate is a tokio mutex. It is not re-entrant, so a holder never
+/// takes it a second time.
+pub(crate) type GateHold = tokio::sync::OwnedMutexGuard<()>;
+
+/// Take the dial gate of a Point within a bound.
+///
+/// The answer is the hold, or nothing when the bound ran out. A wait
+/// that runs out leaves the queue of the gate.
+pub(crate) async fn take_dial_gate(
+    daemon: &Daemon,
+    peer_id: &DeviceId,
+    wait: Duration,
+) -> Option<GateHold> {
+    let gate = daemon.dial_gate(peer_id);
+    tokio::time::timeout(wait, gate.lock_owned()).await.ok()
+}
+
+/// Take or dial the Session of a peer, behind the dial gate of the Point.
+///
+/// Every outbound Session dial of a command of this Point goes through
+/// this call. A second command therefore finds the Session of the first
+/// before it dials. The named network then applies before any
+/// connection. Two connections of one Point would meet in admission.
+/// The later one then retires the earlier Session at both ends, with
+/// its open streams.
+///
+/// The second value is the hold of the gate. The caller keeps it until
+/// the Session holds the stream of the command. Another command then
+/// reads that stream before it closes an unused Session.
+///
+/// A gate wait past the bound gives the answer of
+/// [`session_without_gate`] and no hold. The call never dials beside
+/// the gate.
+pub(crate) async fn gated_session(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
+    wait: Duration,
+) -> (Result<SessionRequest, DialError>, Option<GateHold>) {
+    match dial_under_gate(daemon, peer_id, network, wait).await {
+        Some((opened, hold)) => (opened, Some(hold)),
+        None => (session_without_gate(daemon, peer_id, network), None),
+    }
+}
+
+/// Take the dial gate of a Point, then take or dial its Session.
+///
+/// The answer of [`get_or_dial`] comes only with the hold of the gate.
+/// A gate wait past the bound gives nothing, and the call dials nothing.
+/// A command that opens a stream uses this call: it never takes a
+/// Session without a hold.
+pub(crate) async fn dial_under_gate(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
+    wait: Duration,
+) -> Option<(Result<SessionRequest, DialError>, GateHold)> {
+    let hold = take_dial_gate(daemon, peer_id, wait).await?;
+    Some((get_or_dial(daemon, peer_id, network).await, hold))
+}
+
+/// Take the live Session of a peer without the dial gate.
+///
+/// Another command holds the gate. A live Session on the named network
+/// serves this command, and so does any live Session with no network.
+/// A live Session on another network with an open stream gives
+/// [`DialError::SessionOnOtherNetwork`].
+///
+/// The call never closes a Session and never dials. The holder of the
+/// gate can open a stream on an unused Session at any time. Such a
+/// Session, and no Session, give [`DialError::GateBusy`].
+pub(crate) fn session_without_gate(
+    daemon: &Daemon,
+    peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
+) -> Result<SessionRequest, DialError> {
+    let request = daemon
+        .session_request(peer_id)
+        .map_err(crate::admission_error_to_dial)?
+        .ok_or(DialError::GateBusy)?;
+    let Some(wanted) = network else {
+        return Ok(request);
+    };
+    keep_without_close(daemon, request, wanted)?.ok_or(DialError::GateBusy)
+}
+
+/// The number of dials of one call of [`dial_named`].
+const NAMED_DIAL_ATTEMPTS: usize = 2;
+
+/// Dial for a named network, and apply that network to the result.
+///
+/// A dial that overlaps another dial of the peer can end on the Session
+/// of the other dial. That Session can run over another network. The
+/// named network therefore applies to each Session that a dial gives,
+/// through [`keep_or_close`]. A Session that closed gives one more dial.
+/// When each dial ends on a closed Session, the answer is
+/// [`DialError::AdmissionBusy`]: another dial of the peer holds it.
+///
+/// All dials of one call share [`crate::NAMED_DIAL_DEADLINE`]. At the
+/// end of that bound the answer is [`DialError::AdmissionBusy`] after a
+/// closed Session. With no closed Session it is a failed connection.
+async fn dial_named<F, Fut>(
+    daemon: &Daemon,
+    wanted: &PathNetwork,
+    mut dial: F,
+) -> Result<SessionRequest, DialError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<SessionRequest, DialError>>,
+{
+    let mut closed = false;
+    let dials = async {
+        for _ in 0..NAMED_DIAL_ATTEMPTS {
+            let request = dial().await?;
+            if let Some(request) = keep_or_close(daemon, request, wanted)? {
+                return Ok(request);
+            }
+            closed = true;
+        }
+        Err(DialError::AdmissionBusy)
+    };
+    let answer = tokio::time::timeout(crate::NAMED_DIAL_DEADLINE, dials).await;
+    match answer {
+        Ok(answer) => answer,
+        Err(_) if closed => Err(DialError::AdmissionBusy),
+        Err(_) => Err(dial_ran_past(crate::NAMED_DIAL_DEADLINE)),
+    }
+}
+
+/// The error of a dial that a time bound ended.
+///
+/// The dial had no answer of its own at the end of `bound`. The error
+/// names the bound in seconds.
+pub(crate) fn dial_ran_past(bound: Duration) -> DialError {
+    DialError::ConnectFailed(format!("the dial ran past {} seconds", bound.as_secs()))
+}
+
+/// Apply a named network to a live Session.
+///
+/// The answer is the Session when it runs over the named network. It is
+/// nothing when the Session closed, so the caller dials. A Session with
+/// an open stream on another network gives an error and stays. The
+/// caller holds the dial gate of the Point.
+pub(crate) fn keep_or_close(
+    daemon: &Daemon,
+    request: SessionRequest,
+    wanted: &PathNetwork,
+) -> Result<Option<SessionRequest>, DialError> {
+    apply_network(daemon, request, wanted, true)
+}
+
+/// Apply a named network to a live Session, with no close.
+///
+/// The answers are those of [`keep_or_close`]. An unused Session on
+/// another network stays open, and the answer is nothing. The caller
+/// then takes the dial gate before it closes that Session.
+pub(crate) fn keep_without_close(
+    daemon: &Daemon,
+    request: SessionRequest,
+    wanted: &PathNetwork,
+) -> Result<Option<SessionRequest>, DialError> {
+    apply_network(daemon, request, wanted, false)
+}
+
+/// Apply a named network to a live Session.
+///
+/// `close` allows the close of an unused Session on another network.
+fn apply_network(
+    daemon: &Daemon,
+    request: SessionRequest,
+    wanted: &PathNetwork,
+    close: bool,
+) -> Result<Option<SessionRequest>, DialError> {
+    let Some(live) = daemon
+        .session_path(&request)
+        .map_err(crate::admission_error_to_dial)?
+    else {
+        // The table holds no Session of this request any more.
+        return Ok(None);
+    };
+    match LiveSessionChoice::decide(&live, wanted) {
+        LiveSessionChoice::Use => Ok(Some(request)),
+        LiveSessionChoice::Refuse => Err(DialError::SessionOnOtherNetwork {
+            network: daemon.network_name(&live.network),
+        }),
+        LiveSessionChoice::Replace if !close => Ok(None),
+        LiveSessionChoice::Replace => {
+            daemon
+                .invalidate_session(&request)
+                .map_err(crate::admission_error_to_dial)?;
+            tracing::info!(
+                network = %daemon.network_name(&live.network),
+                wanted = %daemon.network_name(wanted),
+                "closed a session with no open stream for a dial over another network"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Resolve the `network` param of a connect command.
+///
+/// `local` names the Local network. Every other value names a network
+/// profile. An unknown name gives `unknown_network` with the known names.
+pub(crate) fn resolve_network(
+    daemon: &Daemon,
+    name: Option<&str>,
+) -> Result<Option<PathNetwork>, IpcError> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let reg = daemon
+        .network_registry()
+        .lock()
+        .map_err(|_| internal_ipc_error("lock poisoned"))?;
+    match reg.find_by_name(name) {
+        Some(profile) if profile.network_type == crate::network::NetworkType::Local => {
+            Ok(Some(PathNetwork::Local))
+        }
+        Some(profile) => Ok(Some(PathNetwork::Profile(profile.id))),
+        None => {
+            let mut args = BTreeMap::new();
+            args.insert("name".to_string(), name.to_string());
+            // The flag names the Local network `local`, so the list does too.
+            let known: Vec<String> = reg
+                .profiles()
+                .into_iter()
+                .map(|profile| match profile.network_type {
+                    crate::network::NetworkType::Local => "local".to_string(),
+                    _ => profile.display_name,
+                })
+                .collect();
+            args.insert("known".to_string(), known.join(", "));
+            Err(IpcError::with_args(
+                ERR_UNKNOWN_NETWORK,
+                "error-unknown-network-name",
+                args,
+            ))
+        }
+    }
 }
 
 /// Convert a failed handshake of a dial to an IPC server message.
@@ -1251,6 +1547,33 @@ pub fn dial_error_to_ipc(err: DialError) -> IpcError {
             IpcError::with_args("handshake_error", "error-handshake", args)
         }
         DialError::LockPoisoned => internal_ipc_error("lock poisoned"),
+        DialError::NoPathOnNetwork { network, available } => {
+            let mut args = BTreeMap::new();
+            args.insert("network".to_string(), network);
+            let available = if available.is_empty() {
+                "-".to_string()
+            } else {
+                available.join(", ")
+            };
+            args.insert("available".to_string(), available);
+            IpcError::with_args(ERR_NO_PATH_ON_NETWORK, KEY_NO_PATH_ON_NETWORK, args)
+        }
+        DialError::SessionOnOtherNetwork { network } => {
+            let mut args = BTreeMap::new();
+            args.insert("network".to_string(), network);
+            IpcError::with_args(
+                ERR_SESSION_ON_OTHER_NETWORK,
+                KEY_SESSION_ON_OTHER_NETWORK,
+                args,
+            )
+        }
+        // The gate state crosses IPC as a failed dial. It needs no code
+        // of its own.
+        DialError::GateBusy => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), GATE_BUSY_DETAIL.to_string());
+            IpcError::with_args(ERR_DIAL_FAILED, "error-dial-failed", args)
+        }
     }
 }
 
@@ -2408,6 +2731,7 @@ mod tests {
     async fn route_point(daemon: &Arc<crate::Daemon>, cmd: &str, point: &str) -> ServerMsg {
         let params = encode_body(&PointParams {
             point: point.to_string(),
+            network: None,
         })
         .expect("the params must encode");
         route(daemon, cmd, &params).await
@@ -2817,5 +3141,741 @@ mod tests {
             }
             _ => panic!("expected error final"),
         }
+    }
+
+    /// The `network` param names `local` or a profile, and nothing else.
+    ///
+    /// No param gives no network. `local` in any case gives the Local
+    /// network. An unknown name gives `unknown_network`, and the message
+    /// args list the known names with `local`.
+    ///
+    /// Falsification: let `resolve_network` map an unknown name to the
+    /// Local network. The last assertion then goes RED.
+    #[test]
+    fn resolve_network_names_local_and_refuses_unknown() {
+        let (daemon, _tmp) = test_daemon();
+        assert_eq!(resolve_network(&daemon, None).unwrap(), None);
+        for name in ["local", "Local", "LOCAL"] {
+            assert_eq!(
+                resolve_network(&daemon, Some(name)).unwrap(),
+                Some(PathNetwork::Local),
+                "{name}"
+            );
+        }
+        let error = resolve_network(&daemon, Some("nosuch")).unwrap_err();
+        assert_eq!(error.code, ERR_UNKNOWN_NETWORK);
+        assert_eq!(error.args.get("name").map(String::as_str), Some("nosuch"));
+        assert_eq!(error.args.get("known").map(String::as_str), Some("local"));
+    }
+
+    /// The two dial errors of a named network keep their codes and args.
+    ///
+    /// Falsification: map `NoPathOnNetwork` to `dial_failed`. The code
+    /// assertion then goes RED.
+    #[test]
+    fn named_network_errors_keep_their_codes() {
+        let error = dial_error_to_ipc(DialError::NoPathOnNetwork {
+            network: "et-a".to_string(),
+            available: vec!["local".to_string(), "ts-a".to_string()],
+        });
+        assert_eq!(error.code, ERR_NO_PATH_ON_NETWORK);
+        assert_eq!(error.key, KEY_NO_PATH_ON_NETWORK);
+        assert_eq!(error.args.get("network").map(String::as_str), Some("et-a"));
+        assert_eq!(
+            error.args.get("available").map(String::as_str),
+            Some("local, ts-a")
+        );
+        let none = dial_error_to_ipc(DialError::NoPathOnNetwork {
+            network: "et-a".to_string(),
+            available: Vec::new(),
+        });
+        assert_eq!(none.args.get("available").map(String::as_str), Some("-"));
+
+        let busy = dial_error_to_ipc(DialError::SessionOnOtherNetwork {
+            network: "local".to_string(),
+        });
+        assert_eq!(busy.code, ERR_SESSION_ON_OTHER_NETWORK);
+        assert_eq!(busy.key, KEY_SESSION_ON_OTHER_NETWORK);
+        assert_eq!(busy.args.get("network").map(String::as_str), Some("local"));
+    }
+
+    /// Put one Session in the table with a command channel.
+    ///
+    /// The answer is the request of the Session. The receiver keeps the
+    /// channel open.
+    fn register_session(
+        daemon: &crate::Daemon,
+        session: lptr_secure::session::Session,
+    ) -> (SessionRequest, tokio::sync::mpsc::Receiver<SessionCmd>) {
+        let peer = session.peer().clone();
+        open_session(daemon, session);
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        daemon
+            .session_channels()
+            .lock()
+            .expect("the channel lock must hold")
+            .insert(peer.clone(), sender);
+        let request = daemon
+            .session_request(&peer)
+            .expect("the lookup must work")
+            .expect("the table must hold the Session");
+        (request, receiver)
+    }
+
+    /// The Session of a dial passes the check of the named network.
+    ///
+    /// An overlapping dial can give this dial the Session of the other
+    /// dial. A Session on Local with an open stream stops a command for
+    /// an overlay, and it stays. A Session on Local with no stream
+    /// closes, and one more dial gives the overlay Session.
+    ///
+    /// Falsification: let `dial_named` answer the dialed Session with no
+    /// check. The first call then answers the Local Session and goes RED.
+    #[tokio::test]
+    async fn dialed_session_meets_the_named_network() {
+        let (daemon, _tmp) = test_daemon();
+        let key = lptr_identity::SpkiDer::from(vec![31u8; 91]);
+        let peer = DeviceId::from_spki(key.as_bytes());
+        let wanted = PathNetwork::Profile("et-x".to_string());
+        let new_session = || {
+            lptr_secure::session::Session::new(peer.clone(), lptr_secure::SessionMode::Linked, true)
+        };
+
+        // The other dial made a Session over Local that carries a stream.
+        let mut busy = new_session();
+        busy.mux_mut()
+            .open_stream("terminal")
+            .expect("the stream must open");
+        let (busy, _busy_rx) = register_session(&daemon, busy);
+        let mut dials = 0;
+        let refused = dial_named(&daemon, &wanted, || {
+            dials += 1;
+            let request = busy.clone();
+            async move { Ok(request) }
+        })
+        .await;
+        match refused {
+            Err(DialError::SessionOnOtherNetwork { network }) => {
+                assert_eq!(network, "local", "the error must name the live network");
+            }
+            other => panic!("a Session with a stream must stop the command: {other:?}"),
+        }
+        assert_eq!(dials, 1, "a refusal must end the dials");
+        assert!(
+            daemon.session_path(&busy).expect("the lookup").is_some(),
+            "the Session with a stream must stay"
+        );
+
+        // The other dial made a Session over Local with no stream.
+        let (idle, _idle_rx) = register_session(&daemon, new_session());
+        let mut overlay = new_session();
+        overlay.set_connected_via("et-x".to_string(), "100.64.0.9".to_string(), 47_100);
+        let overlay_id = overlay.id();
+        let mut overlay = Some(overlay);
+        let mut first = Some(idle.clone());
+        let mut receivers = Vec::new();
+        let mut closed_before_redial = None;
+        let answered = dial_named(&daemon, &wanted, || {
+            let request = match first.take() {
+                Some(request) => request,
+                None => {
+                    closed_before_redial = Some(
+                        daemon
+                            .sessions()
+                            .lock()
+                            .expect("the table lock must hold")
+                            .get(&peer)
+                            .is_none(),
+                    );
+                    let session = overlay.take().expect("two dials at most");
+                    let (request, receiver) = register_session(&daemon, session);
+                    receivers.push(receiver);
+                    request
+                }
+            };
+            async move { Ok(request) }
+        })
+        .await;
+        let answered = answered.expect("the second dial must give the overlay Session");
+        assert_eq!(
+            answered.id(),
+            overlay_id,
+            "the answer is the overlay Session"
+        );
+        assert_eq!(
+            closed_before_redial,
+            Some(true),
+            "the unused Local Session must close before the next dial"
+        );
+    }
+
+    /// A Target end that accepts every linked dial of one key.
+    struct DialerKey(lptr_identity::SpkiDer);
+
+    impl lptr_secure::TrustLookup for DialerKey {
+        fn lookup(&self, spki_der: &[u8]) -> lptr_secure::TrustState {
+            if self.0.as_bytes() == spki_der {
+                lptr_secure::TrustState::Known
+            } else {
+                lptr_secure::TrustState::Unknown
+            }
+        }
+    }
+
+    /// A link gate that stays closed. The test dials linked only.
+    struct ClosedGate;
+
+    impl lptr_secure::LinkGate for ClosedGate {
+        fn may_link_now(&self) -> bool {
+            false
+        }
+    }
+
+    /// Accept every connection on the listener as the Target.
+    ///
+    /// The Target holds each connection open and counts the handshakes.
+    fn spawn_target(
+        listener: tokio::net::TcpListener,
+        signer: Arc<lptr_identity::SoftwareSigner>,
+        dialer: lptr_identity::SpkiDer,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        let task = tokio::spawn(async move {
+            let configs = lptr_secure::ServerConfigs::new(
+                signer as Arc<dyn lptr_identity::DeviceSigner>,
+                Arc::new(DialerKey(dialer)),
+                Arc::new(ClosedGate),
+            )
+            .expect("the Target configuration must build");
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Ok(connection) = lptr_secure::accept(stream, &configs).await {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    held.push(connection);
+                }
+            }
+        });
+        (accepted, task)
+    }
+
+    /// An overlay stack whose dial waits for a release.
+    ///
+    /// After the release the dial connects to a loopback listener.
+    struct HeldStack {
+        port: u16,
+        dials: std::sync::atomic::AtomicUsize,
+        reached: tokio::sync::Notify,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl lptr_transport::stack::NetworkStack for HeldStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.reached.notify_one();
+            let mut release = self.release.clone();
+            let port = self.port;
+            Box::pin(async move {
+                let _ = release.wait_for(|open| *open).await;
+                let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .map_err(|source| lptr_transport::TransportError::Io {
+                        context: "held dial".into(),
+                        source,
+                    })?;
+                Ok(Box::new(tcp) as Box<dyn lptr_transport::Connection>)
+            })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async {
+                Err(lptr_transport::TransportError::Io {
+                    context: "held stack".into(),
+                    source: std::io::Error::other("no listen"),
+                })
+            })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// A named ping waits for the dial of a terminal command.
+    ///
+    /// The ping names an overlay and starts first. A terminal command
+    /// holds the dial gate and dials Local. Its Session gets a stream.
+    /// Then the gate and the overlay open. The ping finds the Session
+    /// and fails with `session_on_other_network`. The overlay gets no
+    /// dial, and the Session keeps its stream.
+    ///
+    /// The ping runs through the router entry. The terminal side holds
+    /// the gate here by hand. The case in `ipc_server` runs the terminal
+    /// command itself.
+    ///
+    /// Falsification: let `handle_ping` call `get_or_dial` with no gate.
+    /// The ping then dials the overlay at once. Its candidate enters
+    /// admission after the Local Session and retires it, so the ping
+    /// succeeds and the test goes RED.
+    #[tokio::test]
+    async fn a_named_ping_waits_for_the_dial_of_a_terminal_command() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let signer = Arc::new(
+            lptr_identity::SoftwareSigner::generate().expect("the Target key must generate"),
+        );
+        let key = lptr_identity::DeviceSigner::public_key(signer.as_ref());
+        let peer = DeviceId::from_spki(key.as_bytes());
+        record_point(&daemon, &key);
+        let dialer = daemon.identity().public_key().clone();
+
+        // The Target answers on Local and on the overlay.
+        let local = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the Local listener must bind");
+        let local_port = local.local_addr().expect("the Local port").port();
+        let (local_accepted, local_task) = spawn_target(local, Arc::clone(&signer), dialer.clone());
+        daemon
+            .discovery_cache()
+            .lock()
+            .expect("the cache lock must hold")
+            .insert(lptr_transport::DiscoveredPoint {
+                device_id: peer.clone(),
+                addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                port: local_port,
+                target_capable: true,
+                seen_at: std::time::Instant::now(),
+            });
+        let overlay = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the overlay listener must bind");
+        let overlay_port = overlay.local_addr().expect("the overlay port").port();
+        let (overlay_accepted, overlay_task) = spawn_target(overlay, signer, dialer);
+        let (open_overlay, release) = tokio::sync::watch::channel(false);
+        let stack = Arc::new(HeldStack {
+            port: overlay_port,
+            dials: std::sync::atomic::AtomicUsize::new(0),
+            reached: tokio::sync::Notify::new(),
+            release,
+        });
+        assert!(daemon.insert_test_stack("et-x".to_string(), Arc::clone(&stack) as _));
+        add_overlay_profile(&daemon, &peer, "et-x");
+
+        // The terminal command holds the gate. The ping starts behind it.
+        let gate = daemon.dial_gate(&peer);
+        let hold = gate.lock().await;
+        let ping = {
+            let daemon = Arc::clone(&daemon);
+            let params = ping_params(&peer, Some("et-x"));
+            tokio::spawn(async move { route(&daemon, CMD_PING, &params).await })
+        };
+        // A ping with no gate reaches the overlay dial here.
+        let _ = tokio::time::timeout(Duration::from_millis(500), stack.reached.notified()).await;
+
+        // The terminal command dials Local, and its Session gets a stream.
+        let terminal = get_or_dial(&daemon, &peer, None)
+            .await
+            .expect("the terminal dial must succeed");
+        daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .get_mut(&peer)
+            .expect("the table must hold the terminal Session")
+            .mux_mut()
+            .open_stream("terminal")
+            .expect("the stream must open");
+        let _ = open_overlay.send(true);
+        drop(hold);
+
+        let answer = tokio::time::timeout(Duration::from_secs(20), ping)
+            .await
+            .expect("the ping must end")
+            .expect("the ping task must not fail");
+        let error = reply_error(answer);
+        assert_eq!(
+            error.code, ERR_SESSION_ON_OTHER_NETWORK,
+            "the streamed Session must stop the named ping: {error:?}"
+        );
+        assert_eq!(
+            error.args.get("network").map(String::as_str),
+            Some("local"),
+            "the error must name the live network"
+        );
+        let live = daemon
+            .session_path(&terminal)
+            .expect("the lookup must work")
+            .expect("the terminal Session must stay");
+        assert_eq!(live.open_streams, 1, "the Session must keep its stream");
+        assert!(!terminal.is_closed(), "the terminal Session must stay open");
+        assert_eq!(
+            stack.dials.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the ping must not dial the overlay"
+        );
+        assert_eq!(
+            overlay_accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no second connection may reach the Target"
+        );
+        // The Target ends its handshake after the dialer, so the count
+        // can come late.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while local_accepted.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            local_accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the terminal command makes the one connection"
+        );
+        local_task.abort();
+        overlay_task.abort();
+    }
+
+    /// Add an overlay profile with a route hint of the peer.
+    fn add_overlay_profile(daemon: &crate::Daemon, peer: &DeviceId, name: &str) {
+        let mut reg = daemon
+            .network_registry()
+            .lock()
+            .expect("the registry lock must hold");
+        reg.add(
+            name.to_string(),
+            crate::network::NetworkType::Easytier,
+            name.to_string(),
+            None,
+        )
+        .expect("the profile must go in");
+        let mut hints = crate::network::hints::HintStore::load(reg.data_dir());
+        hints.put(&peer.full(), name, "100.64.0.9", 47_100, 2000, 500);
+        hints.save().expect("the hints must save");
+    }
+
+    /// Encode the params of a ping or a path list.
+    fn ping_params(peer: &DeviceId, network: Option<&str>) -> Vec<u8> {
+        encode_body(&PointParams {
+            point: peer.full(),
+            network: network.map(str::to_string),
+        })
+        .expect("the params must encode")
+    }
+
+    /// Return the error of a reply that must fail.
+    fn reply_error(msg: ServerMsg) -> IpcError {
+        match msg {
+            ServerMsg::Final {
+                ok: false,
+                error: Some(error),
+                ..
+            } => error,
+            other => panic!("the command must fail: {other:?}"),
+        }
+    }
+
+    /// An overlay stack with a closed release. Its dial never connects.
+    fn held_stack(daemon: &crate::Daemon, name: &str) -> Arc<HeldStack> {
+        let (_open, release) = tokio::sync::watch::channel(false);
+        let stack = Arc::new(HeldStack {
+            port: 9,
+            dials: std::sync::atomic::AtomicUsize::new(0),
+            reached: tokio::sync::Notify::new(),
+            release,
+        });
+        assert!(daemon.insert_test_stack(name.to_string(), Arc::clone(&stack) as _));
+        stack
+    }
+
+    /// A path list dials behind the dial gate of the Point.
+    ///
+    /// Another command holds the gate. The path list then makes no
+    /// connection to the Target. After the gate opens, it dials.
+    ///
+    /// Falsification: let `handle_paths` call `get_or_dial` with no
+    /// gate. The connection then reaches the Target while the gate is
+    /// held, and the test goes RED.
+    #[tokio::test]
+    async fn a_path_list_dials_behind_the_dial_gate() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let signer = Arc::new(
+            lptr_identity::SoftwareSigner::generate().expect("the Target key must generate"),
+        );
+        let key = lptr_identity::DeviceSigner::public_key(signer.as_ref());
+        let peer = DeviceId::from_spki(key.as_bytes());
+        record_point(&daemon, &key);
+        let dialer = daemon.identity().public_key().clone();
+        let local = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the Local listener must bind");
+        let port = local.local_addr().expect("the Local port").port();
+        let (accepted, task) = spawn_target(local, signer, dialer);
+        daemon
+            .discovery_cache()
+            .lock()
+            .expect("the cache lock must hold")
+            .insert(lptr_transport::DiscoveredPoint {
+                device_id: peer.clone(),
+                addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                port,
+                target_capable: true,
+                seen_at: std::time::Instant::now(),
+            });
+
+        let gate = daemon.dial_gate(&peer);
+        let hold = gate.lock().await;
+        let paths = {
+            let daemon = Arc::clone(&daemon);
+            let params = ping_params(&peer, None);
+            tokio::spawn(async move { route(&daemon, CMD_PATHS, &params).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the path list must not dial while another command holds the gate"
+        );
+        assert!(!paths.is_finished(), "the path list waits at the gate");
+        drop(hold);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while accepted.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the path list dials after the gate opens"
+        );
+        paths.abort();
+        task.abort();
+    }
+
+    /// A ping never dials after its gate wait ran out.
+    ///
+    /// Another command holds the gate past the bound of the ping, and no
+    /// Session exists. The ping then fails with the detail of the gate,
+    /// not of the admission. The overlay gets no dial.
+    ///
+    /// Falsification: let `gated_session` dial when the gate wait runs
+    /// out. The ping then dials the overlay, and the code assertion goes
+    /// RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_never_dials_after_the_gate_wait_runs_out() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let key = lptr_identity::SpkiDer::from(vec![33u8; 91]);
+        let peer = DeviceId::from_spki(key.as_bytes());
+        record_point(&daemon, &key);
+        add_overlay_profile(&daemon, &peer, "et-x");
+        let stack = held_stack(&daemon, "et-x");
+
+        let gate = daemon.dial_gate(&peer);
+        let _held = gate.lock().await;
+        let started = tokio::time::Instant::now();
+        let reply = route(&daemon, CMD_PING, &ping_params(&peer, Some("et-x"))).await;
+        let error = reply_error(reply);
+        assert_eq!(error.code, ERR_DIAL_FAILED, "the ping fails: {error:?}");
+        assert_eq!(
+            error.args.get("detail").map(String::as_str),
+            Some(GATE_BUSY_DETAIL),
+            "the detail names the gate"
+        );
+        assert!(
+            started.elapsed() >= crate::PING_DIAL_GATE_WAIT,
+            "the ping waits the whole bound"
+        );
+        assert_eq!(
+            stack.dials.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the ping must not dial the overlay"
+        );
+    }
+
+    /// A gate wait that runs out takes a live Session after the check.
+    ///
+    /// Another command holds the gate past the bound. A live Session then
+    /// serves a command with no network and a command for its network.
+    /// For another network an unused Session stays open, and the command
+    /// fails with the gate error. A Session with a stream refuses the
+    /// command and names its network.
+    ///
+    /// Falsification: let `session_without_gate` answer the gate error
+    /// for every Session. The second call then goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_gate_wait_that_runs_out_takes_a_live_session() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let key = lptr_identity::SpkiDer::from(vec![35u8; 91]);
+        let peer = DeviceId::from_spki(key.as_bytes());
+        record_point(&daemon, &key);
+        add_overlay_profile(&daemon, &peer, "et-x");
+        let stack = held_stack(&daemon, "et-x");
+        let overlay = PathNetwork::Profile("et-x".to_string());
+        let gate = daemon.dial_gate(&peer);
+        let _held = gate.lock().await;
+        let wait = crate::PING_DIAL_GATE_WAIT;
+
+        let (none, hold) = gated_session(&daemon, &peer, None, wait).await;
+        assert!(hold.is_none(), "the command holds no gate");
+        assert!(
+            matches!(none, Err(DialError::GateBusy)),
+            "no Session gives the gate error: {none:?}"
+        );
+
+        let new_session = || {
+            lptr_secure::session::Session::new(peer.clone(), lptr_secure::SessionMode::Linked, true)
+        };
+        let (idle, _idle_rx) = register_session(&daemon, new_session());
+        let (taken, _) = gated_session(&daemon, &peer, None, wait).await;
+        assert_eq!(
+            taken.map(|request| request.id()).ok(),
+            Some(idle.id()),
+            "a command with no network takes the live Session"
+        );
+        let local = PathNetwork::Local;
+        let (taken, _) = gated_session(&daemon, &peer, Some(&local), wait).await;
+        assert_eq!(
+            taken.map(|request| request.id()).ok(),
+            Some(idle.id()),
+            "a command for Local takes the Session over Local"
+        );
+        let (other, _) = gated_session(&daemon, &peer, Some(&overlay), wait).await;
+        assert!(
+            matches!(other, Err(DialError::GateBusy)),
+            "an unused Session on another network gives the gate error: {other:?}"
+        );
+        assert!(
+            daemon
+                .session_path(&idle)
+                .expect("the lookup must work")
+                .is_some(),
+            "the unused Session must stay open"
+        );
+
+        daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .remove(&peer);
+        let mut busy = new_session();
+        busy.mux_mut()
+            .open_stream("terminal")
+            .expect("the stream must open");
+        let (_busy, _busy_rx) = register_session(&daemon, busy);
+        let (refused, _) = gated_session(&daemon, &peer, Some(&overlay), wait).await;
+        match refused {
+            Err(DialError::SessionOnOtherNetwork { network }) => {
+                assert_eq!(network, "local", "the error must name the live network");
+            }
+            other => panic!("a Session with a stream must stop the command: {other:?}"),
+        }
+        assert_eq!(
+            stack.dials.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no call may dial"
+        );
+    }
+
+    /// The gate error has its own detail.
+    ///
+    /// Falsification: map `GateBusy` to the detail of the admission. The
+    /// second assertion then goes RED.
+    #[test]
+    fn a_gate_error_has_its_own_detail() {
+        let gate = dial_error_to_ipc(DialError::GateBusy);
+        let admission = dial_error_to_ipc(DialError::AdmissionBusy);
+        assert_eq!(gate.code, ERR_DIAL_FAILED);
+        assert_ne!(
+            gate.args.get("detail"),
+            admission.args.get("detail"),
+            "the gate error must not read as a busy admission"
+        );
+        assert_eq!(
+            gate.args.get("detail").map(String::as_str),
+            Some("another command of this Point dials the peer")
+        );
+    }
+
+    /// Both dials of a named network share one deadline.
+    ///
+    /// The first dial ends on an unused Session over Local, which closes.
+    /// The second dial never ends. The call then ends at the shared
+    /// deadline with the busy admission. A first dial that never ends
+    /// gives a failed connection at the same deadline.
+    ///
+    /// Falsification: remove the deadline from `dial_named`. The second
+    /// dial then holds the call past the outer bound, and the test goes
+    /// RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_dials_of_a_named_network_share_one_deadline() {
+        let (daemon, _tmp) = test_daemon();
+        let key = lptr_identity::SpkiDer::from(vec![37u8; 91]);
+        let peer = DeviceId::from_spki(key.as_bytes());
+        let wanted = PathNetwork::Profile("et-x".to_string());
+        let outer = crate::NAMED_DIAL_DEADLINE * 3;
+
+        let session = lptr_secure::session::Session::new(
+            peer.clone(),
+            lptr_secure::SessionMode::Linked,
+            true,
+        );
+        let (idle, _idle_rx) = register_session(&daemon, session);
+        let mut first = Some(idle);
+        let started = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(
+            outer,
+            dial_named(&daemon, &wanted, || {
+                let request = first.take();
+                async move {
+                    match request {
+                        Some(request) => Ok(request),
+                        None => std::future::pending().await,
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("the two dials must end at the shared deadline");
+        assert!(
+            matches!(answer, Err(DialError::AdmissionBusy)),
+            "a closed Session before the deadline gives the busy admission: {answer:?}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            crate::NAMED_DIAL_DEADLINE,
+            "the call ends at the deadline"
+        );
+
+        let started = tokio::time::Instant::now();
+        let answer =
+            tokio::time::timeout(outer, dial_named(&daemon, &wanted, std::future::pending))
+                .await
+                .expect("one dial must end at the deadline");
+        assert!(
+            matches!(answer, Err(DialError::ConnectFailed(_))),
+            "a dial past the deadline is a failed connection: {answer:?}"
+        );
+        assert_eq!(started.elapsed(), crate::NAMED_DIAL_DEADLINE);
     }
 }

@@ -334,3 +334,26 @@ msg-process-stopped = プロセス { $id } はシグナル { $number }（{ $name
 msg-process-exited = プロセス { $id } は終了コード { $code } で自然終了しました
 msg-process-still-running = ターミナルセッション { $id } は終了しましたが、シェルはプロセス { $pid } として実行中です
 label-session = ターミナルセッション
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = 設定ファイル { $path } を読み取れません: { $detail }
+error-config-syntax = 設定ファイル { $path } は有効な TOML 文書ではありません。ファイルを修正するか、削除してください。
+error-config-write = 設定ファイル { $path } に書き込めません: { $detail }
+error-no-config-dir = 設定ディレクトリを特定できません。LPTR_CONFIG_DIR にディレクトリを設定してください。
+error-no-default-point = ポイントが指定されておらず、LPTR_POINT も既定のポイントも設定されていません。ポイントを指定するか、`lptr point use <point>` で既定のポイントを設定してください。
+error-no-path-on-network = ネットワーク { $network } にはポイントへのパスがありません。パスがあるネットワーク: { $available }
+error-point-ambiguous = "{ $prefix }" に複数のポイントが一致します: { $matches }。デバイス ID の文字を増やしてください。
+error-point-source-config = { $path } に設定された既定のポイントを使用しました。`lptr point use <point>` を実行して別の既定のポイントを設定するか、`lptr point use --clear` を実行してください。
+error-point-source-env = ポイント "{ $value }" は環境変数 LPTR_POINT から取得されました。環境変数を変更するか、設定を解除してください。
+error-point-unknown = このポイントが制御するポイントに "{ $prefix }" と一致するものはありません。`lptr control list` を実行して一覧を表示してください。
+error-session-on-other-network = ポイントへのセッションはネットワーク { $network } を経由しており、開いているストリームがあります。先にそのストリームを終了するか、--network を指定しないでください。
+header-active = アクティブ
+msg-default-point-cleared = 既定のポイント { $name } ({ $short }) の設定を解除しました。現在、既定のポイントは設定されていません。
+msg-default-point-none = 既定のポイントは設定されていません
+msg-default-point-none-set = 既定のポイントは設定されていませんでした
+msg-default-point-removed = 削除したポイントは既定のポイントでした。現在、既定のポイントは設定されていません。
+msg-default-point-set = 既定のポイントを { $name } ({ $short }) に設定しました
+msg-default-point-show = 既定のポイント: { $name } ({ $short })、取得元: { $source }
+msg-default-point-show-env = 既定のポイント: { $value }、取得元: { $source }
+msg-point-from-config = ポイント: { $name } ({ $short })
+msg-point-from-env = ポイント: { $value } (LPTR_POINT)

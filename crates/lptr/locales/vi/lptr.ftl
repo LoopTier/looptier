@@ -341,3 +341,26 @@ msg-process-stopped = tiến trình { $id } đã kết thúc bởi tín hiệu {
 msg-process-exited = tiến trình { $id } tự kết thúc với mã { $code }
 msg-process-still-running = phiên đầu cuối { $id } đã kết thúc và vỏ lệnh của phiên vẫn chạy dưới dạng tiến trình { $pid }
 label-session = Phiên
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = không thể đọc tệp cấu hình { $path }: { $detail }
+error-config-syntax = tệp cấu hình { $path } không phải là tài liệu TOML hợp lệ. Hãy sửa hoặc xóa tệp.
+error-config-write = không thể ghi tệp cấu hình { $path }: { $detail }
+error-no-config-dir = không thể xác định thư mục cấu hình. Hãy đặt LPTR_CONFIG_DIR thành đường dẫn đến một thư mục.
+error-no-default-point = chưa chỉ định điểm, LPTR_POINT chưa được đặt và chưa đặt điểm mặc định. Hãy chỉ định điểm hoặc đặt điểm mặc định bằng `lptr point use <point>`.
+error-no-path-on-network = không có đường dẫn đến điểm qua mạng { $network }. Các mạng có đường dẫn: { $available }
+error-point-ambiguous = "{ $prefix }" khớp với nhiều điểm: { $matches }. Hãy nhập thêm ký tự của ID thiết bị.
+error-point-source-config = điểm được lấy từ điểm mặc định trong { $path }. Hãy chạy `lptr point use <point>` để đặt điểm mặc định khác hoặc chạy `lptr point use --clear`.
+error-point-source-env = điểm "{ $value }" được lấy từ biến LPTR_POINT. Hãy thay đổi hoặc xóa biến này.
+error-point-unknown = không có điểm nào do điểm này điều khiển khớp với "{ $prefix }". Hãy chạy `lptr control list` để xem các điểm đó.
+error-session-on-other-network = phiên kết nối với điểm đang chạy qua mạng { $network } và có một luồng đang mở. Trước tiên, hãy kết thúc luồng đó hoặc không dùng --network.
+header-active = HOẠT ĐỘNG
+msg-default-point-cleared = điểm mặc định { $name } ({ $short }) đã bị xóa. Hiện không có điểm mặc định nào được đặt.
+msg-default-point-none = chưa đặt điểm mặc định
+msg-default-point-none-set = trước đó chưa đặt điểm mặc định
+msg-default-point-removed = điểm đã xóa là điểm mặc định. Hiện không có điểm mặc định nào được đặt.
+msg-default-point-set = điểm mặc định hiện là { $name } ({ $short })
+msg-default-point-show = điểm mặc định: { $name } ({ $short }), nguồn: { $source }
+msg-default-point-show-env = điểm mặc định: { $value }, nguồn: { $source }
+msg-point-from-config = Điểm: { $name } ({ $short })
+msg-point-from-env = Điểm: { $value } (LPTR_POINT)

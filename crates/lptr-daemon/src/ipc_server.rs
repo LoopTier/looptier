@@ -289,12 +289,6 @@ async fn handle_one_request(
 // The exec relay
 // ---------------------------------------------------------------------------
 
-/// How long the Service waits for the answer of the gate of the Target.
-///
-/// The gate answers from its own state, so the answer comes at once.
-/// The bound covers a Target that stops under the request.
-const EXEC_ACK_BOUND: tokio::time::Duration = tokio::time::Duration::from_secs(10);
-
 /// How long the Service waits for the reason of an ended Session.
 ///
 /// The task of a Session releases its streams before it records the
@@ -533,7 +527,8 @@ async fn handle_terminal_exec_flow(
         cwd: ep.cwd,
         controller: None,
     };
-    handle_child_flow(daemon, &ep.point, &request, reader, writer).await
+    let network = ep.network.as_deref();
+    handle_child_flow(daemon, &ep.point, network, &request, reader, writer).await
 }
 
 /// Handle the `terminal_result` command with its streaming reply.
@@ -556,7 +551,8 @@ async fn handle_terminal_result_flow(
         handle: rp.handle,
         controller: None,
     };
-    handle_child_flow(daemon, &rp.point, &request, reader, writer).await
+    let network = rp.network.as_deref();
+    handle_child_flow(daemon, &rp.point, network, &request, reader, writer).await
 }
 
 /// Carry one exec child of a terminal session, or one result read.
@@ -567,6 +563,7 @@ async fn handle_terminal_result_flow(
 async fn handle_child_flow(
     daemon: &Arc<Daemon>,
     point: &str,
+    network: Option<&str>,
     request: &lptr_cap_terminal::session_msg::SessionMsg,
     reader: tokio::net::unix::OwnedReadHalf,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
@@ -575,7 +572,7 @@ async fn handle_child_flow(
         let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
         return timed_write_msg(writer, &reply).await;
     };
-    let (mut handle, peer) = match open_terminal_stream(daemon, point).await {
+    let (mut handle, peer) = match open_terminal_stream(daemon, point, network).await {
         Ok(opened) => opened,
         Err(reply) => return timed_write_msg(writer, &reply).await,
     };
@@ -760,51 +757,117 @@ async fn relay_child(
 
 /// Open one terminal stream to a Point and read the answer of its gate.
 ///
-/// The call resolves the Point and takes or dials its Session. It opens
+/// The call resolves the Point and takes or dials its Session. A named
+/// network applies the rules of [`router::get_or_dial`]. The call opens
 /// one stream with the terminal purpose and reads the answer of the gate
 /// of the Target. The answer is the admitted stream and the Device of the
 /// Point. A failure gives the final reply for the client.
 async fn open_terminal_stream(
     daemon: &Arc<Daemon>,
     point: &str,
+    network: Option<&str>,
+) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
+    let waits = TerminalWaits {
+        first_gate: EXEC_DIAL_WAIT,
+        settle: crate::TERMINAL_SETTLE_DEADLINE,
+    };
+    open_terminal_stream_after(daemon, point, network, waits).await
+}
+
+/// The bounds of the Session settle of one terminal command.
+#[derive(Debug, Clone, Copy)]
+struct TerminalWaits {
+    /// The bound of the first wait at the dial gate.
+    first_gate: tokio::time::Duration,
+    /// The one bound of the gate waits, the dials, and the second wait.
+    settle: tokio::time::Duration,
+}
+
+/// The step of the Session settle of one terminal command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleStep {
+    /// The command waits at the dial gate of its Point.
+    Gate,
+    /// The command holds the gate. It takes or dials its Session, or it
+    /// waits for the Session of another dial.
+    Dial,
+}
+
+impl SettleStep {
+    /// The error of a settle bound that ends in this step.
+    ///
+    /// A wait at the gate gives the gate error. A dial gives the error
+    /// of a dial that ran past the bound.
+    fn ended(self, bound: tokio::time::Duration) -> crate::DialError {
+        match self {
+            Self::Gate => crate::DialError::GateBusy,
+            Self::Dial => router::dial_ran_past(bound),
+        }
+    }
+}
+
+/// Take the dial gate of a Point, then take or dial its Session.
+///
+/// The call is [`router::dial_under_gate`] that marks its step. `step`
+/// reads [`SettleStep::Gate`] during the wait and [`SettleStep::Dial`]
+/// from the take of the hold on.
+async fn dial_under_gate_marked(
+    daemon: &Arc<Daemon>,
+    peer: &lptr_identity::DeviceId,
+    network: Option<&crate::PathNetwork>,
+    wait: tokio::time::Duration,
+    step: &mut SettleStep,
+) -> Option<(
+    Result<crate::session_lifecycle::SessionRequest, crate::DialError>,
+    router::GateHold,
+)> {
+    *step = SettleStep::Gate;
+    let hold = router::take_dial_gate(daemon, peer, wait).await?;
+    *step = SettleStep::Dial;
+    Some((router::get_or_dial(daemon, peer, network).await, hold))
+}
+
+/// Open one terminal stream, with the bounds of the Session settle.
+///
+/// [`open_terminal_stream`] passes [`EXEC_DIAL_WAIT`] and
+/// [`crate::TERMINAL_SETTLE_DEADLINE`]. A first wait that runs out goes
+/// to [`settle_session`], which waits at the gate again. The settle
+/// bound covers both waits and every dial. A bound that ends at the gate
+/// gives the gate error. A bound that ends in a dial gives the error of
+/// a dial that ran past the bound.
+async fn open_terminal_stream_after(
+    daemon: &Arc<Daemon>,
+    point: &str,
+    network: Option<&str>,
+    waits: TerminalWaits,
 ) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
     let peer = match router::resolve_controlled_point(daemon, point) {
         Ok(peer) => peer,
         Err(error) => return Err(ServerMsg::err(error)),
     };
+    let network = match router::resolve_network(daemon, network) {
+        Ok(network) => network,
+        Err(error) => return Err(ServerMsg::err(error)),
+    };
     // One command of this Point dials a peer at a time. A second
     // command waits at the gate and then opens its own stream on the
-    // Session of the first.
-    let gate = daemon.dial_gate(&peer);
-    let opened = match tokio::time::timeout(EXEC_DIAL_WAIT, gate.lock()).await {
-        Ok(hold) => {
-            let opened = match daemon.session_request(&peer) {
-                Ok(Some(session)) => Ok(session),
-                _ => router::get_or_dial(daemon, &peer).await,
-            };
-            drop(hold);
-            opened
-        }
-        // The dial of another command held the gate past the bound.
-        // This command takes the Session of that dial. It never dials
-        // beside the gate: two dials of one Point fight for the one
-        // admission place of that Point.
-        Err(_) => session_or_busy(daemon.session_request(&peer).ok().flatten()),
-    };
-    let session = match opened {
-        Ok(session) => session,
-        // Another command of this Point dials the same peer. The
-        // Session of that dial carries this command too.
-        Err(crate::DialError::AdmissionBusy) => match wait_for_session(daemon, &peer).await {
-            Some(session) => session,
-            None => {
-                let error = crate::DialError::AdmissionBusy;
-                return Err(router::dial_error_to_msg(error));
-            }
-        },
-        Err(error) => {
-            return Err(router::dial_error_to_msg(error));
-        }
+    // Session of the first. The hold lasts until the Session holds the
+    // stream of this command.
+    let mut step = SettleStep::Gate;
+    let settled = tokio::time::timeout(waits.settle, async {
+        let first =
+            dial_under_gate_marked(daemon, &peer, network.as_ref(), waits.first_gate, &mut step)
+                .await;
+        settle_session(daemon, &peer, first, network.as_ref(), &mut step).await
+    })
+    .await;
+    let (session, hold) = match settled {
+        Ok(Ok(settled)) => settled,
+        Ok(Err(error)) => return Err(router::dial_error_to_msg(error)),
+        // The settle bound ran out. A hold or a dial of that moment
+        // ends with the timed-out future. The step of that moment
+        // selects the error.
+        Err(_) => return Err(router::dial_error_to_msg(step.ended(waits.settle))),
     };
 
     // One stream of that Session carries the command. The gate of the
@@ -819,7 +882,7 @@ async fn open_terminal_stream(
     {
         return Err(session_end_msg(&session).await);
     }
-    let mut handle = match tokio::time::timeout(EXEC_ACK_BOUND, reply_rx).await {
+    let mut handle = match tokio::time::timeout(crate::EXEC_ACK_BOUND, reply_rx).await {
         Ok(Ok(Ok(handle))) => handle,
         // The Session ended under the command. A peer that refused
         // this Point at the handshake carries its own line.
@@ -828,10 +891,14 @@ async fn open_terminal_stream(
         }
         _ => return Err(session_end_msg(&session).await),
     };
+    // The Session holds the stream now, so the gate opens. A command
+    // that waited reads the stream and keeps the Session. The answer of
+    // the Target can take long, and the gate does not wait for it.
+    drop(hold);
 
     // The answer of the gate comes first. A refusal ends the command
     // here, and the Target starts nothing.
-    let answer = match tokio::time::timeout(EXEC_ACK_BOUND, handle.recv()).await {
+    let answer = match tokio::time::timeout(crate::EXEC_ACK_BOUND, handle.recv()).await {
         Ok(Some(StreamEvent::Data(body))) => {
             let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
             let answer = decode_stream_msg(&body);
@@ -892,7 +959,7 @@ async fn handle_terminal_session_flow(
     reader: tokio::net::unix::OwnedReadHalf,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
 ) -> Result<(), CodecError> {
-    let Some((point, request, flow)) = session_request(cmd, params) else {
+    let Some((point, network, request, flow)) = session_request(cmd, params) else {
         let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
         return timed_write_msg(writer, &reply).await;
     };
@@ -902,7 +969,7 @@ async fn handle_terminal_session_flow(
         let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
         return timed_write_msg(writer, &reply).await;
     };
-    let (mut handle, _peer) = match open_terminal_stream(daemon, &point).await {
+    let (mut handle, _peer) = match open_terminal_stream(daemon, &point, network.as_deref()).await {
         Ok(opened) => opened,
         Err(reply) => return timed_write_msg(writer, &reply).await,
     };
@@ -956,6 +1023,7 @@ fn session_request(
     params: &[u8],
 ) -> Option<(
     String,
+    Option<String>,
     lptr_cap_terminal::session_msg::SessionMsg,
     SessionFlow,
 )> {
@@ -977,7 +1045,7 @@ fn session_request(
                 attach: p.attach,
                 controller: None,
             };
-            Some((p.point, request, flow))
+            Some((p.point, p.network, request, flow))
         }
         CMD_TERMINAL_ATTACH => {
             let p: TerminalAttachParams = decode_body(params).ok()?;
@@ -988,12 +1056,12 @@ fn session_request(
                 control: p.control,
                 controller: None,
             };
-            Some((p.point, request, SessionFlow::Attach))
+            Some((p.point, p.network, request, SessionFlow::Attach))
         }
         CMD_TERMINAL_LIST => {
             let p: PointParams = decode_body(params).ok()?;
             let request = SessionMsg::SessionList { controller: None };
-            Some((p.point, request, SessionFlow::List))
+            Some((p.point, p.network, request, SessionFlow::List))
         }
         CMD_TERMINAL_SHOW => {
             let p: TerminalSessionParams = decode_body(params).ok()?;
@@ -1001,7 +1069,7 @@ fn session_request(
                 session: p.session,
                 controller: None,
             };
-            Some((p.point, request, SessionFlow::Show))
+            Some((p.point, p.network, request, SessionFlow::Show))
         }
         CMD_TERMINAL_STOP => {
             let p: TerminalSessionParams = decode_body(params).ok()?;
@@ -1009,7 +1077,7 @@ fn session_request(
                 session: p.session,
                 controller: None,
             };
-            Some((p.point, request, SessionFlow::Stop))
+            Some((p.point, p.network, request, SessionFlow::Stop))
         }
         _ => None,
     }
@@ -1440,16 +1508,61 @@ pub(crate) fn terminal_error(code: &str) -> IpcError {
     IpcError::simple(code, key)
 }
 
-/// Answer one command that did not take the dial gate.
+/// A Session of a terminal command with the hold of the dial gate.
 ///
-/// The command takes the Session that the other dial opened. Without
-/// such a Session the command reports the busy admission. A dial
-/// beside the gate would fight for the one admission place of the
-/// Point.
-fn session_or_busy(
-    open: Option<crate::session_lifecycle::SessionRequest>,
-) -> Result<crate::session_lifecycle::SessionRequest, crate::DialError> {
-    open.ok_or(crate::DialError::AdmissionBusy)
+/// The command opens its stream under the hold. Another command reads
+/// that stream before it closes an unused Session.
+type HeldSession = (crate::session_lifecycle::SessionRequest, router::GateHold);
+
+/// Settle the Session of a terminal command after the gate.
+///
+/// The call returns a Session only with a hold of the dial gate. The
+/// command then opens its stream under that hold.
+///
+/// `first` is the answer of the first gate wait with its hold. With no
+/// answer, that wait ran out. The call then waits at the gate once more,
+/// and it takes or dials the Session under the new hold. A second wait
+/// that runs out gives [`crate::DialError::GateBusy`].
+///
+/// A busy admission means that another dial of the peer runs. The
+/// Session of that dial then carries this command. That Session can run
+/// over another network, so the wait comes first. The named network
+/// then applies to the Session that the command uses. A close and a
+/// redial run under the hold, because the gate is not re-entrant.
+///
+/// `step` reads the step of the call, for a settle bound that ends it.
+async fn settle_session(
+    daemon: &Arc<Daemon>,
+    peer: &lptr_identity::DeviceId,
+    first: Option<(
+        Result<crate::session_lifecycle::SessionRequest, crate::DialError>,
+        router::GateHold,
+    )>,
+    network: Option<&crate::PathNetwork>,
+    step: &mut SettleStep,
+) -> Result<HeldSession, crate::DialError> {
+    let (opened, hold) = match first {
+        Some(first) => first,
+        None => dial_under_gate_marked(daemon, peer, network, EXEC_DIAL_WAIT, step)
+            .await
+            .ok_or(crate::DialError::GateBusy)?,
+    };
+    let session = match opened {
+        Err(crate::DialError::AdmissionBusy) => wait_for_session(daemon, peer)
+            .await
+            .ok_or(crate::DialError::AdmissionBusy)?,
+        opened => opened?,
+    };
+    let Some(wanted) = network else {
+        return Ok((session, hold));
+    };
+    if let Some(session) = router::keep_without_close(daemon, session, wanted)? {
+        return Ok((session, hold));
+    }
+    // The Session runs over another network with no stream, or it
+    // closed. The dial under the hold reads the Session again.
+    let session = router::get_or_dial(daemon, peer, Some(wanted)).await?;
+    Ok((session, hold))
 }
 
 /// Wait for the Session that another command of this Point opens.
@@ -4093,24 +4206,6 @@ mod tests {
         );
     }
 
-    /// A command without the dial gate never dials beside it.
-    ///
-    /// The dial of another command can hold the gate past the bound.
-    /// The waiting command then takes the Session of that dial. With no
-    /// such Session it reports the busy admission. Two dials of one
-    /// Point then never fight for its one admission place.
-    ///
-    /// Falsification: let `session_or_busy` answer the dial of this
-    /// command instead of the busy admission. The match below then goes
-    /// RED.
-    #[test]
-    fn a_command_without_the_dial_gate_reports_the_busy_admission() {
-        match session_or_busy(None) {
-            Err(crate::DialError::AdmissionBusy) => {}
-            other => panic!("expected the busy admission, got {other:?}"),
-        }
-    }
-
     /// An unsafe error code of a peer never reaches the reply.
     ///
     /// The code of this case holds the escape character of a terminal.
@@ -4664,5 +4759,1292 @@ mod tests {
             Some("session_not_found")
         );
         assert_eq!(reported, 0);
+    }
+
+    /// Put one Session over Local in the table with a command channel.
+    ///
+    /// The receiver keeps the channel open.
+    fn local_session(
+        daemon: &Daemon,
+        peer: &lptr_identity::DeviceId,
+        streams: usize,
+    ) -> tokio::sync::mpsc::Receiver<SessionCmd> {
+        let mut session = lptr_secure::session::Session::new(
+            peer.clone(),
+            lptr_secure::SessionMode::Linked,
+            true,
+        );
+        for _ in 0..streams {
+            session
+                .mux_mut()
+                .open_stream("terminal")
+                .expect("the stream must open");
+        }
+        daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .insert(session);
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        daemon
+            .session_channels()
+            .lock()
+            .expect("the channel lock must hold")
+            .insert(peer.clone(), sender);
+        receiver
+    }
+
+    /// The Session of a busy wait passes the check of the named network.
+    ///
+    /// Another command of the Point dialed, so the admission was busy.
+    /// Its Session runs over Local. With no network the command takes
+    /// it. With an overlay and an open stream the command stops, and the
+    /// Session stays. With an overlay and no stream the Session closes,
+    /// and the dial of the overlay finds no path.
+    ///
+    /// Falsification: run the check of the named network before the busy
+    /// wait in `settle_session`. The wait then gives the Local Session
+    /// with no check, and the second case goes RED.
+    #[tokio::test]
+    async fn busy_wait_meets_the_named_network() {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon =
+            Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon must start"));
+        let key = lptr_identity::SpkiDer::from(vec![41u8; 91]);
+        let peer = lptr_identity::DeviceId::from_spki(key.as_bytes());
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: peer.clone(),
+                public_key_spki: key.clone(),
+                display_name: "target".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+            })
+            .expect("the record must go in");
+        let overlay = crate::PathNetwork::Profile("et-x".to_string());
+        // The busy answer comes from a dial under the gate, so the
+        // command holds the gate.
+        let busy = || async {
+            let hold = router::take_dial_gate(&daemon, &peer, EXEC_DIAL_WAIT)
+                .await
+                .expect("the free gate must open");
+            Some((Err(crate::DialError::AdmissionBusy), hold))
+        };
+
+        let _held = local_session(&daemon, &peer, 1);
+        let taken = settle_session(&daemon, &peer, busy().await, None, &mut SettleStep::Gate).await;
+        assert!(taken.is_ok(), "with no network the wait gives the Session");
+        drop(taken);
+
+        let refused = settle_session(
+            &daemon,
+            &peer,
+            busy().await,
+            Some(&overlay),
+            &mut SettleStep::Gate,
+        )
+        .await;
+        match refused {
+            Err(crate::DialError::SessionOnOtherNetwork { network }) => {
+                assert_eq!(network, "local", "the error must name the live network");
+            }
+            other => panic!("a Session with a stream must stop the command: {other:?}"),
+        }
+        assert!(
+            daemon
+                .sessions()
+                .lock()
+                .expect("the table lock must hold")
+                .get(&peer)
+                .is_some(),
+            "the Session with a stream must stay"
+        );
+
+        daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .remove(&peer);
+        let _idle = local_session(&daemon, &peer, 0);
+        let replaced = settle_session(
+            &daemon,
+            &peer,
+            busy().await,
+            Some(&overlay),
+            &mut SettleStep::Gate,
+        )
+        .await;
+        match replaced {
+            Err(crate::DialError::NoPathOnNetwork { network, .. }) => {
+                assert_eq!(network, "et-x", "the error must name the overlay");
+            }
+            other => panic!("the overlay has no path: {other:?}"),
+        }
+        assert!(
+            daemon
+                .sessions()
+                .lock()
+                .expect("the table lock must hold")
+                .get(&peer)
+                .is_none(),
+            "the unused Local Session must close"
+        );
+    }
+
+    /// Start a Controller Service that controls one recorded Point.
+    ///
+    /// The Point has no address. The answer is the Service, the Device
+    /// ID of the Point, and the data directory.
+    fn controller_with_point(
+        seed: u8,
+    ) -> (Arc<Daemon>, lptr_identity::DeviceId, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon =
+            Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon must start"));
+        let key = lptr_identity::SpkiDer::from(vec![seed; 91]);
+        let peer = lptr_identity::DeviceId::from_spki(key.as_bytes());
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: peer.clone(),
+                public_key_spki: key,
+                display_name: "target".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+            })
+            .expect("the record must go in");
+        (daemon, peer, tmp)
+    }
+
+    /// Whether the table of the Service holds a Session of the peer.
+    fn has_session(daemon: &Daemon, peer: &lptr_identity::DeviceId) -> bool {
+        daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .get(peer)
+            .is_some()
+    }
+
+    /// A command with no hold redials only behind the dial gate.
+    ///
+    /// The first gate wait of the command ran out. An unused Local
+    /// Session exists, and the command names an overlay. Another command
+    /// holds the gate, so the command waits. The unused Session stays
+    /// open meanwhile, because the holder of the gate can open a stream
+    /// on it. After the gate opens the Session closes, and the redial
+    /// finds no overlay path.
+    ///
+    /// Falsification: let `settle_session` redial with no gate. The
+    /// redial then ends while the gate is held, and the test goes RED.
+    #[tokio::test]
+    async fn a_redial_waits_at_the_dial_gate() {
+        let (daemon, peer, _tmp) = controller_with_point(43);
+        let _idle = local_session(&daemon, &peer, 0);
+
+        let gate = daemon.dial_gate(&peer);
+        let hold = gate.lock().await;
+        let settled = {
+            let daemon = Arc::clone(&daemon);
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                let overlay = crate::PathNetwork::Profile("et-x".to_string());
+                settle_session(&daemon, &peer, None, Some(&overlay), &mut SettleStep::Gate).await
+            })
+        };
+        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+        assert!(
+            !settled.is_finished(),
+            "the redial must wait while another command holds the gate"
+        );
+        assert!(
+            has_session(&daemon, &peer),
+            "the unused Local Session must stay while another command holds the gate"
+        );
+        drop(hold);
+
+        let answer = tokio::time::timeout(tokio::time::Duration::from_secs(5), settled)
+            .await
+            .expect("the redial must end after the gate opens")
+            .expect("the task must not fail");
+        match answer {
+            Err(crate::DialError::NoPathOnNetwork { network, .. }) => {
+                assert_eq!(network, "et-x", "the error must name the overlay");
+            }
+            other => panic!("the overlay has no path: {other:?}"),
+        }
+        assert!(
+            !has_session(&daemon, &peer),
+            "the unused Local Session must close under the gate"
+        );
+    }
+
+    /// A redial never runs after its second gate wait ran out.
+    ///
+    /// The first gate wait of the command ran out. An unused Local
+    /// Session exists, and the command names an overlay. Another command
+    /// holds the gate for longer than the second bound. The command then
+    /// stops with the gate error. It closes nothing and dials nothing.
+    ///
+    /// Falsification: let `settle_session` dial when the gate wait runs
+    /// out. The dial closes the Session and finds no overlay path, and
+    /// the match goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_redial_never_dials_after_the_gate_wait_runs_out() {
+        let (daemon, peer, _tmp) = controller_with_point(45);
+        let _idle = local_session(&daemon, &peer, 0);
+        let gate = daemon.dial_gate(&peer);
+        let _held = gate.lock().await;
+
+        let started = tokio::time::Instant::now();
+        let overlay = crate::PathNetwork::Profile("et-x".to_string());
+        let answer =
+            settle_session(&daemon, &peer, None, Some(&overlay), &mut SettleStep::Gate).await;
+        match answer {
+            Err(crate::DialError::GateBusy) => {}
+            other => panic!("the command must stop at the gate: {other:?}"),
+        }
+        assert!(
+            started.elapsed() >= EXEC_DIAL_WAIT,
+            "the command waits the whole bound"
+        );
+        assert!(
+            has_session(&daemon, &peer),
+            "the unused Local Session must stay"
+        );
+    }
+
+    /// A redial under the hold of the caller does not wait for the gate.
+    ///
+    /// The caller holds the gate. The gate is not re-entrant, so the
+    /// redial runs under that hold. It closes the unused Local Session
+    /// and finds no overlay path at once. The failed command then
+    /// releases the gate.
+    ///
+    /// Falsification: let `settle_session` take the gate again when the
+    /// caller holds it. The redial then waits for its own hold, and the
+    /// bound below goes RED.
+    #[tokio::test]
+    async fn a_redial_runs_under_the_hold_of_the_caller() {
+        let (daemon, peer, _tmp) = controller_with_point(47);
+        let _idle = local_session(&daemon, &peer, 0);
+        let hold = router::take_dial_gate(&daemon, &peer, EXEC_DIAL_WAIT)
+            .await
+            .expect("the free gate must open");
+
+        let overlay = crate::PathNetwork::Profile("et-x".to_string());
+        let busy = Some((Err(crate::DialError::AdmissionBusy), hold));
+        let answer = tokio::time::timeout(
+            tokio::time::Duration::from_secs(5),
+            settle_session(&daemon, &peer, busy, Some(&overlay), &mut SettleStep::Gate),
+        )
+        .await
+        .expect("the redial must not wait for the gate of its caller");
+        match answer {
+            Err(crate::DialError::NoPathOnNetwork { network, .. }) => {
+                assert_eq!(network, "et-x", "the error must name the overlay");
+            }
+            other => panic!("the overlay has no path: {other:?}"),
+        }
+        assert!(
+            !has_session(&daemon, &peer),
+            "the unused Local Session must close"
+        );
+        assert!(
+            daemon.dial_gate(&peer).try_lock().is_ok(),
+            "the failed command releases the gate"
+        );
+    }
+
+    /// A command whose first gate wait ran out returns with a hold.
+    ///
+    /// An unused Local Session exists, and no other command holds the
+    /// gate. The command waits at the gate again and takes the Session
+    /// under the new hold. It keeps that hold for the open of its stream.
+    ///
+    /// Falsification: let `settle_session` drop the new hold after its
+    /// dial. The code then does not compile, because the result carries
+    /// the hold. A release and a new take of the gate compile. A command
+    /// queued at the gate then runs in that gap. The case of the
+    /// terminal command after a timeout then goes RED.
+    #[tokio::test]
+    async fn a_settled_session_comes_with_the_hold_of_the_gate() {
+        let (daemon, peer, _tmp) = controller_with_point(49);
+        let _idle = local_session(&daemon, &peer, 0);
+        let live = daemon
+            .session_request(&peer)
+            .expect("the lookup must work")
+            .expect("the idle Session must be in the table");
+
+        let settled = settle_session(&daemon, &peer, None, None, &mut SettleStep::Gate).await;
+        let (session, hold) = settled.expect("the idle Session serves the command");
+        assert_eq!(
+            session.id(),
+            live.id(),
+            "the command takes the idle Session"
+        );
+        assert!(
+            daemon.dial_gate(&peer).try_lock().is_err(),
+            "the gate stays held while the command has its Session"
+        );
+        drop(hold);
+        assert!(
+            daemon.dial_gate(&peer).try_lock().is_ok(),
+            "the hold is the one hold of the gate"
+        );
+    }
+
+    /// The settle bound of a terminal command ends its gate waits.
+    ///
+    /// Another command holds the gate past both waits of a terminal
+    /// command. The settle bound is shorter than the two waits together.
+    /// The command then fails at the settle bound with the gate error. It
+    /// dials nothing and opens no stream.
+    ///
+    /// Falsification: remove the settle bound from
+    /// `open_terminal_stream_after`. The command then waits for both
+    /// gate waits, and the time check goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_settle_bound_ends_the_gate_waits_of_a_terminal_command() {
+        let (daemon, peer, _tmp) = controller_with_point(51);
+        let gate = daemon.dial_gate(&peer);
+        let _held = gate.lock().await;
+
+        let waits = TerminalWaits {
+            first_gate: EXEC_DIAL_WAIT,
+            settle: EXEC_DIAL_WAIT + EXEC_DIAL_WAIT / 2,
+        };
+        let started = tokio::time::Instant::now();
+        let answer = open_terminal_stream_after(&daemon, &peer.full(), None, waits).await;
+        let elapsed = started.elapsed();
+        let Err(ServerMsg::Final {
+            error: Some(error), ..
+        }) = answer
+        else {
+            panic!("the command must fail at the settle bound: {answer:?}");
+        };
+        assert_eq!(error.code, ERR_DIAL_FAILED, "the code: {error:?}");
+        assert_eq!(
+            error.args.get("detail").map(String::as_str),
+            Some(router::GATE_BUSY_DETAIL),
+            "the detail names the gate"
+        );
+        assert_eq!(
+            elapsed, waits.settle,
+            "the command ends at the settle bound"
+        );
+        assert!(!has_session(&daemon, &peer), "the command dials nothing");
+    }
+
+    /// A settle bound that ends in a dial gives the error of that dial.
+    ///
+    /// The gate is free, so the command takes it and dials Local. The
+    /// Target holds the dial in its handshake past the settle bound. The
+    /// command then fails as a dial that ran past the bound. The detail
+    /// does not name the gate. The gate is free after the command.
+    ///
+    /// Falsification: let a settle end in a dial give the gate error.
+    /// The detail then names the gate, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_settle_bound_that_ends_in_a_dial_names_the_dial() {
+        let mut ends = TerminalEnds::start_held();
+        let waits = TerminalWaits {
+            first_gate: EXEC_DIAL_WAIT,
+            settle: tokio::time::Duration::from_secs(2),
+        };
+        let point = ends.target.full();
+        let answer = open_terminal_stream_after(&ends.controller, &point, None, waits).await;
+        assert!(
+            ends.arrived.try_recv().is_ok(),
+            "the command dials the Target"
+        );
+        let Err(ServerMsg::Final {
+            error: Some(error), ..
+        }) = answer
+        else {
+            panic!("the command must fail at the settle bound: {answer:?}");
+        };
+        assert_eq!(error.code, ERR_DIAL_FAILED, "the code: {error:?}");
+        assert_eq!(
+            error.args.get("detail").map(String::as_str),
+            Some("the dial ran past 2 seconds"),
+            "the detail names the dial and the bound"
+        );
+        assert!(
+            ends.controller.dial_gate(&ends.target).try_lock().is_ok(),
+            "the failed command releases the gate"
+        );
+    }
+
+    /// The settle bound of a terminal command covers the second wait.
+    ///
+    /// A first wait that runs out, a second wait, and one dial under the
+    /// new hold stay inside the bound. Only a longer chain ends at the
+    /// bound.
+    ///
+    /// Falsification: set `TERMINAL_SETTLE_DEADLINE` to 100 seconds. The
+    /// assertion then goes RED.
+    #[test]
+    fn the_settle_bound_covers_two_gate_waits_and_one_dial() {
+        let requeue = EXEC_DIAL_WAIT + EXEC_DIAL_WAIT + crate::NAMED_DIAL_DEADLINE;
+        assert!(
+            crate::TERMINAL_SETTLE_DEADLINE >= requeue,
+            "the settle bound ({:?}) must cover two gate waits and one dial ({requeue:?})",
+            crate::TERMINAL_SETTLE_DEADLINE
+        );
+    }
+
+    /// An overlay stack whose dial fails at once. It counts the dials.
+    struct FailStack {
+        dials: AtomicUsize,
+    }
+
+    impl lptr_transport::stack::NetworkStack for FailStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(lptr_transport::TransportError::Io {
+                    context: "failed dial".into(),
+                    source: std::io::Error::other("no route"),
+                })
+            })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async {
+                Err(lptr_transport::TransportError::Io {
+                    context: "failed stack".into(),
+                    source: std::io::Error::other("no listen"),
+                })
+            })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// A Controller Service and a Target Service on loopback.
+    ///
+    /// The Target holds a grant of the Controller. It accepts linked
+    /// dials over Local and answers terminal streams. The Controller
+    /// also knows the overlay `et-x`, whose dial fails at once.
+    ///
+    /// The accept loop of the Target reports each connection on
+    /// `arrived`. It then takes one permit of `admits` before the
+    /// handshake. A test with no permit holds each dial in its handshake.
+    ///
+    /// With `target_runtime`, the tasks of the Target run on a runtime
+    /// of their own. A Target task that blocks a thread then stops no
+    /// timer of the test.
+    struct TerminalEnds {
+        controller: Arc<Daemon>,
+        target: lptr_identity::DeviceId,
+        target_service: Arc<Daemon>,
+        stack: Arc<FailStack>,
+        arrived: tokio::sync::mpsc::UnboundedReceiver<()>,
+        admits: Arc<Semaphore>,
+        accept: tokio::task::JoinHandle<()>,
+        target_runtime: Option<tokio::runtime::Runtime>,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    impl TerminalEnds {
+        /// Start both Services. The Target admits every dial.
+        fn start() -> Self {
+            Self::start_with(Semaphore::MAX_PERMITS, None)
+        }
+
+        /// Start both Services. The Target holds every dial until the
+        /// test adds a permit to `admits`.
+        fn start_held() -> Self {
+            Self::start_with(0, None)
+        }
+
+        /// Start both Services. The Target runs on a runtime of its own.
+        fn start_on_own_runtime() -> Self {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("the runtime of the Target must build");
+            Self::start_with(Semaphore::MAX_PERMITS, Some(runtime))
+        }
+
+        /// Start both Services and the accept loop of the Target.
+        ///
+        /// The accept loop runs on `target_runtime`, or on the runtime
+        /// of the test.
+        fn start_with(permits: usize, target_runtime: Option<tokio::runtime::Runtime>) -> Self {
+            let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
+            let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+            let controller = Arc::new(
+                Daemon::start(controller_dir.path().to_path_buf()).expect("the daemon must start"),
+            );
+            let target = Arc::new(
+                Daemon::start(target_dir.path().to_path_buf()).expect("the daemon must start"),
+            );
+            let controller_id = controller.identity().device_id().clone();
+            let target_id = target.identity().device_id().clone();
+            controller
+                .trust_store()
+                .lock()
+                .expect("the store lock must hold")
+                .insert(lptr_trust::store::PeerRecord {
+                    device_id: target_id.clone(),
+                    public_key_spki: target.identity().public_key().clone(),
+                    display_name: "target".to_string(),
+                    linked_at: 1000,
+                    last_seen: 1000,
+                    control_grant: None,
+                    control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+                })
+                .expect("the record must go in");
+            target
+                .trust_store()
+                .lock()
+                .expect("the store lock must hold")
+                .insert(lptr_trust::store::PeerRecord {
+                    device_id: controller_id.clone(),
+                    public_key_spki: controller.identity().public_key().clone(),
+                    display_name: "controller".to_string(),
+                    linked_at: 1000,
+                    last_seen: 1000,
+                    control_grant: Some(lptr_trust::store::ControlGrant {
+                        controller_id,
+                        granted_at: 1000,
+                        capabilities: Vec::new(),
+                    }),
+                    control_link: None,
+                })
+                .expect("the record must go in");
+
+            // The Target admits each linked dial as the listener of
+            // the Service does.
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("the listener must bind");
+            listener
+                .set_nonblocking(true)
+                .expect("the listener must not block");
+            let port = listener.local_addr().expect("the listener port").port();
+            let configs = Arc::new(
+                lptr_secure::ServerConfigs::new(
+                    target.identity().signer(),
+                    Arc::new(crate::TrustPeerLookup::new(Arc::clone(
+                        target.trust_store(),
+                    ))),
+                    Arc::new(crate::TrustLinkGate::new(Arc::clone(target.link_manager()))),
+                )
+                .expect("the listener configurations must build"),
+            );
+            let (arrived_tx, arrived) = tokio::sync::mpsc::unbounded_channel();
+            let admits = Arc::new(Semaphore::new(permits));
+            let accept = {
+                let target = Arc::clone(&target);
+                let admits = Arc::clone(&admits);
+                let accept_loop = async move {
+                    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                        return;
+                    };
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let _ = arrived_tx.send(());
+                        let Ok(permit) = admits.acquire().await else {
+                            return;
+                        };
+                        permit.forget();
+                        let target = Arc::clone(&target);
+                        let configs = Arc::clone(&configs);
+                        tokio::spawn(async move {
+                            let Ok((stream, outcome)) =
+                                lptr_secure::accept(stream, configs.as_ref()).await
+                            else {
+                                return;
+                            };
+                            let session = lptr_secure::session::Session::new(
+                                outcome.peer_device_id().clone(),
+                                lptr_secure::SessionMode::Linked,
+                                false,
+                            );
+                            let _ = target.admit_session(stream, outcome, session).await;
+                        });
+                    }
+                };
+                match &target_runtime {
+                    Some(runtime) => runtime.spawn(accept_loop),
+                    None => tokio::spawn(accept_loop),
+                }
+            };
+            controller
+                .discovery_cache()
+                .lock()
+                .expect("the cache lock must hold")
+                .insert(lptr_transport::DiscoveredPoint {
+                    device_id: target_id.clone(),
+                    addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                    port,
+                    target_capable: true,
+                    seen_at: std::time::Instant::now(),
+                });
+
+            // The overlay `et-x` has a route hint of the Target. Its
+            // dial fails, and the stack counts it.
+            let stack = Arc::new(FailStack {
+                dials: AtomicUsize::new(0),
+            });
+            assert!(controller.insert_test_stack("et-x".to_string(), Arc::clone(&stack) as _));
+            {
+                let mut reg = controller
+                    .network_registry()
+                    .lock()
+                    .expect("the registry lock must hold");
+                reg.add(
+                    "et-x".to_string(),
+                    crate::network::NetworkType::Easytier,
+                    "et-x".to_string(),
+                    None,
+                )
+                .expect("the profile must go in");
+                let mut hints = crate::network::hints::HintStore::load(reg.data_dir());
+                hints.put(&target_id.full(), "et-x", "100.64.0.9", 47_100, 2000, 500);
+                hints.save().expect("the hints must save");
+            }
+            Self {
+                controller,
+                target: target_id,
+                target_service: target,
+                stack,
+                arrived,
+                admits,
+                accept,
+                target_runtime,
+                _dirs: (controller_dir, target_dir),
+            }
+        }
+    }
+
+    impl Drop for TerminalEnds {
+        fn drop(&mut self) {
+            self.accept.abort();
+            // A runtime that drops inside the test runtime would wait for
+            // its tasks there. This form ends it without that wait.
+            if let Some(runtime) = self.target_runtime.take() {
+                runtime.shutdown_background();
+            }
+        }
+    }
+
+    /// Run one terminal command with a named ping queued at its gate.
+    ///
+    /// The terminal command takes the free gate and dials Local. The
+    /// Target holds that dial in its handshake. A ping that names the
+    /// overlay then waits at the gate, and only then the handshake
+    /// goes on. The answer is the failed observation of the round, or
+    /// nothing.
+    async fn queued_ping_round() -> Option<String> {
+        let mut ends = TerminalEnds::start_held();
+        let point = ends.target.full();
+        let terminal = {
+            let daemon = Arc::clone(&ends.controller);
+            let point = point.clone();
+            tokio::spawn(async move { open_terminal_stream(&daemon, &point, None).await })
+        };
+        let bound = tokio::time::Duration::from_secs(20);
+        let reached = tokio::time::timeout(bound, ends.arrived.recv()).await;
+        if !matches!(reached, Ok(Some(()))) {
+            return Some("the terminal command must dial the Target".to_string());
+        }
+        // The dial waits in its handshake now, so a terminal command
+        // that took the gate still holds it.
+        let gate = ends.controller.dial_gate(&ends.target);
+        if gate.try_lock().is_ok() {
+            return Some("the terminal command must dial behind the gate".to_string());
+        }
+        // The ping takes a reference to the gate. In the same step it
+        // goes into the queue of the gate.
+        let others = Arc::strong_count(&gate);
+        let ping = {
+            let daemon = Arc::clone(&ends.controller);
+            let params = encode_body(&PointParams {
+                point,
+                network: Some("et-x".to_string()),
+            })
+            .expect("the params must encode");
+            tokio::spawn(async move { router::route(&daemon, CMD_PING, &params).await })
+        };
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while Arc::strong_count(&gate) <= others {
+            if tokio::time::Instant::now() >= deadline {
+                return Some("the ping must wait at the gate".to_string());
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+        }
+        drop(gate);
+        ends.admits.add_permits(1);
+
+        let opened = tokio::time::timeout(bound, terminal)
+            .await
+            .expect("the terminal command must end")
+            .expect("the terminal task must not fail");
+        let pinged = tokio::time::timeout(bound, ping)
+            .await
+            .expect("the ping must end")
+            .expect("the ping task must not fail");
+        let handle = match opened {
+            Ok((handle, _)) => handle,
+            Err(reply) => return Some(format!("the terminal stream failed: {reply:?}")),
+        };
+        let code = final_code(&pinged);
+        if code.as_deref() != Some(ERR_SESSION_ON_OTHER_NETWORK) {
+            return Some(format!("the ping must stop at the stream: {pinged:?}"));
+        }
+        let Ok(Some(session)) = ends.controller.session_request(&ends.target) else {
+            return Some("the terminal Session must stay in the table".to_string());
+        };
+        let live = ends
+            .controller
+            .session_path(&session)
+            .expect("the lookup must work");
+        if live.map(|live| live.open_streams) != Some(1) || session.is_closed() {
+            return Some("the terminal Session must stay open with its stream".to_string());
+        }
+        let dials = ends.stack.dials.load(Ordering::SeqCst);
+        if dials != 0 {
+            return Some(format!("the ping dialed the overlay {dials} times"));
+        }
+        drop(handle);
+        None
+    }
+
+    /// A named ping that waits at the gate keeps the terminal stream.
+    ///
+    /// A terminal command dials Local behind the dial gate. A ping that
+    /// names an overlay waits at the gate meanwhile. The terminal command
+    /// opens the gate only when its Session holds its stream. The ping
+    /// then reads that stream and fails with `session_on_other_network`.
+    /// The Session stays open with its stream, and the overlay gets no
+    /// dial. Both commands run through their production entries, on
+    /// four worker threads, for 50 rounds. The Target holds the dial of
+    /// the terminal command until the ping waits at the gate. Each round
+    /// therefore meets the queued order.
+    ///
+    /// Falsification: let `open_terminal_stream` drop the hold before it
+    /// sends the open of its stream. Most rounds then lose the stream,
+    /// and the test goes RED. Let the terminal command or the ping skip
+    /// the gate. Each round then fails its gate check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_queued_ping_keeps_the_stream_of_a_terminal_command() {
+        let mut failures = Vec::new();
+        for round in 0..50 {
+            if let Some(failure) = queued_ping_round().await {
+                failures.push(format!("round {round}: {failure}"));
+            }
+        }
+        assert!(failures.is_empty(), "lost rounds: {failures:#?}");
+    }
+
+    /// The live Session of a peer and its open streams.
+    fn live_streams(
+        ends: &TerminalEnds,
+    ) -> Option<(crate::session_lifecycle::SessionRequest, usize)> {
+        let session = ends.controller.session_request(&ends.target).ok()??;
+        let live = ends.controller.session_path(&session).ok()??;
+        Some((session, live.open_streams))
+    }
+
+    /// Wait until the Session of the peer holds one open stream.
+    async fn wait_for_one_stream(ends: &TerminalEnds) -> bool {
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            if live_streams(ends).map(|(_, streams)| streams) == Some(1) {
+                return true;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    /// A terminal command whose gate wait ran out opens its stream under
+    /// the gate.
+    ///
+    /// An unused Local Session exists, and another command holds the
+    /// gate past the first wait of a terminal command. The terminal
+    /// command then waits at the gate again. It opens no stream while
+    /// the gate is held. A third command, a ping that names the overlay,
+    /// queues at the gate after it. When the gate opens, the terminal
+    /// command opens its stream under its hold. The ping then reads that
+    /// stream and fails with `session_on_other_network`. The Session
+    /// stays open with the stream, and the overlay gets no dial.
+    ///
+    /// Falsification: let `settle_session` return the Session of the
+    /// timed-out wait with no hold. The terminal command then opens its
+    /// stream while the gate is held, and the first check goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_terminal_command_opens_its_stream_under_the_gate_after_a_timeout() {
+        let ends = TerminalEnds::start();
+        let point = ends.target.full();
+        let idle = crate::dial_session_on(&ends.controller, &ends.target, None)
+            .await
+            .expect("the Local dial must work");
+        let gate = ends.controller.dial_gate(&ends.target);
+        let hold = Arc::clone(&gate).lock_owned().await;
+
+        let first_wait = tokio::time::Duration::from_millis(300);
+        let terminal = {
+            let daemon = Arc::clone(&ends.controller);
+            let point = point.clone();
+            tokio::spawn(async move {
+                let waits = TerminalWaits {
+                    first_gate: first_wait,
+                    settle: crate::TERMINAL_SETTLE_DEADLINE,
+                };
+                open_terminal_stream_after(&daemon, &point, None, waits).await
+            })
+        };
+        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        assert_eq!(
+            live_streams(&ends).map(|(session, streams)| (session.id(), streams)),
+            Some((idle.id(), 0)),
+            "the terminal command must open no stream while another command holds the gate"
+        );
+        assert!(
+            !terminal.is_finished(),
+            "the terminal command waits at the gate again"
+        );
+
+        let ping = {
+            let daemon = Arc::clone(&ends.controller);
+            let params = encode_body(&PointParams {
+                point,
+                network: Some("et-x".to_string()),
+            })
+            .expect("the params must encode");
+            tokio::spawn(async move { router::route(&daemon, CMD_PING, &params).await })
+        };
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        drop(hold);
+
+        let bound = tokio::time::Duration::from_secs(20);
+        let opened = tokio::time::timeout(bound, terminal)
+            .await
+            .expect("the terminal command must end")
+            .expect("the terminal task must not fail");
+        let pinged = tokio::time::timeout(bound, ping)
+            .await
+            .expect("the ping must end")
+            .expect("the ping task must not fail");
+        let Ok((handle, _)) = opened else {
+            panic!("the terminal stream must open: {opened:?}");
+        };
+        assert_eq!(
+            final_code(&pinged).as_deref(),
+            Some(ERR_SESSION_ON_OTHER_NETWORK),
+            "the ping must stop at the stream of the terminal command: {pinged:?}"
+        );
+        assert_eq!(
+            live_streams(&ends).map(|(session, streams)| (session.id(), streams)),
+            Some((idle.id(), 1)),
+            "the Session must stay open with the stream of the terminal command"
+        );
+        assert!(!idle.is_closed(), "the Session must stay open");
+        assert_eq!(
+            ends.stack.dials.load(Ordering::SeqCst),
+            0,
+            "the overlay gets no dial"
+        );
+        drop(handle);
+    }
+
+    /// The reverse grant dials behind the dial gate of the Point.
+    ///
+    /// Another command holds the gate. The reverse grant then makes no
+    /// connection to the Target. After the gate opens, it dials, and the
+    /// Target writes its marker. This Point then holds the grant.
+    ///
+    /// Falsification: let `grant_add_over_session` dial with no gate.
+    /// The connection then reaches the Target while the gate is held,
+    /// and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reverse_grant_dials_behind_the_dial_gate() {
+        let mut ends = TerminalEnds::start();
+        let gate = ends.controller.dial_gate(&ends.target);
+        let hold = gate.lock().await;
+        let grant = {
+            let daemon = Arc::clone(&ends.controller);
+            let peer = ends.target.clone();
+            tokio::spawn(async move { crate::grant_add_over_session(&daemon, &peer).await })
+        };
+        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+        assert!(
+            ends.arrived.try_recv().is_err(),
+            "the reverse grant must not dial while another command holds the gate"
+        );
+        assert!(!grant.is_finished(), "the reverse grant waits at the gate");
+        drop(hold);
+
+        let answer = tokio::time::timeout(tokio::time::Duration::from_secs(20), grant)
+            .await
+            .expect("the reverse grant must end")
+            .expect("the grant task must not fail");
+        assert!(
+            matches!(answer, Ok(crate::GrantStreamAnswer::Written)),
+            "the Target must write its marker: {answer:?}"
+        );
+        assert!(
+            ends.arrived.try_recv().is_ok(),
+            "the reverse grant dials after the gate opens"
+        );
+        let granted = ends
+            .controller
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .grant_for(&ends.target)
+            .is_some();
+        assert!(granted, "this Point holds the grant of the Target");
+    }
+
+    /// Run one reverse grant with a named ping queued at its gate.
+    ///
+    /// The reverse grant takes the free gate and dials Local. The Target
+    /// holds that dial in its handshake. A ping that names the overlay
+    /// then waits at the gate, and only then the handshake goes on. The
+    /// answer is the failed observation of the round, or nothing.
+    async fn queued_ping_grant_round() -> Option<String> {
+        let mut ends = TerminalEnds::start_held();
+        let point = ends.target.full();
+        let grant = {
+            let daemon = Arc::clone(&ends.controller);
+            let peer = ends.target.clone();
+            tokio::spawn(async move { crate::grant_add_over_session(&daemon, &peer).await })
+        };
+        let bound = tokio::time::Duration::from_secs(20);
+        let reached = tokio::time::timeout(bound, ends.arrived.recv()).await;
+        if !matches!(reached, Ok(Some(()))) {
+            return Some("the reverse grant must dial the Target".to_string());
+        }
+        let gate = ends.controller.dial_gate(&ends.target);
+        if gate.try_lock().is_ok() {
+            return Some("the reverse grant must dial behind the gate".to_string());
+        }
+        // The ping takes a reference to the gate. In the same step it
+        // goes into the queue of the gate.
+        let others = Arc::strong_count(&gate);
+        let ping = {
+            let daemon = Arc::clone(&ends.controller);
+            let params = encode_body(&PointParams {
+                point,
+                network: Some("et-x".to_string()),
+            })
+            .expect("the params must encode");
+            tokio::spawn(async move { router::route(&daemon, CMD_PING, &params).await })
+        };
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while Arc::strong_count(&gate) <= others {
+            if tokio::time::Instant::now() >= deadline {
+                return Some("the ping must wait at the gate".to_string());
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+        }
+        drop(gate);
+        ends.admits.add_permits(1);
+
+        let granted = tokio::time::timeout(bound, grant)
+            .await
+            .expect("the reverse grant must end")
+            .expect("the grant task must not fail");
+        let _pinged = tokio::time::timeout(bound, ping)
+            .await
+            .expect("the ping must end")
+            .expect("the ping task must not fail");
+        if !matches!(granted, Ok(crate::GrantStreamAnswer::Written)) {
+            return Some(format!("the reverse grant lost its stream: {granted:?}"));
+        }
+        None
+    }
+
+    /// A named ping that waits at the gate keeps the reverse grant stream.
+    ///
+    /// A reverse grant dials Local behind the dial gate. A ping that names
+    /// an overlay waits at the gate meanwhile. The reverse grant opens the
+    /// gate only after the answer of the Target. The Target therefore
+    /// writes its marker on every round. Both commands run through their
+    /// production entries, on four worker threads, for 20 rounds.
+    ///
+    /// Falsification: let `grant_add_over_session` drop its hold at once.
+    /// The ping then closes the unused Local Session under the grant, and
+    /// the rounds lose the stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_queued_ping_keeps_the_stream_of_a_reverse_grant() {
+        let mut failures = Vec::new();
+        for round in 0..20 {
+            if let Some(failure) = queued_ping_grant_round().await {
+                failures.push(format!("round {round}: {failure}"));
+            }
+        }
+        assert!(failures.is_empty(), "lost rounds: {failures:#?}");
+    }
+
+    /// A reverse grant whose gate wait ran out opens no stream.
+    ///
+    /// A live Session exists, and another command holds the gate past the
+    /// wait of the reverse grant. The command then fails with the gate
+    /// error. It sends nothing to the Session, so it opens no stream.
+    ///
+    /// Falsification: let `grant_add_over_session` take the live Session
+    /// with no hold. The command then sends the open of the grant stream
+    /// and waits for an answer. The first assertion goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_reverse_grant_after_a_gate_timeout_opens_no_stream() {
+        let (daemon, peer, _tmp) = controller_with_point(53);
+        let mut commands = local_session(&daemon, &peer, 0);
+        let gate = daemon.dial_gate(&peer);
+        let _held = gate.lock().await;
+
+        let started = tokio::time::Instant::now();
+        let answer = crate::grant_add_over_session(&daemon, &peer).await;
+        assert!(
+            matches!(
+                answer,
+                Err(crate::ReverseGrantError::Dial(crate::DialError::GateBusy))
+            ),
+            "the library caller reads the gate state: {answer:?}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            crate::PING_DIAL_GATE_WAIT,
+            "the command waits the bound of its gate wait"
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "the command must open no stream on the live Session"
+        );
+
+        let reply = run_reverse_grant(&daemon, &peer).await;
+        let Err(error) = reply else {
+            panic!("the command must fail at the gate: {reply:?}");
+        };
+        assert_eq!(error.code, ERR_DIAL_FAILED, "the code: {error:?}");
+        assert_eq!(
+            error.args.get("detail").map(String::as_str),
+            Some(router::GATE_BUSY_DETAIL),
+            "the detail names the gate"
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "the IPC command must open no stream either"
+        );
+        assert!(has_session(&daemon, &peer), "the live Session stays");
+    }
+
+    /// The reverse grant opens the gate before it writes the grant.
+    ///
+    /// A live Session serves the reverse grant. A plain thread holds the
+    /// lock of the trust store. The Target then answers that it wrote its
+    /// marker, and the write of the grant waits for the store. Another
+    /// command of the Point takes the gate in that time. After the thread
+    /// opens the store, the grant goes in.
+    ///
+    /// Falsification: keep the hold of `grant_add_over_session` to its
+    /// end. The gate then stays held through the write, and the take of
+    /// the gate goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reverse_grant_opens_the_gate_before_its_disk_write() {
+        let (daemon, peer, _tmp) = controller_with_point(57);
+        let mut commands = local_session(&daemon, &peer, 0);
+        let grant = {
+            let daemon = Arc::clone(&daemon);
+            let peer = peer.clone();
+            tokio::spawn(async move { crate::grant_add_over_session(&daemon, &peer).await })
+        };
+        let bound = tokio::time::Duration::from_secs(5);
+        let reply = match tokio::time::timeout(bound, commands.recv()).await {
+            Ok(Some(SessionCmd::OpenGrantStream { reply })) => reply,
+            other => panic!("the reverse grant must open its stream: {other:?}"),
+        };
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (open_tx, open_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let store = Arc::clone(daemon.trust_store());
+            std::thread::spawn(move || {
+                let _locked = store.lock().expect("the store lock must hold");
+                let _ = locked_tx.send(());
+                let _ = open_rx.recv_timeout(std::time::Duration::from_secs(30));
+            })
+        };
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the thread must hold the store");
+        reply
+            .send(crate::GrantStreamAnswer::Written)
+            .expect("the reverse grant must wait for the answer");
+
+        let gate = daemon.dial_gate(&peer);
+        let taken = tokio::time::timeout(bound, gate.lock()).await.is_ok();
+        let _ = open_tx.send(());
+        holder.join().expect("the store thread must end");
+        assert!(
+            taken,
+            "another command must take the gate while the grant waits for the store"
+        );
+
+        let answer = tokio::time::timeout(bound, grant)
+            .await
+            .expect("the reverse grant must end")
+            .expect("the grant task must not fail");
+        assert!(
+            matches!(answer, Ok(crate::GrantStreamAnswer::Written)),
+            "the reverse grant must succeed: {answer:?}"
+        );
+        let granted = daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .grant_for(&peer)
+            .is_some();
+        assert!(granted, "this Point holds the grant of the peer");
+    }
+
+    /// The terminal command opens the gate before the answer of the
+    /// Target.
+    ///
+    /// The Target holds its gate answer: a plain thread holds the
+    /// provider registry that the answer reads. The Target runs on a
+    /// runtime of its own, because its task then blocks a thread. The
+    /// terminal command
+    /// then has its stream and waits for the answer. Another command
+    /// takes the gate in that time. After the answer, the terminal
+    /// command ends with its stream.
+    ///
+    /// Falsification: let `open_terminal_stream` keep the hold to its
+    /// end. The gate then stays held until the answer, and the take of
+    /// the gate goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_gate_opens_before_the_answer_of_the_target() {
+        let ends = TerminalEnds::start_on_own_runtime();
+        let providers = Arc::clone(ends.target_service.providers());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let registry = providers.lock();
+            let _ = locked_tx.send(());
+            // The test sends the release, or it drops the sender.
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+            drop(registry);
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the thread must hold the registry");
+
+        let terminal = {
+            let daemon = Arc::clone(&ends.controller);
+            let point = ends.target.full();
+            tokio::spawn(async move { open_terminal_stream(&daemon, &point, None).await })
+        };
+        assert!(
+            wait_for_one_stream(&ends).await,
+            "the terminal command must open its stream: {:?} {}",
+            live_streams(&ends).map(|(_, streams)| streams),
+            terminal.is_finished()
+        );
+        let taken = router::take_dial_gate(
+            &ends.controller,
+            &ends.target,
+            tokio::time::Duration::from_secs(3),
+        )
+        .await;
+        assert!(
+            taken.is_some(),
+            "the gate must open before the answer of the Target"
+        );
+        assert!(
+            !terminal.is_finished(),
+            "the terminal command waits for the answer of the Target"
+        );
+        drop(taken);
+        let _ = release_tx.send(());
+        holder.join().expect("the holder thread must end");
+
+        let opened = tokio::time::timeout(tokio::time::Duration::from_secs(20), terminal)
+            .await
+            .expect("the terminal command must end")
+            .expect("the terminal task must not fail");
+        assert!(
+            opened.is_ok(),
+            "the Target admits the stream after its answer: {opened:?}"
+        );
+    }
+
+    /// A ping opens the gate before its probes.
+    ///
+    /// A ping dials the Target and probes it four times, one second
+    /// apart. A path list starts when the Session exists. It waits at
+    /// most for the dial of the ping, so it ends while the ping still
+    /// probes.
+    ///
+    /// Falsification: let `handle_ping` keep the hold through its
+    /// probes. The path list then waits for the end of the ping, and the
+    /// test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_path_list_ends_during_the_probes_of_a_ping() {
+        let ends = TerminalEnds::start();
+        let params = encode_body(&PointParams {
+            point: ends.target.full(),
+            network: None,
+        })
+        .expect("the params must encode");
+        let ping = {
+            let daemon = Arc::clone(&ends.controller);
+            let params = params.clone();
+            tokio::spawn(async move { router::route(&daemon, CMD_PING, &params).await })
+        };
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(20);
+        while live_streams(&ends).is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the ping must open a Session"
+            );
+            tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+        }
+
+        let listed = tokio::time::timeout(
+            tokio::time::Duration::from_secs(20),
+            router::route(&ends.controller, CMD_PATHS, &params),
+        )
+        .await
+        .expect("the path list must end");
+        assert!(
+            !ping.is_finished(),
+            "the path list must end while the ping probes"
+        );
+        assert_eq!(final_code(&listed), None, "the path list must succeed");
+        let pinged = tokio::time::timeout(tokio::time::Duration::from_secs(30), ping)
+            .await
+            .expect("the ping must end")
+            .expect("the ping task must not fail");
+        assert_eq!(final_code(&pinged), None, "the ping must succeed");
     }
 }

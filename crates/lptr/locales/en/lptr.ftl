@@ -52,6 +52,7 @@ msg-ping-no-answer = the peer did not answer
 # -- Paths output --
 header-network = NETWORK
 header-latency = LATENCY
+header-active = ACTIVE
 msg-no-paths = no paths
 
 # -- IPC errors --
@@ -340,3 +341,25 @@ msg-process-stopped = the process { $id } ended with signal { $number } ({ $name
 msg-process-exited = the process { $id } ended by itself with code { $code }
 msg-process-still-running = the terminal session { $id } ended, and its shell still runs as process { $pid }
 label-session = Session
+
+# -- The default Point --
+error-no-config-dir = cannot determine the config directory. Set LPTR_CONFIG_DIR to a directory.
+error-config-read = the config file { $path } cannot be read: { $detail }
+error-config-syntax = the config file { $path } is not a valid TOML document. Correct the file or remove it.
+error-config-write = the config file { $path } cannot be written: { $detail }
+error-no-default-point = no Point is given, LPTR_POINT is not set, and no default Point is set. Give a Point, or set a default with `lptr point use <point>`.
+msg-point-from-config = Point: { $name } ({ $short })
+msg-point-from-env = Point: { $value } (LPTR_POINT)
+error-point-source-env = the Point "{ $value }" came from the variable LPTR_POINT. Change the variable or unset it.
+error-point-source-config = the Point came from the default Point in { $path }. Run `lptr point use <point>` to set another default, or `lptr point use --clear`.
+msg-default-point-set = the default Point is now { $name } ({ $short })
+msg-default-point-show = default Point: { $name } ({ $short }), source: { $source }
+msg-default-point-show-env = default Point: { $value }, source: { $source }
+msg-default-point-none = no default Point is set
+msg-default-point-cleared = the default Point { $name } ({ $short }) is removed. No default Point is set now.
+msg-default-point-none-set = no default Point was set
+msg-default-point-removed = the removed Point was the default Point. No default Point is set now.
+error-point-unknown = no Point that this Point controls matches "{ $prefix }". Run `lptr control list` to see them.
+error-point-ambiguous = "{ $prefix }" matches more than one Point: { $matches }. Give more characters of the Device ID.
+error-no-path-on-network = no path to the Point on the network { $network }. Networks with a path: { $available }
+error-session-on-other-network = the Session to the Point runs over the network { $network } and has an open stream. End that stream first, or leave out --network.

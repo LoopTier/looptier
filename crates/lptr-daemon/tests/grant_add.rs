@@ -2904,6 +2904,7 @@ async fn an_inbound_overlay_session_names_the_address_of_the_accept() {
 
     let params = encode_body(&lptr_ipc::PointParams {
         point: controller.device_id().full(),
+        network: None,
     })
     .expect("the params must encode");
     let reply = lptr_daemon::router::route(&peer.daemon, lptr_ipc::CMD_GRANT_SHOW, &params).await;

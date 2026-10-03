@@ -343,3 +343,26 @@ msg-process-stopped = процес { $id } завершився сигналом
 msg-process-exited = процес { $id } самостійно завершився з кодом { $code }
 msg-process-still-running = термінальний сеанс { $id } завершився, а його оболонка досі працює як процес { $pid }
 label-session = Сеанс
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = не вдається прочитати файл налаштувань { $path }: { $detail }
+error-config-syntax = файл налаштувань { $path } не є дійсним документом TOML. Виправте або вилучіть файл.
+error-config-write = не вдається записати файл налаштувань { $path }: { $detail }
+error-no-config-dir = не вдається визначити каталог налаштувань. Укажіть каталог у LPTR_CONFIG_DIR.
+error-no-default-point = точку не вказано, LPTR_POINT не встановлено, а точку за замовчуванням не задано. Укажіть точку або задайте точку за замовчуванням за допомогою `lptr point use <point>`.
+error-no-path-on-network = у мережі { $network } немає шляху до точки. Мережі зі шляхом: { $available }
+error-point-ambiguous = "{ $prefix }" збігається з кількома точками: { $matches }. Укажіть більше символів ідентифікатора пристрою.
+error-point-source-config = точку взято зі значення точки за замовчуванням у { $path }. Виконайте `lptr point use <point>`, щоб задати іншу, або `lptr point use --clear`.
+error-point-source-env = точку "{ $value }" взято зі змінної LPTR_POINT. Змініть або видаліть змінну.
+error-point-unknown = жодна точка, якою керує ця точка, не відповідає "{ $prefix }". Виконайте `lptr control list`, щоб переглянути їх.
+error-session-on-other-network = сеанс із точкою працює через мережу { $network } і має відкритий потік. Спочатку завершіть цей потік або не використовуйте --network.
+header-active = АКТИВНИЙ
+msg-default-point-cleared = точку за замовчуванням { $name } ({ $short }) вилучено. Тепер точку за замовчуванням не задано.
+msg-default-point-none = точку за замовчуванням не задано
+msg-default-point-none-set = точку за замовчуванням не було задано
+msg-default-point-removed = вилучена точка була точкою за замовчуванням. Тепер точку за замовчуванням не задано.
+msg-default-point-set = тепер точка за замовчуванням — { $name } ({ $short })
+msg-default-point-show = точка за замовчуванням: { $name } ({ $short }), джерело: { $source }
+msg-default-point-show-env = точка за замовчуванням: { $value }, джерело: { $source }
+msg-point-from-config = Точка: { $name } ({ $short })
+msg-point-from-env = Точка: { $value } (LPTR_POINT)

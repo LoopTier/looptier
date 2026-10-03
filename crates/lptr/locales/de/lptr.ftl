@@ -341,3 +341,26 @@ msg-process-stopped = der Prozess { $id } wurde durch Signal { $number } ({ $nam
 msg-process-exited = der Prozess { $id } endete von selbst mit Code { $code }
 msg-process-still-running = die Terminalsitzung { $id } wurde beendet, aber ihre Shell läuft noch als Prozess { $pid }
 label-session = Sitzung
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = die Konfigurationsdatei { $path } kann nicht gelesen werden: { $detail }
+error-config-syntax = die Konfigurationsdatei { $path } ist kein gültiges TOML-Dokument. Korrigiere oder entferne die Datei.
+error-config-write = die Konfigurationsdatei { $path } kann nicht geschrieben werden: { $detail }
+error-no-config-dir = das Konfigurationsverzeichnis kann nicht bestimmt werden. Lege mit LPTR_CONFIG_DIR ein Verzeichnis fest.
+error-no-default-point = es wurde kein Punkt angegeben, LPTR_POINT ist nicht gesetzt und es ist kein Standardpunkt festgelegt. Gib einen Punkt an oder lege mit `lptr point use <point>` einen Standardpunkt fest.
+error-no-path-on-network = es gibt keinen Pfad zum Punkt im Netzwerk { $network }. Netzwerke mit einem Pfad: { $available }
+error-point-ambiguous = "{ $prefix }" stimmt mit mehr als einem Punkt überein: { $matches }. Gib mehr Zeichen der Punkt-ID an.
+error-point-source-config = der Punkt stammt aus dem Standardpunkt in { $path }. Führe `lptr point use <point>` aus, um einen anderen Standardpunkt festzulegen, oder `lptr point use --clear`.
+error-point-source-env = der Punkt "{ $value }" stammt aus der Variablen LPTR_POINT. Ändere die Variable oder entferne sie aus der Umgebung.
+error-point-unknown = kein von diesem Punkt gesteuerter Punkt stimmt mit "{ $prefix }" überein. Führe `lptr control list` aus, um diese Punkte anzuzeigen.
+error-session-on-other-network = die Sitzung mit dem Punkt läuft über das Netzwerk { $network } und hat einen offenen Datenstrom. Beende zuerst diesen Datenstrom oder lasse --network weg.
+header-active = AKTIV
+msg-default-point-cleared = der Standardpunkt { $name } ({ $short }) wurde entfernt. Jetzt ist kein Standardpunkt festgelegt.
+msg-default-point-none = kein Standardpunkt ist festgelegt
+msg-default-point-none-set = es war kein Standardpunkt festgelegt
+msg-default-point-removed = der entfernte Punkt war der Standardpunkt. Jetzt ist kein Standardpunkt festgelegt.
+msg-default-point-set = der Standardpunkt ist jetzt { $name } ({ $short })
+msg-default-point-show = Standardpunkt: { $name } ({ $short }), Quelle: { $source }
+msg-default-point-show-env = Standardpunkt: { $value }, Quelle: { $source }
+msg-point-from-config = Punkt: { $name } ({ $short })
+msg-point-from-env = Punkt: { $value } (LPTR_POINT)

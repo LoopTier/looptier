@@ -1172,10 +1172,13 @@ impl Daemon {
     ///
     /// Trust removal finishes before this method waits for per-peer admission state.
     /// A later Session with another identifier remains active.
+    ///
+    /// The answer is the Device ID of the removed record, or nothing when
+    /// no record matches the prefix.
     pub(crate) async fn remove_peer_by_prefix(
         &self,
         prefix: &str,
-    ) -> Result<bool, PeerRemovalError> {
+    ) -> Result<Option<DeviceId>, PeerRemovalError> {
         let captured = {
             // A test can stop the removal at the end of this scope. The
             // guard drops after both lock guards below.
@@ -1191,12 +1194,12 @@ impl Daemon {
                 .map_err(|_| PeerRemovalError::LockPoisoned)?;
             let known: Vec<DeviceId> = trust.peers().map(|peer| peer.device_id.clone()).collect();
             let Ok(index) = DeviceId::resolve_prefix(prefix, &known) else {
-                return Ok(false);
+                return Ok(None);
             };
             let connections = self.capture_connections(&known[index])?;
             let captured = self.capture_session(&known[index])?;
             if trust.remove(&captured.peer)?.is_none() {
-                return Ok(false);
+                return Ok(None);
             }
             // The record is gone, and the trust lock still stands. Every
             // terminal flow of the peer closes now. Its terminal sessions
@@ -1206,8 +1209,9 @@ impl Daemon {
             captured
         };
 
+        let removed = captured.peer.clone();
         self.retire_captured(captured).await?;
-        Ok(true)
+        Ok(Some(removed))
     }
 
     /// Revoke the grant of one peer and close every Session with it.
@@ -1557,6 +1561,93 @@ impl Daemon {
         }
         Ok(removed)
     }
+
+    /// Read the path and the open streams of the Session of one request.
+    ///
+    /// The Session entry keeps the profile of the dial walk, so the entry
+    /// names the network. The multiplexer of the entry holds every open
+    /// stream, so the count needs no record of its own. The answer is
+    /// nothing when the table holds no Session of the peer, or another
+    /// Session of the peer.
+    pub fn session_path(
+        &self,
+        request: &SessionRequest,
+    ) -> Result<Option<SessionPath>, AdmissionError> {
+        let table = self
+            .sessions
+            .lock()
+            .map_err(|_| AdmissionError::LockPoisoned)?;
+        Ok(table
+            .get(&request.peer)
+            .filter(|session| session.id() == request.id)
+            .map(SessionPath::of))
+    }
+}
+
+/// The network of one path: the Local network or one network profile.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PathNetwork {
+    /// The Local network. The command line names it `local`.
+    Local,
+    /// One network profile, by its profile ID.
+    Profile(String),
+}
+
+impl PathNetwork {
+    /// Name the network of the profile that a Session recorded.
+    ///
+    /// A Session with no profile runs over the Local network.
+    pub fn from_profile(profile: Option<&str>) -> Self {
+        match profile {
+            Some(id) => Self::Profile(id.to_string()),
+            None => Self::Local,
+        }
+    }
+}
+
+/// The path of one live Session and the count of its open streams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionPath {
+    /// The network of the path that carries the Session.
+    pub network: PathNetwork,
+    /// The open data streams of the Session, in both directions.
+    pub open_streams: usize,
+}
+
+impl SessionPath {
+    /// Read the path and the stream count of one Session entry.
+    fn of(session: &Session) -> Self {
+        Self {
+            network: PathNetwork::from_profile(session.connected_profile()),
+            open_streams: session.mux().data_stream_count(),
+        }
+    }
+}
+
+/// What a command with a named network does with a live Session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveSessionChoice {
+    /// The Session runs over the named network. The command uses it.
+    Use,
+    /// The Session runs over another network and carries no stream.
+    /// The Service closes it and dials the named network.
+    Replace,
+    /// The Session runs over another network and carries a stream.
+    /// The command fails, and the Session stays.
+    Refuse,
+}
+
+impl LiveSessionChoice {
+    /// Decide for one live Session and the network of the command.
+    pub fn decide(live: &SessionPath, wanted: &PathNetwork) -> Self {
+        if live.network == *wanted {
+            Self::Use
+        } else if live.open_streams == 0 {
+            Self::Replace
+        } else {
+            Self::Refuse
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1754,5 +1845,63 @@ mod tests {
             remaining_after_cleanup, 0,
             "a later uncontended pass must reclaim the eligible admission"
         );
+    }
+
+    /// The four transitions of a command with a named network.
+    ///
+    /// No Session is the dial of the caller. A Session on the named
+    /// network is used with and without a stream. A Session elsewhere
+    /// is replaced with no stream, and it stops the command with one.
+    ///
+    /// Falsification: let `decide` ignore the stream count. The
+    /// `Refuse` row then reads `Replace`.
+    #[test]
+    fn live_session_choice_table() {
+        let tailnet = PathNetwork::Profile("ts-1".to_string());
+        let path = |network: PathNetwork, open_streams| SessionPath {
+            network,
+            open_streams,
+        };
+        let rows = [
+            (
+                path(PathNetwork::Local, 0),
+                PathNetwork::Local,
+                LiveSessionChoice::Use,
+            ),
+            (
+                path(PathNetwork::Local, 2),
+                PathNetwork::Local,
+                LiveSessionChoice::Use,
+            ),
+            (
+                path(PathNetwork::Local, 0),
+                tailnet.clone(),
+                LiveSessionChoice::Replace,
+            ),
+            (
+                path(PathNetwork::Local, 1),
+                tailnet.clone(),
+                LiveSessionChoice::Refuse,
+            ),
+            (
+                path(tailnet.clone(), 1),
+                tailnet.clone(),
+                LiveSessionChoice::Use,
+            ),
+            (
+                path(tailnet.clone(), 0),
+                PathNetwork::Local,
+                LiveSessionChoice::Replace,
+            ),
+        ];
+        for (live, wanted, expected) in rows {
+            assert_eq!(
+                LiveSessionChoice::decide(&live, &wanted),
+                expected,
+                "{live:?} with {wanted:?}"
+            );
+        }
+        assert_eq!(PathNetwork::from_profile(None), PathNetwork::Local);
+        assert_eq!(PathNetwork::from_profile(Some("ts-1")), tailnet);
     }
 }

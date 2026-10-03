@@ -56,6 +56,7 @@ use super::{
     wait_attached, write_messages,
 };
 use crate::client::{self, ClientError};
+use crate::defaults::ResolvedPoint;
 use crate::i18n::Catalog;
 use crate::text::visible_one_line;
 
@@ -815,13 +816,20 @@ fn print_lines() -> io::Result<(mpsc::Sender<String>, oneshot::Receiver<io::Resu
 /// end of the session give the exit code 0. A failure gives 1, a stopped
 /// Service gives 3, and a signal gives 1. Every line that the client
 /// rendered reaches the output before the end, unless a signal ends it.
-pub async fn run(cat: &Catalog, data_dir: &Path, point: String, session: String) -> i32 {
+pub async fn run(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: &ResolvedPoint,
+    network: Option<String>,
+    session: String,
+) -> i32 {
     let params = match encode_body(&TerminalAttachParams {
-        point,
+        point: point.value.clone(),
         session,
         cols: None,
         rows: None,
         control: true,
+        network,
     }) {
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
@@ -836,7 +844,11 @@ pub async fn run(cat: &Catalog, data_dir: &Path, point: String, session: String)
     let mut server = client::spawn_server_reader(reader);
     let joined = match wait_attached(&mut server, |_| {}).await {
         Ok(joined) => joined,
-        Err(error) => return report(cat, &error),
+        Err(error) => {
+            let code = report(cat, &error);
+            point.print_error_note(cat, &error);
+            return code;
+        }
     };
     let shown_name = visible_one_line(&joined.name);
     let started = EndSignals::new().and_then(|signals| {

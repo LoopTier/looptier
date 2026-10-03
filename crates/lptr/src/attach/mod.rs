@@ -40,6 +40,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::client::{self, ClientError};
+use crate::defaults::ResolvedPoint;
 use crate::i18n::Catalog;
 use crate::output::eprint_line;
 use crate::text::visible_one_line;
@@ -67,8 +68,13 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(30);
 
 /// The bound of the wait for the attach answer.
 ///
-/// The Service may dial the Point and start the holder first.
-const ATTACH_BOUND: Duration = Duration::from_secs(90);
+/// The Service may dial the Point and start the holder first. The bound
+/// is the first-reply deadline of a terminal command.
+fn attach_bound() -> Duration {
+    let secs = client::first_reply_deadline(CMD_TERMINAL_ATTACH)
+        .unwrap_or(client::TERMINAL_FIRST_READ_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
 
 /// The variable that names the event log of a test build.
 ///
@@ -149,7 +155,8 @@ enum Outcome {
 pub async fn run(
     cat: &Catalog,
     data_dir: &Path,
-    point: String,
+    point: &ResolvedPoint,
+    network: Option<String>,
     target: Target,
     detach_keys: Option<String>,
 ) -> i32 {
@@ -170,23 +177,25 @@ pub async fn run(
         Target::New { name, cwd, shell } => (
             CMD_TERMINAL_NEW,
             encode_body(&TerminalNewParams {
-                point,
+                point: point.value.clone(),
                 name,
                 cwd,
                 shell,
                 cols,
                 rows,
                 attach: true,
+                network: network.clone(),
             }),
         ),
         Target::Existing { session } => (
             CMD_TERMINAL_ATTACH,
             encode_body(&TerminalAttachParams {
-                point,
+                point: point.value.clone(),
                 session,
                 cols: Some(cols),
                 rows: Some(rows),
                 control: false,
+                network: network.clone(),
             }),
         ),
     };
@@ -213,7 +222,11 @@ pub async fn run(
     .await
     {
         Ok(joined) => joined,
-        Err(error) => return report(cat, &error),
+        Err(error) => {
+            let code = report(cat, &error);
+            point.print_error_note(cat, &error);
+            return code;
+        }
     };
     log.record(&joined.message());
     let pane = joined.pane;
@@ -262,17 +275,18 @@ pub async fn run(
 /// Wait for the attach answer of the Target.
 ///
 /// A new session answers `session_started` first. `early` takes each
-/// message before `attached`. The wait has the bound [`ATTACH_BOUND`]. A
+/// message before `attached`. The wait has the bound [`attach_bound`]. A
 /// refusal of the Service or the Target gives its error.
 async fn wait_attached(
     server: &mut mpsc::Receiver<Result<ServerMsg, ClientError>>,
     mut early: impl FnMut(&SessionMsg),
 ) -> Result<Joined, ClientError> {
-    let deadline = Instant::now() + ATTACH_BOUND;
+    let bound = attach_bound();
+    let deadline = Instant::now() + bound;
     loop {
         let message = tokio::time::timeout_at(deadline, server.recv())
             .await
-            .map_err(|_| ClientError::NoReply(ATTACH_BOUND.as_secs()))?;
+            .map_err(|_| ClientError::NoReply(bound.as_secs()))?;
         match message {
             Some(Ok(ServerMsg::Update { body })) => match session_msg::decode(&body) {
                 Ok(SessionMsg::Attached {
@@ -819,6 +833,48 @@ fn report(cat: &Catalog, error: &ClientError) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wait for the attach answer has the deadline of a terminal
+    /// command.
+    ///
+    /// Falsification: let `attach_bound` take the deadline of a simple
+    /// call. The assertion then goes RED.
+    #[test]
+    fn the_attach_wait_has_the_terminal_deadline() {
+        assert_eq!(
+            attach_bound().as_secs(),
+            client::TERMINAL_FIRST_READ_TIMEOUT_SECS,
+            "the attach wait covers the open phase of the Service"
+        );
+    }
+
+    /// The attach wait on a silent Service ends at the terminal deadline.
+    ///
+    /// The reply channel stays open and carries nothing. The wait then
+    /// ends with no reply, and the error names the terminal deadline.
+    /// The clock of the test is paused, so the test takes no real time.
+    ///
+    /// Falsification: let `wait_attached` take the deadline of a simple
+    /// call. The error then names 90 seconds, and the test goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_attach_wait_ends_at_the_terminal_deadline() {
+        let (_service, mut server) = mpsc::channel(1);
+        let started = Instant::now();
+        let waited = wait_attached(&mut server, |_| {}).await;
+        match waited {
+            Err(ClientError::NoReply(secs)) => assert_eq!(
+                secs,
+                client::TERMINAL_FIRST_READ_TIMEOUT_SECS,
+                "the error names the terminal deadline"
+            ),
+            Err(error) => panic!("the wait must end with no reply: {error:?}"),
+            Ok(_) => panic!("a silent Service sends no attach answer"),
+        }
+        assert!(
+            started.elapsed() >= Duration::from_secs(client::TERMINAL_FIRST_READ_TIMEOUT_SECS),
+            "the wait lasts the whole terminal deadline"
+        );
+    }
 
     /// The outbox keeps the order of the messages and every key.
     ///

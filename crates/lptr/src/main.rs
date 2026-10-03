@@ -4,6 +4,7 @@ mod commands;
 
 use clap::{Parser, Subcommand};
 use lptr::client::{self, ClientError};
+use lptr::defaults;
 use lptr::i18n::Catalog;
 use lptr_daemon::{Daemon, DaemonError};
 use lptr_ipc::*;
@@ -169,14 +170,36 @@ impl ProcessKindArg {
     }
 }
 
+/// The network choice of one connect command.
+///
+/// Only the commands that open a Session take the flag. Every other
+/// command refuses it as a usage error.
+#[derive(clap::Args)]
+struct NetworkArg {
+    /// Open the Session over this network only: `local` or the name of a
+    /// network profile. The choice applies to this command alone.
+    #[arg(long, value_name = "name")]
+    network: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum TerminalAction {
     /// Run one command on a Point and print its output.
     ///
+    /// The one value before `--` is the Point. Without it, the command
+    /// uses `LPTR_POINT` or the default Point of `lptr point use`.
+    ///
     /// Example: `lptr terminal exec <point> --session build -- make test`.
+    #[command(
+        override_usage = "lptr terminal exec [<point>] [--network <name>] [OPTIONS] -- <command>..."
+    )]
     Exec {
-        /// The Point (prefix or full Device ID).
-        point: String,
+        /// The Point (prefix or full Device ID). Omit it to use the default
+        /// Point.
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        #[command(flatten)]
+        network: NetworkArg,
         /// Run the command in this terminal session, in the directory of
         /// its shell. For a session ID, write `$` and the ID in shell
         /// quotes, such as '$3fa9c01b'.
@@ -201,24 +224,43 @@ enum TerminalAction {
     /// The command waits until the command on the Point ends. It prints
     /// the output and exits with the code of that command.
     ///
+    /// `<point>` is a prefix or the full Device ID. `<handle>` is the
+    /// handle that `terminal exec --async` printed, such as `build:1`.
+    /// With one value, the value is the handle on the default Point.
+    ///
     /// Example: `lptr terminal result <point> build:1`.
+    #[command(
+        override_usage = "lptr terminal result [<point>] <handle> [--network <name>] [--json]"
+    )]
     Result {
-        /// The Point (prefix or full Device ID).
-        point: String,
-        /// The handle that `terminal exec --async` printed, such as
-        /// `build:1`.
-        #[arg(value_parser = commands::terminal::parse_handle)]
-        handle: String,
+        /// `[<point>] <handle>`, split by the count of the values.
+        #[arg(
+            value_names = ["point", "handle"],
+            num_args = 1..=2,
+            required = true,
+            hide = true
+        )]
+        args: Vec<String>,
+        #[command(flatten)]
+        network: NetworkArg,
         /// Print one JSON line per event.
         #[arg(long)]
         json: bool,
     },
     /// Create a terminal session on a Point.
     ///
+    /// Without `<point>`, the command uses `LPTR_POINT` or the default
+    /// Point of `lptr point use`.
+    ///
     /// Example: `lptr terminal new <point> -d --name build`.
+    #[command(override_usage = "lptr terminal new [<point>] [--network <name>] [OPTIONS]")]
     New {
-        /// The Point (prefix or full Device ID).
-        point: String,
+        /// The Point (prefix or full Device ID). Omit it to use the default
+        /// Point.
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        #[command(flatten)]
+        network: NetworkArg,
         /// The session name: 1 to 64 characters, no `:`, no `.`, no
         /// control character, and no leading `-` or `$`.
         #[arg(long, value_parser = commands::terminal::parse_session_name)]
@@ -235,13 +277,27 @@ enum TerminalAction {
     },
     /// Attach to a terminal session on a Point.
     ///
+    /// `<point>` is a prefix or the full Device ID. `<session>` is the
+    /// session name. For a session ID, write `$` and the ID in shell
+    /// quotes, such as '$3fa9c01b'. With one value, the value is the
+    /// session on the default Point, even when it looks like a Point
+    /// prefix.
+    ///
     /// Example: `lptr terminal attach <point> build`.
+    #[command(
+        override_usage = "lptr terminal attach [<point>] <session> [--network <name>] [OPTIONS]"
+    )]
     Attach {
-        /// The Point (prefix or full Device ID).
-        point: String,
-        /// The session name. For a session ID, write `$` and the ID in shell
-        /// quotes, such as '$3fa9c01b'.
-        session: String,
+        /// `[<point>] <session>`, split by the count of the values.
+        #[arg(
+            value_names = ["point", "session"],
+            num_args = 1..=2,
+            required = true,
+            hide = true
+        )]
+        args: Vec<String>,
+        #[command(flatten)]
+        network: NetworkArg,
         /// The detach key sequence in the docker format, or `none`.
         #[arg(long, value_parser = commands::terminal::parse_detach_keys)]
         detach_keys: Option<String>,
@@ -254,23 +310,44 @@ enum TerminalAction {
     },
     /// List the terminal sessions of a Point.
     ///
+    /// Without `<point>`, the command uses `LPTR_POINT` or the default
+    /// Point of `lptr point use`.
+    ///
     /// Example: `lptr terminal list <point> --json`.
+    #[command(override_usage = "lptr terminal list [<point>] [--network <name>] [--json]")]
     List {
-        /// The Point (prefix or full Device ID).
-        point: String,
+        /// The Point (prefix or full Device ID). Omit it to use the default
+        /// Point.
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        #[command(flatten)]
+        network: NetworkArg,
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Show one terminal session of a Point with its attached clients.
     ///
+    /// `<point>` is a prefix or the full Device ID. `<session>` is the
+    /// session name. For a session ID, write `$` and the ID in shell
+    /// quotes, such as '$3fa9c01b'. With one value, the value is the
+    /// session on the default Point.
+    ///
     /// Example: `lptr terminal show <point> build --json`.
+    #[command(
+        override_usage = "lptr terminal show [<point>] <session> [--network <name>] [--json]"
+    )]
     Show {
-        /// The Point (prefix or full Device ID).
-        point: String,
-        /// The session name. For a session ID, write `$` and the ID in shell
-        /// quotes, such as '$3fa9c01b'.
-        session: String,
+        /// `[<point>] <session>`, split by the count of the values.
+        #[arg(
+            value_names = ["point", "session"],
+            num_args = 1..=2,
+            required = true,
+            hide = true
+        )]
+        args: Vec<String>,
+        #[command(flatten)]
+        network: NetworkArg,
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
@@ -281,13 +358,24 @@ enum TerminalAction {
     /// SIGHUP. The command reports how the shell ended, or that it still
     /// runs.
     ///
+    /// `<point>` is a prefix or the full Device ID. `<session>` is the
+    /// session name. For a session ID, write `$` and the ID in shell
+    /// quotes, such as '$3fa9c01b'. With one value, the value is the
+    /// session on the default Point.
+    ///
     /// Example: `lptr terminal stop <point> build`.
+    #[command(override_usage = "lptr terminal stop [<point>] <session> [--network <name>]")]
     Stop {
-        /// The Point (prefix or full Device ID).
-        point: String,
-        /// The session name. For a session ID, write `$` and the ID in shell
-        /// quotes, such as '$3fa9c01b'.
-        session: String,
+        /// `[<point>] <session>`, split by the count of the values.
+        #[arg(
+            value_names = ["point", "session"],
+            num_args = 1..=2,
+            required = true,
+            hide = true
+        )]
+        args: Vec<String>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
 }
 
@@ -374,14 +462,55 @@ enum PointAction {
         json: bool,
     },
     /// Send ping probes to a Point through the secure channel.
+    ///
+    /// Without `<point>`, the command uses `LPTR_POINT` or the default
+    /// Point of `lptr point use`.
+    ///
+    /// Example: `lptr point ping --network local`.
+    #[command(override_usage = "lptr point ping [<point>] [--network <name>]")]
     Ping {
-        /// The target Point (prefix or full Device ID).
-        point: String,
+        /// The target Point (prefix or full Device ID). Omit it to use the
+        /// default Point.
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// List the connection paths to a Point.
+    ///
+    /// Without `<point>`, the command uses `LPTR_POINT` or the default
+    /// Point of `lptr point use`.
+    ///
+    /// Example: `lptr point paths --json`.
+    #[command(override_usage = "lptr point paths [<point>] [--json]")]
     Paths {
-        /// The target Point (prefix or full Device ID).
-        point: String,
+        /// The target Point (prefix or full Device ID). Omit it to use the
+        /// default Point.
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set, show, or clear the default Point of the connect commands.
+    ///
+    /// With `<point>`, the command stores that Point as the default. The
+    /// Point must be one that this Point controls. Without `<point>`, the
+    /// command shows the default and its source. `LPTR_POINT` wins over
+    /// the stored default.
+    ///
+    /// Example: `lptr point use a3f9`.
+    #[command(override_usage = "lptr point use [<point>] [--clear] [--json]")]
+    Use {
+        /// The Point (prefix of 4 or more characters, or full Device ID).
+        #[arg(value_name = "point")]
+        point: Option<String>,
+        /// Remove the default Point.
+        #[arg(long, conflicts_with = "point")]
+        clear: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Removed. Use `control list`, `grant list`, or `point discover`.
     #[command(hide = true)]
@@ -540,6 +669,7 @@ fn main() {
         Command::Terminal { action } => match action {
             TerminalAction::Exec {
                 point,
+                network,
                 session,
                 run_async,
                 cwd,
@@ -552,8 +682,11 @@ fn main() {
                     eprintln!("{}: {}", cat.error_prefix(), cat.error_exec_no_words());
                     process::exit(lptr_ipc::EXIT_CODE_USAGE);
                 }
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
                 let args = commands::terminal::ExecArgs {
                     point,
+                    network: network.network,
                     session,
                     run_async,
                     cwd,
@@ -563,63 +696,109 @@ fn main() {
                 process::exit(cmd_terminal_exec(&cat, &data_dir, args));
             }
             TerminalAction::Result {
-                point,
-                handle,
+                args,
+                network,
                 json,
             } => {
-                process::exit(cmd_terminal_result(&cat, &data_dir, point, handle, json));
+                let (point, rest) = defaults::split_point(args, 1);
+                let handle = fixed_argument(
+                    rest,
+                    ["terminal", "result"],
+                    "handle",
+                    commands::terminal::parse_handle,
+                );
+                let point = connect_point(&cat, point);
+                process::exit(cmd_terminal_result(
+                    &cat,
+                    &data_dir,
+                    &point,
+                    network.network,
+                    handle,
+                    json,
+                ));
             }
             TerminalAction::New {
                 point,
+                network,
                 name,
                 cwd,
                 shell,
                 detached: false,
             } => {
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
                 let target = lptr::attach::Target::New { name, cwd, shell };
-                process::exit(cmd_terminal_attach(&cat, &data_dir, point, target, None));
+                process::exit(cmd_terminal_attach(
+                    &cat,
+                    &data_dir,
+                    &point,
+                    network.network,
+                    target,
+                    None,
+                ));
             }
             TerminalAction::Attach {
-                point,
-                session,
+                args,
+                network,
                 control: true,
                 ..
             } => {
-                process::exit(cmd_terminal_control(&cat, &data_dir, point, session));
+                let (point, rest) = defaults::split_point(args, 1);
+                let session = fixed_argument(rest, ["terminal", "attach"], "session", |value| {
+                    Ok(value.to_string())
+                });
+                let point = connect_point(&cat, point);
+                process::exit(cmd_terminal_control(
+                    &cat,
+                    &data_dir,
+                    &point,
+                    network.network,
+                    session,
+                ));
             }
             TerminalAction::Attach {
-                point,
-                session,
+                args,
+                network,
                 detach_keys,
                 control: false,
             } => {
+                let (point, rest) = defaults::split_point(args, 1);
+                let session = fixed_argument(rest, ["terminal", "attach"], "session", |value| {
+                    Ok(value.to_string())
+                });
+                let point = connect_point(&cat, point);
                 let target = lptr::attach::Target::Existing { session };
                 process::exit(cmd_terminal_attach(
                     &cat,
                     &data_dir,
-                    point,
+                    &point,
+                    network.network,
                     target,
                     detach_keys,
                 ));
             }
             TerminalAction::New {
                 point,
+                network,
                 name,
                 cwd,
                 shell,
                 detached: true,
             } => {
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
                 let params = encode_body(&TerminalNewParams {
-                    point,
+                    point: point.value.clone(),
                     name,
                     cwd,
                     shell,
                     cols: commands::terminal::DEFAULT_COLS,
                     rows: commands::terminal::DEFAULT_ROWS,
                     attach: false,
+                    network: network.network,
                 })
                 .ok();
-                cmd_ipc_with_params(
+                let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_TERMINAL_NEW,
@@ -629,11 +808,22 @@ fn main() {
                         commands::terminal::print_started(&result);
                         Ok(())
                     },
-                )
+                );
+                with_point_note(&cat, &point, result)
             }
-            TerminalAction::List { point, json } => {
-                let params = encode_body(&PointParams { point }).ok();
-                cmd_ipc_with_params(
+            TerminalAction::List {
+                point,
+                network,
+                json,
+            } => {
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
+                let params = encode_body(&PointParams {
+                    point: point.value.clone(),
+                    network: network.network,
+                })
+                .ok();
+                let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_TERMINAL_LIST,
@@ -647,15 +837,26 @@ fn main() {
                         }
                         Ok(())
                     },
-                )
+                );
+                with_point_note(&cat, &point, result)
             }
             TerminalAction::Show {
-                point,
-                session,
+                args,
+                network,
                 json,
             } => {
-                let params = encode_body(&TerminalSessionParams { point, session }).ok();
-                cmd_ipc_with_params(
+                let (point, rest) = defaults::split_point(args, 1);
+                let session = fixed_argument(rest, ["terminal", "show"], "session", |value| {
+                    Ok(value.to_string())
+                });
+                let point = connect_point(&cat, point);
+                let params = encode_body(&TerminalSessionParams {
+                    point: point.value.clone(),
+                    session,
+                    network: network.network,
+                })
+                .ok();
+                let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_TERMINAL_SHOW,
@@ -669,11 +870,22 @@ fn main() {
                         }
                         Ok(())
                     },
-                )
+                );
+                with_point_note(&cat, &point, result)
             }
-            TerminalAction::Stop { point, session } => {
-                let params = encode_body(&TerminalSessionParams { point, session }).ok();
-                cmd_ipc_with_params(
+            TerminalAction::Stop { args, network } => {
+                let (point, rest) = defaults::split_point(args, 1);
+                let session = fixed_argument(rest, ["terminal", "stop"], "session", |value| {
+                    Ok(value.to_string())
+                });
+                let point = connect_point(&cat, point);
+                let params = encode_body(&TerminalSessionParams {
+                    point: point.value.clone(),
+                    session,
+                    network: network.network,
+                })
+                .ok();
+                let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_TERMINAL_STOP,
@@ -683,7 +895,8 @@ fn main() {
                         commands::terminal::print_session_stopped(&cat, &result);
                         Ok(())
                     },
-                )
+                );
+                with_point_note(&cat, &point, result)
             }
         },
         Command::Process { action } => match action {
@@ -767,8 +980,14 @@ fn main() {
                     },
                 )
             }
-            PointAction::Ping { point } => {
-                let params = encode_body(&PointParams { point }).ok();
+            PointAction::Ping { point, network } => {
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
+                let params = encode_body(&PointParams {
+                    point: point.value.clone(),
+                    network: network.network,
+                })
+                .ok();
                 // The exit code follows the count of the summary. The
                 // closure keeps it here, because the reply lives only
                 // inside that closure.
@@ -787,41 +1006,77 @@ fn main() {
                 );
                 // A silent peer is a failed command. The summary already
                 // named the silence, so the exit needs no second line.
-                match printed {
+                match with_point_note(&cat, &point, printed) {
                     Ok(()) if !answered.get() => Err(CliError::Reported),
                     other => other,
                 }
             }
-            PointAction::Paths { point } => {
-                let params = encode_body(&PointParams { point }).ok();
-                cmd_ipc_with_params(
+            PointAction::Paths { point, json } => {
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
+                let params = encode_body(&PointParams {
+                    point: point.value.clone(),
+                    network: None,
+                })
+                .ok();
+                let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_PATHS,
                     params.as_deref().unwrap_or(&[]),
                     |body| {
                         let result: PathsResult = decode_body(body)?;
-                        commands::point_paths::print_paths(&cat, &result);
+                        if json {
+                            commands::point_paths::print_paths_json(&result);
+                        } else {
+                            commands::point_paths::print_paths(&cat, &result);
+                        }
                         Ok(())
                     },
-                )
+                );
+                with_point_note(&cat, &point, result)
+            }
+            PointAction::Use { point, clear, json } => {
+                process::exit(commands::point_use::run(
+                    &cat, &data_dir, point, clear, json,
+                ));
             }
             PointAction::List => {
                 eprintln!("{}: {}", cat.error_prefix(), cat.usage_point_list_removed());
                 process::exit(lptr_ipc::EXIT_CODE_USAGE);
             }
             PointAction::Remove { point } => {
-                let params = encode_body(&PointParams { point }).ok();
-                cmd_ipc_with_params(
+                let params = encode_body(&PointParams {
+                    point: point.clone(),
+                    network: None,
+                })
+                .ok();
+                // The reply names the removed Device ID. A Service of an
+                // earlier version sends no body, so no default goes.
+                let mut removed_id: Option<String> = None;
+                let removed = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_POINT_REMOVE,
                     params.as_deref().unwrap_or(&[]),
-                    |_body| {
+                    |body| {
+                        if !body.is_empty() {
+                            let result: lptr_ipc::PointRemoveResult = decode_body(body)?;
+                            removed_id = Some(result.id);
+                        }
                         commands::point_remove::print_point_removed(&cat);
                         Ok(())
                     },
-                )
+                );
+                // The remove stands. A config that does not load or save
+                // still makes the command fail, so a script sees it.
+                if removed.is_ok()
+                    && let Some(id) = removed_id.as_deref()
+                    && !commands::point_use::clear_after_remove(&cat, id)
+                {
+                    process::exit(1);
+                }
+                removed
             }
         },
         Command::Control { action } => match action {
@@ -879,7 +1134,11 @@ fn main() {
                 Ok(())
             }),
             GrantAction::Show { point, json } => {
-                let params = encode_body(&PointParams { point }).ok();
+                let params = encode_body(&PointParams {
+                    point,
+                    network: None,
+                })
+                .ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -900,7 +1159,11 @@ fn main() {
                 cmd_grant_add(&cat, &data_dir, &point, network.as_deref())
             }
             GrantAction::Revoke { point } => {
-                let params = encode_body(&PointParams { point }).ok();
+                let params = encode_body(&PointParams {
+                    point,
+                    network: None,
+                })
+                .ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -975,6 +1238,80 @@ fn encode_body<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
     lptr_ipc::encode_body(value).map_err(|e| format!("encode params: {e}"))
 }
 
+/// Resolve the Point of one connect command and print its stderr line.
+///
+/// The positional wins, then `LPTR_POINT`, then the default Point of
+/// the config. A failure prints its error line and exits with code 1.
+fn connect_point(cat: &Catalog, positional: Option<String>) -> defaults::ResolvedPoint {
+    match defaults::resolve_point_here(positional) {
+        Ok(point) => {
+            point.announce(cat);
+            point
+        }
+        Err(error) => process::exit(error.report(cat)),
+    }
+}
+
+/// Add the source of the Point to a failure that names the Point.
+///
+/// The Service may not know a Point from `LPTR_POINT` or the config.
+/// The error line then gets a second line that names the source. Every
+/// other result passes unchanged.
+fn with_point_note(
+    cat: &Catalog,
+    point: &defaults::ResolvedPoint,
+    result: Result<(), CliError>,
+) -> Result<(), CliError> {
+    match result {
+        Err(CliError::Client(error)) => match point.error_note(cat, &error) {
+            Some(note) => {
+                eprintln!(
+                    "{}: {}",
+                    cat.error_prefix(),
+                    cat.render_client_error(&error)
+                );
+                eprintln!("{note}");
+                Err(CliError::Reported)
+            }
+            None => Err(CliError::Client(error)),
+        },
+        other => other,
+    }
+}
+
+/// Take the one fixed argument that the count rule left.
+///
+/// Clap bounds the count, so one value is left. `check` validates the
+/// value, and a failure is a usage error with the clap format and code.
+fn fixed_argument(
+    rest: Vec<String>,
+    path: [&str; 2],
+    name: &str,
+    check: impl Fn(&str) -> Result<String, String>,
+) -> String {
+    let value = rest.into_iter().next().unwrap_or_default();
+    match check(&value) {
+        Ok(value) => value,
+        Err(detail) => {
+            use clap::CommandFactory;
+            let message = format!("invalid value '{value}' for '<{name}>': {detail}");
+            let mut root = Cli::command();
+            root.build();
+            let command = root
+                .find_subcommand_mut(path[0])
+                .and_then(|group| group.find_subcommand_mut(path[1]));
+            match command {
+                Some(command) => command
+                    .error(clap::error::ErrorKind::InvalidValue, message)
+                    .exit(),
+                None => root
+                    .error(clap::error::ErrorKind::InvalidValue, message)
+                    .exit(),
+            }
+        }
+    }
+}
+
 /// Run a simple IPC command with no parameters.
 fn cmd_ipc_simple(
     cat: &Catalog,
@@ -1033,7 +1370,8 @@ fn cmd_terminal_exec(cat: &Catalog, data_dir: &Path, args: commands::terminal::E
 fn cmd_terminal_result(
     cat: &Catalog,
     data_dir: &Path,
-    point: String,
+    point: &defaults::ResolvedPoint,
+    network: Option<String>,
     handle: String,
     json: bool,
 ) -> i32 {
@@ -1049,7 +1387,7 @@ fn cmd_terminal_result(
         }
     };
     runtime.block_on(commands::terminal::run_result(
-        cat, data_dir, point, handle, json,
+        cat, data_dir, point, network, handle, json,
     ))
 }
 
@@ -1057,7 +1395,8 @@ fn cmd_terminal_result(
 fn cmd_terminal_attach(
     cat: &Catalog,
     data_dir: &Path,
-    point: String,
+    point: &defaults::ResolvedPoint,
+    network: Option<String>,
     target: lptr::attach::Target,
     detach_keys: Option<String>,
 ) -> i32 {
@@ -1072,11 +1411,24 @@ fn cmd_terminal_attach(
             return lptr_ipc::EXIT_CODE_ERROR;
         }
     };
-    runtime.block_on(lptr::attach::run(cat, data_dir, point, target, detach_keys))
+    runtime.block_on(lptr::attach::run(
+        cat,
+        data_dir,
+        point,
+        network,
+        target,
+        detach_keys,
+    ))
 }
 
 /// `terminal attach --control`: run one control client.
-fn cmd_terminal_control(cat: &Catalog, data_dir: &Path, point: String, session: String) -> i32 {
+fn cmd_terminal_control(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: &defaults::ResolvedPoint,
+    network: Option<String>,
+    session: String,
+) -> i32 {
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -1088,7 +1440,9 @@ fn cmd_terminal_control(cat: &Catalog, data_dir: &Path, point: String, session: 
             return lptr_ipc::EXIT_CODE_ERROR;
         }
     };
-    runtime.block_on(lptr::attach::control::run(cat, data_dir, point, session))
+    runtime.block_on(lptr::attach::control::run(
+        cat, data_dir, point, network, session,
+    ))
 }
 
 /// Resolve the data directory.
@@ -1102,11 +1456,7 @@ fn resolve_data_dir(cat: &Catalog, override_dir: Option<PathBuf>) -> PathBuf {
         process::exit(lptr_ipc::EXIT_CODE_ERROR);
     });
 
-    if cfg!(target_os = "macos") {
-        base.join("LoopTier")
-    } else {
-        base.join("looptier")
-    }
+    base.join(defaults::product_dir_name())
 }
 
 /// Status read timeout in seconds. An accepting-but-silent socket must

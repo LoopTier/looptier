@@ -275,6 +275,7 @@ async fn new_enters_the_shell() {
         cols: None,
         rows: None,
         control: true,
+        network: None,
     })
     .expect("the params must encode");
     send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)
@@ -1690,6 +1691,7 @@ async fn logs_hold_no_content() {
         cols: None,
         rows: None,
         control: true,
+        network: None,
     })
     .expect("the params must encode");
     send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)

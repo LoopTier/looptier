@@ -683,6 +683,83 @@ fn all_keys_in_sixteen_locales() {
     assert!(count >= 16, "at least 16 locales must exist, found {count}");
 }
 
+/// The catalog keys of the default Point, of the network choice, and of
+/// the active path column.
+const DEFAULT_POINT_KEYS: &[&str] = &[
+    "error-no-config-dir",
+    "error-config-read",
+    "error-config-syntax",
+    "error-config-write",
+    "error-no-default-point",
+    "msg-point-from-config",
+    "msg-point-from-env",
+    "error-point-source-env",
+    "error-point-source-config",
+    "msg-default-point-set",
+    "msg-default-point-show",
+    "msg-default-point-show-env",
+    "msg-default-point-none",
+    "msg-default-point-cleared",
+    "msg-default-point-none-set",
+    "msg-default-point-removed",
+    "error-point-unknown",
+    "error-point-ambiguous",
+    "error-no-path-on-network",
+    "error-session-on-other-network",
+    "header-active",
+];
+
+/// The keys of the default Point exist in the catalogs, and an unknown
+/// locale shows English.
+///
+/// English and each other launch locale hold each key.
+///
+/// `point use` under an unsupported locale prints the English line.
+///
+/// Falsification: remove `msg-default-point-none` from the English
+/// catalog. The first assertion goes RED. Remove `header-active` from
+/// one other locale. The locale loop goes RED.
+#[test]
+fn default_point_keys_in_every_locale() {
+    let en_keys = en_catalog_keys();
+    for key in DEFAULT_POINT_KEYS {
+        assert!(en_keys.contains(*key), "English misses {key}");
+    }
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in DEFAULT_POINT_KEYS {
+            assert!(keys.contains(*key), "{locale} misses {key}");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config");
+    let output = lptr_cmd(tmp.path())
+        .env("LPTR_CONFIG_DIR", &config)
+        .env_remove("LPTR_POINT")
+        .env("LC_ALL", "xx_XX.UTF-8")
+        .env("LANG", "xx_XX.UTF-8")
+        .args(["point", "use"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("point use must run");
+    assert_eq!(output.status.code(), Some(0), "point use exits 0");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        "no default Point is set",
+        "the unsupported locale shows English"
+    );
+}
+
 /// The help output names the link commands and no retired command.
 ///
 /// The top-level help names `control` and `grant`. No help line of the

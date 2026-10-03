@@ -333,3 +333,26 @@ msg-process-stopped = 處理程序 { $id } 因訊號 { $number }（{ $name }）�
 msg-process-exited = 處理程序 { $id } 自行結束，結束代碼為 { $code }
 msg-process-still-running = 終端機工作階段 { $id } 已結束，其命令殼層仍以處理程序 { $pid } 執行
 label-session = 工作階段
+
+## The default Point and the network flag (English until the translation lands)
+error-config-read = 無法讀取設定檔 { $path }：{ $detail }
+error-config-syntax = 設定檔 { $path } 不是有效的 TOML 文件。請修正或移除該檔案。
+error-config-write = 無法寫入設定檔 { $path }：{ $detail }
+error-no-config-dir = 無法判定設定目錄。請將 LPTR_CONFIG_DIR 設為一個目錄。
+error-no-default-point = 未指定節點，LPTR_POINT 未設定，且未設定預設裝置。請指定節點，或使用 `lptr point use <point>` 設定預設裝置。
+error-no-path-on-network = 網路 { $network } 上沒有通往該節點的連線路徑。有連線路徑的網路：{ $available }
+error-point-ambiguous = 「{ $prefix }」與多個節點相符：{ $matches }。請提供更多裝置 ID 字元。
+error-point-source-config = 此節點由 { $path } 中的預設裝置指定。請執行 `lptr point use <point>` 設定其他預設裝置，或執行 `lptr point use --clear`。
+error-point-source-env = 節點「{ $value }」來自變數 LPTR_POINT。請變更或取消設定該變數。
+error-point-unknown = 此節點控制的節點中，沒有與「{ $prefix }」相符的節點。請執行 `lptr control list` 檢視這些節點。
+error-session-on-other-network = 與該節點的工作階段透過網路 { $network } 執行，且有一個開啟的資料流。請先結束該資料流，或省略 --network。
+header-active = 使用中
+msg-default-point-cleared = 預設裝置 { $name }（{ $short }）已移除。目前未設定預設裝置。
+msg-default-point-none = 未設定預設裝置
+msg-default-point-none-set = 先前未設定預設裝置
+msg-default-point-removed = 被移除的節點是預設裝置。目前未設定預設裝置。
+msg-default-point-set = 預設裝置目前是 { $name }（{ $short }）
+msg-default-point-show = 預設裝置：{ $name }（{ $short }），來源：{ $source }
+msg-default-point-show-env = 預設裝置：{ $value }，來源：{ $source }
+msg-point-from-config = 節點：{ $name }（{ $short }）
+msg-point-from-env = 節點：{ $value }（LPTR_POINT）

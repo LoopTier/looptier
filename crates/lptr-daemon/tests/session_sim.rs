@@ -380,6 +380,7 @@ async fn route_to_a_refusing_listener(
 
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: peer_id.full(),
+        network: None,
     })
     .expect("the command params must encode");
     let reply = lptr_daemon::router::route(&daemon, cmd, &params).await;
@@ -504,6 +505,7 @@ async fn route_to_an_ending_listener(
 
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: peer_id.full(),
+        network: None,
     })
     .expect("the command params must encode");
     let reply = lptr_daemon::router::route(&daemon, cmd, &params).await;
@@ -619,6 +621,7 @@ async fn a_removed_peer_refuses_the_ping_and_links_again() {
 
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: peer_id.full(),
+        network: None,
     })
     .expect("the command params must encode");
     let reply = lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PING, &params).await;
@@ -831,6 +834,7 @@ async fn two_paths_requests_at_once_both_name_the_peer() {
 
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: peer_id.full(),
+        network: None,
     })
     .expect("the command params must encode");
     let (first, second) = tokio::join!(
@@ -1216,6 +1220,7 @@ async fn all_probes_timeout_removes_session_no_replacement() {
 
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: h.id_b.short(),
+        network: None,
     })
     .unwrap();
     let reply = lptr_daemon::router::route(&h.daemon, "ping", &params).await;
@@ -1264,6 +1269,7 @@ async fn all_probes_timeout_replacement_survives() {
 
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: h.id_b.short(),
+        network: None,
     })
     .unwrap();
     let d_route = Arc::clone(&h.daemon);
@@ -2160,6 +2166,7 @@ async fn a_lost_key_update_record_ends_the_session_and_the_next_link_pings() {
     // One request must rebuild the session and ping over it.
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: peer_id.short(),
+        network: None,
     })
     .expect("the command parameters must encode");
     let reply = lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PING, &params).await;
@@ -3416,6 +3423,7 @@ async fn point_remove_closes_a_retained_managed_request_before_task_completion()
     let retained = live.request.clone();
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: h.peer.device_id().short(),
+        network: None,
     })
     .unwrap();
 
@@ -3503,6 +3511,7 @@ async fn point_remove_closes_a_retained_request_when_its_table_row_is_already_go
 
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: h.peer.device_id().short(),
+        network: None,
     })
     .unwrap();
     let response = lptr_daemon::router::route(&h.daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await;
@@ -5264,6 +5273,7 @@ async fn observe_caller_activity(peer: &mut DialPeerStream, mux: &mut Session) -
 fn start_point_remove(fixture: &HandoverFixture) -> tokio::task::JoinHandle<lptr_ipc::ServerMsg> {
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: fixture.peer.device_id().short(),
+        network: None,
     })
     .unwrap();
     let daemon = Arc::clone(&fixture.daemon);
@@ -5951,6 +5961,7 @@ async fn stale_callbacks(equal_timestamps: bool) {
     let old_at = *old.state.established.lock().unwrap();
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: h.peer.device_id().short(),
+        network: None,
     })
     .unwrap();
     let daemon = Arc::clone(&h.daemon);
@@ -6101,6 +6112,7 @@ async fn handover_cancels_candidate_after_peer_removal() {
         .unwrap();
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: h.peer.device_id().short(),
+        network: None,
     })
     .unwrap();
     let removal_daemon = Arc::clone(&h.daemon);
@@ -6301,6 +6313,7 @@ async fn completed_removed_admission_slots_are_reclaimed_on_lifecycle_access() {
     let first = h.admit(h.incoming().await).await;
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: first_peer.short(),
+        network: None,
     })
     .unwrap();
     let response = lptr_daemon::router::route(&h.daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await;
@@ -6327,6 +6340,7 @@ async fn completed_removed_admission_slots_are_reclaimed_on_lifecycle_access() {
 
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: second_id.short(),
+        network: None,
     })
     .unwrap();
     let response = lptr_daemon::router::route(&h.daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await;
@@ -6393,6 +6407,7 @@ async fn reclamation_preserves_queued_same_key_relink_after_admission_cancellati
     let hold = old.request.hold_completion_for_test().unwrap();
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: peer.short(),
+        network: None,
     })
     .unwrap();
     let response = lptr_daemon::router::route(&h.daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await;
