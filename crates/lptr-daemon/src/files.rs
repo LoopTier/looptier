@@ -5,7 +5,10 @@
 //! Session to the stream trait of that crate. The stream gate gives each
 //! admitted `files` stream to [`FilesService::serve`].
 
+use std::collections::VecDeque;
+
 use lptr_cap_files::{FilesService, FilesStream, StreamGone};
+use lptr_proto::{INITIAL_STREAM_CREDIT, data_charge};
 
 use crate::{Capability, Provider, StreamEvent, StreamHandle};
 
@@ -17,38 +20,78 @@ impl Provider for FilesService {
 
 /// One admitted `files` stream of a Session.
 ///
+/// The adapter keeps its own view of the send credit of the stream. A
+/// send waits until the peer granted room for the body, so every body
+/// leaves at once. A close then drops no body: the Session flushes only
+/// the bodies that the credit allows. The view never passes the first
+/// window, as the terminal relay does.
+///
 /// The adapter gives the credit of each inbound body back to the peer
-/// when the provider takes the body.
+/// when it reads the body. A body that arrives during a wait for credit
+/// waits in a queue. The credit of the peer bounds that queue.
 #[derive(Debug)]
 pub struct FilesStreamHandle {
     /// The stream of the Session.
     handle: StreamHandle,
+    /// The bytes that the peer lets this end send now.
+    credit: u32,
+    /// The bodies of the peer that arrived during a wait for credit.
+    inbound: VecDeque<Vec<u8>>,
 }
 
 impl FilesStreamHandle {
     /// Wrap one admitted stream.
     pub fn new(handle: StreamHandle) -> Self {
-        Self { handle }
+        Self {
+            handle,
+            credit: INITIAL_STREAM_CREDIT,
+            inbound: VecDeque::new(),
+        }
+    }
+
+    /// Read the next event of the stream and apply a credit grant.
+    ///
+    /// The answer is a body of the peer, nothing for a grant, or the
+    /// end of the stream.
+    async fn next_event(&mut self) -> Result<Option<Vec<u8>>, StreamGone> {
+        match self.handle.recv().await {
+            Some(StreamEvent::Data(body)) => {
+                let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                // A closed stream takes no credit. The next read then
+                // finds the close.
+                let _ = self.handle.grant_credit(taken).await;
+                Ok(Some(body))
+            }
+            Some(StreamEvent::Credit(bytes)) => {
+                self.credit = self.credit.saturating_add(bytes).min(INITIAL_STREAM_CREDIT);
+                Ok(None)
+            }
+            Some(StreamEvent::Closed) | None => Err(StreamGone),
+        }
     }
 }
 
 impl FilesStream for FilesStreamHandle {
     async fn send(&mut self, body: Vec<u8>) -> Result<(), StreamGone> {
+        let charge = data_charge(body.len());
+        while self.credit < charge {
+            if let Some(inbound) = self.next_event().await? {
+                self.inbound.push_back(inbound);
+            }
+        }
+        self.credit -= charge;
         self.handle.send(body).await.map_err(|_| StreamGone)
     }
 
     async fn recv(&mut self) -> Option<Vec<u8>> {
+        if let Some(body) = self.inbound.pop_front() {
+            return Some(body);
+        }
         loop {
-            match self.handle.recv().await? {
-                StreamEvent::Data(body) => {
-                    let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
-                    // A closed stream takes no credit. The next call then
-                    // reads the close.
-                    let _ = self.handle.grant_credit(taken).await;
-                    return Some(body);
-                }
-                StreamEvent::Credit(_) => continue,
-                StreamEvent::Closed => return None,
+            match self.next_event().await {
+                Ok(Some(body)) => return Some(body),
+                Ok(None) => continue,
+                Err(StreamGone) => return None,
             }
         }
     }
