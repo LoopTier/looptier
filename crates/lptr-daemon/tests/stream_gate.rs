@@ -450,6 +450,65 @@ async fn terminal_stream_without_grant_gets_no_grant() {
     );
 }
 
+/// A peer cannot open a stream on a Session that drains.
+///
+/// The peer holds a grant and opens a terminal stream on its first
+/// Session. A second Session of the same direction replaces it, so the
+/// first one drains with its stream. The peer then ignores the drain and
+/// opens a second stream on the first Session. The gate refuses it with
+/// `session_draining`, closes it, and starts no provider. The open
+/// stream of the drain stays.
+///
+/// Falsification: remove the drain check from `handle_open_stream` in
+/// the mux. The gate then admits the stream, and the code goes RED.
+#[tokio::test]
+async fn a_peer_cannot_open_on_a_draining_session() {
+    let fixture = Fixture::start(Relation::Grant);
+    let peer = fixture.peer.device_id();
+
+    let (mut controller, first) = fixture.linked_session().await;
+    let open = controller.open("terminal").await;
+    assert!(
+        controller.answer(open).await.admits(),
+        "the first stream opens"
+    );
+    assert_eq!(fixture.admitted_streams(), 1);
+
+    let (_second_controller, second) = fixture.linked_session().await;
+    assert_ne!(second.id(), first.id(), "the second Session is active");
+    {
+        let table = fixture.daemon.sessions().lock().expect("the table lock");
+        assert_eq!(table.get(&peer).map(Session::id), Some(second.id()));
+        assert!(
+            table.is_draining(&peer, first.id()),
+            "the first Session drains"
+        );
+    }
+
+    let late = controller.open("terminal").await;
+    let answer = controller.answer(late).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_SESSION_DRAINING),
+        "the gate refuses an open on a draining Session: {answer:?}"
+    );
+    assert!(answer.closed, "the gate closes the refused stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        1,
+        "the refused stream starts no provider"
+    );
+    let table = fixture.daemon.sessions().lock().expect("the table lock");
+    assert!(table.is_draining(&peer, first.id()), "the drain goes on");
+    assert_eq!(
+        table
+            .get_by_id(&peer, first.id())
+            .map(|session| session.mux().data_stream_count()),
+        Some(1),
+        "the open stream of the drain stays"
+    );
+}
+
 /// A granted Point passes the grant check of the gate.
 ///
 /// A capability without a provider answers the provider refusal. The
