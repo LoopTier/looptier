@@ -632,6 +632,9 @@ pub struct Daemon {
     /// a key update. Production keeps the triggers of the protocol.
     #[cfg(any(test, feature = "test-util"))]
     key_update_triggers: Mutex<Option<(u64, Duration)>>,
+    /// Whether the gate serves a terminal stream with an echo. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    echo_streams: Arc<std::sync::atomic::AtomicBool>,
     /// The write bound of a new Session. Test use only.
     ///
     /// A simulation lowers the bound, so a case reads a peer that
@@ -1075,6 +1078,10 @@ pub struct StreamGate {
     providers: Arc<Mutex<ProviderRegistry>>,
     /// The terminal capability of the Service.
     terminal: Arc<TerminalService>,
+    /// Whether a terminal stream gets an echo in place of the relay.
+    /// Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    echo: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StreamGate {
@@ -1088,6 +1095,8 @@ impl StreamGate {
             trust_store,
             providers,
             terminal,
+            #[cfg(any(test, feature = "test-util"))]
+            echo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1120,6 +1129,12 @@ impl StreamGate {
                     return false;
                 };
                 let name = record.display_name.clone();
+                #[cfg(any(test, feature = "test-util"))]
+                if self.echo.load(std::sync::atomic::Ordering::SeqCst) {
+                    drop(store);
+                    serve_echo_for_test(handle);
+                    return true;
+                }
                 self.terminal.serve(handle, peer.clone(), name);
                 drop(store);
                 true
@@ -1204,6 +1219,27 @@ impl std::fmt::Debug for StreamGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamGate").finish_non_exhaustive()
     }
+}
+
+/// Send every body of one stream back to its opener. Test use only.
+#[cfg(any(test, feature = "test-util"))]
+fn serve_echo_for_test(handle: StreamHandle) {
+    tokio::spawn(async move {
+        let mut handle = handle;
+        while let Some(event) = handle.recv().await {
+            match event {
+                StreamEvent::Data(body) => {
+                    let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                    if handle.send(body).await.is_err() {
+                        break;
+                    }
+                    let _ = handle.grant_credit(len).await;
+                }
+                StreamEvent::Credit(_) => {}
+                StreamEvent::Closed => break,
+            }
+        }
+    });
 }
 
 /// Return true when the peer holds a grant on this Point.
@@ -1752,6 +1788,8 @@ impl Daemon {
             #[cfg(any(test, feature = "test-util"))]
             key_update_triggers: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
+            echo_streams: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-util"))]
             session_write_stall: Mutex::new(None),
         })
     }
@@ -1840,11 +1878,27 @@ impl Daemon {
     /// Every admitted linked Session carries one gate. The gate reads
     /// the trust store and the provider registry of this Service.
     pub fn stream_gate(&self) -> StreamGate {
-        StreamGate::new(
+        #[allow(unused_mut)]
+        let mut gate = StreamGate::new(
             Arc::clone(&self.trust_store),
             Arc::clone(&self.providers),
             Arc::clone(&self.terminal),
-        )
+        );
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            gate.echo = Arc::clone(&self.echo_streams);
+        }
+        gate
+    }
+
+    /// Serve every admitted terminal stream with an echo. Test use only.
+    ///
+    /// A simulation of two Services reads the bytes of a stream back
+    /// with no session holder. The gate and its grant check stay.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn echo_streams_for_test(&self) {
+        self.echo_streams
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Set the key update triggers of every new Session. Test use only.
