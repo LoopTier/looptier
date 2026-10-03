@@ -1066,8 +1066,8 @@ mod tests {
     ///
     /// A silent service holds a terminal list, a terminal exec, and a
     /// network list. The two terminal commands end at the terminal
-    /// deadline, and the network list ends at the deadline of a simple
-    /// call. The error names the deadline that the call used. The clock
+    /// deadline. The network list ends at the deadline of a simple call.
+    /// The error names the deadline that the call used. The clock
     /// of the test is paused, so the test takes no real time.
     ///
     /// Falsification: let `call_with_params` or `call_stream` take the
