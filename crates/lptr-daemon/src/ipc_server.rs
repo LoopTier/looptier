@@ -5005,9 +5005,11 @@ mod tests {
     /// gate. The command waits at the gate again and takes the Session
     /// under the new hold. It keeps that hold for the open of its stream.
     ///
-    /// Falsification: let `settle_session` release the new hold after
-    /// its dial and take the gate again. A command queued at the gate
-    /// then runs in that gap, and the queued terminal case goes RED.
+    /// Falsification: let `settle_session` drop the new hold after its
+    /// dial. The code then does not compile, because the result carries
+    /// the hold. A release and a new take of the gate compile. A command
+    /// queued at the gate then runs in that gap. The case of the
+    /// terminal command after a timeout then goes RED.
     #[tokio::test]
     async fn a_settled_session_comes_with_the_hold_of_the_gate() {
         let (daemon, peer, _tmp) = controller_with_point(49);
