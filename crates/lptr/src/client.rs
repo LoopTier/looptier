@@ -28,8 +28,11 @@ use tokio::time::Duration;
 ///
 /// That is 88 seconds. The other simple calls stay below it.
 /// `point paths` waits at the gate, dials, and sends one latency probe.
-/// That is 70 seconds. `network add` runs alone under the 25-second
-/// join deadline (`NETWORK_JOIN_DEADLINE`). The remainder is the margin.
+/// That is 70 seconds. The reverse path of `grant add` waits at the
+/// gate, dials, and waits 20 seconds for the answer of the peer
+/// (`GRANT_STREAM_ANSWER_SECS`). That is 85 seconds. `network add` runs
+/// alone under the 25-second join deadline (`NETWORK_JOIN_DEADLINE`).
+/// The remainder is the margin.
 pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 
 /// Read deadline for the first message of the link stream, in
@@ -901,12 +904,16 @@ mod tests {
     /// Each probe carries its own reply timeout, and the handler waits
     /// one interval between two probes. All four bounds add up.
     /// `point paths` runs the same dial path with one probe, so the ping
-    /// path covers it. A network join runs alone under its own deadline.
+    /// path covers it. The reverse path of `grant add` waits at the same
+    /// gate, dials, and then waits for the answer of the peer. A network
+    /// join runs alone under its own deadline.
     ///
     /// Falsification: set `CLIENT_REPLY_TIMEOUT_SECS` to 20 -> RED.
     /// Raise `lptr_daemon::PING_PROBE_TIMEOUT_SECS` to 9, so the ping
     /// path sums to 104 -> RED. Raise `lptr_daemon::NAMED_DIAL_DEADLINE`
-    /// to 110 s, the time of two dials -> RED.
+    /// to 110 s, the time of two dials -> RED. Raise
+    /// `lptr_daemon::GRANT_STREAM_ANSWER_SECS` to 30, so the grant path
+    /// sums to 95 -> RED.
     #[test]
     fn reply_deadline_stays_above_the_service_bounds() {
         let join = lptr_daemon::NETWORK_JOIN_DEADLINE.as_secs();
@@ -931,6 +938,15 @@ mod tests {
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
              the complete ping path: the gate wait, the dial bound, \
              the probe timeouts, and the probe intervals ({ping} s)"
+        );
+        let grant = lptr_daemon::PING_DIAL_GATE_WAIT.as_secs()
+            + dial
+            + lptr_daemon::GRANT_STREAM_ANSWER_SECS;
+        assert!(
+            CLIENT_REPLY_TIMEOUT_SECS > grant,
+            "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
+             the reverse grant path: the gate wait, the dial bound, \
+             and the answer bound ({grant} s)"
         );
     }
 }
