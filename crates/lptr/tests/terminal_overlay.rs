@@ -999,7 +999,9 @@ const REPLACED: &str = "closed a session with no open stream";
 ///
 /// No Session exists. `terminal list --network et-a` dials over the
 /// overlay, and the log of the Controller names `et-a`. The path list
-/// then marks the overlay row active, in the table and in the JSON.
+/// then marks the overlay row active, in the table and in the JSON. A
+/// ping with `--network et-a` then gets each probe answer over that
+/// Session, with no new dial.
 ///
 /// Falsification: let `dial_session_on` ignore the network (pass `None`
 /// to `filter_candidates`). The walk then takes Local first, and the
@@ -1054,6 +1056,29 @@ async fn lan_network_flag_picks_the_overlay() {
         local.trim_end().ends_with("no"),
         "the local row is not active: [{local}]"
     );
+
+    // A ping that names the overlay uses the live overlay Session.
+    let (session, _) = ends.session().expect("the list leaves a Session");
+    let pinged = ends
+        .run(&["point", "ping", &ends.target, "--network", "et-a"])
+        .await;
+    assert_eq!(
+        pinged.code, 0,
+        "the ping over the overlay: {}",
+        pinged.stderr
+    );
+    assert!(
+        pinged.stdout_text().contains("4 received"),
+        "each probe answers over the overlay: {}",
+        pinged.stdout_text()
+    );
+    assert_eq!(
+        ends.session(),
+        Some((session, Some(ends.profile.clone()))),
+        "the ping keeps the overlay Session"
+    );
+    let dials = log.lines_with(DIALED);
+    assert_eq!(dials.len(), 1, "the ping dials nothing: {dials:?}");
 }
 
 /// An open stream over Local stops a switch to the overlay.
