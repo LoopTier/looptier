@@ -13,22 +13,22 @@ use tokio::time::Duration;
 /// The deadline is a safety net against a service that accepts the
 /// connection and then stalls. It stays above every legitimate
 /// service-side bound of a simple call. `point ping` holds the longest
-/// bound, because it dials and then measures:
+/// bound, because it dials and then measures. Its bounds are these:
 ///
-/// - the 10-second wait at the dial gate of the Point
-///   (`PING_DIAL_GATE_WAIT` in `lptr-daemon`),
-/// - the 55-second dial: the dial walk budget plus the handshake that
-///   follows the walk (`NAMED_DIAL_DEADLINE` in `lptr-daemon`). A dial
-///   for a named network can dial twice, and both dials share this
-///   bound,
-/// - 4 probes (`PING_PROBE_COUNT`) with a 5-second reply timeout each
-///   (`PING_PROBE_TIMEOUT_SECS` in `lptr-daemon`), which is 20 seconds,
-/// - the 3 intervals between the 4 probes, 1000 ms each
+/// - The wait at the dial gate of the Point: 10 seconds
+///   (`PING_DIAL_GATE_WAIT` in `lptr-daemon`).
+/// - The dial: 55 seconds (`NAMED_DIAL_DEADLINE` in `lptr-daemon`).
+///   That is the dial walk budget plus the handshake that follows the
+///   walk. A dial for a named network can dial twice. Both dials share
+///   this bound.
+/// - The 4 probes (`PING_PROBE_COUNT`): a 5-second reply timeout each
+///   (`PING_PROBE_TIMEOUT_SECS` in `lptr-daemon`), which is 20 seconds.
+/// - The 3 intervals between the 4 probes: 1000 ms each
 ///   (`PING_INTERVAL_MS`), which is 3 seconds.
 ///
-/// That is 88 seconds. The other simple calls stay below it:
-/// `point paths` waits at the gate, dials, and sends one latency probe,
-/// which is 70 seconds; `network add` runs alone under the 25-second
+/// That is 88 seconds. The other simple calls stay below it.
+/// `point paths` waits at the gate, dials, and sends one latency probe.
+/// That is 70 seconds. `network add` runs alone under the 25-second
 /// join deadline (`NETWORK_JOIN_DEADLINE`). The remainder is the margin.
 pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 
