@@ -1,5 +1,7 @@
 //! Authenticated session admission and local completion before replacement readiness.
 //!
+//! A replaced Session that still carries streams drains: it takes no new stream and ends after its last one.
+//!
 //! The per-peer slot retains the task handle after table removal. Terminal request results contain no transport.
 
 use std::collections::HashMap;
@@ -258,10 +260,22 @@ pub(crate) enum PeerRemovalError {
     Trust(#[from] lptr_trust::TrustError),
 }
 
+/// Where admission puts a candidate.
+enum Place {
+    /// The candidate becomes the active Session of the peer.
+    Active,
+    /// The candidate lost with streams and drains. The value is the
+    /// request of the winner, which stays active.
+    Draining(SessionRequest),
+}
+
 /// The completion owner for one peer, including work that already left the session table.
 #[derive(Default)]
 pub(crate) struct PeerSession {
     current: Option<OwnedSession>,
+    /// The draining Session of the peer: a loser that still carries
+    /// streams. Its task ends after the last stream of the Session.
+    draining: Option<OwnedSession>,
 }
 
 struct OwnedSession {
@@ -797,6 +811,14 @@ impl Daemon {
             let Ok(owner) = slot.try_lock() else {
                 return true;
             };
+            // A draining task keeps its slot until it ends.
+            if owner
+                .draining
+                .as_ref()
+                .is_some_and(|draining| !draining.task.is_finished())
+            {
+                return true;
+            }
             let Some(current) = owner.current.as_ref() else {
                 return false;
             };
@@ -921,6 +943,10 @@ impl Daemon {
     /// Local, overlay, and outbound callers use this path before running linked application work.
     /// Readiness waits for actual old-task completion, but not for remote certificate acceptance.
     ///
+    /// An old Session that carries streams drains instead. Its task runs on, and readiness does not wait for it.
+    /// A losing candidate with streams drains next to the winner, and the call returns the request of the winner.
+    /// A peer holds one draining Session at most. While one exists, a third candidate closes at once.
+    ///
     /// The candidate takes the admission place of its Point before it
     /// enters the connection table. A Point without a free place keeps
     /// no second candidate, so the return drops the stream at once.
@@ -1003,8 +1029,43 @@ impl Daemon {
         if self.candidate_version(&outcome, &session)? != version {
             return Err(AdmissionError::TrustChanged);
         }
+        // A draining task that ended leaves its owner here.
+        if owner
+            .draining
+            .as_ref()
+            .is_some_and(|draining| draining.task.is_finished())
         {
-            let table = self
+            owner.draining = None;
+        }
+        // A draining loser with no stream closes at once when a third
+        // Session comes. Its own task closes it too, so this is rare.
+        let empty_loser = {
+            let mut table = self
+                .sessions
+                .lock()
+                .map_err(|_| AdmissionError::LockPoisoned)?;
+            let empty = table
+                .draining(&peer)
+                .is_some_and(|draining| draining.mux().data_stream_count() == 0);
+            if empty {
+                table.retire_draining(&peer);
+            }
+            empty
+        };
+        if empty_loser && let Some(draining) = owner.draining.as_mut() {
+            let ended = tokio::select! {
+                biased;
+                () = connection.cancelled() => return Err(AdmissionError::TrustChanged),
+                ended = &mut draining.task => ended,
+            };
+            owner.draining = None;
+            if ended.is_err() {
+                return Err(AdmissionError::TaskFailed);
+            }
+        }
+        let mut place = Place::Active;
+        {
+            let mut table = self
                 .sessions
                 .lock()
                 .map_err(|_| AdmissionError::LockPoisoned)?;
@@ -1015,18 +1076,50 @@ impl Daemon {
                 if existing.id() != current.request.id {
                     return Err(AdmissionError::UnmanagedSession);
                 }
-                if !current.retired
-                    && !current.request.is_closed()
-                    && !current.task.is_finished()
-                    && !table.permits_replacement(&session)
-                {
-                    // The authenticated loser owns only its candidate stream.
+                let existing_id = existing.id();
+                let existing_streams = existing.mux().data_stream_count();
+                let live =
+                    !current.retired && !current.request.is_closed() && !current.task.is_finished();
+                if live && table.draining(&peer).is_some() {
+                    // A third Session of the pair. The older loser keeps
+                    // draining, and the candidate closes.
                     return Ok(current.request.clone());
+                }
+                if live && !table.permits_replacement(&session) {
+                    if session.mux().data_stream_count() == 0 {
+                        // The authenticated loser owns only its candidate stream.
+                        return Ok(current.request.clone());
+                    }
+                    // A loser with streams drains next to the winner.
+                    place = Place::Draining(current.request.clone());
+                } else if live && existing_streams > 0 {
+                    // The winner replaces a Session that carries
+                    // streams. That Session drains, and its task runs on.
+                    let mut channels = self
+                        .session_channels
+                        .lock()
+                        .map_err(|_| AdmissionError::LockPoisoned)?;
+                    if !table.start_drain(&peer, existing_id) {
+                        return Err(AdmissionError::UnmanagedSession);
+                    }
+                    // Every new stream of the peer goes to the winner.
+                    if channels
+                        .get(&peer)
+                        .is_some_and(|sender| sender.same_channel(&current.request.sender))
+                    {
+                        channels.remove(&peer);
+                    }
+                    drop(channels);
+                    owner.draining = owner.current.take();
                 }
             }
         }
         let retired = owner.current.as_ref().map(|old| old.request.id);
-        if let Some(current) = owner.current.as_mut() {
+        if let Some(current) = owner
+            .current
+            .as_mut()
+            .filter(|_| matches!(place, Place::Active))
+        {
             current.retired = true;
             self.invalidate_request(&current.request, SessionInvalidation::Replaced)?;
             // Borrow the stored handle. Cancellation of this admission must not detach the old task.
@@ -1069,8 +1162,15 @@ impl Daemon {
             .session_channels
             .lock()
             .map_err(|_| AdmissionError::LockPoisoned)?;
-        if table.get(&peer).is_some() {
-            return Err(AdmissionError::UnmanagedSession);
+        match &place {
+            Place::Active if table.get(&peer).is_some() => {
+                return Err(AdmissionError::UnmanagedSession);
+            }
+            // The winner stays active, and the slot must still be free.
+            Place::Draining(winner) if table.draining(&peer).is_some() => {
+                return Ok(winner.clone());
+            }
+            _ => {}
         }
         let id = session.id();
         let established = session.established_at();
@@ -1140,21 +1240,35 @@ impl Daemon {
             #[cfg(any(test, feature = "test-util"))]
             task: Some(task.abort_handle()),
         };
-        owner.current = Some(OwnedSession {
+        let owned = OwnedSession {
             request: request.clone(),
             task,
             retired: false,
-        });
+        };
         // The trust lock stands here. A revocation therefore finds the
         // request of every Session that it captures.
         connection.set_request(request.clone());
-        table.insert(session);
-        channels.insert(peer.clone(), sender);
-        tracing::debug!(peer = %peer.short(), session_id = id.as_u64(),
-            retired_session_id = retired.map(SessionId::as_u64), "linked session ready");
+        let answer = match place {
+            Place::Active => {
+                owner.current = Some(owned);
+                table.insert(session);
+                channels.insert(peer.clone(), sender);
+                tracing::debug!(peer = %peer.short(), session_id = id.as_u64(),
+                    retired_session_id = retired.map(SessionId::as_u64), "linked session ready");
+                request
+            }
+            Place::Draining(winner) => {
+                owner.draining = Some(owned);
+                // The slot was free under this lock, so the insert holds.
+                let _ = table.insert_draining(session);
+                tracing::debug!(peer = %peer.short(), session_id = id.as_u64(),
+                    "linked session drains");
+                winner
+            }
+        };
         // The start gate prevents another worker from processing a frame before the ready record.
         let _ = activate.send(());
-        Ok(request)
+        Ok(answer)
     }
 
     /// Remove one linked peer and close every connection with it.
