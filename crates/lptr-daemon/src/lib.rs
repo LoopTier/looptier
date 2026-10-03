@@ -121,6 +121,16 @@ pub const OVERLAY_LISTEN_RETRY_MAX: Duration = Duration::from_secs(30);
 /// timeout.
 pub const DIAL_WALK_DEADLINE: Duration = Duration::from_secs(45);
 
+/// The time bound for the whole dial of a command that names a network.
+///
+/// Such a dial can end on the Session of another dial of the peer. That
+/// Session can close, and the command then dials once more. Both dials
+/// together stay inside one dial: the walk budget plus the handshake
+/// bound. The client reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the
+/// `lptr` crate) covers this bound, so the constant is public.
+pub const NAMED_DIAL_DEADLINE: Duration =
+    Duration::from_secs(DIAL_WALK_DEADLINE.as_secs() + lptr_secure::HANDSHAKE_TIMEOUT_SECS);
+
 /// Close the node of a Tailscale join that the service gave up.
 ///
 /// The join call of the embedded node blocks its thread and offers no

@@ -1321,6 +1321,10 @@ const NAMED_DIAL_ATTEMPTS: usize = 2;
 /// through [`keep_or_close`]. A Session that closed gives one more dial.
 /// When each dial ends on a closed Session, the answer is
 /// [`DialError::AdmissionBusy`]: another dial of the peer holds it.
+///
+/// All dials of one call share [`crate::NAMED_DIAL_DEADLINE`]. At the
+/// end of that bound the answer is [`DialError::AdmissionBusy`] after a
+/// closed Session. With no closed Session it is a failed connection.
 async fn dial_named<F, Fut>(
     daemon: &Daemon,
     wanted: &PathNetwork,
@@ -1330,13 +1334,26 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<SessionRequest, DialError>>,
 {
-    for _ in 0..NAMED_DIAL_ATTEMPTS {
-        let request = dial().await?;
-        if let Some(request) = keep_or_close(daemon, request, wanted)? {
-            return Ok(request);
+    let mut closed = false;
+    let dials = async {
+        for _ in 0..NAMED_DIAL_ATTEMPTS {
+            let request = dial().await?;
+            if let Some(request) = keep_or_close(daemon, request, wanted)? {
+                return Ok(request);
+            }
+            closed = true;
         }
+        Err(DialError::AdmissionBusy)
+    };
+    let answer = tokio::time::timeout(crate::NAMED_DIAL_DEADLINE, dials).await;
+    match answer {
+        Ok(answer) => answer,
+        Err(_) if closed => Err(DialError::AdmissionBusy),
+        Err(_) => Err(DialError::ConnectFailed(format!(
+            "the dial ran past {} seconds",
+            crate::NAMED_DIAL_DEADLINE.as_secs()
+        ))),
     }
-    Err(DialError::AdmissionBusy)
 }
 
 /// Apply a named network to a live Session.
@@ -3769,5 +3786,67 @@ mod tests {
             gate.args.get("detail").map(String::as_str),
             Some("another command of this Point dials the peer")
         );
+    }
+
+    /// Both dials of a named network share one deadline.
+    ///
+    /// The first dial ends on an unused Session over Local, which closes.
+    /// The second dial never ends. The call then ends at the shared
+    /// deadline with the busy admission. A first dial that never ends
+    /// gives a failed connection at the same deadline.
+    ///
+    /// Falsification: remove the deadline from `dial_named`. The second
+    /// dial then holds the call past the outer bound, and the test goes
+    /// RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_dials_of_a_named_network_share_one_deadline() {
+        let (daemon, _tmp) = test_daemon();
+        let key = lptr_identity::SpkiDer::from(vec![37u8; 91]);
+        let peer = DeviceId::from_spki(key.as_bytes());
+        let wanted = PathNetwork::Profile("et-x".to_string());
+        let outer = crate::NAMED_DIAL_DEADLINE * 3;
+
+        let session = lptr_secure::session::Session::new(
+            peer.clone(),
+            lptr_secure::SessionMode::Linked,
+            true,
+        );
+        let (idle, _idle_rx) = register_session(&daemon, session);
+        let mut first = Some(idle);
+        let started = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(
+            outer,
+            dial_named(&daemon, &wanted, || {
+                let request = first.take();
+                async move {
+                    match request {
+                        Some(request) => Ok(request),
+                        None => std::future::pending().await,
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("the two dials must end at the shared deadline");
+        assert!(
+            matches!(answer, Err(DialError::AdmissionBusy)),
+            "a closed Session before the deadline gives the busy admission: {answer:?}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            crate::NAMED_DIAL_DEADLINE,
+            "the call ends at the deadline"
+        );
+
+        let started = tokio::time::Instant::now();
+        let answer =
+            tokio::time::timeout(outer, dial_named(&daemon, &wanted, std::future::pending))
+                .await
+                .expect("one dial must end at the deadline");
+        assert!(
+            matches!(answer, Err(DialError::ConnectFailed(_))),
+            "a dial past the deadline is a failed connection: {answer:?}"
+        );
+        assert_eq!(started.elapsed(), crate::NAMED_DIAL_DEADLINE);
     }
 }

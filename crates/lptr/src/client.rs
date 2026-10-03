@@ -15,19 +15,21 @@ use tokio::time::Duration;
 /// service-side bound of a simple call. `point ping` holds the longest
 /// bound, because it dials and then measures:
 ///
-/// - the 45-second dial walk budget (`DIAL_WALK_DEADLINE` in
-///   `lptr-daemon`),
-/// - the 10-second handshake that follows the walk
-///   (`HANDSHAKE_TIMEOUT_SECS` in `lptr-secure`),
+/// - the 10-second wait at the dial gate of the Point
+///   (`PING_DIAL_GATE_WAIT` in `lptr-daemon`),
+/// - the 55-second dial: the dial walk budget plus the handshake that
+///   follows the walk (`NAMED_DIAL_DEADLINE` in `lptr-daemon`). A dial
+///   for a named network can dial twice, and both dials share this
+///   bound,
 /// - 4 probes (`PING_PROBE_COUNT`) with a 5-second reply timeout each
 ///   (`PING_PROBE_TIMEOUT_SECS` in `lptr-daemon`), which is 20 seconds,
 /// - the 3 intervals between the 4 probes, 1000 ms each
 ///   (`PING_INTERVAL_MS`), which is 3 seconds.
 ///
-/// That is 78 seconds. The other simple calls stay below it:
-/// `point paths` dials, handshakes, and sends one latency probe, which
-/// is 60 seconds; `network add` runs alone under the 25-second join
-/// deadline (`NETWORK_JOIN_DEADLINE`). The remainder is the margin.
+/// That is 88 seconds. The other simple calls stay below it:
+/// `point paths` waits at the gate, dials, and sends one latency probe,
+/// which is 70 seconds; `network add` runs alone under the 25-second
+/// join deadline (`NETWORK_JOIN_DEADLINE`). The remainder is the margin.
 pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 
 /// Read deadline for the first message of the link stream, in
@@ -893,16 +895,18 @@ mod tests {
     /// service-side wait of a simple command.
     ///
     /// `point ping` holds the longest path. It waits at the dial gate of
-    /// the Point and runs the dial walk. Then it runs the handshake on the
-    /// connected stream and the ping probes.
+    /// the Point. Then it dials: the dial walk and the handshake on the
+    /// connected stream. A dial for a named network can dial twice, and
+    /// one bound covers both dials. Then the ping probes run.
     /// Each probe carries its own reply timeout, and the handler waits
-    /// one interval between two probes. All five bounds add up.
+    /// one interval between two probes. All four bounds add up.
     /// `point paths` runs the same dial path with one probe, so the ping
     /// path covers it. A network join runs alone under its own deadline.
     ///
     /// Falsification: set `CLIENT_REPLY_TIMEOUT_SECS` to 20 -> RED.
     /// Raise `lptr_daemon::PING_PROBE_TIMEOUT_SECS` to 9, so the ping
-    /// path sums to 104 -> RED.
+    /// path sums to 104 -> RED. Raise `lptr_daemon::NAMED_DIAL_DEADLINE`
+    /// to 110 s, the time of two dials -> RED.
     #[test]
     fn reply_deadline_stays_above_the_service_bounds() {
         let join = lptr_daemon::NETWORK_JOIN_DEADLINE.as_secs();
@@ -915,16 +919,18 @@ mod tests {
             u64::from(lptr_secure::PING_PROBE_COUNT) * lptr_daemon::PING_PROBE_TIMEOUT_SECS;
         let intervals =
             u64::from(lptr_secure::PING_PROBE_COUNT - 1) * lptr_secure::PING_INTERVAL_MS / 1000;
-        let ping = lptr_daemon::PING_DIAL_GATE_WAIT.as_secs()
-            + lptr_daemon::DIAL_WALK_DEADLINE.as_secs()
-            + lptr_secure::HANDSHAKE_TIMEOUT_SECS
-            + probes
-            + intervals;
+        // The dial bound covers the walk and the handshake of each dial.
+        let dial = lptr_daemon::NAMED_DIAL_DEADLINE.as_secs();
+        assert!(
+            dial >= lptr_daemon::DIAL_WALK_DEADLINE.as_secs() + lptr_secure::HANDSHAKE_TIMEOUT_SECS,
+            "the dial bound ({dial} s) must cover one walk and one handshake"
+        );
+        let ping = lptr_daemon::PING_DIAL_GATE_WAIT.as_secs() + dial + probes + intervals;
         assert!(
             CLIENT_REPLY_TIMEOUT_SECS > ping,
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
-             the complete ping path: the gate wait, the dial walk budget, \
-             the handshake, the probe timeouts, and the probe intervals ({ping} s)"
+             the complete ping path: the gate wait, the dial bound, \
+             the probe timeouts, and the probe intervals ({ping} s)"
         );
     }
 }
