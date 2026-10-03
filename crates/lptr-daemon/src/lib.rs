@@ -1869,10 +1869,12 @@ impl Daemon {
 
     /// Return the dial gate of one peer.
     ///
-    /// The caller holds the gate while it opens a Session of that peer.
-    /// A second caller then finds the Session of the first. A poisoned
-    /// map gives a gate of its own, which is the answer of a Service
-    /// without the map.
+    /// A command of this Point holds the gate while it opens a Session of
+    /// that peer. A command with a stream keeps the hold until the
+    /// Session holds that stream. A reverse grant keeps it until the
+    /// answer of the peer. A second caller then finds the Session and
+    /// its streams. A poisoned map gives a gate of its own, which is the
+    /// answer of a Service without the map.
     pub fn dial_gate(&self, peer: &DeviceId) -> Arc<tokio::sync::Mutex<()>> {
         let Ok(mut gates) = self.dial_gates.lock() else {
             return Arc::new(tokio::sync::Mutex::new(()));
@@ -5205,11 +5207,6 @@ pub enum DialError {
     /// for a named network gives it when each of its dials ended on a
     /// Session that closed.
     AdmissionBusy,
-    /// Another command of this Point held the dial gate of the peer.
-    ///
-    /// The command waited at the gate past its bound. No Session served
-    /// it without a dial, so it stopped. It never dials beside the gate.
-    GateBusy,
     /// The peer is not in the trust store.
     NoLink,
     /// No address is available for the peer.
@@ -5254,7 +5251,6 @@ impl std::fmt::Display for DialError {
             Self::AdmissionBusy => {
                 write!(f, "{}", session_lifecycle::AdmissionError::NoAdmissionPlace)
             }
-            Self::GateBusy => write!(f, "another command of this Point dials the peer"),
             Self::NoLink => write!(f, "the peer is not linked"),
             Self::NoAddress => write!(f, "no address available for the peer"),
             Self::ConnectFailed(d) => write!(f, "connect failed: {d}"),
@@ -5316,6 +5312,10 @@ pub enum ReverseGrantError {
 ///
 /// The answer of the peer reaches the caller as
 /// [`GrantStreamAnswer`]. Only [`GrantStreamAnswer::Written`] writes.
+///
+/// Another command of this Point can hold the dial gate past the bound
+/// of the wait. With no Session to take, the error is then
+/// [`DialError::ConnectFailed`] with the detail of the gate.
 pub async fn grant_add_over_session(
     daemon: &Arc<Daemon>,
     peer: &DeviceId,
@@ -5324,7 +5324,7 @@ pub async fn grant_add_over_session(
     // The grant stream has no local open reply, so only that answer
     // proves the stream. A command that waits at the gate then reads it.
     let (opened, _hold) = router::gated_session(daemon, peer, None, PING_DIAL_GATE_WAIT).await;
-    let request = opened.map_err(ReverseGrantError::Dial)?;
+    let request = opened.map_err(|error| ReverseGrantError::Dial(error.into_dial_error()))?;
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     if request
@@ -5371,6 +5371,9 @@ pub async fn grant_add_over_session(
 /// Dial a peer and return the original low-level command sender.
 ///
 /// Use [`dial_session_by_id`] to retain terminal error mapping after the network task finishes.
+///
+/// The call takes no dial gate. A command of the Service dials through
+/// `router::gated_session`, which takes the gate of the Point first.
 pub async fn dial_peer_by_id(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
@@ -5386,6 +5389,9 @@ pub async fn dial_peer_by_id(
 /// discovery cache and the hint store, opens a connection, runs the TLS
 /// handshake with the target policy, inserts the session into the table, and
 /// spawns the shared session task.
+///
+/// The call takes no dial gate. A command of the Service dials through
+/// `router::gated_session`, which takes the gate of the Point first.
 pub async fn dial_session_by_id(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
@@ -5457,6 +5463,11 @@ impl Daemon {
 /// With a network, the walk tries the candidates of that network only.
 /// No candidate, a failure of each, or the end of the walk budget gives
 /// [`DialError::NoPathOnNetwork`]. No other network takes over.
+///
+/// The call takes no dial gate. A command of the Service dials through
+/// `router::gated_session`, which takes the gate of the Point first.
+/// Two dials of one Point without the gate meet in admission, and the
+/// later one retires the Session of the earlier one.
 pub async fn dial_session_on(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,

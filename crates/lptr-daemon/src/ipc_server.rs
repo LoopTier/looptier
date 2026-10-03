@@ -773,6 +773,19 @@ async fn open_terminal_stream(
     point: &str,
     network: Option<&str>,
 ) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
+    open_terminal_stream_after(daemon, point, network, EXEC_DIAL_WAIT).await
+}
+
+/// Open one terminal stream, with a bound for the first gate wait.
+///
+/// [`open_terminal_stream`] passes [`EXEC_DIAL_WAIT`]. A wait that runs
+/// out goes to [`settle_session`], which waits at the gate again.
+async fn open_terminal_stream_after(
+    daemon: &Arc<Daemon>,
+    point: &str,
+    network: Option<&str>,
+    gate_wait: tokio::time::Duration,
+) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
     let peer = match router::resolve_controlled_point(daemon, point) {
         Ok(peer) => peer,
         Err(error) => return Err(ServerMsg::err(error)),
@@ -786,10 +799,10 @@ async fn open_terminal_stream(
     // Session of the first. The hold lasts until the Session holds the
     // stream of this command.
     let (opened, mut hold) =
-        router::gated_session(daemon, &peer, network.as_ref(), EXEC_DIAL_WAIT).await;
+        router::gated_session(daemon, &peer, network.as_ref(), gate_wait).await;
     let session = match settle_session(daemon, &peer, opened, network.as_ref(), &mut hold).await {
         Ok(session) => session,
-        Err(error) => return Err(router::dial_error_to_msg(error)),
+        Err(error) => return Err(router::dial_error_to_msg(error.into_dial_error())),
     };
 
     // One stream of that Session carries the command. The gate of the
@@ -1432,26 +1445,42 @@ pub(crate) fn terminal_error(code: &str) -> IpcError {
 
 /// Settle the Session of a terminal command after the gate.
 ///
-/// A busy admission means that another dial of the peer runs. A gate
-/// wait past its bound means that another command of this Point dials.
-/// The Session of that dial then carries this command. That Session can
-/// run over another network, so the wait comes first. The named network
-/// then applies to the Session that the command uses.
+/// The call returns a Session only with a hold of the dial gate in
+/// `hold`. The command then opens its stream under that hold. Another
+/// command reads that stream before it closes an unused Session.
 ///
-/// A close and a redial run under the dial gate. `hold` is the hold of
-/// the caller. With a hold, the redial runs under it, because the gate
-/// is not re-entrant. With no hold, the call takes the gate first and
-/// keeps the hold in `hold`.
+/// `hold` is the hold of the caller. With no hold, the first gate wait
+/// ran out. The call then waits at the gate once more, and it takes or
+/// dials the Session under the new hold. The answer of the first wait
+/// does not count, because it came with no hold. A second wait that
+/// runs out gives [`router::GatedError::GateBusy`].
+///
+/// A busy admission means that another dial of the peer runs. The
+/// Session of that dial then carries this command. That Session can run
+/// over another network, so the wait comes first. The named network
+/// then applies to the Session that the command uses. A close and a
+/// redial run under the hold, because the gate is not re-entrant.
 async fn settle_session(
     daemon: &Arc<Daemon>,
     peer: &lptr_identity::DeviceId,
-    opened: Result<crate::session_lifecycle::SessionRequest, crate::DialError>,
+    opened: Result<crate::session_lifecycle::SessionRequest, router::GatedError>,
     network: Option<&crate::PathNetwork>,
     hold: &mut Option<router::GateHold>,
-) -> Result<crate::session_lifecycle::SessionRequest, crate::DialError> {
+) -> Result<crate::session_lifecycle::SessionRequest, router::GatedError> {
+    let opened = if hold.is_some() {
+        opened
+    } else {
+        let taken = router::take_dial_gate(daemon, peer, EXEC_DIAL_WAIT).await;
+        *hold = Some(taken.ok_or(router::GatedError::GateBusy)?);
+        router::get_or_dial(daemon, peer, network)
+            .await
+            .map_err(router::GatedError::Dial)
+    };
     let session = match opened {
-        Err(busy @ (crate::DialError::AdmissionBusy | crate::DialError::GateBusy)) => {
-            wait_for_session(daemon, peer).await.ok_or(busy)?
+        Err(router::GatedError::Dial(crate::DialError::AdmissionBusy)) => {
+            wait_for_session(daemon, peer)
+                .await
+                .ok_or(crate::DialError::AdmissionBusy)?
         }
         opened => opened?,
     };
@@ -1462,14 +1491,8 @@ async fn settle_session(
         return Ok(session);
     }
     // The Session runs over another network with no stream, or it
-    // closed. Another command can still open a stream on it, so the
-    // close and the redial take the gate. The dial under the gate reads
-    // the Session again.
-    if hold.is_none() {
-        let taken = router::take_dial_gate(daemon, peer, EXEC_DIAL_WAIT).await;
-        *hold = Some(taken.ok_or(crate::DialError::GateBusy)?);
-    }
-    router::get_or_dial(daemon, peer, Some(wanted)).await
+    // closed. The dial under the hold reads the Session again.
+    Ok(router::get_or_dial(daemon, peer, Some(wanted)).await?)
 }
 
 /// Wait for the Session that another command of this Point opens.
@@ -4734,15 +4757,19 @@ mod tests {
             })
             .expect("the record must go in");
         let overlay = crate::PathNetwork::Profile("et-x".to_string());
-        let busy = || Err(crate::DialError::AdmissionBusy);
+        let busy = || Err(router::GatedError::Dial(crate::DialError::AdmissionBusy));
+        // The busy answer comes from a dial under the gate, so the
+        // command holds the gate.
+        let mut hold = router::take_dial_gate(&daemon, &peer, EXEC_DIAL_WAIT).await;
+        assert!(hold.is_some(), "the free gate must open");
 
         let _held = local_session(&daemon, &peer, 1);
-        let taken = settle_session(&daemon, &peer, busy(), None, &mut None).await;
+        let taken = settle_session(&daemon, &peer, busy(), None, &mut hold).await;
         assert!(taken.is_ok(), "with no network the wait gives the Session");
 
-        let refused = settle_session(&daemon, &peer, busy(), Some(&overlay), &mut None).await;
+        let refused = settle_session(&daemon, &peer, busy(), Some(&overlay), &mut hold).await;
         match refused {
-            Err(crate::DialError::SessionOnOtherNetwork { network }) => {
+            Err(router::GatedError::Dial(crate::DialError::SessionOnOtherNetwork { network })) => {
                 assert_eq!(network, "local", "the error must name the live network");
             }
             other => panic!("a Session with a stream must stop the command: {other:?}"),
@@ -4763,9 +4790,11 @@ mod tests {
             .expect("the table lock must hold")
             .remove(&peer);
         let _idle = local_session(&daemon, &peer, 0);
-        let replaced = settle_session(&daemon, &peer, busy(), Some(&overlay), &mut None).await;
+        let replaced = settle_session(&daemon, &peer, busy(), Some(&overlay), &mut hold).await;
         match replaced {
-            Err(crate::DialError::NoPathOnNetwork { network, .. }) => {
+            Err(router::GatedError::Dial(crate::DialError::NoPathOnNetwork {
+                network, ..
+            })) => {
                 assert_eq!(network, "et-x", "the error must name the overlay");
             }
             other => panic!("the overlay has no path: {other:?}"),
@@ -4820,13 +4849,14 @@ mod tests {
             .is_some()
     }
 
-    /// The redial of a busy wait waits at the dial gate.
+    /// A command with no hold redials only behind the dial gate.
     ///
-    /// The wait gives an unused Local Session, and the command names an
-    /// overlay. Another command holds the gate, so the command waits.
-    /// The unused Session stays open meanwhile, because the holder of
-    /// the gate can open a stream on it. After the gate opens the
-    /// Session closes, and the redial finds no overlay path.
+    /// The first gate wait of the command ran out. An unused Local
+    /// Session exists, and the command names an overlay. Another command
+    /// holds the gate, so the command waits. The unused Session stays
+    /// open meanwhile, because the holder of the gate can open a stream
+    /// on it. After the gate opens the Session closes, and the redial
+    /// finds no overlay path.
     ///
     /// Falsification: let `settle_session` redial with no gate. The
     /// redial then ends while the gate is held, and the test goes RED.
@@ -4842,7 +4872,7 @@ mod tests {
             let peer = peer.clone();
             tokio::spawn(async move {
                 let overlay = crate::PathNetwork::Profile("et-x".to_string());
-                let busy = Err(crate::DialError::AdmissionBusy);
+                let busy = Err(router::GatedError::GateBusy);
                 settle_session(&daemon, &peer, busy, Some(&overlay), &mut None).await
             })
         };
@@ -4862,7 +4892,9 @@ mod tests {
             .expect("the redial must end after the gate opens")
             .expect("the task must not fail");
         match answer {
-            Err(crate::DialError::NoPathOnNetwork { network, .. }) => {
+            Err(router::GatedError::Dial(crate::DialError::NoPathOnNetwork {
+                network, ..
+            })) => {
                 assert_eq!(network, "et-x", "the error must name the overlay");
             }
             other => panic!("the overlay has no path: {other:?}"),
@@ -4873,12 +4905,12 @@ mod tests {
         );
     }
 
-    /// A redial never runs after its gate wait ran out.
+    /// A redial never runs after its second gate wait ran out.
     ///
-    /// The wait gives an unused Local Session, and the command names an
-    /// overlay. Another command holds the gate for longer than the bound.
-    /// The command then stops with the gate error. It closes nothing and
-    /// dials nothing.
+    /// The first gate wait of the command ran out. An unused Local
+    /// Session exists, and the command names an overlay. Another command
+    /// holds the gate for longer than the second bound. The command then
+    /// stops with the gate error. It closes nothing and dials nothing.
     ///
     /// Falsification: let `settle_session` dial when the gate wait runs
     /// out. The dial closes the Session and finds no overlay path, and
@@ -4893,10 +4925,10 @@ mod tests {
         let started = tokio::time::Instant::now();
         let overlay = crate::PathNetwork::Profile("et-x".to_string());
         let mut hold = None;
-        let busy = Err(crate::DialError::AdmissionBusy);
+        let busy = Err(router::GatedError::GateBusy);
         let answer = settle_session(&daemon, &peer, busy, Some(&overlay), &mut hold).await;
         match answer {
-            Err(crate::DialError::GateBusy) => {}
+            Err(router::GatedError::GateBusy) => {}
             other => panic!("the command must stop at the gate: {other:?}"),
         }
         assert!(
@@ -4927,7 +4959,7 @@ mod tests {
         assert!(hold.is_some(), "the free gate must open");
 
         let overlay = crate::PathNetwork::Profile("et-x".to_string());
-        let busy = Err(crate::DialError::AdmissionBusy);
+        let busy = Err(router::GatedError::Dial(crate::DialError::AdmissionBusy));
         let answer = tokio::time::timeout(
             tokio::time::Duration::from_secs(5),
             settle_session(&daemon, &peer, busy, Some(&overlay), &mut hold),
@@ -4935,7 +4967,9 @@ mod tests {
         .await
         .expect("the redial must not wait for the gate of its caller");
         match answer {
-            Err(crate::DialError::NoPathOnNetwork { network, .. }) => {
+            Err(router::GatedError::Dial(crate::DialError::NoPathOnNetwork {
+                network, ..
+            })) => {
                 assert_eq!(network, "et-x", "the error must name the overlay");
             }
             other => panic!("the overlay has no path: {other:?}"),
@@ -4996,18 +5030,53 @@ mod tests {
     /// The Target holds a grant of the Controller. It accepts linked
     /// dials over Local and answers terminal streams. The Controller
     /// also knows the overlay `et-x`, whose dial fails at once.
+    ///
+    /// The accept loop of the Target reports each connection on
+    /// `arrived`. It then takes one permit of `admits` before the
+    /// handshake. A test with no permit holds each dial in its handshake.
+    ///
+    /// With `target_runtime`, the tasks of the Target run on a runtime
+    /// of their own. A Target task that blocks a thread then stops no
+    /// timer of the test.
     struct TerminalEnds {
         controller: Arc<Daemon>,
         target: lptr_identity::DeviceId,
+        target_service: Arc<Daemon>,
         stack: Arc<FailStack>,
+        arrived: tokio::sync::mpsc::UnboundedReceiver<()>,
+        admits: Arc<Semaphore>,
         accept: tokio::task::JoinHandle<()>,
-        _target: Arc<Daemon>,
+        target_runtime: Option<tokio::runtime::Runtime>,
         _dirs: (tempfile::TempDir, tempfile::TempDir),
     }
 
     impl TerminalEnds {
+        /// Start both Services. The Target admits every dial.
+        fn start() -> Self {
+            Self::start_with(Semaphore::MAX_PERMITS, None)
+        }
+
+        /// Start both Services. The Target holds every dial until the
+        /// test adds a permit to `admits`.
+        fn start_held() -> Self {
+            Self::start_with(0, None)
+        }
+
+        /// Start both Services. The Target runs on a runtime of its own.
+        fn start_on_own_runtime() -> Self {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("the runtime of the Target must build");
+            Self::start_with(Semaphore::MAX_PERMITS, Some(runtime))
+        }
+
         /// Start both Services and the accept loop of the Target.
-        async fn start() -> Self {
+        ///
+        /// The accept loop runs on `target_runtime`, or on the runtime
+        /// of the test.
+        fn start_with(permits: usize, target_runtime: Option<tokio::runtime::Runtime>) -> Self {
             let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
             let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
             let controller = Arc::new(
@@ -5053,9 +5122,11 @@ mod tests {
 
             // The Target admits each linked dial as the listener of
             // the Service does.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("the listener must bind");
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("the listener must bind");
+            listener
+                .set_nonblocking(true)
+                .expect("the listener must not block");
             let port = listener.local_addr().expect("the listener port").port();
             let configs = Arc::new(
                 lptr_secure::ServerConfigs::new(
@@ -5067,10 +5138,21 @@ mod tests {
                 )
                 .expect("the listener configurations must build"),
             );
+            let (arrived_tx, arrived) = tokio::sync::mpsc::unbounded_channel();
+            let admits = Arc::new(Semaphore::new(permits));
             let accept = {
                 let target = Arc::clone(&target);
-                tokio::spawn(async move {
+                let admits = Arc::clone(&admits);
+                let accept_loop = async move {
+                    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                        return;
+                    };
                     while let Ok((stream, _)) = listener.accept().await {
+                        let _ = arrived_tx.send(());
+                        let Ok(permit) = admits.acquire().await else {
+                            return;
+                        };
+                        permit.forget();
                         let target = Arc::clone(&target);
                         let configs = Arc::clone(&configs);
                         tokio::spawn(async move {
@@ -5087,7 +5169,11 @@ mod tests {
                             let _ = target.admit_session(stream, outcome, session).await;
                         });
                     }
-                })
+                };
+                match &target_runtime {
+                    Some(runtime) => runtime.spawn(accept_loop),
+                    None => tokio::spawn(accept_loop),
+                }
             };
             controller
                 .discovery_cache()
@@ -5126,9 +5212,12 @@ mod tests {
             Self {
                 controller,
                 target: target_id,
+                target_service: target,
                 stack,
+                arrived,
+                admits,
                 accept,
-                _target: target,
+                target_runtime,
                 _dirs: (controller_dir, target_dir),
             }
         }
@@ -5137,38 +5226,43 @@ mod tests {
     impl Drop for TerminalEnds {
         fn drop(&mut self) {
             self.accept.abort();
+            // A runtime that drops inside the test runtime would wait for
+            // its tasks there. This form ends it without that wait.
+            if let Some(runtime) = self.target_runtime.take() {
+                runtime.shutdown_background();
+            }
         }
     }
 
     /// Run one terminal command with a named ping queued at its gate.
     ///
-    /// The terminal command takes the free gate and dials Local. A ping
-    /// that names the overlay then waits at the gate. The answer is the
-    /// failed observation of the round, or nothing.
+    /// The terminal command takes the free gate and dials Local. The
+    /// Target holds that dial in its handshake. A ping that names the
+    /// overlay then waits at the gate, and only then the handshake
+    /// goes on. The answer is the failed observation of the round, or
+    /// nothing.
     async fn queued_ping_round() -> Option<String> {
-        let ends = TerminalEnds::start().await;
+        let mut ends = TerminalEnds::start_held();
         let point = ends.target.full();
         let terminal = {
             let daemon = Arc::clone(&ends.controller);
             let point = point.clone();
             tokio::spawn(async move { open_terminal_stream(&daemon, &point, None).await })
         };
-        // The ping starts when the terminal command holds the gate. A
-        // terminal command that ends with no hold never took the gate.
-        let gate = ends.controller.dial_gate(&ends.target);
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-        let mut held = false;
-        while !terminal.is_finished() && tokio::time::Instant::now() < deadline {
-            if gate.try_lock().is_err() {
-                held = true;
-                break;
-            }
-            tokio::task::yield_now().await;
+        let bound = tokio::time::Duration::from_secs(20);
+        let reached = tokio::time::timeout(bound, ends.arrived.recv()).await;
+        if !matches!(reached, Ok(Some(()))) {
+            return Some("the terminal command must dial the Target".to_string());
         }
-        drop(gate);
-        if !held {
+        // The dial waits in its handshake now, so a terminal command
+        // that took the gate still holds it.
+        let gate = ends.controller.dial_gate(&ends.target);
+        if gate.try_lock().is_ok() {
             return Some("the terminal command must dial behind the gate".to_string());
         }
+        // The ping takes a reference to the gate in the same step that
+        // puts it in the queue of the gate.
+        let others = Arc::strong_count(&gate);
         let ping = {
             let daemon = Arc::clone(&ends.controller);
             let params = encode_body(&PointParams {
@@ -5178,8 +5272,16 @@ mod tests {
             .expect("the params must encode");
             tokio::spawn(async move { router::route(&daemon, CMD_PING, &params).await })
         };
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while Arc::strong_count(&gate) <= others {
+            if tokio::time::Instant::now() >= deadline {
+                return Some("the ping must wait at the gate".to_string());
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+        }
+        drop(gate);
+        ends.admits.add_permits(1);
 
-        let bound = tokio::time::Duration::from_secs(20);
         let opened = tokio::time::timeout(bound, terminal)
             .await
             .expect("the terminal command must end")
@@ -5222,11 +5324,14 @@ mod tests {
     /// then reads that stream and fails with `session_on_other_network`.
     /// The Session stays open with its stream, and the overlay gets no
     /// dial. Both commands run through their production entries, on
-    /// four worker threads, for 50 rounds.
+    /// four worker threads, for 50 rounds. The Target holds the dial of
+    /// the terminal command until the ping waits at the gate, so each
+    /// round meets the queued order.
     ///
     /// Falsification: let `open_terminal_stream` drop the hold before it
-    /// sends the open of its stream. A review measured a lost stream in
-    /// 12 % of such rounds, so 50 rounds go RED.
+    /// sends the open of its stream. Most rounds then lose the stream,
+    /// and the test goes RED. Let the terminal command or the ping skip
+    /// the gate. Each round then fails its gate check.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_queued_ping_keeps_the_stream_of_a_terminal_command() {
         let mut failures = Vec::new();
@@ -5236,5 +5341,282 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "lost rounds: {failures:#?}");
+    }
+
+    /// The live Session of a peer and its open streams.
+    fn live_streams(
+        ends: &TerminalEnds,
+    ) -> Option<(crate::session_lifecycle::SessionRequest, usize)> {
+        let session = ends.controller.session_request(&ends.target).ok()??;
+        let live = ends.controller.session_path(&session).ok()??;
+        Some((session, live.open_streams))
+    }
+
+    /// Wait until the Session of the peer holds one open stream.
+    async fn wait_for_one_stream(ends: &TerminalEnds) -> bool {
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            if live_streams(ends).map(|(_, streams)| streams) == Some(1) {
+                return true;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    /// A terminal command whose gate wait ran out opens its stream under
+    /// the gate.
+    ///
+    /// An unused Local Session exists, and another command holds the
+    /// gate past the first wait of a terminal command. The terminal
+    /// command then waits at the gate again. It opens no stream while
+    /// the gate is held. A third command, a ping that names the overlay,
+    /// queues at the gate after it. When the gate opens, the terminal
+    /// command opens its stream under its hold. The ping then reads that
+    /// stream and fails with `session_on_other_network`. The Session
+    /// stays open with the stream, and the overlay gets no dial.
+    ///
+    /// Falsification: let `settle_session` return the Session of the
+    /// timed-out wait with no hold. The terminal command then opens its
+    /// stream while the gate is held, and the first check goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_terminal_command_opens_its_stream_under_the_gate_after_a_timeout() {
+        let ends = TerminalEnds::start();
+        let point = ends.target.full();
+        let idle = crate::dial_session_on(&ends.controller, &ends.target, None)
+            .await
+            .expect("the Local dial must work");
+        let gate = ends.controller.dial_gate(&ends.target);
+        let hold = Arc::clone(&gate).lock_owned().await;
+
+        let first_wait = tokio::time::Duration::from_millis(300);
+        let terminal = {
+            let daemon = Arc::clone(&ends.controller);
+            let point = point.clone();
+            tokio::spawn(async move {
+                open_terminal_stream_after(&daemon, &point, None, first_wait).await
+            })
+        };
+        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        assert_eq!(
+            live_streams(&ends).map(|(session, streams)| (session.id(), streams)),
+            Some((idle.id(), 0)),
+            "the terminal command must open no stream while another command holds the gate"
+        );
+        assert!(
+            !terminal.is_finished(),
+            "the terminal command waits at the gate again"
+        );
+
+        let ping = {
+            let daemon = Arc::clone(&ends.controller);
+            let params = encode_body(&PointParams {
+                point,
+                network: Some("et-x".to_string()),
+            })
+            .expect("the params must encode");
+            tokio::spawn(async move { router::route(&daemon, CMD_PING, &params).await })
+        };
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        drop(hold);
+
+        let bound = tokio::time::Duration::from_secs(20);
+        let opened = tokio::time::timeout(bound, terminal)
+            .await
+            .expect("the terminal command must end")
+            .expect("the terminal task must not fail");
+        let pinged = tokio::time::timeout(bound, ping)
+            .await
+            .expect("the ping must end")
+            .expect("the ping task must not fail");
+        let Ok((handle, _)) = opened else {
+            panic!("the terminal stream must open: {opened:?}");
+        };
+        assert_eq!(
+            final_code(&pinged).as_deref(),
+            Some(ERR_SESSION_ON_OTHER_NETWORK),
+            "the ping must stop at the stream of the terminal command: {pinged:?}"
+        );
+        assert_eq!(
+            live_streams(&ends).map(|(session, streams)| (session.id(), streams)),
+            Some((idle.id(), 1)),
+            "the Session must stay open with the stream of the terminal command"
+        );
+        assert!(!idle.is_closed(), "the Session must stay open");
+        assert_eq!(
+            ends.stack.dials.load(Ordering::SeqCst),
+            0,
+            "the overlay gets no dial"
+        );
+        drop(handle);
+    }
+
+    /// The reverse grant dials behind the dial gate of the Point.
+    ///
+    /// Another command holds the gate. The reverse grant then makes no
+    /// connection to the Target. After the gate opens, it dials, and the
+    /// Target writes its marker. This Point then holds the grant.
+    ///
+    /// Falsification: let `grant_add_over_session` dial with no gate.
+    /// The connection then reaches the Target while the gate is held,
+    /// and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reverse_grant_dials_behind_the_dial_gate() {
+        let mut ends = TerminalEnds::start();
+        let gate = ends.controller.dial_gate(&ends.target);
+        let hold = gate.lock().await;
+        let grant = {
+            let daemon = Arc::clone(&ends.controller);
+            let peer = ends.target.clone();
+            tokio::spawn(async move { crate::grant_add_over_session(&daemon, &peer).await })
+        };
+        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+        assert!(
+            ends.arrived.try_recv().is_err(),
+            "the reverse grant must not dial while another command holds the gate"
+        );
+        assert!(!grant.is_finished(), "the reverse grant waits at the gate");
+        drop(hold);
+
+        let answer = tokio::time::timeout(tokio::time::Duration::from_secs(20), grant)
+            .await
+            .expect("the reverse grant must end")
+            .expect("the grant task must not fail");
+        assert!(
+            matches!(answer, Ok(crate::GrantStreamAnswer::Written)),
+            "the Target must write its marker: {answer:?}"
+        );
+        assert!(
+            ends.arrived.try_recv().is_ok(),
+            "the reverse grant dials after the gate opens"
+        );
+        let granted = ends
+            .controller
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .grant_for(&ends.target)
+            .is_some();
+        assert!(granted, "this Point holds the grant of the Target");
+    }
+
+    /// The terminal command opens the gate before the answer of the
+    /// Target.
+    ///
+    /// The Target holds its gate answer: a plain thread holds the
+    /// provider registry that the answer reads. The Target runs on a
+    /// runtime of its own, because its task then blocks a thread. The
+    /// terminal command
+    /// then has its stream and waits for the answer. Another command
+    /// takes the gate in that time. After the answer, the terminal
+    /// command ends with its stream.
+    ///
+    /// Falsification: let `open_terminal_stream` keep the hold to its
+    /// end. The gate then stays held until the answer, and the take of
+    /// the gate goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_gate_opens_before_the_answer_of_the_target() {
+        let ends = TerminalEnds::start_on_own_runtime();
+        let providers = Arc::clone(ends.target_service.providers());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let registry = providers.lock();
+            let _ = locked_tx.send(());
+            // The test sends the release, or it drops the sender.
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+            drop(registry);
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the thread must hold the registry");
+
+        let terminal = {
+            let daemon = Arc::clone(&ends.controller);
+            let point = ends.target.full();
+            tokio::spawn(async move { open_terminal_stream(&daemon, &point, None).await })
+        };
+        assert!(
+            wait_for_one_stream(&ends).await,
+            "the terminal command must open its stream: {:?} {}",
+            live_streams(&ends).map(|(_, streams)| streams),
+            terminal.is_finished()
+        );
+        let taken = router::take_dial_gate(
+            &ends.controller,
+            &ends.target,
+            tokio::time::Duration::from_secs(3),
+        )
+        .await;
+        assert!(
+            taken.is_some(),
+            "the gate must open before the answer of the Target"
+        );
+        assert!(
+            !terminal.is_finished(),
+            "the terminal command waits for the answer of the Target"
+        );
+        drop(taken);
+        let _ = release_tx.send(());
+        holder.join().expect("the holder thread must end");
+
+        let opened = tokio::time::timeout(tokio::time::Duration::from_secs(20), terminal)
+            .await
+            .expect("the terminal command must end")
+            .expect("the terminal task must not fail");
+        assert!(
+            opened.is_ok(),
+            "the Target admits the stream after its answer: {opened:?}"
+        );
+    }
+
+    /// A ping opens the gate before its probes.
+    ///
+    /// A ping dials the Target and probes it four times, one second
+    /// apart. A path list starts when the Session exists. It waits at
+    /// most for the dial of the ping, so it ends while the ping still
+    /// probes.
+    ///
+    /// Falsification: let `handle_ping` keep the hold through its
+    /// probes. The path list then waits for the end of the ping, and the
+    /// test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_path_list_ends_during_the_probes_of_a_ping() {
+        let ends = TerminalEnds::start();
+        let params = encode_body(&PointParams {
+            point: ends.target.full(),
+            network: None,
+        })
+        .expect("the params must encode");
+        let ping = {
+            let daemon = Arc::clone(&ends.controller);
+            let params = params.clone();
+            tokio::spawn(async move { router::route(&daemon, CMD_PING, &params).await })
+        };
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(20);
+        while live_streams(&ends).is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the ping must open a Session"
+            );
+            tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+        }
+
+        let listed = tokio::time::timeout(
+            tokio::time::Duration::from_secs(20),
+            router::route(&ends.controller, CMD_PATHS, &params),
+        )
+        .await
+        .expect("the path list must end");
+        assert!(
+            !ping.is_finished(),
+            "the path list must end while the ping probes"
+        );
+        assert_eq!(final_code(&listed), None, "the path list must succeed");
+        let pinged = tokio::time::timeout(tokio::time::Duration::from_secs(30), ping)
+            .await
+            .expect("the ping must end")
+            .expect("the ping task must not fail");
+        assert_eq!(final_code(&pinged), None, "the ping must succeed");
     }
 }
