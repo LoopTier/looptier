@@ -893,8 +893,8 @@ mod tests {
     /// service-side wait of a simple command.
     ///
     /// `point ping` holds the longest path. It waits at the dial gate of
-    /// the Point, runs the dial walk, then the handshake on the connected
-    /// stream, then the ping probes.
+    /// the Point and runs the dial walk. Then it runs the handshake on the
+    /// connected stream and the ping probes.
     /// Each probe carries its own reply timeout, and the handler waits
     /// one interval between two probes. All five bounds add up.
     /// `point paths` runs the same dial path with one probe, so the ping

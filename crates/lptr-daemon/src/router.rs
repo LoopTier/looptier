@@ -1231,8 +1231,8 @@ pub(crate) async fn get_or_dial(
 /// A terminal command of the Point dials behind the same gate. The ping
 /// therefore finds the Session of that dial before it dials itself. The
 /// named network then applies before any connection. Two connections of
-/// one Point would meet in admission, and the later one retires the
-/// earlier Session at both ends, open streams and all.
+/// one Point would meet in admission. The later one then retires the
+/// earlier Session at both ends, with its open streams.
 ///
 /// A ping that does not get the gate within [`crate::PING_DIAL_GATE_WAIT`]
 /// fails with [`DialError::AdmissionBusy`]. It never dials beside the gate.
