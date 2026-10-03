@@ -892,16 +892,17 @@ mod tests {
     /// The simple call deadline must stay above the longest legitimate
     /// service-side wait of a simple command.
     ///
-    /// `point ping` holds the longest path. It runs the dial walk, then
-    /// the handshake on the connected stream, then the ping probes.
+    /// `point ping` holds the longest path. It waits at the dial gate of
+    /// the Point, runs the dial walk, then the handshake on the connected
+    /// stream, then the ping probes.
     /// Each probe carries its own reply timeout, and the handler waits
-    /// one interval between two probes. All four bounds add up.
+    /// one interval between two probes. All five bounds add up.
     /// `point paths` runs the same dial path with one probe, so the ping
     /// path covers it. A network join runs alone under its own deadline.
     ///
     /// Falsification: set `CLIENT_REPLY_TIMEOUT_SECS` to 20 -> RED.
     /// Raise `lptr_daemon::PING_PROBE_TIMEOUT_SECS` to 9, so the ping
-    /// path sums to 94 -> RED.
+    /// path sums to 104 -> RED.
     #[test]
     fn reply_deadline_stays_above_the_service_bounds() {
         let join = lptr_daemon::NETWORK_JOIN_DEADLINE.as_secs();
@@ -914,15 +915,16 @@ mod tests {
             u64::from(lptr_secure::PING_PROBE_COUNT) * lptr_daemon::PING_PROBE_TIMEOUT_SECS;
         let intervals =
             u64::from(lptr_secure::PING_PROBE_COUNT - 1) * lptr_secure::PING_INTERVAL_MS / 1000;
-        let ping = lptr_daemon::DIAL_WALK_DEADLINE.as_secs()
+        let ping = lptr_daemon::PING_DIAL_GATE_WAIT.as_secs()
+            + lptr_daemon::DIAL_WALK_DEADLINE.as_secs()
             + lptr_secure::HANDSHAKE_TIMEOUT_SECS
             + probes
             + intervals;
         assert!(
             CLIENT_REPLY_TIMEOUT_SECS > ping,
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
-             the complete ping path: the dial walk budget, the handshake, \
-             the probe timeouts, and the probe intervals ({ping} s)"
+             the complete ping path: the gate wait, the dial walk budget, \
+             the handshake, the probe timeouts, and the probe intervals ({ping} s)"
         );
     }
 }

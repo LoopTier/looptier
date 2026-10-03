@@ -3018,6 +3018,14 @@ impl Daemon {
 /// the constant is public.
 pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 
+/// How long a ping waits at the dial gate of its Point.
+///
+/// Another command of the Point can dial at the same time. The ping
+/// waits for the end of that dial, so the two dials never overlap. The
+/// client reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr`
+/// crate) covers this wait, so the constant is public.
+pub const PING_DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
+
 /// The bound of one write of a session, in seconds.
 ///
 /// The session task writes one frame and then reads the next frame of

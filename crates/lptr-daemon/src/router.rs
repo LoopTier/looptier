@@ -300,7 +300,7 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     };
 
     // Get or create a session command channel.
-    let cmd_tx = match get_or_dial(daemon, &peer_id, network.as_ref()).await {
+    let cmd_tx = match ping_session(daemon, &peer_id, network.as_ref()).await {
         Ok(streams) => streams,
         Err(e) => return dial_error_to_msg(e),
     };
@@ -1224,6 +1224,28 @@ pub(crate) async fn get_or_dial(
         dial_session_on(daemon, peer_id, Some(wanted))
     })
     .await
+}
+
+/// Take or dial the Session of a ping, behind the dial gate of the Point.
+///
+/// A terminal command of the Point dials behind the same gate. The ping
+/// therefore finds the Session of that dial before it dials itself. The
+/// named network then applies before any connection. Two connections of
+/// one Point would meet in admission, and the later one retires the
+/// earlier Session at both ends, open streams and all.
+///
+/// A ping that does not get the gate within [`crate::PING_DIAL_GATE_WAIT`]
+/// fails with [`DialError::AdmissionBusy`]. It never dials beside the gate.
+async fn ping_session(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
+) -> Result<SessionRequest, DialError> {
+    let gate = daemon.dial_gate(peer_id);
+    let Ok(_hold) = tokio::time::timeout(crate::PING_DIAL_GATE_WAIT, gate.lock()).await else {
+        return Err(DialError::AdmissionBusy);
+    };
+    get_or_dial(daemon, peer_id, network).await
 }
 
 /// The number of dials of one call of [`dial_named`].
@@ -3145,5 +3167,251 @@ mod tests {
             Some(true),
             "the unused Local Session must close before the next dial"
         );
+    }
+
+    /// A Target end that accepts every linked dial of one key.
+    struct DialerKey(lptr_identity::SpkiDer);
+
+    impl lptr_secure::TrustLookup for DialerKey {
+        fn lookup(&self, spki_der: &[u8]) -> lptr_secure::TrustState {
+            if self.0.as_bytes() == spki_der {
+                lptr_secure::TrustState::Known
+            } else {
+                lptr_secure::TrustState::Unknown
+            }
+        }
+    }
+
+    /// A link gate that stays closed. The test dials linked only.
+    struct ClosedGate;
+
+    impl lptr_secure::LinkGate for ClosedGate {
+        fn may_link_now(&self) -> bool {
+            false
+        }
+    }
+
+    /// Accept every connection on the listener as the Target.
+    ///
+    /// The Target holds each connection open and counts the handshakes.
+    fn spawn_target(
+        listener: tokio::net::TcpListener,
+        signer: Arc<lptr_identity::SoftwareSigner>,
+        dialer: lptr_identity::SpkiDer,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        let task = tokio::spawn(async move {
+            let configs = lptr_secure::ServerConfigs::new(
+                signer as Arc<dyn lptr_identity::DeviceSigner>,
+                Arc::new(DialerKey(dialer)),
+                Arc::new(ClosedGate),
+            )
+            .expect("the Target configuration must build");
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                if let Ok(connection) = lptr_secure::accept(stream, &configs).await {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    held.push(connection);
+                }
+            }
+        });
+        (accepted, task)
+    }
+
+    /// An overlay stack whose dial waits for a release.
+    ///
+    /// After the release the dial connects to a loopback listener.
+    struct HeldStack {
+        port: u16,
+        dials: std::sync::atomic::AtomicUsize,
+        reached: tokio::sync::Notify,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl lptr_transport::stack::NetworkStack for HeldStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.reached.notify_one();
+            let mut release = self.release.clone();
+            let port = self.port;
+            Box::pin(async move {
+                let _ = release.wait_for(|open| *open).await;
+                let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .map_err(|source| lptr_transport::TransportError::Io {
+                        context: "held dial".into(),
+                        source,
+                    })?;
+                Ok(Box::new(tcp) as Box<dyn lptr_transport::Connection>)
+            })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async {
+                Err(lptr_transport::TransportError::Io {
+                    context: "held stack".into(),
+                    source: std::io::Error::other("no listen"),
+                })
+            })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// A named ping waits for the dial of a terminal command.
+    ///
+    /// The ping names an overlay and starts first. A terminal command
+    /// holds the dial gate and dials Local. Its Session gets a stream.
+    /// Then the gate and the overlay open. The ping finds the Session
+    /// and fails with `session_on_other_network`. The overlay gets no
+    /// dial, and the Session keeps its stream.
+    ///
+    /// Falsification: let `ping_session` dial with no gate. The ping
+    /// then dials the overlay at once. Its candidate enters admission
+    /// after the Local Session and retires it, so the ping succeeds and
+    /// the test goes RED.
+    #[tokio::test]
+    async fn a_named_ping_waits_for_the_dial_of_a_terminal_command() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let signer = Arc::new(
+            lptr_identity::SoftwareSigner::generate().expect("the Target key must generate"),
+        );
+        let key = lptr_identity::DeviceSigner::public_key(signer.as_ref());
+        let peer = DeviceId::from_spki(key.as_bytes());
+        record_point(&daemon, &key);
+        let dialer = daemon.identity().public_key().clone();
+
+        // The Target answers on Local and on the overlay.
+        let local = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the Local listener must bind");
+        let local_port = local.local_addr().expect("the Local port").port();
+        let (local_accepted, local_task) = spawn_target(local, Arc::clone(&signer), dialer.clone());
+        daemon
+            .discovery_cache()
+            .lock()
+            .expect("the cache lock must hold")
+            .insert(lptr_transport::DiscoveredPoint {
+                device_id: peer.clone(),
+                addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                port: local_port,
+                target_capable: true,
+                seen_at: std::time::Instant::now(),
+            });
+        let overlay = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the overlay listener must bind");
+        let overlay_port = overlay.local_addr().expect("the overlay port").port();
+        let (overlay_accepted, overlay_task) = spawn_target(overlay, signer, dialer);
+        let (open_overlay, release) = tokio::sync::watch::channel(false);
+        let stack = Arc::new(HeldStack {
+            port: overlay_port,
+            dials: std::sync::atomic::AtomicUsize::new(0),
+            reached: tokio::sync::Notify::new(),
+            release,
+        });
+        assert!(daemon.insert_test_stack("et-x".to_string(), Arc::clone(&stack) as _));
+        {
+            let reg = daemon
+                .network_registry()
+                .lock()
+                .expect("the registry lock must hold");
+            let mut hints = crate::network::hints::HintStore::load(reg.data_dir());
+            hints.put(&peer.full(), "et-x", "100.64.0.9", 47_100, 2000, 500);
+            hints.save().expect("the hints must save");
+        }
+
+        // The terminal command holds the gate. The ping starts behind it.
+        let gate = daemon.dial_gate(&peer);
+        let hold = gate.lock().await;
+        let ping = {
+            let daemon = Arc::clone(&daemon);
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                let wanted = PathNetwork::Profile("et-x".to_string());
+                ping_session(&daemon, &peer, Some(&wanted)).await
+            })
+        };
+        // A ping with no gate reaches the overlay dial here.
+        let _ = tokio::time::timeout(Duration::from_millis(500), stack.reached.notified()).await;
+
+        // The terminal command dials Local, and its Session gets a stream.
+        let terminal = get_or_dial(&daemon, &peer, None)
+            .await
+            .expect("the terminal dial must succeed");
+        daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .get_mut(&peer)
+            .expect("the table must hold the terminal Session")
+            .mux_mut()
+            .open_stream("terminal")
+            .expect("the stream must open");
+        let _ = open_overlay.send(true);
+        drop(hold);
+
+        let answer = tokio::time::timeout(Duration::from_secs(20), ping)
+            .await
+            .expect("the ping must end")
+            .expect("the ping task must not fail");
+        match answer {
+            Err(DialError::SessionOnOtherNetwork { network }) => {
+                assert_eq!(network, "local", "the error must name the live network");
+            }
+            other => panic!("the streamed Session must stop the named ping: {other:?}"),
+        }
+        let live = daemon
+            .session_path(&terminal)
+            .expect("the lookup must work")
+            .expect("the terminal Session must stay");
+        assert_eq!(live.open_streams, 1, "the Session must keep its stream");
+        assert!(!terminal.is_closed(), "the terminal Session must stay open");
+        assert_eq!(
+            stack.dials.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the ping must not dial the overlay"
+        );
+        assert_eq!(
+            overlay_accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no second connection may reach the Target"
+        );
+        // The Target ends its handshake after the dialer, so the count
+        // can come late.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while local_accepted.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            local_accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the terminal command makes the one connection"
+        );
+        local_task.abort();
+        overlay_task.abort();
     }
 }
