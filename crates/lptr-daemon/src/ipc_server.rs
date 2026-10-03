@@ -1456,7 +1456,8 @@ fn session_or_busy(
 /// A busy admission means that another command of this Point dials the
 /// same peer. The Session of that dial then carries this command. That
 /// Session can run over another network, so the wait comes first. The
-/// named network then applies to the Session that the command uses.
+/// named network then applies to the Session that the command uses. A
+/// redial after a close waits at the dial gate of the Point.
 async fn settle_session(
     daemon: &Arc<Daemon>,
     peer: &lptr_identity::DeviceId,
@@ -1472,10 +1473,17 @@ async fn settle_session(
     let Some(wanted) = network else {
         return Ok(session);
     };
-    match router::keep_or_close(daemon, session, wanted)? {
-        Some(session) => Ok(session),
-        None => router::get_or_dial(daemon, peer, Some(wanted)).await,
+    if let Some(session) = router::keep_or_close(daemon, session, wanted)? {
+        return Ok(session);
     }
+    // The redial takes the dial gate too. A dial beside the gate meets
+    // the dial of another command in admission. The later connection
+    // then retires the Session of the other command, with its streams.
+    let gate = daemon.dial_gate(peer);
+    let Ok(_hold) = tokio::time::timeout(EXEC_DIAL_WAIT, gate.lock()).await else {
+        return Err(crate::DialError::AdmissionBusy);
+    };
+    router::get_or_dial(daemon, peer, Some(wanted)).await
 }
 
 /// Wait for the Session that another command of this Point opens.
@@ -4803,5 +4811,76 @@ mod tests {
                 .is_none(),
             "the unused Local Session must close"
         );
+    }
+
+    /// The redial of a busy wait waits at the dial gate.
+    ///
+    /// The wait gives an unused Local Session, and the command names an
+    /// overlay. The Session closes, and the command dials again. Another
+    /// command holds the gate, so the redial waits. After the gate opens
+    /// the redial finds no overlay path.
+    ///
+    /// Falsification: let `settle_session` redial with no gate. The
+    /// redial then ends while the gate is held, and the test goes RED.
+    #[tokio::test]
+    async fn a_redial_waits_at_the_dial_gate() {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon =
+            Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon must start"));
+        let key = lptr_identity::SpkiDer::from(vec![43u8; 91]);
+        let peer = lptr_identity::DeviceId::from_spki(key.as_bytes());
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: peer.clone(),
+                public_key_spki: key.clone(),
+                display_name: "target".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+            })
+            .expect("the record must go in");
+        let _idle = local_session(&daemon, &peer, 0);
+
+        let gate = daemon.dial_gate(&peer);
+        let hold = gate.lock().await;
+        let settled = {
+            let daemon = Arc::clone(&daemon);
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                let overlay = crate::PathNetwork::Profile("et-x".to_string());
+                let busy = Err(crate::DialError::AdmissionBusy);
+                settle_session(&daemon, &peer, busy, Some(&overlay)).await
+            })
+        };
+        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+        assert!(
+            !settled.is_finished(),
+            "the redial must wait while another command holds the gate"
+        );
+        assert!(
+            daemon
+                .sessions()
+                .lock()
+                .expect("the table lock must hold")
+                .get(&peer)
+                .is_none(),
+            "the unused Local Session must close before the redial"
+        );
+        drop(hold);
+
+        let answer = tokio::time::timeout(tokio::time::Duration::from_secs(5), settled)
+            .await
+            .expect("the redial must end after the gate opens")
+            .expect("the task must not fail");
+        match answer {
+            Err(crate::DialError::NoPathOnNetwork { network, .. }) => {
+                assert_eq!(network, "et-x", "the error must name the overlay");
+            }
+            other => panic!("the overlay has no path: {other:?}"),
+        }
     }
 }
