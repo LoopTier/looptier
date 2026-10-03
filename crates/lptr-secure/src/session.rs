@@ -456,14 +456,14 @@ impl SessionTable {
     ///
     /// A candidate that loses the tie-break with open streams drains this
     /// way. A full slot refuses the session and gives it back to the
-    /// caller, which then closes it.
-    pub fn insert_draining(&mut self, mut session: Session) -> Result<(), Session> {
+    /// caller, which then closes it. `None` means the slot took it.
+    pub fn insert_draining(&mut self, mut session: Session) -> Option<Session> {
         if self.draining.contains_key(session.peer()) {
-            return Err(session);
+            return Some(session);
         }
         session.mux.set_draining();
         self.draining.insert(session.peer().clone(), session);
-        Ok(())
+        None
     }
 
     /// Return the draining session of a peer, if one exists.
@@ -1296,16 +1296,17 @@ mod tests {
         let third_id = third.id();
         let refused = table
             .insert_draining(third)
-            .expect_err("the full slot gives the session back");
+            .expect("the full slot gives the session back");
         assert_eq!(refused.id(), third_id);
         assert_eq!(table.draining(&peer).map(Session::id), Some(older_id));
 
         let retired = table.retire_draining(&peer).expect("the loser retires");
         assert_eq!(retired.id(), older_id);
         assert_eq!(*older_signal.borrow(), Some(SessionInvalidation::Replaced));
-        table
-            .insert_draining(refused)
-            .expect("the free slot takes the session");
+        assert!(
+            table.insert_draining(refused).is_none(),
+            "the free slot takes the session"
+        );
         assert!(table.is_draining(&peer, third_id));
         assert!(table.draining(&peer).unwrap().mux().is_draining());
 
