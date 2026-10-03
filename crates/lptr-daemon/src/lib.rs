@@ -7234,15 +7234,16 @@ mod tests {
         fixture.stop().await;
     }
 
-    /// The Service registers the terminal provider at its start.
+    /// The Service registers the terminal and the files providers at
+    /// its start.
     ///
-    /// Every Service serves the terminal capability. A peer with a
-    /// grant therefore never meets the provider refusal for that
-    /// capability.
+    /// Every Service serves the two capabilities. A peer with a grant
+    /// therefore never meets the provider refusal for them.
     ///
     /// Falsification: drop the `register` call of the terminal
-    /// capability in `Daemon::with_identity`. The registry then holds
-    /// no provider and every assertion goes RED.
+    /// capability in `Daemon::with_identity`. The terminal assertions
+    /// then go RED. Drop the call of the files capability, and the
+    /// files assertions go RED.
     #[test]
     fn terminal_provider_registered_at_start() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -7261,7 +7262,18 @@ mod tests {
                 Some(Capability::Terminal),
                 "the provider serves the capability that it names"
             );
-            assert_eq!(registry.len(), 1, "this feature registers one provider");
+            assert!(
+                registry.has(Capability::Files),
+                "the Service must serve the files capability"
+            );
+            assert_eq!(
+                registry
+                    .get(Capability::Files)
+                    .map(|provider| provider.capability()),
+                Some(Capability::Files),
+                "the files provider serves the capability that it names"
+            );
+            assert_eq!(registry.len(), 2, "the Service registers two providers");
         }
 
         let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);

@@ -735,8 +735,8 @@ async fn granted_terminal_stream_passes_grant_check() {
 
 /// Every capability without a provider names that capability.
 ///
-/// The peer holds a grant. The Service serves the terminal capability
-/// alone. Every other purpose gets the provider refusal. The line of
+/// The peer holds a grant. The Service serves the terminal and the
+/// files capabilities. Every other purpose gets the provider refusal. The line of
 /// the CLI names that capability.
 ///
 /// Falsification: answer every purpose with the terminal capability.
@@ -747,9 +747,9 @@ async fn terminal_stream_with_grant_gets_no_provider() {
     let mut controller = fixture.linked_controller().await;
 
     for purpose in CAPABILITY_PURPOSES {
-        if purpose == Capability::Terminal.as_wire() {
-            // The Service serves this capability. Its own case covers
-            // the admission of that stream.
+        if purpose == Capability::Terminal.as_wire() || purpose == Capability::Files.as_wire() {
+            // The Service serves these capabilities. The cases of each
+            // provider cover the admission of its stream.
             continue;
         }
         let stream_id = controller.open(purpose).await;
