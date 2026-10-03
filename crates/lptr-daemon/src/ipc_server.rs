@@ -783,13 +783,58 @@ struct TerminalWaits {
     settle: tokio::time::Duration,
 }
 
+/// The step of the Session settle of one terminal command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleStep {
+    /// The command waits at the dial gate of its Point.
+    Gate,
+    /// The command holds the gate. It takes or dials its Session, or it
+    /// waits for the Session of another dial.
+    Dial,
+}
+
+impl SettleStep {
+    /// The error of a settle bound that ends in this step.
+    ///
+    /// A wait at the gate gives the gate error. A dial gives the error
+    /// of a dial that ran past the bound.
+    fn ended(self, bound: tokio::time::Duration) -> crate::DialError {
+        match self {
+            Self::Gate => crate::DialError::GateBusy,
+            Self::Dial => router::dial_ran_past(bound),
+        }
+    }
+}
+
+/// Take the dial gate of a Point, then take or dial its Session.
+///
+/// The call is [`router::dial_under_gate`] that marks its step. `step`
+/// reads [`SettleStep::Gate`] during the wait and [`SettleStep::Dial`]
+/// from the take of the hold on.
+async fn dial_under_gate_marked(
+    daemon: &Arc<Daemon>,
+    peer: &lptr_identity::DeviceId,
+    network: Option<&crate::PathNetwork>,
+    wait: tokio::time::Duration,
+    step: &mut SettleStep,
+) -> Option<(
+    Result<crate::session_lifecycle::SessionRequest, crate::DialError>,
+    router::GateHold,
+)> {
+    *step = SettleStep::Gate;
+    let hold = router::take_dial_gate(daemon, peer, wait).await?;
+    *step = SettleStep::Dial;
+    Some((router::get_or_dial(daemon, peer, network).await, hold))
+}
+
 /// Open one terminal stream, with the bounds of the Session settle.
 ///
 /// [`open_terminal_stream`] passes [`EXEC_DIAL_WAIT`] and
 /// [`crate::TERMINAL_SETTLE_DEADLINE`]. A first wait that runs out goes
 /// to [`settle_session`], which waits at the gate again. The settle
-/// bound covers both waits and every dial. At its end the command fails
-/// with the gate error.
+/// bound covers both waits and every dial. A bound that ends at the gate
+/// gives the gate error. A bound that ends in a dial gives the error of
+/// a dial that ran past the bound.
 async fn open_terminal_stream_after(
     daemon: &Arc<Daemon>,
     point: &str,
@@ -808,18 +853,21 @@ async fn open_terminal_stream_after(
     // command waits at the gate and then opens its own stream on the
     // Session of the first. The hold lasts until the Session holds the
     // stream of this command.
+    let mut step = SettleStep::Gate;
     let settled = tokio::time::timeout(waits.settle, async {
         let first =
-            router::dial_under_gate(daemon, &peer, network.as_ref(), waits.first_gate).await;
-        settle_session(daemon, &peer, first, network.as_ref()).await
+            dial_under_gate_marked(daemon, &peer, network.as_ref(), waits.first_gate, &mut step)
+                .await;
+        settle_session(daemon, &peer, first, network.as_ref(), &mut step).await
     })
     .await;
     let (session, hold) = match settled {
         Ok(Ok(settled)) => settled,
         Ok(Err(error)) => return Err(router::dial_error_to_msg(error)),
         // The settle bound ran out. A hold or a dial of that moment
-        // ends with the timed-out future.
-        Err(_) => return Err(router::dial_error_to_msg(crate::DialError::GateBusy)),
+        // ends with the timed-out future. The step of that moment
+        // selects the error.
+        Err(_) => return Err(router::dial_error_to_msg(step.ended(waits.settle))),
     };
 
     // One stream of that Session carries the command. The gate of the
@@ -1481,6 +1529,8 @@ type HeldSession = (crate::session_lifecycle::SessionRequest, router::GateHold);
 /// over another network, so the wait comes first. The named network
 /// then applies to the Session that the command uses. A close and a
 /// redial run under the hold, because the gate is not re-entrant.
+///
+/// `step` reads the step of the call, for a settle bound that ends it.
 async fn settle_session(
     daemon: &Arc<Daemon>,
     peer: &lptr_identity::DeviceId,
@@ -1489,10 +1539,11 @@ async fn settle_session(
         router::GateHold,
     )>,
     network: Option<&crate::PathNetwork>,
+    step: &mut SettleStep,
 ) -> Result<HeldSession, crate::DialError> {
     let (opened, hold) = match first {
         Some(first) => first,
-        None => router::dial_under_gate(daemon, peer, network, EXEC_DIAL_WAIT)
+        None => dial_under_gate_marked(daemon, peer, network, EXEC_DIAL_WAIT, step)
             .await
             .ok_or(crate::DialError::GateBusy)?,
     };
@@ -4786,11 +4837,18 @@ mod tests {
         };
 
         let _held = local_session(&daemon, &peer, 1);
-        let taken = settle_session(&daemon, &peer, busy().await, None).await;
+        let taken = settle_session(&daemon, &peer, busy().await, None, &mut SettleStep::Gate).await;
         assert!(taken.is_ok(), "with no network the wait gives the Session");
         drop(taken);
 
-        let refused = settle_session(&daemon, &peer, busy().await, Some(&overlay)).await;
+        let refused = settle_session(
+            &daemon,
+            &peer,
+            busy().await,
+            Some(&overlay),
+            &mut SettleStep::Gate,
+        )
+        .await;
         match refused {
             Err(crate::DialError::SessionOnOtherNetwork { network }) => {
                 assert_eq!(network, "local", "the error must name the live network");
@@ -4813,7 +4871,14 @@ mod tests {
             .expect("the table lock must hold")
             .remove(&peer);
         let _idle = local_session(&daemon, &peer, 0);
-        let replaced = settle_session(&daemon, &peer, busy().await, Some(&overlay)).await;
+        let replaced = settle_session(
+            &daemon,
+            &peer,
+            busy().await,
+            Some(&overlay),
+            &mut SettleStep::Gate,
+        )
+        .await;
         match replaced {
             Err(crate::DialError::NoPathOnNetwork { network, .. }) => {
                 assert_eq!(network, "et-x", "the error must name the overlay");
@@ -4893,7 +4958,7 @@ mod tests {
             let peer = peer.clone();
             tokio::spawn(async move {
                 let overlay = crate::PathNetwork::Profile("et-x".to_string());
-                settle_session(&daemon, &peer, None, Some(&overlay)).await
+                settle_session(&daemon, &peer, None, Some(&overlay), &mut SettleStep::Gate).await
             })
         };
         tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
@@ -4942,7 +5007,8 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let overlay = crate::PathNetwork::Profile("et-x".to_string());
-        let answer = settle_session(&daemon, &peer, None, Some(&overlay)).await;
+        let answer =
+            settle_session(&daemon, &peer, None, Some(&overlay), &mut SettleStep::Gate).await;
         match answer {
             Err(crate::DialError::GateBusy) => {}
             other => panic!("the command must stop at the gate: {other:?}"),
@@ -4979,7 +5045,7 @@ mod tests {
         let busy = Some((Err(crate::DialError::AdmissionBusy), hold));
         let answer = tokio::time::timeout(
             tokio::time::Duration::from_secs(5),
-            settle_session(&daemon, &peer, busy, Some(&overlay)),
+            settle_session(&daemon, &peer, busy, Some(&overlay), &mut SettleStep::Gate),
         )
         .await
         .expect("the redial must not wait for the gate of its caller");
@@ -5019,7 +5085,7 @@ mod tests {
             .expect("the lookup must work")
             .expect("the idle Session must be in the table");
 
-        let settled = settle_session(&daemon, &peer, None, None).await;
+        let settled = settle_session(&daemon, &peer, None, None, &mut SettleStep::Gate).await;
         let (session, hold) = settled.expect("the idle Session serves the command");
         assert_eq!(
             session.id(),
@@ -5077,6 +5143,46 @@ mod tests {
             "the command ends at the settle bound"
         );
         assert!(!has_session(&daemon, &peer), "the command dials nothing");
+    }
+
+    /// A settle bound that ends in a dial gives the error of that dial.
+    ///
+    /// The gate is free, so the command takes it and dials Local. The
+    /// Target holds the dial in its handshake past the settle bound. The
+    /// command then fails as a dial that ran past the bound. The detail
+    /// does not name the gate. The gate is free after the command.
+    ///
+    /// Falsification: let a settle end in a dial give the gate error.
+    /// The detail then names the gate, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_settle_bound_that_ends_in_a_dial_names_the_dial() {
+        let mut ends = TerminalEnds::start_held();
+        let waits = TerminalWaits {
+            first_gate: EXEC_DIAL_WAIT,
+            settle: tokio::time::Duration::from_secs(2),
+        };
+        let point = ends.target.full();
+        let answer = open_terminal_stream_after(&ends.controller, &point, None, waits).await;
+        assert!(
+            ends.arrived.try_recv().is_ok(),
+            "the command dials the Target"
+        );
+        let Err(ServerMsg::Final {
+            error: Some(error), ..
+        }) = answer
+        else {
+            panic!("the command must fail at the settle bound: {answer:?}");
+        };
+        assert_eq!(error.code, ERR_DIAL_FAILED, "the code: {error:?}");
+        assert_eq!(
+            error.args.get("detail").map(String::as_str),
+            Some("the dial ran past 2 seconds"),
+            "the detail names the dial and the bound"
+        );
+        assert!(
+            ends.controller.dial_gate(&ends.target).try_lock().is_ok(),
+            "the failed command releases the gate"
+        );
     }
 
     /// The settle bound of a terminal command covers the second wait.

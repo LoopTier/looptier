@@ -1371,11 +1371,16 @@ where
     match answer {
         Ok(answer) => answer,
         Err(_) if closed => Err(DialError::AdmissionBusy),
-        Err(_) => Err(DialError::ConnectFailed(format!(
-            "the dial ran past {} seconds",
-            crate::NAMED_DIAL_DEADLINE.as_secs()
-        ))),
+        Err(_) => Err(dial_ran_past(crate::NAMED_DIAL_DEADLINE)),
     }
+}
+
+/// The error of a dial that a time bound ended.
+///
+/// The dial had no answer of its own at the end of `bound`. The error
+/// names the bound in seconds.
+pub(crate) fn dial_ran_past(bound: Duration) -> DialError {
+    DialError::ConnectFailed(format!("the dial ran past {} seconds", bound.as_secs()))
 }
 
 /// Apply a named network to a live Session.

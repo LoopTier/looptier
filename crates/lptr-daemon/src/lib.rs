@@ -137,7 +137,9 @@ pub const NAMED_DIAL_DEADLINE: Duration =
 /// takes or dials the Session. A wait that runs out makes it wait at
 /// the gate again and dial under the new hold. A busy admission makes
 /// it wait for the Session of another dial. All these steps share this
-/// one bound. At its end the command fails with the gate error.
+/// one bound. At its end in a wait at the gate, the command fails with
+/// the gate error. At its end in a dial, it fails as a dial that ran
+/// past the bound.
 ///
 /// The client reads the first reply of a terminal command with its own
 /// deadline (`TERMINAL_FIRST_READ_TIMEOUT_SECS` in the `lptr` crate).
