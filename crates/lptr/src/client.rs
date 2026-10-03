@@ -949,8 +949,8 @@ mod tests {
     /// `lptr_daemon::GRANT_STREAM_ANSWER_SECS` to 30, so the grant path
     /// sums to 95 -> RED. The reverse grant waits at the gate once and
     /// never waits again. `grant add` reads its first reply under the
-    /// first-read deadline of the link stream, so that deadline covers
-    /// the grant path too.
+    /// first-read deadline of the link stream. That deadline covers the
+    /// grant path too.
     #[test]
     fn reply_deadline_stays_above_the_service_bounds() {
         let join = lptr_daemon::NETWORK_JOIN_DEADLINE.as_secs();
