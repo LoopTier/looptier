@@ -263,6 +263,8 @@ async fn handle_one_request(
                 handle_terminal_exec_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_RESULT {
                 handle_terminal_result_flow(daemon, &params, reader, &mut writer).await?;
+            } else if cmd == CMD_FILE_LS || cmd == CMD_FILE_STAT {
+                handle_files_flow(daemon, &cmd, &params, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_NEW
                 || cmd == CMD_TERMINAL_ATTACH
                 || cmd == CMD_TERMINAL_LIST
@@ -377,8 +379,12 @@ fn peer_code_detail(code: &str) -> String {
     }
 }
 
-/// Map the answer of the gate of the Target to the error of the client.
-fn exec_refusal(code: &str) -> IpcError {
+/// Map the answer of the gate to a stream of one capability to the error
+/// of the client.
+///
+/// The `no_provider` line names the capability that the command asked
+/// for.
+fn stream_refusal(code: &str, capability: crate::Capability) -> IpcError {
     match code {
         ERR_NO_GRANT => IpcError::simple(ERR_NO_GRANT, "error-no-grant"),
         // The retry met the drain again. The command reads a lost
@@ -386,10 +392,7 @@ fn exec_refusal(code: &str) -> IpcError {
         ERR_SESSION_DRAINING => IpcError::simple(ERR_SESSION_LOST, "error-session-lost"),
         ERR_NO_PROVIDER => {
             let mut args = BTreeMap::new();
-            args.insert(
-                "capability".to_string(),
-                crate::Capability::Terminal.as_wire().to_string(),
-            );
+            args.insert("capability".to_string(), capability.as_wire().to_string());
             IpcError::with_args(ERR_NO_PROVIDER, "error-no-provider", args)
         }
         other => {
@@ -844,6 +847,23 @@ async fn open_terminal_stream_after(
     network: Option<&str>,
     waits: TerminalWaits,
 ) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
+    open_capability_stream_after(daemon, crate::Capability::Terminal, point, network, waits).await
+}
+
+/// Open one stream of a capability, with the bounds of the Session
+/// settle.
+///
+/// The flow is the flow of a terminal command: the dial gate of the
+/// Point, the settle of the Session, the stream open, and the answer of
+/// the gate of the Target. The stream carries the purpose of
+/// `capability`.
+async fn open_capability_stream_after(
+    daemon: &Arc<Daemon>,
+    capability: crate::Capability,
+    point: &str,
+    network: Option<&str>,
+    waits: TerminalWaits,
+) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
     let peer = match router::resolve_controlled_point(daemon, point) {
         Ok(peer) => peer,
         Err(error) => return Err(ServerMsg::err(error)),
@@ -854,7 +874,7 @@ async fn open_terminal_stream_after(
     };
     // The first open can meet the drain of its Session. It then retries
     // once on the active Session of the peer.
-    let failed = match open_gated_stream(daemon, &peer, network.as_ref(), waits, None).await {
+    let failed = match open_gated_stream(daemon, capability, &peer, network.as_ref(), waits, None).await {
         Ok(handle) => return Ok((handle, peer)),
         Err(OpenEnd::Reply(reply)) => return Err(reply),
         Err(OpenEnd::Retry(failed, trigger)) => {
@@ -862,7 +882,7 @@ async fn open_terminal_stream_after(
             failed
         }
     };
-    match open_gated_stream(daemon, &peer, network.as_ref(), waits, Some(failed)).await {
+    match open_gated_stream(daemon, capability, &peer, network.as_ref(), waits, Some(failed)).await {
         Ok(handle) => Ok((handle, peer)),
         Err(OpenEnd::Reply(reply)) => Err(reply),
         // The retry reports each failure, so this arm takes no input.
@@ -915,7 +935,7 @@ enum OpenEnd {
     Reply(ServerMsg),
 }
 
-/// Settle the Session of a command and open its terminal stream.
+/// Settle the Session of a command and open its stream of `capability`.
 ///
 /// One command of this Point dials a peer at a time. A second command
 /// waits at the gate and then opens its own stream on the Session of
@@ -933,6 +953,7 @@ enum OpenEnd {
 /// reports every failure as a normal stream failure.
 async fn open_gated_stream(
     daemon: &Arc<Daemon>,
+    capability: crate::Capability,
     peer: &lptr_identity::DeviceId,
     network: Option<&crate::PathNetwork>,
     waits: TerminalWaits,
@@ -972,7 +993,7 @@ async fn open_gated_stream(
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     if session
         .try_send(SessionCmd::OpenStream {
-            purpose: crate::Capability::Terminal.as_wire().to_string(),
+            purpose: capability.as_wire().to_string(),
             reply: reply_tx,
         })
         .is_err()
@@ -1033,7 +1054,7 @@ async fn open_gated_stream(
             if code == ERR_SESSION_DRAINING && first {
                 return Err(OpenEnd::Retry(session.id(), RetryTrigger::DrainRefusal));
             }
-            return Err(OpenEnd::Reply(ServerMsg::err(exec_refusal(&code))));
+            return Err(OpenEnd::Reply(ServerMsg::err(stream_refusal(&code, capability))));
         }
         Err(_) => return Err(OpenEnd::Reply(exec_session_lost())),
     }
@@ -1114,6 +1135,245 @@ pub(crate) async fn other_active_session(
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// The files flows
+// ---------------------------------------------------------------------------
+
+/// Handle `file_ls` and `file_stat`.
+///
+/// The flow builds one request of the files protocol and opens one
+/// `files` stream to the Point. The open is the open of a terminal
+/// command: the dial gate of the Point, the settle of the Session, and
+/// the answer of the gate of the Target. A listing sends one update per
+/// part and one final. A stat sends one final.
+async fn handle_files_flow(
+    daemon: &Arc<Daemon>,
+    cmd: &str,
+    params: &[u8],
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let invalid = || ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+    let Some((point, network, request)) = files_request(cmd, params) else {
+        return timed_write_msg(writer, &invalid()).await;
+    };
+    // The codec checks every bound of the request.
+    let Ok(body) = lptr_cap_files::files_msg::encode(&request) else {
+        return timed_write_msg(writer, &invalid()).await;
+    };
+    let waits = TerminalWaits {
+        first_gate: EXEC_DIAL_WAIT,
+        settle: crate::TERMINAL_SETTLE_DEADLINE,
+    };
+    let opened = open_capability_stream_after(
+        daemon,
+        crate::Capability::Files,
+        &point,
+        network.as_deref(),
+        waits,
+    )
+    .await;
+    let (mut handle, _peer) = match opened {
+        Ok(opened) => opened,
+        Err(reply) => return timed_write_msg(writer, &reply).await,
+    };
+    if handle.send(body).await.is_err() {
+        return timed_write_msg(writer, &exec_session_lost()).await;
+    }
+    let result = if cmd == CMD_FILE_LS {
+        relay_listing(&mut handle, writer).await
+    } else {
+        let reply = read_stat_answer(&mut handle).await;
+        timed_write_msg(writer, &reply).await
+    };
+    handle.close().await;
+    result
+}
+
+/// Build the request of one files command.
+fn files_request(
+    cmd: &str,
+    params: &[u8],
+) -> Option<(String, Option<String>, lptr_cap_files::files_msg::FilesMsg)> {
+    use lptr_cap_files::files_msg::FilesMsg;
+    match cmd {
+        CMD_FILE_LS => {
+            let p: FileLsParams = decode_body(params).ok()?;
+            let request = FilesMsg::DirList {
+                path: p.path,
+                all: p.all,
+            };
+            Some((p.point, p.network, request))
+        }
+        CMD_FILE_STAT => {
+            let p: FileStatParams = decode_body(params).ok()?;
+            Some((p.point, p.network, FilesMsg::Stat { path: p.path }))
+        }
+        _ => None,
+    }
+}
+
+/// Read one message of the Target on a files stream.
+///
+/// The call gives the credit of the message back at once. A body that
+/// does not decode breaks the protocol: the Session closes. The answer
+/// is nothing when the stream ends.
+async fn next_files_msg(
+    handle: &mut StreamHandle,
+) -> Option<Result<lptr_cap_files::files_msg::FilesMsg, ()>> {
+    loop {
+        match handle.recv().await {
+            Some(StreamEvent::Data(body)) => {
+                let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                let message = lptr_cap_files::files_msg::decode(&body);
+                let _ = handle.grant_credit(taken).await;
+                return Some(match message {
+                    Ok(message) => Ok(message),
+                    Err(_) => {
+                        handle.report_violation().await;
+                        Err(())
+                    }
+                });
+            }
+            Some(StreamEvent::Credit(_)) => continue,
+            Some(StreamEvent::Closed) | None => return None,
+        }
+    }
+}
+
+/// Relay the parts of a listing to the client.
+///
+/// Each part of the Target becomes one update. The final names the
+/// absolute path of the folder. An error of the Target becomes the
+/// final error with its catalog key.
+async fn relay_listing(
+    handle: &mut StreamHandle,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    use lptr_cap_files::files_msg::FilesMsg;
+    let mut folder = None;
+    loop {
+        let message = match next_files_msg(handle).await {
+            Some(Ok(message)) => message,
+            _ => return timed_write_msg(writer, &exec_session_lost()).await,
+        };
+        let (entries, more) = match (message, folder.is_some()) {
+            (
+                FilesMsg::DirEntries {
+                    path,
+                    entries,
+                    more,
+                },
+                false,
+            ) => {
+                folder = Some(path.0);
+                (entries, more)
+            }
+            (FilesMsg::DirEntriesMore { entries, more }, true) => (entries, more),
+            (FilesMsg::Error { code, path, errno }, false) => {
+                let error = file_error(&code, path.map(|path| path.0), errno);
+                return timed_write_msg(writer, &ServerMsg::err(error)).await;
+            }
+            // Every other message breaks the order of a listing.
+            _ => {
+                handle.report_violation().await;
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let update = FileLsUpdate {
+            entries: entries.into_iter().map(file_entry).collect(),
+        };
+        let body = encode_body(&update)?;
+        timed_write_msg(writer, &ServerMsg::Update { body }).await?;
+        if !more {
+            break;
+        }
+    }
+    let result = FileLsResult {
+        path: folder.unwrap_or_default(),
+    };
+    match encode_body(&result) {
+        Ok(body) => timed_write_msg(writer, &ServerMsg::ok_result(body)).await,
+        Err(_) => timed_write_msg(writer, &exec_session_lost()).await,
+    }
+}
+
+/// Read the answer of a stat request.
+async fn read_stat_answer(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_files::files_msg::FilesMsg;
+    match next_files_msg(handle).await {
+        Some(Ok(FilesMsg::StatInfo {
+            path,
+            kind,
+            size,
+            mtime,
+            mode,
+            hidden,
+            target,
+            children,
+        })) => {
+            let result = FileStatResult {
+                path: path.0,
+                kind: kind.as_word().to_string(),
+                size,
+                mtime,
+                mode,
+                hidden,
+                target: target.map(|target| target.0),
+                children,
+            };
+            match encode_body(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            }
+        }
+        Some(Ok(FilesMsg::Error { code, path, errno })) => {
+            ServerMsg::err(file_error(&code, path.map(|path| path.0), errno))
+        }
+        Some(Ok(_)) => {
+            handle.report_violation().await;
+            exec_session_lost()
+        }
+        _ => exec_session_lost(),
+    }
+}
+
+/// Map one entry of the files protocol to the entry of the IPC reply.
+fn file_entry(entry: lptr_cap_files::files_msg::Entry) -> FileEntry {
+    FileEntry {
+        name: entry.name.0,
+        kind: entry.kind.as_word().to_string(),
+        size: entry.size,
+        mtime: entry.mtime,
+        mode: entry.mode,
+        hidden: entry.hidden,
+        target: entry.target.map(|target| target.0),
+    }
+}
+
+/// Map one error of the files protocol to the error of the client.
+///
+/// A code of the files protocol gets its catalog key, the path, and the
+/// error number of an `io_error`. Every other code is the word of the
+/// peer, as for a refusal of the gate.
+fn file_error(code: &str, path: Option<Vec<u8>>, errno: Option<i32>) -> IpcError {
+    let Some(key) = file_error_key(code) else {
+        let mut args = BTreeMap::new();
+        args.insert("detail".to_string(), peer_code_detail(code));
+        return IpcError::with_args("internal_error", "error-internal", args);
+    };
+    let mut args = BTreeMap::new();
+    if let Some(path) = path {
+        args.insert(
+            FILE_ARG_PATH.to_string(),
+            String::from_utf8_lossy(&path).into_owned(),
+        );
+    }
+    if let Some(errno) = errno {
+        args.insert(FILE_ARG_ERRNO.to_string(), errno.to_string());
+    }
+    IpcError::with_args(code, key, args)
 }
 
 // ---------------------------------------------------------------------------
@@ -4415,13 +4675,13 @@ mod tests {
     /// The word of an honest peer stays. The protocol names such a
     /// word with lowercase letters, digits, and the underscore.
     ///
-    /// Falsification: pass `other` to the detail in `exec_refusal`.
+    /// Falsification: pass `other` to the detail in `stream_refusal`.
     /// The first assertion then goes RED.
     #[test]
     fn an_unsafe_peer_code_takes_one_fixed_detail() {
         let unsafe_code = format!("gate\u{1b}[31m\n\u{202e}{}", "a".repeat(300));
         for error in [
-            exec_refusal(&unsafe_code),
+            stream_refusal(&unsafe_code, crate::Capability::Terminal),
             exec_error(&unsafe_code),
             refusal_to_ipc_error(&unsafe_code),
         ] {
@@ -4437,7 +4697,7 @@ mod tests {
 
         // A word of the protocol reaches the owner as it stands.
         for error in [
-            exec_refusal("later_code"),
+            stream_refusal("later_code", crate::Capability::Terminal),
             exec_error("later_code"),
             refusal_to_ipc_error("later_code"),
         ] {

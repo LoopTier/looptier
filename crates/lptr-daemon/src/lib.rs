@@ -4,14 +4,17 @@
 //! local TCP listener, registers the DNS-SD advertisement, and handles IPC
 //! requests over a Unix domain socket.
 
+/// The registry of the processes on this Point, and the terminal capability.
+/// The files capability: the provider and the stream adapter.
+pub mod files;
 pub mod ipc_server;
 pub mod network;
-/// The registry of the processes on this Point, and the terminal capability.
 pub mod process;
 pub mod router;
 /// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
 
+pub use lptr_cap_files::FilesService;
 pub use process::{
     HolderEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow, ProcessState,
     ProcessStopError, TerminalService,
@@ -611,6 +614,11 @@ pub struct Daemon {
     /// The provider registry holds it under the terminal capability.
     /// The session task gives every admitted terminal stream to it.
     terminal: Arc<TerminalService>,
+    /// The files capability of the Service.
+    ///
+    /// The provider registry holds it under the files capability. The
+    /// session task gives every admitted files stream to it.
+    files: Arc<FilesService>,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
     /// The dial gate of each peer.
@@ -844,8 +852,8 @@ impl std::fmt::Display for Capability {
 
 /// The Service component that serves one capability.
 ///
-/// This feature registers no provider. A later feature registers the
-/// terminal provider.
+/// The Service registers the terminal provider and the files provider
+/// at its start.
 pub trait Provider: Send + Sync {
     /// The capability that this provider serves.
     fn capability(&self) -> Capability;
@@ -882,6 +890,15 @@ impl ProviderRegistry {
     /// Return the provider of a capability, or nothing.
     pub fn get(&self, capability: Capability) -> Option<&Arc<dyn Provider>> {
         self.providers.get(&capability)
+    }
+
+    /// Take the provider of a capability out of the registry.
+    ///
+    /// The gate then refuses a stream of that capability with
+    /// `no_provider`. A host that runs a Service without one capability
+    /// calls this after the start.
+    pub fn remove(&mut self, capability: Capability) -> Option<Arc<dyn Provider>> {
+        self.providers.remove(&capability)
     }
 
     /// Return true when a provider serves the capability.
@@ -1081,6 +1098,8 @@ pub struct StreamGate {
     providers: Arc<Mutex<ProviderRegistry>>,
     /// The terminal capability of the Service.
     terminal: Arc<TerminalService>,
+    /// The files capability of the Service.
+    files: Arc<FilesService>,
     /// Whether a terminal stream gets an echo in place of the relay.
     /// Test use only.
     #[cfg(any(test, feature = "test-util"))]
@@ -1093,11 +1112,13 @@ impl StreamGate {
         trust_store: Arc<Mutex<TrustStore>>,
         providers: Arc<Mutex<ProviderRegistry>>,
         terminal: Arc<TerminalService>,
+        files: Arc<FilesService>,
     ) -> Self {
         Self {
             trust_store,
             providers,
             terminal,
+            files,
             #[cfg(any(test, feature = "test-util"))]
             echo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -1139,6 +1160,23 @@ impl StreamGate {
                     return true;
                 }
                 self.terminal.serve(handle, peer.clone(), name);
+                drop(store);
+                true
+            }
+            Capability::Files => {
+                // The hand-over runs under the trust lock too. A revoke
+                // that takes the lock first leaves no grant to find here.
+                let Ok(store) = self.trust_store.lock() else {
+                    return false;
+                };
+                if store
+                    .get(peer)
+                    .and_then(|record| record.control_grant.as_ref())
+                    .is_none()
+                {
+                    return false;
+                }
+                self.files.serve(files::FilesStreamHandle::new(handle));
                 drop(store);
                 true
             }
@@ -1741,11 +1779,16 @@ impl Daemon {
         let processes = Arc::new(ProcessRegistry::new());
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
         let providers = Arc::new(Mutex::new(ProviderRegistry::new()));
+        // The files capability serves from the start too.
+        let files = Arc::new(FilesService::new());
         match providers.lock() {
-            Ok(mut registry) => registry.register(Arc::clone(&terminal) as Arc<dyn Provider>),
+            Ok(mut registry) => {
+                registry.register(Arc::clone(&terminal) as Arc<dyn Provider>);
+                registry.register(Arc::clone(&files) as Arc<dyn Provider>);
+            }
             Err(_) => {
                 return Err(DaemonError::Io {
-                    context: "register the terminal provider".to_string(),
+                    context: "register the providers".to_string(),
                     source: std::io::Error::other("the provider registry lock is poisoned"),
                 });
             }
@@ -1783,6 +1826,7 @@ impl Daemon {
             providers,
             processes,
             terminal,
+            files,
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
             dial_gates: Mutex::new(HashMap::new()),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
@@ -1886,6 +1930,7 @@ impl Daemon {
             Arc::clone(&self.trust_store),
             Arc::clone(&self.providers),
             Arc::clone(&self.terminal),
+            Arc::clone(&self.files),
         );
         #[cfg(any(test, feature = "test-util"))]
         {
@@ -1975,6 +2020,11 @@ impl Daemon {
     /// Return the terminal capability of this Service.
     pub fn terminal(&self) -> &Arc<TerminalService> {
         &self.terminal
+    }
+
+    /// Return the files capability of this Service.
+    pub fn files(&self) -> &Arc<FilesService> {
+        &self.files
     }
 
     /// Return the shared process registry.
