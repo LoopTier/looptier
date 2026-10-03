@@ -3021,8 +3021,9 @@ pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 /// How long a ping waits at the dial gate of its Point.
 ///
 /// Another command of the Point can dial at the same time. The ping
-/// waits for the end of that dial, so the two dials never overlap. The
-/// client reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr`
+/// waits for the end of that dial, so the two dials never overlap. A
+/// path list and the reverse path of `grant add` wait the same time.
+/// The client reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr`
 /// crate) covers this wait, so the constant is public.
 pub const PING_DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
 
@@ -5186,11 +5187,19 @@ where
 /// Errors from the outbound dial.
 #[derive(Debug)]
 pub enum DialError {
-    /// Another request of this Point holds the admission of the peer.
+    /// Another dial of the peer holds its admission or its Session.
     ///
-    /// One candidate of a peer runs its admission at a time. A second
-    /// request of the same Point waits for the Session of the first.
+    /// One candidate of a peer runs its admission at a time. The error
+    /// comes when the admission place is taken. It also comes when the
+    /// wait for the Session of another dial ends with no Session. A dial
+    /// for a named network gives it when each of its dials ended on a
+    /// Session that closed.
     AdmissionBusy,
+    /// Another command of this Point held the dial gate of the peer.
+    ///
+    /// The command waited at the gate past its bound. No Session served
+    /// it without a dial, so it stopped. It never dials beside the gate.
+    GateBusy,
     /// The peer is not in the trust store.
     NoLink,
     /// No address is available for the peer.
@@ -5235,6 +5244,7 @@ impl std::fmt::Display for DialError {
             Self::AdmissionBusy => {
                 write!(f, "{}", session_lifecycle::AdmissionError::NoAdmissionPlace)
             }
+            Self::GateBusy => write!(f, "another command of this Point dials the peer"),
             Self::NoLink => write!(f, "the peer is not linked"),
             Self::NoAddress => write!(f, "no address available for the peer"),
             Self::ConnectFailed(d) => write!(f, "connect failed: {d}"),
@@ -5288,7 +5298,8 @@ pub enum ReverseGrantError {
 /// person acts at the peer, and no request appears there.
 ///
 /// The call uses the open Session, or dials the peer in the order of
-/// the dial walk. It then opens the `grant` stream. The peer checks its
+/// the dial walk, behind the dial gate of the Point. It then opens the
+/// `grant` stream. The peer checks its
 /// own grant of this Point, writes its control-link marker, and answers.
 /// This Point writes the grant of the peer on that answer, and on
 /// nothing else.
@@ -5299,13 +5310,11 @@ pub async fn grant_add_over_session(
     daemon: &Arc<Daemon>,
     peer: &DeviceId,
 ) -> Result<GrantStreamAnswer, ReverseGrantError> {
-    let request = match daemon.session_request(peer) {
-        Ok(Some(request)) => request,
-        Ok(None) => dial_session_by_id(daemon, peer)
-            .await
-            .map_err(ReverseGrantError::Dial)?,
-        Err(error) => return Err(ReverseGrantError::Dial(admission_error_to_dial(error))),
-    };
+    // The dial gate of the Point stays held to the answer of the peer.
+    // The grant stream has no local open reply, so only that answer
+    // proves the stream. A command that waits at the gate then reads it.
+    let (opened, _hold) = router::gated_session(daemon, peer, None, PING_DIAL_GATE_WAIT).await;
+    let request = opened.map_err(ReverseGrantError::Dial)?;
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     if request
