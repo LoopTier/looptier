@@ -5153,13 +5153,22 @@ mod tests {
             let point = point.clone();
             tokio::spawn(async move { open_terminal_stream(&daemon, &point, None).await })
         };
-        // The ping starts when the terminal command holds the gate.
+        // The ping starts when the terminal command holds the gate. A
+        // terminal command that ends with no hold never took the gate.
         let gate = ends.controller.dial_gate(&ends.target);
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-        while gate.try_lock().is_ok() && tokio::time::Instant::now() < deadline {
+        let mut held = false;
+        while !terminal.is_finished() && tokio::time::Instant::now() < deadline {
+            if gate.try_lock().is_err() {
+                held = true;
+                break;
+            }
             tokio::task::yield_now().await;
         }
         drop(gate);
+        if !held {
+            return Some("the terminal command must dial behind the gate".to_string());
+        }
         let ping = {
             let daemon = Arc::clone(&ends.controller);
             let params = encode_body(&PointParams {
