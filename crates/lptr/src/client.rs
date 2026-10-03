@@ -216,35 +216,35 @@ pub async fn call_simple(data_dir: &Path, cmd: &str) -> Result<Option<Vec<u8>>, 
     call_with_params(data_dir, cmd, &[]).await
 }
 
+/// The deadline for the first reply of a command, in seconds.
+///
+/// A terminal command gets [`TERMINAL_FIRST_READ_TIMEOUT_SECS`]. Every
+/// other command gets [`CLIENT_REPLY_TIMEOUT_SECS`]. `terminal result`
+/// reads its stream with no deadline, through [`call_stream_unbounded`].
+pub fn first_reply_deadline(cmd: &str) -> u64 {
+    match cmd {
+        CMD_TERMINAL_EXEC | CMD_TERMINAL_NEW | CMD_TERMINAL_ATTACH | CMD_TERMINAL_LIST
+        | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => TERMINAL_FIRST_READ_TIMEOUT_SECS,
+        _ => CLIENT_REPLY_TIMEOUT_SECS,
+    }
+}
+
 /// Send a command with CBOR-encoded parameters and return the final result.
 ///
-/// The wait for the reply is bounded by [`CLIENT_REPLY_TIMEOUT_SECS`].
-/// A service that accepts the connection and never answers produces
+/// The wait for the reply is bounded by [`first_reply_deadline`]. A
+/// service that accepts the connection and never answers produces
 /// [`ClientError::NoReply`].
 pub async fn call_with_params(
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
 ) -> Result<Option<Vec<u8>>, ClientError> {
-    call_within(data_dir, cmd, params, CLIENT_REPLY_TIMEOUT_SECS).await
-}
-
-/// Send a command with CBOR-encoded parameters, with its own deadline.
-///
-/// The call is [`call_with_params`] with a reply deadline of
-/// `deadline_secs` seconds. A terminal command passes
-/// [`TERMINAL_FIRST_READ_TIMEOUT_SECS`].
-pub async fn call_within(
-    data_dir: &Path,
-    cmd: &str,
-    params: &[u8],
-    deadline_secs: u64,
-) -> Result<Option<Vec<u8>>, ClientError> {
     let stream = connect(data_dir).await?;
-    let deadline = Duration::from_secs(deadline_secs);
+    let secs = first_reply_deadline(cmd);
+    let deadline = Duration::from_secs(secs);
     match tokio::time::timeout(deadline, exchange(stream, cmd, params)).await {
         Ok(result) => result,
-        Err(_) => Err(ClientError::NoReply(deadline_secs)),
+        Err(_) => Err(ClientError::NoReply(secs)),
     }
 }
 
@@ -328,8 +328,8 @@ pub enum StreamEnd {
 /// message. `on_update` reads the body of each update. The call
 /// returns the result body of the final message.
 ///
-/// The deadline [`TERMINAL_FIRST_READ_TIMEOUT_SECS`] covers the first
-/// server message alone. That message reports the start of the command,
+/// The deadline of [`first_reply_deadline`] covers the first server
+/// message alone. That message reports the start of the command,
 /// or it refuses it. After it no deadline applies, because a silent
 /// command can run for any time.
 ///
@@ -350,7 +350,7 @@ pub async fn call_stream<F>(
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
-    let first_bound = Some(TERMINAL_FIRST_READ_TIMEOUT_SECS);
+    let first_bound = Some(first_reply_deadline(cmd));
     stream_with(data_dir, cmd, params, on_update, stop, first_bound).await
 }
 
@@ -1018,6 +1018,89 @@ mod tests {
              ({TERMINAL_FIRST_READ_TIMEOUT_SECS} s) must stay above the open phase: \
              the settle bound, the stream open, and the gate answer ({open} s)"
         );
+    }
+
+    /// Every terminal command reads its first reply under the terminal
+    /// deadline. Another command keeps the deadline of a simple call.
+    ///
+    /// Falsification: drop `CMD_TERMINAL_LIST` from the terminal arm of
+    /// `first_reply_deadline`. The assertion then goes RED.
+    #[test]
+    fn terminal_commands_get_the_terminal_deadline() {
+        for cmd in [
+            CMD_TERMINAL_EXEC,
+            CMD_TERMINAL_NEW,
+            CMD_TERMINAL_ATTACH,
+            CMD_TERMINAL_LIST,
+            CMD_TERMINAL_SHOW,
+            CMD_TERMINAL_STOP,
+        ] {
+            assert_eq!(
+                first_reply_deadline(cmd),
+                TERMINAL_FIRST_READ_TIMEOUT_SECS,
+                "{cmd} reads its first reply under the terminal deadline"
+            );
+        }
+        assert_eq!(
+            first_reply_deadline(CMD_NETWORK_LIST),
+            CLIENT_REPLY_TIMEOUT_SECS,
+            "a simple call keeps its deadline"
+        );
+    }
+
+    /// One service that reads the request and then stays silent.
+    ///
+    /// The call binds the socket of the data directory and waits for
+    /// one client. It holds the connection open and sends nothing.
+    fn serve_silent(dir: &Path) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(dir.join("lptr.sock")).expect("the socket must bind");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("the client must connect");
+            let _request: ClientMsg = read_msg(&mut stream).await.expect("the request must read");
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            drop(stream);
+        })
+    }
+
+    /// Each call waits the deadline of its command for the first reply.
+    ///
+    /// A silent service holds a terminal list, a terminal exec, and a
+    /// network list. The two terminal commands end at the terminal
+    /// deadline, and the network list ends at the deadline of a simple
+    /// call. The error names the deadline that the call used. The clock
+    /// of the test is paused, so the test takes no real time.
+    ///
+    /// Falsification: let `call_with_params` or `call_stream` take the
+    /// deadline of a simple call. That call then names 90 seconds, and
+    /// the test goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn each_call_waits_the_deadline_of_its_command() {
+        let cases = [
+            (CMD_TERMINAL_LIST, false, TERMINAL_FIRST_READ_TIMEOUT_SECS),
+            (CMD_TERMINAL_EXEC, true, TERMINAL_FIRST_READ_TIMEOUT_SECS),
+            (CMD_NETWORK_LIST, false, CLIENT_REPLY_TIMEOUT_SECS),
+        ];
+        for (cmd, stream, deadline) in cases {
+            let dir = tempfile::TempDir::new().expect("the data directory must exist");
+            let service = serve_silent(dir.path());
+            let started = tokio::time::Instant::now();
+            let waited = if stream {
+                call_stream(dir.path(), cmd, &[], |_| Ok(()), None)
+                    .await
+                    .map(|_| ())
+            } else {
+                call_with_params(dir.path(), cmd, &[]).await.map(|_| ())
+            };
+            assert!(
+                matches!(waited, Err(ClientError::NoReply(secs)) if secs == deadline),
+                "{cmd} must wait {deadline} s for its first reply: {waited:?}"
+            );
+            assert!(
+                started.elapsed() >= Duration::from_secs(deadline),
+                "{cmd} waits its whole deadline"
+            );
+            service.abort();
+        }
     }
 
     /// The first reply of a stream has a deadline, and a later reply has

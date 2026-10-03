@@ -798,7 +798,7 @@ fn main() {
                     network: network.network,
                 })
                 .ok();
-                let result = cmd_terminal_ipc(
+                let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_TERMINAL_NEW,
@@ -823,7 +823,7 @@ fn main() {
                     network: network.network,
                 })
                 .ok();
-                let result = cmd_terminal_ipc(
+                let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_TERMINAL_LIST,
@@ -856,7 +856,7 @@ fn main() {
                     network: network.network,
                 })
                 .ok();
-                let result = cmd_terminal_ipc(
+                let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_TERMINAL_SHOW,
@@ -885,7 +885,7 @@ fn main() {
                     network: network.network,
                 })
                 .ok();
-                let result = cmd_terminal_ipc(
+                let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_TERMINAL_STOP,
@@ -1324,43 +1324,16 @@ fn cmd_ipc_simple(
 
 /// Run an IPC command with parameters.
 fn cmd_ipc_with_params(
-    cat: &Catalog,
-    data_dir: &Path,
-    cmd: &str,
-    params: &[u8],
-    on_result: impl FnOnce(&[u8]) -> Result<(), String>,
-) -> Result<(), CliError> {
-    let deadline = client::CLIENT_REPLY_TIMEOUT_SECS;
-    cmd_ipc_within(cat, data_dir, cmd, params, deadline, on_result)
-}
-
-/// Run a terminal command with parameters and one final reply.
-///
-/// The reply carries the first-reply deadline of a terminal command.
-fn cmd_terminal_ipc(
-    cat: &Catalog,
-    data_dir: &Path,
-    cmd: &str,
-    params: &[u8],
-    on_result: impl FnOnce(&[u8]) -> Result<(), String>,
-) -> Result<(), CliError> {
-    let deadline = client::TERMINAL_FIRST_READ_TIMEOUT_SECS;
-    cmd_ipc_within(cat, data_dir, cmd, params, deadline, on_result)
-}
-
-/// Run an IPC command with parameters and a reply deadline in seconds.
-fn cmd_ipc_within(
     _cat: &Catalog,
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
-    deadline_secs: u64,
     on_result: impl FnOnce(&[u8]) -> Result<(), String>,
 ) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
     rt.block_on(async {
-        let result = client::call_within(data_dir, cmd, params, deadline_secs)
+        let result = client::call_with_params(data_dir, cmd, params)
             .await
             .map_err(CliError::Client)?;
 

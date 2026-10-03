@@ -70,7 +70,9 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(30);
 ///
 /// The Service may dial the Point and start the holder first. The bound
 /// is the first-reply deadline of a terminal command.
-const ATTACH_BOUND: Duration = Duration::from_secs(client::TERMINAL_FIRST_READ_TIMEOUT_SECS);
+fn attach_bound() -> Duration {
+    Duration::from_secs(client::first_reply_deadline(CMD_TERMINAL_ATTACH))
+}
 
 /// The variable that names the event log of a test build.
 ///
@@ -271,17 +273,18 @@ pub async fn run(
 /// Wait for the attach answer of the Target.
 ///
 /// A new session answers `session_started` first. `early` takes each
-/// message before `attached`. The wait has the bound [`ATTACH_BOUND`]. A
+/// message before `attached`. The wait has the bound [`attach_bound`]. A
 /// refusal of the Service or the Target gives its error.
 async fn wait_attached(
     server: &mut mpsc::Receiver<Result<ServerMsg, ClientError>>,
     mut early: impl FnMut(&SessionMsg),
 ) -> Result<Joined, ClientError> {
-    let deadline = Instant::now() + ATTACH_BOUND;
+    let bound = attach_bound();
+    let deadline = Instant::now() + bound;
     loop {
         let message = tokio::time::timeout_at(deadline, server.recv())
             .await
-            .map_err(|_| ClientError::NoReply(ATTACH_BOUND.as_secs()))?;
+            .map_err(|_| ClientError::NoReply(bound.as_secs()))?;
         match message {
             Some(Ok(ServerMsg::Update { body })) => match session_msg::decode(&body) {
                 Ok(SessionMsg::Attached {
@@ -828,6 +831,20 @@ fn report(cat: &Catalog, error: &ClientError) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wait for the attach answer has the deadline of a terminal
+    /// command.
+    ///
+    /// Falsification: let `attach_bound` take the deadline of a simple
+    /// call. The assertion then goes RED.
+    #[test]
+    fn the_attach_wait_has_the_terminal_deadline() {
+        assert_eq!(
+            attach_bound().as_secs(),
+            client::TERMINAL_FIRST_READ_TIMEOUT_SECS,
+            "the attach wait covers the open phase of the Service"
+        );
+    }
 
     /// The outbox keeps the order of the messages and every key.
     ///
