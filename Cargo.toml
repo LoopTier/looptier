@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/lptr",
+    "crates/lptr-cap-files",
     "crates/lptr-cap-terminal",
     "crates/lptr-daemon",
     "crates/lptr-grid",

@@ -1,0 +1,537 @@
+//! The messages of the files stream.
+//!
+//! A files stream of a linked Session carries these messages. Every
+//! message is one CBOR map in one body, and its `type` field names the
+//! message. The first message of the Controller is one request. The
+//! Target answers it and closes the stream.
+//!
+//! Every field of a message comes from the peer. The decode checks the
+//! size of the body first, and it checks every field bound after it
+//! reads the map. The encode runs the same checks, so no message leaves
+//! this end over a bound. The order of the messages is the work of the
+//! two ends, not of this codec.
+
+use lptr_proto::MAX_FRAME_PAYLOAD;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// The largest body of one message, in bytes.
+///
+/// One body fills at most one DATA frame of the wire.
+pub const MAX_BODY_BYTES: usize = MAX_FRAME_PAYLOAD;
+
+/// The largest path of a request or an answer, in bytes.
+///
+/// The bound is the `PATH_MAX` of Linux and macOS.
+pub const MAX_PATH_BYTES: usize = 4_096;
+
+/// The largest name of one entry, in bytes.
+///
+/// Linux allows 255 bytes. macOS allows 255 UTF-16 units, which take at
+/// most 765 bytes in UTF-8. The bound holds both.
+pub const MAX_NAME_BYTES: usize = 1_024;
+
+/// The largest time text, error code, or other label, in bytes.
+pub const MAX_LABEL_BYTES: usize = 64;
+
+/// The CBOR recursion limit of one message.
+///
+/// The deepest message holds a map in a list in a map. The limit leaves
+/// room for that and bounds the work of a malformed body.
+const CBOR_RECURSION_LIMIT: usize = 8;
+
+/// A path or a name as the file system holds it.
+///
+/// A file system name is a byte string. A name that is valid UTF-8
+/// travels as a CBOR text string. Every other name travels as a CBOR
+/// byte string, so no byte changes on the way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WireBytes(pub Vec<u8>);
+
+impl WireBytes {
+    /// The bytes of the value.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The length of the value in bytes.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the value holds no byte.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<Vec<u8>> for WireBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<&str> for WireBytes {
+    fn from(text: &str) -> Self {
+        Self(text.as_bytes().to_vec())
+    }
+}
+
+impl Serialize for WireBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match std::str::from_utf8(&self.0) {
+            Ok(text) => serializer.serialize_str(text),
+            Err(_) => serializer.serialize_bytes(&self.0),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WireBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WireBytesVisitor)
+    }
+}
+
+/// The visitor of [`WireBytes`]: a text string or a byte string.
+struct WireBytesVisitor;
+
+impl serde::de::Visitor<'_> for WireBytesVisitor {
+    type Value = WireBytes;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a text string or a byte string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<WireBytes, E> {
+        Ok(WireBytes(value.as_bytes().to_vec()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<WireBytes, E> {
+        Ok(WireBytes(value.into_bytes()))
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<WireBytes, E> {
+        Ok(WireBytes(value.to_vec()))
+    }
+
+    fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<WireBytes, E> {
+        Ok(WireBytes(value))
+    }
+}
+
+/// The kind of one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    /// A folder.
+    Folder,
+    /// A regular file.
+    File,
+    /// A symbolic link. The Target never follows it.
+    Link,
+    /// A FIFO, a device node, or a socket.
+    Other,
+}
+
+impl EntryKind {
+    /// The wire word of the kind.
+    pub fn as_word(self) -> &'static str {
+        match self {
+            EntryKind::Folder => "folder",
+            EntryKind::File => "file",
+            EntryKind::Link => "link",
+            EntryKind::Other => "other",
+        }
+    }
+}
+
+/// One entry of a listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// The name of the entry in its folder.
+    pub name: WireBytes,
+    /// The kind of the entry.
+    pub kind: EntryKind,
+    /// The size in bytes. A link gives the length of its target text.
+    pub size: u64,
+    /// The modification time: RFC 3339, UTC, nanoseconds when known.
+    pub mtime: String,
+    /// The Unix mode bits: the permissions and the three special bits.
+    pub mode: u32,
+    /// Whether the name starts with `.`.
+    pub hidden: bool,
+    /// The target text of a link. Absent for every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<WireBytes>,
+}
+
+impl Entry {
+    /// Check every bound of the entry.
+    fn check(&self) -> Result<(), FilesMsgError> {
+        bound("name", self.name.len(), MAX_NAME_BYTES)?;
+        bound("mtime", self.mtime.len(), MAX_LABEL_BYTES)?;
+        if let Some(target) = &self.target {
+            bound("target", target.len(), MAX_PATH_BYTES)?;
+        }
+        Ok(())
+    }
+}
+
+/// One message of the files stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FilesMsg {
+    /// The request to list one folder.
+    ///
+    /// The Target sends every entry with its `hidden` flag. The
+    /// Controller filters the hidden entries.
+    DirList {
+        /// The path of the folder, as the person wrote it.
+        path: String,
+        /// Whether the person asked for the hidden entries.
+        all: bool,
+    },
+    /// The request to describe one path.
+    Stat {
+        /// The path, as the person wrote it.
+        path: String,
+    },
+    /// The first part of a listing.
+    DirEntries {
+        /// The absolute path of the folder on the Target.
+        path: WireBytes,
+        /// The entries of this part.
+        entries: Vec<Entry>,
+        /// Whether a [`FilesMsg::DirEntriesMore`] follows.
+        more: bool,
+    },
+    /// A later part of a listing.
+    DirEntriesMore {
+        /// The entries of this part.
+        entries: Vec<Entry>,
+        /// Whether another part follows.
+        more: bool,
+    },
+    /// The answer to a stat request.
+    StatInfo {
+        /// The absolute path on the Target.
+        path: WireBytes,
+        /// The kind of the path.
+        kind: EntryKind,
+        /// The size in bytes.
+        size: u64,
+        /// The modification time: RFC 3339, UTC, nanoseconds when known.
+        mtime: String,
+        /// The Unix mode bits.
+        mode: u32,
+        /// Whether the last name of the path starts with `.`.
+        hidden: bool,
+        /// The target text of a link.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<WireBytes>,
+        /// The number of direct children of a folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        children: Option<u64>,
+    },
+    /// The error that ends an exchange.
+    Error {
+        /// The error code.
+        code: String,
+        /// The absolute path that the error names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<WireBytes>,
+        /// The error number of the system, for `io_error`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        errno: Option<i32>,
+    },
+}
+
+impl FilesMsg {
+    /// Whether the message is a request of the Controller.
+    pub fn is_request(&self) -> bool {
+        matches!(self, FilesMsg::DirList { .. } | FilesMsg::Stat { .. })
+    }
+
+    /// Check every bound of the message.
+    fn check(&self) -> Result<(), FilesMsgError> {
+        match self {
+            FilesMsg::DirList { path, .. } | FilesMsg::Stat { path } => {
+                bound("path", path.len(), MAX_PATH_BYTES)
+            }
+            FilesMsg::DirEntries { path, entries, .. } => {
+                bound("path", path.len(), MAX_PATH_BYTES)?;
+                entries.iter().try_for_each(Entry::check)
+            }
+            FilesMsg::DirEntriesMore { entries, .. } => entries.iter().try_for_each(Entry::check),
+            FilesMsg::StatInfo {
+                path,
+                mtime,
+                target,
+                ..
+            } => {
+                bound("path", path.len(), MAX_PATH_BYTES)?;
+                bound("mtime", mtime.len(), MAX_LABEL_BYTES)?;
+                if let Some(target) = target {
+                    bound("target", target.len(), MAX_PATH_BYTES)?;
+                }
+                Ok(())
+            }
+            FilesMsg::Error { code, path, .. } => {
+                bound("code", code.len(), MAX_LABEL_BYTES)?;
+                if let Some(path) = path {
+                    bound("path", path.len(), MAX_PATH_BYTES)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Why a message did not encode or decode.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FilesMsgError {
+    /// The body passes the frame bound.
+    #[error("the body holds {len} bytes, the limit is {MAX_BODY_BYTES}")]
+    BodyTooLong {
+        /// The length of the body.
+        len: usize,
+    },
+    /// A field passes its bound.
+    #[error("the field {field} holds {len} bytes, the limit is {max}")]
+    FieldTooLong {
+        /// The name of the field.
+        field: &'static str,
+        /// The length of the field.
+        len: usize,
+        /// The bound of the field.
+        max: usize,
+    },
+    /// The body is no message of this protocol.
+    #[error("the body does not decode: {detail}")]
+    Decode {
+        /// What the decoder reported.
+        detail: String,
+    },
+    /// The message did not encode.
+    #[error("the message does not encode: {detail}")]
+    Encode {
+        /// What the encoder reported.
+        detail: String,
+    },
+}
+
+/// Check one field length against its bound.
+fn bound(field: &'static str, len: usize, max: usize) -> Result<(), FilesMsgError> {
+    if len > max {
+        return Err(FilesMsgError::FieldTooLong { field, len, max });
+    }
+    Ok(())
+}
+
+/// Encode one message as a CBOR body.
+///
+/// The call refuses a message over a bound, so no oversize body reaches
+/// the wire.
+pub fn encode(msg: &FilesMsg) -> Result<Vec<u8>, FilesMsgError> {
+    msg.check()?;
+    let mut body = Vec::new();
+    ciborium::into_writer(msg, &mut body).map_err(|error| FilesMsgError::Encode {
+        detail: error.to_string(),
+    })?;
+    if body.len() > MAX_BODY_BYTES {
+        return Err(FilesMsgError::BodyTooLong { len: body.len() });
+    }
+    Ok(body)
+}
+
+/// The length of one entry in a CBOR body, in bytes.
+///
+/// The split rule of a listing adds these lengths to fill one body.
+pub fn entry_len(entry: &Entry) -> Result<usize, FilesMsgError> {
+    let mut body = Vec::new();
+    ciborium::into_writer(entry, &mut body).map_err(|error| FilesMsgError::Encode {
+        detail: error.to_string(),
+    })?;
+    Ok(body.len())
+}
+
+/// Decode one message from a CBOR body.
+///
+/// The body comes from the peer. The call checks the length of the body
+/// before it reads, and it checks every field bound after it reads. The
+/// body holds exactly one CBOR value: a byte after it fails the decode.
+pub fn decode(body: &[u8]) -> Result<FilesMsg, FilesMsgError> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(FilesMsgError::BodyTooLong { len: body.len() });
+    }
+    let mut reader = std::io::Cursor::new(body);
+    let msg: FilesMsg =
+        ciborium::de::from_reader_with_recursion_limit(&mut reader, CBOR_RECURSION_LIMIT).map_err(
+            |error| FilesMsgError::Decode {
+                detail: error.to_string(),
+            },
+        )?;
+    let read = usize::try_from(reader.position()).unwrap_or(usize::MAX);
+    if read != body.len() {
+        return Err(FilesMsgError::Decode {
+            detail: format!(
+                "{} bytes follow the message",
+                body.len().saturating_sub(read)
+            ),
+        });
+    }
+    msg.check()?;
+    Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One entry of each kind for the cases.
+    fn entry(name: &[u8], kind: EntryKind) -> Entry {
+        Entry {
+            name: WireBytes(name.to_vec()),
+            kind,
+            size: 42,
+            mtime: "2026-10-03T10:00:00.123456789Z".to_string(),
+            mode: 0o644,
+            hidden: name.first() == Some(&b'.'),
+            target: (kind == EntryKind::Link).then(|| WireBytes::from("../elsewhere")),
+        }
+    }
+
+    /// Every message of this round survives the encode and the decode.
+    ///
+    /// Falsification: drop the `children` field from the encode of
+    /// `stat_info`. The stat answer then decodes without the count, and
+    /// the test goes RED.
+    #[test]
+    fn every_message_round_trips() {
+        let messages = [
+            FilesMsg::DirList {
+                path: "~/docs".to_string(),
+                all: true,
+            },
+            FilesMsg::Stat {
+                path: String::new(),
+            },
+            FilesMsg::DirEntries {
+                path: WireBytes::from("/home/user"),
+                entries: vec![
+                    entry(b"docs", EntryKind::Folder),
+                    entry(b".hidden", EntryKind::File),
+                    entry(b"l", EntryKind::Link),
+                    entry(b"fifo", EntryKind::Other),
+                ],
+                more: true,
+            },
+            FilesMsg::DirEntriesMore {
+                entries: vec![entry(b"a", EntryKind::File)],
+                more: false,
+            },
+            FilesMsg::StatInfo {
+                path: WireBytes::from("/home/user/docs"),
+                kind: EntryKind::Folder,
+                size: 4096,
+                mtime: "2026-10-03T10:00:00Z".to_string(),
+                mode: 0o755,
+                hidden: false,
+                target: None,
+                children: Some(7),
+            },
+            FilesMsg::Error {
+                code: "io_error".to_string(),
+                path: Some(WireBytes::from("/x")),
+                errno: Some(5),
+            },
+        ];
+        for message in messages {
+            let body = encode(&message).expect("the message encodes");
+            assert_eq!(decode(&body), Ok(message.clone()), "{message:?}");
+        }
+    }
+
+    /// A name that is no UTF-8 keeps every byte. A name that is UTF-8
+    /// travels as text.
+    ///
+    /// Falsification: serialize every value as text with a lossy
+    /// conversion. The byte 0xff then turns into U+FFFD, and the test
+    /// goes RED.
+    #[test]
+    fn a_name_keeps_its_bytes() {
+        let message = FilesMsg::DirEntriesMore {
+            entries: vec![entry(b"bad\xffname", EntryKind::File)],
+            more: false,
+        };
+        let body = encode(&message).expect("the message encodes");
+        assert_eq!(decode(&body), Ok(message));
+
+        let mut text = Vec::new();
+        ciborium::into_writer(&WireBytes::from("plain"), &mut text).expect("encodes");
+        // 0x65 is the CBOR head of a text string of five bytes.
+        assert_eq!(text.first(), Some(&0x65));
+    }
+
+    /// Every bound refuses a field over it, on the encode and on the
+    /// decode.
+    ///
+    /// Falsification: drop the name check from `Entry::check`. The long
+    /// name then passes both ways, and the test goes RED.
+    #[test]
+    fn bounds_refuse_long_fields() {
+        let long_name = FilesMsg::DirEntriesMore {
+            entries: vec![entry(&vec![b'a'; MAX_NAME_BYTES + 1], EntryKind::File)],
+            more: false,
+        };
+        assert!(matches!(
+            encode(&long_name),
+            Err(FilesMsgError::FieldTooLong { field: "name", .. })
+        ));
+        let mut body = Vec::new();
+        ciborium::into_writer(&long_name, &mut body).expect("the raw body encodes");
+        assert!(matches!(
+            decode(&body),
+            Err(FilesMsgError::FieldTooLong { field: "name", .. })
+        ));
+
+        let long_path = FilesMsg::Stat {
+            path: "a".repeat(MAX_PATH_BYTES + 1),
+        };
+        assert!(matches!(
+            encode(&long_path),
+            Err(FilesMsgError::FieldTooLong { field: "path", .. })
+        ));
+
+        let too_long = vec![0u8; MAX_BODY_BYTES + 1];
+        assert_eq!(
+            decode(&too_long),
+            Err(FilesMsgError::BodyTooLong {
+                len: MAX_BODY_BYTES + 1
+            })
+        );
+    }
+
+    /// A body with bytes after the message, and a body of an unknown
+    /// type, both fail the decode.
+    ///
+    /// Falsification: drop the trailing-byte check in `decode`. The
+    /// first body then decodes, and the test goes RED.
+    #[test]
+    fn malformed_bodies_fail() {
+        let mut body = encode(&FilesMsg::Stat {
+            path: "x".to_string(),
+        })
+        .expect("encodes");
+        body.push(0);
+        assert!(matches!(decode(&body), Err(FilesMsgError::Decode { .. })));
+
+        let mut unknown = Vec::new();
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("type", "unknown_request");
+        ciborium::into_writer(&map, &mut unknown).expect("encodes");
+        assert!(matches!(
+            decode(&unknown),
+            Err(FilesMsgError::Decode { .. })
+        ));
+    }
+}

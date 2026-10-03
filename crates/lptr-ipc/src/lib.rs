@@ -435,6 +435,63 @@ pub const ERR_SESSION_ON_OTHER_NETWORK: &str = "session_on_other_network";
 /// The message key of [`ERR_SESSION_ON_OTHER_NETWORK`].
 pub const KEY_SESSION_ON_OTHER_NETWORK: &str = "error-session-on-other-network";
 
+/// Error code of the files capability: the path does not exist.
+pub const ERR_NOT_FOUND: &str = "not_found";
+/// Error code of the files capability: the name exists.
+pub const ERR_EXISTS: &str = "exists";
+/// Error code of the files capability: the path is no file.
+pub const ERR_NOT_A_FILE: &str = "not_a_file";
+/// Error code of the files capability: the path is no folder.
+pub const ERR_NOT_A_FOLDER: &str = "not_a_folder";
+/// Error code of the files capability: the folder is not empty.
+pub const ERR_NOT_EMPTY: &str = "not_empty";
+/// Error code of the files capability: a FIFO, a device node, or a socket.
+pub const ERR_SPECIAL_FILE: &str = "special_file";
+/// Error code of the files capability: the system refused the access
+/// with `EACCES`.
+pub const ERR_PERMISSION_DENIED: &str = "permission_denied";
+/// Error code of the files capability: macOS refused the access to a
+/// protected location with `EPERM`.
+pub const ERR_PROTECTED_FOLDER: &str = "protected_folder";
+/// Error code of the files capability: the disk is full.
+pub const ERR_NO_SPACE: &str = "no_space";
+/// Error code of the files capability: the name is not valid on the
+/// Target.
+pub const ERR_NAME_INVALID: &str = "name_invalid";
+/// Error code of the files capability: the SHA-256 of the two ends
+/// differs.
+pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
+/// Error code of the files capability: another error of the system.
+///
+/// The `errno` argument holds the error number.
+pub const ERR_IO_ERROR: &str = "io_error";
+
+/// The argument of a files error that names the path.
+pub const FILE_ARG_PATH: &str = "path";
+/// The argument of an `io_error` that holds the error number.
+pub const FILE_ARG_ERRNO: &str = "errno";
+
+/// The message key of one error code of the files capability.
+///
+/// A code outside the files capability gives nothing.
+pub fn file_error_key(code: &str) -> Option<&'static str> {
+    Some(match code {
+        ERR_NOT_FOUND => "error-file-not-found",
+        ERR_EXISTS => "error-file-exists",
+        ERR_NOT_A_FILE => "error-file-not-a-file",
+        ERR_NOT_A_FOLDER => "error-file-not-a-folder",
+        ERR_NOT_EMPTY => "error-file-not-empty",
+        ERR_SPECIAL_FILE => "error-file-special",
+        ERR_PERMISSION_DENIED => "error-file-permission-denied",
+        ERR_PROTECTED_FOLDER => "error-file-protected-folder",
+        ERR_NO_SPACE => "error-file-no-space",
+        ERR_NAME_INVALID => "error-file-name-invalid",
+        ERR_HASH_MISMATCH => "error-file-hash-mismatch",
+        ERR_IO_ERROR => "error-file-io",
+        _ => return None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Well-known command names
 // ---------------------------------------------------------------------------
@@ -521,6 +578,12 @@ pub const CMD_PROCESS_LIST: &str = "process_list";
 pub const CMD_PROCESS_SHOW: &str = "process_show";
 /// Command name: stop one process that the Service runs.
 pub const CMD_PROCESS_STOP: &str = "process_stop";
+/// Command name: list one folder of a Point.
+///
+/// The reply streams one update per part of the listing, then a final.
+pub const CMD_FILE_LS: &str = "file_ls";
+/// Command name: describe one path of a Point.
+pub const CMD_FILE_STAT: &str = "file_stat";
 
 /// Every request kind of the IPC surface.
 ///
@@ -562,6 +625,8 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
     CMD_PROCESS_STOP,
+    CMD_FILE_LS,
+    CMD_FILE_STAT,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1455,6 +1520,108 @@ pub struct TerminalResultParams {
     /// A missing value lets the Service pick the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+}
+
+/// Parameters for the `file_ls` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileLsParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path of the folder on the Point, as the person wrote it.
+    pub path: String,
+    /// Whether the person asked for the hidden entries.
+    #[serde(default)]
+    pub all: bool,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// Parameters for the `file_stat` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStatParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path on the Point, as the person wrote it.
+    pub path: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// One entry of a folder of a Point.
+///
+/// A name or a link text is a byte string, because a file system name
+/// need not be UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// The name of the entry in its folder.
+    #[serde(with = "serde_bytes")]
+    pub name: Vec<u8>,
+    /// The kind: `folder`, `file`, `link`, or `other`.
+    pub kind: String,
+    /// The size in bytes.
+    pub size: u64,
+    /// The modification time: RFC 3339, UTC, nanoseconds when known.
+    pub mtime: String,
+    /// The Unix mode bits.
+    pub mode: u32,
+    /// Whether the name starts with `.`.
+    pub hidden: bool,
+    /// The target text of a link.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_serde_bytes"
+    )]
+    pub target: Option<Vec<u8>>,
+}
+
+/// One update of the `file_ls` reply stream: one part of the listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLsUpdate {
+    /// The entries of this part.
+    pub entries: Vec<FileEntry>,
+}
+
+/// The final result of the `file_ls` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLsResult {
+    /// The absolute path of the folder on the Point.
+    #[serde(with = "serde_bytes")]
+    pub path: Vec<u8>,
+}
+
+/// The result of the `file_stat` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStatResult {
+    /// The absolute path on the Point.
+    #[serde(with = "serde_bytes")]
+    pub path: Vec<u8>,
+    /// The kind: `folder`, `file`, `link`, or `other`.
+    pub kind: String,
+    /// The size in bytes.
+    pub size: u64,
+    /// The modification time: RFC 3339, UTC, nanoseconds when known.
+    pub mtime: String,
+    /// The Unix mode bits.
+    pub mode: u32,
+    /// Whether the last name of the path starts with `.`.
+    pub hidden: bool,
+    /// The target text of a link.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_serde_bytes"
+    )]
+    pub target: Option<Vec<u8>>,
+    /// The number of direct children of a folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<u64>,
 }
 
 /// An update of the `terminal_exec` reply stream.

@@ -1,0 +1,31 @@
+[package]
+name = "lptr-cap-files"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LoopTier files capability: the files stream protocol, the file system work, and the stream task."
+
+[lints]
+workspace = true
+
+[dependencies]
+# Every message of the files stream is one CBOR body in one DATA frame.
+ciborium = "0.2.2"
+# The home of the Service user is the base of a relative path.
+dirs = "6.0.0"
+# The error mapping reads the raw error numbers of the system.
+libc = "0.2"
+# The error codes of the protocol cross the IPC unchanged. The IPC
+# crate holds them.
+lptr-ipc = { path = "../lptr-ipc" }
+# The frame bound of the protocol crate is the bound of one body.
+lptr-proto = { path = "../lptr-proto" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+# The stream task runs the file work on the blocking pool.
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
