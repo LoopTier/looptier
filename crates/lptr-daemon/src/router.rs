@@ -311,7 +311,7 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     drop(hold);
     let cmd_tx = match opened {
         Ok(streams) => streams,
-        Err(e) => return dial_error_to_msg(e.into_dial_error()),
+        Err(e) => return dial_error_to_msg(e),
     };
 
     // Send 4 PING probes, 1 second apart. The sequence number is the
@@ -449,7 +449,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     drop(hold);
     let cmd_tx = match opened {
         Ok(streams) => streams,
-        Err(e) => return dial_error_to_msg(e.into_dial_error()),
+        Err(e) => return dial_error_to_msg(e),
     };
 
     // Measure one latency probe when the mux has no recent measurement.
@@ -1239,41 +1239,10 @@ pub(crate) async fn get_or_dial(
 }
 
 /// The detail of the gate error for the user.
-pub(crate) const GATE_BUSY_DETAIL: &str = "another command of this Point dials the peer";
-
-/// Why a command found no Session behind the dial gate.
 ///
-/// The gate state stays inside the Service. The public
-/// [`DialError`] therefore keeps its variants.
-#[derive(Debug)]
-pub(crate) enum GatedError {
-    /// The dial failed, or the live Session does not serve the command.
-    Dial(DialError),
-    /// Another command of this Point held the dial gate past the bound.
-    ///
-    /// No Session served the command without a dial, so it stopped. It
-    /// never dials beside the gate.
-    GateBusy,
-}
-
-impl From<DialError> for GatedError {
-    fn from(error: DialError) -> Self {
-        Self::Dial(error)
-    }
-}
-
-impl GatedError {
-    /// The dial error of a command at the edge of the Service.
-    ///
-    /// The gate state becomes a failed connection with the detail of the
-    /// gate. The IPC error then reads `dial_failed` with that detail.
-    pub(crate) fn into_dial_error(self) -> DialError {
-        match self {
-            Self::Dial(error) => error,
-            Self::GateBusy => DialError::ConnectFailed(GATE_BUSY_DETAIL.to_string()),
-        }
-    }
-}
+/// [`DialError::GateBusy`] reaches the client as `dial_failed` with this
+/// detail.
+pub(crate) const GATE_BUSY_DETAIL: &str = "another command of this Point dials the peer";
 
 /// A hold of the dial gate of one Point.
 ///
@@ -1315,12 +1284,27 @@ pub(crate) async fn gated_session(
     peer_id: &DeviceId,
     network: Option<&PathNetwork>,
     wait: Duration,
-) -> (Result<SessionRequest, GatedError>, Option<GateHold>) {
-    let Some(hold) = take_dial_gate(daemon, peer_id, wait).await else {
-        return (session_without_gate(daemon, peer_id, network), None);
-    };
-    let opened = get_or_dial(daemon, peer_id, network).await;
-    (opened.map_err(GatedError::Dial), Some(hold))
+) -> (Result<SessionRequest, DialError>, Option<GateHold>) {
+    match dial_under_gate(daemon, peer_id, network, wait).await {
+        Some((opened, hold)) => (opened, Some(hold)),
+        None => (session_without_gate(daemon, peer_id, network), None),
+    }
+}
+
+/// Take the dial gate of a Point, then take or dial its Session.
+///
+/// The answer of [`get_or_dial`] comes only with the hold of the gate.
+/// A gate wait past the bound gives nothing, and the call dials nothing.
+/// A command that opens a stream uses this call: it never takes a
+/// Session without a hold.
+pub(crate) async fn dial_under_gate(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
+    wait: Duration,
+) -> Option<(Result<SessionRequest, DialError>, GateHold)> {
+    let hold = take_dial_gate(daemon, peer_id, wait).await?;
+    Some((get_or_dial(daemon, peer_id, network).await, hold))
 }
 
 /// Take the live Session of a peer without the dial gate.
@@ -1332,20 +1316,20 @@ pub(crate) async fn gated_session(
 ///
 /// The call never closes a Session and never dials. The holder of the
 /// gate can open a stream on an unused Session at any time. Such a
-/// Session, and no Session, give [`GatedError::GateBusy`].
+/// Session, and no Session, give [`DialError::GateBusy`].
 pub(crate) fn session_without_gate(
     daemon: &Daemon,
     peer_id: &DeviceId,
     network: Option<&PathNetwork>,
-) -> Result<SessionRequest, GatedError> {
+) -> Result<SessionRequest, DialError> {
     let request = daemon
         .session_request(peer_id)
         .map_err(crate::admission_error_to_dial)?
-        .ok_or(GatedError::GateBusy)?;
+        .ok_or(DialError::GateBusy)?;
     let Some(wanted) = network else {
         return Ok(request);
     };
-    keep_without_close(daemon, request, wanted)?.ok_or(GatedError::GateBusy)
+    keep_without_close(daemon, request, wanted)?.ok_or(DialError::GateBusy)
 }
 
 /// The number of dials of one call of [`dial_named`].
@@ -1577,6 +1561,13 @@ pub fn dial_error_to_ipc(err: DialError) -> IpcError {
                 KEY_SESSION_ON_OTHER_NETWORK,
                 args,
             )
+        }
+        // The gate state crosses IPC as a failed dial. It needs no code
+        // of its own.
+        DialError::GateBusy => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), GATE_BUSY_DETAIL.to_string());
+            IpcError::with_args(ERR_DIAL_FAILED, "error-dial-failed", args)
         }
     }
 }
@@ -3743,7 +3734,7 @@ mod tests {
         let (none, hold) = gated_session(&daemon, &peer, None, wait).await;
         assert!(hold.is_none(), "the command holds no gate");
         assert!(
-            matches!(none, Err(GatedError::GateBusy)),
+            matches!(none, Err(DialError::GateBusy)),
             "no Session gives the gate error: {none:?}"
         );
 
@@ -3766,7 +3757,7 @@ mod tests {
         );
         let (other, _) = gated_session(&daemon, &peer, Some(&overlay), wait).await;
         assert!(
-            matches!(other, Err(GatedError::GateBusy)),
+            matches!(other, Err(DialError::GateBusy)),
             "an unused Session on another network gives the gate error: {other:?}"
         );
         assert!(
@@ -3789,7 +3780,7 @@ mod tests {
         let (_busy, _busy_rx) = register_session(&daemon, busy);
         let (refused, _) = gated_session(&daemon, &peer, Some(&overlay), wait).await;
         match refused {
-            Err(GatedError::Dial(DialError::SessionOnOtherNetwork { network })) => {
+            Err(DialError::SessionOnOtherNetwork { network }) => {
                 assert_eq!(network, "local", "the error must name the live network");
             }
             other => panic!("a Session with a stream must stop the command: {other:?}"),
@@ -3807,7 +3798,7 @@ mod tests {
     /// second assertion then goes RED.
     #[test]
     fn a_gate_error_has_its_own_detail() {
-        let gate = dial_error_to_ipc(GatedError::GateBusy.into_dial_error());
+        let gate = dial_error_to_ipc(DialError::GateBusy);
         let admission = dial_error_to_ipc(DialError::AdmissionBusy);
         assert_eq!(gate.code, ERR_DIAL_FAILED);
         assert_ne!(

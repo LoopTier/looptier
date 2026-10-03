@@ -131,6 +131,30 @@ pub const DIAL_WALK_DEADLINE: Duration = Duration::from_secs(45);
 pub const NAMED_DIAL_DEADLINE: Duration =
     Duration::from_secs(DIAL_WALK_DEADLINE.as_secs() + lptr_secure::HANDSHAKE_TIMEOUT_SECS);
 
+/// The time bound for a terminal command to settle its Session.
+///
+/// A terminal command waits at the dial gate of its Point and then
+/// takes or dials the Session. A wait that runs out makes it wait at
+/// the gate again and dial under the new hold. A busy admission makes
+/// it wait for the Session of another dial. All these steps share this
+/// one bound. At its end the command fails with the gate error.
+///
+/// The client reads the first reply of a terminal command with its own
+/// deadline (`TERMINAL_FIRST_READ_TIMEOUT_SECS` in the `lptr` crate).
+/// That deadline covers this bound and two [`EXEC_ACK_BOUND`] waits, so
+/// the constant is public.
+pub const TERMINAL_SETTLE_DEADLINE: Duration = Duration::from_secs(120);
+
+/// How long the Service waits for one answer of a terminal stream open.
+///
+/// A terminal command waits this long for the reply of its Session to
+/// the stream open. It then waits this long again for the answer of the
+/// gate of the Target. The gate answers from its own state, so the
+/// answer comes at once. The bound covers a Target that stops under the
+/// request. The client deadline of a terminal command covers both
+/// waits, so the constant is public.
+pub const EXEC_ACK_BOUND: Duration = Duration::from_secs(10);
+
 /// Close the node of a Tailscale join that the service gave up.
 ///
 /// The join call of the embedded node blocks its thread and offers no
@@ -5197,7 +5221,11 @@ where
 // ---------------------------------------------------------------------------
 
 /// Errors from the outbound dial.
+///
+/// A later release can add a variant, so a match outside this crate
+/// needs a wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DialError {
     /// Another dial of the peer holds its admission or its Session.
     ///
@@ -5243,6 +5271,11 @@ pub enum DialError {
         /// The name of the network of the live Session.
         network: String,
     },
+    /// Another command of this Point held the dial gate past the bound.
+    ///
+    /// No Session served the command without a dial, so the command
+    /// stopped. It never dials beside the gate.
+    GateBusy,
 }
 
 impl std::fmt::Display for DialError {
@@ -5271,6 +5304,7 @@ impl std::fmt::Display for DialError {
             Self::SessionOnOtherNetwork { network } => {
                 write!(f, "the session runs over the network {network}")
             }
+            Self::GateBusy => write!(f, "{}", router::GATE_BUSY_DETAIL),
         }
     }
 }
@@ -5314,8 +5348,8 @@ pub enum ReverseGrantError {
 /// [`GrantStreamAnswer`]. Only [`GrantStreamAnswer::Written`] writes.
 ///
 /// Another command of this Point can hold the dial gate past the bound
-/// of the wait. With no Session to take, the error is then
-/// [`DialError::ConnectFailed`] with the detail of the gate.
+/// of the wait. The error is then [`DialError::GateBusy`], and the call
+/// opens no stream, even on a live Session.
 pub async fn grant_add_over_session(
     daemon: &Arc<Daemon>,
     peer: &DeviceId,
@@ -5323,8 +5357,12 @@ pub async fn grant_add_over_session(
     // The dial gate of the Point stays held to the answer of the peer.
     // The grant stream has no local open reply, so only that answer
     // proves the stream. A command that waits at the gate then reads it.
-    let (opened, _hold) = router::gated_session(daemon, peer, None, PING_DIAL_GATE_WAIT).await;
-    let request = opened.map_err(|error| ReverseGrantError::Dial(error.into_dial_error()))?;
+    let Some((opened, _hold)) =
+        router::dial_under_gate(daemon, peer, None, PING_DIAL_GATE_WAIT).await
+    else {
+        return Err(ReverseGrantError::Dial(DialError::GateBusy));
+    };
+    let request = opened.map_err(ReverseGrantError::Dial)?;
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     if request
