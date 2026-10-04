@@ -734,7 +734,7 @@ const CLIPBOARD_KEYS: &[&str] = &[
 /// catalog. The English assertion goes RED. Drop a clipboard key from
 /// the pending list. The locale loop goes RED until the translation.
 #[test]
-fn f012_keys_in_every_locale() {
+fn clipboard_keys_in_every_locale() {
     let en_keys = en_catalog_keys();
     for key in CLIPBOARD_KEYS {
         assert!(en_keys.contains(*key), "English misses {key}");

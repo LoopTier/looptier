@@ -112,8 +112,8 @@ pub enum Origin {
     /// A LoopTier Controller wrote the item through this Service.
     #[serde(rename = "controller")]
     Controller {
-        /// The Device ID of the Controller. It is the short ID when the
-        /// Service does not know the full one.
+        /// The full Device ID of the Controller, from a trusted Point
+        /// record of the Target.
         id: String,
         /// The short Device ID of the Controller.
         short_id: String,
