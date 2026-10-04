@@ -845,8 +845,8 @@ const FAILED_INPUT_BOUND: Duration = Duration::from_secs(10);
 /// The error of a put after an input write failed.
 ///
 /// A Service that ended the put sent its final error first, and it then
-/// closed the connection. A failure of this end gets no final, so the
-/// wait has a bound, and the write error is the answer.
+/// closed the connection. A failure of this end gets no final. The wait
+/// therefore has a bound, and the write error is then the answer.
 async fn after_failed_input(
     messages: &mut tokio::sync::mpsc::Receiver<Result<lptr_ipc::ServerMsg, ClientError>>,
     error: ClientError,
