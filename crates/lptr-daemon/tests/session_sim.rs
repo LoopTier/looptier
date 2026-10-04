@@ -7708,6 +7708,53 @@ impl ExecService {
     }
 }
 
+impl ExecService {
+    /// Run `grant add` toward a peer and read the final answer.
+    ///
+    /// The answer is the state of the result, or the error code of the
+    /// Service.
+    async fn grant_add(&self, peer: &DeviceId) -> Result<String, String> {
+        let mut client = tokio::net::UnixStream::connect(&self.socket).await.unwrap();
+        let params = lptr_ipc::encode_body(&lptr_ipc::GrantAddParams {
+            point: peer.full(),
+            network: None,
+            peer: None,
+        })
+        .unwrap();
+        lptr_ipc::write_msg(
+            &mut client,
+            &lptr_ipc::ClientMsg::Request {
+                v: lptr_ipc::PROTOCOL_VERSION,
+                cmd: lptr_ipc::CMD_GRANT_ADD.to_string(),
+                params,
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            let message =
+                tokio::time::timeout(Duration::from_secs(60), lptr_ipc::read_msg(&mut client))
+                    .await
+                    .expect("the command must answer in time")
+                    .expect("the answer must decode");
+            match message {
+                lptr_ipc::ServerMsg::Update { .. } => {}
+                lptr_ipc::ServerMsg::Final {
+                    ok: true, result, ..
+                } => {
+                    let result: lptr_ipc::GrantAddResult = result
+                        .map(|body| lptr_ipc::decode_body(&body).unwrap())
+                        .unwrap();
+                    return Ok(result.state);
+                }
+                lptr_ipc::ServerMsg::Final { error, .. } => {
+                    return Err(error.map(|error| error.code).unwrap_or_default());
+                }
+            }
+        }
+    }
+}
+
 /// A dial that the peer refuses reports the refusal at once from both ends.
 ///
 /// The peer forgets the caller, so its listener refuses the dial after
@@ -7747,6 +7794,92 @@ async fn a_refused_dial_reports_at_once_from_both_ends() {
             elapsed < Duration::from_secs(1),
             "from the loser {from_loser}: the refusal comes at once, not after {elapsed:?}"
         );
+    }
+}
+
+/// `grant add` over a Session that the peer drains retries once.
+///
+/// The reverse grant stream meets the drain like a terminal open. The
+/// peer refuses it with `session_draining`. The opener retries once on
+/// the active Session, and the grant is written. A second refusal reads
+/// as a lost Session, never as an internal error.
+///
+/// Falsification: in `open_grant_stream`, never retry on the drain
+/// refusal. The first command then fails, and the case goes RED. Map
+/// `session_draining` to the internal error in `refusal_to_ipc_error`.
+/// The second command then reads `internal_error`, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_add_on_a_draining_session_retries_on_the_winner() {
+    let capture = capture_across_threads();
+    for second_refusal in [false, true] {
+        // The second drain outlives the wait of the retry.
+        let drain = OneSidedDrain::start(if second_refusal { "14" } else { "3" }).await;
+        let points = Arc::clone(&drain.points);
+        let winner = points.winner.id();
+        // The loser gives the grant again: its record keeps the control link.
+        assert!(
+            points
+                .loser
+                .daemon
+                .trust_store()
+                .lock()
+                .unwrap()
+                .remove_grant(&winner)
+                .unwrap()
+        );
+        let runner = Arc::clone(&points);
+        let target = winner.clone();
+        let command = tokio::spawn(async move { runner.loser.grant_add(&target).await });
+        wait_until("the grant open meets the drain and retries", || {
+            !retry_lines(&capture, drain.lost).is_empty()
+        })
+        .await;
+        assert!(
+            retries_name(&capture, drain.lost, "session_draining"),
+            "the retry line names the drain refusal"
+        );
+        if !second_refusal {
+            drop(drain.inbound);
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(60), command)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry_lines(&capture, drain.lost).len(), 1, "one retry");
+        let granted = points
+            .loser
+            .daemon
+            .trust_store()
+            .lock()
+            .unwrap()
+            .get(&winner)
+            .is_some_and(|record| record.control_grant.is_some());
+        if second_refusal {
+            assert_eq!(
+                answer,
+                Err(lptr_ipc::ERR_SESSION_LOST.to_string()),
+                "the second refusal reads as a lost Session"
+            );
+            assert!(!granted, "no grant after the second refusal");
+        } else {
+            assert_eq!(
+                answer,
+                Ok("granted".to_string()),
+                "the retry writes the grant"
+            );
+            assert!(granted, "the grant stands");
+            assert_ne!(
+                points.loser.slots(&winner).0,
+                Some(drain.lost),
+                "the retry ran on the winner Session"
+            );
+        }
+        let first = tokio::time::timeout(Duration::from_secs(60), drain.first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, Ok((0, String::new())), "the first command ends well");
     }
 }
 

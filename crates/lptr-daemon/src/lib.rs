@@ -5598,43 +5598,25 @@ pub enum ReverseGrantError {
 /// Another command of this Point can hold the dial gate past the bound
 /// of the wait. The error is then [`DialError::GateBusy`], and the call
 /// opens no stream, even on a live Session.
+///
+/// The first open can meet the drain of its Session, as a terminal open
+/// can. It then retries once on the active Session of the peer, with
+/// the same triggers and the same wait. The retry takes the gate again.
 pub async fn grant_add_over_session(
     daemon: &Arc<Daemon>,
     peer: &DeviceId,
 ) -> Result<GrantStreamAnswer, ReverseGrantError> {
-    // The dial gate of the Point stays held to the answer of the peer.
-    // The grant stream has no local open reply, so only that answer
-    // proves the stream. A command that waits at the gate then reads it.
-    let Some((opened, hold)) =
-        router::dial_under_gate(daemon, peer, None, PING_DIAL_GATE_WAIT).await
-    else {
-        return Err(ReverseGrantError::Dial(DialError::GateBusy));
+    let answer = match open_grant_stream(daemon, peer, None).await? {
+        GrantOpen::Answer(answer) => answer,
+        GrantOpen::Retry(failed, trigger) => {
+            ipc_server::log_retry(peer, failed, trigger);
+            match open_grant_stream(daemon, peer, Some(failed)).await? {
+                GrantOpen::Answer(answer) => answer,
+                // The retry answers each failure, so this arm takes no input.
+                GrantOpen::Retry(..) => GrantStreamAnswer::SessionEnded,
+            }
+        }
     };
-    let request = opened.map_err(ReverseGrantError::Dial)?;
-
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    if request
-        .try_send(SessionCmd::OpenGrantStream { reply: reply_tx })
-        .is_err()
-    {
-        return Err(ReverseGrantError::Dial(DialError::ConnectFailed(
-            "the session to the peer ended".to_string(),
-        )));
-    }
-
-    let bound = Duration::from_secs(GRANT_STREAM_ANSWER_SECS);
-    let answer = match tokio::time::timeout(bound, reply_rx).await {
-        // The Session task dropped the channel. The Session of this
-        // Point ended under the command, and the peer sent nothing.
-        Ok(Err(_)) => GrantStreamAnswer::SessionEnded,
-        // The bound ran out. The Session stands, so the peer holds the
-        // answer back.
-        Err(_) => GrantStreamAnswer::NoAnswer,
-        Ok(Ok(answer)) => answer,
-    };
-    // The answer ends the use of the Session. The gate opens before the
-    // disk write of the grant, so a slow disk holds no other command.
-    drop(hold);
 
     if answer != GrantStreamAnswer::Written {
         return Ok(answer);
@@ -5655,6 +5637,96 @@ pub async fn grant_add_over_session(
         .add_grant(peer, &key, &name, lptr_trust::store::now_unix())
         .map_err(ReverseGrantError::Store)?;
     Ok(answer)
+}
+
+/// The end of one open of the reverse grant stream.
+enum GrantOpen {
+    /// The answer of the peer, or the end of the Session.
+    Answer(GrantStreamAnswer),
+    /// The open met the drain of its Session. The values name that
+    /// Session and the trigger of the retry.
+    Retry(lptr_secure::session::SessionId, ipc_server::RetryTrigger),
+}
+
+/// Open the reverse grant stream once, behind the dial gate of the Point.
+///
+/// `retry_of` is nothing on the first attempt. That attempt answers
+/// [`GrantOpen::Retry`] after the triggers of a terminal open. The retry
+/// names the Session of the first attempt. While that Session is still
+/// active here, the retry waits for another one.
+async fn open_grant_stream(
+    daemon: &Arc<Daemon>,
+    peer: &DeviceId,
+    retry_of: Option<lptr_secure::session::SessionId>,
+) -> Result<GrantOpen, ReverseGrantError> {
+    // The dial gate of the Point stays held to the answer of the peer.
+    // The grant stream has no local open reply, so only that answer
+    // proves the stream. A command that waits at the gate then reads it.
+    let Some((opened, hold)) =
+        router::dial_under_gate(daemon, peer, None, PING_DIAL_GATE_WAIT).await
+    else {
+        return Err(ReverseGrantError::Dial(DialError::GateBusy));
+    };
+    let request = opened.map_err(ReverseGrantError::Dial)?;
+    let request = match retry_of {
+        Some(failed) if request.id() == failed => {
+            ipc_server::other_active_session(daemon, peer, failed)
+                .await
+                .unwrap_or(request)
+        }
+        _ => request,
+    };
+    let first = retry_of.is_none();
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if request
+        .try_send(SessionCmd::OpenGrantStream { reply: reply_tx })
+        .is_err()
+    {
+        if first && ipc_server::lost_to_the_other_dialer(daemon, peer, &request).await {
+            return Ok(GrantOpen::Retry(
+                request.id(),
+                ipc_server::RetryTrigger::TieBreakLost,
+            ));
+        }
+        return Err(ReverseGrantError::Dial(DialError::ConnectFailed(
+            "the session to the peer ended".to_string(),
+        )));
+    }
+
+    let bound = Duration::from_secs(GRANT_STREAM_ANSWER_SECS);
+    let answer = match tokio::time::timeout(bound, reply_rx).await {
+        // The Session task dropped the channel. The Session of this
+        // Point ended under the command, and the peer sent nothing.
+        Ok(Err(_)) => GrantStreamAnswer::SessionEnded,
+        // The bound ran out. The Session stands, so the peer holds the
+        // answer back.
+        Err(_) => GrantStreamAnswer::NoAnswer,
+        Ok(Ok(answer)) => answer,
+    };
+    if first {
+        match &answer {
+            GrantStreamAnswer::Refused(code) if code == lptr_ipc::ERR_SESSION_DRAINING => {
+                return Ok(GrantOpen::Retry(
+                    request.id(),
+                    ipc_server::RetryTrigger::DrainRefusal,
+                ));
+            }
+            GrantStreamAnswer::SessionEnded
+                if ipc_server::lost_to_the_other_dialer(daemon, peer, &request).await =>
+            {
+                return Ok(GrantOpen::Retry(
+                    request.id(),
+                    ipc_server::RetryTrigger::TieBreakLost,
+                ));
+            }
+            _ => {}
+        }
+    }
+    // The answer ends the use of the Session. The gate opens before the
+    // disk write of the grant, so a slow disk holds no other command.
+    drop(hold);
+    Ok(GrantOpen::Answer(answer))
 }
 
 /// Dial a peer and return the original low-level command sender.

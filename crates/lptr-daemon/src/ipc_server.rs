@@ -1094,7 +1094,7 @@ pub(crate) async fn lost_to_the_other_dialer(
 /// The peer refused an open on `failed` because it drains there. This
 /// end admits the winner soon after. The answer is nothing when no
 /// other Session became active within [`DRAIN_RETRY_WAIT`].
-async fn other_active_session(
+pub(crate) async fn other_active_session(
     daemon: &Arc<Daemon>,
     peer: &lptr_identity::DeviceId,
     failed: lptr_secure::session::SessionId,
@@ -3128,12 +3128,16 @@ async fn run_reverse_grant(
 
 /// Map the refusal code of a gate to the error of the client.
 ///
-/// The two codes of the gate carry their own message. Any other value
-/// is a code that this build does not know. Such a value reads as a
+/// The codes of the gate carry their own message. The drain refusal
+/// reads as a lost Session. Any other value is a code that this build
+/// does not know. Such a value reads as a
 /// failure of the command.
 fn refusal_to_ipc_error(code: &str) -> IpcError {
     match code {
         ERR_NO_GRANT => IpcError::simple(ERR_NO_GRANT, "error-no-grant"),
+        // The retry met the drain again. The command reads a lost
+        // Session, as a terminal open does.
+        ERR_SESSION_DRAINING => IpcError::simple(ERR_SESSION_LOST, "error-session-lost"),
         ERR_NO_PROVIDER => {
             let mut args = BTreeMap::new();
             args.insert("capability".to_string(), "grant".to_string());
