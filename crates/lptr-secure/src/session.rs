@@ -566,8 +566,9 @@ impl SessionTable {
         evicted
     }
 
-    /// Remove the session for a peer, if one exists, and signal its task.
+    /// Remove the active session for a peer, if one exists, and signal its task.
     ///
+    /// The draining session of the peer stays in the table.
     /// The caller can retain the returned metadata without delaying invalidation.
     pub fn remove(&mut self, peer: &DeviceId) -> Option<Session> {
         let session = self.sessions.remove(peer)?;
@@ -628,17 +629,23 @@ impl SessionTable {
         self.invalidate_if_id(peer, id, SessionInvalidation::Removed)
     }
 
-    /// Return a reference to the session for a peer, if one exists.
+    /// Return a reference to the active session for a peer, if one exists.
+    ///
+    /// A draining session is not returned. [`draining`](Self::draining) reads it.
     pub fn get(&self, peer: &DeviceId) -> Option<&Session> {
         self.sessions.get(peer)
     }
 
-    /// Return a mutable reference to the session for a peer, if one exists.
+    /// Return a mutable reference to the active session for a peer, if one exists.
+    ///
+    /// A draining session is not returned.
     pub fn get_mut(&mut self, peer: &DeviceId) -> Option<&mut Session> {
         self.sessions.get_mut(peer)
     }
 
-    /// Return every session of the table in no fixed order.
+    /// Return every active session of the table in no fixed order.
+    ///
+    /// A draining session is not returned. [`iter_draining`](Self::iter_draining) reads those.
     ///
     /// A caller that holds an address, and not a peer, reads the table
     /// this way. The path of a session names the profile and the
