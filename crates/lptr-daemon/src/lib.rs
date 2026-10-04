@@ -3649,9 +3649,15 @@ struct SessionTaskContext {
     gate: Option<StreamGate>,
     /// The cancel signal of the connection of this Session.
     ///
-    /// Session admission sets the signal. A grant revocation turns it
-    /// on, and the loop then ends like a removed Session.
+    /// Session admission sets the signal. The removal of the peer turns
+    /// it on, and the loop then ends like a removed Session.
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The revocation requests of the connection of this Session.
+    ///
+    /// Session admission sets the signal. A grant revocation asks the
+    /// loop to close the streams that the peer opened. A Session with no
+    /// stream of this end then ends like a removed Session.
+    peer_close: Option<session_lifecycle::PeerCloseSignal>,
     /// The bound of one write of this Session.
     ///
     /// The loop closes the Session when a write holds this long. A
@@ -3700,6 +3706,7 @@ impl SessionTaskContext {
             channel_identity,
             gate: None,
             cancel: None,
+            peer_close: None,
             write_stall: Duration::from_secs(SESSION_WRITE_STALL_SECS),
         }
     }
@@ -4068,6 +4075,61 @@ where
     }
 }
 
+/// Wait for the next revocation request of a Session.
+///
+/// A Session without the signal waits on nothing.
+async fn next_revoke(signal: &mut Option<session_lifecycle::PeerCloseSignal>) {
+    match signal {
+        Some(signal) => signal.requested().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Count the open data streams that this end opened on a mux.
+fn own_stream_count(mux: &lptr_secure::mux::Mux) -> usize {
+    mux.data_stream_ids()
+        .into_iter()
+        .filter(|id| !mux.is_peer_stream(*id))
+        .count()
+}
+
+/// Close every open data stream that the peer opened on a Session.
+///
+/// The owner of each stream reads the close. The peer reads one close
+/// frame for each stream. The streams of this end stay. The return
+/// value is the number of closed streams.
+async fn close_peer_streams<S>(
+    stream: &mut S,
+    key_update: &mut lptr_secure::KeyUpdatePolicy,
+    live: &GatedSession<'_>,
+    open: &mut OpenStreams,
+) -> Result<usize, SessionCloseReason>
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    let peer_streams = with_mux(live, |mux| {
+        mux.data_stream_ids()
+            .into_iter()
+            .filter(|id| mux.is_peer_stream(*id))
+            .collect::<Vec<_>>()
+    })?;
+    for &stream_id in &peer_streams {
+        if open.contains_key(&stream_id) {
+            close_handed_stream(stream, key_update, live, open, stream_id).await?;
+            continue;
+        }
+        // A stream with no owner closes on the mux alone.
+        let frame = with_mux(live, |mux| {
+            let frame = mux.build_close_stream(stream_id);
+            mux.close_stream(stream_id);
+            frame
+        })?
+        .map_err(|_| SessionCloseReason::ProtocolViolation)?;
+        write_session_frame(stream, key_update, &frame, live.write_stall).await?;
+    }
+    Ok(peer_streams.len())
+}
+
 /// Close one handed-out stream from this end.
 ///
 /// The owner reads the close event, the mux drops the stream, and the
@@ -4434,8 +4496,19 @@ where
         mut channel_identity,
         gate,
         cancel,
+        peer_close,
         write_stall,
     } = context;
+    // A revocation reaches the end arm of the loop first. That arm
+    // ends a Session with no stream of this end at once, so a held
+    // write never delays it. Else it hands the close of the streams
+    // of the peer to the loop.
+    let peer_close_answer = peer_close
+        .as_ref()
+        .map(session_lifecycle::PeerCloseSignal::answer);
+    let mut peer_close = peer_close;
+    let close_peer_streams_now = tokio::sync::Notify::new();
+    let close_peer_streams_now = &close_peer_streams_now;
 
     // Pending PONG waiters keyed by token.
     let mut pong_waiters: PongWaiters = HashMap::new();
@@ -5113,6 +5186,50 @@ where
                                 None => break SessionCloseReason::CommandChannelClosed,
                             }
                         }
+                        () = close_peer_streams_now.notified() => {
+                            // A grant revocation closes the streams that
+                            // the peer opened. The streams of this end stay.
+                            let live = GatedSession {
+                                sessions: sessions.as_ref(),
+                                peer_id: &peer_id,
+                                session_id,
+                                gate: gate.as_ref(),
+                                write_stall,
+                            };
+                            let closed = match close_peer_streams(
+                                &mut stream,
+                                &mut key_update,
+                                &live,
+                                &mut open_streams,
+                            )
+                            .await
+                            {
+                                Ok(closed) => closed,
+                                Err(reason) => break reason,
+                            };
+                            let own = match with_mux(&live, |mux| own_stream_count(mux)) {
+                                Ok(own) => own,
+                                Err(reason) => break reason,
+                            };
+                            // The last stream of this end can end in the
+                            // meantime. The Session then ends, as before.
+                            if own == 0 {
+                                if let Some(answer) = &peer_close_answer {
+                                    answer.ended_by_revoke();
+                                }
+                                break SessionCloseReason::SessionRemoved;
+                            }
+                            if let Some(answer) = &peer_close_answer {
+                                answer.keep();
+                            }
+                            tracing::debug!(
+                                peer = %peer_id.short(),
+                                session_id = session_id.map(SessionId::as_u64),
+                                closed,
+                                own,
+                                "a revoke closed the streams of the peer; the session stays for the streams of this end"
+                            );
+                        }
                         (stream_id, work) = next_stream_message(&mut open_streams, &mut stream_cursor) => {
                             let live = GatedSession {
                                 sessions: sessions.as_ref(),
@@ -5233,16 +5350,39 @@ where
                     None => std::future::pending().await,
                 }
             };
+            let end_sessions = Arc::clone(&sessions);
+            let end_peer = peer_id.clone();
+            let end_answer = peer_close_answer.clone();
             let ending = async move {
-                tokio::select! {
-                    biased;
-                    _ = invalidated.changed() => {
-                        match *invalidated.borrow() {
-                            Some(lptr_secure::session::SessionInvalidation::Replaced) => SessionCloseReason::SessionReplaced,
-                            _ => SessionCloseReason::SessionRemoved,
+                tokio::pin!(cancelled);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = invalidated.changed() => {
+                            return match *invalidated.borrow() {
+                                Some(lptr_secure::session::SessionInvalidation::Replaced) => SessionCloseReason::SessionReplaced,
+                                _ => SessionCloseReason::SessionRemoved,
+                            };
+                        }
+                        () = &mut cancelled => return SessionCloseReason::SessionRemoved,
+                        () = next_revoke(&mut peer_close) => {
+                            // A Session that carries a stream of this end
+                            // stays. Every other Session ends here.
+                            let own = end_sessions.lock().ok().and_then(|mut table| {
+                                session_by_id(&mut table, &end_peer, session_id)
+                                    .ok()
+                                    .map(|session| own_stream_count(session.mux()))
+                            });
+                            if own.is_some_and(|own| own > 0) {
+                                close_peer_streams_now.notify_one();
+                            } else {
+                                if let Some(answer) = &end_answer {
+                                    answer.ended_by_revoke();
+                                }
+                                return SessionCloseReason::SessionRemoved;
+                            }
                         }
                     }
-                    () = cancelled => SessionCloseReason::SessionRemoved,
                 }
             };
             tokio::select! {

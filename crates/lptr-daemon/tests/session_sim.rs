@@ -6816,6 +6816,8 @@ struct DrainRace {
     loser_streams: Vec<lptr_daemon::StreamHandle>,
     /// The stream of the winner on the Session that it dialed.
     winner_stream: Option<lptr_daemon::StreamHandle>,
+    /// The stream of the winner on the Session that the loser dialed.
+    winner_on_lost: Option<lptr_daemon::StreamHandle>,
 }
 
 impl DrainRace {
@@ -6826,6 +6828,15 @@ impl DrainRace {
     /// The winner admits its Session and opens one stream when
     /// `winner_stream` is set. The hold then releases.
     async fn run(loser_streams: usize, winner_stream: bool) -> Self {
+        Self::run_with(loser_streams, false, winner_stream).await
+    }
+
+    /// Run the race with streams of both directions on the loser Session.
+    ///
+    /// The winner also opens a stream on the Session that the loser
+    /// dialed when `winner_on_lost` is set. It opens that stream before
+    /// its own dial.
+    async fn run_with(loser_streams: usize, winner_on_lost: bool, winner_stream: bool) -> Self {
         let services = DrainServices::start();
         let winner_id = services.winner.identity().device_id().clone();
         let lost = DrainServices::link(&services.loser, &services.winner).await;
@@ -6833,6 +6844,11 @@ impl DrainRace {
         for _ in 0..loser_streams {
             opened.push(open_echo(&lost.dialer).await);
         }
+        let on_lost = if winner_on_lost {
+            Some(open_echo(&lost.listener).await)
+        } else {
+            None
+        };
         let (dial, listen) = DrainServices::handshake(&services.winner, &services.loser).await;
         let dialer_id = dial.session.id();
         let listener_id = listen.session.id();
@@ -6886,6 +6902,7 @@ impl DrainRace {
             },
             loser_streams: opened,
             winner_stream: stream,
+            winner_on_lost: on_lost,
         }
     }
 
@@ -8039,23 +8056,29 @@ async fn the_draining_session_never_becomes_active() {
     assert!(echo_round(&mut race.loser_streams[0], 4).await);
 }
 
-/// A revoke during a drain reaches both Sessions.
+/// A revoke during a drain closes one direction on both Sessions.
 ///
-/// The winner holds the grant of the loser. It revokes that grant
-/// while the loser drains. The revoke rule of the released baseline
-/// applies to each Session. The streams that the loser opened close on
-/// both Sessions. Both Sessions close. The record stays, because
-/// the control link remains.
+/// Each Session carries a stream of each direction. The winner revokes
+/// the grant of the loser while the loser drains. The streams that the
+/// loser opened close on both Sessions. The streams that the winner
+/// opened keep echoing, so both Sessions stay. The draining Session
+/// closes on both ends after the last stream of the winner on it. The
+/// active Session stays. A new stream of the loser meets the refusal of
+/// the gate. The record stays, because the control link remains.
 ///
-/// Falsification: capture the active Session only in the revoke. The
-/// draining Session then stays open, and the case goes RED.
+/// Falsification: in `revoke_grant_by_prefix`, cancel every connection
+/// of the peer, as the removal does. The streams of the winner then
+/// end, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoke_closes_one_direction_on_both_sessions() {
-    let mut race = DrainRace::run(1, true).await;
+    let mut race = DrainRace::run_with(1, true, true).await;
     let (winner, loser) = (race.winner_id(), race.loser_id());
     // The loser opens a stream on the active Session too.
     let mut active = open_echo(&race.won.listener).await;
     assert!(echo_round(&mut active, 0).await);
+    let mut winner_on_lost = race.winner_on_lost.take().unwrap();
+    assert!(echo_round(&mut winner_on_lost, 0).await);
+    assert!(echo_round(race.winner_stream.as_mut().unwrap(), 0).await);
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: loser.full(),
         network: None,
@@ -8064,26 +8087,83 @@ async fn a_revoke_closes_one_direction_on_both_sessions() {
     let reply =
         lptr_daemon::router::route(&race.services.winner, lptr_ipc::CMD_GRANT_REVOKE, &params)
             .await;
-    assert!(
-        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
-        "the revoke passes: {reply:?}"
+    let revoked = match reply {
+        lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => lptr_ipc::decode_body::<lptr_ipc::GrantRevokeResult>(&body).unwrap(),
+        other => panic!("the revoke passes: {other:?}"),
+    };
+    assert_eq!(
+        revoked.sessions_closed, 0,
+        "no Session closes at the revoke"
     );
     // The streams that the loser opened close on both Sessions.
     assert!(
         !echo_round(&mut race.loser_streams[0], 1).await,
-        "the stream on the draining Session closes"
+        "the stream of the loser on the draining Session closes"
     );
     assert!(
         !echo_round(&mut active, 1).await,
-        "the stream on the active Session closes"
+        "the stream of the loser on the active Session closes"
     );
+    // The streams that the winner opened keep echoing.
+    for round in 1..=3 {
+        assert!(
+            echo_round(&mut winner_on_lost, round).await,
+            "round {round}: the stream of the winner on the draining Session echoes"
+        );
+        assert!(
+            echo_round(race.winner_stream.as_mut().unwrap(), round).await,
+            "round {round}: the stream of the winner on the active Session echoes"
+        );
+    }
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "both Sessions stay on the winner end"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(race.won.listener_id), Some(race.lost.dialer_id)),
+        "both Sessions stay on the loser end"
+    );
+    // The loser closes when the last stream of the winner on it ends.
+    winner_on_lost.close().await;
+    let bound = Duration::from_secs(15);
+    assert!(drain_ends_within(&race.services.winner, &loser, bound).await);
+    assert!(drain_ends_within(&race.services.loser, &winner, bound).await);
     wait_task(&race.lost.listener).await;
-    wait_task(&race.won.dialer).await;
-    assert_eq!(slots(&race.services.winner, &loser), (None, None));
-    wait_until("both Sessions end on the loser end", || {
-        slots(&race.services.loser, &winner) == (None, None)
-    })
-    .await;
+    wait_task(&race.lost.dialer).await;
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), None),
+        "the active Session stays"
+    );
+    assert!(echo_round(race.winner_stream.as_mut().unwrap(), 4).await);
+    // A new stream of the loser meets the refusal of the gate.
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    race.won
+        .listener
+        .try_send(SessionCmd::OpenStream {
+            purpose: "terminal".to_string(),
+            reply,
+        })
+        .expect("the Session must take the open");
+    let mut refused = tokio::time::timeout(DRAIN_STEP, answer)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the open goes out");
+    match tokio::time::timeout(DRAIN_STEP, refused.recv()).await {
+        Ok(Some(lptr_daemon::StreamEvent::Data(body))) => assert_eq!(
+            lptr_daemon::decode_stream_msg(&body).unwrap(),
+            lptr_daemon::StreamMsg::refuse(lptr_ipc::ERR_NO_GRANT),
+            "the revoked direction takes no new stream"
+        ),
+        other => panic!("the gate must answer the open: {other:?}"),
+    }
     assert!(
         race.services
             .winner

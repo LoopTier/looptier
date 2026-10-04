@@ -102,13 +102,16 @@ impl Drop for AdmissionPlace {
 ///
 /// A linked candidate, a linked Session task, and a link-only flow each
 /// hold one entry. The entry stands from the end of the handshake to
-/// the release of the transport. A grant revocation cancels the entries
-/// of the Point and waits for their ends.
+/// the release of the transport. A removal of the Point cancels its
+/// entries and waits for their ends. A grant revocation asks each
+/// Session task to close the streams of the Point, and it cancels the
+/// other entries.
 pub(crate) type ConnectionMap = Arc<Mutex<HashMap<DeviceId, Vec<Arc<TrackedConnection>>>>>;
 
 /// One authenticated connection of a Point.
 pub(crate) struct TrackedConnection {
-    /// The cancel signal. A revocation sets it to true.
+    /// The cancel signal. A removal of the Point sets it to true. A
+    /// revocation sets it for a candidate and a link-only flow.
     cancel: watch::Sender<bool>,
     /// The end signal. Its sender closes when the last share drops.
     ended: watch::Receiver<()>,
@@ -119,6 +122,72 @@ pub(crate) struct TrackedConnection {
     /// The owner sets it before it drops its share. An end for another
     /// reason leaves it false.
     acknowledged: AtomicBool,
+    /// The request of a grant revocation to the Session task.
+    ///
+    /// The revocation sets [`PeerClose::Requested`]. The Session task
+    /// closes the streams that the peer opened. It then ends, or it
+    /// answers [`PeerClose::Kept`].
+    peer_close: watch::Sender<PeerClose>,
+}
+
+/// The state of a grant revocation at one Session task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerClose {
+    /// No revocation asks the Session task for work.
+    Idle,
+    /// A revocation asks the Session task to close the streams of the peer.
+    Requested,
+    /// The streams of the peer are closed. The Session stays, because
+    /// it carries a stream that this end opened.
+    Kept,
+}
+
+/// The view of a Session task on the revocation requests of its connection.
+pub(crate) struct PeerCloseSignal {
+    /// The requests of the revocations.
+    requests: watch::Receiver<PeerClose>,
+    /// The answer to a request.
+    answer: PeerCloseAnswer,
+}
+
+impl PeerCloseSignal {
+    /// Wait for the next revocation request.
+    ///
+    /// The wait is cancel safe. A closed signal never gives a request.
+    pub(crate) async fn requested(&mut self) {
+        loop {
+            if self.requests.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            if *self.requests.borrow_and_update() == PeerClose::Requested {
+                return;
+            }
+        }
+    }
+
+    /// Return the answer side of the signal.
+    pub(crate) fn answer(&self) -> PeerCloseAnswer {
+        self.answer.clone()
+    }
+}
+
+/// The answer of a Session task to a revocation request.
+#[derive(Clone)]
+pub(crate) struct PeerCloseAnswer(Arc<TrackedConnection>);
+
+impl PeerCloseAnswer {
+    /// Report that the Session stays for the streams of this end.
+    pub(crate) fn keep(&self) {
+        self.0.peer_close.send_replace(PeerClose::Kept);
+    }
+
+    /// Record that the revocation ended the Session.
+    ///
+    /// The task calls it before it releases the connection. The
+    /// revocation then counts the Session as closed.
+    pub(crate) fn ended_by_revoke(&self) {
+        self.0.acknowledged.store(true, Ordering::SeqCst);
+    }
 }
 
 impl TrackedConnection {
@@ -195,6 +264,14 @@ impl ConnectionShare {
     /// no count.
     pub(crate) fn acknowledge_cancel(&self) {
         self.0.entry.acknowledged.store(true, Ordering::SeqCst);
+    }
+
+    /// Return the revocation signal of this connection for its Session task.
+    pub(crate) fn peer_close_signal(&self) -> PeerCloseSignal {
+        PeerCloseSignal {
+            requests: self.0.entry.peer_close.subscribe(),
+            answer: PeerCloseAnswer(Arc::clone(&self.0.entry)),
+        }
     }
 
     /// Record the request of the Session task of this connection.
@@ -305,8 +382,11 @@ pub(crate) struct GrantRevoked {
     pub(crate) peer: DeviceId,
     /// The display name that the record held.
     pub(crate) name: String,
-    /// The number of Sessions with the peer that ended at the cancel of
-    /// the revocation, inside its deadline.
+    /// The number of Sessions with the peer that ended at the
+    /// revocation, inside its deadline.
+    ///
+    /// A Session that carries a stream of this end stays, and the count
+    /// leaves it out.
     pub(crate) sessions_closed: usize,
     /// The number of synchronous exec children of the peer that the
     /// revocation ended.
@@ -910,6 +990,7 @@ impl Daemon {
             ended: ended_signal,
             request: OnceLock::new(),
             acknowledged: AtomicBool::new(false),
+            peer_close: watch::Sender::new(PeerClose::Idle),
         });
         // The share exists before the entry enters the table. Every
         // path after this point therefore takes the entry out again.
@@ -1193,6 +1274,7 @@ impl Daemon {
             // the trust store and the providers of this Service.
             gate: Some(self.stream_gate()),
             cancel: Some(connection.cancel_signal()),
+            peer_close: Some(connection.peer_close_signal()),
             // A simulation lowers this bound, so a case reads a peer
             // that stops reading without a long wait.
             write_stall: self.session_write_stall(),
@@ -1319,7 +1401,7 @@ impl Daemon {
         Ok(Some(removed))
     }
 
-    /// Revoke the grant of one peer and close every Session with it.
+    /// Revoke the grant of one peer and close the streams that it opened.
     ///
     /// The prefix resolves against the records that hold a grant. A
     /// prefix that names no such record changes nothing and returns
@@ -1335,17 +1417,25 @@ impl Daemon {
     /// locks. These are every attachment and every streamed exec. The
     /// terminal sessions stay. A streamed exec asks the holder for the
     /// end of its child and carries that end to the Controller. The call
-    /// cancels every connection after that ask. It waits for the ends of
-    /// those flows first. The last message of every command therefore
-    /// reaches the Controller before the Session closes.
+    /// closes the other streams of the peer after that ask. It waits for
+    /// the ends of those flows first. The last message of every command
+    /// therefore reaches the Controller before its stream closes.
+    ///
+    /// Each Session with the peer, active or draining, closes the
+    /// streams that the peer opened on it. The streams that this end
+    /// opened toward the peer stay. A Session that carries no stream of
+    /// this end ends, as before. A draining Session that stays closes
+    /// after its last stream. A waiting candidate and a link-only flow
+    /// end at the cancel signal.
     ///
     /// Lock order: the link manager, the trust store, the terminal flow
     /// table, then the registry mirror.
     ///
     /// The call waits for the ends of the connections together under
     /// one deadline. It counts a Session as closed only after its
-    /// owner released the transport and acknowledged the cancel. A
-    /// later connection of the peer stays open.
+    /// owner released the transport and acknowledged the cancel or the
+    /// revoke. A Session that stays is not counted. A later connection
+    /// of the peer stays open.
     ///
     /// A link commit writes the store while it holds the link manager.
     /// The call takes the link manager before the trust store, in the
@@ -1419,16 +1509,27 @@ impl Daemon {
                 "a terminal flow of the peer stayed past the end bound of the revoke"
             );
         }
-        cancel_connections(&connections);
-
+        // The revoke closes the streams that the peer opened. Each
+        // Session task closes them itself. A Session with no stream of
+        // this end then ends. A Session with a stream of this end stays
+        // for that direction. A candidate and a link-only flow end at
+        // the cancel signal.
+        let mut owned_rows = Vec::new();
         for connection in &connections {
-            if let Some(request) = connection.request.get() {
-                self.invalidate_request(request, SessionInvalidation::Removed)
-                    .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            match connection.request.get() {
+                Some(request) => {
+                    owned_rows.push(request.id);
+                    connection.peer_close.send_replace(PeerClose::Requested);
+                }
+                None => {
+                    connection.cancel.send_replace(true);
+                }
             }
         }
         // A row that no Service task owns closes through the table.
-        self.close_row(&peer, row)?;
+        if !row.session_id.is_some_and(|id| owned_rows.contains(&id)) {
+            self.close_row(&peer, row)?;
+        }
 
         // The waits run together under the one deadline of the revoke.
         // A slow end therefore takes no time from the wait of another
@@ -1436,8 +1537,15 @@ impl Daemon {
         let mut ends = tokio::task::JoinSet::new();
         for connection in connections {
             ends.spawn(async move {
-                connection.ended().await;
-                connection.acknowledged()
+                let mut answer = connection.peer_close.subscribe();
+                let kept = async move {
+                    let _ = answer.wait_for(|state| *state == PeerClose::Kept).await;
+                };
+                tokio::select! {
+                    () = connection.ended() => connection.acknowledged(),
+                    // A Session that stays is not closed.
+                    () = kept => false,
+                }
             });
         }
         let mut sessions_closed = 0;

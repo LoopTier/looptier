@@ -533,8 +533,25 @@ impl Mux {
         Ok(frame)
     }
 
+    /// The IDs of the open data streams, in ascending order.
+    ///
+    /// The control stream is not in the list.
+    pub fn data_stream_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .streams
+            .keys()
+            .copied()
+            .filter(|id| *id != CONTROL_STREAM)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Return `true` when the stream ID belongs to the peer (not to this end).
-    fn is_peer_stream(&self, stream_id: u32) -> bool {
+    ///
+    /// The ID parity names the end that opened a stream. The control
+    /// stream belongs to neither end.
+    pub fn is_peer_stream(&self, stream_id: u32) -> bool {
         if stream_id == CONTROL_STREAM {
             return false;
         }
