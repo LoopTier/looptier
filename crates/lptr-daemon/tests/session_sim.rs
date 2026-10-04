@@ -7898,3 +7898,260 @@ async fn a_loser_before_the_ack_retries_on_the_winner() {
     let first = drain.first.await.unwrap();
     assert_eq!(first, Ok((0, String::new())));
 }
+
+/// A third Session during a drain.
+///
+/// 1. The loser drains with a stream. The winner end dials a third
+///    Session. The newer candidate closes, and the older loser keeps
+///    draining on both ends with its stream.
+/// 2. The loser ends its last stream and closes. A third Session then
+///    finds no draining Session: it is admitted and becomes active.
+///
+/// Falsification: in `admit_tracked`, skip the early close of a third
+/// candidate. The winner end then replaces its active Session, and the
+/// slot assertion goes RED.
+#[tokio::test]
+async fn a_third_session_during_a_drain() {
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    let (dial, listen) =
+        DrainServices::handshake(&race.services.winner, &race.services.loser).await;
+    let third_dialer = dial.session.id();
+    let (dialed, listened) = tokio::join!(
+        race.services
+            .winner
+            .admit_session(dial.stream, dial.outcome, dial.session),
+        race.services
+            .loser
+            .admit_session(listen.stream, listen.outcome, listen.session),
+    );
+    assert_eq!(
+        dialed.expect("the winner end answers").id(),
+        race.won.dialer_id,
+        "the newer candidate closes and the winner stays"
+    );
+    assert_eq!(
+        listened.expect("the loser end answers").id(),
+        race.won.listener_id
+    );
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "the older loser keeps draining on the winner end"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(race.won.listener_id), Some(race.lost.dialer_id)),
+        "the older loser keeps draining on the loser end"
+    );
+    assert!(echo_round(&mut race.loser_streams[0], 0).await);
+    assert!(echo_round(race.winner_stream.as_mut().unwrap(), 0).await);
+
+    // The loser ends its last stream and closes.
+    race.loser_streams.pop().unwrap().close().await;
+    let bound = Duration::from_secs(15);
+    assert!(drain_ends_within(&race.services.winner, &loser, bound).await);
+    assert!(drain_ends_within(&race.services.loser, &winner, bound).await);
+    let fresh = DrainServices::link(&race.services.winner, &race.services.loser).await;
+    assert_ne!(fresh.dialer_id, third_dialer);
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(fresh.dialer_id), None),
+        "the newer candidate is admitted"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(fresh.listener_id), None)
+    );
+}
+
+/// The active Session ends during a drain.
+///
+/// The active Session ends on both ends, as on a path loss. The loser
+/// keeps draining and never becomes active. The next command dials a
+/// new Session, and that Session is active next to the drain.
+///
+/// Falsification: in the session table, move the draining Session to
+/// the active slot when the active one goes. The slot assertion then
+/// goes RED.
+#[tokio::test]
+async fn the_draining_session_never_becomes_active() {
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    // The active Session ends: the winner end drops it, and the loser
+    // end reads the end of the connection.
+    let removed = race
+        .services
+        .winner
+        .sessions()
+        .lock()
+        .unwrap()
+        .remove(&loser)
+        .map(|session| session.id());
+    assert_eq!(removed, Some(race.won.dialer_id));
+    wait_until("the active Session ends on the loser end", || {
+        slots(&race.services.loser, &winner).0.is_none()
+    })
+    .await;
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (None, Some(race.lost.listener_id))
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (None, Some(race.lost.dialer_id)),
+        "the loser stays draining"
+    );
+    assert!(
+        race.services
+            .loser
+            .session_request(&winner)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        echo_round(&mut race.loser_streams[0], 3).await,
+        "the drain goes on"
+    );
+    // The next command dials a new Session. It is active.
+    let fresh = DrainServices::link(&race.services.winner, &race.services.loser).await;
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(fresh.dialer_id), Some(race.lost.listener_id))
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(fresh.listener_id), Some(race.lost.dialer_id))
+    );
+    assert_eq!(
+        race.services
+            .loser
+            .session_request(&winner)
+            .unwrap()
+            .map(|request| request.id()),
+        Some(fresh.listener_id),
+        "a new stream goes to the new Session"
+    );
+    assert!(echo_round(&mut race.loser_streams[0], 4).await);
+}
+
+/// A revoke during a drain reaches both Sessions.
+///
+/// The winner holds the grant of the loser. It revokes that grant
+/// while the loser drains. The revoke rule of the released baseline
+/// applies to each Session: the streams that the loser opened close on
+/// both Sessions, and both Sessions close. The record stays, because
+/// the control link remains.
+///
+/// Falsification: capture the active Session only in the revoke. The
+/// draining Session then stays open, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_closes_one_direction_on_both_sessions() {
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    // The loser opens a stream on the active Session too.
+    let mut active = open_echo(&race.won.listener).await;
+    assert!(echo_round(&mut active, 0).await);
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: loser.full(),
+        network: None,
+    })
+    .unwrap();
+    let reply =
+        lptr_daemon::router::route(&race.services.winner, lptr_ipc::CMD_GRANT_REVOKE, &params)
+            .await;
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke passes: {reply:?}"
+    );
+    // The streams that the loser opened close on both Sessions.
+    assert!(
+        !echo_round(&mut race.loser_streams[0], 1).await,
+        "the stream on the draining Session closes"
+    );
+    assert!(
+        !echo_round(&mut active, 1).await,
+        "the stream on the active Session closes"
+    );
+    wait_task(&race.lost.listener).await;
+    wait_task(&race.won.dialer).await;
+    assert_eq!(slots(&race.services.winner, &loser), (None, None));
+    wait_until("both Sessions end on the loser end", || {
+        slots(&race.services.loser, &winner) == (None, None)
+    })
+    .await;
+    assert!(
+        race.services
+            .winner
+            .trust_store()
+            .lock()
+            .unwrap()
+            .get(&loser)
+            .is_some(),
+        "the record stays with its control link"
+    );
+}
+
+/// `point remove` during a drain closes both Sessions.
+///
+/// Falsification: capture the active Session only in the removal. The
+/// draining Session then stays open, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_point_remove_closes_both_sessions() {
+    let race = DrainRace::run(1, true).await;
+    let loser = race.loser_id();
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: loser.full(),
+        network: None,
+    })
+    .unwrap();
+    let reply =
+        lptr_daemon::router::route(&race.services.winner, lptr_ipc::CMD_POINT_REMOVE, &params)
+            .await;
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the removal passes: {reply:?}"
+    );
+    wait_task(&race.lost.listener).await;
+    wait_task(&race.won.dialer).await;
+    assert_eq!(slots(&race.services.winner, &loser), (None, None));
+}
+
+/// Liveness and key updates run on a draining Session.
+///
+/// Time is paused. It passes many liveness intervals and the time
+/// trigger of the key update (one hour). Each Session measured a probe.
+/// The draining Session is still open with its stream, and the stream
+/// still echoes after the key update. No time bound closes the drain.
+///
+/// Falsification: in the mux, drop the PING of a draining Session. The
+/// liveness bound then closes the drain, and the case goes RED.
+#[tokio::test(start_paused = true)]
+async fn liveness_and_key_updates_run_on_a_draining_session() {
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    let past_the_key_update = lptr_secure::TIME_TRIGGER + Duration::from_secs(120);
+    tokio::time::sleep(past_the_key_update).await;
+    for (daemon, peer, id) in [
+        (&race.services.winner, &loser, race.lost.listener_id),
+        (&race.services.loser, &winner, race.lost.dialer_id),
+    ] {
+        let table = daemon.sessions().lock().unwrap();
+        let draining = table.draining(peer).expect("the loser still drains");
+        assert_eq!(draining.id(), id);
+        assert!(
+            draining.mux().last_latency().is_some(),
+            "the draining Session measured a probe"
+        );
+        assert!(
+            table.get(peer).unwrap().mux().last_latency().is_some(),
+            "the active Session measured a probe"
+        );
+    }
+    assert!(
+        !race.lost.dialer.is_closed(),
+        "no time bound closes the drain"
+    );
+    assert!(echo_round(&mut race.loser_streams[0], 1).await);
+    assert!(echo_round(race.winner_stream.as_mut().unwrap(), 1).await);
+}
