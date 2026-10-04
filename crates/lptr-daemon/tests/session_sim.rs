@@ -8617,8 +8617,9 @@ async fn a_revoke_closes_one_direction_on_both_sessions() {
 /// with their streams. The loser end sees both closes: both of its
 /// Session tasks end, and its streams on both Sessions close too.
 ///
-/// Falsification: capture the active Session only in the removal. The
-/// draining Session then stays open, and the case goes RED.
+/// Falsification: in the removal, skip the cancel of the captured
+/// connections. Only the active Session then closes, the draining
+/// Session stays open, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_point_remove_closes_both_sessions() {
     let mut race = DrainRace::run_with(1, true, true).await;
