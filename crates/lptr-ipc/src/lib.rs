@@ -1583,7 +1583,7 @@ pub struct FileReadParams {
 ///
 /// The Service sends one `begin`, then one `chunk` per chunk of the
 /// Target. The credit of a chunk returns to the Target after the update
-/// reaches the client, so a slow client holds the Target.
+/// reaches the client. A slow client thus holds the Target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FileReadUpdate {

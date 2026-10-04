@@ -498,9 +498,10 @@ async fn path_resolution() {
 }
 
 /// A folder with mode 000 gives `permission_denied` with its path and
-/// exit 1. On macOS a list of `~/Documents` of the user gives
-/// `protected_folder` with the folder and the System Settings path, or
-/// a listing when a grant exists. The test prints which one it saw.
+/// exit 1. On macOS the test also lists `~/Documents` of the user.
+/// Without a grant that gives `protected_folder` with the folder and
+/// the System Settings path. With a grant it lists the folder. The test
+/// prints which one it saw.
 ///
 /// Falsification: map `EACCES` to `io_error` in `fs::error_code`. The
 /// line then names the error number, and the test goes RED.

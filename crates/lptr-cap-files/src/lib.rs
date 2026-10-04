@@ -483,9 +483,9 @@ mod tests {
         assert_eq!(service.more_parts_sent(), (answers.len() - 1) as u64);
     }
 
-    /// A read sends the head, the chunks in order, and the end with the
-    /// size and the SHA-256 of every byte. A folder, a missing path, and
-    /// an empty file each get their answer.
+    /// A read sends the head, then the chunks in order, then the end. The
+    /// end holds the size and the SHA-256 of every byte. A folder, a
+    /// missing path, and an empty file each get their answer.
     ///
     /// Falsification: hash each chunk before its last byte in
     /// `read_file`. The hash of the end then differs, and the test goes

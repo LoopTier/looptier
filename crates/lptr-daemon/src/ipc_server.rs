@@ -1156,7 +1156,7 @@ pub(crate) async fn other_active_session(
 ///
 /// Each wait for a message of the Target ends after [`EXEC_ACK_BOUND`].
 /// A Target that stays silent that long ends the command. The flow also
-/// watches the client: a client that goes, or asks for the stop, ends
+/// watches the client. A client that goes, or asks for the stop, ends
 /// the flow and closes the stream.
 async fn handle_files_flow(
     daemon: &Arc<Daemon>,

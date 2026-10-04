@@ -217,8 +217,9 @@ async fn wait_until(bound: Duration, what: &str, mut condition: impl FnMut() -> 
     }
 }
 
-/// `file cat` of a 3 MiB random file and of a UTF-8 text file writes
-/// the bytes unchanged, exits 0, and prints nothing on stderr.
+/// `file cat` reads a 3 MiB random file and a UTF-8 text file. Each
+/// time it writes the bytes unchanged, exits 0, and prints nothing on
+/// stderr.
 ///
 /// Falsification: drop every chunk after the first in `relay_read`. The
 /// random file then arrives short, and the test goes RED.
@@ -537,9 +538,9 @@ async fn source_grows_during_read() {
     assert_eq!(document["sha256"], sha_of(&source));
 }
 
-/// `file cat` of a 200 MiB file into a reader that takes 10 bytes and
-/// closes: the reader gets 10 bytes, `lptr` ends with no panic text and
-/// the status 0 or 141, and the Target sees the stream close.
+/// `file cat` of a 200 MiB file goes to a reader that takes 10 bytes
+/// and closes. The reader gets 10 bytes. `lptr` ends with no panic text
+/// and the status 0 or 141. The Target sees the stream close.
 ///
 /// Falsification: let `run_cat` report a failed write of stdout as an
 /// error. The command then exits 1, and the test goes RED.
