@@ -986,6 +986,8 @@ mod tests {
     fn the_sequence_is_set_before_the_caller_wakes() {
         use std::future::Future;
         let fake = Arc::new(MemoryPlatform::new());
+        // The slow write keeps the caller at its wait for the actor.
+        fake.delay_writes(Duration::from_millis(50));
         let service = service_over(&fake);
         let (stream, far) = stream();
         let FarEnd {

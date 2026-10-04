@@ -829,10 +829,12 @@ mod tests {
         let mut transfer = Transfer::start(OwnedFd::from(writer), data, start).expect("start");
         let (answer, answered) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            // Both passes take one clock, so the deadline of the first
+            // pass lies before the second.
             let first = Instant::now();
-            let step = transfer.advance(Instant::now());
+            let step = transfer.advance(first);
             let took = first.elapsed();
-            let late = transfer.advance(start + SEND_WAIT + Duration::from_millis(1));
+            let late = transfer.advance(first + SEND_WAIT);
             let _ = answer.send((step, took, late));
         });
         let (step, took, late) = answered
