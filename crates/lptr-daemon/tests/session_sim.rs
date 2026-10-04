@@ -6599,6 +6599,19 @@ impl DrainServices {
         DrainCandidate<server::TlsStream<tokio::io::DuplexStream>>,
     ) {
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        Self::handshake_over(dialer, listener, client_io, server_io).await
+    }
+
+    /// Run one linked handshake from `dialer` to `listener` over two given ends.
+    async fn handshake_over(
+        dialer: &Arc<Daemon>,
+        listener: &Arc<Daemon>,
+        client_io: tokio::io::DuplexStream,
+        server_io: tokio::io::DuplexStream,
+    ) -> (
+        DrainCandidate<client::TlsStream<tokio::io::DuplexStream>>,
+        DrainCandidate<server::TlsStream<tokio::io::DuplexStream>>,
+    ) {
         let configs = lptr_secure::ServerConfigs::new(
             listener.identity().signer(),
             Arc::new(lptr_daemon::TrustPeerLookup::new(Arc::clone(
@@ -6646,7 +6659,43 @@ impl DrainServices {
 
     /// Dial from `dialer` to `listener` and admit both ends at once.
     async fn link(dialer: &Arc<Daemon>, listener: &Arc<Daemon>) -> DrainLink {
-        let (dial, listen) = Self::handshake(dialer, listener).await;
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        Self::link_over(dialer, listener, client_io, server_io).await
+    }
+
+    /// Dial from `dialer` to `listener` through a relay, and admit both ends.
+    ///
+    /// The relay carries the bytes of each direction. When the returned
+    /// flag is set, the relay drops every later byte of the dialer to the
+    /// listener. The listener end then reads no frame of the dialer: no
+    /// PONG and no other frame. The other direction stays.
+    async fn link_with_mute(
+        dialer: &Arc<Daemon>,
+        listener: &Arc<Daemon>,
+    ) -> (DrainLink, Arc<AtomicBool>) {
+        let (client_io, relay_client) = duplex(DUPLEX_SIZE);
+        let (relay_server, server_io) = duplex(DUPLEX_SIZE);
+        let (client_read, client_write) = tokio::io::split(relay_client);
+        let (server_read, server_write) = tokio::io::split(relay_server);
+        let mute = Arc::new(AtomicBool::new(false));
+        tokio::spawn(relay_bytes(
+            client_read,
+            server_write,
+            Some(Arc::clone(&mute)),
+        ));
+        tokio::spawn(relay_bytes(server_read, client_write, None));
+        let link = Self::link_over(dialer, listener, client_io, server_io).await;
+        (link, mute)
+    }
+
+    /// Dial from `dialer` to `listener` over two given ends, and admit both ends.
+    async fn link_over(
+        dialer: &Arc<Daemon>,
+        listener: &Arc<Daemon>,
+        client_io: tokio::io::DuplexStream,
+        server_io: tokio::io::DuplexStream,
+    ) -> DrainLink {
+        let (dial, listen) = Self::handshake_over(dialer, listener, client_io, server_io).await;
         let dialer_id = dial.session.id();
         let listener_id = listen.session.id();
         let (dialed, listened) = tokio::join!(
@@ -6660,6 +6709,34 @@ impl DrainServices {
             listener_id,
         }
     }
+}
+
+/// Carry the bytes of one direction of a relay until the source ends.
+///
+/// While `mute` is set, the relay reads each byte and drops it. The end
+/// of the source closes the write side.
+async fn relay_bytes(
+    mut from: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    mut to: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    mute: Option<Arc<AtomicBool>>,
+) {
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let read = match tokio::io::AsyncReadExt::read(&mut from, &mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        if mute
+            .as_ref()
+            .is_some_and(|mute| mute.load(Ordering::SeqCst))
+        {
+            continue;
+        }
+        if to.write_all(&buffer[..read]).await.is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown().await;
 }
 
 /// Open one terminal stream through a request and read its admission.
@@ -6852,8 +6929,19 @@ impl DrainRace {
     /// its own dial.
     async fn run_with(loser_streams: usize, winner_on_lost: bool, winner_stream: bool) -> Self {
         let services = DrainServices::start();
-        let winner_id = services.winner.identity().device_id().clone();
         let lost = DrainServices::link(&services.loser, &services.winner).await;
+        Self::run_on(services, lost, loser_streams, winner_on_lost, winner_stream).await
+    }
+
+    /// Run the race over a loser connection that the caller made.
+    async fn run_on(
+        services: DrainServices,
+        lost: DrainLink,
+        loser_streams: usize,
+        winner_on_lost: bool,
+        winner_stream: bool,
+    ) -> Self {
+        let winner_id = services.winner.identity().device_id().clone();
         let mut opened = Vec::new();
         for _ in 0..loser_streams {
             opened.push(open_echo(&lost.dialer).await);
@@ -8752,4 +8840,123 @@ async fn liveness_and_key_updates_run_on_a_draining_session() {
     );
     assert!(echo_round(&mut race.loser_streams[0], 1).await);
     assert!(echo_round(race.winner_stream.as_mut().unwrap(), 1).await);
+}
+
+/// A draining Session ends on a liveness failure and on a Service stop.
+///
+/// Time is paused. Each run starts a race in which the loser drains
+/// with a stream.
+///
+/// 1. The draining Session runs over a relay. After one echo, the relay
+///    drops every byte of the loser end to the winner end on it. The
+///    winner end thus reads no probe answer and no other frame of the
+///    draining Session. That Session closes there with the reason
+///    `peer_silent`, within three idle times of 15 seconds. It stays
+///    open for two idle times, while the probe sends its two PINGs.
+///    The loser end reads that close. The active Session and its stream
+///    stay.
+/// 2. A second run stops the Service of the winner end as `service run`
+///    does in its first stop step: the shutdown flag, no command
+///    channel, and an empty Session table. The draining Session ends
+///    with the active Session on both ends, and their streams close.
+#[tokio::test(start_paused = true)]
+async fn a_draining_session_ends_on_liveness_failure_and_service_stop() {
+    let capture = capture_across_threads();
+    let services = DrainServices::start();
+    let (lost, mute) = DrainServices::link_with_mute(&services.loser, &services.winner).await;
+    let mut race = DrainRace::run_on(services, lost, 1, false, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "the loser drains on the winner end"
+    );
+    // The last frame of the loser end on the drain comes with this echo.
+    assert!(echo_round(&mut race.loser_streams[0], 0).await);
+    mute.store(true, Ordering::SeqCst);
+    let muted_at = tokio::time::Instant::now();
+
+    // Two idle times: the probe sends PINGs, and the drain stays.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        slots(&race.services.winner, &loser).1,
+        Some(race.lost.listener_id),
+        "the drain stays open while the probe sends its PINGs"
+    );
+    // The third idle time ends the drain on the liveness failure.
+    assert!(
+        drain_ends_within(&race.services.winner, &loser, Duration::from_secs(16)).await,
+        "the drain ends within three idle times of the last frame"
+    );
+    let ended_after = muted_at.elapsed();
+    assert!(
+        ended_after <= Duration::from_secs(46),
+        "the liveness bound ends the drain: {ended_after:?}"
+    );
+    wait_task(&race.lost.listener).await;
+    let closed = capture
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            line.contains("linked session closed")
+                && has_session_field(line, "session_id", race.lost.listener_id)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        closed
+            .iter()
+            .any(|line| line.contains("reason=\"peer_silent\"")),
+        "the drain closes on the liveness failure: {closed:?}"
+    );
+    // The loser end reads the close. The active Session stays.
+    wait_task(&race.lost.dialer).await;
+    assert!(
+        stream_closes(&mut race.loser_streams[0]).await,
+        "the stream of the drain closes on the loser end"
+    );
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), None)
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(race.won.listener_id), None)
+    );
+    assert!(
+        echo_round(race.winner_stream.as_mut().unwrap(), 1).await,
+        "the stream of the active Session still echoes"
+    );
+
+    // The second run: a Service stop ends the drain with the active
+    // Session.
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "the loser drains before the stop"
+    );
+    let stopped = &race.services.winner;
+    stopped.signal_shutdown();
+    stopped.session_channels().lock().unwrap().clear();
+    *stopped.sessions().lock().unwrap() = SessionTable::new(stopped.identity().device_id().clone());
+    for task in [
+        &race.won.dialer,
+        &race.lost.listener,
+        &race.won.listener,
+        &race.lost.dialer,
+    ] {
+        wait_task(task).await;
+    }
+    assert!(
+        stream_closes(race.winner_stream.as_mut().unwrap()).await,
+        "the stream of the active Session closes"
+    );
+    assert!(
+        stream_closes(&mut race.loser_streams[0]).await,
+        "the stream of the draining Session closes"
+    );
+    assert_eq!(slots(&race.services.loser, &winner), (None, None));
 }
