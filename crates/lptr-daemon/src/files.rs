@@ -103,4 +103,8 @@ impl FilesStream for FilesStreamHandle {
     async fn report_violation(&mut self) {
         self.handle.report_violation().await;
     }
+
+    fn in_flight(&self) -> u32 {
+        INITIAL_STREAM_CREDIT.saturating_sub(self.credit)
+    }
 }
