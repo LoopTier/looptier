@@ -8126,6 +8126,136 @@ async fn a_loser_before_the_ack_retries_on_the_winner() {
     assert_eq!(first, Ok((0, String::new())));
 }
 
+/// A local open of the smaller-ID end on a loser retries on the winner.
+///
+/// The larger-ID end dials the loser and holds its own admission of it.
+/// The smaller-ID end admits the loser and runs a command on it, through
+/// the production open path. The open waits for an answer. The
+/// smaller-ID end then dials the winner, so the loser drains there.
+/// The larger-ID end admits the winner, and then the held loser. The
+/// loser loses the tie-break as a candidate and closes before any
+/// answer. The opener retries once on the winner, and the command sees
+/// no error.
+///
+/// Falsification: in `lost_to_the_other_dialer`, accept only a loser
+/// that this end dialed. The smaller-ID opener then gets no retry, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_smaller_id_open_on_a_loser_retries_on_the_winner() {
+    let capture = capture_across_threads();
+    let points = Arc::new(ExecPoints::start().await);
+    let (winner, loser) = (points.winner.id(), points.loser.id());
+    // The larger-ID end dials the loser and keeps it out of admission.
+    let port = points
+        .loser
+        .daemon
+        .discovery_cache()
+        .lock()
+        .unwrap()
+        .get(&winner)
+        .expect("the larger-ID end knows the address of the peer")
+        .port;
+    let tcp = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let config = lptr_secure::client_config(
+        points.loser.daemon.identity().signer(),
+        lptr_secure::ClientPolicy::Target(winner.clone()),
+    )
+    .unwrap();
+    let (held_stream, held_outcome) =
+        lptr_secure::connect(tcp, config, lptr_secure::DialKind::Linked)
+            .await
+            .expect("the larger-ID end dials");
+    wait_until("the smaller-ID end admits the loser", || {
+        points.winner.slots(&loser).0.is_some()
+    })
+    .await;
+    let lost = points
+        .winner
+        .slots(&loser)
+        .0
+        .expect("the loser is active on the smaller-ID end");
+
+    let runner = Arc::clone(&points);
+    let target = loser.clone();
+    let command =
+        tokio::spawn(async move { runner.winner.exec(&target, &["echo", "smaller"]).await });
+    wait_until("the smaller-ID end opens a stream on the loser", || {
+        points.winner.active_streams(&loser) == 1
+    })
+    .await;
+    assert_eq!(
+        points.winner.slots(&loser).0,
+        Some(lost),
+        "the open runs on the loser"
+    );
+
+    // The smaller-ID end dials the winner. Its open stream keeps the
+    // loser there as a draining Session.
+    let won = lptr_daemon::dial_session_by_id(&points.winner.daemon, &loser)
+        .await
+        .expect("the smaller-ID end dials the winner")
+        .id();
+    wait_until("the smaller-ID end drains the loser", || {
+        points.winner.slots(&loser) == (Some(won), Some(lost))
+    })
+    .await;
+    wait_until("the larger-ID end admits the winner", || {
+        points.loser.slots(&winner).0.is_some()
+    })
+    .await;
+    assert!(
+        retry_lines(&capture, lost).is_empty(),
+        "no retry before the loser closes"
+    );
+
+    // The held loser now meets the winner on the larger-ID end. It loses
+    // the tie-break and closes before it reads the open.
+    let kept_on_larger = points.loser.slots(&winner).0;
+    let kept = points
+        .loser
+        .daemon
+        .admit_session(
+            held_stream,
+            held_outcome,
+            Session::new(winner.clone(), SessionMode::Linked, true),
+        )
+        .await
+        .expect("the admission answers with the kept Session");
+    assert_eq!(
+        Some(kept.id()),
+        kept_on_larger,
+        "the larger-ID end keeps the winner and drops the losing candidate"
+    );
+
+    let command = tokio::time::timeout(Duration::from_secs(60), command)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        command,
+        Ok((0, "smaller\n".to_string())),
+        "the command sees no error"
+    );
+    assert_eq!(retry_lines(&capture, lost).len(), 1, "one retry");
+    assert!(
+        retries_name(&capture, lost, "tie_break_lost"),
+        "the retry line names the lost tie-break: {:?}",
+        retry_lines(&capture, lost)
+    );
+    assert_eq!(
+        points.winner.slots(&loser).0,
+        Some(won),
+        "the winner stays active on the smaller-ID end"
+    );
+    assert_eq!(
+        points.loser.admitted_streams(),
+        1,
+        "only the retried stream starts its command"
+    );
+}
+
 /// A third Session during a drain.
 ///
 /// 1. The loser drains with a stream. The winner end dials a third

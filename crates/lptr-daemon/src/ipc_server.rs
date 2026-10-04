@@ -1049,12 +1049,15 @@ const TIE_BREAK_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(3
 /// Return whether a failed Session lost the tie-break to the other dialer.
 ///
 /// The call reads the local Session state, not the text of an error.
-/// This end dialed the failed Session and has the larger Device ID.
-/// Each Session that the peer dialed wins over it. The winner can be
-/// active already: the failed Session then drained here. The peer can
-/// also close the failed Session before this end admits the winner. The
-/// call therefore waits up to [`TIE_BREAK_WAIT`] for an active Session
-/// that the peer dialed.
+/// The tie-break keeps the Session that the end with the smaller Device
+/// ID dialed. The failed Session lost when the other end dialed it. At
+/// the larger-ID end, the loser is a Session that this end dialed. At
+/// the smaller-ID end, the loser is a Session that the peer dialed.
+///
+/// The winner can be active already: the failed Session then drained
+/// here. The peer can also close the failed Session before this end
+/// admits the winner. The call therefore waits up to [`TIE_BREAK_WAIT`]
+/// for an active Session of the winning dialer.
 ///
 /// A Session that recorded a refusal of the peer lost no tie-break. The
 /// call then answers at once, so a refused dial costs no wait.
@@ -1063,8 +1066,10 @@ pub(crate) async fn lost_to_the_other_dialer(
     peer: &lptr_identity::DeviceId,
     session: &crate::session_lifecycle::SessionRequest,
 ) -> bool {
-    let local = daemon.identity().device_id();
-    if !session.dialed_here() || lptr_secure::session::tiebreak_keep_initiator(local, peer) {
+    // True when the winner is a Session that this end dialed.
+    let local_wins =
+        lptr_secure::session::tiebreak_keep_initiator(daemon.identity().device_id(), peer);
+    if session.dialed_here() == local_wins {
         return false;
     }
     let deadline = tokio::time::Instant::now() + TIE_BREAK_WAIT;
@@ -1075,9 +1080,9 @@ pub(crate) async fn lost_to_the_other_dialer(
             return false;
         }
         let won = daemon.sessions().lock().is_ok_and(|table| {
-            table
-                .get(peer)
-                .is_some_and(|active| active.id() != session.id() && !active.is_initiator())
+            table.get(peer).is_some_and(|active| {
+                active.id() != session.id() && active.is_initiator() == local_wins
+            })
         });
         if won {
             return true;
