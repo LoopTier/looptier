@@ -1052,7 +1052,8 @@ mod tests {
     }
 
     /// Several changes between two requests raise the sequence by their
-    /// number: three local changes before a get, and two before a set.
+    /// number. The case makes three local changes before a get, and two
+    /// before a set.
     ///
     /// Falsification: let `SeqState::advance` give one change for any
     /// new generation. The second assertion goes RED.

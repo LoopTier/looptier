@@ -211,8 +211,8 @@ struct Incr {
 /// The answers of the owner to other clients.
 ///
 /// An item that fits one request goes out at once. A larger item goes
-/// out in parts: the owner sends the next part each time the client
-/// deletes the property, and an empty part ends it.
+/// out in parts. The owner sends the next part each time the client
+/// deletes the property. An empty part ends the answer.
 #[derive(Debug, Default)]
 pub struct Answers {
     /// The answers in parts that still go out.
@@ -922,8 +922,8 @@ mod tests {
     /// The window and the property of the client that asks.
     const REQUESTOR: (Window, Atom) = (900, 901);
 
-    /// The server side of the owner calls: it keeps the properties of
-    /// the client that asks, and refuses a request above its limit.
+    /// The server side of the owner calls. It keeps the properties of
+    /// the client that asks. It refuses a request above its limit.
     #[derive(Debug, Default)]
     struct FakeWire {
         /// The request limit, in bytes.
