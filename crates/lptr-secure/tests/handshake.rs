@@ -813,8 +813,8 @@ async fn preamble_v3_refused() {
 /// A device of version 4 dials a listener of this release. The listener
 /// refuses the preamble with the released version word. The other
 /// direction has two halves. The dialer of this release sends version
-/// byte 5 to a peer that closes before any TLS byte, as a version 4
-/// listener does. The dial fails as a closed connection, not as a peer
+/// byte 5 to a peer. That peer closes before any TLS byte, as a version
+/// 4 listener does. The dial fails as a closed connection, not as a peer
 /// refusal. The listener of this release refuses a version above its
 /// own, the way a version 4 listener refuses version 5. No fallback for
 /// version 4 exists in either direction.
@@ -844,8 +844,8 @@ async fn a_version_four_preamble_is_refused() {
         }
     }
 
-    // A dialer of this release meets a peer that reads the preamble and
-    // closes before any TLS byte, as a version 4 listener does.
+    // A dialer of this release meets a peer that reads the preamble. The
+    // peer closes before any TLS byte, as a version 4 listener does.
     let dialer = Party::new();
     let listener = Party::new();
     let (client_io, mut server_io) = duplex(DUPLEX_SIZE);
@@ -869,8 +869,8 @@ async fn a_version_four_preamble_is_refused() {
         "a closed connection is a dial failure, not a peer refusal: {error:?}"
     );
 
-    // The listener of this release keeps the same rule one version up:
-    // it refuses a version above its own before any TLS byte.
+    // The listener of this release keeps the same rule one version up.
+    // It refuses a version above its own before any TLS byte.
     for kind in [DialKind::Link, DialKind::Linked] {
         let newer: [u8; PREAMBLE_LEN] = [
             0x4C,
