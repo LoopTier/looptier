@@ -8052,72 +8052,120 @@ async fn a_third_session_during_a_drain() {
 
 /// The active Session ends during a drain.
 ///
-/// The active Session ends on both ends, as on a path loss. The loser
-/// keeps draining and never becomes active. The next command dials a
-/// new Session, and that Session is active next to the drain.
+/// Two Services run over loopback. A command of the loser holds a
+/// stream on the Session that the loser dialed. The winner then dials,
+/// and the loser Session drains on both ends. The active Session ends
+/// on both ends, as on a path loss. The loser keeps draining and never
+/// becomes active. The next `terminal exec` of the winner dials a new
+/// Session through the IPC socket. That Session is active next to the
+/// drain, and the command passes.
 ///
 /// Falsification: in the session table, move the draining Session to
 /// the active slot when the active one goes. The slot assertion then
 /// goes RED.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_draining_session_never_becomes_active() {
-    let mut race = DrainRace::run(1, true).await;
-    let (winner, loser) = (race.winner_id(), race.loser_id());
+    let points = Arc::new(ExecPoints::start().await);
+    let (winner, loser) = (points.winner.id(), points.loser.id());
+    // The command of the loser keeps its Session streamed.
+    let runner = Arc::clone(&points);
+    let target = winner.clone();
+    let first = tokio::spawn(async move { runner.loser.exec(&target, &["sleep", "8"]).await });
+    wait_until(
+        "the command of the loser holds a stream on the winner",
+        || points.winner.active_streams(&loser) == 1,
+    )
+    .await;
+    let lost = points
+        .loser
+        .slots(&winner)
+        .0
+        .expect("the loser dialed a Session");
+    lptr_daemon::dial_session_by_id(&points.winner.daemon, &loser)
+        .await
+        .expect("the winner dials");
+    wait_until("the loser end drains its Session", || {
+        let (active, draining) = points.loser.slots(&winner);
+        active.is_some() && draining == Some(lost)
+    })
+    .await;
+    let (won, lost_here) = points.winner.slots(&loser);
+    let (won, lost_here) = (
+        won.expect("the winner Session is active"),
+        lost_here.expect("the winner end drains the loser Session"),
+    );
+
     // The active Session ends: the winner end drops it, and the loser
     // end reads the end of the connection.
-    let removed = race
-        .services
+    let removed = points
         .winner
+        .daemon
         .sessions()
         .lock()
         .unwrap()
         .remove(&loser)
         .map(|session| session.id());
-    assert_eq!(removed, Some(race.won.dialer_id));
+    assert_eq!(removed, Some(won));
     wait_until("the active Session ends on the loser end", || {
-        slots(&race.services.loser, &winner).0.is_none()
+        points.loser.slots(&winner).0.is_none()
     })
     .await;
+    assert_eq!(points.winner.slots(&loser), (None, Some(lost_here)));
     assert_eq!(
-        slots(&race.services.winner, &loser),
-        (None, Some(race.lost.listener_id))
-    );
-    assert_eq!(
-        slots(&race.services.loser, &winner),
-        (None, Some(race.lost.dialer_id)),
+        points.loser.slots(&winner),
+        (None, Some(lost)),
         "the loser stays draining"
     );
     assert!(
-        race.services
+        points
             .loser
+            .daemon
             .session_request(&winner)
             .unwrap()
-            .is_none()
+            .is_none(),
+        "no stream goes to the draining Session"
     );
-    assert!(
-        echo_round(&mut race.loser_streams[0], 3).await,
-        "the drain goes on"
-    );
+
     // The next command dials a new Session. It is active.
-    let fresh = DrainServices::link(&race.services.winner, &race.services.loser).await;
-    assert_eq!(
-        slots(&race.services.winner, &loser),
-        (Some(fresh.dialer_id), Some(race.lost.listener_id))
+    let answer = points.winner.exec(&loser, &["echo", "fresh"]).await;
+    assert_eq!(answer, Ok((0, "fresh\n".to_string())), "the command passes");
+    let (active, draining) = points.winner.slots(&loser);
+    assert!(
+        active.is_some_and(|id| id != won && id != lost_here),
+        "the command dialed a new Session: {active:?}"
     );
     assert_eq!(
-        slots(&race.services.loser, &winner),
-        (Some(fresh.listener_id), Some(race.lost.dialer_id))
+        draining,
+        Some(lost_here),
+        "the drain stays on the winner end"
+    );
+    let request = points
+        .winner
+        .daemon
+        .session_request(&loser)
+        .unwrap()
+        .expect("the new Session takes new streams");
+    assert_eq!(Some(request.id()), active);
+    assert!(request.dialed_here(), "the command dialed the new Session");
+    let (active_there, draining_there) = points.loser.slots(&winner);
+    assert!(
+        active_there.is_some_and(|id| id != lost),
+        "the new Session is active on the loser end: {active_there:?}"
     );
     assert_eq!(
-        race.services
-            .loser
-            .session_request(&winner)
-            .unwrap()
-            .map(|request| request.id()),
-        Some(fresh.listener_id),
-        "a new stream goes to the new Session"
+        draining_there,
+        Some(lost),
+        "the drain stays on the loser end"
     );
-    assert!(echo_round(&mut race.loser_streams[0], 4).await);
+    let first = tokio::time::timeout(Duration::from_secs(60), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first,
+        Ok((0, String::new())),
+        "the drained command ends well"
+    );
 }
 
 /// A revoke during a drain closes one direction on both Sessions.
