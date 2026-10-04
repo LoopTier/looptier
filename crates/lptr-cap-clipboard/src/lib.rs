@@ -464,7 +464,7 @@ impl ClipboardService {
     ///
     /// The mark holds a short Device ID. The trusted Point records give
     /// the full ID. A mark that no record resolves counts as an item of
-    /// the Target, so `origin.id` always holds a full Device ID.
+    /// the Target. `origin.id` thus always holds a full Device ID.
     fn origin_of(&self, snapshot: &Snapshot) -> Origin {
         let Some(short_id) = snapshot
             .origin
@@ -813,8 +813,9 @@ mod tests {
         assert_eq!(events, [Event::Violation]);
     }
 
-    /// The actor acknowledges an installed selection, serves later paste
-    /// requests while it owns it, and gives it up at the stop.
+    /// The actor acknowledges an installed selection. It serves later
+    /// paste requests while it owns the selection, and it gives the
+    /// selection up at the stop.
     ///
     /// Falsification: skip `platform.pump()` in `run_actor`. The served
     /// count stays at zero and the case goes RED.
@@ -937,7 +938,7 @@ mod tests {
     }
 
     /// A representation that does not hold its type gives the typed
-    /// error, also when the other type would answer the want.
+    /// error. This holds also when the other type answers the want.
     ///
     /// Falsification: drop the check loop of `ClipboardService::read`.
     /// The `not_text` assertion goes RED.

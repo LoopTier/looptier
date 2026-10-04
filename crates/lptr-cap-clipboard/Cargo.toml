@@ -44,7 +44,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Wayland data-control client: the ext protocol, then the wlr one.
 # These are the crates of the `wl-clipboard-rs` 0.9.4 tree. That crate
-# connects through the environment of the process only, and the Service
+# connects through the environment of the process only. The Service
 # finds the display of a session in `/proc`.
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
