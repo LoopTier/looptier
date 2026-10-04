@@ -6728,6 +6728,20 @@ fn stream_count(daemon: &Daemon, peer: &DeviceId, id: SessionId) -> Option<usize
         .map(|session| session.mux().data_stream_count())
 }
 
+/// Close every data stream of the draining Session of a peer on its mux.
+///
+/// The task of the Session reads nothing of it until its next turn. A
+/// case thus holds a draining Session with no stream in the table.
+fn empty_the_draining_session(daemon: &Daemon, peer: &DeviceId) {
+    let mut table = daemon.sessions().lock().unwrap();
+    let id = table.draining(peer).expect("the loser drains").id();
+    let session = table.get_by_id_mut(peer, id).unwrap();
+    for stream in session.mux().data_stream_ids() {
+        session.mux_mut().close_stream(stream);
+    }
+    assert_eq!(session.mux().data_stream_count(), 0);
+}
+
 /// Wait until the draining slot of one peer is empty.
 async fn drain_ends_within(daemon: &Daemon, peer: &DeviceId, bound: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + bound;
@@ -7925,12 +7939,19 @@ async fn a_loser_before_the_ack_retries_on_the_winner() {
 /// 1. The loser drains with a stream. The winner end dials a third
 ///    Session. The newer candidate closes, and the older loser keeps
 ///    draining on both ends with its stream.
-/// 2. The loser ends its last stream and closes. A third Session then
-///    finds no draining Session: it is admitted and becomes active.
+/// 2. A new race: the loser drains with no stream. The task of such a
+///    Session closes it at its next turn. The case empties the stream
+///    table of the loser on both ends first. The third Session thus comes
+///    before that turn. The loser closes at once, and the newer
+///    candidate is admitted and becomes active.
+/// 3. The loser of the first race ends its last stream and closes. A
+///    third Session then finds no draining Session: it is admitted.
 ///
 /// Falsification: in `admit_tracked`, skip the early close of a third
 /// candidate. The winner end then replaces its active Session, and the
-/// slot assertion goes RED.
+/// slot assertion goes RED. Skip the close of a loser with no stream
+/// (`empty_loser` false). The candidate of part 2 then closes, and the
+/// case goes RED.
 #[tokio::test]
 async fn a_third_session_during_a_drain() {
     let mut race = DrainRace::run(1, true).await;
@@ -7967,6 +7988,49 @@ async fn a_third_session_during_a_drain() {
     );
     assert!(echo_round(&mut race.loser_streams[0], 0).await);
     assert!(echo_round(race.winner_stream.as_mut().unwrap(), 0).await);
+
+    // A loser with no stream closes at once at a third Session.
+    let empty = DrainRace::run(1, true).await;
+    let (dial, listen) =
+        DrainServices::handshake(&empty.services.winner, &empty.services.loser).await;
+    let (newer_dialer, newer_listener) = (dial.session.id(), listen.session.id());
+    // No step below waits before the admission reads the table. The
+    // task of the loser therefore runs no turn in between.
+    empty_the_draining_session(&empty.services.winner, &empty.loser_id());
+    empty_the_draining_session(&empty.services.loser, &empty.winner_id());
+    let (dialed, listened) = tokio::join!(
+        empty
+            .services
+            .winner
+            .admit_session(dial.stream, dial.outcome, dial.session),
+        empty
+            .services
+            .loser
+            .admit_session(listen.stream, listen.outcome, listen.session),
+    );
+    assert_eq!(
+        dialed.expect("the winner end admits").id(),
+        newer_dialer,
+        "the newer candidate is admitted on the winner end"
+    );
+    assert_eq!(
+        listened.expect("the loser end admits").id(),
+        newer_listener,
+        "the newer candidate is admitted on the loser end"
+    );
+    assert_eq!(
+        slots(&empty.services.winner, &empty.loser_id()),
+        (Some(newer_dialer), None),
+        "the empty loser closed at once on the winner end"
+    );
+    assert_eq!(
+        slots(&empty.services.loser, &empty.winner_id()),
+        (Some(newer_listener), None),
+        "the empty loser closed at once on the loser end"
+    );
+    wait_task(&empty.lost.listener).await;
+    wait_task(&empty.lost.dialer).await;
+    drop(empty);
 
     // The loser ends its last stream and closes.
     race.loser_streams.pop().unwrap().close().await;
