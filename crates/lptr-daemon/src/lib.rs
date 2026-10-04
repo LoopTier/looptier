@@ -4992,6 +4992,12 @@ where
                                     };
                                     let (stream_id, frame) = match opened {
                                         Ok(opened) => opened,
+                                        // A stale request met the drain. The Session
+                                        // stays and the caller reads that it ended.
+                                        Err(lptr_secure::SecureError::SessionDraining) => {
+                                            let _ = reply.send(GrantStreamAnswer::SessionEnded);
+                                            continue;
+                                        }
                                         Err(_) => break SessionCloseReason::ProtocolViolation,
                                     };
                                     if let Err(reason) = write_session_frame(

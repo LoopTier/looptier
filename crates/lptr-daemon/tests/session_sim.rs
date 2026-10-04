@@ -7092,3 +7092,57 @@ async fn a_loser_with_no_stream_closes_at_once() {
         "the tie-break retires the loser on one end at least"
     );
 }
+
+/// A stale reverse-grant open does not end a draining Session.
+///
+/// A grant request takes the request of a Session and sends its open
+/// later. The Session can start to drain in that gap. The open then
+/// meets the drain. The Session must stay, and its stream must echo.
+///
+/// Falsification: in the session loop, end the task on every error of
+/// the grant open (the wildcard arm only). The task then closes as a
+/// protocol violation, and the echo goes RED.
+#[tokio::test]
+async fn a_stale_grant_open_does_not_end_a_draining_session() {
+    let capture = capture_across_threads();
+    let mut race = DrainRace::run(1, true).await;
+    let winner = race.winner_id();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    race.lost
+        .dialer
+        .try_send(SessionCmd::OpenGrantStream { reply })
+        .expect("the draining Session task takes the command");
+    let answered = tokio::time::timeout(DRAIN_STEP, answer)
+        .await
+        .expect("the open must answer in time")
+        .expect("the Session must answer");
+    assert!(
+        matches!(answered, lptr_daemon::GrantStreamAnswer::SessionEnded),
+        "the caller reads that the Session takes no stream: {answered:?}"
+    );
+    let mut alive = true;
+    for round in 0..3 {
+        alive &= echo_round(&mut race.loser_streams[0], round).await;
+    }
+    let closed = capture
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            line.contains("linked session closed")
+                && has_session_field(line, "session_id", race.lost.dialer_id)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        alive,
+        "the stream of the draining Session must echo; close lines: {closed:?}"
+    );
+    assert!(closed.is_empty(), "the draining Session stays: {closed:?}");
+    assert!(!race.lost.dialer.is_closed(), "the draining Session stays open");
+    assert_eq!(
+        slots(&race.services.loser, &winner).1,
+        Some(race.lost.dialer_id),
+        "the Session still drains"
+    );
+}
