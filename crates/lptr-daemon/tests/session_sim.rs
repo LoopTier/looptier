@@ -8855,11 +8855,10 @@ async fn liveness_and_key_updates_run_on_a_draining_session() {
 ///    open for two idle times, while the probe sends its two PINGs.
 ///    The loser end reads that close. The active Session and its stream
 ///    stay.
-/// 2. A second run stops the Service of the winner end. The stop
-///    follows the first stop step of `service run`: the shutdown flag,
-///    no command channel, and an empty Session table. The draining
-///    Session ends with the active Session on both ends, and their
-///    streams close.
+/// 2. A second run stops the Service of the winner end. The stop calls
+///    `Daemon::stop_sessions`, the first stop step of `service run`. The
+///    draining Session ends with the active Session on both ends, and
+///    their streams close.
 #[tokio::test(start_paused = true)]
 async fn a_draining_session_ends_on_liveness_failure_and_service_stop() {
     let capture = capture_across_threads();
@@ -8940,9 +8939,7 @@ async fn a_draining_session_ends_on_liveness_failure_and_service_stop() {
         "the loser drains before the stop"
     );
     let stopped = &race.services.winner;
-    stopped.signal_shutdown();
-    stopped.session_channels().lock().unwrap().clear();
-    *stopped.sessions().lock().unwrap() = SessionTable::new(stopped.identity().device_id().clone());
+    stopped.stop_sessions();
     for task in [
         &race.won.dialer,
         &race.lost.listener,

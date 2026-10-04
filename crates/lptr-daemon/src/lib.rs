@@ -2963,6 +2963,27 @@ impl Daemon {
         }
     }
 
+    /// Run the first step of a Service stop: end every Session.
+    ///
+    /// The call sets the shutdown flag first, so no pending admission
+    /// adds a Session after the clear. It then drops every command
+    /// channel and replaces the Session table with an empty one. Each
+    /// Session task then sees its missing entry and closes its streams.
+    /// The TLS state of each connection goes with them. An active
+    /// Session and a draining Session end in the same way.
+    ///
+    /// A poisoned lock skips its clear. The process exit that follows a
+    /// Service stop then drops the state.
+    pub fn stop_sessions(&self) {
+        self.signal_shutdown();
+        if let Ok(mut channels) = self.session_channels.lock() {
+            channels.clear();
+        }
+        if let Ok(mut sessions) = self.sessions.lock() {
+            *sessions = lptr_secure::session::SessionTable::new(self.identity.device_id().clone());
+        }
+    }
+
     /// Return the link direction of every record that holds a marker.
     ///
     /// The map keys are the full Device IDs. A Point without a record

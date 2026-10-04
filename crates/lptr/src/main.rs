@@ -1798,19 +1798,9 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         // process of the session holder. The close of a session ends the
         // relay of each streamed exec, and the holder then ends its child.
 
-        // Block pending admissions before removing active session metadata.
-        daemon.signal_shutdown();
-
-        // 1. Close open sessions and drop command channels.
-        if let Ok(mut ch) = daemon.session_channels().lock() {
-            ch.clear();
-        }
-        if let Ok(mut st) = daemon.sessions().lock() {
-            // Clearing the table drops every session record. The session
-            // tasks then see the missing entry and close their streams. The
-            // TLS state of each connection goes with them.
-            *st = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
-        }
+        // 1. Block pending admissions, drop the command channels, and
+        //    close every open Session.
+        daemon.stop_sessions();
 
         // 1b. Signal the cooperative shutdown flag so the rejoin task
         //     stops inserting stacks, then wait for it with a bounded
