@@ -1400,3 +1400,30 @@ async fn put_hash_mismatch() {
     );
     assert!(names_in(&transfer.home()).is_empty(), "no file remains");
 }
+
+/// A `written` answer whose hash differs from the sent bytes makes `file
+/// put` fail with `hash_mismatch` and the remote name. The Controller
+/// trusts no answer of the Target without its own compare.
+///
+/// Falsification: drop the compare of the result in `run_put`. The put
+/// then ends with exit 0, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_checks_the_answer_of_the_target() {
+    let transfer = Transfer::start().await;
+    std::fs::write(transfer.local().join("a.bin"), random_bytes(MIB, 31)).expect("write");
+    transfer.files().misreport_written();
+    let output = transfer
+        .file(&["put", "a.bin", &transfer.remote("a.bin"), "--json"])
+        .await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    let path = transfer.home().join("a.bin");
+    assert!(
+        output.stderr.contains(&format!(
+            "the SHA-256 of {} differs between the two ends",
+            path.display()
+        )),
+        "{}",
+        output.stderr
+    );
+    assert!(output.stdout.is_empty(), "no JSON end line");
+}

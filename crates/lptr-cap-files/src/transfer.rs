@@ -81,6 +81,8 @@ pub(crate) struct WriteHooks {
     /// The index of the received chunk whose first byte flips, plus
     /// one. Zero flips no byte.
     pub(crate) corrupt_chunk: AtomicU64,
+    /// Whether the `written` answer carries a changed hash.
+    pub(crate) misreport: AtomicBool,
     /// The offset at which a write fails with `ENOSPC`, or `u64::MAX`.
     pub(crate) fail_at: AtomicU64,
     /// The offset at which the writer holds, or `u64::MAX`.
@@ -95,6 +97,7 @@ impl Default for WriteHooks {
     fn default() -> Self {
         Self {
             corrupt_chunk: AtomicU64::new(0),
+            misreport: AtomicBool::new(false),
             fail_at: AtomicU64::new(u64::MAX),
             hold_at: AtomicU64::new(u64::MAX),
             held: AtomicBool::new(false),
@@ -532,6 +535,7 @@ pub(crate) async fn answer_write<S: FilesStream>(
         return WriteEnd::Cancelled;
     }
     let (chunks_tx, mut chunks_rx) = tokio::sync::mpsc::channel(CHUNK_QUEUE);
+    let misreport = AtomicBool::new(hooks.misreport.load(Ordering::Relaxed));
     let writer_path = final_path.clone();
     let writer = tokio::task::spawn_blocking(move || {
         write_chunks(file, &mut chunks_rx, &hooks, &writer_path)
@@ -597,6 +601,12 @@ pub(crate) async fn answer_write<S: FilesStream>(
         }
     };
     log_write_end(chunks, "written");
+    let mut sha256 = sha256;
+    if misreport.load(Ordering::Relaxed)
+        && let Some(byte) = sha256.first_mut()
+    {
+        *byte ^= 0xff;
+    }
     let message = FilesMsg::Written {
         path: WireBytes(final_path.into_os_string().into_encoded_bytes()),
         size,

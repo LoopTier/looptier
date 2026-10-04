@@ -161,6 +161,15 @@ impl FilesService {
             .store(index, Ordering::Relaxed);
     }
 
+    /// Let every later write answer `written` with a changed hash.
+    ///
+    /// The file itself is right. The Controller must still refuse the
+    /// answer, because the two hashes differ.
+    #[cfg(feature = "test-hooks")]
+    pub fn misreport_written(&self) {
+        self.write_hooks.misreport.store(true, Ordering::Relaxed);
+    }
+
     /// Fail every later write with `ENOSPC` once it passes `offset`
     /// bytes.
     #[cfg(feature = "test-hooks")]
