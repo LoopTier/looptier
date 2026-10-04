@@ -263,8 +263,12 @@ async fn handle_one_request(
                 handle_terminal_exec_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_RESULT {
                 handle_terminal_result_flow(daemon, &params, reader, &mut writer).await?;
-            } else if cmd == CMD_FILE_LS || cmd == CMD_FILE_STAT {
-                handle_files_flow(daemon, &cmd, &params, &mut writer).await?;
+            } else if cmd == CMD_FILE_LS
+                || cmd == CMD_FILE_STAT
+                || cmd == CMD_FILE_CAT
+                || cmd == CMD_FILE_GET
+            {
+                handle_files_flow(daemon, &cmd, &params, reader, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_NEW
                 || cmd == CMD_TERMINAL_ATTACH
                 || cmd == CMD_TERMINAL_LIST
@@ -1141,17 +1145,24 @@ pub(crate) async fn other_active_session(
 // The files flows
 // ---------------------------------------------------------------------------
 
-/// Handle `file_ls` and `file_stat`.
+/// Handle `file_ls`, `file_stat`, `file_cat`, and `file_get`.
 ///
 /// The flow builds one request of the files protocol and opens one
 /// `files` stream to the Point. The open follows a terminal command. It
 /// takes the dial gate of the Point, settles the Session, and reads the
-/// answer of the Target gate. A listing sends one update per
-/// part and one final. A stat sends one final.
+/// answer of the Target gate. A listing sends one update per part and
+/// one final. A stat sends one final. A read sends the head and each
+/// chunk as updates, then one final.
+///
+/// Each wait for a message of the Target ends after [`EXEC_ACK_BOUND`].
+/// A Target that stays silent that long ends the command. The flow also
+/// watches the client: a client that goes, or asks for the stop, ends
+/// the flow and closes the stream.
 async fn handle_files_flow(
     daemon: &Arc<Daemon>,
     cmd: &str,
     params: &[u8],
+    reader: tokio::net::unix::OwnedReadHalf,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
 ) -> Result<(), CodecError> {
     let invalid = || ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
@@ -1181,12 +1192,19 @@ async fn handle_files_flow(
     if handle.send(body).await.is_err() {
         return timed_write_msg(writer, &exec_session_lost()).await;
     }
-    let result = if cmd == CMD_FILE_LS {
-        relay_listing(&mut handle, writer).await
-    } else {
-        let reply = read_stat_answer(&mut handle).await;
-        timed_write_msg(writer, &reply).await
+    let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(read_exec_client(reader, actions_tx));
+    let mut target = FilesTarget {
+        handle: &mut handle,
+        client: &mut actions_rx,
+        bound: crate::EXEC_ACK_BOUND,
     };
+    let result = match cmd {
+        CMD_FILE_LS => relay_listing(&mut target, writer).await,
+        CMD_FILE_STAT => relay_stat(&mut target, writer).await,
+        _ => relay_read(&mut target, writer).await,
+    };
+    client.abort();
     handle.close().await;
     result
 }
@@ -1210,35 +1228,92 @@ fn files_request(
             let p: FileStatParams = decode_body(params).ok()?;
             Some((p.point, p.network, FilesMsg::Stat { path: p.path }))
         }
+        CMD_FILE_CAT | CMD_FILE_GET => {
+            let p: FileReadParams = decode_body(params).ok()?;
+            Some((p.point, p.network, FilesMsg::Read { path: p.path }))
+        }
         _ => None,
     }
 }
 
-/// Read one message of the Target on a files stream.
-///
-/// The call gives the credit of the message back at once. A body that
-/// does not decode breaks the protocol: the Session closes. The answer
-/// is nothing when the stream ends.
-async fn next_files_msg(
-    handle: &mut StreamHandle,
-) -> Option<Result<lptr_cap_files::files_msg::FilesMsg, ()>> {
-    loop {
-        match handle.recv().await {
-            Some(StreamEvent::Data(body)) => {
-                let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
-                let message = lptr_cap_files::files_msg::decode(&body);
-                let _ = handle.grant_credit(taken).await;
-                return Some(match message {
-                    Ok(message) => Ok(message),
-                    Err(_) => {
-                        handle.report_violation().await;
-                        Err(())
-                    }
-                });
-            }
-            Some(StreamEvent::Credit(_)) => continue,
-            Some(StreamEvent::Closed) | None => return None,
+/// The files stream of one flow and the client that waits for it.
+struct FilesTarget<'a> {
+    /// The admitted stream.
+    handle: &'a mut StreamHandle,
+    /// The asks of the client: the stop, or its end.
+    client: &'a mut tokio::sync::mpsc::Receiver<ExecClient>,
+    /// The longest wait for one message of the Target.
+    bound: tokio::time::Duration,
+}
+
+/// What one wait of a files flow gave.
+enum FilesNext {
+    /// One message of the Target, and the credit that its body took.
+    Message(lptr_cap_files::files_msg::FilesMsg, u32),
+    /// The stream ended, or the Target broke the protocol.
+    Ended,
+    /// The Target sent nothing inside the bound.
+    Silent,
+    /// The client went, or it asked for the stop.
+    ClientGone,
+}
+
+impl FilesTarget<'_> {
+    /// Wait for the next message of the Target.
+    ///
+    /// The wait ends after the bound, at the end of the stream, and when
+    /// the client goes. A body that does not decode breaks the protocol:
+    /// the Session closes. The caller gives the credit of the message
+    /// back with [`FilesTarget::grant`].
+    async fn next(&mut self) -> FilesNext {
+        loop {
+            let event = tokio::select! {
+                event = tokio::time::timeout(self.bound, self.handle.recv()) => event,
+                _ = self.client.recv() => return FilesNext::ClientGone,
+            };
+            let body = match event {
+                Err(_) => return FilesNext::Silent,
+                Ok(Some(StreamEvent::Data(body))) => body,
+                Ok(Some(StreamEvent::Credit(_))) => continue,
+                Ok(Some(StreamEvent::Closed) | None) => return FilesNext::Ended,
+            };
+            let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+            return match lptr_cap_files::files_msg::decode(&body) {
+                Ok(message) => FilesNext::Message(message, taken),
+                Err(_) => {
+                    self.handle.report_violation().await;
+                    FilesNext::Ended
+                }
+            };
         }
+    }
+
+    /// Give the credit of one message back to the Target.
+    ///
+    /// A closed stream takes no credit, and the call then changes
+    /// nothing.
+    async fn grant(&mut self, taken: u32) {
+        let _ = self.handle.grant_credit(taken).await;
+    }
+
+    /// Report a message out of the order of the flow.
+    async fn violation(&mut self) -> ServerMsg {
+        self.handle.report_violation().await;
+        exec_session_lost()
+    }
+}
+
+/// Write the final of a wait that gave no message.
+///
+/// A client that went gets nothing. Every other end is the lost
+/// Session.
+async fn files_wait_end(
+    next: &FilesNext,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    match next {
+        FilesNext::ClientGone => Ok(()),
+        _ => timed_write_msg(writer, &exec_session_lost()).await,
     }
 }
 
@@ -1248,16 +1323,17 @@ async fn next_files_msg(
 /// absolute path of the folder. An error of the Target becomes the
 /// final error with its catalog key.
 async fn relay_listing(
-    handle: &mut StreamHandle,
+    target: &mut FilesTarget<'_>,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
 ) -> Result<(), CodecError> {
     use lptr_cap_files::files_msg::FilesMsg;
     let mut folder = None;
     loop {
-        let message = match next_files_msg(handle).await {
-            Some(Ok(message)) => message,
-            _ => return timed_write_msg(writer, &exec_session_lost()).await,
+        let (message, taken) = match target.next().await {
+            FilesNext::Message(message, taken) => (message, taken),
+            other => return files_wait_end(&other, writer).await,
         };
+        target.grant(taken).await;
         let (entries, more) = match (message, folder.is_some()) {
             (
                 FilesMsg::DirEntries {
@@ -1277,8 +1353,8 @@ async fn relay_listing(
             }
             // Every other message breaks the order of a listing.
             _ => {
-                handle.report_violation().await;
-                return timed_write_msg(writer, &exec_session_lost()).await;
+                let reply = target.violation().await;
+                return timed_write_msg(writer, &reply).await;
             }
         };
         let update = FileLsUpdate {
@@ -1299,20 +1375,30 @@ async fn relay_listing(
     }
 }
 
-/// Read the answer of a stat request.
-async fn read_stat_answer(handle: &mut StreamHandle) -> ServerMsg {
+/// Relay the answer of a stat request to the client.
+async fn relay_stat(
+    target: &mut FilesTarget<'_>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
     use lptr_cap_files::files_msg::FilesMsg;
-    match next_files_msg(handle).await {
-        Some(Ok(FilesMsg::StatInfo {
+    let message = match target.next().await {
+        FilesNext::Message(message, taken) => {
+            target.grant(taken).await;
+            message
+        }
+        other => return files_wait_end(&other, writer).await,
+    };
+    let reply = match message {
+        FilesMsg::StatInfo {
             path,
             kind,
             size,
             mtime,
             mode,
             hidden,
-            target,
+            target: link,
             children,
-        })) => {
+        } => {
             let result = FileStatResult {
                 path: path.0,
                 kind: kind.as_word().to_string(),
@@ -1320,7 +1406,7 @@ async fn read_stat_answer(handle: &mut StreamHandle) -> ServerMsg {
                 mtime,
                 mode,
                 hidden,
-                target: target.map(|target| target.0),
+                target: link.map(|link| link.0),
                 children,
             };
             match encode_body(&result) {
@@ -1328,14 +1414,62 @@ async fn read_stat_answer(handle: &mut StreamHandle) -> ServerMsg {
                 Err(_) => exec_session_lost(),
             }
         }
-        Some(Ok(FilesMsg::Error { code, path, errno })) => {
+        FilesMsg::Error { code, path, errno } => {
             ServerMsg::err(file_error(&code, path.map(|path| path.0), errno))
         }
-        Some(Ok(_)) => {
-            handle.report_violation().await;
-            exec_session_lost()
-        }
-        _ => exec_session_lost(),
+        _ => target.violation().await,
+    };
+    timed_write_msg(writer, &reply).await
+}
+
+/// Relay a read of one file to the client.
+///
+/// `read_begin` becomes the begin update, and each `chunk` becomes one
+/// chunk update. `read_end` becomes the final with the size and the
+/// hash. An error of the Target becomes the final error, at any point.
+///
+/// The credit of one message returns after its update reaches the
+/// client. A client that reads slowly therefore holds the Target, and
+/// the write carries no deadline.
+async fn relay_read(
+    target: &mut FilesTarget<'_>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    use lptr_cap_files::files_msg::FilesMsg;
+    let mut begun = false;
+    loop {
+        let (message, taken) = match target.next().await {
+            FilesNext::Message(message, taken) => (message, taken),
+            other => return files_wait_end(&other, writer).await,
+        };
+        let update = match (message, begun) {
+            (FilesMsg::ReadBegin { size, mtime, mode }, false) => {
+                begun = true;
+                FileReadUpdate::Begin { size, mtime, mode }
+            }
+            (FilesMsg::Chunk { data }, true) => FileReadUpdate::Chunk { data },
+            (FilesMsg::ReadEnd { size, sha256 }, true) => {
+                target.grant(taken).await;
+                let result = FileReadResult { size, sha256 };
+                let reply = match encode_body(&result) {
+                    Ok(body) => ServerMsg::ok_result(body),
+                    Err(_) => exec_session_lost(),
+                };
+                return timed_write_msg(writer, &reply).await;
+            }
+            (FilesMsg::Error { code, path, errno }, _) => {
+                let error = file_error(&code, path.map(|path| path.0), errno);
+                return timed_write_msg(writer, &ServerMsg::err(error)).await;
+            }
+            // Every other message breaks the order of a read.
+            _ => {
+                let reply = target.violation().await;
+                return timed_write_msg(writer, &reply).await;
+            }
+        };
+        let body = encode_body(&update)?;
+        write_msg(writer, &ServerMsg::Update { body }).await?;
+        target.grant(taken).await;
     }
 }
 
