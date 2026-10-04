@@ -8612,12 +8612,35 @@ async fn a_revoke_closes_one_direction_on_both_sessions() {
 
 /// `point remove` during a drain closes both Sessions.
 ///
+/// Each end holds a stream on the active and on the draining Session.
+/// The winner end removes the loser. On that end both Sessions close
+/// with their streams. The loser end sees both closes: both of its
+/// Session tasks end, and its streams on both Sessions close too.
+///
 /// Falsification: capture the active Session only in the removal. The
 /// draining Session then stays open, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_point_remove_closes_both_sessions() {
-    let race = DrainRace::run(1, true).await;
-    let loser = race.loser_id();
+    let mut race = DrainRace::run_with(1, true, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    // The loser end also holds a stream on the active Session.
+    let mut loser_on_active = open_echo(&race.won.listener).await;
+    let mut winner_on_lost = race.winner_on_lost.take().unwrap();
+    let mut winner_on_active = race.winner_stream.take().unwrap();
+    for stream in [
+        &mut winner_on_active,
+        &mut winner_on_lost,
+        &mut loser_on_active,
+        &mut race.loser_streams[0],
+    ] {
+        assert!(echo_round(stream, 0).await, "each stream echoes first");
+    }
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "the winner end drains the loser before the removal"
+    );
+
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: loser.full(),
         network: None,
@@ -8630,9 +8653,53 @@ async fn a_point_remove_closes_both_sessions() {
         matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
         "the removal passes: {reply:?}"
     );
-    wait_task(&race.lost.listener).await;
+    // This end: the active and the draining Session close with their
+    // streams.
     wait_task(&race.won.dialer).await;
-    assert_eq!(slots(&race.services.winner, &loser), (None, None));
+    wait_task(&race.lost.listener).await;
+    assert!(
+        stream_closes(&mut winner_on_active).await,
+        "the stream of this end on the active Session closes"
+    );
+    assert!(
+        stream_closes(&mut winner_on_lost).await,
+        "the stream of this end on the draining Session closes"
+    );
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (None, None),
+        "the table of this end holds no Session of the peer"
+    );
+    // The peer sees both ends.
+    wait_task(&race.won.listener).await;
+    wait_task(&race.lost.dialer).await;
+    assert!(
+        stream_closes(&mut loser_on_active).await,
+        "the stream of the peer on the active Session closes"
+    );
+    assert!(
+        stream_closes(&mut race.loser_streams[0]).await,
+        "the stream of the peer on the draining Session closes"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (None, None),
+        "the table of the peer holds no Session of this end"
+    );
+}
+
+/// Return whether a stream closes within one drain step.
+///
+/// A credit event can come first. A data event or the bound reads as a
+/// stream that stays open.
+async fn stream_closes(handle: &mut lptr_daemon::StreamHandle) -> bool {
+    loop {
+        match tokio::time::timeout(DRAIN_STEP, handle.recv()).await {
+            Ok(None) => return true,
+            Ok(Some(lptr_daemon::StreamEvent::Credit(_))) => continue,
+            _ => return false,
+        }
+    }
 }
 
 /// Liveness and key updates run on a draining Session.
