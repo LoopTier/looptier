@@ -13,7 +13,14 @@ net-easytier = ["lptr-transport/net-easytier"]
 # The commit hold of the link manager serves the revoke tests. The
 # test code of this crate also lowers the key update triggers. That
 # hook lives in the secure crate.
-test-util = ["lptr-trust/test-util", "lptr-secure/test-util"]
+#
+# The feature also adds the file clipboard of the tests and the switch
+# that leaves the clipboard provider out.
+test-util = [
+    "lptr-trust/test-util",
+    "lptr-secure/test-util",
+    "lptr-cap-clipboard/test-util",
+]
 # Pass the slow-close test hook of the transport crate through.
 close-test-hooks = ["lptr-transport/close-test-hooks"]
 
@@ -24,6 +31,9 @@ workspace = true
 ciborium = "0.2.2"
 # The signal numbers of the system. The end of a process reads them.
 libc = "0.2"
+# The clipboard capability: the clipboard messages, the platform
+# clipboards, and the stream task.
+lptr-cap-clipboard = { path = "../lptr-cap-clipboard" }
 # The terminal capability: the exec messages, the spawn, and the end of
 # a process group.
 lptr-cap-terminal = { path = "../lptr-cap-terminal" }

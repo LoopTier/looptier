@@ -61,6 +61,8 @@ pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// Read deadline for the first reply of a terminal command, in seconds.
 ///
 /// The commands are `exec`, `new`, `attach`, `list`, `show`, and `stop`.
+/// `clipboard get` and `clipboard set` open their stream on the same
+/// path, so they take the same deadline.
 /// `terminal result` has no deadline for its first reply. The Service
 /// writes the first reply only after it opens the terminal stream. The
 /// bounds of that open phase are these:
@@ -227,6 +229,9 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         CMD_TERMINAL_RESULT => None,
         CMD_TERMINAL_EXEC | CMD_TERMINAL_NEW | CMD_TERMINAL_ATTACH | CMD_TERMINAL_LIST
         | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
+        // A clipboard command opens its stream on the path of a terminal
+        // command, so the same bounds hold its first reply.
+        CMD_CLIPBOARD_GET | CMD_CLIPBOARD_SET => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
 }
@@ -515,6 +520,57 @@ pub async fn call_with_input(
             "unexpected final without error".to_string(),
         )),
     }
+}
+
+/// Send a command, then its inputs, and return the final result.
+///
+/// A writer task sends the inputs while the call reads the reply. A
+/// Service that refuses the command early thus reaches the client, and
+/// a full socket never blocks the read. The first reply carries the
+/// deadline of [`first_reply_deadline`]. Updates are skipped.
+pub async fn call_with_inputs(
+    data_dir: &Path,
+    cmd: &str,
+    params: &[u8],
+    inputs: Vec<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, ClientError> {
+    let stream = connect(data_dir).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    send_request(&mut writer, cmd, params).await?;
+    let sender = tokio::spawn(async move {
+        for body in inputs {
+            if send_input(&mut writer, body).await.is_err() {
+                return;
+            }
+        }
+        // The writer stays open until the final, so the Service reads
+        // no early end of the connection.
+        std::future::pending::<()>().await;
+    });
+    let mut bound = first_reply_deadline(cmd);
+    let answer = loop {
+        let message = match read_reply(&mut reader, bound).await {
+            Ok(message) => message,
+            Err(error) => break Err(error),
+        };
+        bound = None;
+        match message {
+            ServerMsg::Update { .. } => {}
+            ServerMsg::Final {
+                ok: true, result, ..
+            } => break Ok(result),
+            ServerMsg::Final {
+                error: Some(error), ..
+            } => break Err(ClientError::IpcError(error)),
+            ServerMsg::Final { error: None, .. } => {
+                break Err(ClientError::Protocol(
+                    "error final without error body".to_string(),
+                ));
+            }
+        }
+    };
+    sender.abort();
+    answer
 }
 
 /// Send an input message (the verification pick) on an open connection.
@@ -1085,6 +1141,29 @@ mod tests {
             assert_eq!(first_reply_deadline(cmd), deadline, "the deadline of {cmd}");
         }
         assert_eq!(first_reply_deadline(CMD_PING), Some(90), "ping keeps 90 s");
+    }
+
+    /// Each clipboard command reads its first reply under the deadline
+    /// of a terminal command, because it opens its stream on that path.
+    ///
+    /// Falsification: drop the clipboard arm of `first_reply_deadline`.
+    /// The assertion goes RED with 90 s.
+    #[test]
+    fn every_clipboard_command_has_the_terminal_deadline() {
+        let mut surface: Vec<&str> = REQUEST_KINDS
+            .iter()
+            .copied()
+            .filter(|kind| kind.starts_with("clipboard_"))
+            .collect();
+        surface.sort_unstable();
+        assert_eq!(surface, [CMD_CLIPBOARD_GET, CMD_CLIPBOARD_SET]);
+        for cmd in surface {
+            assert_eq!(
+                first_reply_deadline(cmd),
+                Some(150),
+                "the deadline of {cmd}"
+            );
+        }
     }
 
     /// One service that reads the request and then stays silent.

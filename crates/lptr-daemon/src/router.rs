@@ -38,6 +38,8 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         // CMD_CONTROL_REQUEST is handled inline in ipc_server (streaming flow).
         // CMD_TERMINAL_EXEC and CMD_TERMINAL_RESULT are handled inline in
         // ipc_server (streaming reply).
+        // CMD_CLIPBOARD_GET and CMD_CLIPBOARD_SET are handled inline in
+        // ipc_server (one clipboard stream each).
         // CMD_TERMINAL_NEW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_LIST,
         // CMD_TERMINAL_SHOW, and CMD_TERMINAL_STOP are handled inline in
         // ipc_server (one terminal stream each).

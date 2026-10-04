@@ -1,5 +1,6 @@
 //! CLI command handlers.
 
+pub mod clipboard;
 pub mod control;
 pub mod grant;
 pub mod link_table;

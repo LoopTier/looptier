@@ -144,27 +144,29 @@ impl ClipboardService {
     }
 
     /// Build the provider over the clipboard of this system.
-    ///
-    /// A test build takes the file clipboard of
-    /// [`platform::fake::FILE_PLATFORM_VAR`] when the variable is set.
     pub fn system() -> std::io::Result<Self> {
-        #[cfg(feature = "test-util")]
-        if let Some(fake) = platform::fake::FilePlatform::from_env() {
-            return Self::new(Arc::new(fake));
-        }
         Self::new(platform::system())
     }
 
-    /// Return true when a test build leaves the provider out.
+    /// Replace the platform of the provider (test hook).
     ///
-    /// The variable [`platform::fake::NO_PROVIDER_VAR`] with the value
-    /// `1` asks for it. A build without the test feature never reads it.
-    pub fn left_out_for_test() -> bool {
-        #[cfg(feature = "test-util")]
-        if std::env::var(platform::fake::NO_PROVIDER_VAR).is_ok_and(|value| value == "1") {
-            return true;
-        }
-        false
+    /// A new platform thread starts, and the old one ends after its last
+    /// call. A black-box test puts a fake clipboard behind a Service of
+    /// the test process this way.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn use_platform_for_test(&self, platform: Arc<dyn Platform>) -> std::io::Result<()> {
+        let fresh = PlatformThread::start(platform)?;
+        let jobs = fresh
+            .jobs
+            .into_inner()
+            .map_err(|_| std::io::Error::other("the job lock is poisoned"))?;
+        let mut current = self
+            .platform
+            .jobs
+            .lock()
+            .map_err(|_| std::io::Error::other("the job lock is poisoned"))?;
+        *current = jobs;
+        Ok(())
     }
 
     /// The current change sequence.

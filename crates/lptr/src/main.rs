@@ -73,6 +73,13 @@ enum Command {
         #[command(subcommand)]
         action: TerminalAction,
     },
+    /// Read and write the clipboard of a Point.
+    ///
+    /// Example: `lptr clipboard set <point> hello`.
+    Clipboard {
+        #[command(subcommand)]
+        action: ClipboardAction,
+    },
     /// Run the session holder of this Point.
     ///
     /// The Service starts the holder at the first request that needs
@@ -180,6 +187,58 @@ struct NetworkArg {
     /// network profile. The choice applies to this command alone.
     #[arg(long, value_name = "name")]
     network: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ClipboardAction {
+    /// Print the clipboard text of a Point.
+    ///
+    /// The text goes to the standard output unchanged, with no added
+    /// newline. Without `<point>`, the command uses `LPTR_POINT` or the
+    /// default Point of `lptr point use`.
+    ///
+    /// Example: `lptr clipboard get <point> --json`.
+    #[command(override_usage = "lptr clipboard get [<point>] [--network <name>] [--json]")]
+    Get {
+        /// The Point (prefix or full Device ID). Omit it to use the default
+        /// Point.
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print one JSON object with the sequence, the origin, the types,
+        /// the marks, and the text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set the clipboard of a Point to a text.
+    ///
+    /// With `--stdin` or `--file`, the one value is the Point. Else the
+    /// last value is the text, and a value before it is the Point.
+    /// Without a Point, the command uses `LPTR_POINT` or the default
+    /// Point of `lptr point use`. The text must be valid UTF-8 and not
+    /// empty.
+    ///
+    /// Example: `lptr clipboard set <point> hello`.
+    #[command(
+        override_usage = "lptr clipboard set [<point>] [<text>|--stdin|--file <path>] [--network <name>] [--json]"
+    )]
+    Set {
+        /// `[<point>] [<text>]`, split by the count of the values.
+        #[arg(value_names = ["point", "text"], num_args = 0..=2, hide = true)]
+        args: Vec<String>,
+        /// Read the text from the standard input.
+        #[arg(long, conflicts_with = "file")]
+        stdin: bool,
+        /// Read the text from a file. A PNG file sets an image.
+        #[arg(long, value_name = "path")]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print the change sequence of the Point as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -665,6 +724,57 @@ fn main() {
                 )
             }
             NetworkAction::Add { kind } => cmd_network_add(&cat, &data_dir, kind),
+        },
+        Command::Clipboard { action } => match action {
+            ClipboardAction::Get {
+                point,
+                network,
+                json,
+            } => {
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
+                process::exit(run_async(
+                    &cat,
+                    commands::clipboard::run_get(&cat, &data_dir, &point, network.network, json),
+                ));
+            }
+            ClipboardAction::Set {
+                args,
+                stdin,
+                file,
+                network,
+                json,
+            } => {
+                let (point, source) = clipboard_set_source(&cat, args, stdin, file);
+                let point = connect_point(&cat, point);
+                let item = match commands::clipboard::read_item(&source) {
+                    Ok(item) => item,
+                    Err(commands::clipboard::InputError::Empty) => {
+                        clipboard_set_usage(cat.get("error-clipboard-empty-text"))
+                    }
+                    Err(commands::clipboard::InputError::NotText) => {
+                        process::exit(commands::clipboard::report(
+                            &cat,
+                            &point,
+                            &commands::clipboard::not_text_error(),
+                        ))
+                    }
+                    Err(commands::clipboard::InputError::Io(error)) => process::exit(
+                        commands::clipboard::report(&cat, &point, &ClientError::Io(error)),
+                    ),
+                };
+                process::exit(run_async(
+                    &cat,
+                    commands::clipboard::run_set(
+                        &cat,
+                        &data_dir,
+                        &point,
+                        network.network,
+                        item,
+                        json,
+                    ),
+                ));
+            }
         },
         Command::Terminal { action } => match action {
             TerminalAction::Exec {
@@ -1276,6 +1386,68 @@ fn with_point_note(
             None => Err(CliError::Client(error)),
         },
         other => other,
+    }
+}
+
+/// Split the values of `clipboard set` into the Point and the source.
+///
+/// With `--stdin` or `--file`, the one value is the Point. Else the last
+/// value is the text, and a value before it is the Point. A missing text
+/// and a second value beside an input flag are usage errors.
+fn clipboard_set_source(
+    cat: &Catalog,
+    args: Vec<String>,
+    stdin: bool,
+    file: Option<PathBuf>,
+) -> (Option<String>, commands::clipboard::SetSource) {
+    use commands::clipboard::SetSource;
+    if stdin || file.is_some() {
+        if args.len() > 1 {
+            clipboard_set_usage(cat.get("error-clipboard-text-and-input"));
+        }
+        let source = match file {
+            Some(path) => SetSource::File(path),
+            None => SetSource::Stdin,
+        };
+        return (args.into_iter().next(), source);
+    }
+    let (point, rest) = defaults::split_point(args, 1);
+    match rest.into_iter().next() {
+        Some(text) => (point, SetSource::Text(text)),
+        None => clipboard_set_usage(cat.get("error-clipboard-no-text")),
+    }
+}
+
+/// Stop `clipboard set` with a usage error in the clap format, code 2.
+fn clipboard_set_usage(message: String) -> ! {
+    use clap::CommandFactory;
+    let mut root = Cli::command();
+    root.build();
+    match root
+        .find_subcommand_mut("clipboard")
+        .and_then(|group| group.find_subcommand_mut("set"))
+    {
+        Some(command) => command
+            .error(clap::error::ErrorKind::InvalidValue, message)
+            .exit(),
+        None => root
+            .error(clap::error::ErrorKind::InvalidValue, message)
+            .exit(),
+    }
+}
+
+/// Run one async command on a new runtime and return its exit code.
+fn run_async(cat: &Catalog, command: impl std::future::Future<Output = i32>) -> i32 {
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(command),
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Io(error))
+            );
+            lptr_ipc::EXIT_CODE_ERROR
+        }
     }
 }
 

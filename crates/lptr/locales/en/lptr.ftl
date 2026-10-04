@@ -364,3 +364,16 @@ error-point-unknown = no Point that this Point controls matches "{ $prefix }". R
 error-point-ambiguous = "{ $prefix }" matches more than one Point: { $matches }. Give more characters of the Device ID.
 error-no-path-on-network = no path to the Point on the network { $network }. Networks with a path: { $available }
 error-session-on-other-network = the Session to the Point runs over the network { $network } and has an open stream. End that stream first, or leave out --network.
+# -- The clipboard command --
+error-clipboard-empty = the clipboard of the point is empty
+error-clipboard-image-only = the clipboard of the point holds an image and no text; use --image <path> to save the image
+error-clipboard-not-text = the text is not valid UTF-8; the clipboard takes UTF-8 text only
+error-clipboard-not-png = the image is not a PNG file; the clipboard takes PNG images only
+error-clipboard-hash-mismatch = the clipboard item changed on the way and its hash does not match; run the command again
+error-clipboard-no-display = the point has no display session, so it has no clipboard; log in to a desktop session on the point
+error-clipboard-no-data-control = the display session of the point gives the service no clipboard access; a GNOME session offers no data-control protocol
+error-clipboard-pasteboard-denied = macOS refused the pasteboard read; allow the service in the "Paste from Other Apps" setting
+error-clipboard-busy = the clipboard of the point is busy; run the command again
+error-clipboard-empty-text = the text is empty; clearing the clipboard is not a command
+error-clipboard-no-text = give the text, --stdin, or --file <path>
+error-clipboard-text-and-input = with --stdin or --file, give the point alone

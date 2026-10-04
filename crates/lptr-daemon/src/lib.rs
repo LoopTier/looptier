@@ -4,6 +4,7 @@
 //! local TCP listener, registers the DNS-SD advertisement, and handles IPC
 //! requests over a Unix domain socket.
 
+mod clipboard;
 pub mod ipc_server;
 pub mod network;
 /// The registry of the processes on this Point, and the terminal capability.
@@ -611,6 +612,10 @@ pub struct Daemon {
     /// The provider registry holds it under the terminal capability.
     /// The session task gives every admitted terminal stream to it.
     terminal: Arc<TerminalService>,
+    /// The clipboard capability of the Service.
+    ///
+    /// The provider registry holds it under the clipboard capability.
+    clipboard: Arc<lptr_cap_clipboard::ClipboardService>,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
     /// The dial gate of each peer.
@@ -879,6 +884,14 @@ impl ProviderRegistry {
         self.providers.insert(provider.capability(), provider);
     }
 
+    /// Remove the provider of a capability.
+    ///
+    /// The gate then refuses a stream of that capability with
+    /// `no_provider`. The answer is the removed provider, if any.
+    pub fn unregister(&mut self, capability: Capability) -> Option<Arc<dyn Provider>> {
+        self.providers.remove(&capability)
+    }
+
     /// Return the provider of a capability, or nothing.
     pub fn get(&self, capability: Capability) -> Option<&Arc<dyn Provider>> {
         self.providers.get(&capability)
@@ -1085,6 +1098,8 @@ pub struct StreamGate {
     /// Test use only.
     #[cfg(any(test, feature = "test-util"))]
     echo: Arc<std::sync::atomic::AtomicBool>,
+    /// The clipboard capability of the Service, when it serves one.
+    clipboard: Option<Arc<lptr_cap_clipboard::ClipboardService>>,
 }
 
 impl StreamGate {
@@ -1100,7 +1115,19 @@ impl StreamGate {
             terminal,
             #[cfg(any(test, feature = "test-util"))]
             echo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            clipboard: None,
         }
+    }
+
+    /// Give the gate the clipboard capability of the Service.
+    ///
+    /// A gate without it closes every admitted clipboard stream.
+    pub fn with_clipboard(
+        mut self,
+        clipboard: Option<Arc<lptr_cap_clipboard::ClipboardService>>,
+    ) -> Self {
+        self.clipboard = clipboard;
+        self
     }
 
     /// Give one admitted stream to the provider of its capability.
@@ -1140,6 +1167,16 @@ impl StreamGate {
                 }
                 self.terminal.serve(handle, peer.clone(), name);
                 drop(store);
+                true
+            }
+            Capability::Clipboard => {
+                let Some(clipboard) = &self.clipboard else {
+                    return false;
+                };
+                if !has_grant(&self.trust_store, peer) {
+                    return false;
+                }
+                clipboard::serve(clipboard, handle, peer);
                 true
             }
             _ => false,
@@ -1740,9 +1777,19 @@ impl Daemon {
         // admits a terminal stream of a peer that holds a grant.
         let processes = Arc::new(ProcessRegistry::new());
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
+        // The clipboard capability starts its platform thread here.
+        let clipboard =
+            lptr_cap_clipboard::ClipboardService::system().map_err(|source| DaemonError::Io {
+                context: "start the clipboard thread".to_string(),
+                source,
+            })?;
+        let clipboard = Arc::new(clipboard);
         let providers = Arc::new(Mutex::new(ProviderRegistry::new()));
         match providers.lock() {
-            Ok(mut registry) => registry.register(Arc::clone(&terminal) as Arc<dyn Provider>),
+            Ok(mut registry) => {
+                registry.register(Arc::clone(&terminal) as Arc<dyn Provider>);
+                registry.register(Arc::clone(&clipboard) as Arc<dyn Provider>);
+            }
             Err(_) => {
                 return Err(DaemonError::Io {
                     context: "register the terminal provider".to_string(),
@@ -1783,6 +1830,7 @@ impl Daemon {
             providers,
             processes,
             terminal,
+            clipboard,
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
             dial_gates: Mutex::new(HashMap::new()),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
@@ -1886,7 +1934,8 @@ impl Daemon {
             Arc::clone(&self.trust_store),
             Arc::clone(&self.providers),
             Arc::clone(&self.terminal),
-        );
+        )
+        .with_clipboard(Some(Arc::clone(&self.clipboard)));
         #[cfg(any(test, feature = "test-util"))]
         {
             gate.echo = Arc::clone(&self.echo_streams);
@@ -1975,6 +2024,11 @@ impl Daemon {
     /// Return the terminal capability of this Service.
     pub fn terminal(&self) -> &Arc<TerminalService> {
         &self.terminal
+    }
+
+    /// Return the clipboard capability of this Service.
+    pub fn clipboard(&self) -> &Arc<lptr_cap_clipboard::ClipboardService> {
+        &self.clipboard
     }
 
     /// Return the shared process registry.

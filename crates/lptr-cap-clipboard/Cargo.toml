@@ -7,9 +7,8 @@ license.workspace = true
 description = "LoopTier clipboard capability: the clipboard messages, the platform clipboards, and the stream task."
 
 [features]
-# The file clipboard of the tests and the switch that leaves the
-# provider out. A build without this feature never reads the two
-# variables of the hooks.
+# The fake clipboard of the tests and the platform swap of a Service.
+# A shipped build holds neither.
 test-util = []
 
 [lints]
@@ -35,5 +34,6 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 lptr-cap-clipboard = { path = ".", features = ["test-util"] }
+# The display lookup reads a fake process table in a temporary folder.
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -472,6 +472,25 @@ pub const CLIPBOARD_ERROR_CODES: &[&str] = &[
     ERR_CLIPBOARD_BUSY,
 ];
 
+/// The message key of one clipboard error code.
+///
+/// A code outside [`CLIPBOARD_ERROR_CODES`] gives nothing.
+pub fn clipboard_error_key(code: &str) -> Option<&'static str> {
+    let key = match code {
+        ERR_CLIPBOARD_EMPTY => "error-clipboard-empty",
+        ERR_IMAGE_ONLY => "error-clipboard-image-only",
+        ERR_NOT_TEXT => "error-clipboard-not-text",
+        ERR_NOT_PNG => "error-clipboard-not-png",
+        ERR_HASH_MISMATCH => "error-clipboard-hash-mismatch",
+        ERR_NO_DISPLAY => "error-clipboard-no-display",
+        ERR_NO_DATA_CONTROL => "error-clipboard-no-data-control",
+        ERR_PASTEBOARD_DENIED => "error-clipboard-pasteboard-denied",
+        ERR_CLIPBOARD_BUSY => "error-clipboard-busy",
+        _ => return None,
+    };
+    Some(key)
+}
+
 // ---------------------------------------------------------------------------
 // Well-known command names
 // ---------------------------------------------------------------------------
