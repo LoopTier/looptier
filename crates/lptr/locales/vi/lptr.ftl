@@ -355,6 +355,7 @@ error-point-source-env = điểm "{ $value }" được lấy từ biến LPTR_PO
 error-point-unknown = không có điểm nào do điểm này điều khiển khớp với "{ $prefix }". Hãy chạy `lptr control list` để xem các điểm đó.
 error-session-on-other-network = phiên kết nối với điểm đang chạy qua mạng { $network } và có một luồng đang mở. Trước tiên, hãy kết thúc luồng đó hoặc không dùng --network.
 header-active = HOẠT ĐỘNG
+state-draining = draining
 msg-default-point-cleared = điểm mặc định { $name } ({ $short }) đã bị xóa. Hiện không có điểm mặc định nào được đặt.
 msg-default-point-none = chưa đặt điểm mặc định
 msg-default-point-none-set = trước đó chưa đặt điểm mặc định

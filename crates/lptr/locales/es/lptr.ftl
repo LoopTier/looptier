@@ -355,6 +355,7 @@ error-point-source-env = el punto "{ $value }" se obtuvo de la variable LPTR_POI
 error-point-unknown = ningún punto controlado por este punto coincide con "{ $prefix }". Ejecuta `lptr control list` para verlos.
 error-session-on-other-network = la sesión con el punto funciona a través de la red { $network } y tiene un flujo abierto. Cierra primero ese flujo u omite --network.
 header-active = ACTIVA
+state-draining = draining
 msg-default-point-cleared = se eliminó el punto predeterminado { $name } ({ $short }). Ahora no hay ningún punto predeterminado establecido.
 msg-default-point-none = no hay ningún punto predeterminado establecido
 msg-default-point-none-set = no se había establecido ningún punto predeterminado

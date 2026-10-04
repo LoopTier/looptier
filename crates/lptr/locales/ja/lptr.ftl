@@ -348,6 +348,7 @@ error-point-source-env = ポイント "{ $value }" は環境変数 LPTR_POINT �
 error-point-unknown = このポイントが制御するポイントに "{ $prefix }" と一致するものはありません。`lptr control list` を実行して一覧を表示してください。
 error-session-on-other-network = ポイントへのセッションはネットワーク { $network } を経由しており、開いているストリームがあります。先にそのストリームを終了するか、--network を指定しないでください。
 header-active = アクティブ
+state-draining = draining
 msg-default-point-cleared = 既定のポイント { $name } ({ $short }) の設定を解除しました。現在、既定のポイントは設定されていません。
 msg-default-point-none = 既定のポイントは設定されていません
 msg-default-point-none-set = 既定のポイントは設定されていませんでした
