@@ -28,6 +28,8 @@ pub use config::{
     ALPN_V2, AlpnGatedResolver, SERVER_NAME_LABEL, ServerConfigs, client_config, require_alpn_v2,
     server_config, server_name,
 };
+#[cfg(any(test, feature = "test-util"))]
+pub use handshake::accept_as_version;
 pub use handshake::{HandshakeOutcome, accept, connect};
 /// The stream adapter that refuses every key refresh. Test use only.
 #[cfg(any(test, feature = "test-util"))]

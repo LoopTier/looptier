@@ -83,10 +83,20 @@ pub fn build_preamble(kind: DialKind) -> [u8; PREAMBLE_LEN] {
 /// magic, the version, the kind byte, or the reserved bytes are wrong. The
 /// listener closes the connection before any TLS byte on an error.
 pub fn parse_preamble(buf: &[u8; PREAMBLE_LEN]) -> Result<DialKind, ProtoError> {
+    parse_preamble_of(buf, PROTOCOL_VERSION)
+}
+
+/// Parse an 8-byte preamble for a listener of one protocol version.
+///
+/// A listener refuses every version other than its own.
+/// [`parse_preamble`] runs this rule with [`PROTOCOL_VERSION`]. A test
+/// runs it with the version of an earlier release. The listener of this
+/// code then speaks for that release.
+pub fn parse_preamble_of(buf: &[u8; PREAMBLE_LEN], version: u8) -> Result<DialKind, ProtoError> {
     if buf[0..4] != MAGIC {
         return Err(ProtoError::BadMagic);
     }
-    if buf[4] != PROTOCOL_VERSION {
+    if buf[4] != version {
         return Err(ProtoError::UnsupportedVersion { found: buf[4] });
     }
     let kind = DialKind::from_u8(buf[5])?;

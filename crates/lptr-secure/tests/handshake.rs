@@ -27,7 +27,7 @@ use lptr_secure::session::{Session, read_frame, write_frame};
 use lptr_secure::verifier::{ClientPolicy, LinkGate, TrustLookup, TrustState};
 use lptr_secure::{
     ALPN_V2, DialKind, HandshakeOutcome, PeerVerifier, SecureError, ServerConfigs, SessionMode,
-    accept, crypto_provider, server_name,
+    accept, accept_as_version, crypto_provider, server_name,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::version::{TLS12, TLS13};
@@ -811,17 +811,19 @@ async fn preamble_v3_refused() {
 /// A version 4 preamble is refused in both directions before any TLS byte.
 ///
 /// A device of version 4 dials a listener of this release. The listener
-/// refuses the preamble with the released version word. The other
-/// direction has two halves. The dialer of this release sends version
-/// byte 5 to a peer. That peer closes before any TLS byte, as a version
-/// 4 listener does. The dial fails as a closed connection, not as a peer
-/// refusal. The listener of this release refuses a version above its
-/// own, the way a version 4 listener refuses version 5. No fallback for
-/// version 4 exists in either direction.
+/// refuses the preamble with the released version word. In the other
+/// direction, the dialer of this release meets the production listener
+/// with the version rule of version 4. That listener refuses the
+/// preamble of this release with the same word and sends no TLS byte.
+/// The dial fails as a closed connection, not as a peer refusal. The
+/// listener of this release also refuses a version above its own. No
+/// fallback for version 4 exists in either direction.
 ///
 /// Falsification: set `PROTOCOL_VERSION` back to 4 (lptr-proto). The
 /// listener then runs a TLS handshake on the version 4 bytes. The match
-/// on the refusal goes RED, and the byte assertions go RED too.
+/// on the refusal goes RED, and the byte assertions go RED too. Accept
+/// every version from the own one up in `parse_preamble_of`. The
+/// version 4 listener then takes the dial, and the case goes RED.
 #[tokio::test]
 async fn a_version_four_preamble_is_refused() {
     // The current preamble carries version byte 5.
@@ -844,25 +846,39 @@ async fn a_version_four_preamble_is_refused() {
         }
     }
 
-    // A dialer of this release meets a peer that reads the preamble. The
-    // peer closes before any TLS byte, as a version 4 listener does.
+    // The preamble of this release meets the listener of version 4.
+    for kind in [DialKind::Link, DialKind::Linked] {
+        // The helper also asserts that the listener sent no TLS byte.
+        match refuse_preamble_at(&build_preamble(kind), 4).await {
+            SecureError::PeerRefused { reason } => assert_eq!(
+                reason.as_str(),
+                "protocol_version_required",
+                "a version 4 listener refuses this release ({kind:?})"
+            ),
+            other => panic!("expected the version refusal for {kind:?}, got: {other:?}"),
+        }
+    }
+
+    // A dialer of this release meets the listener of version 4.
     let dialer = Party::new();
     let listener = Party::new();
-    let (client_io, mut server_io) = duplex(DUPLEX_SIZE);
-    let old_listener = tokio::spawn(async move {
-        let mut preamble = [0u8; PREAMBLE_LEN];
-        server_io
-            .read_exact(&mut preamble)
-            .await
-            .expect("the old listener must read the preamble");
-        drop(server_io);
-        preamble[4]
-    });
+    let configs = listener_configs(&listener, vec![dialer.spki.clone()], true);
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let old_listener = tokio::spawn(async move { accept_as_version(server_io, &configs, 4).await });
     let config = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
         .expect("the dialer configuration must build");
     let dialed = connect(client_io, config, DialKind::Linked).await;
-    let found = old_listener.await.expect("the old listener must finish");
-    assert_eq!(found, 5, "the dialer must send version byte 5");
+    match listen_error_of(
+        old_listener.await.expect("the old listener must finish"),
+        "the version 4 listener must refuse the dial",
+    ) {
+        SecureError::PeerRefused { reason } => assert_eq!(
+            reason.as_str(),
+            "protocol_version_required",
+            "the refusal word of the version 4 listener"
+        ),
+        other => panic!("expected the version refusal, got: {other:?}"),
+    }
     let error = dial_error_of(dialed, "the dial to a version 4 listener must fail");
     assert!(
         !matches!(error, SecureError::PeerRejected),
@@ -1397,11 +1413,26 @@ fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 ///
 /// The check also proves that the listener sends no TLS byte back.
 async fn refuse_preamble(preamble: &[u8; PREAMBLE_LEN]) -> SecureError {
+    refuse_preamble_at(preamble, PROTOCOL_VERSION).await
+}
+
+/// Send one preamble to the listener of one protocol version.
+///
+/// The call expects the refusal of the listener and no TLS byte. It
+/// returns the error of the listener. The version of this release runs
+/// the production `accept` itself.
+async fn refuse_preamble_at(preamble: &[u8; PREAMBLE_LEN], version: u8) -> SecureError {
     let listener = Party::new();
     let configs = listener_configs(&listener, Vec::new(), true);
 
     let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
-    let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+    let listen = tokio::spawn(async move {
+        if version == PROTOCOL_VERSION {
+            accept(server_io, &configs).await
+        } else {
+            accept_as_version(server_io, &configs, version).await
+        }
+    });
 
     client_io
         .write_all(preamble)

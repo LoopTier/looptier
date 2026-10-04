@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use lptr_identity::{DeviceId, SpkiDer};
-use lptr_proto::{DialKind, PREAMBLE_LEN, build_preamble, parse_preamble};
+use lptr_proto::{DialKind, PREAMBLE_LEN, PROTOCOL_VERSION, build_preamble, parse_preamble_of};
 use rustls::{AlertDescription, CertificateError, ClientConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Duration, Instant, timeout_at};
@@ -172,6 +172,35 @@ pub async fn accept<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    accept_of(stream, configs, PROTOCOL_VERSION).await
+}
+
+/// Accept a connection as a listener of another protocol version. Test use only.
+///
+/// The call runs [`accept`] with the version rule of `version`. A case
+/// thus meets the listener of an earlier release with the code of this
+/// release.
+#[cfg(any(test, feature = "test-util"))]
+pub async fn accept_as_version<S>(
+    stream: S,
+    configs: &ServerConfigs,
+    version: u8,
+) -> Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    accept_of(stream, configs, version).await
+}
+
+/// Accept a connection with the version rule of one protocol version.
+async fn accept_of<S>(
+    stream: S,
+    configs: &ServerConfigs,
+    version: u8,
+) -> Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let started = Instant::now();
     let deadline = started + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
     let mut stream = stream;
@@ -184,7 +213,7 @@ where
             context: "read preamble".to_string(),
             source: e,
         })?;
-    let intent = parse_preamble(&buf).map_err(preamble_failure)?;
+    let intent = parse_preamble_of(&buf, version).map_err(preamble_failure)?;
 
     let acceptor = TlsAcceptor::from(configs.of(intent));
     let tls = timeout_at(deadline, acceptor.accept(stream))
