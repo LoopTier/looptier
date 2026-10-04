@@ -590,10 +590,11 @@ async fn a_peer_cannot_open_on_a_draining_session() {
 /// stream on the first Session, so it replaces that Session at once. A
 /// hold stops the admission after its table lock and before its wait for
 /// the old task. In that window the peer opens a terminal stream on the
-/// first Session. The open gets no admission: the refusal
-/// `session_draining`, or the end of the Session before any answer.
-/// Nothing starts. The peer then retries on the second Session, and the
-/// gate admits that stream.
+/// first Session. The first Session sends no answer to the open: no
+/// admission and no refusal. It ends before any answer, and nothing
+/// starts. The peer then opens on the second Session, and the gate
+/// admits that stream. The retry of a local open through the command
+/// path has its own test in the Session simulation.
 ///
 /// Falsification: in `admit_tracked`, skip the invalidation in the lock
 /// scope that reads the streams. The old task then admits the open in
@@ -633,11 +634,8 @@ async fn an_open_in_the_replacement_window_gets_no_admission() {
         "an open in the window must get no admission: {answer:?}"
     );
     assert!(
-        matches!(
-            answer.code().as_deref(),
-            None | Some(lptr_ipc::ERR_SESSION_DRAINING)
-        ),
-        "the open gets the drain refusal or the end of the Session: {answer:?}"
+        answer.ack.is_none(),
+        "the replaced Session sends no answer to the open: {answer:?}"
     );
     assert!(answer.closed, "the refused open must close: {answer:?}");
     assert_eq!(
