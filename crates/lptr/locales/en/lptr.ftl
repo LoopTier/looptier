@@ -389,3 +389,4 @@ error-file-no-space = the disk is full (ENOSPC) at { $path }
 error-file-name-invalid = the name is not valid on the target point: { $path }
 error-file-hash-mismatch = the SHA-256 of { $path } differs between the two ends
 error-file-io = the file operation failed at { $path } (error { $errno })
+file-progress = { $bytes } bytes, { $rate } bytes/s, { $secs } s

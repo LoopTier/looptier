@@ -424,6 +424,47 @@ enum FileAction {
         #[arg(long)]
         json: bool,
     },
+    /// Write the bytes of one file of a Point to stdout, unchanged.
+    ///
+    /// A reader that closes the pipe early ends the command quietly.
+    ///
+    /// Example: `lptr file cat <point>:~/notes.txt | head`.
+    #[command(override_usage = "lptr file cat [<point>:]<path> [--network <name>]")]
+    Cat {
+        /// `[<point>:]<path>`: the file on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
+    /// Copy one file of a Point to this Point.
+    ///
+    /// Without `<local>` the file lands in the current folder under its
+    /// base name. An existing folder takes the file inside it. `-` writes
+    /// to stdout. The bytes go to a hidden temporary name first. The file
+    /// takes its name after the SHA-256 of both ends matches. An existing
+    /// name stays unless `--overwrite` is given.
+    ///
+    /// Example: `lptr file get <point>:~/big.bin ./copy.bin --json`.
+    #[command(
+        override_usage = "lptr file get [<point>:]<remote> [<local>|-] [--overwrite] [--network <name>] [--json]"
+    )]
+    Get {
+        /// `[<point>:]<remote>`: the file on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        /// The local file or folder, or `-` for stdout.
+        #[arg(value_name = "local")]
+        local: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Replace an existing local file.
+        #[arg(long)]
+        overwrite: bool,
+        /// Print the end of the transfer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the kind, size, mode, time, and absolute path of one path.
     ///
     /// A folder adds the number of its direct children. A link shows its
@@ -1299,6 +1340,47 @@ fn main() {
                     path,
                     json,
                 ));
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Cat { remote, network } => {
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let result = run_async(commands::files::run_cat(
+                    &data_dir,
+                    point.value.clone(),
+                    network.network,
+                    path,
+                ));
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Get {
+                remote,
+                local,
+                network,
+                overwrite,
+                json,
+            } => {
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let args = commands::files::GetArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    remote: path,
+                    local,
+                    overwrite,
+                    json,
+                };
+                let mut interrupted = false;
+                let result = run_async(async {
+                    let end = commands::files::run_get(&cat, &data_dir, args).await?;
+                    interrupted = end == commands::files::GetEnd::Interrupted;
+                    Ok(())
+                });
+                if interrupted {
+                    // Ctrl-C: the temporary file is gone, and the code
+                    // is the code of an interrupt.
+                    process::exit(130);
+                }
                 with_point_note(&cat, &point, result)
             }
         },

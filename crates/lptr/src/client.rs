@@ -230,7 +230,9 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
         // A files command opens its stream the way a terminal command
         // does, so the same open bounds apply.
-        CMD_FILE_LS | CMD_FILE_STAT => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
+        CMD_FILE_LS | CMD_FILE_STAT | CMD_FILE_CAT | CMD_FILE_GET => {
+            Some(TERMINAL_FIRST_READ_TIMEOUT_SECS)
+        }
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
 }
@@ -1101,7 +1103,12 @@ mod tests {
     /// `first_reply_deadline`. The assertion then goes RED.
     #[test]
     fn every_files_command_has_its_listed_deadline() {
-        let listed = [(CMD_FILE_LS, Some(150)), (CMD_FILE_STAT, Some(150))];
+        let listed = [
+            (CMD_FILE_LS, Some(150)),
+            (CMD_FILE_STAT, Some(150)),
+            (CMD_FILE_CAT, Some(150)),
+            (CMD_FILE_GET, Some(150)),
+        ];
         let mut surface: Vec<&str> = REQUEST_KINDS
             .iter()
             .copied()

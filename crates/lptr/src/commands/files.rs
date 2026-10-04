@@ -1,18 +1,24 @@
-//! The `file` commands: browse the files of a Point.
+//! The `file` commands: browse and read the files of a Point.
 //!
 //! A remote argument takes the colon rule of
 //! [`lptr::defaults::split_remote`]. The Service opens one `files`
 //! stream per command. `file ls` reads the listing in parts and sorts it
-//! here, with the folders first. `file stat` reads one answer.
+//! here, with the folders first. `file stat` reads one answer. `file
+//! cat` and `file get` read the chunks of one file. `file get` writes
+//! them under a hidden temporary name, compares the hash, and renames.
 
 use std::cmp::Ordering;
-use std::path::Path;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use lptr_cap_files::fs::parse_time;
 use lptr_ipc::{
-    CMD_FILE_LS, CMD_FILE_STAT, FileEntry, FileLsParams, FileLsResult, FileLsUpdate,
-    FileStatParams, FileStatResult,
+    CMD_FILE_CAT, CMD_FILE_GET, CMD_FILE_LS, CMD_FILE_STAT, ERR_EXISTS, ERR_HASH_MISMATCH,
+    ERR_NOT_A_FILE, FILE_ARG_PATH, FileEntry, FileLsParams, FileLsResult, FileLsUpdate,
+    FileReadParams, FileReadResult, FileReadUpdate, FileStatParams, FileStatResult, IpcError,
 };
+use sha2::{Digest, Sha256};
 
 use lptr::client::{self, ClientError, StreamEnd};
 use lptr::i18n::Catalog;
@@ -119,6 +125,399 @@ pub async fn run_stat(
         print_lines(stat_lines(cat, &result));
     }
     Ok(())
+}
+
+/// The mode bits that a received file keeps: the permissions alone.
+///
+/// The set-user-ID, set-group-ID, and sticky bits never pass.
+const RECEIVED_MODE_BITS: u32 = 0o777;
+
+/// The time between two draws of the progress line.
+const PROGRESS_STEP: Duration = Duration::from_millis(200);
+
+/// The name of a temporary file: `.<name>.<8 hex>.lptr-part`.
+pub fn temporary_name(name: &str, random: [u8; 4]) -> String {
+    let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(".{name}.{hex}.lptr-part")
+}
+
+/// The lower-case hex text of a hash.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A files error of this end, with its catalog key and the path.
+fn local_error(code: &str, path: &Path) -> ClientError {
+    let key = lptr_ipc::file_error_key(code).unwrap_or("error-file-io");
+    let mut args = std::collections::BTreeMap::new();
+    args.insert(FILE_ARG_PATH.to_string(), path.display().to_string());
+    ClientError::IpcError(IpcError::with_args(code, key, args))
+}
+
+/// Map an error of the local file system to a files error.
+fn local_io_error(error: &std::io::Error, path: &Path) -> ClientError {
+    let (code, errno) = lptr_cap_files::fs::error_code(error);
+    let key = lptr_ipc::file_error_key(code).unwrap_or("error-file-io");
+    let mut args = std::collections::BTreeMap::new();
+    args.insert(FILE_ARG_PATH.to_string(), path.display().to_string());
+    if let Some(errno) = errno {
+        args.insert(lptr_ipc::FILE_ARG_ERRNO.to_string(), errno.to_string());
+    }
+    ClientError::IpcError(IpcError::with_args(code, key, args))
+}
+
+/// Encode the parameters of one read.
+fn read_params(
+    point: String,
+    network: Option<String>,
+    path: String,
+) -> Result<Vec<u8>, ClientError> {
+    lptr_ipc::encode_body(&FileReadParams {
+        point,
+        path,
+        network,
+    })
+    .map_err(|error| ClientError::Protocol(error.to_string()))
+}
+
+/// Decode one update of a read.
+fn read_update(body: &[u8]) -> Result<FileReadUpdate, ClientError> {
+    lptr_ipc::decode_body(body).map_err(|error| ClientError::Protocol(error.to_string()))
+}
+
+/// Run `file cat`: write the bytes of one remote file to stdout.
+///
+/// A reader of stdout that leaves ends the command quietly. The client
+/// then drops the connection, and the Service closes the stream.
+pub async fn run_cat(
+    data_dir: &Path,
+    point: String,
+    network: Option<String>,
+    path: String,
+) -> Result<(), ClientError> {
+    let params = read_params(point, network, path)?;
+    let mut stdout = std::io::stdout().lock();
+    let mut closed = false;
+    let end = client::call_stream(
+        data_dir,
+        CMD_FILE_CAT,
+        &params,
+        |body| match read_update(body)? {
+            FileReadUpdate::Begin { .. } => Ok(()),
+            FileReadUpdate::Chunk { data } => stdout.write_all(&data).map_err(|error| {
+                closed = true;
+                ClientError::Io(error)
+            }),
+        },
+        None,
+    )
+    .await;
+    match end {
+        Ok(_) => {
+            // A reader that left before the flush gets nothing more.
+            let _ = stdout.flush();
+            Ok(())
+        }
+        Err(ClientError::Io(_)) if closed => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The options of one `file get` command.
+#[derive(Debug, Clone)]
+pub struct GetArgs {
+    /// The Point: a prefix or a full Device ID.
+    pub point: String,
+    /// The network of the Session, when the person named one.
+    pub network: Option<String>,
+    /// The path on the Point.
+    pub remote: String,
+    /// The local path, `-` for stdout, or nothing for the current folder.
+    pub local: Option<String>,
+    /// Whether an existing local file is replaced.
+    pub overwrite: bool,
+    /// Whether the end prints as JSON.
+    pub json: bool,
+}
+
+/// How a `file get` ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GetEnd {
+    /// The file arrived.
+    Done,
+    /// The person pressed Ctrl-C. No file was left behind.
+    Interrupted,
+}
+
+/// The local destination of a `file get`.
+///
+/// Without a local argument the base name of the remote path lands in
+/// the current folder. An existing local folder takes the base name
+/// inside it. Every other local path is the file itself.
+fn destination(remote: &str, local: Option<&str>) -> Result<PathBuf, ClientError> {
+    let base = Path::new(remote)
+        .file_name()
+        .filter(|name| *name != "~")
+        .ok_or_else(|| local_error(ERR_NOT_A_FILE, Path::new(remote)))?;
+    Ok(match local {
+        None => PathBuf::from(base),
+        Some(local) if Path::new(local).is_dir() => Path::new(local).join(base),
+        Some(local) => PathBuf::from(local),
+    })
+}
+
+/// A file under its temporary name, deleted on drop unless committed.
+struct TempFile {
+    /// The temporary path.
+    path: PathBuf,
+    /// The open file.
+    file: std::fs::File,
+    /// Whether the file reached its final name.
+    committed: bool,
+}
+
+impl TempFile {
+    /// Create a new temporary file in the folder of `final_path`.
+    ///
+    /// The name is `.<name>.<8 hex>.lptr-part`. The create fails when
+    /// the name exists, so two transfers never share one file.
+    fn create(final_path: &Path) -> Result<Self, ClientError> {
+        let name = final_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut random = [0u8; 4];
+        getrandom::fill(&mut random)
+            .map_err(|error| ClientError::Io(std::io::Error::other(error.to_string())))?;
+        let path = final_path.with_file_name(temporary_name(&name, random));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| local_io_error(&error, &path))?;
+        Ok(Self {
+            path,
+            file,
+            committed: false,
+        })
+    }
+
+    /// Give the file its mode and time, then its final name.
+    ///
+    /// Without `overwrite` a hard link takes the final name, so a name
+    /// that appeared during the transfer stays. With it the rename
+    /// replaces the name at once.
+    fn commit(
+        mut self,
+        final_path: &Path,
+        overwrite: bool,
+        mode: u32,
+        mtime: Option<SystemTime>,
+    ) -> Result<(), ClientError> {
+        use std::os::unix::fs::PermissionsExt;
+        let failed = |error: std::io::Error| local_io_error(&error, final_path);
+        self.file.sync_all().map_err(failed)?;
+        if let Some(mtime) = mtime {
+            self.file.set_modified(mtime).map_err(failed)?;
+        }
+        self.file
+            .set_permissions(std::fs::Permissions::from_mode(mode & RECEIVED_MODE_BITS))
+            .map_err(failed)?;
+        if overwrite {
+            std::fs::rename(&self.path, final_path).map_err(failed)?;
+        } else {
+            std::fs::hard_link(&self.path, final_path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    local_error(ERR_EXISTS, final_path)
+                } else {
+                    failed(error)
+                }
+            })?;
+            std::fs::remove_file(&self.path).map_err(failed)?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The progress line of one transfer on stderr.
+///
+/// The line shows the bytes, the total, the rate, and the time. It is
+/// rewritten in place, and only when stderr is a terminal.
+struct Progress<'a> {
+    /// The catalog of the line.
+    cat: &'a Catalog,
+    /// Whether stderr is a terminal.
+    shown: bool,
+    /// The start of the transfer.
+    start: Instant,
+    /// The last draw.
+    drawn: Option<Instant>,
+    /// The total of the head.
+    total: u64,
+    /// The bytes so far.
+    done: u64,
+}
+
+impl<'a> Progress<'a> {
+    /// A progress line that shows only on a terminal.
+    fn new(cat: &'a Catalog) -> Self {
+        Self {
+            cat,
+            shown: std::io::stderr().is_terminal(),
+            start: Instant::now(),
+            drawn: None,
+            total: 0,
+            done: 0,
+        }
+    }
+
+    /// Count bytes and draw the line at most once per step.
+    fn add(&mut self, bytes: usize) {
+        self.done = self.done.saturating_add(bytes as u64);
+        let now = Instant::now();
+        if self.drawn.is_none_or(|drawn| now - drawn >= PROGRESS_STEP) {
+            self.draw(now);
+        }
+    }
+
+    /// The text of the line.
+    fn line(&self, now: Instant) -> String {
+        let secs = (now - self.start).as_secs_f64();
+        let rate = if secs > 0.0 {
+            (self.done as f64 / secs) as u64
+        } else {
+            0
+        };
+        self.cat.get3(
+            "file-progress",
+            "bytes",
+            &format!("{}/{}", self.done, self.total),
+            "rate",
+            &rate.to_string(),
+            "secs",
+            &format!("{secs:.1}"),
+        )
+    }
+
+    /// Draw the line in place.
+    fn draw(&mut self, now: Instant) {
+        self.drawn = Some(now);
+        if self.shown {
+            let mut stderr = std::io::stderr().lock();
+            let _ = write!(stderr, "\r{}", self.line(now));
+            let _ = stderr.flush();
+        }
+    }
+
+    /// Draw the last line and end it.
+    fn finish(&mut self) {
+        if self.shown && self.drawn.is_some() {
+            self.draw(Instant::now());
+            let _ = writeln!(std::io::stderr().lock());
+        }
+    }
+}
+
+/// Run `file get`: read one remote file into a local file or stdout.
+///
+/// The bytes go to a hidden temporary file in the destination folder.
+/// The hash of the bytes must match the hash of the Target, and the
+/// file then takes its final name. A failure, a mismatch, and Ctrl-C
+/// delete the temporary file.
+pub async fn run_get(cat: &Catalog, data_dir: &Path, args: GetArgs) -> Result<GetEnd, ClientError> {
+    let params = read_params(
+        args.point.clone(),
+        args.network.clone(),
+        args.remote.clone(),
+    )?;
+    if args.local.as_deref() == Some("-") {
+        run_cat(data_dir, args.point, args.network, args.remote).await?;
+        return Ok(GetEnd::Done);
+    }
+    let final_path = destination(&args.remote, args.local.as_deref())?;
+    // The conflict check comes before any byte.
+    if !args.overwrite && std::fs::symlink_metadata(&final_path).is_ok() {
+        return Err(local_error(ERR_EXISTS, &final_path));
+    }
+    let mut temp = TempFile::create(&final_path)?;
+    let mut hasher = Sha256::new();
+    let mut progress = Progress::new(cat);
+    let mut received = 0u64;
+    let mut head = None;
+
+    // Ctrl-C ends the stream. The temporary file then goes with its
+    // guard, and the command returns 130.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let interrupt = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = stop_tx.send(());
+        }
+    });
+    let end = client::call_stream(
+        data_dir,
+        CMD_FILE_GET,
+        &params,
+        |body| match read_update(body)? {
+            FileReadUpdate::Begin { size, mtime, mode } => {
+                progress.total = size;
+                head = Some((mtime, mode));
+                Ok(())
+            }
+            FileReadUpdate::Chunk { data } => {
+                temp.file
+                    .write_all(&data)
+                    .map_err(|error| local_io_error(&error, &temp.path))?;
+                hasher.update(&data);
+                received = received.saturating_add(data.len() as u64);
+                progress.add(data.len());
+                Ok(())
+            }
+        },
+        Some(stop_rx),
+    )
+    .await;
+    interrupt.abort();
+    let body = match end {
+        Ok(StreamEnd::Final(Some(body))) => body,
+        Ok(StreamEnd::Final(None)) => {
+            return Err(ClientError::Protocol("the read has no final".to_string()));
+        }
+        Ok(StreamEnd::Stopped) => return Ok(GetEnd::Interrupted),
+        Err(error) => return Err(error),
+    };
+    progress.finish();
+    let result: FileReadResult =
+        lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    let sha256 = hasher.finalize();
+    // The end of the stream counts, not the size of the head.
+    if result.size != received || result.sha256.as_slice() != sha256.as_slice() {
+        return Err(local_error(ERR_HASH_MISMATCH, &final_path));
+    }
+    let (mtime, mode) = head.unwrap_or_default();
+    let mtime = parse_time(&mtime).and_then(|(secs, nanos)| {
+        let secs = u64::try_from(secs).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+    });
+    temp.commit(&final_path, args.overwrite, mode, mtime)?;
+    if args.json {
+        let path = std::path::absolute(&final_path).unwrap_or(final_path);
+        let mut object = serde_json::Map::new();
+        object.insert("type".into(), "end".into());
+        put_bytes(&mut object, "path", path.as_os_str().as_encoded_bytes());
+        object.insert("size".into(), received.into());
+        object.insert("sha256".into(), hex(&sha256).into());
+        print_line(serde_json::Value::Object(object));
+    }
+    Ok(GetEnd::Done)
 }
 
 /// The group of an entry: the folders come before every other kind.

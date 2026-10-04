@@ -44,6 +44,8 @@ clap = { version = "4", features = ["derive", "env"] }
 # base64. The identity crate already brings this encoder into the tree.
 data-encoding = "2.11.1"
 dirs = "6.0.0"
+# The random part of the temporary name of a received file.
+getrandom = "0.4"
 fluent-bundle = "0.16.0"
 i18n-embed = { version = "0.16", features = ["fluent-system"] }
 libc = "0.2"
@@ -62,6 +64,8 @@ lptr-transport = { path = "../lptr-transport", default-features = false }
 lptr-trust = { path = "../lptr-trust" }
 rust-embed = "8"
 serde_json = "1"
+# `file get` hashes the received bytes and compares with the Target.
+sha2 = "0.11.0"
 thiserror = { workspace = true }
 unic-langid = "0.9"
 # The CLI config file holds the default Point. The terminal config
@@ -88,8 +92,9 @@ lptr = { path = ".", default-features = false, features = [
 fluent-bundle = "0.16.0"
 hostname = "0.4.2"
 lptr-identity = { path = "../lptr-identity" }
+# The transfer tests corrupt one chunk and hold a read on the Target.
+lptr-cap-files = { path = "../lptr-cap-files", features = ["test-hooks"] }
 lptr-proto = { path = "../lptr-proto" }
-sha2 = "0.11.0"
 socket2 = "0.6.5"
 tempfile = "3"
 # The key tests run the release timer of the attach on paused time.
