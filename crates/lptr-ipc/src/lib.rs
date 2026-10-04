@@ -3031,4 +3031,36 @@ mod tests {
         assert_eq!(back.id, "", "an old row has no full ID");
         assert_eq!(back.short_id, "abcdefghijkl");
     }
+
+    /// A type entry of a clipboard item names its type under
+    /// `item_type`, and the `ready` update carries its tag alone.
+    ///
+    /// Falsification: rename the `ClipboardType` key to `type`. The
+    /// key assertion goes RED.
+    #[test]
+    fn clipboard_entries_use_the_item_type_key() {
+        let body = encode_body(&ClipboardUpdate::Item {
+            seq: 1,
+            origin: ClipboardOrigin {
+                kind: "target".to_string(),
+                id: None,
+                short_id: None,
+            },
+            types: vec![ClipboardType {
+                kind: "text".to_string(),
+                size: 3,
+            }],
+            concealed: false,
+            transient: false,
+        })
+        .expect("encode");
+        let value: ciborium::Value = ciborium::de::from_reader(&body[..]).expect("cbor");
+        let text = format!("{value:?}");
+        assert!(text.contains("\"item_type\""), "{text}");
+        let ready = encode_body(&ClipboardUpdate::Ready).expect("encode");
+        assert!(matches!(
+            decode_body::<ClipboardUpdate>(&ready),
+            Ok(ClipboardUpdate::Ready)
+        ));
+    }
 }
