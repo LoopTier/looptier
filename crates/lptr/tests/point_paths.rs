@@ -241,6 +241,11 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 async fn a_draining_session_shows_draining() {
     let one = Service::start().await;
     let two = Service::start().await;
+    // The guards drop after the services, so no service starts a holder
+    // after its guard ended the holders. A failed case ends them too.
+    let _holders = [&one, &two].map(|service| common::holders::HolderGuard {
+        data_dir: service.dir.path().to_path_buf(),
+    });
     one.know(&two);
     two.know(&one);
     let (winner, mut loser) =
@@ -249,14 +254,6 @@ async fn a_draining_session_shows_draining() {
         } else {
             (two, one)
         };
-    let _holders = (
-        common::holders::HolderGuard {
-            data_dir: winner.dir.path().to_path_buf(),
-        },
-        common::holders::HolderGuard {
-            data_dir: loser.dir.path().to_path_buf(),
-        },
-    );
     loser.serve_ipc();
     let (winner_id, loser_id) = (winner.device_id(), loser.device_id());
     let prefix = winner_id.full()[..12].to_string();
