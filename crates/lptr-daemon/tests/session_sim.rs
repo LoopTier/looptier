@@ -7302,8 +7302,8 @@ async fn a_same_direction_reconnect_replaces_at_once() {
 }
 
 // ---------------------------------------------------------------------------
-// The retry of a stream open that meets the drain: two Services over
-// loopback, each with a listener, a session holder, and an IPC socket
+// The retry of a stream open that meets the drain. Two Services run
+// over loopback. Each has a listener, a session holder, and an IPC socket.
 // ---------------------------------------------------------------------------
 
 /// One Service of a command race.
@@ -8039,8 +8039,8 @@ async fn the_draining_session_never_becomes_active() {
 ///
 /// The winner holds the grant of the loser. It revokes that grant
 /// while the loser drains. The revoke rule of the released baseline
-/// applies to each Session: the streams that the loser opened close on
-/// both Sessions, and both Sessions close. The record stays, because
+/// applies to each Session. The streams that the loser opened close on
+/// both Sessions. Both Sessions close. The record stays, because
 /// the control link remains.
 ///
 /// Falsification: capture the active Session only in the revoke. The

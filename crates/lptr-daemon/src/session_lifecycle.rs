@@ -64,7 +64,7 @@ pub(crate) type AdmissionPlaces = Arc<Mutex<HashMap<(DeviceId, bool), usize>>>;
 /// One candidate of each dialer runs the admission of its Point. Two
 /// Points that dial each other at the same moment therefore both reach
 /// the tie-break. The Service holds one Session, one dial of its own,
-/// and one dial of the peer, with no queue behind them. A further
+/// and one dial of the peer. No queue stands behind them. A further
 /// candidate finds no place and ends at once. A linked peer cannot fill
 /// the memory of the Service with waiting connections.
 const ADMISSION_PLACES_PER_PEER: usize = 1;

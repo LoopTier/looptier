@@ -1017,8 +1017,8 @@ const TIE_BREAK_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(3
 /// Return whether a failed Session lost the tie-break to the other dialer.
 ///
 /// The call reads the local Session state, not the text of an error.
-/// This end dialed the failed Session and has the larger Device ID, so
-/// each Session that the peer dialed wins over it. The winner can be
+/// This end dialed the failed Session and has the larger Device ID.
+/// Each Session that the peer dialed wins over it. The winner can be
 /// active already: the failed Session then drained here. The peer can
 /// also close the failed Session before this end admits the winner. The
 /// call therefore waits up to [`TIE_BREAK_WAIT`] for an active Session
