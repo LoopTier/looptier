@@ -496,6 +496,21 @@ impl SessionRequest {
         self.terminal.dialed_here
     }
 
+    /// Return whether the peer refused this end, by the record of the Session.
+    ///
+    /// Only the alert of the listener after the handshake records the
+    /// refusal. A Session that lost the tie-break ends for another
+    /// reason. A Session that still runs has no record.
+    pub(crate) fn peer_refused(&self) -> bool {
+        self.terminal.state.lock().is_ok_and(|state| {
+            matches!(
+                &*state,
+                RequestState::Retiring(Some(ProbeFailure::PeerRejected))
+                    | RequestState::Closed(Some(ProbeFailure::PeerRejected))
+            )
+        })
+    }
+
     /// Return whether this session has stopped accepting new network work.
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()

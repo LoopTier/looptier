@@ -7701,6 +7701,48 @@ impl ExecService {
     }
 }
 
+/// A dial that the peer refuses reports the refusal at once from both ends.
+///
+/// The peer forgets the caller, so its listener refuses the dial after
+/// the handshake. The command reads `peer_rejected` within one second
+/// from each end. The end with the larger Device ID waits for no winner
+/// of a tie-break. Its Session recorded the refusal of the peer.
+///
+/// Falsification: in `lost_to_the_other_dialer`, skip the read of the
+/// recorded refusal. The larger end then waits three seconds, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_dial_reports_at_once_from_both_ends() {
+    for from_loser in [true, false] {
+        let points = ExecPoints::start().await;
+        let (winner, loser) = (points.winner.id(), points.loser.id());
+        let (caller, target, callee, forgotten) = if from_loser {
+            (&points.loser, &points.winner, winner.clone(), loser.clone())
+        } else {
+            (&points.winner, &points.loser, loser.clone(), winner.clone())
+        };
+        // The target forgets the caller, so its listener refuses the dial.
+        let _ = target
+            .daemon
+            .trust_store()
+            .lock()
+            .unwrap()
+            .remove(&forgotten);
+        let started = std::time::Instant::now();
+        let answer = caller.exec(&callee, &["echo", "never"]).await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            answer,
+            Err(lptr_ipc::ERR_PEER_REJECTED.to_string()),
+            "from the loser {from_loser}: the command reads the refusal"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "from the loser {from_loser}: the refusal comes at once, not after {elapsed:?}"
+        );
+    }
+}
+
 /// A Session that drains on the winner end and stays active on the loser end.
 struct OneSidedDrain {
     /// The two Services.

@@ -1023,7 +1023,10 @@ const TIE_BREAK_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(3
 /// also close the failed Session before this end admits the winner. The
 /// call therefore waits up to [`TIE_BREAK_WAIT`] for an active Session
 /// that the peer dialed.
-async fn lost_to_the_other_dialer(
+///
+/// A Session that recorded a refusal of the peer lost no tie-break. The
+/// call then answers at once, so a refused dial costs no wait.
+pub(crate) async fn lost_to_the_other_dialer(
     daemon: &Arc<Daemon>,
     peer: &lptr_identity::DeviceId,
     session: &crate::session_lifecycle::SessionRequest,
@@ -1034,6 +1037,11 @@ async fn lost_to_the_other_dialer(
     }
     let deadline = tokio::time::Instant::now() + TIE_BREAK_WAIT;
     loop {
+        // The task of the Session records its end soon after the
+        // failure. Each turn therefore reads the record again.
+        if session.peer_refused() {
+            return false;
+        }
         let won = daemon.sessions().lock().is_ok_and(|table| {
             table
                 .get(peer)
