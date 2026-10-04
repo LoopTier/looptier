@@ -8205,17 +8205,29 @@ async fn a_point_remove_closes_both_sessions() {
 ///
 /// Time is paused. It passes many liveness intervals and the time
 /// trigger of the key update (one hour). Each Session measured a probe.
-/// The draining Session is still open with its stream, and the stream
-/// still echoes after the key update. No time bound closes the drain.
+/// Each of the two Sessions on each of the two ends wrote a key update.
+/// The log holds four more update lines. One Session updates once at
+/// most in that time, so four lines name all four. The draining Session is still
+/// open with its stream, and the stream still echoes after the key
+/// update. No time bound closes the drain.
 ///
 /// Falsification: in the mux, drop the PING of a draining Session. The
-/// liveness bound then closes the drain, and the case goes RED.
+/// liveness bound then closes the drain, and the case goes RED. Give a
+/// draining Session a key-update policy that never fires. The update
+/// count then stays under four, and the case goes RED.
 #[tokio::test(start_paused = true)]
 async fn liveness_and_key_updates_run_on_a_draining_session() {
+    let capture = capture_across_threads();
     let mut race = DrainRace::run(1, true).await;
     let (winner, loser) = (race.winner_id(), race.loser_id());
+    let before = count_lines(&capture, UPDATE_LINE);
     let past_the_key_update = lptr_secure::TIME_TRIGGER + Duration::from_secs(120);
     tokio::time::sleep(past_the_key_update).await;
+    let after = count_lines(&capture, UPDATE_LINE);
+    assert!(
+        after - before >= 4,
+        "each Session of each end updates its keys: before {before}, after {after}"
+    );
     for (daemon, peer, id) in [
         (&race.services.winner, &loser, race.lost.listener_id),
         (&race.services.loser, &winner, race.lost.dialer_id),
