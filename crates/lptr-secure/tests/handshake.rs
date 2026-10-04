@@ -811,11 +811,13 @@ async fn preamble_v3_refused() {
 /// A version 4 preamble is refused in both directions before any TLS byte.
 ///
 /// A device of version 4 dials a listener of this release. The listener
-/// refuses the preamble with the released version word. A dialer of this
-/// release then dials a listener that keeps the version 4 rule. That
-/// listener reads version byte 5, refuses it, and closes before any TLS
-/// byte. The dial fails as a closed connection, not as a peer refusal.
-/// No fallback for version 4 exists in either direction.
+/// refuses the preamble with the released version word. The other
+/// direction has two halves. The dialer of this release sends version
+/// byte 5 to a peer that closes before any TLS byte, as a version 4
+/// listener does. The dial fails as a closed connection, not as a peer
+/// refusal. The listener of this release refuses a version above its
+/// own, the way a version 4 listener refuses version 5. No fallback for
+/// version 4 exists in either direction.
 ///
 /// Falsification: set `PROTOCOL_VERSION` back to 4 (lptr-proto). The
 /// listener then runs a TLS handshake on the version 4 bytes. The match
@@ -842,8 +844,8 @@ async fn a_version_four_preamble_is_refused() {
         }
     }
 
-    // A dialer of this release meets a listener that keeps the version 4
-    // rule. That listener reads the preamble and closes on any other byte.
+    // A dialer of this release meets a peer that reads the preamble and
+    // closes before any TLS byte, as a version 4 listener does.
     let dialer = Party::new();
     let listener = Party::new();
     let (client_io, mut server_io) = duplex(DUPLEX_SIZE);
@@ -853,23 +855,42 @@ async fn a_version_four_preamble_is_refused() {
             .read_exact(&mut preamble)
             .await
             .expect("the old listener must read the preamble");
-        // The version 4 rule: every other version byte is refused.
-        let refused = preamble[4] != 4;
-        // A refusal closes the connection before any TLS byte.
         drop(server_io);
-        (preamble[4], refused)
+        preamble[4]
     });
     let config = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
         .expect("the dialer configuration must build");
     let dialed = connect(client_io, config, DialKind::Linked).await;
-    let (found, refused) = old_listener.await.expect("the old listener must finish");
+    let found = old_listener.await.expect("the old listener must finish");
     assert_eq!(found, 5, "the dialer must send version byte 5");
-    assert!(refused, "the version 4 listener must refuse version 5");
     let error = dial_error_of(dialed, "the dial to a version 4 listener must fail");
     assert!(
         !matches!(error, SecureError::PeerRejected),
         "a closed connection is a dial failure, not a peer refusal: {error:?}"
     );
+
+    // The listener of this release keeps the same rule one version up:
+    // it refuses a version above its own before any TLS byte.
+    for kind in [DialKind::Link, DialKind::Linked] {
+        let newer: [u8; PREAMBLE_LEN] = [
+            0x4C,
+            0x50,
+            0x54,
+            0x52,
+            PROTOCOL_VERSION + 1,
+            kind.as_u8(),
+            0x00,
+            0x00,
+        ];
+        match refuse_preamble(&newer).await {
+            SecureError::PeerRefused { reason } => assert_eq!(
+                reason.as_str(),
+                "protocol_version_required",
+                "a listener refuses a newer version ({kind:?})"
+            ),
+            other => panic!("expected the version refusal for {kind:?}, got: {other:?}"),
+        }
+    }
 }
 
 /// The listener refuses a kind byte that names no dial intent.
