@@ -930,8 +930,8 @@ async fn get_json_to_stdout_is_a_usage_error() {
     assert!(output.stdout.is_empty());
 }
 
-/// A modification time before 1970 passes both ways: a get keeps the
-/// time of the remote file, and a put keeps the time of the local file.
+/// A modification time before 1970 passes both ways. A get keeps the
+/// time of the remote file. A put keeps the time of the local file.
 ///
 /// Falsification: convert the seconds with `u64::try_from` in
 /// `system_time`. A time before 1970 then gives nothing, and the test
@@ -1048,7 +1048,7 @@ async fn put_temp_and_rename() {
 }
 
 /// An existing remote name makes `file put` fail with `exists` before
-/// any byte: the Service log shows a write that ended with no chunk.
+/// any byte. The Service log shows a write that ended with no chunk.
 /// With `--overwrite` the file is replaced.
 ///
 /// Falsification: drop the `exists` check of `destination` on the
@@ -1233,8 +1233,8 @@ async fn put_lost_session() {
     assert_eq!(transfer.files().writes_cancelled(), 1);
 }
 
-/// A local file that the CLI cannot read fails before any stream: exit
-/// 1, and the Service log shows no `files` request.
+/// A local file that the CLI cannot read fails before any stream. The
+/// exit code is 1, and the Service log shows no `files` request.
 ///
 /// Falsification: open the source after the request in `run_put`. The
 /// Target then logs a request, and the test goes RED.
@@ -1263,13 +1263,13 @@ async fn put_unreadable_local() {
     assert!(!transfer.home().join("x").exists());
 }
 
-/// A slow reader of a 64 MiB get: every IPC message stays at most
-/// 1 MiB, the Target never has more than 1 MiB in flight, and nothing is
-/// dropped. The hash matches, and `--json` names the path, the size,
+/// A slow reader takes a 64 MiB get. Every IPC message stays at most
+/// 1 MiB. The Target never has more than 1 MiB in flight, and nothing
+/// is dropped. The hash matches, and `--json` names the path, the size,
 /// and the hash of a get and of a put.
 ///
-/// The test reads the IPC stream of the Service itself, and it sleeps
-/// for each chunk as a slow local writer does.
+/// The test reads the IPC stream of the Service itself. It sleeps for
+/// each chunk, as a slow local writer does.
 ///
 /// Falsification: let the stream adapter of the Target send without a
 /// wait for credit. The in-flight bytes then pass 1 MiB, and the test

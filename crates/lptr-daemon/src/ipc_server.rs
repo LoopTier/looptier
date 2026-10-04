@@ -1166,8 +1166,8 @@ enum FilesClient {
 /// Read the input messages of one files client.
 ///
 /// The task owns the read half of the connection. It passes the chunks
-/// of a write through a bounded queue, so a client that writes faster
-/// than the Target reads waits on its socket. A stop, a request, a
+/// of a write through a bounded queue. A client that writes faster than
+/// the Target reads thus waits on its socket. A stop, a request, a
 /// message that does not decode, and the end of the connection end the
 /// client.
 async fn read_files_client(
@@ -1543,8 +1543,8 @@ async fn relay_read(
 /// Relay a write of one file from the client to the Target.
 ///
 /// The Target answers `write_ready`, and the client gets the ready
-/// update. Each chunk of the client then goes out in parts of at most
-/// one chunk of the protocol, inside the credit of the stream. The end
+/// update. Each chunk of the client then goes out in parts. One part
+/// holds at most one chunk of the protocol and waits for credit. The end
 /// of the client becomes `write_end`. `written` becomes the final with
 /// the path, the size, and the hash. An error of the Target at any
 /// point becomes the final error. A client that goes closes the

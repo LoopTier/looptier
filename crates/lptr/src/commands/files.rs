@@ -373,8 +373,8 @@ impl Drop for TempFile {
 ///
 /// The line shows the bytes, the total, the rate, and the time. It is
 /// rewritten in place, and only when stderr is a terminal. The line
-/// always ends: [`Progress::finish`] draws the last state, also of an
-/// empty file, and a drop ends a line that an error cut short.
+/// always ends. [`Progress::finish`] draws the last state, also of an
+/// empty file. A drop ends a line that an error cut short.
 struct Progress<'a, W: Write> {
     /// The catalog of the line.
     cat: &'a Catalog,

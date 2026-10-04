@@ -561,8 +561,8 @@ pub(crate) async fn answer_write<S: FilesStream>(
         }
     };
     let Some(expected) = expected else {
-        // The queue closed while the writer still ran: it cannot happen
-        // without an error, so the answer is an error of the system.
+        // The queue closed while the writer still ran. Only an error
+        // closes it, so the answer is an error of the system.
         let error = FileError::new(ERR_IO_ERROR, &final_path);
         return answer_error(stream, &error).await;
     };

@@ -10,9 +10,9 @@ description = "LoopTier files capability: the files stream protocol, the file sy
 workspace = true
 
 [features]
-# Test hooks of a transfer: corrupt one chunk, hold a read or a write
-# at an offset, and fail a write. Only the tests of the workspace turn
-# this on.
+# Test hooks of a transfer. They corrupt one chunk, hold a read or a
+# write at an offset, and fail a write. Only the tests of the workspace
+# turn this on.
 test-hooks = []
 
 [dependencies]
