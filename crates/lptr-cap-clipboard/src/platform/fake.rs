@@ -35,6 +35,8 @@ pub struct MemoryPlatform {
     pumps: AtomicU64,
     /// True after the actor stopped the platform.
     stopped: AtomicBool,
+    /// The time that each read waits before it answers.
+    read_delay: Mutex<std::time::Duration>,
 }
 
 impl MemoryPlatform {
@@ -74,6 +76,13 @@ impl MemoryPlatform {
         }
     }
 
+    /// Make each later read wait this long before it answers.
+    pub fn delay_reads(&self, delay: std::time::Duration) {
+        if let Ok(mut current) = self.read_delay.lock() {
+            *current = delay;
+        }
+    }
+
     /// Queue one paste request of another program.
     pub fn request_paste(&self) {
         self.queued.fetch_add(1, Ordering::SeqCst);
@@ -107,6 +116,12 @@ impl MemoryPlatform {
 
 impl Platform for Arc<MemoryPlatform> {
     fn read(&mut self) -> Result<Snapshot, PlatformError> {
+        let delay = self
+            .read_delay
+            .lock()
+            .map(|delay| *delay)
+            .unwrap_or_default();
+        std::thread::sleep(delay);
         if let Some(error) = self.failure() {
             return Err(error);
         }

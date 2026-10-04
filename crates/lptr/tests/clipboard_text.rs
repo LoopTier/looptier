@@ -548,6 +548,33 @@ async fn set_ready_before_upload() {
     assert_eq!(fake.item().text.as_deref(), Some(&b"hello"[..]));
 }
 
+/// A Target that stays silent past the wait bound of one message ends
+/// the get. The first-reply deadline of the client plays no part.
+///
+/// Falsification: let `next_target_body` (`lptr-daemon/src/clipboard.rs`)
+/// wait with no bound. The get then passes after the slow read, and
+/// the exit code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_target_ends_the_get() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("late"));
+    fake.delay_reads(Duration::from_secs(14));
+    let start = Instant::now();
+    let output = clipboard(&fixture, 0, &["get"]).await;
+    let took = start.elapsed();
+    assert_eq!(
+        output.code, 1,
+        "the silent Target ends the get: {}",
+        output.stderr
+    );
+    assert!(output.stdout.is_empty(), "no text");
+    assert!(
+        took >= Duration::from_secs(9) && took < Duration::from_secs(14),
+        "the wait bound of one message ends the get: {took:?}"
+    );
+}
+
 /// A Controller without a grant gets `no_grant`. A Target without the
 /// provider gives `no_provider`. Each exits 1 within 5 s.
 ///
