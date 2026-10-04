@@ -39,7 +39,7 @@ skip hides the overlay tests on a broken host.
 ## Secure channel
 
 Every connection starts with an 8-byte plaintext preamble. The preamble carries
-the magic word `LPTR`, the protocol version 4, and one dial intent byte. The
+the magic word `LPTR`, the protocol version 5, and one dial intent byte. The
 intent is a link dial or a linked dial. The listener reads the preamble and
 selects its policy before any TLS byte.
 
