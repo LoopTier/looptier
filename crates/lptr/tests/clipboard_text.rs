@@ -462,7 +462,7 @@ async fn gate_errors() {
         .providers()
         .lock()
         .expect("the registry lock")
-        .unregister(lptr_daemon::Capability::Clipboard)
+        .remove(lptr_daemon::Capability::Clipboard)
         .expect("the provider was registered");
     let start = Instant::now();
     let refused = clipboard(&fixture, 0, &["get"]).await;

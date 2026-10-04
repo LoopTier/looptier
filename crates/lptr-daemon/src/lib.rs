@@ -884,17 +884,18 @@ impl ProviderRegistry {
         self.providers.insert(provider.capability(), provider);
     }
 
-    /// Remove the provider of a capability.
-    ///
-    /// The gate then refuses a stream of that capability with
-    /// `no_provider`. The answer is the removed provider, if any.
-    pub fn unregister(&mut self, capability: Capability) -> Option<Arc<dyn Provider>> {
-        self.providers.remove(&capability)
-    }
-
     /// Return the provider of a capability, or nothing.
     pub fn get(&self, capability: Capability) -> Option<&Arc<dyn Provider>> {
         self.providers.get(&capability)
+    }
+
+    /// Take the provider of a capability out of the registry.
+    ///
+    /// The gate then refuses a stream of that capability with
+    /// `no_provider`. A host that runs a Service without one capability
+    /// calls this after the start.
+    pub fn remove(&mut self, capability: Capability) -> Option<Arc<dyn Provider>> {
+        self.providers.remove(&capability)
     }
 
     /// Return true when a provider serves the capability.

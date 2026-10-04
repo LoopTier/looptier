@@ -381,10 +381,12 @@ pub(crate) fn peer_code_detail(code: &str) -> String {
     }
 }
 
-/// Map the answer of the gate of the Target to the error of the client.
+/// Map the answer of the gate to a stream of one capability to the error
+/// of the client.
 ///
-/// A missing provider names the capability of the stream.
-fn capability_refusal(code: &str, capability: crate::Capability) -> IpcError {
+/// The `no_provider` line names the capability that the command asked
+/// for.
+fn stream_refusal(code: &str, capability: crate::Capability) -> IpcError {
     match code {
         ERR_NO_GRANT => IpcError::simple(ERR_NO_GRANT, "error-no-grant"),
         // The retry met the drain again. The command reads a lost
@@ -473,9 +475,7 @@ async fn session_reason(session: &crate::session_lifecycle::SessionRequest) -> S
 /// streams of the Session. The call therefore reads the Session again
 /// inside [`EXEC_END_REASON_BOUND`]. The deadline holds the whole
 /// lookup, so no step of it passes that bound.
-pub(crate) async fn session_end_msg(
-    session: &crate::session_lifecycle::SessionRequest,
-) -> ServerMsg {
+async fn session_end_msg(session: &crate::session_lifecycle::SessionRequest) -> ServerMsg {
     let deadline = tokio::time::Instant::now() + EXEC_END_REASON_BOUND;
     let lookup = async {
         loop {
@@ -849,7 +849,7 @@ async fn open_terminal_stream_after(
     network: Option<&str>,
     waits: TerminalWaits,
 ) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
-    open_stream_after(daemon, point, network, waits, crate::Capability::Terminal).await
+    open_capability_stream_after(daemon, crate::Capability::Terminal, point, network, waits).await
 }
 
 /// Open one capability stream to a Point and read the answer of its gate.
@@ -867,18 +867,18 @@ pub(crate) async fn open_capability_stream(
         first_gate: EXEC_DIAL_WAIT,
         settle: crate::TERMINAL_SETTLE_DEADLINE,
     };
-    open_stream_after(daemon, point, network, waits, capability).await
+    open_capability_stream_after(daemon, capability, point, network, waits).await
 }
 
 /// Open one stream of a capability, with the bounds of the Session settle.
 ///
 /// See [`open_terminal_stream_after`] for the steps.
-async fn open_stream_after(
+async fn open_capability_stream_after(
     daemon: &Arc<Daemon>,
+    capability: crate::Capability,
     point: &str,
     network: Option<&str>,
     waits: TerminalWaits,
-    capability: crate::Capability,
 ) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
     let peer = match router::resolve_controlled_point(daemon, point) {
         Ok(peer) => peer,
@@ -1070,7 +1070,7 @@ async fn open_gated_stream(
             if code == ERR_SESSION_DRAINING && first {
                 return Err(OpenEnd::Retry(session.id(), RetryTrigger::DrainRefusal));
             }
-            return Err(OpenEnd::Reply(ServerMsg::err(capability_refusal(&code, capability))));
+            return Err(OpenEnd::Reply(ServerMsg::err(stream_refusal(&code, capability))));
         }
         Err(_) => return Err(OpenEnd::Reply(exec_session_lost())),
     }
@@ -4452,13 +4452,13 @@ mod tests {
     /// The word of an honest peer stays. The protocol names such a
     /// word with lowercase letters, digits, and the underscore.
     ///
-    /// Falsification: pass `other` to the detail in `capability_refusal`.
+    /// Falsification: pass `other` to the detail in `stream_refusal`.
     /// The first assertion then goes RED.
     #[test]
     fn an_unsafe_peer_code_takes_one_fixed_detail() {
         let unsafe_code = format!("gate\u{1b}[31m\n\u{202e}{}", "a".repeat(300));
         for error in [
-            capability_refusal(&unsafe_code, crate::Capability::Terminal),
+            stream_refusal(&unsafe_code, crate::Capability::Terminal),
             exec_error(&unsafe_code),
             refusal_to_ipc_error(&unsafe_code),
         ] {
@@ -4474,7 +4474,7 @@ mod tests {
 
         // A word of the protocol reaches the owner as it stands.
         for error in [
-            capability_refusal("later_code", crate::Capability::Terminal),
+            stream_refusal("later_code", crate::Capability::Terminal),
             exec_error("later_code"),
             refusal_to_ipc_error("later_code"),
         ] {
