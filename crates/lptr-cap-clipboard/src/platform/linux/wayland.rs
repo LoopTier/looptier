@@ -789,6 +789,19 @@ impl Drop for Client {
 mod tests {
     use super::*;
 
+    /// Two connected sockets: the reader and the descriptor of the owner.
+    fn connected() -> (UnixStream, OwnedFd) {
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+        let (reader, writer) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("two sockets");
+        (UnixStream::from(reader), writer)
+    }
+
     /// An answer reaches a slow reader whole. A reader that takes
     /// nothing never blocks a pass, and the answer is given up after the
     /// bound.
@@ -800,9 +813,8 @@ mod tests {
     #[test]
     fn answers_never_block_the_owner() {
         let data: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
-        let (reader, writer) = UnixStream::pair().expect("two sockets");
-        let mut transfer =
-            Transfer::start(OwnedFd::from(writer), data.clone(), Instant::now()).expect("start");
+        let (reader, writer) = connected();
+        let mut transfer = Transfer::start(writer, data.clone(), Instant::now()).expect("start");
         let reading = std::thread::spawn(move || {
             let mut reader = reader;
             let mut got = Vec::new();
@@ -824,9 +836,9 @@ mod tests {
             data.len()
         );
 
-        let (silent, writer) = UnixStream::pair().expect("two sockets");
+        let (silent, writer) = connected();
         let start = Instant::now();
-        let mut transfer = Transfer::start(OwnedFd::from(writer), data, start).expect("start");
+        let mut transfer = Transfer::start(writer, data, start).expect("start");
         let (answer, answered) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // Both passes take one clock, so the deadline of the first
