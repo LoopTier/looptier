@@ -52,4 +52,5 @@ wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
 # The X11 client: the CLIPBOARD selection, also through XWayland.
 x11rb = { version = "=0.14.0", features = ["xfixes"] }
 # Two connected sockets carry one answer of a Wayland selection owner.
-rustix = { version = "1.1.4", features = ["net"] }
+# A poll bounds each round trip with the display.
+rustix = { version = "1.1.4", features = ["event", "net"] }

@@ -17,6 +17,8 @@ mod x11;
 use super::{Payload, Platform, PlatformError, Snapshot};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// The variable of a Wayland display.
 pub const WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
@@ -29,6 +31,12 @@ pub const XDG_RUNTIME_DIR: &str = "XDG_RUNTIME_DIR";
 
 /// The largest environment file that the lookup reads, in bytes.
 const MAX_ENVIRON_BYTES: u64 = 1 << 20;
+
+/// The longest wait for the connection to a display.
+///
+/// A display that gives no answer in this time counts as unusable. The
+/// connect then goes on alone on its helper thread.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(2);
 
 /// The Wayland values of a display session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,25 +69,55 @@ pub struct DisplaySession {
 
 impl DisplaySession {
     /// Fill the missing values from one environment.
+    ///
+    /// A display name comes from the first source that holds it. Its
+    /// companion value comes from the same source, else from a later
+    /// source with the same display name. A value that the session
+    /// holds stays.
     fn fill(&mut self, get: impl Fn(&str) -> Option<String>) {
         let set = |name: &str| get(name).filter(|value| !value.is_empty());
-        if self.wayland.is_none() {
-            self.wayland = set(WAYLAND_DISPLAY).map(|display| WaylandDisplay {
-                display,
-                runtime_dir: set(XDG_RUNTIME_DIR),
-            });
+        let wayland = set(WAYLAND_DISPLAY);
+        match &mut self.wayland {
+            None => {
+                self.wayland = wayland.map(|display| WaylandDisplay {
+                    display,
+                    runtime_dir: set(XDG_RUNTIME_DIR),
+                });
+            }
+            Some(found)
+                if found.runtime_dir.is_none() && wayland == Some(found.display.clone()) =>
+            {
+                found.runtime_dir = set(XDG_RUNTIME_DIR);
+            }
+            Some(_) => {}
         }
-        if self.x11.is_none() {
-            self.x11 = set(DISPLAY).map(|display| X11Display {
-                display,
-                xauthority: set(XAUTHORITY),
-            });
+        let x11 = set(DISPLAY);
+        match &mut self.x11 {
+            None => {
+                self.x11 = x11.map(|display| X11Display {
+                    display,
+                    xauthority: set(XAUTHORITY),
+                });
+            }
+            Some(found) if found.xauthority.is_none() && x11 == Some(found.display.clone()) => {
+                found.xauthority = set(XAUTHORITY);
+            }
+            Some(_) => {}
         }
     }
 
-    /// Return true when both kinds of values are known.
+    /// Return true when both displays and their companion values are
+    /// known.
     fn complete(&self) -> bool {
-        self.wayland.is_some() && self.x11.is_some()
+        let wayland = self
+            .wayland
+            .as_ref()
+            .is_some_and(|wayland| wayland.runtime_dir.is_some());
+        let x11 = self
+            .x11
+            .as_ref()
+            .is_some_and(|x11| x11.xauthority.is_some());
+        wayland && x11
     }
 }
 
@@ -184,6 +222,26 @@ fn read_environ(path: &Path) -> Option<Vec<(String, String)>> {
     Some(env)
 }
 
+/// Run one blocking connect on a helper thread, and wait
+/// [`CONNECT_WAIT`] at most for it.
+///
+/// A connect that runs past the bound goes on alone, and its result is
+/// dropped. The caller gets [`PlatformError::NoDisplay`] then.
+fn within<T: Send + 'static>(
+    connect: impl FnOnce() -> Result<T, PlatformError> + Send + 'static,
+) -> Result<T, PlatformError> {
+    let (answer, answered) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("lptr-clipboard-connect".to_string())
+        .spawn(move || {
+            let _ = answer.send(connect());
+        })
+        .map_err(|error| PlatformError::Failed(format!("connect thread: {error}")))?;
+    answered
+        .recv_timeout(CONNECT_WAIT)
+        .unwrap_or(Err(PlatformError::NoDisplay))
+}
+
 /// The client of one display session.
 #[derive(Debug)]
 enum Backend {
@@ -191,6 +249,9 @@ enum Backend {
     Wayland(Box<wayland::Client>),
     /// An X11 client, also through XWayland.
     X11(Box<x11::Client<x11::Live>>),
+    /// The client of a test.
+    #[cfg(test)]
+    Fake(FakeBackend),
 }
 
 impl Backend {
@@ -201,15 +262,16 @@ impl Backend {
     /// usable display gives `no_display`.
     fn connect(session: &DisplaySession) -> Result<Self, PlatformError> {
         let mut no_protocol = false;
-        if let Some(display) = &session.wayland {
-            match wayland::Client::connect(display) {
+        if let Some(display) = session.wayland.clone() {
+            match within(move || wayland::Client::connect(&display)) {
                 Ok(Some(client)) => return Ok(Backend::Wayland(Box::new(client))),
                 Ok(None) => no_protocol = true,
                 Err(_) => {}
             }
         }
-        if let Some(display) = &session.x11
-            && let Ok(live) = x11::Live::connect(&display.display, display.xauthority.as_deref())
+        if let Some(display) = session.x11.clone()
+            && let Ok(live) =
+                within(move || x11::Live::connect(&display.display, display.xauthority.as_deref()))
         {
             return Ok(Backend::X11(Box::new(x11::Client::new(live))));
         }
@@ -225,6 +287,20 @@ impl Backend {
         match self {
             Backend::Wayland(client) => client.protocol(),
             Backend::X11(_) => "x11",
+            #[cfg(test)]
+            Backend::Fake(_) => "fake",
+        }
+    }
+
+    /// Handle the events that wait now and return the selection changes.
+    ///
+    /// An error means that the display is gone or ended the client.
+    fn pump(&mut self) -> Result<u64, PlatformError> {
+        match self {
+            Backend::Wayland(client) => client.pump(),
+            Backend::X11(client) => client.pump(),
+            #[cfg(test)]
+            Backend::Fake(fake) => fake.pump(),
         }
     }
 }
@@ -258,7 +334,12 @@ impl LinuxPlatform {
     /// A client of another session closes. A new client is a new
     /// selection source, so the generation rises.
     fn backend(&mut self) -> Result<&mut Backend, PlatformError> {
-        let session = self.lookup.find().ok_or(PlatformError::NoDisplay)?;
+        let Some(session) = self.lookup.find() else {
+            // The display is gone: the stale client closes, and an owned
+            // selection with it.
+            self.backend = None;
+            return Err(PlatformError::NoDisplay);
+        };
         let same = matches!(&self.backend, Some((current, _)) if *current == session);
         if !same {
             self.backend = None;
@@ -298,6 +379,8 @@ impl Platform for LinuxPlatform {
         let snapshot = self.with_backend(|backend| match backend {
             Backend::Wayland(client) => client.read(),
             Backend::X11(client) => client.read(),
+            #[cfg(test)]
+            Backend::Fake(_) => Ok(Snapshot::default()),
         })?;
         Ok(Snapshot {
             generation: self.generation,
@@ -309,18 +392,26 @@ impl Platform for LinuxPlatform {
         self.with_backend(|backend| match backend {
             Backend::Wayland(client) => client.write(item, origin),
             Backend::X11(client) => client.write(item, origin),
+            #[cfg(test)]
+            Backend::Fake(_) => Ok(()),
         })?;
         self.generation = self.generation.saturating_add(1);
         Ok(self.generation)
     }
 
     fn pump(&mut self) {
-        let changes = match &mut self.backend {
-            Some((_, Backend::Wayland(client))) => client.pump(),
-            Some((_, Backend::X11(client))) => client.pump().changes,
-            None => 0,
+        let Some((_, backend)) = &mut self.backend else {
+            return;
         };
-        self.generation = self.generation.saturating_add(changes);
+        match backend.pump() {
+            Ok(changes) => self.generation = self.generation.saturating_add(changes),
+            Err(_) => {
+                // The display ended the client. The next request connects
+                // again, and the selection is new.
+                self.backend = None;
+                self.generation = self.generation.saturating_add(1);
+            }
+        }
     }
 
     fn needs_pump(&self) -> bool {
@@ -525,6 +616,194 @@ fn split_sources_keep_the_fallback() {
             display: ":0".to_string(),
             xauthority: Some("/run/user/1000/.mutter-Xwaylandauth.A".to_string()),
         })
+    );
+}
+
+/// The client of a test: it serves nothing and notes its end.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct FakeBackend {
+    /// The display ended the client: the next pass fails.
+    ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The client closed.
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+impl FakeBackend {
+    /// One event pass: it fails after the display ended the client.
+    fn pump(&mut self) -> Result<u64, PlatformError> {
+        if self.ended.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(PlatformError::Failed("ended".to_string()))
+        } else {
+            Ok(0)
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeBackend {
+    fn drop(&mut self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A lost display closes the client of the platform, and the next call
+/// reports `no_display`. A client that the display ends closes at the
+/// next event pass, and the next call connects again.
+///
+/// The fake session names a socket in a temporary folder. No call
+/// reaches a display of this host.
+///
+/// Falsification: keep the client in `LinuxPlatform::backend` when the
+/// lookup finds nothing. The close assertion goes RED. Ignore a failed
+/// pass in `LinuxPlatform::pump`. The second close assertion goes RED.
+#[cfg(test)]
+#[test]
+fn a_lost_display_closes_the_client() {
+    use std::sync::atomic::Ordering;
+    let root = tempfile::tempdir().expect("a fake proc root");
+    let uid = std::fs::metadata(root.path()).expect("meta").uid();
+    let runtime = root.path().join("runtime");
+    std::fs::create_dir_all(&runtime).expect("a runtime folder");
+    let dir = root.path().join("40");
+    std::fs::create_dir_all(&dir).expect("a process folder");
+    let environ = format!(
+        "WAYLAND_DISPLAY=wayland-9\0XDG_RUNTIME_DIR={}\0",
+        runtime.display()
+    );
+    std::fs::write(dir.join("environ"), &environ).expect("an environ file");
+    let lookup = DisplayLookup {
+        proc_root: root.path().to_path_buf(),
+        uid,
+        own_env: empty_env,
+    };
+    let session = lookup.find().expect("a session");
+    let fake = FakeBackend::default();
+    let closed = fake.closed.clone();
+    let mut platform = LinuxPlatform {
+        lookup,
+        backend: Some((session, Backend::Fake(fake))),
+        generation: 0,
+    };
+    assert_eq!(platform.read().map(|item| item.text), Ok(None));
+    assert!(platform.needs_pump());
+
+    std::fs::remove_dir_all(&dir).expect("end the session");
+    assert_eq!(platform.read(), Err(PlatformError::NoDisplay));
+    assert!(closed.load(Ordering::SeqCst), "the stale client closed");
+    assert!(!platform.needs_pump(), "no client is left");
+
+    std::fs::create_dir_all(&dir).expect("a process folder");
+    std::fs::write(dir.join("environ"), &environ).expect("an environ file");
+    let session = platform.lookup.find().expect("a session");
+    let fake = FakeBackend::default();
+    let (ended, closed) = (fake.ended.clone(), fake.closed.clone());
+    platform.backend = Some((session, Backend::Fake(fake)));
+    ended.store(true, Ordering::SeqCst);
+    platform.pump();
+    assert!(closed.load(Ordering::SeqCst), "the ended client closed");
+    assert_eq!(
+        platform.read(),
+        Err(PlatformError::NoDisplay),
+        "the socket of the session is gone"
+    );
+}
+
+/// The Service and a process name the same displays. Only the process
+/// holds the companion values, and the lookup takes them. A process of
+/// another display gives none.
+///
+/// Falsification: let `DisplaySession::fill` skip a display that the
+/// session holds already. The companion assertions go RED.
+#[cfg(test)]
+#[test]
+fn partial_sources_keep_their_values() {
+    let root = tempfile::tempdir().expect("a fake proc root");
+    let uid = std::fs::metadata(root.path()).expect("meta").uid();
+    let process = |pid: &str, env: &[u8]| {
+        let dir = root.path().join(pid);
+        std::fs::create_dir_all(&dir).expect("a process folder");
+        std::fs::write(dir.join("environ"), env).expect("an environ file");
+    };
+    process(
+        "30",
+        b"WAYLAND_DISPLAY=wayland-1\0XDG_RUNTIME_DIR=/run/user/7\0",
+    );
+    process(
+        "31",
+        b"WAYLAND_DISPLAY=wayland-0\0XDG_RUNTIME_DIR=/run/user/1000\0DISPLAY=:0\0XAUTHORITY=/a/auth\0",
+    );
+    let lookup = DisplayLookup {
+        proc_root: root.path().to_path_buf(),
+        uid,
+        own_env: |name| match name {
+            WAYLAND_DISPLAY => Some("wayland-0".to_string()),
+            DISPLAY => Some(":0".to_string()),
+            _ => None,
+        },
+    };
+    let session = lookup.find().expect("a session");
+    assert_eq!(
+        session.wayland,
+        Some(WaylandDisplay {
+            display: "wayland-0".to_string(),
+            runtime_dir: Some("/run/user/1000".to_string()),
+        })
+    );
+    assert_eq!(
+        session.x11,
+        Some(X11Display {
+            display: ":0".to_string(),
+            xauthority: Some("/a/auth".to_string()),
+        })
+    );
+}
+
+/// A display that accepts the connection and then gives no answer ends
+/// the connect after the bound. The silent Wayland display is a socket
+/// in a temporary folder. The silent X11 display is a TCP listener on
+/// the loopback address. No call reaches a display of this host.
+///
+/// Falsification: wait for the helper thread with no bound in `within`.
+/// The time assertion goes RED.
+#[cfg(test)]
+#[test]
+fn a_silent_display_ends_the_connect() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let wayland = dir.path().join("wayland-silent");
+    let _wayland = std::os::unix::net::UnixListener::bind(&wayland).expect("a socket");
+    // X11 display N listens on TCP port 6000 + N.
+    let x11 = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let port = x11.local_addr().expect("an address").port();
+    let number = port.checked_sub(6000).expect("a port above 6000");
+    let session = DisplaySession {
+        wayland: Some(WaylandDisplay {
+            display: wayland.display().to_string(),
+            runtime_dir: None,
+        }),
+        x11: Some(X11Display {
+            display: format!("127.0.0.1:{number}"),
+            xauthority: None,
+        }),
+    };
+    let (answer, answered) = mpsc::channel();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let outcome = Backend::connect(&session).map(|backend| backend.path());
+        let _ = answer.send((outcome, start.elapsed()));
+    });
+    let (outcome, elapsed) = answered
+        .recv_timeout(CONNECT_WAIT * 4)
+        .expect("the connect ends within its bounds");
+    assert_eq!(outcome, Err(PlatformError::NoDisplay));
+    assert!(
+        elapsed >= CONNECT_WAIT * 2,
+        "both displays waited for the bound: {elapsed:?}"
+    );
+    assert!(
+        elapsed < CONNECT_WAIT * 2 + Duration::from_secs(1),
+        "the connect took {elapsed:?}"
     );
 }
 

@@ -7,7 +7,9 @@
 //!
 //! The client reads the selection offer of the seat and owns a data
 //! source after a write. Its event passes answer the `send` requests of
-//! other programs. The primary selection is never read or written.
+//! other programs. An answer never blocks the actor: it goes out in
+//! parts over the passes. The primary selection is never read or
+//! written.
 
 use super::super::{
     IMAGE_MIME, KDE_HINT_MIME, ORIGIN_MIME, Payload, PlatformError, Snapshot, TEXT_MIME,
@@ -16,12 +18,13 @@ use super::super::{
 use super::WaylandDisplay;
 use crate::clip_msg::ItemType;
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::io::Read;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
-use wayland_client::backend::ObjectId;
+use std::time::{Duration, Instant};
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{
@@ -38,6 +41,13 @@ use wayland_protocols_wlr::data_control::v1::client::{
 
 /// The longest wait for one part of an answer of the selection owner.
 const ANSWER_WAIT: Duration = Duration::from_secs(2);
+
+/// The longest wait for the answer of the display to a round trip.
+const SYNC_WAIT: Duration = Duration::from_secs(2);
+
+/// The longest time that an answer to another program waits for its
+/// reader without progress. The answer is then given up.
+const SEND_WAIT: Duration = Duration::from_secs(2);
 
 /// The text types that the client offers and reads, in order of choice.
 const TEXT_TYPES: [&str; 4] = [TEXT_MIME, "text/plain", "UTF8_STRING", "STRING"];
@@ -146,9 +156,22 @@ struct State {
     sends: Vec<(String, OwnedFd)>,
     /// The display took the owned source away.
     cancelled: bool,
+    /// The display ended the device: the client is no longer valid.
+    finished: bool,
+    /// The tag of the last round trip that the display answered.
+    synced: u64,
 }
 
 impl State {
+    /// End the echo of a write after its round trip.
+    ///
+    /// A display that sends the writer no event for its own selection
+    /// leaves the flag set. The next selection of another program then
+    /// still counts.
+    fn settle_write(&mut self) {
+        self.echo = false;
+    }
+
     /// Take a new selection offer of the seat.
     fn select(&mut self, offer: Option<Offer>) {
         if let Some(old) = self.selection.take() {
@@ -175,6 +198,21 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
     }
 }
 
+impl Dispatch<WlCallback, u64> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlCallback,
+        event: wl_callback::Event,
+        tag: &u64,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.synced = *tag;
+        }
+    }
+}
+
 delegate_noop!(State: ignore WlSeat);
 delegate_noop!(State: ext_manager::ExtDataControlManagerV1);
 delegate_noop!(State: wlr_manager::ZwlrDataControlManagerV1);
@@ -198,6 +236,7 @@ impl Dispatch<ext_device::ExtDataControlDeviceV1, ()> for State {
                 state.offers.remove(&offer.id());
                 offer.destroy();
             }
+            ext_device::Event::Finished => state.finished = true,
             _ => {}
         }
     }
@@ -258,6 +297,7 @@ impl Dispatch<wlr_device::ZwlrDataControlDeviceV1, ()> for State {
                 state.offers.remove(&offer.id());
                 offer.destroy();
             }
+            wlr_device::Event::Finished => state.finished = true,
             _ => {}
         }
     }
@@ -333,9 +373,96 @@ impl Owned {
     }
 }
 
+/// One answer to a paste request of another program.
+///
+/// The answer goes out in the event passes of the actor. A write never
+/// blocks. A reader that takes nothing for [`SEND_WAIT`] loses its
+/// answer.
+#[derive(Debug)]
+struct Transfer {
+    /// The descriptor of the reader, in non-blocking mode.
+    fd: OwnedFd,
+    /// The data of the answer.
+    data: Vec<u8>,
+    /// The bytes that the reader took.
+    sent: usize,
+    /// The time at which the answer is given up without progress.
+    deadline: Instant,
+}
+
+/// The state of an answer after one pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The reader took every byte.
+    Done,
+    /// The reader takes no more bytes now. A later pass goes on.
+    Waiting,
+    /// The reader is gone, or it took nothing for [`SEND_WAIT`].
+    GivenUp,
+}
+
+impl Transfer {
+    /// Start one answer.
+    ///
+    /// A write of the actor must never block, so the descriptor of the
+    /// reader goes into non-blocking mode. A full buffer then ends the
+    /// pass, and the next pass goes on. No byte is lost.
+    fn start(fd: OwnedFd, data: Vec<u8>, now: Instant) -> Result<Self, PlatformError> {
+        rustix::io::ioctl_fionbio(&fd, true).map_err(failed)?;
+        Ok(Self {
+            fd,
+            data,
+            sent: 0,
+            deadline: now + SEND_WAIT,
+        })
+    }
+
+    /// Write what the reader takes now, and give the state.
+    fn advance(&mut self, now: Instant) -> Step {
+        while let Some(rest) = self.data.get(self.sent..).filter(|rest| !rest.is_empty()) {
+            match rustix::io::write(&self.fd, rest) {
+                Ok(0) => return Step::GivenUp,
+                Ok(written) => {
+                    self.sent += written;
+                    self.deadline = now + SEND_WAIT;
+                }
+                Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::AGAIN) if now < self.deadline => return Step::Waiting,
+                Err(_) => return Step::GivenUp,
+            }
+        }
+        Step::Done
+    }
+}
+
 /// Map a Wayland error to a platform error with no clipboard content.
 fn failed(error: impl std::fmt::Display) -> PlatformError {
     PlatformError::Failed(format!("wayland: {error}"))
+}
+
+/// Return true for the error of a socket that takes or gives nothing now.
+fn would_block(error: &WaylandError) -> bool {
+    matches!(error, WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// Send the requests that wait. A full socket is no error.
+fn flush(queue: &EventQueue<State>) -> Result<(), PlatformError> {
+    match queue.flush() {
+        Err(error) if !would_block(&error) => Err(failed(error)),
+        _ => Ok(()),
+    }
+}
+
+/// Wait at most `wait` until the connection has data to read.
+fn readable(fd: BorrowedFd<'_>, wait: Duration) -> Result<bool, PlatformError> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let timeout = Timespec::try_from(wait).map_err(failed)?;
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(ready) => Ok(ready > 0),
+        Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(error) => Err(failed(error)),
+    }
 }
 
 /// Open the socket of one Wayland display.
@@ -386,6 +513,8 @@ pub fn globals(display: &WaylandDisplay) -> Result<Globals, PlatformError> {
 /// The data-control client of one display.
 #[derive(Debug)]
 pub struct Client {
+    /// The connection to the display.
+    conn: Connection,
     /// The event queue of the connection.
     queue: EventQueue<State>,
     /// The state of the events.
@@ -396,12 +525,17 @@ pub struct Client {
     device: Device,
     /// The owned source and its item.
     owned: Option<(Source, Owned)>,
+    /// The answers to other programs that still go out.
+    transfers: Vec<Transfer>,
+    /// The tag of the last round trip that the client sent.
+    sync_sent: u64,
 }
 
 impl Client {
     /// Connect to one display and bind its data-control manager.
     ///
-    /// A display with neither protocol gives nothing.
+    /// A display with neither protocol gives nothing. The call blocks
+    /// while the display answers. The caller bounds it.
     pub fn connect(display: &WaylandDisplay) -> Result<Option<Self>, PlatformError> {
         let conn = open(display)?;
         let (list, mut queue) = registry_queue_init::<State>(&conn).map_err(failed)?;
@@ -423,12 +557,52 @@ impl Client {
         let mut state = State::default();
         queue.roundtrip(&mut state).map_err(failed)?;
         Ok(Some(Self {
+            conn,
             queue,
             state,
             manager,
             device,
             owned: None,
+            transfers: Vec::new(),
+            sync_sent: 0,
         }))
+    }
+
+    /// Make a round trip to the display, and wait [`SYNC_WAIT`] at most.
+    ///
+    /// The events that arrive meanwhile are handled. A display that does
+    /// not answer in time fails the call.
+    fn sync(&mut self) -> Result<(), PlatformError> {
+        self.sync_sent = self.sync_sent.wrapping_add(1);
+        let tag = self.sync_sent;
+        let qh = self.queue.handle();
+        self.conn.display().sync(&qh, tag);
+        let deadline = Instant::now() + SYNC_WAIT;
+        loop {
+            self.queue
+                .dispatch_pending(&mut self.state)
+                .map_err(failed)?;
+            if self.state.synced == tag {
+                return Ok(());
+            }
+            if self.state.finished {
+                return Err(failed("the display ended the device"));
+            }
+            flush(&self.queue)?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(failed("the display gave no answer"));
+            }
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            if readable(guard.connection_fd(), left)? {
+                match guard.read() {
+                    Err(error) if !would_block(&error) => return Err(failed(error)),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// The protocol of the client: `ext-data-control` or
@@ -445,6 +619,9 @@ impl Client {
     /// While the client owns the selection it answers from its item. The
     /// caller runs an event pass first and counts its changes.
     pub fn read(&mut self) -> Result<Snapshot, PlatformError> {
+        if self.state.finished {
+            return Err(failed("the display ended the device"));
+        }
         if let Some((_, owned)) = &self.owned {
             return Ok(owned.snapshot());
         }
@@ -509,6 +686,9 @@ impl Client {
     /// The call returns after a round trip: the display then holds the
     /// new source. The event passes serve it later.
     pub fn write(&mut self, item: &Payload, origin: &str) -> Result<(), PlatformError> {
+        if self.state.finished {
+            return Err(failed("the display ended the device"));
+        }
         let qh = self.queue.handle();
         let source = match &self.manager {
             Manager::Ext(manager) => Source::Ext(manager.create_data_source(&qh, ())),
@@ -534,7 +714,9 @@ impl Client {
             origin: origin.to_string(),
         };
         self.owned = Some((source, owned));
-        self.queue.roundtrip(&mut self.state).map_err(failed)?;
+        let synced = self.sync();
+        self.state.settle_write();
+        synced?;
         self.serve();
         if self.owned.is_none() {
             return Err(PlatformError::Busy);
@@ -543,26 +725,44 @@ impl Client {
     }
 
     /// Handle the events that wait now and return the selection changes.
-    pub fn pump(&mut self) -> u64 {
+    ///
+    /// An error means that the display is gone or ended the device.
+    pub fn pump(&mut self) -> Result<u64, PlatformError> {
         let before = self.state.changes;
-        let _ = self.queue.flush();
+        flush(&self.queue)?;
         if let Some(guard) = self.queue.prepare_read() {
-            let _ = guard.read();
+            match guard.read() {
+                Err(error) if !would_block(&error) => return Err(failed(error)),
+                _ => {}
+            }
         }
-        let _ = self.queue.dispatch_pending(&mut self.state);
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(failed)?;
         self.serve();
-        self.state.changes.saturating_sub(before)
+        if self.state.finished {
+            return Err(failed("the display ended the device"));
+        }
+        Ok(self.state.changes.saturating_sub(before))
     }
 
     /// Answer the type requests of other programs, and drop a source
     /// that the display took away.
+    ///
+    /// Each answer goes out as far as its reader takes it now. The next
+    /// pass goes on with the rest.
     fn serve(&mut self) {
+        let now = Instant::now();
         for (mime, fd) in std::mem::take(&mut self.state.sends) {
             let data = self.owned.as_ref().and_then(|(_, owned)| owned.data(&mime));
-            if let Some(data) = data {
-                let _ = std::fs::File::from(fd).write_all(data);
+            if let Some(data) = data
+                && let Ok(transfer) = Transfer::start(fd, data.to_vec(), now)
+            {
+                self.transfers.push(transfer);
             }
         }
+        self.transfers
+            .retain_mut(|transfer| transfer.advance(Instant::now()) == Step::Waiting);
         if std::mem::take(&mut self.state.cancelled)
             && let Some((source, _)) = self.owned.take()
         {
@@ -582,5 +782,91 @@ impl Drop for Client {
             Device::Wlr(device) => device.destroy(),
         }
         let _ = self.queue.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An answer reaches a slow reader whole. A reader that takes
+    /// nothing never blocks a pass, and the answer is given up after the
+    /// bound.
+    ///
+    /// Falsification: leave the descriptor in blocking mode in
+    /// `Transfer::start`. The pass of the silent reader blocks, and its
+    /// time assertion goes RED. Count a full buffer as the end in
+    /// `Transfer::advance`. The 1 MiB answer arrives cut and goes RED.
+    #[test]
+    fn answers_never_block_the_owner() {
+        let data: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+        let (reader, writer) = UnixStream::pair().expect("two sockets");
+        let mut transfer =
+            Transfer::start(OwnedFd::from(writer), data.clone(), Instant::now()).expect("start");
+        let reading = std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).map(|_| got)
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut step = Step::Waiting;
+        while step == Step::Waiting && Instant::now() < deadline {
+            step = transfer.advance(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(step, Step::Done);
+        drop(transfer);
+        let got = reading.join().expect("the reader").expect("a read");
+        assert!(
+            got == data,
+            "the reader got {} of {} bytes",
+            got.len(),
+            data.len()
+        );
+
+        let (silent, writer) = UnixStream::pair().expect("two sockets");
+        let start = Instant::now();
+        let mut transfer = Transfer::start(OwnedFd::from(writer), data, start).expect("start");
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let first = Instant::now();
+            let step = transfer.advance(Instant::now());
+            let took = first.elapsed();
+            let late = transfer.advance(start + SEND_WAIT + Duration::from_millis(1));
+            let _ = answer.send((step, took, late));
+        });
+        let (step, took, late) = answered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a pass returns");
+        assert_eq!(step, Step::Waiting);
+        assert!(took < Duration::from_secs(1), "a pass took {took:?}");
+        assert_eq!(late, Step::GivenUp);
+        drop(silent);
+    }
+
+    /// The echo of a write ends with its round trip. The next selection
+    /// of another program counts, also when the display sent no echo.
+    ///
+    /// Falsification: keep the flag in `State::settle_write`. The count
+    /// assertion goes RED.
+    #[test]
+    fn a_write_leaves_no_echo_flag() {
+        let mut state = State {
+            echo: true,
+            ..State::default()
+        };
+        state.select(None);
+        assert_eq!(state.changes, 0, "the echo of the write");
+        state.settle_write();
+        state.select(None);
+        assert_eq!(state.changes, 1);
+
+        let mut state = State {
+            echo: true,
+            ..State::default()
+        };
+        state.settle_write();
+        state.select(None);
+        assert_eq!(state.changes, 1, "a display without an echo");
     }
 }

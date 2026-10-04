@@ -6,6 +6,8 @@
 //! [`Client`] holds the logic of a read and a write. It makes every
 //! selection call through [`SelectionOps`], so a test can record the
 //! selection of each call. [`Live`] implements the calls over `x11rb`.
+//! [`Answers`] holds the answers of the owner to other clients. An item
+//! above the request limit of the server goes out in parts (`INCR`).
 
 use super::super::{
     IMAGE_MIME, KDE_HINT_MIME, ORIGIN_MIME, Payload, PlatformError, Snapshot, TEXT_MIME,
@@ -13,12 +15,13 @@ use super::super::{
 };
 use crate::clip_msg::ItemType;
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection as _;
+use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::{
-    self, Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-    SelectionNotifyEvent, SelectionRequestEvent, Window, WindowClass,
+    self, Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, PropMode, Property, SelectionNotifyEvent, SelectionRequestEvent, Window,
+    WindowClass,
 };
 use x11rb::reexports::x11rb_protocol::parse_display::parse_display;
 use x11rb::reexports::x11rb_protocol::xauth::Family;
@@ -39,6 +42,13 @@ const MIT_MAGIC_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 /// The X11 type of UTF-8 text that older programs use.
 const UTF8_STRING: &str = "UTF8_STRING";
+
+/// The bytes of a `ChangeProperty` request around its data, with the
+/// longer length field of BIG-REQUESTS.
+const CHANGE_PROPERTY_HEADER: usize = 28;
+
+/// The largest part of an answer in parts, in bytes.
+const INCR_PART: usize = 1 << 20;
 
 /// The atoms of the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +127,210 @@ pub struct Pumped {
     pub changes: u64,
     /// The client lost the selection that it owned.
     pub lost: bool,
+    /// The connection failed: the display is gone.
+    pub broken: bool,
+}
+
+/// One request of another client for the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    /// The time of the request.
+    pub time: u32,
+    /// The window of the client that asks.
+    pub requestor: Window,
+    /// The selection of the request.
+    pub selection: Atom,
+    /// The type that the client asks for.
+    pub target: Atom,
+    /// The property that receives the answer, or `NONE`.
+    pub property: Atom,
+}
+
+impl From<&SelectionRequestEvent> for Request {
+    fn from(event: &SelectionRequestEvent) -> Self {
+        Self {
+            time: event.time,
+            requestor: event.requestor,
+            selection: event.selection,
+            target: event.target,
+            property: event.property,
+        }
+    }
+}
+
+/// The calls of the owner that answer other clients.
+pub trait OwnerWire {
+    /// The largest request that the server takes, in bytes.
+    fn max_request_bytes(&self) -> usize;
+
+    /// Replace one property of a window with 8-bit data.
+    fn put8(
+        &mut self,
+        window: Window,
+        property: Atom,
+        kind: Atom,
+        data: &[u8],
+    ) -> Result<(), PlatformError>;
+
+    /// Replace one property of a window with 32-bit data.
+    fn put32(
+        &mut self,
+        window: Window,
+        property: Atom,
+        kind: Atom,
+        data: &[u32],
+    ) -> Result<(), PlatformError>;
+
+    /// Watch the property changes of a window of another client, or
+    /// stop.
+    fn watch(&mut self, window: Window, on: bool);
+
+    /// Tell the client the property of its answer, or `NONE`.
+    fn notify(&mut self, request: &Request, property: Atom);
+}
+
+/// One answer that goes out in parts.
+#[derive(Debug)]
+struct Incr {
+    /// The window of the client that asked.
+    window: Window,
+    /// The property that receives each part.
+    property: Atom,
+    /// The type of the data.
+    target: Atom,
+    /// The data of the answer.
+    data: Vec<u8>,
+    /// The bytes that went out.
+    sent: usize,
+    /// The size of one part.
+    part: usize,
+    /// The time at which the answer is given up without progress.
+    deadline: Instant,
+}
+
+/// The answers of the owner to other clients.
+///
+/// An item that fits one request goes out at once. A larger item goes
+/// out in parts: the owner sends the next part each time the client
+/// deletes the property, and an empty part ends it.
+#[derive(Debug, Default)]
+pub struct Answers {
+    /// The answers in parts that still go out.
+    parts: Vec<Incr>,
+}
+
+impl Answers {
+    /// Answer one request from the owned item.
+    pub fn answer(
+        &mut self,
+        wire: &mut impl OwnerWire,
+        atoms: &Atoms,
+        request: &Request,
+        owned: Option<&Owned>,
+        now: Instant,
+    ) {
+        let property = if request.property == x11rb::NONE {
+            request.target
+        } else {
+            request.property
+        };
+        let served = match owned {
+            Some(item) if request.selection == atoms.clipboard => {
+                if request.target == atoms.targets {
+                    let targets = item.targets(atoms);
+                    wire.put32(request.requestor, property, AtomEnum::ATOM.into(), &targets)
+                        .is_ok()
+                } else if let Some(data) = item.data(atoms, request.target) {
+                    let limit = wire
+                        .max_request_bytes()
+                        .saturating_sub(CHANGE_PROPERTY_HEADER);
+                    if data.len() <= limit {
+                        wire.put8(request.requestor, property, request.target, data)
+                            .is_ok()
+                    } else {
+                        let incr = Incr {
+                            window: request.requestor,
+                            property,
+                            target: request.target,
+                            data: data.to_vec(),
+                            sent: 0,
+                            part: limit.clamp(1, INCR_PART),
+                            deadline: now + ANSWER_WAIT,
+                        };
+                        self.start(wire, atoms, incr)
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        wire.notify(request, if served { property } else { x11rb::NONE });
+    }
+
+    /// Announce an answer in parts: the `INCR` property holds its size.
+    fn start(&mut self, wire: &mut impl OwnerWire, atoms: &Atoms, incr: Incr) -> bool {
+        self.parts
+            .retain(|other| (other.window, other.property) != (incr.window, incr.property));
+        wire.watch(incr.window, true);
+        let size = u32::try_from(incr.data.len()).unwrap_or(u32::MAX);
+        if wire
+            .put32(incr.window, incr.property, atoms.incr, &[size])
+            .is_err()
+        {
+            self.unwatch(wire, incr.window);
+            return false;
+        }
+        self.parts.push(incr);
+        true
+    }
+
+    /// Send the next part: the client deleted the property.
+    pub fn deleted(
+        &mut self,
+        wire: &mut impl OwnerWire,
+        window: Window,
+        property: Atom,
+        now: Instant,
+    ) {
+        let Some(index) = self
+            .parts
+            .iter()
+            .position(|incr| incr.window == window && incr.property == property)
+        else {
+            return;
+        };
+        let incr = &mut self.parts[index];
+        let end = incr.sent.saturating_add(incr.part).min(incr.data.len());
+        let part = incr.data.get(incr.sent..end).unwrap_or_default();
+        let sent = wire.put8(window, property, incr.target, part).is_ok();
+        if sent && !part.is_empty() {
+            incr.sent = end;
+            incr.deadline = now + ANSWER_WAIT;
+            return;
+        }
+        // The empty part ends the answer. A failed part gives it up.
+        self.parts.swap_remove(index);
+        self.unwatch(wire, window);
+    }
+
+    /// Give up the answers whose client took no part for [`ANSWER_WAIT`].
+    pub fn expire(&mut self, wire: &mut impl OwnerWire, now: Instant) {
+        let (late, keep): (Vec<Incr>, Vec<Incr>) = std::mem::take(&mut self.parts)
+            .into_iter()
+            .partition(|incr| now >= incr.deadline);
+        self.parts = keep;
+        for incr in late {
+            self.unwatch(wire, incr.window);
+        }
+    }
+
+    /// Stop the watch of a window when no answer to it goes out.
+    fn unwatch(&self, wire: &mut impl OwnerWire, window: Window) {
+        if !self.parts.iter().any(|incr| incr.window == window) {
+            wire.watch(window, false);
+        }
+    }
 }
 
 /// The selection calls of the client.
@@ -249,13 +463,18 @@ impl<O: SelectionOps> Client<O> {
         Ok(())
     }
 
-    /// Handle the events that wait now.
-    pub fn pump(&mut self) -> Pumped {
+    /// Handle the events that wait now and return the selection changes.
+    ///
+    /// An error means that the connection to the display failed.
+    pub fn pump(&mut self) -> Result<u64, PlatformError> {
         let pumped = self.ops.pump(self.owned.as_ref());
         if pumped.lost {
             self.owned = None;
         }
-        pumped
+        if pumped.broken {
+            return Err(failed("the connection to the display failed"));
+        }
+        Ok(pumped.changes)
     }
 }
 
@@ -270,6 +489,68 @@ pub struct Live {
     atoms: Atoms,
     /// The events that a read set aside for the next pass.
     later: Vec<Event>,
+    /// The answers to other clients that go out in parts.
+    answers: Answers,
+}
+
+/// The owner calls over one `x11rb` connection.
+struct Wire<'a>(&'a RustConnection);
+
+impl OwnerWire for Wire<'_> {
+    fn max_request_bytes(&self) -> usize {
+        self.0.maximum_request_bytes()
+    }
+
+    fn put8(
+        &mut self,
+        window: Window,
+        property: Atom,
+        kind: Atom,
+        data: &[u8],
+    ) -> Result<(), PlatformError> {
+        self.0
+            .change_property8(PropMode::REPLACE, window, property, kind, data)
+            .map(drop)
+            .map_err(failed)
+    }
+
+    fn put32(
+        &mut self,
+        window: Window,
+        property: Atom,
+        kind: Atom,
+        data: &[u32],
+    ) -> Result<(), PlatformError> {
+        self.0
+            .change_property32(PropMode::REPLACE, window, property, kind, data)
+            .map(drop)
+            .map_err(failed)
+    }
+
+    fn watch(&mut self, window: Window, on: bool) {
+        let mask = if on {
+            EventMask::PROPERTY_CHANGE
+        } else {
+            EventMask::NO_EVENT
+        };
+        let aux = ChangeWindowAttributesAux::new().event_mask(mask);
+        let _ = self.0.change_window_attributes(window, &aux);
+    }
+
+    fn notify(&mut self, request: &Request, property: Atom) {
+        let notify = SelectionNotifyEvent {
+            response_type: xproto::SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: request.time,
+            requestor: request.requestor,
+            selection: request.selection,
+            target: request.target,
+            property,
+        };
+        let _ = self
+            .0
+            .send_event(false, request.requestor, EventMask::NO_EVENT, notify);
+    }
 }
 
 /// Map an `x11rb` error to a platform error with no clipboard content.
@@ -281,7 +562,8 @@ impl Live {
     /// Connect to one X11 display with its authority file.
     ///
     /// The client reads the authority file itself, so the environment of
-    /// the Service needs no display variable.
+    /// the Service needs no display variable. The call blocks while the
+    /// display answers. The caller bounds it.
     pub fn connect(display: &str, xauthority: Option<&str>) -> Result<Self, PlatformError> {
         let parsed = parse_display(Some(display)).map_err(|_| PlatformError::NoDisplay)?;
         let screen = usize::from(parsed.screen);
@@ -343,6 +625,7 @@ impl Live {
             window,
             atoms,
             later: Vec::new(),
+            answers: Answers::default(),
         })
     }
 
@@ -399,60 +682,23 @@ impl Live {
         }
     }
 
-    /// Answer one request of another client from the owned item.
-    fn answer(&self, request: &SelectionRequestEvent, owned: Option<&Owned>) {
-        let property = if request.property == x11rb::NONE {
-            request.target
-        } else {
-            request.property
-        };
-        let atoms = &self.atoms;
-        let served = match owned {
-            Some(item) if request.selection == atoms.clipboard => {
-                if request.target == atoms.targets {
-                    self.conn
-                        .change_property32(
-                            PropMode::REPLACE,
-                            request.requestor,
-                            property,
-                            AtomEnum::ATOM,
-                            &item.targets(atoms),
-                        )
-                        .is_ok()
-                } else if let Some(data) = item.data(atoms, request.target) {
-                    self.conn
-                        .change_property8(
-                            PropMode::REPLACE,
-                            request.requestor,
-                            property,
-                            request.target,
-                            data,
-                        )
-                        .is_ok()
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        let notify = SelectionNotifyEvent {
-            response_type: xproto::SELECTION_NOTIFY_EVENT,
-            sequence: 0,
-            time: request.time,
-            requestor: request.requestor,
-            selection: request.selection,
-            target: request.target,
-            property: if served { property } else { x11rb::NONE },
-        };
-        let _ = self
-            .conn
-            .send_event(false, request.requestor, EventMask::NO_EVENT, notify);
-    }
-
     /// Handle one event of a pass.
-    fn handle(&self, event: &Event, owned: Option<&Owned>, pumped: &mut Pumped) {
+    fn handle(&mut self, event: &Event, owned: Option<&Owned>, pumped: &mut Pumped) {
+        let now = Instant::now();
         match event {
-            Event::SelectionRequest(request) => self.answer(request, owned),
+            Event::SelectionRequest(request) => self.answers.answer(
+                &mut Wire(&self.conn),
+                &self.atoms,
+                &Request::from(request),
+                owned,
+                now,
+            ),
+            Event::PropertyNotify(notify)
+                if notify.state == Property::DELETE && notify.window != self.window =>
+            {
+                self.answers
+                    .deleted(&mut Wire(&self.conn), notify.window, notify.atom, now);
+            }
             Event::SelectionClear(clear) if clear.selection == self.atoms.clipboard => {
                 pumped.lost = true;
             }
@@ -531,10 +777,20 @@ impl SelectionOps for Live {
         for event in std::mem::take(&mut self.later) {
             self.handle(&event, owned, &mut pumped);
         }
-        while let Ok(Some(event)) = self.conn.poll_for_event() {
-            self.handle(&event, owned, &mut pumped);
+        loop {
+            match self.conn.poll_for_event() {
+                Ok(Some(event)) => self.handle(&event, owned, &mut pumped),
+                Ok(None) => break,
+                Err(_) => {
+                    pumped.broken = true;
+                    break;
+                }
+            }
         }
-        let _ = self.conn.flush();
+        self.answers.expire(&mut Wire(&self.conn), Instant::now());
+        if self.conn.flush().is_err() {
+            pumped.broken = true;
+        }
         pumped
     }
 }
@@ -645,6 +901,227 @@ fn counted(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    /// The atoms of the cases.
+    const ATOMS: Atoms = Atoms {
+        clipboard: 69,
+        targets: 70,
+        incr: 71,
+        property: 72,
+        text: 73,
+        utf8_string: 74,
+        image: 75,
+        origin: 76,
+        hint: 77,
+    };
+
+    /// The request limit of XWayland, in bytes.
+    const XWAYLAND_MAX_REQUEST: usize = 16_777_212;
+
+    /// The window and the property of the client that asks.
+    const REQUESTOR: (Window, Atom) = (900, 901);
+
+    /// The server side of the owner calls: it keeps the properties of
+    /// the client that asks, and refuses a request above its limit.
+    #[derive(Debug, Default)]
+    struct FakeWire {
+        /// The request limit, in bytes.
+        max: usize,
+        /// The type and the bytes of each property.
+        properties: HashMap<(Window, Atom), (Atom, Vec<u8>)>,
+        /// The windows whose property changes the owner watches.
+        watched: HashSet<Window>,
+        /// Each notification: the request and its property.
+        notified: Vec<(Request, Atom)>,
+    }
+
+    impl FakeWire {
+        /// Read and delete one property, as the client that asks does.
+        fn take(&mut self, (window, property): (Window, Atom)) -> Option<(Atom, Vec<u8>)> {
+            self.properties.remove(&(window, property))
+        }
+
+        /// Store one property, or refuse a request above the limit.
+        fn store(
+            &mut self,
+            key: (Window, Atom),
+            kind: Atom,
+            data: Vec<u8>,
+        ) -> Result<(), PlatformError> {
+            if data.len() + CHANGE_PROPERTY_HEADER > self.max {
+                return Err(failed("the request exceeds the server limit"));
+            }
+            self.properties.insert(key, (kind, data));
+            Ok(())
+        }
+    }
+
+    impl OwnerWire for FakeWire {
+        fn max_request_bytes(&self) -> usize {
+            self.max
+        }
+
+        fn put8(
+            &mut self,
+            window: Window,
+            property: Atom,
+            kind: Atom,
+            data: &[u8],
+        ) -> Result<(), PlatformError> {
+            self.store((window, property), kind, data.to_vec())
+        }
+
+        fn put32(
+            &mut self,
+            window: Window,
+            property: Atom,
+            kind: Atom,
+            data: &[u32],
+        ) -> Result<(), PlatformError> {
+            let bytes = data.iter().flat_map(|value| value.to_ne_bytes()).collect();
+            self.store((window, property), kind, bytes)
+        }
+
+        fn watch(&mut self, window: Window, on: bool) {
+            if on {
+                self.watched.insert(window);
+            } else {
+                self.watched.remove(&window);
+            }
+        }
+
+        fn notify(&mut self, request: &Request, property: Atom) {
+            self.notified.push((*request, property));
+        }
+    }
+
+    /// A request of the client for one target.
+    fn request(target: Atom) -> Request {
+        Request {
+            time: 0,
+            requestor: REQUESTOR.0,
+            selection: ATOMS.clipboard,
+            target,
+            property: REQUESTOR.1,
+        }
+    }
+
+    /// A text item that the owner holds.
+    fn owned(data: Vec<u8>) -> Owned {
+        Owned {
+            payload: Payload {
+                kind: ItemType::Text,
+                data,
+            },
+            origin: "abcdefghijkl".to_string(),
+        }
+    }
+
+    /// An item of 20 MiB is above the request limit of XWayland. The
+    /// owner announces its size in an `INCR` property and sends a part
+    /// each time the client deletes the property. An empty part ends
+    /// the answer, and the client then holds every byte. A small item
+    /// goes in one property. A client that stops taking parts loses
+    /// the answer after the bound.
+    ///
+    /// Falsification: put every item in one property in
+    /// `Answers::answer`. The server refuses the large item, and the
+    /// notification assertion goes RED.
+    #[test]
+    fn large_items_go_in_parts() {
+        let mut wire = FakeWire {
+            max: XWAYLAND_MAX_REQUEST,
+            ..FakeWire::default()
+        };
+        let data: Vec<u8> = (0..20u32 << 20).map(|n| (n % 251) as u8).collect();
+        let large = owned(data.clone());
+        let mut answers = Answers::default();
+        let now = Instant::now();
+        answers.answer(&mut wire, &ATOMS, &request(ATOMS.text), Some(&large), now);
+        assert_eq!(wire.notified, [(request(ATOMS.text), REQUESTOR.1)]);
+        let (kind, size) = wire.take(REQUESTOR).expect("the INCR property");
+        assert_eq!(kind, ATOMS.incr);
+        assert_eq!(size, (20u32 << 20).to_ne_bytes());
+        assert!(wire.watched.contains(&REQUESTOR.0), "the owner watches");
+        let mut got = Vec::new();
+        let mut parts = 0;
+        loop {
+            answers.deleted(&mut wire, REQUESTOR.0, REQUESTOR.1, now);
+            let (kind, part) = wire.take(REQUESTOR).expect("a part");
+            assert_eq!(kind, ATOMS.text);
+            if part.is_empty() {
+                break;
+            }
+            got.extend_from_slice(&part);
+            parts += 1;
+            assert!(parts <= 64, "the answer has no end");
+        }
+        assert!(
+            got == data,
+            "the client got {} of {} bytes",
+            got.len(),
+            data.len()
+        );
+        assert!(parts >= 2, "{parts} parts");
+        assert!(!wire.watched.contains(&REQUESTOR.0), "the watch ends");
+        answers.deleted(&mut wire, REQUESTOR.0, REQUESTOR.1, now);
+        assert_eq!(wire.take(REQUESTOR), None, "no part after the end");
+
+        let small = owned(b"small".to_vec());
+        answers.answer(&mut wire, &ATOMS, &request(ATOMS.text), Some(&small), now);
+        assert_eq!(wire.take(REQUESTOR), Some((ATOMS.text, b"small".to_vec())));
+
+        answers.answer(&mut wire, &ATOMS, &request(ATOMS.text), Some(&large), now);
+        assert!(wire.take(REQUESTOR).is_some(), "the INCR property");
+        answers.expire(&mut wire, now + ANSWER_WAIT);
+        assert!(!wire.watched.contains(&REQUESTOR.0), "the late answer ends");
+        answers.deleted(&mut wire, REQUESTOR.0, REQUESTOR.1, now + ANSWER_WAIT);
+        assert_eq!(wire.take(REQUESTOR), None, "no part after the bound");
+    }
+
+    /// The owner lists its targets and serves the origin mark. A text
+    /// item gives no image, and another selection gets no answer.
+    #[test]
+    fn the_owner_serves_its_targets() {
+        let mut wire = FakeWire {
+            max: XWAYLAND_MAX_REQUEST,
+            ..FakeWire::default()
+        };
+        let item = owned(b"hello".to_vec());
+        let mut answers = Answers::default();
+        let now = Instant::now();
+        answers.answer(&mut wire, &ATOMS, &request(ATOMS.targets), Some(&item), now);
+        let (_, list) = wire.take(REQUESTOR).expect("the targets");
+        let targets: Vec<u32> = list
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|four| u32::from_ne_bytes(*four))
+            .collect();
+        assert_eq!(
+            targets,
+            [ATOMS.targets, ATOMS.text, ATOMS.utf8_string, ATOMS.origin]
+        );
+        answers.answer(&mut wire, &ATOMS, &request(ATOMS.origin), Some(&item), now);
+        assert_eq!(
+            wire.take(REQUESTOR),
+            Some((ATOMS.origin, b"abcdefghijkl".to_vec()))
+        );
+        answers.answer(&mut wire, &ATOMS, &request(ATOMS.image), Some(&item), now);
+        assert_eq!(wire.take(REQUESTOR), None);
+        let primary = Request {
+            selection: 1,
+            ..request(ATOMS.text)
+        };
+        answers.answer(&mut wire, &ATOMS, &primary, Some(&item), now);
+        assert_eq!(wire.take(REQUESTOR), None);
+        let refused: Vec<Atom> = wire.notified[2..]
+            .iter()
+            .map(|(_, property)| *property)
+            .collect();
+        assert_eq!(refused, [x11rb::NONE, x11rb::NONE]);
+    }
 
     /// One authority entry in the file format.
     fn entry(family: u16, address: &[u8], number: &[u8], name: &[u8], data: &[u8]) -> Vec<u8> {
