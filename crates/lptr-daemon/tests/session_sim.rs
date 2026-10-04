@@ -7332,14 +7332,14 @@ impl Drop for ExecService {
 }
 
 /// Two Services that control each other and run real commands.
-struct ExecPair {
+struct ExecPoints {
     /// The Service with the smaller Device ID: its dial wins.
     winner: ExecService,
     /// The other Service.
     loser: ExecService,
 }
 
-impl ExecPair {
+impl ExecPoints {
     /// Start both Services, their listeners, holders, and sockets.
     async fn start() -> Self {
         let mut one = Self::service().await;
@@ -7575,11 +7575,11 @@ fn retry_lines(capture: &Capture, id: SessionId) -> Vec<String> {
 async fn simultaneous_commands_from_fresh_sessions_both_pass() {
     let capture = capture_across_threads();
     for trial in 0..5 {
-        let pair = ExecPair::start().await;
-        let (winner, loser) = (pair.winner.id(), pair.loser.id());
+        let points = ExecPoints::start().await;
+        let (winner, loser) = (points.winner.id(), points.loser.id());
         let (from_loser, from_winner) = tokio::join!(
-            pair.loser.exec(&winner, &["echo", "from-loser"]),
-            pair.winner.exec(&loser, &["echo", "from-winner"]),
+            points.loser.exec(&winner, &["echo", "from-loser"]),
+            points.winner.exec(&loser, &["echo", "from-winner"]),
         );
         let lines: Vec<String> = capture
             .lock()
@@ -7673,7 +7673,7 @@ impl ExecService {
 /// A Session that drains on the winner end and stays active on the loser end.
 struct OneSidedDrain {
     /// The two Services.
-    pair: Arc<ExecPair>,
+    points: Arc<ExecPoints>,
     /// The Session that the loser dialed.
     lost: SessionId,
     /// The command whose stream keeps that Session streamed.
@@ -7691,9 +7691,9 @@ impl OneSidedDrain {
     /// dials: its end drains the loser Session, and the loser end keeps
     /// that Session active.
     async fn start(seconds: &str) -> Self {
-        let pair = Arc::new(ExecPair::start().await);
-        let (winner, loser) = (pair.winner.id(), pair.loser.id());
-        let runner = Arc::clone(&pair);
+        let points = Arc::new(ExecPoints::start().await);
+        let (winner, loser) = (points.winner.id(), points.loser.id());
+        let runner = Arc::clone(&points);
         let target = winner.clone();
         let words = ["sleep".to_string(), seconds.to_string()];
         let first = tokio::spawn(async move {
@@ -7702,30 +7702,30 @@ impl OneSidedDrain {
         });
         wait_until(
             "the command of the loser holds a stream on the winner",
-            || pair.winner.active_streams(&loser) == 1,
+            || points.winner.active_streams(&loser) == 1,
         )
         .await;
-        let lost = pair
+        let lost = points
             .loser
             .slots(&winner)
             .0
             .expect("the loser dialed a Session");
-        let inbound = Arc::clone(&pair.loser.inbound).write_owned().await;
-        lptr_daemon::dial_session_by_id(&pair.winner.daemon, &loser)
+        let inbound = Arc::clone(&points.loser.inbound).write_owned().await;
+        lptr_daemon::dial_session_by_id(&points.winner.daemon, &loser)
             .await
             .expect("the winner dials");
         // Each end gives the one connection its own Session ID.
         assert!(
-            pair.winner.slots(&loser).1.is_some(),
+            points.winner.slots(&loser).1.is_some(),
             "the winner end drains the loser Session"
         );
         assert_eq!(
-            pair.loser.slots(&winner),
+            points.loser.slots(&winner),
             (Some(lost), None),
             "the loser end keeps the loser Session active"
         );
         Self {
-            pair,
+            points,
             lost,
             first,
             inbound,
@@ -7748,10 +7748,14 @@ impl OneSidedDrain {
 async fn an_open_on_a_draining_session_retries_on_the_winner() {
     let capture = capture_across_threads();
     let drain = OneSidedDrain::start("3").await;
-    let pair = Arc::clone(&drain.pair);
-    let winner = pair.winner.id();
-    assert_eq!(pair.winner.admitted_streams(), 1, "the first command runs");
-    let runner = Arc::clone(&pair);
+    let points = Arc::clone(&drain.points);
+    let winner = points.winner.id();
+    assert_eq!(
+        points.winner.admitted_streams(),
+        1,
+        "the first command runs"
+    );
+    let runner = Arc::clone(&points);
     let target = winner.clone();
     let second =
         tokio::spawn(async move { runner.loser.exec(&target, &["echo", "retried"]).await });
@@ -7761,7 +7765,7 @@ async fn an_open_on_a_draining_session_retries_on_the_winner() {
     })
     .await;
     assert_eq!(
-        pair.winner.admitted_streams(),
+        points.winner.admitted_streams(),
         1,
         "nothing starts for the refused open"
     );
@@ -7776,14 +7780,14 @@ async fn an_open_on_a_draining_session_retries_on_the_winner() {
         "the command sees no error"
     );
     assert_eq!(retry_lines(&capture, drain.lost).len(), 1, "one retry");
-    let active = pair.loser.slots(&winner).0;
+    let active = points.loser.slots(&winner).0;
     assert_ne!(
         active,
         Some(drain.lost),
         "the retry ran on the winner Session"
     );
     assert_eq!(
-        pair.winner.admitted_streams(),
+        points.winner.admitted_streams(),
         2,
         "the retried stream starts its command"
     );
@@ -7817,18 +7821,18 @@ async fn an_open_on_a_draining_session_retries_on_the_winner() {
 async fn a_loser_before_the_ack_retries_on_the_winner() {
     let capture = capture_across_threads();
     for winner_first in [true, false] {
-        let pair = Arc::new(ExecPair::start().await);
-        let (winner, loser) = (pair.winner.id(), pair.loser.id());
-        let winner_gate = Arc::clone(&pair.winner.inbound).write_owned().await;
-        let runner = Arc::clone(&pair);
+        let points = Arc::new(ExecPoints::start().await);
+        let (winner, loser) = (points.winner.id(), points.loser.id());
+        let winner_gate = Arc::clone(&points.winner.inbound).write_owned().await;
+        let runner = Arc::clone(&points);
         let target = winner.clone();
         let command =
             tokio::spawn(async move { runner.loser.exec(&target, &["echo", "after"]).await });
         wait_until("the loser opens a stream on its own Session", || {
-            pair.loser.active_streams(&winner) == 1
+            points.loser.active_streams(&winner) == 1
         })
         .await;
-        let lost = pair
+        let lost = points
             .loser
             .slots(&winner)
             .0
@@ -7836,14 +7840,14 @@ async fn a_loser_before_the_ack_retries_on_the_winner() {
         let loser_gate = if winner_first {
             None
         } else {
-            Some(Arc::clone(&pair.loser.inbound).write_owned().await)
+            Some(Arc::clone(&points.loser.inbound).write_owned().await)
         };
-        lptr_daemon::dial_session_by_id(&pair.winner.daemon, &loser)
+        lptr_daemon::dial_session_by_id(&points.winner.daemon, &loser)
             .await
             .expect("the winner dials");
         if winner_first {
             wait_until("the loser end drains its Session", || {
-                pair.loser.slots(&winner).1 == Some(lost)
+                points.loser.slots(&winner).1 == Some(lost)
             })
             .await;
         }
@@ -7851,7 +7855,7 @@ async fn a_loser_before_the_ack_retries_on_the_winner() {
         drop(winner_gate);
         if let Some(gate) = loser_gate {
             wait_until("the loser Session ends on the loser end", || {
-                pair.loser.slots(&winner).0.is_none()
+                points.loser.slots(&winner).0.is_none()
             })
             .await;
             assert!(
@@ -7875,7 +7879,7 @@ async fn a_loser_before_the_ack_retries_on_the_winner() {
             "winner first {winner_first}: one retry"
         );
         assert_eq!(
-            pair.winner.admitted_streams(),
+            points.winner.admitted_streams(),
             1,
             "winner first {winner_first}: one command started"
         );
@@ -7884,16 +7888,16 @@ async fn a_loser_before_the_ack_retries_on_the_winner() {
     // A second refusal reports a normal stream failure. The first
     // command outlives the wait of the retry, so the drain stands.
     let drain = OneSidedDrain::start("14").await;
-    let pair = Arc::clone(&drain.pair);
-    let winner = pair.winner.id();
-    let failed = pair.loser.exec(&winner, &["echo", "never"]).await;
+    let points = Arc::clone(&drain.points);
+    let winner = points.winner.id();
+    let failed = points.loser.exec(&winner, &["echo", "never"]).await;
     assert_eq!(
         failed,
         Err(lptr_ipc::ERR_SESSION_LOST.to_string()),
         "the second refusal reads as a lost Session"
     );
     assert_eq!(retry_lines(&capture, drain.lost).len(), 1, "one retry only");
-    assert_eq!(pair.winner.admitted_streams(), 1, "nothing starts for it");
+    assert_eq!(points.winner.admitted_streams(), 1, "nothing starts for it");
     drop(drain.inbound);
     let first = drain.first.await.unwrap();
     assert_eq!(first, Ok((0, String::new())));

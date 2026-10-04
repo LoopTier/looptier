@@ -853,7 +853,7 @@ async fn open_terminal_stream_after(
         Err(error) => return Err(ServerMsg::err(error)),
     };
     // The first open can meet the drain of its Session. It then retries
-    // once on the active Session of the Point pair.
+    // once on the active Session of the peer.
     let failed = match open_gated_stream(daemon, &peer, network.as_ref(), waits, None).await {
         Ok(handle) => return Ok((handle, peer)),
         Err(OpenEnd::Reply(reply)) => return Err(reply),
