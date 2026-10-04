@@ -998,7 +998,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-file-name-invalid",
     "error-file-hash-mismatch",
     "error-file-io",
-    "file-progress",
+    "msg-file-progress",
 ];
 
 /// Collect the message keys of one Fluent catalog.

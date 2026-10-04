@@ -398,7 +398,7 @@ impl<'a> Progress<'a> {
             0
         };
         self.cat.get3(
-            "file-progress",
+            "msg-file-progress",
             "bytes",
             &format!("{}/{}", self.done, self.total),
             "rate",
