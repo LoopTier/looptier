@@ -427,7 +427,7 @@ async fn positional_rule() {
 ///
 /// Falsification: admit the clipboard stream without the grant check in
 /// `StreamGate::answer` (`lptr-daemon/src/lib.rs`). The first case then
-/// passes, and its exit code goes RED.
+/// loses its stream with no grant line, and the line assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gate_errors() {
     let english = english();
