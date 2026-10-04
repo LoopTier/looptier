@@ -3204,6 +3204,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lptr-cap-clipboard"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "lptr-cap-clipboard",
+ "lptr-ipc",
+ "lptr-proto",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "lptr-cap-terminal"
 version = "0.1.0"
 dependencies = [

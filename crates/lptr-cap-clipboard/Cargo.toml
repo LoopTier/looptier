@@ -1,0 +1,39 @@
+[package]
+name = "lptr-cap-clipboard"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LoopTier clipboard capability: the clipboard messages, the platform clipboards, and the stream task."
+
+[features]
+# The file clipboard of the tests and the switch that leaves the
+# provider out. A build without this feature never reads the two
+# variables of the hooks.
+test-util = []
+
+[lints]
+workspace = true
+
+[dependencies]
+# The clipboard messages ride one CBOR body per DATA frame.
+ciborium = "0.2.2"
+# The error codes of the clipboard cross the IPC surface unchanged.
+lptr-ipc = { path = "../lptr-ipc" }
+# The frame bound of the protocol crate is the bound of one body.
+lptr-proto = { path = "../lptr-proto" }
+serde = { workspace = true }
+# One chunk crosses the wire as a CBOR byte string.
+serde_bytes = "0.11"
+# The hash of an item. The identity crate already brings it into the
+# tree.
+sha2 = "0.11.0"
+thiserror = { workspace = true }
+# The stream task runs on the runtime of the Service. The platform
+# thread answers it through a one-shot channel.
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+lptr-cap-clipboard = { path = ".", features = ["test-util"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

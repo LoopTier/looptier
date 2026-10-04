@@ -434,6 +434,43 @@ pub const KEY_NO_PATH_ON_NETWORK: &str = "error-no-path-on-network";
 pub const ERR_SESSION_ON_OTHER_NETWORK: &str = "session_on_other_network";
 /// The message key of [`ERR_SESSION_ON_OTHER_NETWORK`].
 pub const KEY_SESSION_ON_OTHER_NETWORK: &str = "error-session-on-other-network";
+/// Error code: the clipboard of the Point holds no item.
+pub const ERR_CLIPBOARD_EMPTY: &str = "empty";
+/// Error code: the item holds an image and no text, and the client
+/// asked for text.
+pub const ERR_IMAGE_ONLY: &str = "image_only";
+/// Error code: the text is not valid UTF-8.
+pub const ERR_NOT_TEXT: &str = "not_text";
+/// Error code: the image is not a PNG.
+pub const ERR_NOT_PNG: &str = "not_png";
+/// Error code: the hash of the received bytes differs from the sent hash.
+pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
+/// Error code: the Point has no display session.
+pub const ERR_NO_DISPLAY: &str = "no_display";
+/// Error code: the display of the Point offers no data-control protocol,
+/// and the X11 fallback failed too.
+pub const ERR_NO_DATA_CONTROL: &str = "no_data_control";
+/// Error code: the system refused the pasteboard read.
+pub const ERR_PASTEBOARD_DENIED: &str = "pasteboard_denied";
+/// Error code: the platform refused the clipboard for each of its tries.
+pub const ERR_CLIPBOARD_BUSY: &str = "clipboard_busy";
+
+/// Every error code of the clipboard capability.
+///
+/// Each code crosses the wire and the IPC surface unchanged. The client
+/// prints the catalog line of the code and exits with
+/// [`EXIT_CODE_ERROR`].
+pub const CLIPBOARD_ERROR_CODES: &[&str] = &[
+    ERR_CLIPBOARD_EMPTY,
+    ERR_IMAGE_ONLY,
+    ERR_NOT_TEXT,
+    ERR_NOT_PNG,
+    ERR_HASH_MISMATCH,
+    ERR_NO_DISPLAY,
+    ERR_NO_DATA_CONTROL,
+    ERR_PASTEBOARD_DENIED,
+    ERR_CLIPBOARD_BUSY,
+];
 
 // ---------------------------------------------------------------------------
 // Well-known command names
@@ -521,6 +558,16 @@ pub const CMD_PROCESS_LIST: &str = "process_list";
 pub const CMD_PROCESS_SHOW: &str = "process_show";
 /// Command name: stop one process that the Service runs.
 pub const CMD_PROCESS_STOP: &str = "process_stop";
+/// Command name: read the clipboard item of a Point.
+///
+/// The reply is a stream: one `item` update, `chunk` updates, one `end`
+/// update, and one empty final.
+pub const CMD_CLIPBOARD_GET: &str = "clipboard_get";
+/// Command name: write a clipboard item on a Point.
+///
+/// The client sends `chunk` inputs and one `end` input after the
+/// request. The final carries the change sequence of the Target.
+pub const CMD_CLIPBOARD_SET: &str = "clipboard_set";
 
 /// Every request kind of the IPC surface.
 ///
@@ -562,6 +609,8 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
     CMD_PROCESS_STOP,
+    CMD_CLIPBOARD_GET,
+    CMD_CLIPBOARD_SET,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1723,6 +1772,140 @@ pub struct TerminalExecResult {
 pub struct StopInput {
     /// Always true. The field names the one meaning of the message.
     pub stop: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard types
+// ---------------------------------------------------------------------------
+
+/// The largest data of one clipboard chunk, in bytes.
+///
+/// The bound is the chunk bound of the `clipboard` stream. One update
+/// and one input carry at most this many bytes.
+pub const CLIPBOARD_CHUNK_LIMIT: usize = 65_000;
+
+/// Parameters for the `clipboard_get` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardGetParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The type that the client wants: `text`, `image`, or `any`.
+    pub want: String,
+}
+
+/// Parameters for the `clipboard_set` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardSetParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The type of the item: `text` or `image`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The size of the item, in bytes.
+    pub size: u64,
+}
+
+/// Who wrote a clipboard item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardOrigin {
+    /// `target` or `controller`.
+    pub kind: String,
+    /// The Device ID of the Controller. Absent for the Target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The short Device ID of the Controller. Absent for the Target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_id: Option<String>,
+}
+
+/// One type of a clipboard item with its size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardType {
+    /// `text` or `image`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The size of the data of this type, in bytes.
+    pub size: u64,
+}
+
+/// An update of the `clipboard_get` reply stream.
+///
+/// The Service sends one `item` update, one `chunk` update per chunk of
+/// the Target, and one `end` update. No update carries localized text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClipboardUpdate {
+    /// The header of the item.
+    #[serde(rename = "item")]
+    Item {
+        /// The change sequence of the Target Service.
+        seq: u64,
+        /// Who wrote the item.
+        origin: ClipboardOrigin,
+        /// The types of the item with their sizes.
+        types: Vec<ClipboardType>,
+        /// A password manager marked the item as concealed.
+        concealed: bool,
+        /// A program marked the item as transient.
+        transient: bool,
+    },
+    /// One part of the data, at most [`CLIPBOARD_CHUNK_LIMIT`] bytes.
+    #[serde(rename = "chunk")]
+    Chunk {
+        /// The bytes, unchanged.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// The end of the data.
+    #[serde(rename = "end")]
+    End {
+        /// The type of the data: `text` or `image`. The tag of the update
+        /// holds the key `type`, so this field takes the key `item_type`.
+        #[serde(rename = "item_type")]
+        kind: String,
+        /// The size of the data, in bytes.
+        size: u64,
+        /// The SHA-256 hash of the data. The client checks it.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+}
+
+/// An input of the `clipboard_set` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClipboardInput {
+    /// One part of the data, at most [`CLIPBOARD_CHUNK_LIMIT`] bytes.
+    #[serde(rename = "chunk")]
+    Chunk {
+        /// The bytes, unchanged.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// The end of the data with its SHA-256 hash.
+    #[serde(rename = "end")]
+    End {
+        /// The SHA-256 hash of the data.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+}
+
+/// The final reply of the `clipboard_set` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardSetResult {
+    /// The change sequence of the Target after the write.
+    pub seq: u64,
 }
 
 // ---------------------------------------------------------------------------
