@@ -1539,9 +1539,9 @@ impl Daemon {
     ///
     /// A link commit writes the store while it holds the link manager.
     /// The call takes the link manager before the trust store, in the
-    /// same order. It cancels the connections and the link request of
-    /// the peer before it releases either lock. A link flow of the peer
-    /// therefore commits before the removal, or it never commits.
+    /// same order. It cancels the link request of the peer before it
+    /// releases either lock. A link flow of the peer therefore commits
+    /// before the removal, or it never commits.
     pub(crate) async fn revoke_grant_by_prefix(
         &self,
         prefix: &str,

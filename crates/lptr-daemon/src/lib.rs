@@ -569,13 +569,16 @@ pub struct Daemon {
     session_admissions: session_lifecycle::AdmissionMap,
     /// The admission places that the candidates of each Point hold.
     ///
-    /// The Service holds one candidate of a Point in admission. A
-    /// further candidate of that Point finds no place and ends at once.
+    /// The Service holds one candidate of each dialer of a Point in
+    /// admission. A further candidate of that Point and dialer finds no
+    /// place and ends at once.
     admission_places: session_lifecycle::AdmissionPlaces,
     /// The authenticated connections of the Service, keyed by Point.
     ///
-    /// A grant revocation cancels the connections of the Point and
-    /// counts their ends.
+    /// A removal of the Point cancels its connections. A grant
+    /// revocation asks each Session task of the Point to close the
+    /// streams of the Point. It cancels the other connections and counts
+    /// the Sessions that end.
     connections: session_lifecycle::ConnectionMap,
     /// The network registry.
     network_registry: Arc<Mutex<network::registry::Registry>>,
@@ -5477,11 +5480,11 @@ where
 pub enum DialError {
     /// Another dial of the peer holds its admission or its Session.
     ///
-    /// One candidate of a peer runs its admission at a time. The error
-    /// comes when the admission place is taken. It also comes when the
-    /// wait for the Session of another dial ends with no Session. A dial
-    /// for a named network gives it when each of its dials ended on a
-    /// Session that closed.
+    /// One dial of this end runs the admission of a peer at a time. The
+    /// error comes when the admission place of that dial is taken. It
+    /// also comes when the wait for the Session of another dial ends
+    /// with no Session. A dial for a named network gives it when each of
+    /// its dials ended on a Session that closed.
     AdmissionBusy,
     /// The peer is not in the trust store.
     NoLink,

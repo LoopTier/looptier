@@ -1754,8 +1754,8 @@ async fn settle_session(
 
 /// Wait for the Session that another command of this Point opens.
 ///
-/// One candidate of a peer runs its admission at a time. A second
-/// command of the same Point waits here. It then opens its own stream
+/// One dial of this end runs the admission of a peer at a time. A
+/// second command of the same Point waits here. It then opens its own stream
 /// on that one Session.
 async fn wait_for_session(
     daemon: &Arc<Daemon>,
