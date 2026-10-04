@@ -389,4 +389,7 @@ error-file-no-space = the disk is full (ENOSPC) at { $path }
 error-file-name-invalid = the name is not valid on the target point: { $path }
 error-file-hash-mismatch = the SHA-256 of { $path } differs between the two ends
 error-file-io = the file operation failed at { $path } (error { $errno })
+error-file-target-silent = the target point sent nothing for 10 seconds, so the command stopped
 msg-file-progress = { $bytes } bytes, { $rate } bytes/s, { $secs } s
+usage-file-recursive-stdin = - (stdin) does not work with --recursive. Name a local folder.
+usage-file-json-stdout = --json does not work with - as the local file. Leave out --json, or name a local file.

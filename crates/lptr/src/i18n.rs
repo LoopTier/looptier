@@ -999,6 +999,9 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-file-hash-mismatch",
     "error-file-io",
     "msg-file-progress",
+    "error-file-target-silent",
+    "usage-file-json-stdout",
+    "usage-file-recursive-stdin",
 ];
 
 /// Collect the message keys of one Fluent catalog.

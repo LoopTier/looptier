@@ -465,6 +465,36 @@ enum FileAction {
         #[arg(long)]
         json: bool,
     },
+    /// Copy one local file, or stdin, to a Point.
+    ///
+    /// An existing folder on the Point takes the file inside it under the
+    /// base name. The Target writes a hidden temporary name first. The
+    /// file takes its name after the SHA-256 of both ends matches. An
+    /// existing name stays unless `--overwrite` is given.
+    ///
+    /// Example: `printf 'hi\n' | lptr file put - <point>:~/notes.txt`.
+    #[command(
+        override_usage = "lptr file put <local>|- [<point>:]<remote> [-r | --recursive] [--overwrite] [--network <name>] [--json]"
+    )]
+    Put {
+        /// The local file, or `-` for stdin.
+        #[arg(value_name = "local")]
+        local: String,
+        /// `[<point>:]<remote>`: the file or the folder on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Copy a folder tree. `-` takes no tree.
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// Replace an existing file on the Point.
+        #[arg(long)]
+        overwrite: bool,
+        /// Print the end of the transfer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the kind, size, mode, time, and absolute path of one path.
     ///
     /// A folder adds the number of its direct children. A link shows its
@@ -1360,6 +1390,14 @@ fn main() {
                 overwrite,
                 json,
             } => {
+                if json && local.as_deref() == Some("-") {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-json-stdout")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
                 let (point, path) = defaults::split_remote(&remote);
                 let point = connect_point(&cat, point);
                 let args = commands::files::GetArgs {
@@ -1379,6 +1417,44 @@ fn main() {
                 if interrupted {
                     // Ctrl-C: the temporary file is gone, and the code
                     // is the code of an interrupt.
+                    process::exit(130);
+                }
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Put {
+                local,
+                remote,
+                network,
+                recursive,
+                overwrite,
+                json,
+            } => {
+                if recursive && local == "-" {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-recursive-stdin")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let args = commands::files::PutArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    local,
+                    remote: path,
+                    overwrite,
+                    json,
+                };
+                let mut interrupted = false;
+                let result = run_async(async {
+                    let end = commands::files::run_put(&cat, &data_dir, args).await?;
+                    interrupted = end == commands::files::GetEnd::Interrupted;
+                    Ok(())
+                });
+                if interrupted {
+                    // Ctrl-C: the Target deletes its temporary file.
                     process::exit(130);
                 }
                 with_point_note(&cat, &point, result)

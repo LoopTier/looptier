@@ -1,4 +1,4 @@
-//! The `file` commands: browse and read the files of a Point.
+//! The `file` commands: browse, read, and write the files of a Point.
 //!
 //! A remote argument takes the colon rule of
 //! [`lptr::defaults::split_remote`]. The Service opens one `files`
@@ -6,17 +6,22 @@
 //! here, with the folders first. `file stat` reads one answer. `file
 //! cat` and `file get` read the chunks of one file. `file get` writes
 //! them under a hidden temporary name, compares the hash, and renames.
+//! `file put` sends a local file or stdin, and the Target writes it the
+//! same way.
 
 use std::cmp::Ordering;
 use std::io::{IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use lptr_cap_files::fs::parse_time;
 use lptr_ipc::{
-    CMD_FILE_CAT, CMD_FILE_GET, CMD_FILE_LS, CMD_FILE_STAT, ERR_EXISTS, ERR_HASH_MISMATCH,
-    ERR_NOT_A_FILE, FILE_ARG_PATH, FileEntry, FileLsParams, FileLsResult, FileLsUpdate,
+    CMD_FILE_CAT, CMD_FILE_GET, CMD_FILE_LS, CMD_FILE_PUT, CMD_FILE_STAT, ERR_EXISTS,
+    ERR_HASH_MISMATCH, ERR_NOT_A_FILE, ERR_SPECIAL_FILE, FILE_ARG_PATH, FileEntry, FileLsParams,
+    FileLsResult, FileLsUpdate, FilePutInput, FilePutParams, FilePutResult, FilePutUpdate,
     FileReadParams, FileReadResult, FileReadUpdate, FileStatParams, FileStatResult, IpcError,
+    MAX_PUT_INPUT_DATA,
 };
 use sha2::{Digest, Sha256};
 
@@ -135,12 +140,6 @@ const RECEIVED_MODE_BITS: u32 = 0o777;
 /// The time between two draws of the progress line.
 const PROGRESS_STEP: Duration = Duration::from_millis(200);
 
-/// The name of a temporary file: `.<name>.<8 hex>.lptr-part`.
-pub fn temporary_name(name: &str, random: [u8; 4]) -> String {
-    let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!(".{name}.{hex}.lptr-part")
-}
-
 /// The lower-case hex text of a hash.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -185,42 +184,75 @@ fn read_update(body: &[u8]) -> Result<FileReadUpdate, ClientError> {
     lptr_ipc::decode_body(body).map_err(|error| ClientError::Protocol(error.to_string()))
 }
 
+/// Check the final of a read against the bytes that arrived.
+///
+/// The final must carry the size and the SHA-256 of the Target. Both
+/// must equal the count and the hash of the received bytes.
+fn check_read_end(
+    end: StreamEnd,
+    received: u64,
+    sha256: &[u8],
+    name: &Path,
+) -> Result<(), ClientError> {
+    let StreamEnd::Final(Some(body)) = end else {
+        return Err(ClientError::Protocol("the read has no final".to_string()));
+    };
+    let result: FileReadResult =
+        lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    // The end of the stream counts, not the size of the head.
+    if result.size != received || result.sha256.as_slice() != sha256 {
+        return Err(local_error(ERR_HASH_MISMATCH, name));
+    }
+    Ok(())
+}
+
 /// Run `file cat`: write the bytes of one remote file to stdout.
 ///
-/// A reader of stdout that leaves ends the command quietly. The client
-/// then drops the connection, and the Service closes the stream.
+/// The bytes are hashed as they go out. The final of the Target must
+/// carry the same size and SHA-256, else the command fails with the
+/// hash error. A reader of stdout that closes the pipe ends the command
+/// quietly. Every other failed write of stdout is an error.
 pub async fn run_cat(
     data_dir: &Path,
     point: String,
     network: Option<String>,
     path: String,
 ) -> Result<(), ClientError> {
-    let params = read_params(point, network, path)?;
+    let params = read_params(point, network, path.clone())?;
     let mut stdout = std::io::stdout().lock();
     let mut closed = false;
+    let mut hasher = Sha256::new();
+    let mut received = 0u64;
     let end = client::call_stream(
         data_dir,
         CMD_FILE_CAT,
         &params,
         |body| match read_update(body)? {
             FileReadUpdate::Begin { .. } => Ok(()),
-            FileReadUpdate::Chunk { data } => stdout.write_all(&data).map_err(|error| {
-                closed = true;
-                ClientError::Io(error)
-            }),
+            FileReadUpdate::Chunk { data } => {
+                hasher.update(&data);
+                received = received.saturating_add(data.len() as u64);
+                stdout.write_all(&data).map_err(|error| {
+                    closed = error.kind() == std::io::ErrorKind::BrokenPipe;
+                    ClientError::Io(error)
+                })
+            }
         },
         None,
     )
     .await;
-    match end {
-        Ok(_) => {
-            // A reader that left before the flush gets nothing more.
-            let _ = stdout.flush();
-            Ok(())
-        }
-        Err(ClientError::Io(_)) if closed => Ok(()),
-        Err(error) => Err(error),
+    // A reader that closed the pipe gets nothing more, and the command
+    // ends quietly. The client drops the connection, and the Service
+    // closes the stream.
+    let end = match end {
+        Err(ClientError::Io(_)) if closed => return Ok(()),
+        other => other?,
+    };
+    match stdout.flush() {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+        other => other.map_err(ClientError::Io)?,
     }
+    check_read_end(end, received, &hasher.finalize(), Path::new(&path))
 }
 
 /// The options of one `file get` command.
@@ -240,7 +272,7 @@ pub struct GetArgs {
     pub json: bool,
 }
 
-/// How a `file get` ended without an error.
+/// How a transfer ended without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GetEnd {
     /// The file arrived.
@@ -279,22 +311,12 @@ struct TempFile {
 impl TempFile {
     /// Create a new temporary file in the folder of `final_path`.
     ///
-    /// The name is `.<name>.<8 hex>.lptr-part`. The create fails when
-    /// the name exists, so two transfers never share one file.
+    /// The name is the temporary name of
+    /// [`lptr_cap_files::fs::temporary_name`]. The file is private to
+    /// this user until the commit gives it the mode of the source.
     fn create(final_path: &Path) -> Result<Self, ClientError> {
-        let name = final_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut random = [0u8; 4];
-        getrandom::fill(&mut random)
-            .map_err(|error| ClientError::Io(std::io::Error::other(error.to_string())))?;
-        let path = final_path.with_file_name(temporary_name(&name, random));
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| local_io_error(&error, &path))?;
+        let (path, file) = lptr_cap_files::fs::create_temporary(final_path)
+            .map_err(|error| local_io_error(&error, final_path))?;
         Ok(Self {
             path,
             file,
@@ -304,9 +326,9 @@ impl TempFile {
 
     /// Give the file its mode and time, then its final name.
     ///
-    /// Without `overwrite` a hard link takes the final name, so a name
-    /// that appeared during the transfer stays. With it the rename
-    /// replaces the name at once.
+    /// Without `overwrite` the name is never replaced, so a name that
+    /// appeared during the transfer stays. With it the rename replaces
+    /// the name at once.
     fn commit(
         mut self,
         final_path: &Path,
@@ -326,14 +348,13 @@ impl TempFile {
         if overwrite {
             std::fs::rename(&self.path, final_path).map_err(failed)?;
         } else {
-            std::fs::hard_link(&self.path, final_path).map_err(|error| {
+            lptr_cap_files::fs::commit_no_replace(&self.path, final_path).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     local_error(ERR_EXISTS, final_path)
                 } else {
                     failed(error)
                 }
             })?;
-            std::fs::remove_file(&self.path).map_err(failed)?;
         }
         self.committed = true;
         Ok(())
@@ -348,15 +369,17 @@ impl Drop for TempFile {
     }
 }
 
-/// The progress line of one transfer on stderr.
+/// The progress line of one transfer.
 ///
 /// The line shows the bytes, the total, the rate, and the time. It is
-/// rewritten in place, and only when stderr is a terminal.
-struct Progress<'a> {
+/// rewritten in place, and only when stderr is a terminal. The line
+/// always ends: [`Progress::finish`] draws the last state, also of an
+/// empty file, and a drop ends a line that an error cut short.
+struct Progress<'a, W: Write> {
     /// The catalog of the line.
     cat: &'a Catalog,
-    /// Whether stderr is a terminal.
-    shown: bool,
+    /// Where the line goes, when it shows.
+    out: Option<W>,
     /// The start of the transfer.
     start: Instant,
     /// The last draw.
@@ -367,12 +390,21 @@ struct Progress<'a> {
     done: u64,
 }
 
-impl<'a> Progress<'a> {
-    /// A progress line that shows only on a terminal.
+impl<'a> Progress<'a, std::io::Stderr> {
+    /// A progress line on stderr that shows only on a terminal.
     fn new(cat: &'a Catalog) -> Self {
+        let stderr = std::io::stderr();
+        let out = stderr.is_terminal().then_some(stderr);
+        Self::to(cat, out)
+    }
+}
+
+impl<'a, W: Write> Progress<'a, W> {
+    /// A progress line to one writer, or a hidden one.
+    fn to(cat: &'a Catalog, out: Option<W>) -> Self {
         Self {
             cat,
-            shown: std::io::stderr().is_terminal(),
+            out,
             start: Instant::now(),
             drawn: None,
             total: 0,
@@ -408,23 +440,65 @@ impl<'a> Progress<'a> {
         )
     }
 
-    /// Draw the line in place.
+    /// Draw the line in place. The erase clears the tail of a longer
+    /// line.
     fn draw(&mut self, now: Instant) {
         self.drawn = Some(now);
-        if self.shown {
-            let mut stderr = std::io::stderr().lock();
-            let _ = write!(stderr, "\r{}", self.line(now));
-            let _ = stderr.flush();
+        let line = self.line(now);
+        if let Some(out) = self.out.as_mut() {
+            let _ = write!(out, "\r{line}\x1b[K");
+            let _ = out.flush();
         }
     }
 
-    /// Draw the last line and end it.
+    /// Draw the last state and end the line.
     fn finish(&mut self) {
-        if self.shown && self.drawn.is_some() {
-            self.draw(Instant::now());
-            let _ = writeln!(std::io::stderr().lock());
+        self.draw(Instant::now());
+        if let Some(mut out) = self.out.take() {
+            let _ = writeln!(out);
         }
     }
+}
+
+impl<W: Write> Drop for Progress<'_, W> {
+    fn drop(&mut self) {
+        // A transfer that ended early ends its line, so an error text
+        // starts on a line of its own.
+        if self.drawn.is_some()
+            && let Some(mut out) = self.out.take()
+        {
+            let _ = writeln!(out);
+        }
+    }
+}
+
+/// The time of a time text, before 1970 too.
+fn time_of(text: &str) -> Option<SystemTime> {
+    parse_time(text).and_then(|(secs, nanos)| lptr_cap_files::fs::system_time(secs, nanos))
+}
+
+/// Print the JSON end line of one transfer.
+fn print_end_json(path: &[u8], size: u64, sha256: &[u8]) {
+    let mut object = serde_json::Map::new();
+    object.insert("type".into(), "end".into());
+    put_bytes(&mut object, "path", path);
+    object.insert("size".into(), size.into());
+    object.insert("sha256".into(), hex(sha256).into());
+    print_line(serde_json::Value::Object(object));
+}
+
+/// Wait for Ctrl-C and send the stop.
+fn on_interrupt() -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let interrupt = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = stop_tx.send(());
+        }
+    });
+    (interrupt, stop_rx)
 }
 
 /// Run `file get`: read one remote file into a local file or stdout.
@@ -456,12 +530,7 @@ pub async fn run_get(cat: &Catalog, data_dir: &Path, args: GetArgs) -> Result<Ge
 
     // Ctrl-C ends the stream. The temporary file then goes with its
     // guard, and the command returns 130.
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let interrupt = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = stop_tx.send(());
-        }
-    });
+    let (interrupt, stop_rx) = on_interrupt();
     let end = client::call_stream(
         data_dir,
         CMD_FILE_GET,
@@ -486,38 +555,286 @@ pub async fn run_get(cat: &Catalog, data_dir: &Path, args: GetArgs) -> Result<Ge
     )
     .await;
     interrupt.abort();
-    let body = match end {
-        Ok(StreamEnd::Final(Some(body))) => body,
-        Ok(StreamEnd::Final(None)) => {
-            return Err(ClientError::Protocol("the read has no final".to_string()));
-        }
+    let end = match end {
         Ok(StreamEnd::Stopped) => return Ok(GetEnd::Interrupted),
-        Err(error) => return Err(error),
+        other => other?,
     };
     progress.finish();
-    let result: FileReadResult =
-        lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
     let sha256 = hasher.finalize();
-    // The end of the stream counts, not the size of the head.
-    if result.size != received || result.sha256.as_slice() != sha256.as_slice() {
-        return Err(local_error(ERR_HASH_MISMATCH, &final_path));
-    }
+    check_read_end(end, received, &sha256, &final_path)?;
     let (mtime, mode) = head.unwrap_or_default();
-    let mtime = parse_time(&mtime).and_then(|(secs, nanos)| {
-        let secs = u64::try_from(secs).ok()?;
-        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
-    });
-    temp.commit(&final_path, args.overwrite, mode, mtime)?;
+    temp.commit(&final_path, args.overwrite, mode, time_of(&mtime))?;
     if args.json {
         let path = std::path::absolute(&final_path).unwrap_or(final_path);
-        let mut object = serde_json::Map::new();
-        object.insert("type".into(), "end".into());
-        put_bytes(&mut object, "path", path.as_os_str().as_encoded_bytes());
-        object.insert("size".into(), received.into());
-        object.insert("sha256".into(), hex(&sha256).into());
-        print_line(serde_json::Value::Object(object));
+        print_end_json(path.as_os_str().as_encoded_bytes(), received, &sha256);
     }
     Ok(GetEnd::Done)
+}
+
+/// The options of one `file put` command.
+#[derive(Debug, Clone)]
+pub struct PutArgs {
+    /// The Point: a prefix or a full Device ID.
+    pub point: String,
+    /// The network of the Session, when the person named one.
+    pub network: Option<String>,
+    /// The local file, or `-` for stdin.
+    pub local: String,
+    /// The path on the Point.
+    pub remote: String,
+    /// Whether an existing file on the Point is replaced.
+    pub overwrite: bool,
+    /// Whether the end prints as JSON.
+    pub json: bool,
+}
+
+/// The mode of a file that comes from stdin.
+const STDIN_MODE: u32 = 0o644;
+
+/// The source of a `file put`: an open local file or stdin.
+struct PutSource {
+    /// The reader of the bytes.
+    reader: Box<dyn std::io::Read + Send>,
+    /// The base name of the source. Stdin has none.
+    name: String,
+    /// The size, when the source is a file.
+    size: Option<u64>,
+    /// The Unix mode bits.
+    mode: u32,
+    /// The modification time text.
+    mtime: String,
+}
+
+/// Open the source of a `file put` before any stream opens.
+///
+/// A path that the CLI cannot read fails here. A folder gives
+/// `not_a_file`, and a FIFO, a device, or a socket gives
+/// `special_file`.
+fn open_source(local: &str) -> Result<PutSource, ClientError> {
+    use std::os::unix::fs::MetadataExt;
+    if local == "-" {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        return Ok(PutSource {
+            reader: Box::new(std::io::stdin()),
+            name: String::new(),
+            size: None,
+            mode: STDIN_MODE,
+            mtime: lptr_cap_files::fs::format_time(secs, now.subsec_nanos()),
+        });
+    }
+    let path = Path::new(local);
+    let meta = std::fs::metadata(path).map_err(|error| local_io_error(&error, path))?;
+    if meta.is_dir() {
+        return Err(local_error(ERR_NOT_A_FILE, path));
+    }
+    if !meta.is_file() {
+        return Err(local_error(ERR_SPECIAL_FILE, path));
+    }
+    let file = std::fs::File::open(path).map_err(|error| local_io_error(&error, path))?;
+    let (secs, nanos) = lptr_cap_files::fs::file_time(&meta);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(PutSource {
+        reader: Box::new(file),
+        name,
+        size: Some(meta.len()),
+        mode: meta.mode() & 0o7777,
+        mtime: lptr_cap_files::fs::format_time(secs, nanos),
+    })
+}
+
+/// Fill a buffer from a reader up to its length or to the end.
+fn fill(reader: &mut dyn std::io::Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+/// Read the source in input chunks on a blocking thread.
+///
+/// The queue holds one chunk, so the read waits for the socket. An
+/// empty chunk marks the end of the source.
+fn read_source(
+    mut reader: Box<dyn std::io::Read + Send>,
+) -> tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel(1);
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let mut chunk = vec![0; MAX_PUT_INPUT_DATA];
+            let read = fill(reader.as_mut(), &mut chunk);
+            let end = !matches!(read, Ok(read) if read > 0);
+            let item = read.map(|read| {
+                chunk.truncate(read);
+                chunk
+            });
+            if chunks_tx.blocking_send(item).is_err() || end {
+                return;
+            }
+        }
+    });
+    chunks_rx
+}
+
+/// The final error of a put that ended before its end, or a protocol
+/// error.
+fn put_stopped(message: Option<Result<lptr_ipc::ServerMsg, ClientError>>) -> ClientError {
+    match message {
+        Some(Ok(lptr_ipc::ServerMsg::Final {
+            error: Some(error), ..
+        })) => ClientError::IpcError(error),
+        Some(Ok(_)) => ClientError::Protocol("a put message out of order".to_string()),
+        Some(Err(error)) => error,
+        None => ClientError::ServiceStopped,
+    }
+}
+
+/// Run `file put`: write one local file, or stdin, to a file of a Point.
+///
+/// The CLI opens the source before any stream. The Service answers
+/// ready when the Target holds its temporary file. The bytes then go as
+/// input chunks of at most 1 MiB, with the SHA-256 at the end. The
+/// final names the path, the size, and the hash of the Target, and both
+/// must match. Ctrl-C drops the connection: the Target then deletes its
+/// temporary file, and the command returns 130.
+pub async fn run_put(cat: &Catalog, data_dir: &Path, args: PutArgs) -> Result<GetEnd, ClientError> {
+    let source = open_source(&args.local)?;
+    let params = lptr_ipc::encode_body(&FilePutParams {
+        point: args.point,
+        path: args.remote,
+        name: source.name,
+        overwrite: args.overwrite,
+        size: source.size,
+        mode: source.mode,
+        mtime: source.mtime,
+        network: args.network,
+    })
+    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+    let (reader, mut writer) = client::open_connection(data_dir).await?;
+    client::send_request(&mut writer, CMD_FILE_PUT, &params).await?;
+    let mut messages = client::spawn_server_reader(reader);
+    let (interrupt, mut stop) = on_interrupt();
+    let ended = send_put_bytes(
+        &mut messages,
+        &mut writer,
+        &mut stop,
+        source.reader,
+        Progress::new(cat),
+        source.size,
+    )
+    .await;
+    let Some((size, sha256)) = ended? else {
+        interrupt.abort();
+        return Ok(GetEnd::Interrupted);
+    };
+    let final_message = tokio::select! {
+        Ok(()) = &mut stop => {
+            interrupt.abort();
+            return Ok(GetEnd::Interrupted);
+        }
+        message = messages.recv() => message,
+    };
+    interrupt.abort();
+    let body = match final_message {
+        Some(Ok(lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        })) => body,
+        other => return Err(put_stopped(other)),
+    };
+    let result: FilePutResult =
+        lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&result.path));
+    if result.size != size || result.sha256 != sha256 {
+        return Err(local_error(ERR_HASH_MISMATCH, &path));
+    }
+    if args.json {
+        print_end_json(&result.path, size, &sha256);
+    }
+    Ok(GetEnd::Done)
+}
+
+/// Send the bytes of a put after the ready update.
+///
+/// The answer is the size and the SHA-256 of the sent bytes, or nothing
+/// after Ctrl-C. A final of the Service before the end is its error.
+async fn send_put_bytes(
+    messages: &mut tokio::sync::mpsc::Receiver<Result<lptr_ipc::ServerMsg, ClientError>>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    stop: &mut tokio::sync::oneshot::Receiver<()>,
+    reader: Box<dyn std::io::Read + Send>,
+    mut progress: Progress<'_, std::io::Stderr>,
+    size: Option<u64>,
+) -> Result<Option<(u64, Vec<u8>)>, ClientError> {
+    let deadline = Duration::from_secs(client::FILES_FIRST_READ_TIMEOUT_SECS);
+    let first = tokio::select! {
+        Ok(()) = &mut *stop => return Ok(None),
+        first = tokio::time::timeout(deadline, messages.recv()) => first
+            .map_err(|_| ClientError::NoReply(client::FILES_FIRST_READ_TIMEOUT_SECS))?,
+    };
+    match first {
+        Some(Ok(lptr_ipc::ServerMsg::Update { body })) => {
+            let FilePutUpdate::Ready {} = lptr_ipc::decode_body(&body)
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        }
+        other => return Err(put_stopped(other)),
+    }
+    progress.total = size.unwrap_or(0);
+    let mut chunks = read_source(reader);
+    let mut hasher = Sha256::new();
+    let mut sent = 0u64;
+    loop {
+        let chunk = tokio::select! {
+            Ok(()) = &mut *stop => return Ok(None),
+            message = messages.recv() => return Err(put_stopped(message)),
+            chunk = chunks.recv() => chunk,
+        };
+        let data = match chunk {
+            Some(Ok(data)) if !data.is_empty() => data,
+            Some(Ok(_)) | None => break,
+            Some(Err(error)) => {
+                let path = Path::new("-");
+                return Err(local_io_error(&error, path));
+            }
+        };
+        hasher.update(&data);
+        sent = sent.saturating_add(data.len() as u64);
+        let len = data.len();
+        let body = lptr_ipc::encode_body(&FilePutInput::Chunk { data })
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        tokio::select! {
+            Ok(()) = &mut *stop => return Ok(None),
+            message = messages.recv() => return Err(put_stopped(message)),
+            written = client::send_input(writer, body) => {
+                if written.is_err() {
+                    return Err(put_stopped(messages.recv().await));
+                }
+            }
+        }
+        progress.add(len);
+    }
+    progress.finish();
+    let sha256 = hasher.finalize().to_vec();
+    let body = lptr_ipc::encode_body(&FilePutInput::End {
+        sha256: sha256.clone(),
+    })
+    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+    if client::send_input(writer, body).await.is_err() {
+        return Err(put_stopped(messages.recv().await));
+    }
+    Ok(Some((sent, sha256)))
 }
 
 /// The group of an entry: the folders come before every other kind.
@@ -883,6 +1200,32 @@ mod tests {
             written.map_err(|error| error.kind()),
             Err(std::io::ErrorKind::BrokenPipe)
         );
+    }
+
+    /// The progress line always ends. An empty file draws the last state
+    /// and ends the line. A transfer that ends early ends its line, so an
+    /// error starts on a line of its own.
+    ///
+    /// Falsification: let `finish` draw only after a byte. The line of
+    /// the empty file is then missing, and the test goes RED.
+    #[test]
+    fn the_progress_line_always_ends() {
+        let cat = Catalog::load(&["en".parse().expect("a locale tag")]);
+        let mut empty = Vec::new();
+        Progress::to(&cat, Some(&mut empty)).finish();
+        let text = String::from_utf8(empty).expect("UTF-8");
+        assert!(text.starts_with("\r0/0 bytes"), "{text:?}");
+        assert!(text.ends_with('\n'), "{text:?}");
+
+        let mut cut = Vec::new();
+        {
+            let mut progress = Progress::to(&cat, Some(&mut cut));
+            progress.total = 100;
+            progress.add(10);
+        }
+        let text = String::from_utf8(cut).expect("UTF-8");
+        assert!(text.starts_with("\r10/100 bytes"), "{text:?}");
+        assert!(text.ends_with('\n'), "an early end ends the line: {text:?}");
     }
 
     /// A byte that is no UTF-8 prints as an escape. A backslash of the
