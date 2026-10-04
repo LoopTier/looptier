@@ -596,6 +596,11 @@ async fn a_peer_cannot_open_on_a_draining_session() {
 /// admits that stream. The retry of a local open through the command
 /// path has its own test in the Session simulation.
 ///
+/// Scope: the case proves that the replaced Session leaves the table
+/// before the first await after the stream count. It does not prove that
+/// the removal runs under the same lock as the count. The hold sits after
+/// the lock scope, so a removal just after that scope also passes.
+///
 /// Falsification: in `admit_tracked`, skip the invalidation in the lock
 /// scope that reads the streams. The old task then admits the open in
 /// the window, and the case goes RED.
