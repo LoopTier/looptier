@@ -687,6 +687,21 @@ impl StepPause {
             .wait_timeout_while(released, STEP_PAUSE_BOUND, |released| !*released);
     }
 
+    /// Mark the pause as reached, then yield until the release or the
+    /// bound.
+    ///
+    /// The wait gives the thread of the step to other tasks. A task that
+    /// the step woke just before therefore runs during the wait.
+    async fn reach_and_yield(&self) {
+        self.reached.store(true, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + STEP_PAUSE_BOUND;
+        while tokio::time::Instant::now() < deadline
+            && !self.released.lock().map_or(true, |released| *released)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// Let the paused step go on.
     fn release(&self) {
         if let Ok(mut released) = self.released.lock() {
@@ -704,6 +719,9 @@ pub(crate) struct StepPauses {
     removal: Mutex<Option<Arc<StepPause>>>,
     /// The pause of the next verified link-only flow, before its commit.
     verified_link: Mutex<Option<Arc<StepPause>>>,
+    /// The pause of the next replacement in admission, after the lock
+    /// scope that read the streams of the old Session.
+    replacement: Mutex<Option<Arc<StepPause>>>,
 }
 
 /// A hold on one step of a Service. Test use only.
@@ -758,6 +776,29 @@ impl Drop for ScopeEndPause {
             pause.reach_and_wait();
         }
     }
+}
+
+/// Take one Session request out of the locked table and channel map.
+///
+/// The request retires first, so it takes no new command. The table
+/// signals the task of the Session with the reason. The channel of the
+/// peer goes only when it is the channel of this request. The answer
+/// says whether the table held the Session.
+fn invalidate_request_in(
+    table: &mut lptr_secure::session::SessionTable,
+    channels: &mut HashMap<DeviceId, mpsc::Sender<SessionCmd>>,
+    request: &SessionRequest,
+    reason: SessionInvalidation,
+) -> bool {
+    request.terminal.retire(None);
+    let removed = table.invalidate_if_id(&request.peer, request.id, reason);
+    if channels
+        .get(&request.peer)
+        .is_some_and(|sender| sender.same_channel(&request.sender))
+    {
+        channels.remove(&request.peer);
+    }
+    removed
 }
 
 /// Check one linked candidate against a locked trust store.
@@ -830,6 +871,31 @@ impl Daemon {
     #[cfg(any(test, feature = "test-util"))]
     pub fn hold_next_verified_link_for_test(&self) -> Result<StepHold, AdmissionError> {
         StepHold::arm(&self.step_pauses.verified_link)
+    }
+
+    /// Stop the next replacement in admission after its table lock.
+    /// Test use only.
+    ///
+    /// Admission reads the streams of the old Session under the table
+    /// lock. The stop comes after that lock goes and before the wait for
+    /// the old task. The stop yields the thread, so the old task runs.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_next_replacement_for_test(&self) -> Result<StepHold, AdmissionError> {
+        StepHold::arm(&self.step_pauses.replacement)
+    }
+
+    /// Wait at the armed pause of a replacement. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    async fn pause_replacement_for_test(&self) {
+        let pause = self
+            .step_pauses
+            .replacement
+            .lock()
+            .ok()
+            .and_then(|mut armed| armed.take());
+        if let Some(pause) = pause {
+            pause.reach_and_yield().await;
+        }
     }
 
     /// Take the armed pause of the next trust removal. Test use only.
@@ -1224,6 +1290,25 @@ impl Daemon {
                         "linked session drains");
                 }
             }
+            // The Session that stays in the owner slot is replaced. It
+            // leaves the table under the lock that read its streams. Its
+            // task thus acknowledges no open after that count.
+            if let Some(current) = owner.current.as_ref() {
+                let mut channels = self
+                    .session_channels
+                    .lock()
+                    .map_err(|_| AdmissionError::LockPoisoned)?;
+                invalidate_request_in(
+                    &mut table,
+                    &mut channels,
+                    &current.request,
+                    SessionInvalidation::Replaced,
+                );
+            }
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        if owner.current.is_some() {
+            self.pause_replacement_for_test().await;
         }
         let retired = owner.current.as_ref().map(|old| old.request.id);
         if let Some(current) = owner.current.as_mut() {
@@ -1771,7 +1856,6 @@ impl Daemon {
         request: &SessionRequest,
         reason: SessionInvalidation,
     ) -> Result<bool, AdmissionError> {
-        request.terminal.retire(None);
         let mut table = self
             .sessions
             .lock()
@@ -1780,14 +1864,12 @@ impl Daemon {
             .session_channels
             .lock()
             .map_err(|_| AdmissionError::LockPoisoned)?;
-        let removed = table.invalidate_if_id(&request.peer, request.id, reason);
-        if channels
-            .get(&request.peer)
-            .is_some_and(|sender| sender.same_channel(&request.sender))
-        {
-            channels.remove(&request.peer);
-        }
-        Ok(removed)
+        Ok(invalidate_request_in(
+            &mut table,
+            &mut channels,
+            request,
+            reason,
+        ))
     }
 
     /// Read the path and the open streams of the Session of one request.
