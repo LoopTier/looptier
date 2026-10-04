@@ -352,13 +352,26 @@ impl Fixture {
     ///
     /// The second value is the request of the Session at the Service.
     async fn linked_session(&self) -> (Controller, SessionRequest) {
+        self.linked_session_dialed_by(false).await
+    }
+
+    /// Run one linked handshake, with the dialer of the Session record.
+    ///
+    /// The tie-break and the stream IDs read the dialer of each record.
+    /// With `service_dialed`, the Service record names the Service as
+    /// the dialer, and the Controller record names the peer.
+    async fn linked_session_dialed_by(&self, service_dialed: bool) -> (Controller, SessionRequest) {
         let (stream, outcome, peer_stream) = self.handshake(lptr_secure::DialKind::Linked).await;
         assert_eq!(
             outcome.mode(),
             SessionMode::Linked,
             "the linked dial must give a linked session"
         );
-        let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+        let session = Session::new(
+            outcome.peer_device_id().clone(),
+            outcome.mode(),
+            service_dialed,
+        );
         let request = self
             .daemon
             .admit_session(stream, outcome, session)
@@ -366,11 +379,11 @@ impl Fixture {
             .expect("the Service must admit the session");
         let controller = Controller {
             stream: peer_stream,
-            // The Controller dialed, so it is the initiator of the mux.
+            // The other end of the record is the initiator of the mux.
             session: Session::new(
                 self.daemon.identity().device_id().clone(),
                 SessionMode::Linked,
-                true,
+                !service_dialed,
             ),
         };
         (controller, request)
@@ -453,8 +466,8 @@ async fn terminal_stream_without_grant_gets_no_grant() {
 /// A peer cannot open a stream on a Session that drains.
 ///
 /// The peer holds a grant and opens a terminal stream on its first
-/// Session. A second Session of the same direction replaces it, so the
-/// first one drains with its stream. The peer then ignores the drain and
+/// Session. A second Session of the other dialer wins the tie-break, so
+/// the first one drains with its stream. The peer then ignores the drain and
 /// opens a second stream on the first Session. The gate refuses it with
 /// `session_draining`, closes it, and starts no provider. The open
 /// stream of the drain stays.
@@ -466,7 +479,11 @@ async fn a_peer_cannot_open_on_a_draining_session() {
     let fixture = Fixture::start(Relation::Grant);
     let peer = fixture.peer.device_id();
 
-    let (mut controller, first) = fixture.linked_session().await;
+    // A drain needs two dialers. The second Session wins the tie-break:
+    // the end with the smaller Device ID dials it.
+    let service_wins =
+        lptr_secure::session::tiebreak_keep_initiator(fixture.daemon.identity().device_id(), &peer);
+    let (mut controller, first) = fixture.linked_session_dialed_by(!service_wins).await;
     let open = controller.open("terminal").await;
     assert!(
         controller.answer(open).await.admits(),
@@ -474,7 +491,7 @@ async fn a_peer_cannot_open_on_a_draining_session() {
     );
     assert_eq!(fixture.admitted_streams(), 1);
 
-    let (_second_controller, second) = fixture.linked_session().await;
+    let (_second_controller, second) = fixture.linked_session_dialed_by(service_wins).await;
     assert_ne!(second.id(), first.id(), "the second Session is active");
     {
         let table = fixture.daemon.sessions().lock().expect("the table lock");
