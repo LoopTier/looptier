@@ -55,16 +55,18 @@ pub enum AdmissionError {
 pub(crate) type AdmissionMap = Mutex<HashMap<DeviceId, Arc<AsyncMutex<PeerSession>>>>;
 
 /// The admission places that the candidates of each Point hold.
-pub(crate) type AdmissionPlaces = Arc<Mutex<HashMap<DeviceId, usize>>>;
-
-/// The candidates of one Point that admission holds at one time.
 ///
-/// One candidate runs the admission of its Point. That candidate
-/// becomes the Session of the Point, or it replaces the open one. The
-/// Service therefore holds one Session and one candidate of a Point,
-/// and no queue behind them. A further candidate finds no place and
-/// ends at once. A linked peer cannot fill the memory of the Service
-/// with waiting connections.
+/// The key is the Point and whether this end dialed the candidate.
+pub(crate) type AdmissionPlaces = Arc<Mutex<HashMap<(DeviceId, bool), usize>>>;
+
+/// The candidates of one Point and one dialer that admission holds at one time.
+///
+/// One candidate of each dialer runs the admission of its Point. Two
+/// Points that dial each other at the same moment therefore both reach
+/// the tie-break. The Service holds one Session, one dial of its own,
+/// and one dial of the peer, with no queue behind them. A further
+/// candidate finds no place and ends at once. A linked peer cannot fill
+/// the memory of the Service with waiting connections.
 const ADMISSION_PLACES_PER_PEER: usize = 1;
 
 /// The log code of a candidate that found no admission place.
@@ -77,8 +79,8 @@ const NO_ADMISSION_PLACE_CODE: &str = "no_admission_place";
 struct AdmissionPlace {
     /// The places of every Point.
     places: AdmissionPlaces,
-    /// The Point of this place.
-    peer: DeviceId,
+    /// The Point of this place, and whether this end dialed the candidate.
+    key: (DeviceId, bool),
 }
 
 impl Drop for AdmissionPlace {
@@ -86,12 +88,12 @@ impl Drop for AdmissionPlace {
         let Ok(mut places) = self.places.lock() else {
             return;
         };
-        let Some(held) = places.get_mut(&self.peer) else {
+        let Some(held) = places.get_mut(&self.key) else {
             return;
         };
         *held = held.saturating_sub(1);
         if *held == 0 {
-            places.remove(&self.peer);
+            places.remove(&self.key);
         }
     }
 }
@@ -323,6 +325,8 @@ enum RequestState {
 /// The terminal result belongs to one session, never to the peer's next session.
 pub(crate) struct TerminalResult {
     state: Mutex<RequestState>,
+    /// Whether this end dialed the Session.
+    dialed_here: bool,
     #[cfg(any(test, feature = "test-util"))]
     hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(any(test, feature = "test-util"))]
@@ -330,9 +334,10 @@ pub(crate) struct TerminalResult {
 }
 
 impl TerminalResult {
-    fn new() -> Self {
+    fn new(dialed_here: bool) -> Self {
         Self {
             state: Mutex::new(RequestState::Active),
+            dialed_here,
             #[cfg(any(test, feature = "test-util"))]
             hold: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
@@ -400,6 +405,15 @@ impl SessionRequest {
     /// Return the session allocation that owns every request through this handle.
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// Return whether this end dialed the Session.
+    ///
+    /// The end with the larger Device ID loses the tie-break with each
+    /// Session that it dialed. A registered request of a caller-managed
+    /// Session reads false.
+    pub fn dialed_here(&self) -> bool {
+        self.terminal.dialed_here
     }
 
     /// Return whether this session has stopped accepting new network work.
@@ -479,7 +493,7 @@ impl SessionRequest {
             peer,
             id,
             sender,
-            terminal: Arc::new(TerminalResult::new()),
+            terminal: Arc::new(TerminalResult::new(false)),
             registration_invalidation: Some(invalidation),
             #[cfg(any(test, feature = "test-util"))]
             task: None,
@@ -841,16 +855,22 @@ impl Daemon {
     /// Reserve the admission place of one candidate.
     ///
     /// The Service holds [`ADMISSION_PLACES_PER_PEER`] candidates of a
-    /// Point in admission. A candidate above that number gets
+    /// Point and a dialer in admission. `dialed_here` names the dialer.
+    /// A candidate above that number gets
     /// [`AdmissionError::NoAdmissionPlace`], and the caller drops its
     /// stream. The log line names the Point and the code of the
     /// refusal. It carries no key and no address.
-    fn reserve_admission_place(&self, peer: &DeviceId) -> Result<AdmissionPlace, AdmissionError> {
+    fn reserve_admission_place(
+        &self,
+        peer: &DeviceId,
+        dialed_here: bool,
+    ) -> Result<AdmissionPlace, AdmissionError> {
         let mut places = self
             .admission_places
             .lock()
             .map_err(|_| AdmissionError::LockPoisoned)?;
-        let held = places.entry(peer.clone()).or_insert(0);
+        let key = (peer.clone(), dialed_here);
+        let held = places.entry(key.clone()).or_insert(0);
         if *held >= ADMISSION_PLACES_PER_PEER {
             tracing::debug!(
                 peer = %peer.short(),
@@ -862,20 +882,21 @@ impl Daemon {
         *held += 1;
         Ok(AdmissionPlace {
             places: Arc::clone(&self.admission_places),
-            peer: peer.clone(),
+            key,
         })
     }
 
-    /// Return the admission places that one Point holds. Test use only.
+    /// Return the admission places that one Point holds, for both dialers. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     pub fn admission_places_for_test(&self, peer: &DeviceId) -> Result<usize, AdmissionError> {
-        Ok(self
+        let places = self
             .admission_places
             .lock()
-            .map_err(|_| AdmissionError::LockPoisoned)?
-            .get(peer)
-            .copied()
-            .unwrap_or(0))
+            .map_err(|_| AdmissionError::LockPoisoned)?;
+        Ok([true, false]
+            .into_iter()
+            .filter_map(|dialed_here| places.get(&(peer.clone(), dialed_here)).copied())
+            .sum())
     }
 
     /// Register one authenticated connection of a Point.
@@ -939,9 +960,9 @@ impl Daemon {
     /// A losing candidate has read no frame, so it carries no stream and closes at once.
     /// A peer holds one draining Session at most. While one exists, a third candidate closes at once.
     ///
-    /// The candidate takes the admission place of its Point before it
-    /// enters the connection table. A Point without a free place keeps
-    /// no second candidate, so the return drops the stream at once.
+    /// The candidate takes the admission place of its Point and its
+    /// dialer before it enters the connection table. Without a free
+    /// place, the return drops the stream at once.
     ///
     /// The candidate enters the connection table of its Point first. A
     /// grant revocation of that Point cancels a waiting candidate. The
@@ -962,7 +983,7 @@ impl Daemon {
     {
         // The place stands to the end of this call. The stream and the
         // table row of a refused candidate never exist.
-        let _place = self.reserve_admission_place(session.peer())?;
+        let _place = self.reserve_admission_place(session.peer(), session.is_initiator())?;
         let (version, connection) = self.track_candidate(&outcome, &session)?;
         // The call below owns the stream. The stream therefore drops
         // before this share of the connection.
@@ -1160,7 +1181,7 @@ impl Daemon {
         let is_dialer = session.is_initiator();
         let invalidation = session.invalidation_receiver();
         let (sender, receiver) = mpsc::channel(16);
-        let terminal = Arc::new(TerminalResult::new());
+        let terminal = Arc::new(TerminalResult::new(session.is_initiator()));
         let context = SessionTaskContext {
             id: Some(id),
             established,

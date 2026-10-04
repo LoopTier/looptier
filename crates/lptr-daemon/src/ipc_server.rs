@@ -381,6 +381,9 @@ fn peer_code_detail(code: &str) -> String {
 fn exec_refusal(code: &str) -> IpcError {
     match code {
         ERR_NO_GRANT => IpcError::simple(ERR_NO_GRANT, "error-no-grant"),
+        // The retry met the drain again. The command reads a lost
+        // Session, as for every other stream failure.
+        ERR_SESSION_DRAINING => IpcError::simple(ERR_SESSION_LOST, "error-session-lost"),
         ERR_NO_PROVIDER => {
             let mut args = BTreeMap::new();
             args.insert(
@@ -849,26 +852,88 @@ async fn open_terminal_stream_after(
         Ok(network) => network,
         Err(error) => return Err(ServerMsg::err(error)),
     };
-    // One command of this Point dials a peer at a time. A second
-    // command waits at the gate and then opens its own stream on the
-    // Session of the first. The hold lasts until the Session holds the
-    // stream of this command.
+    // The first open can meet the drain of its Session. It then retries
+    // once on the active Session of the Point pair.
+    let failed = match open_gated_stream(daemon, &peer, network.as_ref(), waits, None).await {
+        Ok(handle) => return Ok((handle, peer)),
+        Err(OpenEnd::Reply(reply)) => return Err(reply),
+        Err(OpenEnd::Retry(failed)) => failed,
+    };
+    tracing::debug!(peer = %peer.short(), session_id = failed.as_u64(),
+        "a stream open met the drain and retries on the active session");
+    match open_gated_stream(daemon, &peer, network.as_ref(), waits, Some(failed)).await {
+        Ok(handle) => Ok((handle, peer)),
+        Err(OpenEnd::Reply(reply)) => Err(reply),
+        // The retry reports each failure, so this arm takes no input.
+        Err(OpenEnd::Retry(_)) => Err(exec_session_lost()),
+    }
+}
+
+/// The bound of the wait for another active Session before a retry.
+///
+/// The peer refused the open on a Session that it drains. This end then
+/// admits the winner soon after.
+const DRAIN_RETRY_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(10);
+
+/// The end of one failed stream open of a command.
+enum OpenEnd {
+    /// The open met the drain of its Session. The value names that Session.
+    Retry(lptr_secure::session::SessionId),
+    /// The final reply for the client.
+    Reply(ServerMsg),
+}
+
+/// Settle the Session of a command and open its terminal stream.
+///
+/// One command of this Point dials a peer at a time. A second command
+/// waits at the gate and then opens its own stream on the Session of
+/// the first. The hold lasts until the Session holds the stream of this
+/// command.
+///
+/// `retry_of` is nothing on the first attempt. That attempt answers
+/// [`OpenEnd::Retry`] after two triggers. One is the refusal
+/// `session_draining`. The other is the end of a Session that lost the
+/// tie-break before the answer of the gate. The local Session state
+/// gives the second trigger, not the text of an error.
+///
+/// The retry names the Session of the first attempt. While that Session
+/// is still active here, the retry waits for another one. The retry
+/// reports every failure as a normal stream failure.
+async fn open_gated_stream(
+    daemon: &Arc<Daemon>,
+    peer: &lptr_identity::DeviceId,
+    network: Option<&crate::PathNetwork>,
+    waits: TerminalWaits,
+    retry_of: Option<lptr_secure::session::SessionId>,
+) -> Result<StreamHandle, OpenEnd> {
     let mut step = SettleStep::Gate;
     let settled = tokio::time::timeout(waits.settle, async {
         let first =
-            dial_under_gate_marked(daemon, &peer, network.as_ref(), waits.first_gate, &mut step)
-                .await;
-        settle_session(daemon, &peer, first, network.as_ref(), &mut step).await
+            dial_under_gate_marked(daemon, peer, network, waits.first_gate, &mut step).await;
+        let (session, hold) = settle_session(daemon, peer, first, network, &mut step).await?;
+        let session = match retry_of {
+            Some(failed) if session.id() == failed => other_active_session(daemon, peer, failed)
+                .await
+                .unwrap_or(session),
+            _ => session,
+        };
+        Ok((session, hold))
     })
     .await;
     let (session, hold) = match settled {
         Ok(Ok(settled)) => settled,
-        Ok(Err(error)) => return Err(router::dial_error_to_msg(error)),
+        Ok(Err(error)) => return Err(OpenEnd::Reply(router::dial_error_to_msg(error))),
         // The settle bound ran out. A hold or a dial of that moment
         // ends with the timed-out future. The step of that moment
         // selects the error.
-        Err(_) => return Err(router::dial_error_to_msg(step.ended(waits.settle))),
+        Err(_) => {
+            return Err(OpenEnd::Reply(router::dial_error_to_msg(
+                step.ended(waits.settle),
+            )));
+        }
     };
+    // A failure on a Session that lost the tie-break retries once.
+    let first = retry_of.is_none();
 
     // One stream of that Session carries the command. The gate of the
     // Target answers on it before the command starts.
@@ -880,16 +945,27 @@ async fn open_terminal_stream_after(
         })
         .is_err()
     {
-        return Err(session_end_msg(&session).await);
+        if first && lost_to_the_other_dialer(daemon, peer, &session).await {
+            return Err(OpenEnd::Retry(session.id()));
+        }
+        return Err(OpenEnd::Reply(session_end_msg(&session).await));
     }
     let mut handle = match tokio::time::timeout(crate::EXEC_ACK_BOUND, reply_rx).await {
         Ok(Ok(Ok(handle))) => handle,
         // The Session ended under the command. A peer that refused
         // this Point at the handshake carries its own line.
         Ok(Ok(Err(error))) => {
-            return Err(stream_error_msg(error, &session).await);
+            if first && lost_to_the_other_dialer(daemon, peer, &session).await {
+                return Err(OpenEnd::Retry(session.id()));
+            }
+            return Err(OpenEnd::Reply(stream_error_msg(error, &session).await));
         }
-        _ => return Err(session_end_msg(&session).await),
+        _ => {
+            if first && lost_to_the_other_dialer(daemon, peer, &session).await {
+                return Err(OpenEnd::Retry(session.id()));
+            }
+            return Err(OpenEnd::Reply(session_end_msg(&session).await));
+        }
     };
     // The Session holds the stream now, so the gate opens. A command
     // that waited reads the stream and keeps the Session. The answer of
@@ -911,17 +987,88 @@ async fn open_terminal_stream_after(
         }
         // The Session ended before the answer of the gate. A peer that
         // refused this Point at the handshake carries its own line.
-        _ => return Err(session_end_msg(&session).await),
+        _ => {
+            if first && lost_to_the_other_dialer(daemon, peer, &session).await {
+                return Err(OpenEnd::Retry(session.id()));
+            }
+            return Err(OpenEnd::Reply(session_end_msg(&session).await));
+        }
     };
     match answer {
         Ok(StreamMsg::StreamAck { ok: true, .. }) => {}
         Ok(StreamMsg::StreamAck { code, .. }) => {
             let code = code.unwrap_or_else(|| ERR_NO_GRANT.to_string());
-            return Err(ServerMsg::err(exec_refusal(&code)));
+            if code == ERR_SESSION_DRAINING && first {
+                return Err(OpenEnd::Retry(session.id()));
+            }
+            return Err(OpenEnd::Reply(ServerMsg::err(exec_refusal(&code))));
         }
-        Err(_) => return Err(exec_session_lost()),
+        Err(_) => return Err(OpenEnd::Reply(exec_session_lost())),
     }
-    Ok((handle, peer))
+    Ok(handle)
+}
+
+/// The bound of the wait for the winner of a tie-break.
+///
+/// The peer can close a losing Session before this end admits the
+/// winner. The winner then becomes active here within this bound.
+const TIE_BREAK_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(3);
+
+/// Return whether a failed Session lost the tie-break to the other dialer.
+///
+/// The call reads the local Session state, not the text of an error.
+/// This end dialed the failed Session and has the larger Device ID, so
+/// each Session that the peer dialed wins over it. The winner can be
+/// active already: the failed Session then drained here. The peer can
+/// also close the failed Session before this end admits the winner. The
+/// call therefore waits up to [`TIE_BREAK_WAIT`] for an active Session
+/// that the peer dialed.
+async fn lost_to_the_other_dialer(
+    daemon: &Arc<Daemon>,
+    peer: &lptr_identity::DeviceId,
+    session: &crate::session_lifecycle::SessionRequest,
+) -> bool {
+    let local = daemon.identity().device_id();
+    if !session.dialed_here() || lptr_secure::session::tiebreak_keep_initiator(local, peer) {
+        return false;
+    }
+    let deadline = tokio::time::Instant::now() + TIE_BREAK_WAIT;
+    loop {
+        let won = daemon.sessions().lock().is_ok_and(|table| {
+            table
+                .get(peer)
+                .is_some_and(|active| active.id() != session.id() && !active.is_initiator())
+        });
+        if won {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait for an active Session of a peer other than `failed`.
+///
+/// The peer refused an open on `failed` because it drains there. This
+/// end admits the winner soon after. The answer is nothing when no
+/// other Session became active within [`DRAIN_RETRY_WAIT`].
+async fn other_active_session(
+    daemon: &Arc<Daemon>,
+    peer: &lptr_identity::DeviceId,
+    failed: lptr_secure::session::SessionId,
+) -> Option<crate::session_lifecycle::SessionRequest> {
+    let deadline = tokio::time::Instant::now() + DRAIN_RETRY_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(session)) = daemon.session_request(peer)
+            && session.id() != failed
+        {
+            return Some(session);
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
