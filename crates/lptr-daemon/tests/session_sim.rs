@@ -6740,6 +6740,71 @@ async fn drain_ends_within(daemon: &Daemon, peer: &DeviceId, bound: Duration) ->
     false
 }
 
+/// Run the `paths` command of one Service for one peer.
+///
+/// The Local row needs a discovery entry of the peer. The call seeds one
+/// with the loopback address first. The peer has a Session, so the
+/// command dials nothing.
+async fn paths_of(daemon: &Arc<Daemon>, peer: &DeviceId) -> Vec<lptr_ipc::PathInfo> {
+    daemon
+        .discovery_cache()
+        .lock()
+        .unwrap()
+        .insert(lptr_transport::DiscoveredPoint {
+            device_id: peer.clone(),
+            addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port: 9,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    let dir = tempfile::TempDir::new().unwrap();
+    let socket = dir.path().join("paths.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    // SAFETY: `getuid` reads the real user of this process. It takes no
+    // argument and touches no memory.
+    let uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(daemon), uid);
+    let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    server.handle_connection(accepted).await;
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer.full(),
+        network: None,
+    })
+    .unwrap();
+    lptr_ipc::write_msg(
+        &mut client,
+        &lptr_ipc::ClientMsg::Request {
+            v: lptr_ipc::PROTOCOL_VERSION,
+            cmd: lptr_ipc::CMD_PATHS.to_string(),
+            params,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(DRAIN_STEP, lptr_ipc::read_msg(&mut client))
+        .await
+        .expect("the paths command must answer in time")
+        .expect("the answer must decode");
+    match reply {
+        lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => {
+            lptr_ipc::decode_body::<lptr_ipc::PathsResult>(&body)
+                .expect("the paths must decode")
+                .paths
+        }
+        other => panic!("the paths command must succeed: {other:?}"),
+    }
+}
+
+/// The `active` and `draining` flags of every path row.
+fn path_flags(paths: &[lptr_ipc::PathInfo]) -> Vec<(bool, bool)> {
+    paths.iter().map(|row| (row.active, row.draining)).collect()
+}
+
 /// The drain of a simultaneous dial with streams on both Sessions.
 struct DrainRace {
     services: DrainServices,
@@ -6960,6 +7025,19 @@ async fn both_ends_name_the_same_winner() {
         Some(1)
     );
     assert!(echo_round(&mut race.loser_streams[0], 1).await);
+    // The path list of each end: the winner row is active, and the
+    // loser row drains.
+    for (daemon, peer) in [
+        (&race.services.winner, &loser),
+        (&race.services.loser, &winner),
+    ] {
+        let paths = paths_of(daemon, peer).await;
+        assert_eq!(
+            path_flags(&paths),
+            vec![(true, false), (false, true)],
+            "one active row and one draining row: {paths:?}"
+        );
+    }
 }
 
 /// A loser with streams closes after its last stream, on both ends.

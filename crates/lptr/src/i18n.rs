@@ -532,6 +532,10 @@ impl Catalog {
     pub fn header_active(&self) -> String {
         self.get("header-active")
     }
+    /// The ACTIVE cell of a path whose Session drains.
+    pub fn path_draining(&self) -> String {
+        self.get("path-draining")
+    }
     /// Message when `point paths` finds no paths.
     pub fn msg_no_paths(&self) -> String {
         self.get("msg-no-paths")
