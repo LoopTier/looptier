@@ -75,6 +75,22 @@ pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// That is 140 seconds. The remainder is the margin.
 pub const TERMINAL_FIRST_READ_TIMEOUT_SECS: u64 = 150;
 
+/// Read deadline for the first reply of a files command, in seconds.
+///
+/// A files command opens its stream as a terminal command does. Its
+/// first reply also waits for the first message of the Target. The
+/// bounds of that phase are these:
+///
+/// - The settle of the Session: 120 seconds
+///   (`TERMINAL_SETTLE_DEADLINE` in `lptr-daemon`).
+/// - The reply of the Session to the stream open: 10 seconds
+///   (`EXEC_ACK_BOUND`).
+/// - The answer of the gate of the Target: 10 seconds, the same bound.
+/// - The first message of the Target: 10 seconds, the same bound.
+///
+/// That is 150 seconds. The remainder is the margin.
+pub const FILES_FIRST_READ_TIMEOUT_SECS: u64 = 180;
+
 /// Read deadline for one later message of the link stream, in
 /// seconds.
 ///
@@ -218,8 +234,9 @@ pub async fn call_simple(data_dir: &Path, cmd: &str) -> Result<Option<Vec<u8>>, 
 
 /// The deadline for the first reply of a command, in seconds.
 ///
-/// A terminal command and a files command get
-/// [`TERMINAL_FIRST_READ_TIMEOUT_SECS`]. Every other command gets
+/// A terminal command gets [`TERMINAL_FIRST_READ_TIMEOUT_SECS`]. A
+/// files command gets [`FILES_FIRST_READ_TIMEOUT_SECS`]. Every other
+/// command gets
 /// [`CLIENT_REPLY_TIMEOUT_SECS`]. `terminal result`
 /// gets no deadline, because a result read waits for the end of a
 /// remote command. It reads its stream through [`call_stream_unbounded`].
@@ -228,10 +245,8 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         CMD_TERMINAL_RESULT => None,
         CMD_TERMINAL_EXEC | CMD_TERMINAL_NEW | CMD_TERMINAL_ATTACH | CMD_TERMINAL_LIST
         | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
-        // A files command opens its stream the way a terminal command
-        // does, so the same open bounds apply.
-        CMD_FILE_LS | CMD_FILE_STAT | CMD_FILE_CAT | CMD_FILE_GET => {
-            Some(TERMINAL_FIRST_READ_TIMEOUT_SECS)
+        CMD_FILE_LS | CMD_FILE_STAT | CMD_FILE_CAT | CMD_FILE_GET | CMD_FILE_PUT => {
+            Some(FILES_FIRST_READ_TIMEOUT_SECS)
         }
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
@@ -1031,6 +1046,28 @@ mod tests {
         );
     }
 
+    /// The first-reply deadline of a files command stays above the open
+    /// phase and the first message of the Target.
+    ///
+    /// Falsification: set `FILES_FIRST_READ_TIMEOUT_SECS` to 150. The
+    /// sum of the four bounds then reaches the deadline, and the test
+    /// goes RED.
+    #[test]
+    fn files_first_read_deadline_covers_the_open_phase() {
+        let settle = lptr_daemon::TERMINAL_SETTLE_DEADLINE.as_secs();
+        let stream_open = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let gate_answer = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let first_message = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let open = settle + stream_open + gate_answer + first_message;
+        assert_eq!(open, 150, "120 + 10 + 10 + 10");
+        assert!(
+            FILES_FIRST_READ_TIMEOUT_SECS > open,
+            "the first-reply deadline of a files command \
+             ({FILES_FIRST_READ_TIMEOUT_SECS} s) must stay above the open phase \
+             and the first message of the Target ({open} s)"
+        );
+    }
+
     /// Every terminal command reads its first reply under the terminal
     /// deadline. Another command keeps the deadline of a simple call.
     ///
@@ -1104,10 +1141,11 @@ mod tests {
     #[test]
     fn every_files_command_has_its_listed_deadline() {
         let listed = [
-            (CMD_FILE_LS, Some(150)),
-            (CMD_FILE_STAT, Some(150)),
-            (CMD_FILE_CAT, Some(150)),
-            (CMD_FILE_GET, Some(150)),
+            (CMD_FILE_LS, Some(180)),
+            (CMD_FILE_STAT, Some(180)),
+            (CMD_FILE_CAT, Some(180)),
+            (CMD_FILE_GET, Some(180)),
+            (CMD_FILE_PUT, Some(180)),
         ];
         let mut surface: Vec<&str> = REQUEST_KINDS
             .iter()

@@ -466,6 +466,15 @@ pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
 /// The `errno` argument holds the error number.
 pub const ERR_IO_ERROR: &str = "io_error";
 
+/// Error code of the files capability: the Target sent nothing inside
+/// the bound of one wait.
+///
+/// The Service ends the command and closes its stream. The Session
+/// stays.
+pub const ERR_TARGET_SILENT: &str = "target_silent";
+/// The message key of [`ERR_TARGET_SILENT`].
+pub const KEY_TARGET_SILENT: &str = "error-file-target-silent";
+
 /// The argument of a files error that names the path.
 pub const FILE_ARG_PATH: &str = "path";
 /// The argument of an `io_error` that holds the error number.
@@ -488,6 +497,7 @@ pub fn file_error_key(code: &str) -> Option<&'static str> {
         ERR_NAME_INVALID => "error-file-name-invalid",
         ERR_HASH_MISMATCH => "error-file-hash-mismatch",
         ERR_IO_ERROR => "error-file-io",
+        ERR_TARGET_SILENT => KEY_TARGET_SILENT,
         _ => return None,
     })
 }
@@ -594,6 +604,12 @@ pub const CMD_FILE_CAT: &str = "file_cat";
 /// The reply is the reply of [`CMD_FILE_CAT`]. The command line writes
 /// the local file.
 pub const CMD_FILE_GET: &str = "file_get";
+/// Command name: write one local file, or stdin, to a file of a Point.
+///
+/// The reply streams one [`FilePutUpdate`]. The client then sends the
+/// bytes as [`FilePutInput`] messages. The final carries
+/// [`FilePutResult`].
+pub const CMD_FILE_PUT: &str = "file_put";
 
 /// Every request kind of the IPC surface.
 ///
@@ -639,6 +655,7 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_FILE_STAT,
     CMD_FILE_CAT,
     CMD_FILE_GET,
+    CMD_FILE_PUT,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1611,6 +1628,83 @@ pub struct FileReadResult {
     /// The number of bytes that the Target sent.
     pub size: u64,
     /// The SHA-256 of the bytes that the Target read.
+    #[serde(with = "serde_bytes")]
+    pub sha256: Vec<u8>,
+}
+
+/// The largest data of one [`FilePutInput`] chunk, in bytes.
+///
+/// One input message holds the data and its frame. The bound leaves
+/// room for that frame inside [`MAX_MESSAGE_SIZE`].
+pub const MAX_PUT_INPUT_DATA: usize = MAX_MESSAGE_SIZE as usize - 1024;
+
+/// Parameters for the `file_put` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilePutParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path on the Point, as the person wrote it.
+    ///
+    /// An existing folder takes the file under `name`.
+    pub path: String,
+    /// The base name of the source, for a folder destination.
+    pub name: String,
+    /// Whether an existing file on the Point is replaced.
+    pub overwrite: bool,
+    /// The size of the source, when the client knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// The Unix mode bits of the source.
+    pub mode: u32,
+    /// The modification time of the source: RFC 3339, UTC.
+    pub mtime: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// One update of the `file_put` reply stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FilePutUpdate {
+    /// The Target holds its temporary file and waits for the bytes.
+    Ready {},
+}
+
+/// One input of the `file_put` client.
+///
+/// The client sends the chunks after the ready update, then one end.
+/// The Service sends each chunk on inside the credit of the stream. A
+/// client that writes faster than the Target takes the bytes waits on
+/// its socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FilePutInput {
+    /// One part of the bytes, at most [`MAX_PUT_INPUT_DATA`].
+    Chunk {
+        /// The bytes.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// The end of the bytes, with their SHA-256.
+    End {
+        /// The SHA-256 of every byte that the client sent.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+}
+
+/// The final result of the `file_put` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePutResult {
+    /// The absolute path of the file on the Point.
+    #[serde(with = "serde_bytes")]
+    pub path: Vec<u8>,
+    /// The number of bytes that the Target wrote.
+    pub size: u64,
+    /// The SHA-256 of the bytes that the Target wrote.
     #[serde(with = "serde_bytes")]
     pub sha256: Vec<u8>,
 }
