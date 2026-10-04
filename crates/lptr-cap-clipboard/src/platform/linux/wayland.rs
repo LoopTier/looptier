@@ -442,9 +442,9 @@ impl Client {
 
     /// Read the selection of the seat.
     ///
-    /// While the client owns the selection it answers from its item.
+    /// While the client owns the selection it answers from its item. The
+    /// caller runs an event pass first and counts its changes.
     pub fn read(&mut self) -> Result<Snapshot, PlatformError> {
-        self.pump();
         if let Some((_, owned)) = &self.owned {
             return Ok(owned.snapshot());
         }
