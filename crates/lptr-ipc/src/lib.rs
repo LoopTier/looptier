@@ -584,6 +584,16 @@ pub const CMD_PROCESS_STOP: &str = "process_stop";
 pub const CMD_FILE_LS: &str = "file_ls";
 /// Command name: describe one path of a Point.
 pub const CMD_FILE_STAT: &str = "file_stat";
+/// Command name: read one file of a Point to the standard output.
+///
+/// The reply streams the updates of [`FileReadUpdate`], then a final
+/// with [`FileReadResult`].
+pub const CMD_FILE_CAT: &str = "file_cat";
+/// Command name: read one file of a Point into a local file.
+///
+/// The reply is the reply of [`CMD_FILE_CAT`]. The command line writes
+/// the local file.
+pub const CMD_FILE_GET: &str = "file_get";
 
 /// Every request kind of the IPC surface.
 ///
@@ -627,6 +637,8 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_PROCESS_STOP,
     CMD_FILE_LS,
     CMD_FILE_STAT,
+    CMD_FILE_CAT,
+    CMD_FILE_GET,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1551,6 +1563,56 @@ pub struct FileStatParams {
     /// A missing value lets the Service pick the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+}
+
+/// Parameters for the `file_cat` and `file_get` commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileReadParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path of the file on the Point, as the person wrote it.
+    pub path: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// One update of the `file_cat` and `file_get` reply streams.
+///
+/// The Service sends one `begin`, then one `chunk` per chunk of the
+/// Target. The credit of a chunk returns to the Target after the update
+/// reaches the client, so a slow client holds the Target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileReadUpdate {
+    /// The file as the Target opened it.
+    Begin {
+        /// The size at the open, in bytes. The final gives the size of
+        /// the bytes sent.
+        size: u64,
+        /// The modification time: RFC 3339, UTC, nanoseconds when known.
+        mtime: String,
+        /// The Unix mode bits.
+        mode: u32,
+    },
+    /// One chunk of the bytes of the file.
+    Chunk {
+        /// The bytes.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+}
+
+/// The final result of the `file_cat` and `file_get` commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadResult {
+    /// The number of bytes that the Target sent.
+    pub size: u64,
+    /// The SHA-256 of the bytes that the Target read.
+    #[serde(with = "serde_bytes")]
+    pub sha256: Vec<u8>,
 }
 
 /// One entry of a folder of a Point.

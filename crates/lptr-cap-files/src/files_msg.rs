@@ -33,6 +33,14 @@ pub const MAX_NAME_BYTES: usize = 1_024;
 /// The largest time text, error code, or other label, in bytes.
 pub const MAX_LABEL_BYTES: usize = 64;
 
+/// The largest data of one chunk, in bytes.
+///
+/// One body of [`MAX_BODY_BYTES`] holds the chunk and the map around it.
+pub const MAX_CHUNK_BYTES: usize = 65_000;
+
+/// The length of a SHA-256 hash, in bytes.
+pub const SHA256_BYTES: usize = 32;
+
 /// The CBOR recursion limit of one message.
 ///
 /// The deepest message holds a map in a list in a map. The limit leaves
@@ -195,6 +203,36 @@ pub enum FilesMsg {
         /// The path, as the person wrote it.
         path: String,
     },
+    /// The request to read one file.
+    Read {
+        /// The path of the file, as the person wrote it.
+        path: String,
+    },
+    /// The first answer to a read: the file as the Target opened it.
+    ///
+    /// The receiver trusts the end of the stream, not this size.
+    ReadBegin {
+        /// The size of the file at the open, in bytes.
+        size: u64,
+        /// The modification time: RFC 3339, UTC, nanoseconds when known.
+        mtime: String,
+        /// The Unix mode bits.
+        mode: u32,
+    },
+    /// One part of the bytes of a file.
+    Chunk {
+        /// The bytes, at most [`MAX_CHUNK_BYTES`].
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// The end of a read.
+    ReadEnd {
+        /// The number of bytes that the Target sent.
+        size: u64,
+        /// The SHA-256 of the bytes that the Target read.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
     /// The first part of a listing.
     DirEntries {
         /// The absolute path of the folder on the Target.
@@ -248,14 +286,25 @@ pub enum FilesMsg {
 impl FilesMsg {
     /// Whether the message is a request of the Controller.
     pub fn is_request(&self) -> bool {
-        matches!(self, FilesMsg::DirList { .. } | FilesMsg::Stat { .. })
+        matches!(
+            self,
+            FilesMsg::DirList { .. } | FilesMsg::Stat { .. } | FilesMsg::Read { .. }
+        )
     }
 
     /// Check every bound of the message.
     fn check(&self) -> Result<(), FilesMsgError> {
         match self {
-            FilesMsg::DirList { path, .. } | FilesMsg::Stat { path } => {
+            FilesMsg::DirList { path, .. } | FilesMsg::Stat { path } | FilesMsg::Read { path } => {
                 bound("path", path.len(), MAX_PATH_BYTES)
+            }
+            FilesMsg::ReadBegin { mtime, .. } => bound("mtime", mtime.len(), MAX_LABEL_BYTES),
+            FilesMsg::Chunk { data } => bound("data", data.len(), MAX_CHUNK_BYTES),
+            FilesMsg::ReadEnd { sha256, .. } => {
+                if sha256.len() != SHA256_BYTES {
+                    return Err(FilesMsgError::HashLength { len: sha256.len() });
+                }
+                Ok(())
             }
             FilesMsg::DirEntries { path, entries, .. } => {
                 bound("path", path.len(), MAX_PATH_BYTES)?;
@@ -304,6 +353,12 @@ pub enum FilesMsgError {
         len: usize,
         /// The bound of the field.
         max: usize,
+    },
+    /// A hash has another length than [`SHA256_BYTES`].
+    #[error("the hash holds {len} bytes, a SHA-256 holds {SHA256_BYTES}")]
+    HashLength {
+        /// The length of the hash.
+        len: usize,
     },
     /// The body is no message of this protocol.
     #[error("the body does not decode: {detail}")]
@@ -444,6 +499,21 @@ mod tests {
                 path: Some(WireBytes::from("/x")),
                 errno: Some(5),
             },
+            FilesMsg::Read {
+                path: "~/big.bin".to_string(),
+            },
+            FilesMsg::ReadBegin {
+                size: 1 << 40,
+                mtime: "2026-10-03T10:00:00Z".to_string(),
+                mode: 0o644,
+            },
+            FilesMsg::Chunk {
+                data: vec![0xff; MAX_CHUNK_BYTES],
+            },
+            FilesMsg::ReadEnd {
+                size: 5,
+                sha256: vec![7; SHA256_BYTES],
+            },
         ];
         for message in messages {
             let body = encode(&message).expect("the message encodes");
@@ -501,6 +571,24 @@ mod tests {
             encode(&long_path),
             Err(FilesMsgError::FieldTooLong { field: "path", .. })
         ));
+
+        let long_chunk = FilesMsg::Chunk {
+            data: vec![0; MAX_CHUNK_BYTES + 1],
+        };
+        assert!(matches!(
+            encode(&long_chunk),
+            Err(FilesMsgError::FieldTooLong { field: "data", .. })
+        ));
+        let short_hash = FilesMsg::ReadEnd {
+            size: 0,
+            sha256: vec![0; SHA256_BYTES - 1],
+        };
+        assert_eq!(
+            encode(&short_hash),
+            Err(FilesMsgError::HashLength {
+                len: SHA256_BYTES - 1
+            })
+        );
 
         let too_long = vec![0u8; MAX_BODY_BYTES + 1];
         assert_eq!(

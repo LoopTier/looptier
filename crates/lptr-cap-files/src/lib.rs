@@ -3,9 +3,10 @@
 //! A Controller works with the files of a Target over one `files` stream
 //! per command. [`files_msg`] holds the messages of that stream. [`fs`]
 //! holds the file system work: the path rule, the entry reader, and the
-//! error mapping. [`FilesService`] serves one admitted stream: it reads
-//! the one request, runs the file work on the blocking pool, and sends
-//! the answer while the stream has credit.
+//! error mapping. The `transfer` module reads one file in chunks with
+//! its hash. [`FilesService`] serves one admitted stream: it reads the
+//! one request, runs the file work on the blocking pool, and sends the
+//! answer while the stream has credit.
 //!
 //! The Service holds the stream gate and the provider registry. It gives
 //! each admitted stream to [`FilesService::serve`] through the
@@ -13,6 +14,7 @@
 
 pub mod files_msg;
 pub mod fs;
+mod transfer;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -73,6 +75,10 @@ pub struct FilesService {
     home: Mutex<Option<PathBuf>>,
     /// The number of `dir_entries_more` messages that the service sent.
     more_parts: AtomicU64,
+    /// The number of reads that ended because the stream went first.
+    reads_cancelled: AtomicU64,
+    /// The test hooks of a read.
+    read_hooks: Arc<transfer::ReadHooks>,
 }
 
 impl FilesService {
@@ -105,6 +111,49 @@ impl FilesService {
     /// a caller see the split rule at work.
     pub fn more_parts_sent(&self) -> u64 {
         self.more_parts.load(Ordering::Relaxed)
+    }
+
+    /// The number of reads that ended because the stream went first.
+    ///
+    /// A Controller that cancels a read closes its stream. The count
+    /// lets a caller see that this end stopped the read.
+    pub fn reads_cancelled(&self) -> u64 {
+        self.reads_cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Flip the first byte of one chunk of every later read.
+    ///
+    /// `index` counts the chunks of a read from one. The hash of the
+    /// read covers the bytes before the flip, so the receiver finds a
+    /// mismatch.
+    #[cfg(feature = "test-hooks")]
+    pub fn corrupt_chunk(&self, index: u64) {
+        self.read_hooks
+            .corrupt_chunk
+            .store(index, Ordering::Relaxed);
+    }
+
+    /// Hold the next read once it has read `offset` bytes.
+    ///
+    /// The reader waits until [`FilesService::release_read`] or until
+    /// its stream is gone. One read holds, once.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_read_at(&self, offset: u64) {
+        self.read_hooks.held.store(false, Ordering::Release);
+        self.read_hooks.released.store(false, Ordering::Release);
+        self.read_hooks.hold_at.store(offset, Ordering::Relaxed);
+    }
+
+    /// Whether a read holds at the offset of [`FilesService::hold_read_at`].
+    #[cfg(feature = "test-hooks")]
+    pub fn read_held(&self) -> bool {
+        self.read_hooks.held.load(Ordering::Acquire)
+    }
+
+    /// Let the held read go on.
+    #[cfg(feature = "test-hooks")]
+    pub fn release_read(&self) {
+        self.read_hooks.released.store(true, Ordering::Release);
     }
 
     /// Serve one admitted stream in a task of its own.
@@ -147,6 +196,15 @@ impl FilesService {
             FilesMsg::Stat { path } => {
                 let path = fs::resolve(&home, &path);
                 answer_stat(&mut stream, path).await;
+            }
+            FilesMsg::Read { path } => {
+                let path = fs::resolve(&home, &path);
+                let hooks = Arc::clone(&self.read_hooks);
+                if transfer::answer_read(&mut stream, path, hooks).await
+                    == transfer::ReadEnd::Cancelled
+                {
+                    self.reads_cancelled.fetch_add(1, Ordering::Relaxed);
+                }
             }
             _ => {
                 stream.report_violation().await;
@@ -211,7 +269,10 @@ async fn answer_stat<S: FilesStream>(stream: &mut S, path: PathBuf) {
 }
 
 /// Send the error message of one failed request.
-async fn send_error<S: FilesStream>(stream: &mut S, error: &FileError) -> Result<(), StreamGone> {
+pub(crate) async fn send_error<S: FilesStream>(
+    stream: &mut S,
+    error: &FileError,
+) -> Result<(), StreamGone> {
     let body = files_msg::encode(&error_msg(error)).map_err(|_| StreamGone)?;
     stream.send(body).await
 }
@@ -342,7 +403,12 @@ mod tests {
         }
 
         async fn recv(&mut self) -> Option<Vec<u8>> {
-            (!self.inbound.is_empty()).then(|| self.inbound.remove(0))
+            if self.inbound.is_empty() {
+                // The peer of a test sends nothing more and keeps the
+                // stream open.
+                return std::future::pending().await;
+            }
+            Some(self.inbound.remove(0))
         }
 
         async fn close(&mut self) {}
@@ -415,6 +481,70 @@ mod tests {
         assert!(!last_more);
         assert_eq!(names.len(), count);
         assert_eq!(service.more_parts_sent(), (answers.len() - 1) as u64);
+    }
+
+    /// A read sends the head, the chunks in order, and the end with the
+    /// size and the SHA-256 of every byte. A folder, a missing path, and
+    /// an empty file each get their answer.
+    ///
+    /// Falsification: hash each chunk before its last byte in
+    /// `read_file`. The hash of the end then differs, and the test goes
+    /// RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_sends_the_chunks_and_the_hash() {
+        use sha2::Digest;
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let content: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+        std::fs::write(dir.path().join("a.bin"), &content).expect("write");
+        std::fs::write(dir.path().join("empty"), b"").expect("write");
+        std::fs::create_dir(dir.path().join("docs")).expect("mkdir");
+        let service = Arc::new(FilesService::new());
+        service.set_home(dir.path().to_path_buf());
+
+        let read = |path: &str| FilesMsg::Read {
+            path: path.to_string(),
+        };
+        let answers = exchange(&service, &read("a.bin")).await;
+        let mut received = Vec::new();
+        match answers.as_slice() {
+            [
+                FilesMsg::ReadBegin { size, .. },
+                chunks @ ..,
+                FilesMsg::ReadEnd { size: end, sha256 },
+            ] => {
+                assert_eq!(*size, 200_000);
+                for chunk in chunks {
+                    let FilesMsg::Chunk { data } = chunk else {
+                        panic!("a chunk between the head and the end: {chunk:?}");
+                    };
+                    assert!(data.len() <= files_msg::MAX_CHUNK_BYTES);
+                    received.extend_from_slice(data);
+                }
+                assert_eq!(chunks.len(), 4, "200 000 bytes take four chunks");
+                assert_eq!(*end, 200_000);
+                assert_eq!(sha256.as_slice(), sha2::Sha256::digest(&content).as_slice());
+            }
+            other => panic!("head, chunks, and end: {other:?}"),
+        }
+        assert_eq!(received, content);
+
+        let empty = exchange(&service, &read("empty")).await;
+        match empty.as_slice() {
+            [
+                FilesMsg::ReadBegin { size: 0, .. },
+                FilesMsg::ReadEnd { size: 0, sha256 },
+            ] => assert_eq!(sha256.as_slice(), sha2::Sha256::digest(b"").as_slice()),
+            other => panic!("an empty read: {other:?}"),
+        }
+        for (path, code) in [
+            ("docs", lptr_ipc::ERR_NOT_A_FILE),
+            ("nothing", lptr_ipc::ERR_NOT_FOUND),
+        ] {
+            match exchange(&service, &read(path)).await.as_slice() {
+                [FilesMsg::Error { code: got, .. }] => assert_eq!(got, code, "{path}"),
+                other => panic!("one error for {path}: {other:?}"),
+            }
+        }
     }
 
     /// A stat names the absolute path and the child count. A missing
