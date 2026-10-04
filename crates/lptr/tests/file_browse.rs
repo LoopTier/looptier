@@ -385,6 +385,56 @@ async fn long_listing_splits() {
     );
 }
 
+/// The real `file ls` of 20 000 entries goes into the real `head -c 1`.
+/// The table passes the pipe buffer, so `head` closes the pipe during
+/// the output. `lptr` ends with exactly exit 0 and no text on stderr.
+///
+/// Falsification: print the table with `print!` in `run_ls`. The write
+/// to the closed pipe then panics with exit 101, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ls_closed_pipe() {
+    use std::io::Read;
+    let browse = Browse::start().await;
+    let many = browse.home().join("many");
+    std::fs::create_dir(&many).expect("mkdir");
+    for index in 0..20_000 {
+        let name = format!("{index:05}-{}", "n".repeat(120));
+        std::fs::File::create(many.join(name)).expect("the file must exist");
+    }
+    let mut command = Fixture::command(browse.fixture.controllers[0].dir(), "C");
+    let mut lptr = command
+        .env_remove("LPTR_POINT")
+        .args(["file", "ls", &browse.remote("many")])
+        .spawn()
+        .expect("the lptr binary must start");
+    let stdout = lptr.stdout.take().expect("stdout is piped");
+    let mut stderr = lptr.stderr.take().expect("stderr is piped");
+    let mut guard = Guard::new(lptr);
+    let head = std::process::Command::new("head")
+        .args(["-c", "1"])
+        .stdin(std::process::Stdio::from(stdout))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("head must start");
+    let printed = tokio::task::spawn_blocking(move || head.wait_with_output())
+        .await
+        .expect("the reader must not panic")
+        .expect("head must end");
+    assert_eq!(printed.stdout.len(), 1, "head prints one byte");
+    let start = Instant::now();
+    let code = loop {
+        if let Some(code) = guard.try_code() {
+            break code;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "lptr ends");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let mut text = String::new();
+    stderr.read_to_string(&mut text).expect("stderr must read");
+    assert_eq!(code, 0, "a closed pipe ends with exit 0: {text}");
+    assert!(text.is_empty(), "no text on stderr: {text}");
+}
+
 /// `file stat` of a file shows the kind, the size, the mode, the time,
 /// and the absolute path. A folder of 7 children adds the count. The
 /// JSON holds the same fields with an RFC 3339 UTC time.

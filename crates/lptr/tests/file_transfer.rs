@@ -1,11 +1,13 @@
-//! Command-line tests of `lptr file cat` and `lptr file get`.
+//! Command-line tests of `lptr file cat`, `lptr file get`, and `lptr
+//! file put`.
 //!
 //! One Target and one Controller run inside the test process, over the
 //! loopback address. The Target serves the files of a fixture home in a
 //! temporary folder on the local disk. A command of the Controller runs
 //! in a local folder of its own, so a test sees every name it writes.
-//! The test hooks of the Target corrupt one chunk and hold a read at an
-//! offset. No case advertises or browses on the local network.
+//! The test hooks of the Target corrupt one chunk, hold a read or a
+//! write at an offset, and fail a write with a full disk. No case
+//! advertises or browses on the local network.
 
 mod common;
 
@@ -470,6 +472,11 @@ async fn get_cancel_cleans_up() {
         files.reads_cancelled() >= 1
     })
     .await;
+    assert_eq!(
+        transfer.files().reads_cancelled(),
+        1,
+        "the cancelled-reads counter rises by one"
+    );
     transfer.files().release_read();
 }
 
@@ -538,12 +545,12 @@ async fn source_grows_during_read() {
     assert_eq!(document["sha256"], sha_of(&source));
 }
 
-/// `file cat` of a 200 MiB file goes to a reader that takes 10 bytes
-/// and closes. The reader gets 10 bytes. `lptr` ends with no panic text
-/// and the status 0 or 141. The Target sees the stream close.
+/// `file cat` of a 200 MiB file goes into the real `head -c 10`. `head`
+/// prints 10 bytes. `lptr` ends with no panic text and exactly exit 0.
+/// The cancelled-reads counter of the Target rises by one.
 ///
-/// Falsification: let `run_cat` report a failed write of stdout as an
-/// error. The command then exits 1, and the test goes RED.
+/// Falsification: let `run_cat` report a closed pipe as an error. The
+/// command then exits 1, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cat_closed_pipe() {
     let transfer = Transfer::start().await;
@@ -551,21 +558,24 @@ async fn cat_closed_pipe() {
     source.set_len(200 * MIB).expect("the size must apply");
     drop(source);
 
-    let mut child = transfer
+    let mut lptr = transfer
         .command(&["cat", &transfer.remote("big.bin")])
         .spawn()
         .expect("the lptr binary must start");
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let head = tokio::task::spawn_blocking(move || {
-        let mut ten = [0u8; 10];
-        stdout.read_exact(&mut ten).map(|()| ten)
-    })
-    .await
-    .expect("the reader must not panic")
-    .expect("ten bytes arrive");
-    assert_eq!(head, [0u8; 10], "head prints 10 bytes");
-    let mut guard = Guard::new(child);
+    let stdout = lptr.stdout.take().expect("stdout is piped");
+    let mut stderr = lptr.stderr.take().expect("stderr is piped");
+    let mut guard = Guard::new(lptr);
+    let head = std::process::Command::new("head")
+        .args(["-c", "10"])
+        .stdin(std::process::Stdio::from(stdout))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("head must start");
+    let printed = tokio::task::spawn_blocking(move || head.wait_with_output())
+        .await
+        .expect("the reader must not panic")
+        .expect("head must end");
+    assert_eq!(printed.stdout, [0u8; 10], "head prints 10 bytes");
     let mut code = None;
     wait_until(STATE_BOUND, "the command ends", || {
         code = guard.try_code();
@@ -575,17 +585,85 @@ async fn cat_closed_pipe() {
     let mut text = String::new();
     stderr.read_to_string(&mut text).expect("stderr must read");
     assert!(!text.contains("panicked"), "no panic text: {text}");
-    // `try_code` gives -1 for an end by a signal. Only SIGPIPE may end it.
-    let status = code.expect("the command ended");
-    assert!(
-        status == 0 || status == 141 || status == -1,
-        "the status is 0 or 141: {status}, {text}"
-    );
+    assert_eq!(code, Some(0), "a closed pipe ends with exit 0: {text}");
     let files = Arc::clone(transfer.files());
     wait_until(CLEANUP_BOUND, "the Target closes the stream", || {
         files.reads_cancelled() >= 1
     })
     .await;
+    assert_eq!(
+        transfer.files().reads_cancelled(),
+        1,
+        "the cancelled-reads counter rises by one"
+    );
+}
+
+/// A full disk under stdout is no closed pipe. `file cat` and `file get
+/// <remote> -` into `/dev/full` exit 1 with the error of the system.
+///
+/// The test runs on Linux only, because macOS has no `/dev/full`.
+///
+/// Falsification: let `run_cat` treat every failed write as a closed
+/// pipe. Both commands then exit 0, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cat_to_a_full_disk_fails() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let transfer = Transfer::start().await;
+    std::fs::write(transfer.home().join("a.bin"), random_bytes(300_000, 1)).expect("write");
+    std::fs::write(transfer.home().join("small.txt"), b"one short line\n").expect("write");
+    for (verb, name) in [("cat", "a.bin"), ("get", "a.bin"), ("cat", "small.txt")] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("/dev/full must open");
+        let mut command = transfer.command(&[verb, &transfer.remote(name)]);
+        if verb == "get" {
+            command.arg("-");
+        }
+        let child = command
+            .stdout(std::process::Stdio::from(full))
+            .spawn()
+            .expect("the lptr binary must start");
+        let output = wait_for_output(Guard::new(child)).await;
+        assert_eq!(output.code, 1, "{verb} {name}: {}", output.stderr);
+        assert!(
+            output.stderr.contains("No space left on device"),
+            "{verb} {name}: the error of the system: {}",
+            output.stderr
+        );
+    }
+}
+
+/// A chunk that changes on the way makes `file cat` and `file get
+/// <remote> -` fail with `hash_mismatch` after the bytes went out.
+///
+/// Falsification: drop the hash compare of `check_read_end` for `file
+/// cat`. The changed bytes then end with exit 0, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cat_hash_mismatch() {
+    let transfer = Transfer::start().await;
+    std::fs::write(transfer.home().join("a.bin"), random_bytes(MIB, 3)).expect("write");
+    transfer.files().corrupt_chunk(17);
+    for arguments in [vec!["cat"], vec!["get"]] {
+        let mut arguments = arguments;
+        let remote = transfer.remote("a.bin");
+        arguments.push(&remote);
+        if arguments[0] == "get" {
+            arguments.push("-");
+        }
+        let output = transfer.file(&arguments).await;
+        assert_eq!(output.code, 1, "{arguments:?}: {}", output.stderr);
+        assert!(
+            output
+                .stderr
+                .contains("the SHA-256 of a.bin differs between the two ends"),
+            "{arguments:?}: {}",
+            output.stderr
+        );
+        assert_eq!(output.stdout.len() as u64, MIB, "the bytes went out first");
+    }
 }
 
 /// A FIFO and a socket give `special_file`. A folder gives `not_a_file`.
@@ -652,8 +730,8 @@ async fn read_refusals_and_empty() {
 /// A Target that stays silent in the middle of a read ends the command.
 ///
 /// The Service waits at most the open ack bound of 10 s for each message
-/// of the Target. The command then exits 1 with the lost connection, and
-/// no local file remains.
+/// of the Target. The command then exits 1 with the line of a silent
+/// Target, and no local file remains. The Session stays.
 ///
 /// Falsification: drop the bound of `FilesTarget::next`. The command
 /// then waits for the held Target past the bound, and the test goes RED.
@@ -661,6 +739,11 @@ async fn read_refusals_and_empty() {
 async fn a_silent_target_ends_the_read() {
     let transfer = Transfer::start().await;
     std::fs::write(transfer.home().join("a.bin"), random_bytes(MIB, 13)).expect("write");
+    // A first read opens the Session, so the test knows its ID.
+    std::fs::write(transfer.home().join("first.txt"), b"first").expect("write");
+    let output = transfer.file(&["cat", &transfer.remote("first.txt")]).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let before = session_id(&transfer).expect("a Session exists");
     transfer.files().hold_read_at(1);
 
     let started = Instant::now();
@@ -675,8 +758,8 @@ async fn a_silent_target_ends_the_read() {
     assert!(
         output
             .stderr
-            .contains("the connection to the target point ended"),
-        "the line of a lost Session: {}",
+            .contains("the target point sent nothing for 10 seconds, so the command stopped"),
+        "the line of a silent Target: {}",
         output.stderr
     );
     assert!(
@@ -684,4 +767,607 @@ async fn a_silent_target_ends_the_read() {
         "the bound of one wait ends the command: {elapsed:?}"
     );
     assert!(transfer.local_names().is_empty(), "no file remains");
+    assert_eq!(
+        session_id(&transfer),
+        Some(before),
+        "the Session stays as it was"
+    );
+}
+
+/// The ID of the Session of the Controller to the Target.
+fn session_id(transfer: &Transfer) -> Option<u64> {
+    let daemon = transfer.fixture.controllers[0].daemon();
+    let table = daemon.sessions().lock().expect("the table lock must hold");
+    table
+        .get(&transfer.fixture.target.device_id())
+        .map(|session| session.id().as_u64())
+}
+
+/// A name that appears at the final name during the transfer stays. The
+/// get then exits 1 with `exists`, and no temporary file remains.
+///
+/// Falsification: let `TempFile::commit` rename in every case. The new
+/// local file is then replaced with exit 0, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_conflict_during_the_transfer() {
+    let transfer = Transfer::start().await;
+    std::fs::write(transfer.home().join("log.bin"), random_bytes(4 * MIB, 5)).expect("write");
+    transfer.files().hold_read_at(MIB);
+    let child = transfer
+        .command(&["get", &transfer.remote("log.bin")])
+        .spawn()
+        .expect("the lptr binary must start");
+    let files = Arc::clone(transfer.files());
+    wait_until(STATE_BOUND, "the read holds", || files.read_held()).await;
+    std::fs::write(transfer.local().join("log.bin"), b"mine").expect("write");
+    transfer.files().release_read();
+    let output = wait_for_output(Guard::new(child)).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("log.bin already exists"),
+        "the error is exists and names the file: {}",
+        output.stderr
+    );
+    assert_eq!(
+        std::fs::read(transfer.local().join("log.bin")).expect("read"),
+        b"mine"
+    );
+    assert_eq!(
+        transfer.local_names(),
+        BTreeSet::from(["log.bin".to_string()]),
+        "no temporary file"
+    );
+}
+
+/// An existing local name ends the get before any byte. The Target never
+/// starts the read, and the command ends at once.
+///
+/// Falsification: skip the conflict check before the stream in
+/// `run_get`. The command then waits for the held read, and the test
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_conflict_before_any_byte() {
+    let transfer = Transfer::start().await;
+    std::fs::write(transfer.home().join("a.bin"), random_bytes(MIB, 3)).expect("write");
+    std::fs::write(transfer.local().join("a.bin"), b"mine").expect("write");
+    transfer.files().hold_read_at(1);
+    let started = Instant::now();
+    let output = transfer.file(&["get", &transfer.remote("a.bin")]).await;
+    let elapsed = started.elapsed();
+    let held = transfer.files().read_held();
+    transfer.files().release_read();
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("a.bin already exists"),
+        "{}",
+        output.stderr
+    );
+    assert!(!held, "the Target never started a read");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the failure comes at once: {elapsed:?}"
+    );
+    assert_eq!(
+        std::fs::read(transfer.local().join("a.bin")).expect("read"),
+        b"mine"
+    );
+}
+
+/// The temporary file of a get is private: a 0600 source never shows
+/// as 0664 or 0644 during the transfer. A legal name of 240 and of 255
+/// bytes arrives under its name.
+///
+/// Falsification: create the temporary file with the default mode in
+/// `create_temporary`. The partial copy is then readable by the group,
+/// and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_private_temporary_and_long_names() {
+    use std::os::unix::fs::PermissionsExt;
+    let transfer = Transfer::start().await;
+    let source = transfer.home().join("secret.key");
+    std::fs::write(&source, random_bytes(4 * MIB, 5)).expect("write");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    transfer.files().hold_read_at(MIB);
+    let child = transfer
+        .command(&["get", &transfer.remote("secret.key")])
+        .spawn()
+        .expect("the lptr binary must start");
+    let files = Arc::clone(transfer.files());
+    wait_until(STATE_BOUND, "the read holds", || files.read_held()).await;
+    let modes: Vec<u32> = transfer
+        .local_names()
+        .iter()
+        .map(|name| {
+            let meta = std::fs::metadata(transfer.local().join(name)).expect("stat");
+            meta.permissions().mode() & 0o777
+        })
+        .collect();
+    transfer.files().release_read();
+    let output = wait_for_output(Guard::new(child)).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(
+        modes,
+        [0o600],
+        "the temporary file is private during the transfer"
+    );
+    let copy = transfer.local().join("secret.key");
+    let mode = std::fs::metadata(&copy).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the source mode applies at the end");
+
+    for len in [240, 255] {
+        let name = format!("{}{}", "é".repeat(10), "n".repeat(len - 20));
+        assert_eq!(name.len(), len);
+        std::fs::write(transfer.home().join(&name), b"x").expect("write");
+        let output = transfer.file(&["get", &transfer.remote(&name)]).await;
+        assert_eq!(output.code, 0, "a name of {len} bytes: {}", output.stderr);
+        assert_eq!(
+            std::fs::read(transfer.local().join(&name)).expect("read"),
+            b"x"
+        );
+    }
+}
+
+/// `--json` with `-` as the local file is a usage error with exit 2.
+///
+/// Falsification: drop the check of `--json` with `-` in the get arm of
+/// `main`. The command then prints the bytes with exit 0, and the test
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_json_to_stdout_is_a_usage_error() {
+    let transfer = Transfer::start().await;
+    std::fs::write(transfer.home().join("a.txt"), b"bytes").expect("write");
+    let output = transfer
+        .file(&["get", &transfer.remote("a.txt"), "-", "--json"])
+        .await;
+    assert_eq!(output.code, 2, "{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .contains("--json does not work with - as the local file"),
+        "{}",
+        output.stderr
+    );
+    assert!(output.stdout.is_empty());
+}
+
+/// A modification time before 1970 passes both ways: a get keeps the
+/// time of the remote file, and a put keeps the time of the local file.
+///
+/// Falsification: convert the seconds with `u64::try_from` in
+/// `system_time`. A time before 1970 then gives nothing, and the test
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn times_before_1970_pass_both_ways() {
+    use std::os::unix::fs::MetadataExt;
+    let transfer = Transfer::start().await;
+    let old =
+        std::time::UNIX_EPOCH - Duration::from_secs(86_400 * 365) + Duration::from_millis(250);
+    let remote = transfer.home().join("old.txt");
+    std::fs::write(&remote, b"old").expect("write");
+    std::fs::File::options()
+        .write(true)
+        .open(&remote)
+        .expect("open")
+        .set_modified(old)
+        .expect("the time must apply");
+    let output = transfer.file(&["get", &transfer.remote("old.txt")]).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let meta = std::fs::metadata(transfer.local().join("old.txt")).expect("stat");
+    assert_eq!(
+        (meta.mtime(), meta.mtime_nsec()),
+        (-86_400 * 365, 250_000_000)
+    );
+
+    let local = transfer.local().join("older.txt");
+    std::fs::write(&local, b"older").expect("write");
+    std::fs::File::options()
+        .write(true)
+        .open(&local)
+        .expect("open")
+        .set_modified(old)
+        .expect("the time must apply");
+    let output = transfer
+        .file(&["put", "older.txt", &transfer.remote("older.txt")])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let meta = std::fs::metadata(transfer.home().join("older.txt")).expect("stat");
+    assert_eq!(
+        (meta.mtime(), meta.mtime_nsec()),
+        (-86_400 * 365, 250_000_000)
+    );
+}
+
+/// `file put` of a 50 MiB file into a remote folder writes only the
+/// temporary name there during the transfer. After it `in/big.bin` has
+/// the hash, the mode 0755 without the special bits, and the source
+/// time. `file stat` shows the mode and the time.
+///
+/// Falsification: let the Target write the chunks to the final name in
+/// `prepare`. The watcher then sees `big.bin` during the transfer, and
+/// the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_temp_and_rename() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let transfer = Transfer::start().await;
+    let folder = transfer.home().join("in");
+    std::fs::create_dir(&folder).expect("mkdir");
+    let source = transfer.local().join("big.bin");
+    std::fs::write(&source, random_bytes(50 * MIB, 17)).expect("write");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o4755)).expect("chmod");
+    std::fs::File::options()
+        .write(true)
+        .open(&source)
+        .expect("open")
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_767_323_045))
+        .expect("the time must apply");
+    let expected = sha_of(&source);
+
+    let watcher = Watcher::start(&folder);
+    let output = transfer
+        .file(&["put", "big.bin", &transfer.remote("in")])
+        .await;
+    let samples = watcher.finish();
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let first_final = samples
+        .iter()
+        .position(|sample| sample.contains("big.bin"))
+        .unwrap_or(samples.len());
+    let during = &samples[..first_final];
+    assert!(
+        during
+            .iter()
+            .flatten()
+            .all(|name| is_temporary_of(name, "big.bin")),
+        "only the temporary name exists during the transfer: {:?}",
+        during.iter().flatten().collect::<BTreeSet<_>>()
+    );
+    assert!(
+        during.iter().flatten().next().is_some(),
+        "the watcher saw the temporary name"
+    );
+    assert_eq!(names_in(&folder), BTreeSet::from(["big.bin".to_string()]));
+    let copy = folder.join("big.bin");
+    assert_eq!(sha_of(&copy), expected, "the SHA-256 matches");
+    let meta = std::fs::metadata(&copy).expect("stat");
+    assert_eq!(meta.mode() & 0o7777, 0o755, "the special bits never pass");
+    assert_eq!(
+        meta.mtime(),
+        1_767_323_045,
+        "the time of the source applies"
+    );
+
+    let output = transfer
+        .file(&["stat", &transfer.remote("in/big.bin"), "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON document");
+    assert_eq!(document["mode"], 0o755);
+    assert_eq!(document["mtime"], "2026-01-02T03:04:05Z");
+    assert_eq!(document["size"], 50 * MIB);
+}
+
+/// An existing remote name makes `file put` fail with `exists` before
+/// any byte: the Service log shows a write that ended with no chunk.
+/// With `--overwrite` the file is replaced.
+///
+/// Falsification: drop the `exists` check of `destination` on the
+/// Target. The first put then replaces the remote file, and the test
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_conflict() {
+    let log = common::log_sink::LogSink::install();
+    let transfer = Transfer::start().await;
+    let remote = transfer.home().join("a.txt");
+    std::fs::write(&remote, b"remote content").expect("write");
+    std::fs::write(transfer.local().join("a.txt"), b"local content").expect("write");
+
+    let output = transfer
+        .file(&["put", "a.txt", &transfer.remote("a.txt")])
+        .await;
+    assert_eq!(output.code, 1, "a conflict exits 1");
+    assert!(
+        output.stderr.contains("a.txt already exists"),
+        "the error is exists and names the file: {}",
+        output.stderr
+    );
+    assert_eq!(std::fs::read(&remote).expect("read"), b"remote content");
+    let ended = log.lines_with("files write ended");
+    assert_eq!(ended.len(), 1, "one write ended: {ended:?}");
+    assert!(
+        ended[0].contains("chunks=0") && ended[0].contains("exists"),
+        "the Service log shows no chunk: {ended:?}"
+    );
+    assert_eq!(
+        names_in(&transfer.home()),
+        BTreeSet::from(["a.txt".to_string()])
+    );
+
+    let output = transfer
+        .file(&["put", "a.txt", &transfer.remote("a.txt"), "--overwrite"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(std::fs::read(&remote).expect("read"), b"local content");
+    assert_eq!(
+        names_in(&transfer.home()),
+        BTreeSet::from(["a.txt".to_string()])
+    );
+}
+
+/// `printf 'hi\n' | file put - <point>:~/notes.txt` writes exactly the
+/// piped bytes, and `file cat` prints them. `-` with `--recursive` is a
+/// usage error with exit 2.
+///
+/// Falsification: drop the check of `-` with `--recursive` in the put
+/// arm of `main`. The second command then reads stdin as a file, and the
+/// test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_stdin() {
+    let transfer = Transfer::start().await;
+    let mut child = transfer
+        .command(&["put", "-", &transfer.remote("~/notes.txt")])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("the lptr binary must start");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(b"hi\n")
+        .expect("the bytes go in");
+    let output = wait_for_output(Guard::new(child)).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(
+        std::fs::read(transfer.home().join("notes.txt")).expect("read"),
+        b"hi\n"
+    );
+    let output = transfer.file(&["cat", &transfer.remote("notes.txt")]).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, b"hi\n");
+
+    let output = transfer
+        .file(&["put", "-", &transfer.remote("x"), "--recursive"])
+        .await;
+    assert_eq!(output.code, 2, "{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .contains("- (stdin) does not work with --recursive"),
+        "{}",
+        output.stderr
+    );
+    assert!(!transfer.home().join("x").exists());
+}
+
+/// A missing destination folder gives `not_found`, and no folder is made.
+/// A full Target disk gives `no_space` with `ENOSPC` and leaves no
+/// temporary file.
+///
+/// The full disk comes from a test hook of the Target writer. It fails
+/// the write with `ENOSPC` after 8 MiB, as a small file system does.
+///
+/// Falsification: keep the temporary file when the writer fails in
+/// `answer_write`. The temporary name then stays, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_missing_folder_and_no_space() {
+    let transfer = Transfer::start().await;
+    std::fs::write(transfer.local().join("a.txt"), b"a").expect("write");
+    let output = transfer
+        .file(&["put", "a.txt", &transfer.remote("nosuch/a.txt")])
+        .await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    let missing = transfer.home().join("nosuch");
+    assert!(
+        output.stderr.contains(&format!(
+            "{} does not exist on the target point",
+            missing.display()
+        )),
+        "{}",
+        output.stderr
+    );
+    assert!(!missing.exists(), "no implicit folder");
+
+    let small = transfer.home().join("small");
+    std::fs::create_dir(&small).expect("mkdir");
+    std::fs::write(transfer.local().join("big.bin"), random_bytes(20 * MIB, 19)).expect("write");
+    transfer.files().fail_write_at(8 * MIB);
+    let output = transfer
+        .file(&["put", "big.bin", &transfer.remote("small/big.bin")])
+        .await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("the disk is full (ENOSPC)"),
+        "{}",
+        output.stderr
+    );
+    assert!(names_in(&small).is_empty(), "no temporary file remains");
+}
+
+/// A lost Session during a put of 500 MiB ends the command with exit 1
+/// and the reason. The Target deletes its temporary file within 5 s.
+///
+/// Falsification: keep the temporary file when the stream closes in
+/// `answer_write`. The temporary name then stays, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_lost_session() {
+    let transfer = Transfer::start().await;
+    let source = std::fs::File::create(transfer.local().join("big.bin")).expect("create");
+    source.set_len(500 * MIB).expect("the size must apply");
+    drop(source);
+    transfer.files().hold_write_at(150 * MIB);
+    let child = transfer
+        .command(&["put", "big.bin", &transfer.remote("big.bin")])
+        .spawn()
+        .expect("the lptr binary must start");
+    let files = Arc::clone(transfer.files());
+    wait_until(STATE_BOUND, "the write reaches 30 %", || files.write_held()).await;
+    let home = transfer.home();
+    assert!(
+        names_in(&home)
+            .iter()
+            .all(|name| is_temporary_of(name, "big.bin")),
+        "only the temporary name exists"
+    );
+    {
+        let daemon = transfer.fixture.controllers[0].daemon();
+        let mut table = daemon.sessions().lock().expect("the table lock must hold");
+        *table = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
+    }
+    let dropped = Instant::now();
+    // The disk of the Target goes on: the writer takes its queued chunk.
+    transfer.files().release_write();
+    let output = wait_for_output(Guard::new(child)).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .contains("the connection to the target point ended"),
+        "the reason: {}",
+        output.stderr
+    );
+    wait_until(CLEANUP_BOUND, "the temporary file goes", || {
+        names_in(&home).is_empty()
+    })
+    .await;
+    assert!(dropped.elapsed() < CLEANUP_BOUND + Duration::from_secs(1));
+    assert_eq!(transfer.files().writes_cancelled(), 1);
+}
+
+/// A local file that the CLI cannot read fails before any stream: exit
+/// 1, and the Service log shows no `files` request.
+///
+/// Falsification: open the source after the request in `run_put`. The
+/// Target then logs a request, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_unreadable_local() {
+    use std::os::unix::fs::PermissionsExt;
+    let log = common::log_sink::LogSink::install();
+    let transfer = Transfer::start().await;
+    let secret = transfer.local().join("secret");
+    std::fs::write(&secret, b"secret").expect("write");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let output = transfer
+        .file(&["put", "secret", &transfer.remote("x")])
+        .await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("permission denied: secret"),
+        "{}",
+        output.stderr
+    );
+    assert!(
+        log.lines_with("files request").is_empty(),
+        "no files stream: {:?}",
+        log.lines_with("files request")
+    );
+    assert!(!transfer.home().join("x").exists());
+}
+
+/// A slow reader of a 64 MiB get: every IPC message stays at most
+/// 1 MiB, the Target never has more than 1 MiB in flight, and nothing is
+/// dropped. The hash matches, and `--json` names the path, the size,
+/// and the hash of a get and of a put.
+///
+/// The test reads the IPC stream of the Service itself, and it sleeps
+/// for each chunk as a slow local writer does.
+///
+/// Falsification: let the stream adapter of the Target send without a
+/// wait for credit. The in-flight bytes then pass 1 MiB, and the test
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_chunks_and_credit() {
+    let transfer = Transfer::start().await;
+    let source = transfer.home().join("big.bin");
+    std::fs::write(&source, random_bytes(64 * MIB, 23)).expect("write");
+    let expected = sha_of(&source);
+
+    let params = lptr_ipc::encode_body(&lptr_ipc::FileReadParams {
+        point: transfer.fixture.target_prefix(),
+        path: "big.bin".to_string(),
+        network: None,
+    })
+    .expect("the params encode");
+    let (mut reader, mut writer) =
+        lptr::client::open_connection(transfer.fixture.controllers[0].dir())
+            .await
+            .expect("the IPC socket must open");
+    lptr::client::send_request(&mut writer, lptr_ipc::CMD_FILE_GET, &params)
+        .await
+        .expect("the request goes out");
+    let mut hasher = Sha256::new();
+    let (mut messages, mut largest, mut received) = (0u64, 0usize, 0u64);
+    let result = loop {
+        let message: lptr_ipc::ServerMsg =
+            tokio::time::timeout(STATE_BOUND, lptr_ipc::read_msg(&mut reader))
+                .await
+                .expect("each message arrives inside the bound")
+                .expect("each message reads");
+        messages += 1;
+        let frame = lptr_ipc::encode_frame(&message).expect("the message encodes");
+        largest = largest.max(frame.len());
+        match message {
+            lptr_ipc::ServerMsg::Update { body } => {
+                let update: lptr_ipc::FileReadUpdate =
+                    lptr_ipc::decode_body(&body).expect("the update decodes");
+                if let lptr_ipc::FileReadUpdate::Chunk { data } = update {
+                    hasher.update(&data);
+                    received += data.len() as u64;
+                    // The slow local writer.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            lptr_ipc::ServerMsg::Final {
+                ok: true,
+                result: Some(body),
+                ..
+            } => {
+                break lptr_ipc::decode_body::<lptr_ipc::FileReadResult>(&body)
+                    .expect("the result decodes");
+            }
+            other => panic!("a message out of order: {other:?}"),
+        }
+    };
+    let chunk = lptr_cap_files::files_msg::MAX_CHUNK_BYTES as u64;
+    assert_eq!(received, 64 * MIB, "nothing is dropped");
+    assert_eq!(
+        messages,
+        64 * MIB / chunk + 1 + 2,
+        "one begin, the chunks, one final"
+    );
+    assert!(
+        largest as u64 <= MIB,
+        "every IPC message is at most 1 MiB: {largest}"
+    );
+    assert_eq!(result.size, 64 * MIB);
+    assert_eq!(hex(&hasher.finalize()), expected, "the hash matches");
+    assert_eq!(hex(&result.sha256), expected);
+    let in_flight = transfer.files().max_in_flight();
+    assert!(
+        in_flight > 0 && in_flight <= MIB,
+        "the Target never has more than 1 MiB in flight: {in_flight}"
+    );
+
+    let output = transfer
+        .file(&["get", &transfer.remote("big.bin"), "copy.bin", "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON line");
+    let copy = transfer.local().join("copy.bin");
+    assert_eq!(document["path"], copy.to_str().expect("UTF-8"));
+    assert_eq!(document["size"], 64 * MIB);
+    assert_eq!(document["sha256"], expected);
+
+    let output = transfer
+        .file(&["put", "copy.bin", &transfer.remote("back.bin"), "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON line");
+    let back = transfer.home().join("back.bin");
+    assert_eq!(document["type"], "end");
+    assert_eq!(document["path"], back.to_str().expect("UTF-8"));
+    assert_eq!(document["size"], 64 * MIB);
+    assert_eq!(document["sha256"], expected);
+    assert_eq!(sha_of(&back), expected);
 }
