@@ -260,15 +260,6 @@ pub(crate) enum PeerRemovalError {
     Trust(#[from] lptr_trust::TrustError),
 }
 
-/// Where admission puts a candidate.
-enum Place {
-    /// The candidate becomes the active Session of the peer.
-    Active,
-    /// The candidate lost with streams and drains. The value is the
-    /// request of the winner, which stays active.
-    Draining(SessionRequest),
-}
-
 /// The completion owner for one peer, including work that already left the session table.
 #[derive(Default)]
 pub(crate) struct PeerSession {
@@ -943,8 +934,9 @@ impl Daemon {
     /// Local, overlay, and outbound callers use this path before running linked application work.
     /// Readiness waits for actual old-task completion, but not for remote certificate acceptance.
     ///
-    /// An old Session that carries streams drains instead. Its task runs on, and readiness does not wait for it.
-    /// A losing candidate with streams drains next to the winner, and the call returns the request of the winner.
+    /// An old Session that carries streams drains when the other end dialed it. Its task runs on, and readiness does not wait for it.
+    /// A same-direction reconnect replaces the old Session at once, with its streams.
+    /// A losing candidate has read no frame, so it carries no stream and closes at once.
     /// A peer holds one draining Session at most. While one exists, a third candidate closes at once.
     ///
     /// The candidate takes the admission place of its Point before it
@@ -1063,7 +1055,6 @@ impl Daemon {
                 return Err(AdmissionError::TaskFailed);
             }
         }
-        let mut place = Place::Active;
         {
             let mut table = self
                 .sessions
@@ -1078,6 +1069,9 @@ impl Daemon {
                 }
                 let existing_id = existing.id();
                 let existing_streams = existing.mux().data_stream_count();
+                // A drain needs two dialers. A same-direction reconnect
+                // replaces the old Session at once, as released.
+                let other_dialer = existing.is_initiator() != session.is_initiator();
                 let live =
                     !current.retired && !current.request.is_closed() && !current.task.is_finished();
                 if live && table.draining(&peer).is_some() {
@@ -1086,13 +1080,11 @@ impl Daemon {
                     return Ok(current.request.clone());
                 }
                 if live && !table.permits_replacement(&session) {
-                    if session.mux().data_stream_count() == 0 {
-                        // The authenticated loser owns only its candidate stream.
-                        return Ok(current.request.clone());
-                    }
-                    // A loser with streams drains next to the winner.
-                    place = Place::Draining(current.request.clone());
-                } else if live && existing_streams > 0 {
+                    // The authenticated loser owns only its candidate
+                    // stream. It read no frame, so it holds no stream.
+                    return Ok(current.request.clone());
+                }
+                if live && other_dialer && existing_streams > 0 {
                     // The winner replaces a Session that carries
                     // streams. That Session drains, and its task runs on.
                     let mut channels = self
@@ -1111,15 +1103,13 @@ impl Daemon {
                     }
                     drop(channels);
                     owner.draining = owner.current.take();
+                    tracing::debug!(peer = %peer.short(), session_id = existing_id.as_u64(),
+                        "linked session drains");
                 }
             }
         }
         let retired = owner.current.as_ref().map(|old| old.request.id);
-        if let Some(current) = owner
-            .current
-            .as_mut()
-            .filter(|_| matches!(place, Place::Active))
-        {
+        if let Some(current) = owner.current.as_mut() {
             current.retired = true;
             self.invalidate_request(&current.request, SessionInvalidation::Replaced)?;
             // Borrow the stored handle. Cancellation of this admission must not detach the old task.
@@ -1162,15 +1152,8 @@ impl Daemon {
             .session_channels
             .lock()
             .map_err(|_| AdmissionError::LockPoisoned)?;
-        match &place {
-            Place::Active if table.get(&peer).is_some() => {
-                return Err(AdmissionError::UnmanagedSession);
-            }
-            // The winner stays active, and the slot must still be free.
-            Place::Draining(winner) if table.draining(&peer).is_some() => {
-                return Ok(winner.clone());
-            }
-            _ => {}
+        if table.get(&peer).is_some() {
+            return Err(AdmissionError::UnmanagedSession);
         }
         let id = session.id();
         let established = session.established_at();
@@ -1248,27 +1231,14 @@ impl Daemon {
         // The trust lock stands here. A revocation therefore finds the
         // request of every Session that it captures.
         connection.set_request(request.clone());
-        let answer = match place {
-            Place::Active => {
-                owner.current = Some(owned);
-                table.insert(session);
-                channels.insert(peer.clone(), sender);
-                tracing::debug!(peer = %peer.short(), session_id = id.as_u64(),
-                    retired_session_id = retired.map(SessionId::as_u64), "linked session ready");
-                request
-            }
-            Place::Draining(winner) => {
-                owner.draining = Some(owned);
-                // The slot was free under this lock, so the insert holds.
-                let _ = table.insert_draining(session);
-                tracing::debug!(peer = %peer.short(), session_id = id.as_u64(),
-                    "linked session drains");
-                winner
-            }
-        };
+        owner.current = Some(owned);
+        table.insert(session);
+        channels.insert(peer.clone(), sender);
+        tracing::debug!(peer = %peer.short(), session_id = id.as_u64(),
+            retired_session_id = retired.map(SessionId::as_u64), "linked session ready");
         // The start gate prevents another worker from processing a frame before the ready record.
         let _ = activate.send(());
-        Ok(answer)
+        Ok(request)
     }
 
     /// Remove one linked peer and close every connection with it.

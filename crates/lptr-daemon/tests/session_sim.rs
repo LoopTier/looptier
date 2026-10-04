@@ -7146,3 +7146,74 @@ async fn a_stale_grant_open_does_not_end_a_draining_session() {
         "the Session still drains"
     );
 }
+
+/// A same-direction reconnect replaces the old Session at once.
+///
+/// One Service dials, opens a stream, and dials again. Both Sessions
+/// have the same dialer, so no tie-break runs. The old Session closes
+/// at once with the released reason on both ends, and its stream ends.
+/// No Session drains. The case runs for each Service as the dialer.
+///
+/// Falsification: in `admit_tracked`, drain a streamed old Session for
+/// any dialer. The old Session then drains, and the slot assertion goes
+/// RED.
+#[tokio::test]
+async fn a_same_direction_reconnect_replaces_at_once() {
+    for winner_dials in [true, false] {
+        let capture = capture_across_threads();
+        let services = DrainServices::start();
+        let (dialer, listener) = if winner_dials {
+            (&services.winner, &services.loser)
+        } else {
+            (&services.loser, &services.winner)
+        };
+        let (dialer_peer, listener_peer) = (
+            listener.identity().device_id().clone(),
+            dialer.identity().device_id().clone(),
+        );
+        let old = DrainServices::link(dialer, listener).await;
+        let mut stream = open_echo(&old.dialer).await;
+        assert!(echo_round(&mut stream, 0).await, "the old stream echoes");
+        let fresh = DrainServices::link(dialer, listener).await;
+        assert_eq!(
+            slots(dialer, &dialer_peer),
+            (Some(fresh.dialer_id), None),
+            "the dialer end: the new Session active, no drain"
+        );
+        assert_eq!(
+            slots(listener, &listener_peer),
+            (Some(fresh.listener_id), None),
+            "the listener end: the new Session active, no drain"
+        );
+        wait_task(&old.dialer).await;
+        wait_task(&old.listener).await;
+        assert!(
+            !echo_round(&mut stream, 1).await,
+            "the stream of the old Session ends with it"
+        );
+        for id in [old.dialer_id, old.listener_id] {
+            let closed = capture
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| {
+                    line.contains("linked session closed")
+                        && has_session_field(line, "session_id", id)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(
+                closed.iter().any(|line| {
+                    line.contains("reason=\"session_replaced\"")
+                        || line.contains("reason=\"read_eof\"")
+                }),
+                "a released reason of Session {id}: {closed:?}"
+            );
+            assert!(
+                !closed.iter().any(|line| line.contains("reason=\"drained\"")),
+                "the old Session never drains: {closed:?}"
+            );
+        }
+        assert!(echo_round(&mut open_echo(&fresh.dialer).await, 2).await);
+    }
+}
