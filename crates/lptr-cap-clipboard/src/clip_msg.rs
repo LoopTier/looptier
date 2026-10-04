@@ -123,8 +123,8 @@ pub enum Origin {
 /// One type of an item with its size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeSize {
-    /// The type.
-    #[serde(rename = "type")]
+    /// The type, under the key `item_type` as in every other message.
+    #[serde(rename = "item_type")]
     pub kind: ItemType,
     /// The size of the data of this type, in bytes.
     pub size: u64,
@@ -425,6 +425,10 @@ mod tests {
     }
 
     /// The origin carries `kind`, and a Target origin carries no ID.
+    /// Each entry of the type list names its type under `item_type`.
+    ///
+    /// Falsification: rename the `TypeSize` key to `type`. The
+    /// `item_type` assertion goes RED.
     #[test]
     fn origin_names_its_kind() {
         let body = encode(&ClipMsg::ClipItem {
@@ -441,6 +445,7 @@ mod tests {
         let value: ciborium::Value = ciborium::de::from_reader(&body[..]).expect("cbor");
         let text = format!("{value:?}");
         assert!(text.contains("kind") && text.contains("target"), "{text}");
+        assert!(text.contains("item_type"), "{text}");
     }
 
     /// Each bound refuses its value at both ends.

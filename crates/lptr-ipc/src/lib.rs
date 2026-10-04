@@ -1850,20 +1850,28 @@ pub struct ClipboardOrigin {
 /// One type of a clipboard item with its size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardType {
-    /// `text` or `image`.
-    #[serde(rename = "type")]
+    /// `text` or `image`, under the key `item_type`.
+    #[serde(rename = "item_type")]
     pub kind: String,
     /// The size of the data of this type, in bytes.
     pub size: u64,
 }
 
-/// An update of the `clipboard_get` reply stream.
+/// An update of the `clipboard_get` and `clipboard_set` reply streams.
 ///
-/// The Service sends one `item` update, one `chunk` update per chunk of
-/// the Target, and one `end` update. No update carries localized text.
+/// The Service sends `ready` when the Target admitted the clipboard
+/// stream. A get then gets one `item` update, one `chunk` update per
+/// chunk of the Target, and one `end` update. No update carries
+/// localized text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClipboardUpdate {
+    /// The Target admitted the clipboard stream.
+    ///
+    /// The update ends the wait for the first reply. Later messages have
+    /// no first-reply deadline.
+    #[serde(rename = "ready")]
+    Ready,
     /// The header of the item.
     #[serde(rename = "item")]
     Item {

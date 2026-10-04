@@ -3,21 +3,38 @@
 //! [`MemoryPlatform`] holds the item in memory. A test puts an item on
 //! it as a program of the Target does, and reads back what a Controller
 //! wrote. The fake counts its writes and can fail every call.
+//!
+//! The fake also models the owner of a selection. After a write it owns
+//! the item. A test queues paste requests of other programs, and the
+//! actor serves them in its event passes. A put of another program ends
+//! the ownership, as a new copy does on a real display.
 
 use super::{Payload, Platform, PlatformError, Snapshot};
 use crate::clip_msg::ItemType;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// A clipboard in memory.
 #[derive(Debug, Default)]
 pub struct MemoryPlatform {
     /// The current item.
     item: Mutex<Snapshot>,
+    /// The selection generation: it rises at each put and each write.
+    generation: AtomicU64,
     /// The number of writes.
     writes: AtomicU64,
     /// The error of every call, when a test sets one.
     fail: Mutex<Option<PlatformError>>,
+    /// True while the item came from a write of the actor.
+    owned: AtomicBool,
+    /// The paste requests that wait for the owner.
+    queued: AtomicU64,
+    /// The paste requests that the owner served.
+    served: AtomicU64,
+    /// The event passes of the actor.
+    pumps: AtomicU64,
+    /// True after the actor stopped the platform.
+    stopped: AtomicBool,
 }
 
 impl MemoryPlatform {
@@ -27,10 +44,14 @@ impl MemoryPlatform {
     }
 
     /// Replace the item, as a program of the Target does.
+    ///
+    /// The generation rises also for an item with the same content.
     pub fn put(&self, item: Snapshot) {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut current) = self.item.lock() {
-            *current = item;
+            *current = Snapshot { generation, ..item };
         }
+        self.owned.store(false, Ordering::SeqCst);
     }
 
     /// The current item.
@@ -53,27 +74,70 @@ impl MemoryPlatform {
         }
     }
 
+    /// Queue one paste request of another program.
+    pub fn request_paste(&self) {
+        self.queued.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The paste requests that the owner served.
+    pub fn served(&self) -> u64 {
+        self.served.load(Ordering::SeqCst)
+    }
+
+    /// True while the item came from a write of the actor.
+    pub fn owned(&self) -> bool {
+        self.owned.load(Ordering::SeqCst)
+    }
+
+    /// The event passes of the actor.
+    pub fn pumps(&self) -> u64 {
+        self.pumps.load(Ordering::SeqCst)
+    }
+
+    /// True after the actor stopped the platform.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     /// The error that a test set, if any.
     fn failure(&self) -> Option<PlatformError> {
         self.fail.lock().ok().and_then(|fail| fail.clone())
     }
 }
 
-impl Platform for MemoryPlatform {
-    fn read(&self) -> Result<Snapshot, PlatformError> {
+impl Platform for Arc<MemoryPlatform> {
+    fn read(&mut self) -> Result<Snapshot, PlatformError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
         Ok(self.item())
     }
 
-    fn write(&self, item: &Payload, origin: &str) -> Result<(), PlatformError> {
+    fn write(&mut self, item: &Payload, origin: &str) -> Result<u64, PlatformError> {
         if let Some(error) = self.failure() {
             return Err(error);
         }
         self.put(snapshot_of(item, origin));
+        self.owned.store(true, Ordering::SeqCst);
         self.writes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        Ok(self.generation.load(Ordering::SeqCst))
+    }
+
+    fn pump(&mut self) {
+        self.pumps.fetch_add(1, Ordering::SeqCst);
+        let waiting = self.queued.swap(0, Ordering::SeqCst);
+        if self.owned() && !self.stopped() {
+            self.served.fetch_add(waiting, Ordering::SeqCst);
+        }
+    }
+
+    fn needs_pump(&self) -> bool {
+        self.owned()
+    }
+
+    fn stop(&mut self) {
+        self.owned.store(false, Ordering::SeqCst);
+        self.stopped.store(true, Ordering::SeqCst);
     }
 }
 
@@ -97,7 +161,7 @@ mod tests {
     /// A write leaves the data and the origin mark, and no other mark.
     #[test]
     fn a_write_leaves_the_origin_mark() {
-        let memory = MemoryPlatform::new();
+        let mut memory = Arc::new(MemoryPlatform::new());
         memory.put(Snapshot {
             text: Some(b"old".to_vec()),
             concealed: true,
@@ -107,11 +171,13 @@ mod tests {
             kind: ItemType::Text,
             data: b"new".to_vec(),
         };
-        memory.write(&item, "abcdefghijkl").expect("write");
+        let generation = memory.write(&item, "abcdefghijkl").expect("write");
         let read = memory.read().expect("read");
         assert_eq!(read.text.as_deref(), Some(&b"new"[..]));
         assert_eq!(read.origin.as_deref(), Some("abcdefghijkl"));
         assert!(!read.concealed && !read.transient && read.image.is_none());
         assert_eq!(memory.writes(), 1);
+        assert_eq!(read.generation, generation);
+        assert_eq!(generation, 2, "the put and the write each raise it");
     }
 }

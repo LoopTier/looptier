@@ -1778,12 +1778,14 @@ impl Daemon {
         // admits a terminal stream of a peer that holds a grant.
         let processes = Arc::new(ProcessRegistry::new());
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
-        // The clipboard capability starts its platform thread here.
+        // The clipboard capability starts its platform actor here. The
+        // trusted Point records resolve the short ID of an origin mark.
         let clipboard =
-            lptr_cap_clipboard::ClipboardService::system().map_err(|source| DaemonError::Io {
-                context: "start the clipboard thread".to_string(),
-                source,
-            })?;
+            lptr_cap_clipboard::ClipboardService::system(clipboard::resolver(&trust_store))
+                .map_err(|source| DaemonError::Io {
+                    context: "start the clipboard thread".to_string(),
+                    source,
+                })?;
         let clipboard = Arc::new(clipboard);
         let providers = Arc::new(Mutex::new(ProviderRegistry::new()));
         match providers.lock() {

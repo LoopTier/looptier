@@ -11,11 +11,12 @@ use crate::ipc_server::{
 };
 use crate::{Capability, Daemon, Provider, StreamEvent, StreamHandle};
 use lptr_cap_clipboard::clip_msg::{self, ClipMsg, ItemType, Origin, SHA256_LEN, Want};
-use lptr_cap_clipboard::{ClipStream, ClipboardService, Peer, StreamGone};
+use lptr_cap_clipboard::{ClipStream, ClipboardService, Peer, Resolver, StreamGone};
 use lptr_identity::DeviceId;
 use lptr_ipc::*;
+use lptr_trust::store::TrustStore;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 impl Provider for ClipboardService {
@@ -49,6 +50,21 @@ impl ClipStream for ClipHandle {
     }
 }
 
+/// The lookup of a full Device ID in the trusted Point records.
+///
+/// A short ID that names no record, or more than one, gives nothing.
+pub(crate) fn resolver(trust_store: &Arc<Mutex<TrustStore>>) -> Resolver {
+    let trust_store = Arc::clone(trust_store);
+    Arc::new(move |short_id: &str| {
+        let store = trust_store.lock().ok()?;
+        let mut found = store
+            .peers()
+            .filter(|record| record.device_id.short() == short_id);
+        let first = found.next()?;
+        found.next().is_none().then(|| first.device_id.full())
+    })
+}
+
 /// Serve one admitted clipboard stream of a peer in a task.
 ///
 /// The peer comes from the handshake of the Session. The origin of an
@@ -75,6 +91,27 @@ async fn next_body(handle: &mut StreamHandle) -> Option<Vec<u8>> {
             Some(StreamEvent::Closed) | None => return None,
         }
     }
+}
+
+/// Take the next body of the Target within the wait bound of one
+/// message.
+///
+/// The Target answers each message of the flow within
+/// [`crate::EXEC_ACK_BOUND`]. A silent Target gives nothing, as a closed
+/// stream does.
+async fn next_target_body(handle: &mut StreamHandle) -> Option<Vec<u8>> {
+    tokio::time::timeout(crate::EXEC_ACK_BOUND, next_body(handle))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Tell the client that the Target admitted the clipboard stream.
+///
+/// The update ends the first-reply deadline of the client. A large
+/// upload or a slow answer therefore never meets that deadline.
+async fn send_ready(writer: &mut OwnedWriteHalf) -> Result<(), CodecError> {
+    timed_write_msg(writer, &update(&ClipboardUpdate::Ready)?).await
 }
 
 /// The error of a request with bad parameters.
@@ -120,9 +157,9 @@ fn ipc_origin(origin: Origin) -> ClipboardOrigin {
 
 /// Handle the `clipboard_get` command with its streaming reply.
 ///
-/// The flow opens one clipboard stream and sends `clip_get`. It relays
-/// the header, each chunk, and the end of the Target as updates. The
-/// client checks the hash. A body out of order breaks the protocol, and
+/// The flow opens one clipboard stream, sends the `ready` update to the
+/// client, and sends `clip_get`. It relays the header, each chunk, and
+/// the end of the Target as updates. The client checks the hash. A body out of order breaks the protocol, and
 /// the Session closes.
 pub(crate) async fn handle_get_flow(
     daemon: &Arc<Daemon>,
@@ -150,6 +187,7 @@ pub(crate) async fn handle_get_flow(
         Ok((handle, _peer)) => handle,
         Err(reply) => return timed_write_msg(writer, &reply).await,
     };
+    send_ready(writer).await?;
     if handle.send(request).await.is_err() {
         return timed_write_msg(writer, &exec_session_lost()).await;
     }
@@ -178,7 +216,7 @@ async fn relay_get(
 ) -> Result<ServerMsg, CodecError> {
     let mut step = GetStep::Header;
     loop {
-        let Some(body) = next_body(handle).await else {
+        let Some(body) = next_target_body(handle).await else {
             return Ok(exec_session_lost());
         };
         let Ok(message) = clip_msg::decode(&body) else {
@@ -250,9 +288,9 @@ async fn relay_get(
 
 /// Handle the `clipboard_set` command.
 ///
-/// The flow opens one clipboard stream and sends `clip_set`. It relays
-/// each chunk input of the client and the end input to the Target. The
-/// final carries the sequence of `clip_done`. The flow checks the inputs
+/// The flow opens one clipboard stream, sends the `ready` update to the
+/// client, and sends `clip_set`. It relays each chunk input of the
+/// client and the end input to the Target. The final carries the sequence of `clip_done`. The flow checks the inputs
 /// against the declared size first, so a wrong client never breaks the
 /// Session.
 pub(crate) async fn handle_set_flow(
@@ -285,6 +323,7 @@ pub(crate) async fn handle_set_flow(
         Ok((handle, _peer)) => handle,
         Err(reply) => return timed_write_msg(writer, &reply).await,
     };
+    send_ready(writer).await?;
     if handle.send(request).await.is_err() {
         return timed_write_msg(writer, &exec_session_lost()).await;
     }
@@ -341,7 +380,7 @@ pub(crate) async fn handle_set_flow(
 
 /// Read the answer of the Target to a `clip_set`.
 async fn read_set_answer(handle: &mut StreamHandle) -> ServerMsg {
-    let Some(body) = next_body(handle).await else {
+    let Some(body) = next_target_body(handle).await else {
         return exec_session_lost();
     };
     let _ = handle

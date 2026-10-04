@@ -10,6 +10,12 @@
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(target_os = "linux")]
+use linux::LinuxPlatform as SystemPlatform;
+
+#[cfg(not(target_os = "linux"))]
+use NoClipboard as SystemPlatform;
+
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
 
@@ -61,9 +67,20 @@ pub const BUSY_PAUSE: Duration = Duration::from_millis(33);
 /// LoopTier, and the item then counts as an item of the Target.
 pub const MAX_ORIGIN_MARK_LEN: usize = 64;
 
+/// The longest wait of the platform actor between two event passes.
+///
+/// A platform that owns a selection or holds a connection gets a pass at
+/// least this often.
+pub const PUMP_TICK: Duration = Duration::from_millis(20);
+
 /// One read of the clipboard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    /// The selection generation of the platform.
+    ///
+    /// The value rises at each selection change that the platform
+    /// reports, also when the new item has the same content.
+    pub generation: u64,
     /// The text of the item, as the platform gave it.
     pub text: Option<Vec<u8>>,
     /// The PNG data of the item.
@@ -137,17 +154,40 @@ impl PlatformError {
 
 /// The clipboard of one operating system.
 ///
-/// The Service calls the platform on one thread of its own. A call may
-/// block that thread.
-pub trait Platform: Send + Sync {
+/// One actor thread of the Service owns the platform and makes every
+/// call. Between two requests the actor gives the platform event passes
+/// through [`Platform::pump`]. A platform that owns the selection serves
+/// the paste requests of other programs there.
+pub trait Platform: Send {
     /// Read the current item.
-    fn read(&self) -> Result<Snapshot, PlatformError>;
+    fn read(&mut self) -> Result<Snapshot, PlatformError>;
 
-    /// Write one item with the origin mark in one clipboard change.
+    /// Install one item with the origin mark in one clipboard change.
     ///
     /// `origin` is the short ID of the Controller. The call writes no
-    /// concealed or transient mark.
-    fn write(&self, item: &Payload, origin: &str) -> Result<(), PlatformError>;
+    /// concealed or transient mark. It returns after the platform
+    /// accepted the new selection, with the generation of that
+    /// selection. The platform keeps the item and serves it later.
+    fn write(&mut self, item: &Payload, origin: &str) -> Result<u64, PlatformError>;
+
+    /// Handle the platform events that wait now, without a long block.
+    ///
+    /// The owner of a selection answers paste requests here. The call
+    /// also notes a selection change and the loss of the selection.
+    fn pump(&mut self) {}
+
+    /// Return true while the platform needs event passes.
+    ///
+    /// The actor then wakes at least every [`PUMP_TICK`]. Else it
+    /// sleeps until the next request.
+    fn needs_pump(&self) -> bool {
+        false
+    }
+
+    /// Give up the selection and close every connection.
+    ///
+    /// The actor calls it once, at the stop of the Service.
+    fn stop(&mut self) {}
 }
 
 /// The concealed and transient marks of one item.
@@ -220,28 +260,21 @@ pub fn retry_busy<T>(
 pub struct NoClipboard;
 
 impl Platform for NoClipboard {
-    fn read(&self) -> Result<Snapshot, PlatformError> {
+    fn read(&mut self) -> Result<Snapshot, PlatformError> {
         Err(PlatformError::NoDisplay)
     }
 
-    fn write(&self, _item: &Payload, _origin: &str) -> Result<(), PlatformError> {
+    fn write(&mut self, _item: &Payload, _origin: &str) -> Result<u64, PlatformError> {
         Err(PlatformError::NoDisplay)
     }
-}
-
-/// The clipboard of this system.
-#[cfg(target_os = "linux")]
-pub fn system() -> std::sync::Arc<dyn Platform> {
-    std::sync::Arc::new(linux::LinuxPlatform::new())
 }
 
 /// The clipboard of this system.
 ///
-/// The macOS module comes in a later build. Until then the Service
-/// reports that it finds no display session.
-#[cfg(not(target_os = "linux"))]
-pub fn system() -> std::sync::Arc<dyn Platform> {
-    std::sync::Arc::new(NoClipboard)
+/// A system without a platform module gets [`NoClipboard`]: the Service
+/// then reports that it finds no display session.
+pub fn system() -> Box<dyn Platform> {
+    Box::new(SystemPlatform::default())
 }
 
 /// Two refusals then a pass succeed; four refusals give `Busy`.

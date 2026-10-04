@@ -2002,6 +2002,11 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         // 3. Shut down overlay stacks and join accept tasks.
         daemon.shutdown_overlays().await;
 
+        // 3a. Stop the clipboard actor. It gives up an owned selection,
+        //     and the join waits for its thread.
+        let clipboard = Arc::clone(daemon.clipboard());
+        let _ = tokio::task::spawn_blocking(move || clipboard.stop()).await;
+
         // 4. Join the discovery teardown. Both drops carry their own
         //    bound, so this join is bounded as well.
         if let Ok(handle) = discovery_stop {

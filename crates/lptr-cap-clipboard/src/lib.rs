@@ -4,8 +4,8 @@
 //! `clipboard` stream of the Session. [`clip_msg`] holds the messages of
 //! that stream. [`platform`] holds the clipboard of each operating system
 //! behind one trait. [`ClipboardService`] serves one admitted stream: it
-//! reads the first request, calls the platform on a thread of its own,
-//! and answers.
+//! reads the first request, asks the platform actor, and answers. One
+//! actor thread owns the platform for the life of the Service.
 //!
 //! The Service owns the stream type. The task therefore reads and writes
 //! through [`ClipStream`], which the Service implements for its stream.
@@ -16,13 +16,10 @@ pub mod platform;
 use clip_msg::{CHUNK_LIMIT, ClipMsg, ItemType, Origin, TypeSize, Want};
 use platform::{PNG_SIGNATURE, Payload, Platform, PlatformError, Snapshot, retry_busy};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
-
-/// The largest number of Controllers whose full Device ID the Service
-/// keeps for the origin of an item.
-const MAX_WRITERS: usize = 64;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use tokio::sync::oneshot;
 
 /// The largest buffer that a `clip_set` reserves before its data
 /// arrives, in bytes. The declared size of the peer sets no larger
@@ -66,112 +63,255 @@ pub struct Peer {
     pub short_id: String,
 }
 
-/// One call of the platform thread.
-type Job = Box<dyn FnOnce(&dyn Platform) + Send>;
-
-/// The thread that runs every platform call of one Service.
+/// Find the full Device ID of a short Device ID.
 ///
-/// The thread starts with the Service. It ends when the Service drops,
-/// because the job channel then closes.
-#[derive(Debug)]
-struct PlatformThread {
-    /// The jobs of the thread.
-    jobs: Mutex<std::sync::mpsc::Sender<Job>>,
+/// The Service answers from its trusted Point records. An unknown or an
+/// ambiguous short ID gives nothing.
+pub type Resolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// One read with the sequence of its item.
+#[derive(Debug, Clone)]
+struct Counted {
+    /// The item.
+    snapshot: Snapshot,
+    /// The change sequence of the item.
+    seq: u64,
 }
 
-impl PlatformThread {
-    /// Start the thread with one platform.
-    fn start(platform: Arc<dyn Platform>) -> std::io::Result<Self> {
-        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
+/// One request to the platform actor.
+enum Command {
+    /// Read the current item and count it.
+    Read(oneshot::Sender<Result<Counted, PlatformError>>),
+    /// Install one item and count the write.
+    Write {
+        /// The item.
+        payload: Payload,
+        /// The short ID of the writer: the value of the origin mark.
+        origin: String,
+        /// The answer: the sequence after the write.
+        answer: oneshot::Sender<Result<u64, PlatformError>>,
+    },
+    /// Replace the platform (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    Swap(Box<dyn Platform>),
+    /// Give up the selection and end the actor.
+    Stop,
+}
+
+/// The sequence state of the actor.
+///
+/// The sequence rises at each new selection generation of the platform.
+/// An identical content in a new selection therefore raises it too.
+#[derive(Debug, Default)]
+struct SeqState {
+    /// The change sequence.
+    seq: u64,
+    /// The selection generation of the last counted item.
+    generation: Option<u64>,
+}
+
+impl SeqState {
+    /// Count an observed item: a new generation raises the sequence.
+    fn observe(&mut self, generation: u64) -> u64 {
+        if self.generation != Some(generation) {
+            self.seq = self.seq.saturating_add(1);
+            self.generation = Some(generation);
+        }
+        self.seq
+    }
+
+    /// Count a written item: the sequence rises.
+    fn record_write(&mut self, generation: u64) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.generation = Some(generation);
+        self.seq
+    }
+}
+
+/// The actor thread that owns the platform of one Service.
+///
+/// The actor makes every platform call in one serialized loop. It
+/// assigns each sequence number in that loop before it answers. Between
+/// two requests it gives the platform event passes, so an owned
+/// selection serves later paste requests. At the stop it gives up the
+/// selection, and the Service joins the thread.
+fn run_actor(
+    mut platform: Box<dyn Platform>,
+    commands: mpsc::Receiver<Command>,
+    seq: Arc<AtomicU64>,
+) {
+    let mut state = SeqState::default();
+    loop {
+        let command = if platform.needs_pump() {
+            match commands.recv_timeout(platform::PUMP_TICK) {
+                Ok(command) => Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match commands.recv() {
+                Ok(command) => Some(command),
+                Err(mpsc::RecvError) => break,
+            }
+        };
+        // The pending events come first. A read then sees the newest
+        // selection, and a write follows every earlier change.
+        platform.pump();
+        match command {
+            Some(Command::Read(answer)) => {
+                let read = retry_busy(|| platform.read()).map(|snapshot| {
+                    let seq = state.observe(snapshot.generation);
+                    Counted { snapshot, seq }
+                });
+                seq.store(state.seq, Ordering::SeqCst);
+                let _ = answer.send(read);
+            }
+            Some(Command::Write {
+                payload,
+                origin,
+                answer,
+            }) => {
+                let written = retry_busy(|| platform.write(&payload, &origin))
+                    .map(|generation| state.record_write(generation));
+                seq.store(state.seq, Ordering::SeqCst);
+                let _ = answer.send(written);
+            }
+            #[cfg(any(test, feature = "test-util"))]
+            Some(Command::Swap(next)) => {
+                platform.stop();
+                platform = next;
+            }
+            Some(Command::Stop) => break,
+            None => {}
+        }
+    }
+    platform.stop();
+}
+
+/// The handle of the platform actor.
+#[derive(Debug)]
+struct PlatformActor {
+    /// The requests of the actor.
+    commands: Mutex<mpsc::Sender<Command>>,
+    /// The thread of the actor until the stop joins it.
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Command::Read(_) => "read",
+            Command::Write { .. } => "write",
+            #[cfg(any(test, feature = "test-util"))]
+            Command::Swap(_) => "swap",
+            Command::Stop => "stop",
+        };
+        f.write_str(name)
+    }
+}
+
+impl PlatformActor {
+    /// Start the actor with one platform.
+    fn start(platform: Box<dyn Platform>, seq: Arc<AtomicU64>) -> std::io::Result<Self> {
+        let (commands, queue) = mpsc::channel::<Command>();
+        let thread = std::thread::Builder::new()
             .name("lptr-clipboard".to_string())
-            .spawn(move || {
-                while let Ok(job) = queue.recv() {
-                    job(platform.as_ref());
-                }
-            })?;
+            .spawn(move || run_actor(platform, queue, seq))?;
         Ok(Self {
-            jobs: Mutex::new(jobs),
+            commands: Mutex::new(commands),
+            thread: Mutex::new(Some(thread)),
         })
     }
 
-    /// Run one call on the thread and wait for its answer.
+    /// Give one request to the actor.
     ///
-    /// The answer is nothing when the thread is gone.
-    async fn call<T: Send + 'static>(
-        &self,
-        call: impl FnOnce(&dyn Platform) -> T + Send + 'static,
-    ) -> Option<T> {
-        let (answer, answered) = tokio::sync::oneshot::channel();
-        let job: Job = Box::new(move |platform| {
-            let _ = answer.send(call(platform));
-        });
-        self.jobs.lock().ok()?.send(job).ok()?;
-        answered.await.ok()
+    /// The answer is false when the actor is gone.
+    fn send(&self, command: Command) -> bool {
+        self.commands
+            .lock()
+            .map(|commands| commands.send(command).is_ok())
+            .unwrap_or(false)
     }
-}
 
-/// The sequence state of one Service.
-#[derive(Debug, Default)]
-struct SeqState {
-    /// The change sequence: it rises at every observed change.
-    seq: u64,
-    /// The digest of the last item that the Service saw or wrote.
-    last: Option<[u8; 32]>,
-    /// The full Device IDs of the Controllers that wrote, by short ID.
-    writers: HashMap<String, String>,
+    /// Stop the actor and join its thread.
+    ///
+    /// A second call does nothing.
+    fn stop(&self) {
+        self.send(Command::Stop);
+        let thread = self.thread.lock().ok().and_then(|mut thread| thread.take());
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The clipboard provider of one Service.
 ///
-/// The provider serves each admitted `clipboard` stream in a task. The
-/// platform calls run on one thread that lives as long as the provider.
-#[derive(Debug)]
+/// The provider serves each admitted `clipboard` stream in a task. One
+/// actor thread owns the platform and lives until [`ClipboardService::stop`]
+/// or the drop of the provider.
 pub struct ClipboardService {
-    /// The platform thread.
-    platform: PlatformThread,
-    /// The change sequence and the known writers.
-    state: Mutex<SeqState>,
+    /// The platform actor.
+    actor: PlatformActor,
+    /// The newest sequence of the actor.
+    seq: Arc<AtomicU64>,
+    /// The lookup of a full Device ID in the trusted Point records.
+    resolver: Resolver,
+}
+
+impl std::fmt::Debug for ClipboardService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardService")
+            .field("actor", &self.actor)
+            .field("seq", &self.seq)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClipboardService {
-    /// Build the provider over one platform, and start its thread.
-    pub fn new(platform: Arc<dyn Platform>) -> std::io::Result<Self> {
+    /// Build the provider over one platform, and start its actor.
+    ///
+    /// `resolver` finds the full Device ID of the short ID in an origin
+    /// mark.
+    pub fn new(platform: Box<dyn Platform>, resolver: Resolver) -> std::io::Result<Self> {
+        let seq = Arc::new(AtomicU64::new(0));
         Ok(Self {
-            platform: PlatformThread::start(platform)?,
-            state: Mutex::new(SeqState::default()),
+            actor: PlatformActor::start(platform, Arc::clone(&seq))?,
+            seq,
+            resolver,
         })
     }
 
     /// Build the provider over the clipboard of this system.
-    pub fn system() -> std::io::Result<Self> {
-        Self::new(platform::system())
+    pub fn system(resolver: Resolver) -> std::io::Result<Self> {
+        Self::new(platform::system(), resolver)
     }
 
     /// Replace the platform of the provider (test hook).
     ///
-    /// A new platform thread starts, and the old one ends after its last
-    /// call. A black-box test puts a fake clipboard behind a Service of
-    /// the test process this way.
+    /// The actor stops the old platform and keeps the sequence. A
+    /// black-box test puts a fake clipboard behind a Service of the test
+    /// process this way.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn use_platform_for_test(&self, platform: Arc<dyn Platform>) -> std::io::Result<()> {
-        let fresh = PlatformThread::start(platform)?;
-        let jobs = fresh
-            .jobs
-            .into_inner()
-            .map_err(|_| std::io::Error::other("the job lock is poisoned"))?;
-        let mut current = self
-            .platform
-            .jobs
-            .lock()
-            .map_err(|_| std::io::Error::other("the job lock is poisoned"))?;
-        *current = jobs;
-        Ok(())
+    pub fn use_platform_for_test(&self, platform: Box<dyn Platform>) -> std::io::Result<()> {
+        if self.actor.send(Command::Swap(platform)) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("the clipboard actor is gone"))
+        }
     }
 
     /// The current change sequence.
     pub fn seq(&self) -> u64 {
-        self.state.lock().map(|state| state.seq).unwrap_or(0)
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    /// Stop the platform actor and join its thread.
+    ///
+    /// The actor gives up an owned selection first. A later request gets
+    /// `clipboard_busy`. The Service calls this at its stop.
+    pub fn stop(&self) {
+        self.actor.stop();
     }
 
     /// Serve one admitted stream of one Controller.
@@ -203,11 +343,10 @@ impl ClipboardService {
 
     /// Answer one `clip_get`: the header, the chunks, and the end.
     async fn serve_get<S: ClipStream>(&self, stream: &mut S, want: Want) -> Result<(), StreamGone> {
-        let snapshot = match self.read().await {
-            Ok(snapshot) => snapshot,
+        let Counted { snapshot, seq } = match self.read().await {
+            Ok(counted) => counted,
             Err(code) => return send_error(stream, code).await,
         };
-        let seq = self.observe(&snapshot);
         let kind = match choose(&snapshot, want) {
             Ok(kind) => kind,
             Err(code) => return send_error(stream, code).await,
@@ -283,80 +422,49 @@ impl ClipboardService {
         if let Err(code) = check_payload(kind, &data) {
             return send_error(stream, code).await;
         }
-        let payload = Payload { kind, data };
-        let origin = peer.short_id.clone();
-        let (written, payload) = match self
-            .platform
-            .call(move |platform| {
-                let written = retry_busy(|| platform.write(&payload, &origin));
-                (written, payload)
-            })
-            .await
-        {
-            Some(answer) => answer,
-            None => return send_error(stream, lptr_ipc::ERR_CLIPBOARD_BUSY).await,
+        let (answer, answered) = oneshot::channel();
+        let command = Command::Write {
+            payload: Payload { kind, data },
+            origin: peer.short_id.clone(),
+            answer,
         };
-        if let Err(error) = written {
-            return send_error(stream, error.code()).await;
+        if !self.actor.send(command) {
+            return send_error(stream, lptr_ipc::ERR_CLIPBOARD_BUSY).await;
         }
-        let seq = self.record_write(&payload, peer);
-        send(stream, &ClipMsg::ClipDone { seq }).await
+        match answered.await {
+            Ok(Ok(seq)) => send(stream, &ClipMsg::ClipDone { seq }).await,
+            Ok(Err(error)) => send_error(stream, error.code()).await,
+            Err(_) => send_error(stream, lptr_ipc::ERR_CLIPBOARD_BUSY).await,
+        }
     }
 
-    /// Read the clipboard on the platform thread.
+    /// Read the clipboard through the actor.
     ///
     /// Empty text counts as no text, and an empty image as no image.
-    async fn read(&self) -> Result<Snapshot, &'static str> {
-        let read = self
-            .platform
-            .call(|platform| retry_busy(|| platform.read()))
-            .await
-            .unwrap_or(Err(PlatformError::Busy));
-        let mut snapshot = read.map_err(|error| error.code())?;
+    /// Every other representation must hold its type: text is UTF-8,
+    /// and an image starts with the PNG signature.
+    async fn read(&self) -> Result<Counted, &'static str> {
+        let (answer, answered) = oneshot::channel();
+        if !self.actor.send(Command::Read(answer)) {
+            return Err(lptr_ipc::ERR_CLIPBOARD_BUSY);
+        }
+        let read = answered.await.unwrap_or(Err(PlatformError::Busy));
+        let Counted { mut snapshot, seq } = read.map_err(|error| error.code())?;
         snapshot.text = snapshot.text.filter(|text| !text.is_empty());
         snapshot.image = snapshot.image.filter(|image| !image.is_empty());
-        Ok(snapshot)
-    }
-
-    /// Count an observed item: a new item raises the sequence.
-    fn observe(&self, snapshot: &Snapshot) -> u64 {
-        let digest = digest_of(snapshot);
-        let Ok(mut state) = self.state.lock() else {
-            return 0;
-        };
-        if state.last != Some(digest) {
-            state.seq = state.seq.saturating_add(1);
-            state.last = Some(digest);
+        for kind in [ItemType::Text, ItemType::Image] {
+            if let Some(data) = snapshot.data(kind) {
+                check_payload(kind, data)?;
+            }
         }
-        state.seq
-    }
-
-    /// Count a written item: the sequence rises, and the writer is known.
-    fn record_write(&self, payload: &Payload, peer: &Peer) -> u64 {
-        let mut written = Snapshot {
-            origin: Some(peer.short_id.clone()),
-            ..Snapshot::default()
-        };
-        match payload.kind {
-            ItemType::Text => written.text = Some(payload.data.clone()),
-            ItemType::Image => written.image = Some(payload.data.clone()),
-        }
-        let Ok(mut state) = self.state.lock() else {
-            return 0;
-        };
-        state.seq = state.seq.saturating_add(1);
-        state.last = Some(digest_of(&written));
-        if state.writers.len() >= MAX_WRITERS && !state.writers.contains_key(&peer.short_id) {
-            state.writers.clear();
-        }
-        state.writers.insert(peer.short_id.clone(), peer.id.clone());
-        state.seq
+        Ok(Counted { snapshot, seq })
     }
 
     /// The origin of an item from its origin mark.
     ///
-    /// The mark holds a short Device ID. A Controller that wrote through
-    /// this Service gives its full ID too.
+    /// The mark holds a short Device ID. The trusted Point records give
+    /// the full ID. A mark that no record resolves counts as an item of
+    /// the Target, so `origin.id` always holds a full Device ID.
     fn origin_of(&self, snapshot: &Snapshot) -> Origin {
         let Some(short_id) = snapshot
             .origin
@@ -365,16 +473,19 @@ impl ClipboardService {
         else {
             return Origin::Target;
         };
-        let id = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.writers.get(short_id).cloned())
-            .unwrap_or_else(|| short_id.clone());
-        Origin::Controller {
-            id,
-            short_id: short_id.clone(),
+        match (self.resolver)(short_id) {
+            Some(id) => Origin::Controller {
+                id,
+                short_id: short_id.clone(),
+            },
+            None => Origin::Target,
         }
+    }
+}
+
+impl Drop for ClipboardService {
+    fn drop(&mut self) {
+        self.actor.stop();
     }
 }
 
@@ -414,27 +525,6 @@ fn check_payload(kind: ItemType, data: &[u8]) -> Result<(), &'static str> {
         ItemType::Image if data.starts_with(PNG_SIGNATURE) => Ok(()),
         ItemType::Image => Err(lptr_ipc::ERR_NOT_PNG),
     }
-}
-
-/// The digest of an item: every part and every mark.
-fn digest_of(snapshot: &Snapshot) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    for part in [
-        snapshot.text.as_deref(),
-        snapshot.image.as_deref(),
-        snapshot.origin.as_deref().map(str::as_bytes),
-    ] {
-        match part {
-            Some(bytes) => {
-                hash.update([1]);
-                hash.update(len_u64(bytes.len()).to_be_bytes());
-                hash.update(bytes);
-            }
-            None => hash.update([0]),
-        }
-    }
-    hash.update([u8::from(snapshot.concealed), u8::from(snapshot.transient)]);
-    hash.finalize().into()
 }
 
 /// A length as a `u64`.
@@ -536,6 +626,28 @@ mod tests {
         }
     }
 
+    /// The trusted Point records of the cases: the Controller alone.
+    fn records() -> Resolver {
+        Arc::new(|short_id| (short_id == peer().short_id).then(|| peer().id))
+    }
+
+    /// A provider over a fake clipboard.
+    fn service_over(fake: &Arc<MemoryPlatform>) -> ClipboardService {
+        ClipboardService::new(Box::new(Arc::clone(fake)), records()).expect("service")
+    }
+
+    /// Wait at most two seconds for a condition.
+    async fn eventually(check: impl Fn() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        check()
+    }
+
     /// Run one exchange and give every message that the task sent.
     async fn exchange(service: &ClipboardService, messages: Vec<ClipMsg>) -> Vec<Event> {
         let (stream, mut far) = stream();
@@ -586,7 +698,7 @@ mod tests {
             image: Some(PNG_SIGNATURE.to_vec()),
             ..Snapshot::default()
         });
-        let service = ClipboardService::new(fake).expect("service");
+        let service = service_over(&fake);
         let events = exchange(&service, vec![ClipMsg::ClipGet { want: Want::Any }]).await;
         assert_eq!(events.len(), 5, "{events:?}");
         assert_eq!(
@@ -621,15 +733,15 @@ mod tests {
 
     /// A set writes the text with the origin mark and raises the sequence.
     ///
-    /// The next get reports the Controller with its full ID. A get of
-    /// the same item keeps the sequence.
+    /// The next get reports the Controller with the full ID of its
+    /// trusted record. A get of the same item keeps the sequence.
     ///
     /// Falsification: drop the sequence rise of `record_write`. The
     /// `clip_done` assertion goes RED.
     #[tokio::test]
     async fn set_writes_with_the_origin_mark() {
         let fake = Arc::new(MemoryPlatform::new());
-        let service = ClipboardService::new(fake.clone()).expect("service");
+        let service = service_over(&fake);
         let events = exchange(&service, set_messages(b"hello")).await;
         assert_eq!(
             events,
@@ -658,7 +770,7 @@ mod tests {
     #[tokio::test]
     async fn refusals_give_their_codes() {
         let fake = Arc::new(MemoryPlatform::new());
-        let service = ClipboardService::new(fake.clone()).expect("service");
+        let service = service_over(&fake);
         let error = |code: &str| {
             Event::Sent(ClipMsg::Error {
                 code: code.to_string(),
@@ -689,7 +801,7 @@ mod tests {
     /// are protocol violations.
     #[tokio::test]
     async fn violations_close_the_session() {
-        let service = ClipboardService::new(Arc::new(MemoryPlatform::new())).expect("service");
+        let service = service_over(&Arc::new(MemoryPlatform::new()));
         let events = exchange(&service, vec![ClipMsg::ClipDone { seq: 1 }]).await;
         assert_eq!(events, [Event::Violation]);
         let mut long = set_messages(b"hello");
@@ -699,5 +811,157 @@ mod tests {
         };
         let events = exchange(&service, long).await;
         assert_eq!(events, [Event::Violation]);
+    }
+
+    /// The actor acknowledges an installed selection, serves later paste
+    /// requests while it owns it, and gives it up at the stop.
+    ///
+    /// Falsification: skip `platform.pump()` in `run_actor`. The served
+    /// count stays at zero and the case goes RED.
+    #[tokio::test]
+    async fn actor_owns_serves_and_stops() {
+        let fake = Arc::new(MemoryPlatform::new());
+        let service = service_over(&fake);
+        let events = exchange(&service, set_messages(b"hello")).await;
+        assert_eq!(events[0], Event::Sent(ClipMsg::ClipDone { seq: 1 }));
+        assert!(fake.owned(), "the write installed the selection first");
+        fake.request_paste();
+        fake.request_paste();
+        assert!(
+            eventually(|| fake.served() == 2).await,
+            "the owner serves the later paste requests: {}",
+            fake.served()
+        );
+        service.stop();
+        assert!(fake.stopped(), "the stop gave the selection up");
+        let pumps = fake.pumps();
+        fake.request_paste();
+        tokio::time::sleep(platform::PUMP_TICK * 3).await;
+        assert_eq!(fake.served(), 2, "no request is served after the stop");
+        assert_eq!(fake.pumps(), pumps, "the actor thread ended at the stop");
+        let events = exchange(&service, vec![ClipMsg::ClipGet { want: Want::Any }]).await;
+        assert_eq!(
+            events[0],
+            Event::Sent(ClipMsg::Error {
+                code: "clipboard_busy".to_string()
+            })
+        );
+    }
+
+    /// Concurrent sets get distinct sequence numbers in the order of the
+    /// clipboard: the highest number names the item that stays.
+    ///
+    /// Falsification: answer a write with `state.seq + 1` and keep no
+    /// state. Two sets then share a number and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sequence_follows_the_clipboard_order() {
+        let fake = Arc::new(MemoryPlatform::new());
+        let service = Arc::new(service_over(&fake));
+        let mut tasks = Vec::new();
+        for n in 0..8u8 {
+            let service = Arc::clone(&service);
+            tasks.push(tokio::spawn(async move {
+                let text = format!("item {n}");
+                let events = exchange(&service, set_messages(text.as_bytes())).await;
+                match events.first() {
+                    Some(Event::Sent(ClipMsg::ClipDone { seq })) => (*seq, text),
+                    other => panic!("a done first: {other:?}"),
+                }
+            }));
+        }
+        let mut done = Vec::new();
+        for task in tasks {
+            done.push(task.await.expect("a set task"));
+        }
+        done.sort();
+        let seqs: Vec<u64> = done.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(seqs, (1..=8).collect::<Vec<u64>>(), "one number per set");
+        let last = done
+            .last()
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            fake.item().text,
+            Some(last.into_bytes()),
+            "the last set stays"
+        );
+        assert_eq!(service.seq(), 8);
+    }
+
+    /// A new copy with the same content raises the sequence; a second
+    /// read of the same selection keeps it.
+    ///
+    /// Falsification: let `SeqState::observe` keep the sequence when the
+    /// generation changes. The second assertion goes RED.
+    #[tokio::test]
+    async fn same_content_in_a_new_copy_raises_the_sequence() {
+        let fake = Arc::new(MemoryPlatform::new());
+        let service = service_over(&fake);
+        let seq_of = |events: Vec<Event>| match events.first() {
+            Some(Event::Sent(ClipMsg::ClipItem { seq, .. })) => *seq,
+            other => panic!("a header first: {other:?}"),
+        };
+        let get = || vec![ClipMsg::ClipGet { want: Want::Text }];
+        fake.put(Snapshot {
+            text: Some(b"same".to_vec()),
+            ..Snapshot::default()
+        });
+        assert_eq!(seq_of(exchange(&service, get()).await), 1);
+        fake.put(Snapshot {
+            text: Some(b"same".to_vec()),
+            ..Snapshot::default()
+        });
+        assert_eq!(seq_of(exchange(&service, get()).await), 2, "a new copy");
+        assert_eq!(seq_of(exchange(&service, get()).await), 2, "the same copy");
+    }
+
+    /// A mark that no trusted record resolves gives the Target origin.
+    /// A short ID never lands in `origin.id`.
+    ///
+    /// Falsification: give `Origin::Controller` with the short ID as the
+    /// ID when the records do not resolve the mark. The case goes RED.
+    #[tokio::test]
+    async fn an_unknown_mark_gives_the_target_origin() {
+        let fake = Arc::new(MemoryPlatform::new());
+        let service = service_over(&fake);
+        fake.put(Snapshot {
+            text: Some(b"x".to_vec()),
+            origin: Some("zzzzzzzzzzzz".to_string()),
+            ..Snapshot::default()
+        });
+        let events = exchange(&service, vec![ClipMsg::ClipGet { want: Want::Text }]).await;
+        let Some(Event::Sent(ClipMsg::ClipItem { origin, .. })) = events.first() else {
+            panic!("a header first: {events:?}");
+        };
+        assert_eq!(*origin, Origin::Target);
+    }
+
+    /// A representation that does not hold its type gives the typed
+    /// error, also when the other type would answer the want.
+    ///
+    /// Falsification: drop the check loop of `ClipboardService::read`.
+    /// The `not_text` assertion goes RED.
+    #[tokio::test]
+    async fn a_bad_representation_gives_its_error() {
+        let fake = Arc::new(MemoryPlatform::new());
+        let service = service_over(&fake);
+        let error = |code: &str| {
+            Event::Sent(ClipMsg::Error {
+                code: code.to_string(),
+            })
+        };
+        fake.put(Snapshot {
+            text: Some(vec![b'a', 0xff]),
+            ..Snapshot::default()
+        });
+        let events = exchange(&service, vec![ClipMsg::ClipGet { want: Want::Any }]).await;
+        assert_eq!(events, [error("not_text"), Event::Closed]);
+        fake.put(Snapshot {
+            text: Some(b"fine".to_vec()),
+            image: Some(b"GIF89a".to_vec()),
+            ..Snapshot::default()
+        });
+        let events = exchange(&service, vec![ClipMsg::ClipGet { want: Want::Text }]).await;
+        assert_eq!(events, [error("not_png"), Event::Closed]);
     }
 }

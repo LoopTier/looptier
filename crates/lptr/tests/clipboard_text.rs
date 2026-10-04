@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::default_point::{CONFIG_DIR_VAR, POINT_VAR, Points};
+use common::log_sink::LogSink;
 use common::services::{Fixture, Guard, Output, Service, wait_for_output};
 use lptr::client::{ClientError, StreamEnd};
 use lptr::i18n::Catalog;
@@ -38,7 +39,7 @@ fn fake_clipboard(service: &Service) -> Arc<MemoryPlatform> {
     service
         .daemon()
         .clipboard()
-        .use_platform_for_test(fake.clone())
+        .use_platform_for_test(Box::new(Arc::clone(&fake)))
         .expect("the fake clipboard must start");
     fake
 }
@@ -127,10 +128,11 @@ fn refused_code(answer: Result<Vec<ClipboardUpdate>, ClientError>) -> String {
 }
 
 /// `clipboard get` prints the text byte for byte, and `--json` holds the
-/// header fields and the text.
+/// header fields and the text. The type list is
+/// `[{item_type: text, size: 13}]`.
 ///
 /// The IPC updates show the hash check: the hash of the end is the hash
-/// of the chunk bytes.
+/// of the chunk bytes. The `ready` update comes first.
 ///
 /// Falsification: send the hash of an empty slice in `serve_get`
 /// (`lptr-cap-clipboard/src/lib.rs`). The command then fails with
@@ -152,7 +154,7 @@ async fn get_text() {
     assert_eq!(json["origin"], serde_json::json!({ "kind": "target" }));
     assert_eq!(
         json["types"],
-        serde_json::json!([{ "type": "text", "size": 13 }])
+        serde_json::json!([{ "item_type": "text", "size": 13 }])
     );
     assert_eq!(json["concealed"], false);
     assert_eq!(json["transient"], false);
@@ -161,13 +163,17 @@ async fn get_text() {
     let updates = raw_get(fixture.controllers[0].dir(), &fixture.target_prefix())
         .await
         .expect("the raw get must pass");
+    assert!(
+        matches!(updates.first(), Some(ClipboardUpdate::Ready)),
+        "the ready update comes first: {updates:?}"
+    );
     let mut data = Vec::new();
     let mut end = None;
     for update in updates {
         match update {
             ClipboardUpdate::Chunk { data: part } => data.extend(part),
             ClipboardUpdate::End { kind, size, sha256 } => end = Some((kind, size, sha256)),
-            ClipboardUpdate::Item { .. } => {}
+            ClipboardUpdate::Item { .. } | ClipboardUpdate::Ready => {}
         }
     }
     let (kind, size, sha256) = end.expect("an end update");
@@ -282,6 +288,7 @@ async fn set_refusals() {
     let fixture = Fixture::start(1).await;
     let fake = fake_clipboard(&fixture.target);
     fake.put(text_item("keep"));
+    let before = fake.item();
     let controller = &fixture.controllers[0];
     let prefix = fixture.target_prefix();
     let not_text = english().get("error-clipboard-not-text");
@@ -323,7 +330,7 @@ async fn set_refusals() {
     assert!(file.stderr.contains(&not_text), "{}", file.stderr);
 
     assert_eq!(fake.writes(), 0, "no refused text reaches the clipboard");
-    assert_eq!(fake.item(), text_item("keep"), "the clipboard is unchanged");
+    assert_eq!(fake.item(), before, "the clipboard is unchanged");
 }
 
 /// A concealed item and a transient item come back with their marks.
@@ -366,11 +373,18 @@ async fn concealed_flagged() {
 /// reads B, and `--network local` reads B over Local. The help of both
 /// commands shows `[<point>]` and `--network`.
 ///
+/// The Controller also holds the profile `et-down` with a hint and no
+/// stack. `get --network et-down` then fails and names that network.
+/// Every dial of the case names Local, so the get over Local used it.
+///
 /// Falsification: let `clipboard_set_source` (`lptr/src/main.rs`) take
 /// the one value as the Point without an input flag. The first set then
-/// fails with no text, and its exit code goes RED.
+/// fails with no text, and its exit code goes RED. Let the clipboard get
+/// flow pass no network to `open_capability_stream`. The `et-down` get
+/// then passes over Local, and its exit code goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn positional_rule() {
+    let log = LogSink::install();
     let points = Points::start(&["b"]).await;
     let fake = fake_clipboard(&points.targets[0]);
     let prefix = points.prefix(0, 4);
@@ -412,6 +426,17 @@ async fn positional_rule() {
     assert_eq!(fourth.code, 0, "{}", fourth.stderr);
     let json: serde_json::Value = serde_json::from_slice(&fourth.stdout).expect("JSON");
     assert_eq!(json["text"], "from b", "get reads B over Local");
+    let dials = log.lines_with("session dialed");
+    assert!(!dials.is_empty(), "the case dialed");
+    assert!(
+        dials.iter().all(|line| line.contains("network=local")),
+        "every dial used Local: {dials:?}"
+    );
+
+    add_down_profile(&points);
+    let down = points.run(&["clipboard", "get", "--network", DOWN]).await;
+    assert_eq!(down.code, 1, "the named network is used: {}", down.stderr);
+    assert!(down.stderr.contains(DOWN), "{}", down.stderr);
 
     for command in ["get", "set"] {
         let help = points.run(&["clipboard", command, "--help"]).await;
@@ -420,6 +445,107 @@ async fn positional_rule() {
         assert!(text.contains("[<point>]"), "{command}: {text}");
         assert!(text.contains("--network"), "{command}: {text}");
     }
+}
+
+/// The profile of a network with a hint and no stack.
+const DOWN: &str = "et-down";
+
+/// Give the Controller of the case the profile `et-down` with a hint of
+/// the Target B. The profile has no stack, so it offers no path.
+fn add_down_profile(points: &Points) {
+    let data_dir = {
+        let mut registry = points
+            .controller
+            .daemon()
+            .network_registry()
+            .lock()
+            .expect("the registry lock");
+        registry
+            .add(
+                "et-down-id".to_string(),
+                lptr_daemon::network::NetworkType::Easytier,
+                DOWN.to_string(),
+                None,
+            )
+            .expect("the profile must be added");
+        registry.data_dir().to_path_buf()
+    };
+    let mut hints = lptr_daemon::network::hints::HintStore::load(&data_dir);
+    hints.put(
+        &points.full_id(0),
+        "et-down-id",
+        "198.51.100.9",
+        47100,
+        1000,
+        1000,
+    );
+    hints.save().expect("the hint must be saved");
+}
+
+/// The `clipboard_set` command sends `ready` before the client sends
+/// any data. The first-reply deadline thus never waits for an upload.
+///
+/// Falsification: drop the `send_ready` call of `handle_set_flow`
+/// (`lptr-daemon/src/clipboard.rs`). No first message comes before the
+/// upload, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_ready_before_upload() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    let params = encode_body(&ClipboardSetParams {
+        point: fixture.target_prefix(),
+        network: None,
+        kind: "text".to_string(),
+        size: 5,
+    })
+    .expect("the params must encode");
+    let socket = fixture.controllers[0].dir().join("lptr.sock");
+    let stream = tokio::net::UnixStream::connect(&socket)
+        .await
+        .expect("the IPC socket must accept");
+    let (mut reader, mut writer) = stream.into_split();
+    let request = ClientMsg::Request {
+        v: PROTOCOL_VERSION,
+        cmd: CMD_CLIPBOARD_SET.to_string(),
+        params,
+    };
+    write_msg(&mut writer, &request)
+        .await
+        .expect("the request must go out");
+    let first = tokio::time::timeout(REFUSAL_BOUND * 4, read_msg::<ServerMsg>(&mut reader))
+        .await
+        .expect("a first message before any data")
+        .expect("the first message must decode");
+    let ServerMsg::Update { body } = first else {
+        panic!("an update first: {first:?}");
+    };
+    assert!(matches!(
+        decode_body::<ClipboardUpdate>(&body),
+        Ok(ClipboardUpdate::Ready)
+    ));
+    assert_eq!(fake.writes(), 0, "no data reached the Target yet");
+    for input in [
+        ClipboardInput::Chunk {
+            data: b"hello".to_vec(),
+        },
+        ClipboardInput::End {
+            sha256: Sha256::digest(b"hello").to_vec(),
+        },
+    ] {
+        let body = encode_body(&input).expect("the input must encode");
+        write_msg(&mut writer, &ClientMsg::Input { body })
+            .await
+            .expect("the input must go out");
+    }
+    let last = tokio::time::timeout(REFUSAL_BOUND * 4, read_msg::<ServerMsg>(&mut reader))
+        .await
+        .expect("a final")
+        .expect("the final must decode");
+    assert!(
+        matches!(last, ServerMsg::Final { ok: true, .. }),
+        "{last:?}"
+    );
+    assert_eq!(fake.item().text.as_deref(), Some(&b"hello"[..]));
 }
 
 /// A Controller without a grant gets `no_grant`. A Target without the

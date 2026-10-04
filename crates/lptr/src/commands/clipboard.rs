@@ -118,6 +118,7 @@ impl Received {
     /// Take one update of the reply stream.
     fn take(&mut self, body: &[u8]) -> Result<(), ClientError> {
         match decode_body::<ClipboardUpdate>(body) {
+            Ok(ClipboardUpdate::Ready) => {}
             Ok(item @ ClipboardUpdate::Item { .. }) => self.item = Some(item),
             Ok(ClipboardUpdate::Chunk { data }) => self.data.extend_from_slice(&data),
             Ok(ClipboardUpdate::End { kind, size, sha256 }) => {
@@ -215,7 +216,7 @@ fn item_json(item: Option<&ClipboardUpdate>, text: &str) -> serde_json::Value {
         fields.insert("origin".into(), kind.into());
         let types: Vec<serde_json::Value> = types
             .iter()
-            .map(|entry| serde_json::json!({ "type": entry.kind, "size": entry.size }))
+            .map(|entry| serde_json::json!({ "item_type": entry.kind, "size": entry.size }))
             .collect();
         fields.insert("types".into(), types.into());
         fields.insert("concealed".into(), (*concealed).into());
