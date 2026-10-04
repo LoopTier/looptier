@@ -62,6 +62,14 @@ pub trait FilesStream: Send + 'static {
 
     /// Report that the peer broke the protocol. The Session then closes.
     fn report_violation(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// The bytes that this end sent and the peer did not give back as
+    /// credit yet.
+    ///
+    /// A stream without a view of its credit answers zero.
+    fn in_flight(&self) -> u32 {
+        0
+    }
 }
 
 /// The files capability of one Service.
@@ -77,8 +85,12 @@ pub struct FilesService {
     more_parts: AtomicU64,
     /// The number of reads that ended because the stream went first.
     reads_cancelled: AtomicU64,
+    /// The number of writes that ended because the stream went first.
+    writes_cancelled: AtomicU64,
     /// The test hooks of a read.
     read_hooks: Arc<transfer::ReadHooks>,
+    /// The test hooks of a write.
+    write_hooks: Arc<transfer::WriteHooks>,
 }
 
 impl FilesService {
@@ -119,6 +131,53 @@ impl FilesService {
     /// lets a caller see that this end stopped the read.
     pub fn reads_cancelled(&self) -> u64 {
         self.reads_cancelled.load(Ordering::Relaxed)
+    }
+
+    /// The number of writes that ended because the stream went first.
+    ///
+    /// A Controller that cancels a write, or a lost Session, closes the
+    /// stream. The temporary file then goes.
+    pub fn writes_cancelled(&self) -> u64 {
+        self.writes_cancelled.load(Ordering::Relaxed)
+    }
+
+    /// The most bytes that a read had in flight on its stream.
+    ///
+    /// The credit of the stream bounds the value. The value lets a
+    /// caller see that bound at work.
+    pub fn max_in_flight(&self) -> u64 {
+        self.read_hooks.max_in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Fail every later write with `ENOSPC` once it passes `offset`
+    /// bytes.
+    #[cfg(feature = "test-hooks")]
+    pub fn fail_write_at(&self, offset: u64) {
+        self.write_hooks.fail_at.store(offset, Ordering::Relaxed);
+    }
+
+    /// Hold the next write once it has written `offset` bytes.
+    ///
+    /// The writer waits until [`FilesService::release_write`] or until
+    /// its stream is gone. One write holds, once.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_write_at(&self, offset: u64) {
+        self.write_hooks.held.store(false, Ordering::Release);
+        self.write_hooks.released.store(false, Ordering::Release);
+        self.write_hooks.hold_at.store(offset, Ordering::Relaxed);
+    }
+
+    /// Whether a write holds at the offset of
+    /// [`FilesService::hold_write_at`].
+    #[cfg(feature = "test-hooks")]
+    pub fn write_held(&self) -> bool {
+        self.write_hooks.held.load(Ordering::Acquire)
+    }
+
+    /// Let the held write go on.
+    #[cfg(feature = "test-hooks")]
+    pub fn release_write(&self) {
+        self.write_hooks.released.store(true, Ordering::Release);
     }
 
     /// Flip the first byte of one chunk of every later read.
@@ -179,6 +238,7 @@ impl FilesService {
                 return;
             }
         };
+        tracing::info!(request = request.kind(), "files request");
         let Some(home) = self.home() else {
             let _ = send_error(
                 &mut stream,
@@ -204,6 +264,28 @@ impl FilesService {
                     == transfer::ReadEnd::Cancelled
                 {
                     self.reads_cancelled.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            FilesMsg::Write {
+                path,
+                name,
+                overwrite,
+                mode,
+                mtime,
+                ..
+            } => {
+                let request = transfer::WriteRequest {
+                    path: fs::resolve(&home, &path),
+                    name: name.0,
+                    overwrite,
+                    mode,
+                    mtime,
+                };
+                let hooks = Arc::clone(&self.write_hooks);
+                if transfer::answer_write(&mut stream, request, hooks).await
+                    == transfer::WriteEnd::Cancelled
+                {
+                    self.writes_cancelled.fetch_add(1, Ordering::Relaxed);
                 }
             }
             _ => {

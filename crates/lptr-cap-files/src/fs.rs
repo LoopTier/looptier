@@ -6,11 +6,13 @@
 //! code of the protocol. Every call blocks, so the stream task runs it
 //! on the blocking pool.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lptr_ipc::{
     ERR_EXISTS, ERR_IO_ERROR, ERR_NAME_INVALID, ERR_NO_SPACE, ERR_NOT_A_FILE, ERR_NOT_A_FOLDER,
@@ -195,6 +197,151 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// The longest part of a name that a temporary name keeps, in bytes.
+///
+/// The temporary name adds 20 bytes to that part. A name of 255 bytes,
+/// the longest that Linux allows, then still gives a legal temporary
+/// name.
+pub const TEMPORARY_STEM_BYTES: usize = 200;
+
+/// The temporary name of a transfer: `.<name>.<8 hex>.lptr-part`.
+///
+/// A name over [`TEMPORARY_STEM_BYTES`] is cut to that length. A cut of
+/// a UTF-8 name keeps whole characters. The dot at the start hides the
+/// file, and the random part keeps two transfers apart.
+pub fn temporary_name(name: &OsStr, random: [u8; 4]) -> OsString {
+    let bytes = name.as_bytes();
+    let mut cut = bytes.len().min(TEMPORARY_STEM_BYTES);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+    }
+    let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut temporary = b".".to_vec();
+    temporary.extend_from_slice(&bytes[..cut]);
+    temporary.extend_from_slice(format!(".{hex}.lptr-part").as_bytes());
+    OsString::from_vec(temporary)
+}
+
+/// Create a new temporary file next to its final name.
+///
+/// The file takes the mode 0600, so no other account reads a partial
+/// copy. The create fails when the name exists, so two transfers never
+/// share one file. The answer is the path and the open file.
+pub fn create_temporary(final_path: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let name = final_path.file_name().unwrap_or_default();
+    let mut random = [0u8; 4];
+    getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+    let path = final_path.with_file_name(temporary_name(name, random));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    Ok((path, file))
+}
+
+/// Give a temporary file its final name, and never replace a name.
+///
+/// The call tries three ways in order. A rename with no replace comes
+/// first. A file system that refuses that flag gets a hard link and an
+/// unlink. A file system without hard links gets a rename after a
+/// check of the name. Only that last way leaves a short window. A name
+/// that exists gives [`io::ErrorKind::AlreadyExists`].
+pub fn commit_no_replace(temporary: &Path, final_path: &Path) -> io::Result<()> {
+    match rename_no_replace(temporary, final_path) {
+        Ok(()) => return Ok(()),
+        Err(error) if !refused_by_file_system(&error) => return Err(error),
+        Err(_) => {}
+    }
+    match fs::hard_link(temporary, final_path) {
+        Ok(()) => return fs::remove_file(temporary),
+        Err(error) if !refused_by_file_system(&error) => return Err(error),
+        Err(_) => {}
+    }
+    if fs::symlink_metadata(final_path).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(temporary, final_path)
+}
+
+/// Whether a file system refused a call that it does not support.
+///
+/// `EPERM` comes from a file system without hard links, such as FAT.
+fn refused_by_file_system(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS | libc::EPERM | libc::EXDEV)
+    ) || error.raw_os_error() == Some(libc::EOPNOTSUPP)
+}
+
+/// The C form of a path for a system call.
+fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+/// Rename a file, and fail when the new name exists.
+///
+/// Linux gives the flag to `renameat2` as `RENAME_NOREPLACE`.
+#[cfg(target_os = "linux")]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // SAFETY: both pointers point to NUL-terminated strings that live
+    // for the whole call. The call keeps no pointer after it returns.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Rename a file, and fail when the new name exists.
+///
+/// macOS gives the flag to `renamex_np` as `RENAME_EXCL`.
+#[cfg(target_os = "macos")]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // SAFETY: both pointers point to NUL-terminated strings that live
+    // for the whole call. The call keeps no pointer after it returns.
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The time of seconds and nanoseconds since 1970, also before 1970.
+///
+/// The nanoseconds count forward from the second, as [`parse_time`]
+/// gives them. A time that the system cannot hold gives nothing.
+pub fn system_time(secs: i64, nanos: u32) -> Option<SystemTime> {
+    let whole = if secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(secs.unsigned_abs()))?
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))?
+    };
+    whole.checked_add(Duration::from_nanos(u64::from(nanos)))
+}
+
+/// The time of a file as seconds and nanoseconds since 1970.
+///
+/// A time before 1970 gives negative seconds.
+pub fn file_time(meta: &fs::Metadata) -> (i64, u32) {
+    (meta.mtime(), u32::try_from(meta.mtime_nsec()).unwrap_or(0))
+}
+
 /// Read one entry without a follow of a link.
 ///
 /// `name` is the name of the entry in its folder. A link reports the
@@ -296,6 +443,70 @@ pub fn stat(path: &Path) -> Result<StatAnswer, FileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long name gives a temporary name of at most 255 bytes. A cut of
+    /// a UTF-8 name keeps whole characters.
+    ///
+    /// Falsification: drop the cut in `temporary_name`. A name of 255
+    /// bytes then gives 275 bytes, and the test goes RED.
+    #[test]
+    fn a_long_name_gives_a_legal_temporary_name() {
+        let random = [0xab, 0xcd, 0x01, 0x23];
+        assert_eq!(
+            temporary_name(OsStr::new("a.txt"), random),
+            OsStr::new(".a.txt.abcd0123.lptr-part")
+        );
+        let long = format!("{}{}", "n".repeat(199), "é".repeat(28));
+        assert_eq!(long.len(), 255);
+        let temporary = temporary_name(OsStr::new(&long), random);
+        assert!(temporary.len() <= 255, "{}", temporary.len());
+        let text = temporary.to_str().expect("whole characters stay UTF-8");
+        assert!(text.starts_with(&format!(".{}.", "n".repeat(199))));
+        assert!(text.ends_with(".abcd0123.lptr-part"));
+    }
+
+    /// A time before 1970 converts with its sign, and the nanoseconds
+    /// count forward from the second.
+    ///
+    /// Falsification: convert the seconds with `u64::try_from`. A time
+    /// before 1970 then gives nothing, and the test goes RED.
+    #[test]
+    fn a_time_before_1970_converts() {
+        let before = system_time(-1, 500_000_000).expect("a time before 1970");
+        assert_eq!(
+            UNIX_EPOCH.duration_since(before).expect("before 1970"),
+            Duration::from_millis(500)
+        );
+        let after = system_time(5, 7).expect("a time after 1970");
+        assert_eq!(
+            after.duration_since(UNIX_EPOCH).expect("after 1970"),
+            Duration::new(5, 7)
+        );
+    }
+
+    /// The commit never replaces a name: an existing name gives
+    /// `AlreadyExists`, and the temporary file stays for its owner.
+    ///
+    /// Falsification: let `commit_no_replace` call a plain rename. The
+    /// existing file is then replaced, and the test goes RED.
+    #[test]
+    fn the_commit_never_replaces_a_name() {
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let final_path = dir.path().join("a.txt");
+        let (temporary, mut file) = create_temporary(&final_path).expect("create");
+        use std::io::Write;
+        file.write_all(b"new").expect("write");
+        let mode = fs::metadata(&temporary).expect("stat").mode() & 0o777;
+        assert_eq!(mode, 0o600, "the temporary file is private");
+        fs::write(&final_path, b"mine").expect("write");
+        let error = commit_no_replace(&temporary, &final_path).expect_err("the name exists");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&final_path).expect("read"), b"mine");
+        fs::remove_file(&final_path).expect("remove");
+        commit_no_replace(&temporary, &final_path).expect("the name is free");
+        assert_eq!(fs::read(&final_path).expect("read"), b"new");
+        assert!(!temporary.exists(), "the temporary name is gone");
+    }
     use std::os::unix::fs::PermissionsExt;
 
     /// The home, `~`, `~/`, a relative path, and an absolute path each

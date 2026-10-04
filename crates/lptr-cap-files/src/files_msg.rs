@@ -233,6 +233,44 @@ pub enum FilesMsg {
         #[serde(with = "serde_bytes")]
         sha256: Vec<u8>,
     },
+    /// The request to write one file.
+    ///
+    /// The Controller sends the chunks and the end after `write_ready`.
+    Write {
+        /// The path of the file, or of its folder, as the person wrote it.
+        path: String,
+        /// The base name of the source. An existing folder at `path`
+        /// takes the file under this name.
+        #[serde(default)]
+        name: WireBytes,
+        /// Whether an existing file is replaced.
+        overwrite: bool,
+        /// The size of the source, when the Controller knows it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        /// The Unix mode bits of the source.
+        mode: u32,
+        /// The modification time of the source: RFC 3339, UTC.
+        mtime: String,
+    },
+    /// The Target holds its temporary file and waits for the chunks.
+    WriteReady {},
+    /// The end of the chunks of a write.
+    WriteEnd {
+        /// The SHA-256 of every byte that the Controller sent.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+    /// The last answer to a write: the file has its final name.
+    Written {
+        /// The absolute path of the file on the Target.
+        path: WireBytes,
+        /// The number of bytes that the Target wrote.
+        size: u64,
+        /// The SHA-256 of the bytes that the Target wrote.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
     /// The first part of a listing.
     DirEntries {
         /// The absolute path of the folder on the Target.
@@ -288,8 +326,31 @@ impl FilesMsg {
     pub fn is_request(&self) -> bool {
         matches!(
             self,
-            FilesMsg::DirList { .. } | FilesMsg::Stat { .. } | FilesMsg::Read { .. }
+            FilesMsg::DirList { .. }
+                | FilesMsg::Stat { .. }
+                | FilesMsg::Read { .. }
+                | FilesMsg::Write { .. }
         )
+    }
+
+    /// The wire word of the message type.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            FilesMsg::DirList { .. } => "dir_list",
+            FilesMsg::Stat { .. } => "stat",
+            FilesMsg::Read { .. } => "read",
+            FilesMsg::ReadBegin { .. } => "read_begin",
+            FilesMsg::Chunk { .. } => "chunk",
+            FilesMsg::ReadEnd { .. } => "read_end",
+            FilesMsg::Write { .. } => "write",
+            FilesMsg::WriteReady {} => "write_ready",
+            FilesMsg::WriteEnd { .. } => "write_end",
+            FilesMsg::Written { .. } => "written",
+            FilesMsg::DirEntries { .. } => "dir_entries",
+            FilesMsg::DirEntriesMore { .. } => "dir_entries_more",
+            FilesMsg::StatInfo { .. } => "stat_info",
+            FilesMsg::Error { .. } => "error",
+        }
     }
 
     /// Check every bound of the message.
@@ -300,11 +361,18 @@ impl FilesMsg {
             }
             FilesMsg::ReadBegin { mtime, .. } => bound("mtime", mtime.len(), MAX_LABEL_BYTES),
             FilesMsg::Chunk { data } => bound("data", data.len(), MAX_CHUNK_BYTES),
-            FilesMsg::ReadEnd { sha256, .. } => {
-                if sha256.len() != SHA256_BYTES {
-                    return Err(FilesMsgError::HashLength { len: sha256.len() });
-                }
-                Ok(())
+            FilesMsg::ReadEnd { sha256, .. } | FilesMsg::WriteEnd { sha256 } => hash_len(sha256),
+            FilesMsg::Write {
+                path, name, mtime, ..
+            } => {
+                bound("path", path.len(), MAX_PATH_BYTES)?;
+                bound("name", name.len(), MAX_NAME_BYTES)?;
+                bound("mtime", mtime.len(), MAX_LABEL_BYTES)
+            }
+            FilesMsg::WriteReady {} => Ok(()),
+            FilesMsg::Written { path, sha256, .. } => {
+                bound("path", path.len(), MAX_PATH_BYTES)?;
+                hash_len(sha256)
             }
             FilesMsg::DirEntries { path, entries, .. } => {
                 bound("path", path.len(), MAX_PATH_BYTES)?;
@@ -378,6 +446,14 @@ pub enum FilesMsgError {
 fn bound(field: &'static str, len: usize, max: usize) -> Result<(), FilesMsgError> {
     if len > max {
         return Err(FilesMsgError::FieldTooLong { field, len, max });
+    }
+    Ok(())
+}
+
+/// Check that a hash has the length of a SHA-256.
+fn hash_len(sha256: &[u8]) -> Result<(), FilesMsgError> {
+    if sha256.len() != SHA256_BYTES {
+        return Err(FilesMsgError::HashLength { len: sha256.len() });
     }
     Ok(())
 }
@@ -513,6 +589,23 @@ mod tests {
             FilesMsg::ReadEnd {
                 size: 5,
                 sha256: vec![7; SHA256_BYTES],
+            },
+            FilesMsg::Write {
+                path: "~/in".to_string(),
+                name: WireBytes::from("big.bin"),
+                overwrite: true,
+                size: Some(1 << 33),
+                mode: 0o755,
+                mtime: "1969-12-31T23:59:59.5Z".to_string(),
+            },
+            FilesMsg::WriteReady {},
+            FilesMsg::WriteEnd {
+                sha256: vec![9; SHA256_BYTES],
+            },
+            FilesMsg::Written {
+                path: WireBytes::from("/home/user/in/big.bin"),
+                size: 1 << 33,
+                sha256: vec![9; SHA256_BYTES],
             },
         ];
         for message in messages {
