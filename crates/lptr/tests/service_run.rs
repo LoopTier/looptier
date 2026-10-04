@@ -529,3 +529,42 @@ fn rejects_bad_tls_probe_stays_up() {
 
     drop(svc);
 }
+
+/// The service refuses a version 4 preamble before any TLS byte.
+///
+/// A device of version 4 dials the real service. The listener reads the
+/// preamble, refuses its version with the released word, and closes the
+/// connection. It sends no byte, and it keeps serving.
+///
+/// Falsification: accept version 4 next to 5 in `parse_preamble`
+/// (`lptr-proto`). The listener then waits for a TLS hello, no refusal
+/// line comes, and the case goes RED.
+#[test]
+fn a_version_four_preamble_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let mut svc = ServiceProcess::start(tmp.path());
+    let mut probe =
+        std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
+    probe
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("the read bound must apply");
+    use std::io::{Read, Write};
+    let mut preamble = lptr_proto::build_preamble(lptr_proto::DialKind::Linked);
+    assert_eq!(preamble[4], 5, "this release speaks version 5");
+    preamble[4] = 4;
+    probe
+        .write_all(&preamble)
+        .expect("the preamble must go out");
+    let mut answer = [0u8; 1];
+    let read = probe
+        .read(&mut answer)
+        .expect("the service must close, not stall");
+    assert_eq!(read, 0, "the service sends no TLS byte to a version 4 dial");
+    let line = svc.wait_for_log_line(
+        "inbound connection closed: protocol_version_required",
+        std::time::Duration::from_secs(10),
+    );
+    assert!(line.is_some(), "the service names the version refusal");
+    assert!(svc.is_alive(), "the service keeps serving");
+    drop(svc);
+}

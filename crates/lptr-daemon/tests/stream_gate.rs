@@ -209,6 +209,63 @@ impl Controller {
         }
     }
 
+    /// Open one stream and read its answer up to the end of the Session.
+    ///
+    /// The Target can close the connection before any answer. A failed
+    /// write or read then gives an answer with no acknowledgment, marked
+    /// as closed. Every read carries the deadline of the gate.
+    async fn open_until_end(&mut self, purpose: &str) -> Answer {
+        let stream_id = self
+            .session
+            .mux_mut()
+            .open_stream(purpose)
+            .expect("the stream must open");
+        let frame = self
+            .session
+            .mux()
+            .build_open_stream(stream_id, purpose)
+            .expect("the open frame must build");
+        let mut answer = Answer {
+            ack: None,
+            closed: false,
+        };
+        if write_frame(&mut self.stream, &frame).await.is_err() {
+            answer.closed = true;
+            return answer;
+        }
+        loop {
+            let read = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut self.stream))
+                .await
+                .expect("the Target must answer or close inside the deadline");
+            let Ok(frame) = read else {
+                answer.closed = true;
+                return answer;
+            };
+            let event = self
+                .session
+                .mux_mut()
+                .process_frame(&frame)
+                .expect("the frame of the Target must be valid");
+            match event {
+                Some(MuxEvent::Data {
+                    stream_id: id,
+                    data,
+                }) if id == stream_id => {
+                    answer.ack = Some(decode_stream_msg(&data).expect("the answer must decode"));
+                    if answer.admits() {
+                        return answer;
+                    }
+                }
+                Some(MuxEvent::StreamClosed { stream_id: id }) if id == stream_id => {
+                    answer.closed = true;
+                    return answer;
+                }
+                // A probe or a credit of the Target is no answer.
+                _ => {}
+            }
+        }
+    }
+
     /// Read one frame and report whether the stream carried it.
     ///
     /// The call returns `false` when the deadline passes with no frame.
@@ -352,13 +409,26 @@ impl Fixture {
     ///
     /// The second value is the request of the Session at the Service.
     async fn linked_session(&self) -> (Controller, SessionRequest) {
+        self.linked_session_dialed_by(false).await
+    }
+
+    /// Run one linked handshake, with the dialer of the Session record.
+    ///
+    /// The tie-break and the stream IDs read the dialer of each record.
+    /// With `service_dialed`, the Service record names the Service as
+    /// the dialer, and the Controller record names the peer.
+    async fn linked_session_dialed_by(&self, service_dialed: bool) -> (Controller, SessionRequest) {
         let (stream, outcome, peer_stream) = self.handshake(lptr_secure::DialKind::Linked).await;
         assert_eq!(
             outcome.mode(),
             SessionMode::Linked,
             "the linked dial must give a linked session"
         );
-        let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+        let session = Session::new(
+            outcome.peer_device_id().clone(),
+            outcome.mode(),
+            service_dialed,
+        );
         let request = self
             .daemon
             .admit_session(stream, outcome, session)
@@ -366,11 +436,11 @@ impl Fixture {
             .expect("the Service must admit the session");
         let controller = Controller {
             stream: peer_stream,
-            // The Controller dialed, so it is the initiator of the mux.
+            // The other end of the record is the initiator of the mux.
             session: Session::new(
                 self.daemon.identity().device_id().clone(),
                 SessionMode::Linked,
-                true,
+                !service_dialed,
             ),
         };
         (controller, request)
@@ -447,6 +517,174 @@ async fn terminal_stream_without_grant_gets_no_grant() {
             .grant_for(&fixture.peer.device_id())
             .is_none(),
         "the refusal must write no grant"
+    );
+}
+
+/// A peer cannot open a stream on a Session that drains.
+///
+/// The peer holds a grant and opens a terminal stream on its first
+/// Session. A second Session of the other dialer wins the tie-break, so
+/// the first one drains with its stream. The peer then ignores the drain and
+/// opens a second stream on the first Session. The gate refuses it with
+/// `session_draining`, closes it, and starts no provider. The open
+/// stream of the drain stays.
+///
+/// Falsification: remove the drain check from `handle_open_stream` in
+/// the mux. The gate then admits the stream, and the code goes RED.
+#[tokio::test]
+async fn a_peer_cannot_open_on_a_draining_session() {
+    let fixture = Fixture::start(Relation::Grant);
+    let peer = fixture.peer.device_id();
+
+    // A drain needs two dialers. The second Session wins the tie-break:
+    // the end with the smaller Device ID dials it.
+    let service_wins =
+        lptr_secure::session::tiebreak_keep_initiator(fixture.daemon.identity().device_id(), &peer);
+    let (mut controller, first) = fixture.linked_session_dialed_by(!service_wins).await;
+    let open = controller.open("terminal").await;
+    assert!(
+        controller.answer(open).await.admits(),
+        "the first stream opens"
+    );
+    assert_eq!(fixture.admitted_streams(), 1);
+
+    let (_second_controller, second) = fixture.linked_session_dialed_by(service_wins).await;
+    assert_ne!(second.id(), first.id(), "the second Session is active");
+    {
+        let table = fixture.daemon.sessions().lock().expect("the table lock");
+        assert_eq!(table.get(&peer).map(Session::id), Some(second.id()));
+        assert!(
+            table.is_draining(&peer, first.id()),
+            "the first Session drains"
+        );
+    }
+
+    let late = controller.open("terminal").await;
+    let answer = controller.answer(late).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_SESSION_DRAINING),
+        "the gate refuses an open on a draining Session: {answer:?}"
+    );
+    assert!(answer.closed, "the gate closes the refused stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        1,
+        "the refused stream starts no provider"
+    );
+    let table = fixture.daemon.sessions().lock().expect("the table lock");
+    assert!(table.is_draining(&peer, first.id()), "the drain goes on");
+    assert_eq!(
+        table
+            .get_by_id(&peer, first.id())
+            .map(|session| session.mux().data_stream_count()),
+        Some(1),
+        "the open stream of the drain stays"
+    );
+}
+
+/// A peer open in the window of a replacement gets no admission.
+///
+/// The peer holds a grant and a first Session with no stream. A second
+/// Session of the other dialer wins the tie-break. Admission reads no
+/// stream on the first Session, so it replaces that Session at once. A
+/// hold stops the admission after its table lock and before its wait for
+/// the old task. In that window the peer opens a terminal stream on the
+/// first Session. The first Session sends no answer to the open: no
+/// admission and no refusal. It ends before any answer, and nothing
+/// starts. The peer then opens on the second Session, and the gate
+/// admits that stream. The retry of a local open through the command
+/// path has its own test in the Session simulation.
+///
+/// Scope: the case proves that the replaced Session leaves the table
+/// before the first await after the stream count. It does not prove that
+/// the removal runs under the same lock as the count. The hold sits after
+/// the lock scope, so a removal just after that scope also passes.
+///
+/// Falsification: in `admit_tracked`, skip the invalidation in the lock
+/// scope that reads the streams. The old task then admits the open in
+/// the window, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_in_the_replacement_window_gets_no_admission() {
+    let fixture = Fixture::start(Relation::Grant);
+    let peer = fixture.peer.device_id();
+    let service_wins =
+        lptr_secure::session::tiebreak_keep_initiator(fixture.daemon.identity().device_id(), &peer);
+    let (mut controller, first) = fixture.linked_session_dialed_by(!service_wins).await;
+
+    // The second Session wins. Its admission stops in the window.
+    let hold = fixture
+        .daemon
+        .hold_next_replacement_for_test()
+        .expect("the hold must arm");
+    let (stream, outcome, second_stream) = fixture.handshake(lptr_secure::DialKind::Linked).await;
+    let session = Session::new(
+        outcome.peer_device_id().clone(),
+        outcome.mode(),
+        service_wins,
+    );
+    let second_id = session.id();
+    let daemon = Arc::clone(&fixture.daemon);
+    let admission =
+        tokio::spawn(async move { daemon.admit_session(stream, outcome, session).await });
+    assert!(
+        wait_until(STATE_WAIT, || hold.is_reached()).await,
+        "the admission must reach the window"
+    );
+
+    // The peer opens a stream on the first Session in the window.
+    let answer = controller.open_until_end("terminal").await;
+    assert!(
+        !answer.admits(),
+        "an open in the window must get no admission: {answer:?}"
+    );
+    assert!(
+        answer.ack.is_none(),
+        "the replaced Session sends no answer to the open: {answer:?}"
+    );
+    assert!(answer.closed, "the refused open must close: {answer:?}");
+    assert_eq!(
+        fixture.admitted_streams(),
+        0,
+        "nothing starts in the window"
+    );
+
+    hold.release();
+    let second = tokio::time::timeout(STATE_WAIT, admission)
+        .await
+        .expect("the admission must end after the release")
+        .expect("the admission task must not fail")
+        .expect("the second Session must be admitted");
+    assert_eq!(second.id(), second_id, "the second Session is active");
+    {
+        let table = fixture.daemon.sessions().lock().expect("the table lock");
+        assert_eq!(table.get(&peer).map(Session::id), Some(second_id));
+        assert!(
+            table.get_by_id(&peer, first.id()).is_none(),
+            "the first Session left the table"
+        );
+        assert!(table.draining(&peer).is_none(), "no Session drains");
+    }
+
+    // The retry on the winner passes the gate.
+    let mut retry = Controller {
+        stream: second_stream,
+        session: Session::new(
+            fixture.daemon.identity().device_id().clone(),
+            SessionMode::Linked,
+            !service_wins,
+        ),
+    };
+    let stream_id = retry.open("terminal").await;
+    let answer = retry.answer(stream_id).await;
+    assert!(
+        answer.admits(),
+        "the retry on the second Session must pass: {answer:?}"
+    );
+    assert_eq!(
+        fixture.admitted_streams(),
+        1,
+        "only the retry starts the work of its provider"
     );
 }
 

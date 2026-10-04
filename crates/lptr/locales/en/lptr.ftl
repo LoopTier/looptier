@@ -53,6 +53,7 @@ msg-ping-no-answer = the peer did not answer
 header-network = NETWORK
 header-latency = LATENCY
 header-active = ACTIVE
+state-draining = draining
 msg-no-paths = no paths
 
 # -- IPC errors --

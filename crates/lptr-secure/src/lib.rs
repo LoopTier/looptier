@@ -28,6 +28,8 @@ pub use config::{
     ALPN_V2, AlpnGatedResolver, SERVER_NAME_LABEL, ServerConfigs, client_config, require_alpn_v2,
     server_config, server_name,
 };
+#[cfg(any(test, feature = "test-util"))]
+pub use handshake::accept_as_version;
 pub use handshake::{HandshakeOutcome, accept, connect};
 /// The stream adapter that refuses every key refresh. Test use only.
 #[cfg(any(test, feature = "test-util"))]
@@ -128,6 +130,13 @@ pub enum SecureError {
         /// The maximum allowed length.
         max: usize,
     },
+
+    /// The Session drains, so it takes no new stream.
+    ///
+    /// The loser of a simultaneous dial keeps its open streams until they
+    /// end. A new stream goes to the active Session of the peer.
+    #[error("the session drains and takes no new stream")]
+    SessionDraining,
 
     /// The send credit of a stream is too small for the data.
     ///

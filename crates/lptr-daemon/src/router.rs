@@ -418,7 +418,8 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 ///
 /// Resolves the target, dials if no live session exists, then returns
 /// one Local path row with the peer's address, port, the last measured
-/// latency, and the current-path marker.
+/// latency, and the current-path marker. A draining Session of the peer
+/// adds its row (see [`mark_draining`]).
 async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let pp: PointParams = match decode_params(params) {
         Ok(v) => v,
@@ -530,6 +531,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 // Mark Local active only when a session exists AND its
                 // connected_profile is None (Local path).
                 active: matches!(session_profile, Some(None)),
+                draining: false,
             });
         }
     }
@@ -566,6 +568,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             port: *p,
             latency_us: None,
             active: session_profile.as_ref().and_then(|sp| sp.as_deref()) == Some(pid.as_str()),
+            draining: false,
         });
     }
 
@@ -585,8 +588,22 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 port,
                 latency_us: None,
                 active: true,
+                draining: false,
             });
         }
+    }
+
+    // A draining Session of the peer shows in its own row.
+    let draining = daemon.sessions().lock().ok().and_then(|table| {
+        table.draining(&peer_id).map(|session| {
+            (
+                session.connected_profile().map(str::to_string),
+                session.connected_addr().map(|(a, p)| (a.to_string(), p)),
+            )
+        })
+    });
+    if let Some((profile, addr)) = draining {
+        mark_draining(&mut paths, profile.as_deref(), addr);
     }
 
     let result = PathsResult { paths };
@@ -595,6 +612,38 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
     }
+}
+
+/// Mark the row of a draining Session in the paths of a peer.
+///
+/// `profile` names the network of the Session: nothing for Local.
+/// A row of that network that no Session uses reads draining. With no
+/// such row, a new row of that network reads draining. Its address comes
+/// from a row of the same network, else from the Session. A draining
+/// Session takes no new stream, so its row shows no latency.
+fn mark_draining(paths: &mut Vec<PathInfo>, profile: Option<&str>, addr: Option<(String, u16)>) {
+    let network = profile.unwrap_or("local");
+    if let Some(row) = paths
+        .iter_mut()
+        .find(|row| row.network == network && !row.active && !row.draining)
+    {
+        row.draining = true;
+        row.latency_us = None;
+        return;
+    }
+    let (address, port) = match (paths.iter().find(|row| row.network == network), addr) {
+        (Some(row), _) => (row.address.clone(), row.port),
+        (None, Some(addr)) => addr,
+        (None, None) => (String::new(), 0),
+    };
+    paths.push(PathInfo {
+        network: network.to_string(),
+        address,
+        port,
+        latency_us: None,
+        active: false,
+        draining: true,
+    });
 }
 
 /// Handle the `control_status` command.
@@ -848,10 +897,12 @@ async fn handle_grant_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
 /// Handle the `grant_revoke` command.
 ///
-/// The command removes the grant, closes every Session with the Point,
-/// and ends its streamed exec children. The record stays when this Point also
-/// controls the Point. A Point without a grant gets the `no_grant`
-/// error, and nothing changes.
+/// The command removes the grant and ends the streamed exec children of
+/// the Point. Each Session with the Point closes the streams that the
+/// Point opened. A Session with no stream of this end ends. A Session
+/// with a stream of this end stays for that stream. The record stays
+/// when this Point also controls the Point. A Point without a grant gets
+/// the `no_grant` error, and nothing changes.
 async fn handle_grant_revoke(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let pp: PointParams = match decode_params(params) {
         Ok(v) => v,

@@ -569,13 +569,16 @@ pub struct Daemon {
     session_admissions: session_lifecycle::AdmissionMap,
     /// The admission places that the candidates of each Point hold.
     ///
-    /// The Service holds one candidate of a Point in admission. A
-    /// further candidate of that Point finds no place and ends at once.
+    /// The Service holds one candidate of each dialer of a Point in
+    /// admission. A further candidate of that Point and dialer finds no
+    /// place and ends at once.
     admission_places: session_lifecycle::AdmissionPlaces,
     /// The authenticated connections of the Service, keyed by Point.
     ///
-    /// A grant revocation cancels the connections of the Point and
-    /// counts their ends.
+    /// A removal of the Point cancels its connections. A grant
+    /// revocation asks each Session task of the Point to close the
+    /// streams of the Point. It cancels the other connections and counts
+    /// the Sessions that end.
     connections: session_lifecycle::ConnectionMap,
     /// The network registry.
     network_registry: Arc<Mutex<network::registry::Registry>>,
@@ -632,6 +635,9 @@ pub struct Daemon {
     /// a key update. Production keeps the triggers of the protocol.
     #[cfg(any(test, feature = "test-util"))]
     key_update_triggers: Mutex<Option<(u64, Duration)>>,
+    /// Whether the gate serves a terminal stream with an echo. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    echo_streams: Arc<std::sync::atomic::AtomicBool>,
     /// The write bound of a new Session. Test use only.
     ///
     /// A simulation lowers the bound, so a case reads a peer that
@@ -1075,6 +1081,10 @@ pub struct StreamGate {
     providers: Arc<Mutex<ProviderRegistry>>,
     /// The terminal capability of the Service.
     terminal: Arc<TerminalService>,
+    /// Whether a terminal stream gets an echo in place of the relay.
+    /// Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    echo: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StreamGate {
@@ -1088,6 +1098,8 @@ impl StreamGate {
             trust_store,
             providers,
             terminal,
+            #[cfg(any(test, feature = "test-util"))]
+            echo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1120,6 +1132,12 @@ impl StreamGate {
                     return false;
                 };
                 let name = record.display_name.clone();
+                #[cfg(any(test, feature = "test-util"))]
+                if self.echo.load(std::sync::atomic::Ordering::SeqCst) {
+                    drop(store);
+                    serve_echo_for_test(handle);
+                    return true;
+                }
                 self.terminal.serve(handle, peer.clone(), name);
                 drop(store);
                 true
@@ -1204,6 +1222,27 @@ impl std::fmt::Debug for StreamGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamGate").finish_non_exhaustive()
     }
+}
+
+/// Send every body of one stream back to its opener. Test use only.
+#[cfg(any(test, feature = "test-util"))]
+fn serve_echo_for_test(handle: StreamHandle) {
+    tokio::spawn(async move {
+        let mut handle = handle;
+        while let Some(event) = handle.recv().await {
+            match event {
+                StreamEvent::Data(body) => {
+                    let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                    if handle.send(body).await.is_err() {
+                        break;
+                    }
+                    let _ = handle.grant_credit(len).await;
+                }
+                StreamEvent::Credit(_) => {}
+                StreamEvent::Closed => break,
+            }
+        }
+    });
 }
 
 /// Return true when the peer holds a grant on this Point.
@@ -1752,6 +1791,8 @@ impl Daemon {
             #[cfg(any(test, feature = "test-util"))]
             key_update_triggers: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
+            echo_streams: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-util"))]
             session_write_stall: Mutex::new(None),
         })
     }
@@ -1840,11 +1881,27 @@ impl Daemon {
     /// Every admitted linked Session carries one gate. The gate reads
     /// the trust store and the provider registry of this Service.
     pub fn stream_gate(&self) -> StreamGate {
-        StreamGate::new(
+        #[allow(unused_mut)]
+        let mut gate = StreamGate::new(
             Arc::clone(&self.trust_store),
             Arc::clone(&self.providers),
             Arc::clone(&self.terminal),
-        )
+        );
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            gate.echo = Arc::clone(&self.echo_streams);
+        }
+        gate
+    }
+
+    /// Serve every admitted terminal stream with an echo. Test use only.
+    ///
+    /// A simulation of two Services reads the bytes of a stream back
+    /// with no session holder. The gate and its grant check stay.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn echo_streams_for_test(&self) {
+        self.echo_streams
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Set the key update triggers of every new Session. Test use only.
@@ -2906,6 +2963,27 @@ impl Daemon {
         }
     }
 
+    /// Run the first step of a Service stop: end every Session.
+    ///
+    /// The call sets the shutdown flag first, so no pending admission
+    /// adds a Session after the clear. It then drops every command
+    /// channel and replaces the Session table with an empty one. Each
+    /// Session task then sees its missing entry and closes its streams.
+    /// The TLS state of each connection goes with them. An active
+    /// Session and a draining Session end in the same way.
+    ///
+    /// A poisoned lock skips its clear. The process exit that follows a
+    /// Service stop then drops the state.
+    pub fn stop_sessions(&self) {
+        self.signal_shutdown();
+        if let Ok(mut channels) = self.session_channels.lock() {
+            channels.clear();
+        }
+        if let Ok(mut sessions) = self.sessions.lock() {
+            *sessions = lptr_secure::session::SessionTable::new(self.identity.device_id().clone());
+        }
+    }
+
     /// Return the link direction of every record that holds a marker.
     ///
     /// The map keys are the full Device IDs. A Point without a record
@@ -3374,6 +3452,8 @@ enum SessionCloseReason {
     CommandChannelClosed,
     LockPoisoned,
     PeerSilent,
+    /// The draining Session lost its last data stream.
+    Drained,
 }
 
 impl SessionCloseReason {
@@ -3410,6 +3490,7 @@ impl SessionCloseReason {
             Self::CommandChannelClosed => "command_channel_closed",
             Self::LockPoisoned => "lock_poisoned",
             Self::PeerSilent => "peer_silent",
+            Self::Drained => "drained",
         }
     }
 }
@@ -3592,9 +3673,15 @@ struct SessionTaskContext {
     gate: Option<StreamGate>,
     /// The cancel signal of the connection of this Session.
     ///
-    /// Session admission sets the signal. A grant revocation turns it
-    /// on, and the loop then ends like a removed Session.
+    /// Session admission sets the signal. The removal of the peer turns
+    /// it on, and the loop then ends like a removed Session.
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The revocation requests of the connection of this Session.
+    ///
+    /// Session admission sets the signal. A grant revocation asks the
+    /// loop to close the streams that the peer opened. A Session with no
+    /// stream of this end then ends like a removed Session.
+    peer_close: Option<session_lifecycle::PeerCloseSignal>,
     /// The bound of one write of this Session.
     ///
     /// The loop closes the Session when a write holds this long. A
@@ -3643,6 +3730,7 @@ impl SessionTaskContext {
             channel_identity,
             gate: None,
             cancel: None,
+            peer_close: None,
             write_stall: Duration::from_secs(SESSION_WRITE_STALL_SECS),
         }
     }
@@ -3797,12 +3885,16 @@ struct GatedSession<'a> {
 /// The return value names the capability of an admitted stream. The
 /// caller then gives that stream to its provider. An error is the
 /// reason that ends the session.
+///
+/// A `refusal` code skips the gate and refuses the stream with that
+/// code. A draining Session answers every open of the peer this way.
 async fn answer_stream_open<S>(
     stream: &mut S,
     key_update: &mut lptr_secure::KeyUpdatePolicy,
     live: &GatedSession<'_>,
     stream_id: u32,
     purpose: &str,
+    refusal: Option<&'static str>,
 ) -> Result<Option<Capability>, SessionCloseReason>
 where
     S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
@@ -3814,11 +3906,12 @@ where
         gate,
         write_stall,
     } = *live;
-    let answer = match gate {
-        Some(gate) => gate.answer(peer_id, purpose),
+    let answer = match (refusal, gate) {
+        (Some(code), _) => GateAnswer::Refuse(code),
+        (None, Some(gate)) => gate.answer(peer_id, purpose),
         // A session that no Service admitted holds no state to decide
         // with. It serves no stream.
-        None => GateAnswer::NoGate,
+        (None, None) => GateAnswer::NoGate,
     };
 
     // Every answer writes one line, and one line only.
@@ -3869,11 +3962,7 @@ where
         let mut table = sessions
             .lock()
             .map_err(|_| SessionCloseReason::LockPoisoned)?;
-        let session = match table.get_mut(peer_id) {
-            Some(session) if Some(session.id()) == session_id => session,
-            Some(_) => return Err(SessionCloseReason::SessionReplaced),
-            None => return Err(SessionCloseReason::SessionRemoved),
-        };
+        let session = session_by_id(&mut table, peer_id, session_id)?;
         let body = match answer {
             GateAnswer::Admit | GateAnswer::GrantWritten => Some(StreamMsg::admit()),
             GateAnswer::Refuse(code) => Some(StreamMsg::refuse(code)),
@@ -3918,6 +4007,27 @@ where
     })
 }
 
+/// Find the Session of one task by its ID, active or draining.
+///
+/// A Session that left both slots gives the reason of its end. Another
+/// active Session of the peer means a replacement. No active Session
+/// means a removal.
+fn session_by_id<'a>(
+    table: &'a mut lptr_secure::session::SessionTable,
+    peer: &DeviceId,
+    id: Option<lptr_secure::session::SessionId>,
+) -> Result<&'a mut lptr_secure::session::Session, SessionCloseReason> {
+    let gone = if table.get(peer).is_some() {
+        SessionCloseReason::SessionReplaced
+    } else {
+        SessionCloseReason::SessionRemoved
+    };
+    match id {
+        Some(id) => table.get_by_id_mut(peer, id).ok_or(gone),
+        None => Err(gone),
+    }
+}
+
 /// Run one call on the mux of a live session.
 ///
 /// The call holds the table lock while it works on the mux. The work is
@@ -3934,11 +4044,7 @@ fn with_mux<T>(
         .sessions
         .lock()
         .map_err(|_| SessionCloseReason::LockPoisoned)?;
-    let session = match table.get_mut(live.peer_id) {
-        Some(session) if Some(session.id()) == live.session_id => session,
-        Some(_) => return Err(SessionCloseReason::SessionReplaced),
-        None => return Err(SessionCloseReason::SessionRemoved),
-    };
+    let session = session_by_id(&mut table, live.peer_id, live.session_id)?;
     Ok(work(session.mux_mut()))
 }
 
@@ -3991,6 +4097,61 @@ where
         Ok(Err(_)) => Err(SessionCloseReason::KeyUpdateFailed),
         Err(_) => Err(SessionCloseReason::WriteStalled),
     }
+}
+
+/// Wait for the next revocation request of a Session.
+///
+/// A Session without the signal waits on nothing.
+async fn next_revoke(signal: &mut Option<session_lifecycle::PeerCloseSignal>) {
+    match signal {
+        Some(signal) => signal.requested().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Count the open data streams that this end opened on a mux.
+fn own_stream_count(mux: &lptr_secure::mux::Mux) -> usize {
+    mux.data_stream_ids()
+        .into_iter()
+        .filter(|id| !mux.is_peer_stream(*id))
+        .count()
+}
+
+/// Close every open data stream that the peer opened on a Session.
+///
+/// The owner of each stream reads the close. The peer reads one close
+/// frame for each stream. The streams of this end stay. The return
+/// value is the number of closed streams.
+async fn close_peer_streams<S>(
+    stream: &mut S,
+    key_update: &mut lptr_secure::KeyUpdatePolicy,
+    live: &GatedSession<'_>,
+    open: &mut OpenStreams,
+) -> Result<usize, SessionCloseReason>
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    let peer_streams = with_mux(live, |mux| {
+        mux.data_stream_ids()
+            .into_iter()
+            .filter(|id| mux.is_peer_stream(*id))
+            .collect::<Vec<_>>()
+    })?;
+    for &stream_id in &peer_streams {
+        if open.contains_key(&stream_id) {
+            close_handed_stream(stream, key_update, live, open, stream_id).await?;
+            continue;
+        }
+        // A stream with no owner closes on the mux alone.
+        let frame = with_mux(live, |mux| {
+            let frame = mux.build_close_stream(stream_id);
+            mux.close_stream(stream_id);
+            frame
+        })?
+        .map_err(|_| SessionCloseReason::ProtocolViolation)?;
+        write_session_frame(stream, key_update, &frame, live.write_stall).await?;
+    }
+    Ok(peer_streams.len())
 }
 
 /// Close one handed-out stream from this end.
@@ -4359,8 +4520,19 @@ where
         mut channel_identity,
         gate,
         cancel,
+        peer_close,
         write_stall,
     } = context;
+    // A revocation reaches the end arm of the loop first. That arm
+    // ends a Session with no stream of this end at once, so a held
+    // write never delays it. Else it hands the close of the streams
+    // of the peer to the loop.
+    let peer_close_answer = peer_close
+        .as_ref()
+        .map(session_lifecycle::PeerCloseSignal::answer);
+    let mut peer_close = peer_close;
+    let close_peer_streams_now = tokio::sync::Notify::new();
+    let close_peer_streams_now = &close_peer_streams_now;
 
     // Pending PONG waiters keyed by token.
     let mut pong_waiters: PongWaiters = HashMap::new();
@@ -4382,14 +4554,10 @@ where
     let state = match (is_dialer, invalidation) {
         (Some(is_dialer), Some(invalidation)) => Ok((is_dialer, invalidation)),
         _ => (|| {
-            let st = sessions
+            let mut st = sessions
                 .lock()
                 .map_err(|_| SessionCloseReason::LockPoisoned)?;
-            let session = match st.get(&peer_id) {
-                Some(session) if Some(session.id()) == session_id => session,
-                Some(_) => return Err(SessionCloseReason::SessionReplaced),
-                None => return Err(SessionCloseReason::SessionRemoved),
-            };
+            let session = session_by_id(&mut st, &peer_id, session_id)?;
             let ch = session_channels
                 .lock()
                 .map_err(|_| SessionCloseReason::LockPoisoned)?;
@@ -4436,6 +4604,12 @@ where
                             gate: gate.as_ref(),
                             write_stall,
                         };
+                        // A draining Session closes after its last data
+                        // stream. Every event that ends a stream passes
+                        // this loop, so the check here sees each end.
+                        if matches!(with_mux(&live, |mux| mux.is_drained()), Ok(true)) {
+                            break SessionCloseReason::Drained;
+                        }
                         if let Err(reason) = flush_stream_bodies(
                             &mut stream,
                             &mut key_update,
@@ -4474,10 +4648,9 @@ where
                                     Ok(g) => g,
                                     Err(_) => break SessionCloseReason::LockPoisoned,
                                 };
-                                let session = match st.get_mut(&peer_id) {
-                                    Some(s) if Some(s.id()) == session_id => s,
-                                    Some(_) => break SessionCloseReason::SessionReplaced,
-                                    None => break SessionCloseReason::SessionRemoved,
+                                let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                    Ok(s) => s,
+                                    Err(reason) => break reason,
                                 };
                                 session.mux_mut().process_frame(&frame)
                             };
@@ -4490,10 +4663,9 @@ where
                                             Ok(g) => g,
                                             Err(_) => break SessionCloseReason::LockPoisoned,
                                         };
-                                        let session = match st.get_mut(&peer_id) {
-                                            Some(s) if Some(s.id()) == session_id => s,
-                                            Some(_) => break SessionCloseReason::SessionReplaced,
-                                            None => break SessionCloseReason::SessionRemoved,
+                                        let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                            Ok(s) => s,
+                                            Err(reason) => break reason,
                                         };
                                         session.mux_mut().build_pong(token)
                                     };
@@ -4543,6 +4715,7 @@ where
                                         &live,
                                         stream_id,
                                         &purpose,
+                                        None,
                                     )
                                     .await;
                                     let admitted = match gated {
@@ -4575,6 +4748,33 @@ where
                                         }
                                     }
                                 }
+                                Ok(Some(lptr_secure::mux::MuxEvent::OpenRefused {
+                                    stream_id,
+                                    purpose,
+                                })) => {
+                                    // The peer opened a stream on this
+                                    // draining Session. The gate refuses
+                                    // it, and nothing starts for it.
+                                    let live = GatedSession {
+                                        sessions: sessions.as_ref(),
+                                        peer_id: &peer_id,
+                                        session_id,
+                                        gate: gate.as_ref(),
+                                        write_stall,
+                                    };
+                                    if let Err(reason) = answer_stream_open(
+                                        &mut stream,
+                                        &mut key_update,
+                                        &live,
+                                        stream_id,
+                                        &purpose,
+                                        Some(lptr_ipc::ERR_SESSION_DRAINING),
+                                    )
+                                    .await
+                                    {
+                                        break reason;
+                                    }
+                                }
                                 Ok(Some(lptr_secure::mux::MuxEvent::Data { stream_id, data }))
                                     if grant_waiter
                                         .as_ref()
@@ -4592,10 +4792,9 @@ where
                                             Ok(g) => g,
                                             Err(_) => break SessionCloseReason::LockPoisoned,
                                         };
-                                        let session = match st.get_mut(&peer_id) {
-                                            Some(s) if Some(s.id()) == session_id => s,
-                                            Some(_) => break SessionCloseReason::SessionReplaced,
-                                            None => break SessionCloseReason::SessionRemoved,
+                                        let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                            Ok(s) => s,
+                                            Err(reason) => break reason,
                                         };
                                         let frame = session.mux().build_close_stream(stream_id);
                                         session.mux_mut().close_stream(stream_id);
@@ -4795,10 +4994,9 @@ where
                                             Ok(g) => g,
                                             Err(_) => break SessionCloseReason::LockPoisoned,
                                         };
-                                        let session = match st.get_mut(&peer_id) {
-                                            Some(s) if Some(s.id()) == session_id => s,
-                                            Some(_) => break SessionCloseReason::SessionReplaced,
-                                            None => break SessionCloseReason::SessionRemoved,
+                                        let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                            Ok(s) => s,
+                                            Err(reason) => break reason,
                                         };
                                         session.mux_mut().build_ping(token)
                                     };
@@ -4872,10 +5070,9 @@ where
                                             Ok(g) => g,
                                             Err(_) => break SessionCloseReason::LockPoisoned,
                                         };
-                                        let session = match st.get_mut(&peer_id) {
-                                            Some(s) if Some(s.id()) == session_id => s,
-                                            Some(_) => break SessionCloseReason::SessionReplaced,
-                                            None => break SessionCloseReason::SessionRemoved,
+                                        let session = match session_by_id(&mut st, &peer_id, session_id) {
+                                            Ok(s) => s,
+                                            Err(reason) => break reason,
                                         };
                                         session
                                             .mux_mut()
@@ -4892,6 +5089,12 @@ where
                                     };
                                     let (stream_id, frame) = match opened {
                                         Ok(opened) => opened,
+                                        // A stale request met the drain. The Session
+                                        // stays and the caller reads that it ended.
+                                        Err(lptr_secure::SecureError::SessionDraining) => {
+                                            let _ = reply.send(GrantStreamAnswer::SessionEnded);
+                                            continue;
+                                        }
                                         Err(_) => break SessionCloseReason::ProtocolViolation,
                                     };
                                     if let Err(reason) = write_session_frame(
@@ -5006,6 +5209,50 @@ where
                                 }
                                 None => break SessionCloseReason::CommandChannelClosed,
                             }
+                        }
+                        () = close_peer_streams_now.notified() => {
+                            // A grant revocation closes the streams that
+                            // the peer opened. The streams of this end stay.
+                            let live = GatedSession {
+                                sessions: sessions.as_ref(),
+                                peer_id: &peer_id,
+                                session_id,
+                                gate: gate.as_ref(),
+                                write_stall,
+                            };
+                            let closed = match close_peer_streams(
+                                &mut stream,
+                                &mut key_update,
+                                &live,
+                                &mut open_streams,
+                            )
+                            .await
+                            {
+                                Ok(closed) => closed,
+                                Err(reason) => break reason,
+                            };
+                            let own = match with_mux(&live, |mux| own_stream_count(mux)) {
+                                Ok(own) => own,
+                                Err(reason) => break reason,
+                            };
+                            // The last stream of this end can end in the
+                            // meantime. The Session then ends, as before.
+                            if own == 0 {
+                                if let Some(answer) = &peer_close_answer {
+                                    answer.ended_by_revoke();
+                                }
+                                break SessionCloseReason::SessionRemoved;
+                            }
+                            if let Some(answer) = &peer_close_answer {
+                                answer.keep();
+                            }
+                            tracing::debug!(
+                                peer = %peer_id.short(),
+                                session_id = session_id.map(SessionId::as_u64),
+                                closed,
+                                own,
+                                "a revoke closed the streams of the peer; the session stays for the streams of this end"
+                            );
                         }
                         (stream_id, work) = next_stream_message(&mut open_streams, &mut stream_cursor) => {
                             let live = GatedSession {
@@ -5127,16 +5374,39 @@ where
                     None => std::future::pending().await,
                 }
             };
+            let end_sessions = Arc::clone(&sessions);
+            let end_peer = peer_id.clone();
+            let end_answer = peer_close_answer.clone();
             let ending = async move {
-                tokio::select! {
-                    biased;
-                    _ = invalidated.changed() => {
-                        match *invalidated.borrow() {
-                            Some(lptr_secure::session::SessionInvalidation::Replaced) => SessionCloseReason::SessionReplaced,
-                            _ => SessionCloseReason::SessionRemoved,
+                tokio::pin!(cancelled);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = invalidated.changed() => {
+                            return match *invalidated.borrow() {
+                                Some(lptr_secure::session::SessionInvalidation::Replaced) => SessionCloseReason::SessionReplaced,
+                                _ => SessionCloseReason::SessionRemoved,
+                            };
+                        }
+                        () = &mut cancelled => return SessionCloseReason::SessionRemoved,
+                        () = next_revoke(&mut peer_close) => {
+                            // A Session that carries a stream of this end
+                            // stays. Every other Session ends here.
+                            let own = end_sessions.lock().ok().and_then(|mut table| {
+                                session_by_id(&mut table, &end_peer, session_id)
+                                    .ok()
+                                    .map(|session| own_stream_count(session.mux()))
+                            });
+                            if own.is_some_and(|own| own > 0) {
+                                close_peer_streams_now.notify_one();
+                            } else {
+                                if let Some(answer) = &end_answer {
+                                    answer.ended_by_revoke();
+                                }
+                                return SessionCloseReason::SessionRemoved;
+                            }
                         }
                     }
-                    () = cancelled => SessionCloseReason::SessionRemoved,
                 }
             };
             tokio::select! {
@@ -5231,11 +5501,11 @@ where
 pub enum DialError {
     /// Another dial of the peer holds its admission or its Session.
     ///
-    /// One candidate of a peer runs its admission at a time. The error
-    /// comes when the admission place is taken. It also comes when the
-    /// wait for the Session of another dial ends with no Session. A dial
-    /// for a named network gives it when each of its dials ended on a
-    /// Session that closed.
+    /// One dial of this end runs the admission of a peer at a time. The
+    /// error comes when the admission place of that dial is taken. It
+    /// also comes when the wait for the Session of another dial ends
+    /// with no Session. A dial for a named network gives it when each of
+    /// its dials ended on a Session that closed.
     AdmissionBusy,
     /// The peer is not in the trust store.
     NoLink,
@@ -5352,43 +5622,25 @@ pub enum ReverseGrantError {
 /// Another command of this Point can hold the dial gate past the bound
 /// of the wait. The error is then [`DialError::GateBusy`], and the call
 /// opens no stream, even on a live Session.
+///
+/// The first open can meet the drain of its Session, as a terminal open
+/// can. It then retries once on the active Session of the peer, with
+/// the same triggers and the same wait. The retry takes the gate again.
 pub async fn grant_add_over_session(
     daemon: &Arc<Daemon>,
     peer: &DeviceId,
 ) -> Result<GrantStreamAnswer, ReverseGrantError> {
-    // The dial gate of the Point stays held to the answer of the peer.
-    // The grant stream has no local open reply, so only that answer
-    // proves the stream. A command that waits at the gate then reads it.
-    let Some((opened, hold)) =
-        router::dial_under_gate(daemon, peer, None, PING_DIAL_GATE_WAIT).await
-    else {
-        return Err(ReverseGrantError::Dial(DialError::GateBusy));
+    let answer = match open_grant_stream(daemon, peer, None).await? {
+        GrantOpen::Answer(answer) => answer,
+        GrantOpen::Retry(failed, trigger) => {
+            ipc_server::log_retry(peer, failed, trigger);
+            match open_grant_stream(daemon, peer, Some(failed)).await? {
+                GrantOpen::Answer(answer) => answer,
+                // The retry answers each failure, so this arm takes no input.
+                GrantOpen::Retry(..) => GrantStreamAnswer::SessionEnded,
+            }
+        }
     };
-    let request = opened.map_err(ReverseGrantError::Dial)?;
-
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    if request
-        .try_send(SessionCmd::OpenGrantStream { reply: reply_tx })
-        .is_err()
-    {
-        return Err(ReverseGrantError::Dial(DialError::ConnectFailed(
-            "the session to the peer ended".to_string(),
-        )));
-    }
-
-    let bound = Duration::from_secs(GRANT_STREAM_ANSWER_SECS);
-    let answer = match tokio::time::timeout(bound, reply_rx).await {
-        // The Session task dropped the channel. The Session of this
-        // Point ended under the command, and the peer sent nothing.
-        Ok(Err(_)) => GrantStreamAnswer::SessionEnded,
-        // The bound ran out. The Session stands, so the peer holds the
-        // answer back.
-        Err(_) => GrantStreamAnswer::NoAnswer,
-        Ok(Ok(answer)) => answer,
-    };
-    // The answer ends the use of the Session. The gate opens before the
-    // disk write of the grant, so a slow disk holds no other command.
-    drop(hold);
 
     if answer != GrantStreamAnswer::Written {
         return Ok(answer);
@@ -5409,6 +5661,96 @@ pub async fn grant_add_over_session(
         .add_grant(peer, &key, &name, lptr_trust::store::now_unix())
         .map_err(ReverseGrantError::Store)?;
     Ok(answer)
+}
+
+/// The end of one open of the reverse grant stream.
+enum GrantOpen {
+    /// The answer of the peer, or the end of the Session.
+    Answer(GrantStreamAnswer),
+    /// The open met the drain of its Session. The values name that
+    /// Session and the trigger of the retry.
+    Retry(lptr_secure::session::SessionId, ipc_server::RetryTrigger),
+}
+
+/// Open the reverse grant stream once, behind the dial gate of the Point.
+///
+/// `retry_of` is nothing on the first attempt. That attempt answers
+/// [`GrantOpen::Retry`] after the triggers of a terminal open. The retry
+/// names the Session of the first attempt. While that Session is still
+/// active here, the retry waits for another one.
+async fn open_grant_stream(
+    daemon: &Arc<Daemon>,
+    peer: &DeviceId,
+    retry_of: Option<lptr_secure::session::SessionId>,
+) -> Result<GrantOpen, ReverseGrantError> {
+    // The dial gate of the Point stays held to the answer of the peer.
+    // The grant stream has no local open reply, so only that answer
+    // proves the stream. A command that waits at the gate then reads it.
+    let Some((opened, hold)) =
+        router::dial_under_gate(daemon, peer, None, PING_DIAL_GATE_WAIT).await
+    else {
+        return Err(ReverseGrantError::Dial(DialError::GateBusy));
+    };
+    let request = opened.map_err(ReverseGrantError::Dial)?;
+    let request = match retry_of {
+        Some(failed) if request.id() == failed => {
+            ipc_server::other_active_session(daemon, peer, failed)
+                .await
+                .unwrap_or(request)
+        }
+        _ => request,
+    };
+    let first = retry_of.is_none();
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if request
+        .try_send(SessionCmd::OpenGrantStream { reply: reply_tx })
+        .is_err()
+    {
+        if first && ipc_server::lost_to_the_other_dialer(daemon, peer, &request).await {
+            return Ok(GrantOpen::Retry(
+                request.id(),
+                ipc_server::RetryTrigger::TieBreakLost,
+            ));
+        }
+        return Err(ReverseGrantError::Dial(DialError::ConnectFailed(
+            "the session to the peer ended".to_string(),
+        )));
+    }
+
+    let bound = Duration::from_secs(GRANT_STREAM_ANSWER_SECS);
+    let answer = match tokio::time::timeout(bound, reply_rx).await {
+        // The Session task dropped the channel. The Session of this
+        // Point ended under the command, and the peer sent nothing.
+        Ok(Err(_)) => GrantStreamAnswer::SessionEnded,
+        // The bound ran out. The Session stands, so the peer holds the
+        // answer back.
+        Err(_) => GrantStreamAnswer::NoAnswer,
+        Ok(Ok(answer)) => answer,
+    };
+    if first {
+        match &answer {
+            GrantStreamAnswer::Refused(code) if code == lptr_ipc::ERR_SESSION_DRAINING => {
+                return Ok(GrantOpen::Retry(
+                    request.id(),
+                    ipc_server::RetryTrigger::DrainRefusal,
+                ));
+            }
+            GrantStreamAnswer::SessionEnded
+                if ipc_server::lost_to_the_other_dialer(daemon, peer, &request).await =>
+            {
+                return Ok(GrantOpen::Retry(
+                    request.id(),
+                    ipc_server::RetryTrigger::TieBreakLost,
+                ));
+            }
+            _ => {}
+        }
+    }
+    // The answer ends the use of the Session. The gate opens before the
+    // disk write of the grant, so a slow disk holds no other command.
+    drop(hold);
+    Ok(GrantOpen::Answer(answer))
 }
 
 /// Dial a peer and return the original low-level command sender.

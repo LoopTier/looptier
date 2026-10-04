@@ -356,6 +356,7 @@ error-point-source-env = 포인트 "{ $value }"은(는) 환경 변수 LPTR_POINT
 error-point-unknown = 이 포인트가 제어하는 포인트 중 "{ $prefix }"와(과) 일치하는 포인트가 없습니다. `lptr control list`를 실행하여 목록을 확인하세요.
 error-session-on-other-network = 포인트와의 세션은 네트워크 { $network }을(를) 통해 연결되어 있으며 열린 스트림이 있습니다. 먼저 해당 스트림을 종료하거나 --network 플래그를 생략하세요.
 header-active = 활성
+state-draining = 종료 대기
 msg-default-point-cleared = 기본 포인트 { $name } ({ $short })의 설정을 해제했습니다. 현재 설정된 기본 포인트가 없습니다.
 msg-default-point-none = 설정된 기본 포인트가 없습니다
 msg-default-point-none-set = 기본 포인트가 설정되어 있지 않았습니다

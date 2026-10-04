@@ -14,12 +14,13 @@ pub const MAGIC: [u8; 4] = [0x4C, 0x50, 0x54, 0x52]; // "LPTR"
 
 /// The current protocol version.
 ///
-/// Version 4 is the version of this release. The layout of the preamble
-/// and the two dial-intent bytes are those of version 2. The content of
-/// the terminal stream changed: the session protocol replaced the exec
-/// messages. A device of version 3 therefore meets the refusal of the
-/// preamble.
-pub const PROTOCOL_VERSION: u8 = 4;
+/// Version 5 is the version of this release. The layout of the preamble
+/// and the two dial-intent bytes are those of version 2. The Session
+/// behavior changed: the loser of a simultaneous dial drains its streams.
+/// A stream open on such a Session gets the refusal `session_draining`.
+/// A device of version 4 therefore meets the refusal of the preamble.
+/// No fallback for version 4 exists.
+pub const PROTOCOL_VERSION: u8 = 5;
 
 /// Total preamble length in bytes.
 pub const PREAMBLE_LEN: usize = 8;
@@ -82,10 +83,20 @@ pub fn build_preamble(kind: DialKind) -> [u8; PREAMBLE_LEN] {
 /// magic, the version, the kind byte, or the reserved bytes are wrong. The
 /// listener closes the connection before any TLS byte on an error.
 pub fn parse_preamble(buf: &[u8; PREAMBLE_LEN]) -> Result<DialKind, ProtoError> {
+    parse_preamble_of(buf, PROTOCOL_VERSION)
+}
+
+/// Parse an 8-byte preamble for a listener of one protocol version.
+///
+/// A listener refuses every version other than its own.
+/// [`parse_preamble`] runs this rule with [`PROTOCOL_VERSION`]. A test
+/// runs it with the version of an earlier release. The listener of this
+/// code then speaks for that release.
+pub fn parse_preamble_of(buf: &[u8; PREAMBLE_LEN], version: u8) -> Result<DialKind, ProtoError> {
     if buf[0..4] != MAGIC {
         return Err(ProtoError::BadMagic);
     }
-    if buf[4] != PROTOCOL_VERSION {
+    if buf[4] != version {
         return Err(ProtoError::UnsupportedVersion { found: buf[4] });
     }
     let kind = DialKind::from_u8(buf[5])?;
@@ -417,25 +428,25 @@ mod tests {
 
     /// Both dial intents round-trip through build and parse.
     ///
-    /// The version byte of both preambles is 4, the version of this
+    /// The version byte of both preambles is 5, the version of this
     /// release.
     ///
     /// Falsification: write `0x00` in place of the kind byte in
     /// `build_preamble`. Both parse calls then fail, and the test goes RED.
-    /// Set `PROTOCOL_VERSION` back to 3. The two byte assertions then go
+    /// Set `PROTOCOL_VERSION` back to 4. The two byte assertions then go
     /// RED.
     #[test]
     fn preamble_roundtrip() {
         let link = build_preamble(DialKind::Link);
-        assert_eq!(link, [0x4C, 0x50, 0x54, 0x52, 0x04, 0x01, 0x00, 0x00]);
-        assert_eq!(link[4], 4, "the version byte must be 4");
+        assert_eq!(link, [0x4C, 0x50, 0x54, 0x52, 0x05, 0x01, 0x00, 0x00]);
+        assert_eq!(link[4], 5, "the version byte must be 5");
         assert_eq!(
             parse_preamble(&link).expect("the link preamble must parse"),
             DialKind::Link
         );
 
         let linked = build_preamble(DialKind::Linked);
-        assert_eq!(linked, [0x4C, 0x50, 0x54, 0x52, 0x04, 0x02, 0x00, 0x00]);
+        assert_eq!(linked, [0x4C, 0x50, 0x54, 0x52, 0x05, 0x02, 0x00, 0x00]);
         assert_eq!(
             parse_preamble(&linked).expect("the linked preamble must parse"),
             DialKind::Linked
@@ -445,7 +456,7 @@ mod tests {
     /// The kind byte carries the wire numbers of the two intents.
     ///
     /// The link dial is byte 1 and the linked dial is byte 2. Both run
-    /// under protocol version 4. A preamble of version 3 names a device
+    /// under protocol version 5. A preamble of version 4 names a device
     /// of the earlier release. The parse refuses it and names that
     /// version, so the person reads which device needs the upgrade.
     #[test]
@@ -460,15 +471,15 @@ mod tests {
             DialKind::from_u8(2).expect("kind 2 must parse"),
             DialKind::Linked
         );
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
         assert_eq!(build_preamble(DialKind::Link)[4], PROTOCOL_VERSION);
         assert_eq!(build_preamble(DialKind::Linked)[4], PROTOCOL_VERSION);
 
         let mut older = build_preamble(DialKind::Linked);
-        older[4] = 3;
+        older[4] = 4;
         match parse_preamble(&older) {
             Err(ProtoError::UnsupportedVersion { found }) => {
-                assert_eq!(found, 3, "the refusal must name the version of the dialer")
+                assert_eq!(found, 4, "the refusal must name the version of the dialer")
             }
             other => panic!("expected the version refusal, got {other:?}"),
         }

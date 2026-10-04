@@ -347,6 +347,7 @@ error-point-source-env = 節點「{ $value }」來自變數 LPTR_POINT。請變�
 error-point-unknown = 此節點控制的節點中，沒有與「{ $prefix }」相符的節點。請執行 `lptr control list` 檢視這些節點。
 error-session-on-other-network = 與該節點的工作階段透過網路 { $network } 執行，且有一個開啟的資料流。請先結束該資料流，或省略 --network。
 header-active = 使用中
+state-draining = 排空中
 msg-default-point-cleared = 預設裝置 { $name }（{ $short }）已移除。目前未設定預設裝置。
 msg-default-point-none = 未設定預設裝置
 msg-default-point-none-set = 先前未設定預設裝置

@@ -586,14 +586,7 @@ impl ExecFixture {
     /// relay of each stream then ends, and the holder ends each streamed
     /// child by the group rule.
     pub async fn stop_the_service(&self) {
-        self.daemon.signal_shutdown();
-        if let Ok(mut channels) = self.daemon.session_channels().lock() {
-            channels.clear();
-        }
-        if let Ok(mut sessions) = self.daemon.sessions().lock() {
-            *sessions =
-                lptr_secure::session::SessionTable::new(self.daemon.identity().device_id().clone());
-        }
+        self.daemon.stop_sessions();
     }
 
     /// Wait until the Session of the Target is gone.

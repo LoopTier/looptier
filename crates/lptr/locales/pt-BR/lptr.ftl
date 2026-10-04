@@ -355,6 +355,7 @@ error-point-source-env = o ponto "{ $value }" veio da variável LPTR_POINT. Alte
 error-point-unknown = nenhum ponto controlado por este ponto corresponde a "{ $prefix }". Execute `lptr control list` para vê-los.
 error-session-on-other-network = a sessão com o ponto usa a rede { $network } e tem um fluxo aberto. Encerre esse fluxo primeiro ou omita --network.
 header-active = ATIVO
+state-draining = drenando
 msg-default-point-cleared = a configuração do ponto padrão { $name } ({ $short }) foi removida. Agora não há ponto padrão definido.
 msg-default-point-none = nenhum ponto padrão está definido
 msg-default-point-none-set = nenhum ponto padrão estava definido

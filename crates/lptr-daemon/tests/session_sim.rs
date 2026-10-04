@@ -12,6 +12,7 @@ use lptr_daemon::{
 use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
 use lptr_secure::session::{Session, SessionId, SessionTable, write_frame};
+use lptr_trust::store::{ControlGrant, ControlLink, PeerRecord};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6504,4 +6505,2456 @@ async fn reclamation_preserves_queued_same_key_relink_after_admission_cancellati
     assert!(second_state.dropped.load(Ordering::SeqCst));
     assert!(h.daemon.session_request(&absent_peer).unwrap().is_none());
     assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The drain of a simultaneous dial: two Services that control each other
+// ---------------------------------------------------------------------------
+
+/// The bound of one step of a drain case.
+const DRAIN_STEP: Duration = Duration::from_secs(10);
+
+/// The number of echo rounds on each stream.
+const ECHO_ROUNDS: usize = 10;
+
+/// Two Services that control each other.
+///
+/// Each Service holds a record of the other with a grant and a control
+/// link. Each serves a terminal stream with an echo, so a case reads
+/// the bytes of a stream back.
+struct DrainServices {
+    /// The Service whose dial wins the tie-break: the smaller Device ID.
+    winner: Arc<Daemon>,
+    /// The other Service.
+    loser: Arc<Daemon>,
+    /// The data directories of the two Services.
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+/// The two ends of one linked connection after admission.
+struct DrainLink {
+    /// The request of the dialer end.
+    dialer: SessionRequest,
+    /// The Session ID of the dialer end.
+    dialer_id: SessionId,
+    /// The request of the listener end.
+    listener: SessionRequest,
+    /// The Session ID of the listener end.
+    listener_id: SessionId,
+}
+
+/// One handshake that waits for its admission.
+struct DrainCandidate<S> {
+    stream: S,
+    outcome: lptr_secure::HandshakeOutcome,
+    session: Session,
+}
+
+impl DrainServices {
+    /// Start two Services that control each other.
+    fn start() -> Self {
+        let dir_one = tempfile::TempDir::new().unwrap();
+        let dir_two = tempfile::TempDir::new().unwrap();
+        let one = Arc::new(Daemon::start(dir_one.path().to_path_buf()).unwrap());
+        let two = Arc::new(Daemon::start(dir_two.path().to_path_buf()).unwrap());
+        for (owner, other, name) in [(&one, &two, "two"), (&two, &one, "one")] {
+            seed_trust(
+                owner.trust_store(),
+                PeerRecord {
+                    device_id: other.identity().device_id().clone(),
+                    public_key_spki: other.identity().public_key().clone(),
+                    display_name: name.to_string(),
+                    linked_at: 1000,
+                    last_seen: 1000,
+                    control_grant: Some(ControlGrant {
+                        controller_id: other.identity().device_id().clone(),
+                        granted_at: 1000,
+                        capabilities: Vec::new(),
+                    }),
+                    control_link: Some(ControlLink { since: 1000 }),
+                },
+            );
+            owner.echo_streams_for_test();
+        }
+        let one_id = one.identity().device_id().clone();
+        let two_id = two.identity().device_id().clone();
+        let (winner, loser) = if lptr_secure::session::tiebreak_keep_initiator(&one_id, &two_id) {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        Self {
+            winner,
+            loser,
+            _dirs: (dir_one, dir_two),
+        }
+    }
+
+    /// Run one linked handshake from `dialer` to `listener`.
+    async fn handshake(
+        dialer: &Arc<Daemon>,
+        listener: &Arc<Daemon>,
+    ) -> (
+        DrainCandidate<client::TlsStream<tokio::io::DuplexStream>>,
+        DrainCandidate<server::TlsStream<tokio::io::DuplexStream>>,
+    ) {
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        Self::handshake_over(dialer, listener, client_io, server_io).await
+    }
+
+    /// Run one linked handshake from `dialer` to `listener` over two given ends.
+    async fn handshake_over(
+        dialer: &Arc<Daemon>,
+        listener: &Arc<Daemon>,
+        client_io: tokio::io::DuplexStream,
+        server_io: tokio::io::DuplexStream,
+    ) -> (
+        DrainCandidate<client::TlsStream<tokio::io::DuplexStream>>,
+        DrainCandidate<server::TlsStream<tokio::io::DuplexStream>>,
+    ) {
+        let configs = lptr_secure::ServerConfigs::new(
+            listener.identity().signer(),
+            Arc::new(lptr_daemon::TrustPeerLookup::new(Arc::clone(
+                listener.trust_store(),
+            ))),
+            Arc::new(lptr_daemon::TrustLinkGate::new(Arc::clone(
+                listener.link_manager(),
+            ))),
+        )
+        .unwrap();
+        let config = lptr_secure::client_config(
+            dialer.identity().signer(),
+            lptr_secure::ClientPolicy::Target(listener.identity().device_id().clone()),
+        )
+        .unwrap();
+        let (accepted, dialed) = tokio::join!(
+            lptr_secure::accept(server_io, &configs),
+            lptr_secure::connect(client_io, config, lptr_secure::DialKind::Linked),
+        );
+        let (listen_stream, listen_outcome) = accepted.expect("the listener must admit");
+        let (dial_stream, dial_outcome) = dialed.expect("the dial must complete");
+        let dial_session = Session::new(
+            dial_outcome.peer_device_id().clone(),
+            SessionMode::Linked,
+            true,
+        );
+        let listen_session = Session::new(
+            listen_outcome.peer_device_id().clone(),
+            SessionMode::Linked,
+            false,
+        );
+        (
+            DrainCandidate {
+                stream: dial_stream,
+                outcome: dial_outcome,
+                session: dial_session,
+            },
+            DrainCandidate {
+                stream: listen_stream,
+                outcome: listen_outcome,
+                session: listen_session,
+            },
+        )
+    }
+
+    /// Dial from `dialer` to `listener` and admit both ends at once.
+    async fn link(dialer: &Arc<Daemon>, listener: &Arc<Daemon>) -> DrainLink {
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        Self::link_over(dialer, listener, client_io, server_io).await
+    }
+
+    /// Dial from `dialer` to `listener` through a relay, and admit both ends.
+    ///
+    /// The relay carries the bytes of each direction. When the returned
+    /// flag is set, the relay drops every later byte of the dialer to the
+    /// listener. The listener end then reads no frame of the dialer: no
+    /// PONG and no other frame. The other direction stays.
+    async fn link_with_mute(
+        dialer: &Arc<Daemon>,
+        listener: &Arc<Daemon>,
+    ) -> (DrainLink, Arc<AtomicBool>) {
+        let (client_io, relay_client) = duplex(DUPLEX_SIZE);
+        let (relay_server, server_io) = duplex(DUPLEX_SIZE);
+        let (client_read, client_write) = tokio::io::split(relay_client);
+        let (server_read, server_write) = tokio::io::split(relay_server);
+        let mute = Arc::new(AtomicBool::new(false));
+        tokio::spawn(relay_bytes(
+            client_read,
+            server_write,
+            Some(Arc::clone(&mute)),
+        ));
+        tokio::spawn(relay_bytes(server_read, client_write, None));
+        let link = Self::link_over(dialer, listener, client_io, server_io).await;
+        (link, mute)
+    }
+
+    /// Dial from `dialer` to `listener` over two given ends, and admit both ends.
+    async fn link_over(
+        dialer: &Arc<Daemon>,
+        listener: &Arc<Daemon>,
+        client_io: tokio::io::DuplexStream,
+        server_io: tokio::io::DuplexStream,
+    ) -> DrainLink {
+        let (dial, listen) = Self::handshake_over(dialer, listener, client_io, server_io).await;
+        let dialer_id = dial.session.id();
+        let listener_id = listen.session.id();
+        let (dialed, listened) = tokio::join!(
+            dialer.admit_session(dial.stream, dial.outcome, dial.session),
+            listener.admit_session(listen.stream, listen.outcome, listen.session),
+        );
+        DrainLink {
+            dialer: dialed.expect("the dialer must admit"),
+            dialer_id,
+            listener: listened.expect("the listener must admit"),
+            listener_id,
+        }
+    }
+}
+
+/// Carry the bytes of one direction of a relay until the source ends.
+///
+/// While `mute` is set, the relay reads each byte and drops it. The end
+/// of the source closes the write side.
+async fn relay_bytes(
+    mut from: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    mut to: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    mute: Option<Arc<AtomicBool>>,
+) {
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let read = match tokio::io::AsyncReadExt::read(&mut from, &mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        if mute
+            .as_ref()
+            .is_some_and(|mute| mute.load(Ordering::SeqCst))
+        {
+            continue;
+        }
+        if to.write_all(&buffer[..read]).await.is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown().await;
+}
+
+/// Open one terminal stream through a request and read its admission.
+async fn open_echo(request: &SessionRequest) -> lptr_daemon::StreamHandle {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    request
+        .try_send(SessionCmd::OpenStream {
+            purpose: "terminal".to_string(),
+            reply,
+        })
+        .expect("the Session must take the open");
+    let mut handle = tokio::time::timeout(DRAIN_STEP, answer)
+        .await
+        .expect("the open must answer in time")
+        .expect("the Session must answer")
+        .expect("the stream must open");
+    read_admission(&mut handle).await;
+    handle
+}
+
+/// Read the gate answer of an opened stream and expect the admission.
+async fn read_admission(handle: &mut lptr_daemon::StreamHandle) {
+    match tokio::time::timeout(DRAIN_STEP, handle.recv()).await {
+        Ok(Some(lptr_daemon::StreamEvent::Data(body))) => assert_eq!(
+            lptr_daemon::decode_stream_msg(&body).expect("the answer must decode"),
+            lptr_daemon::StreamMsg::admit(),
+            "the gate of the peer must admit the stream"
+        ),
+        other => panic!("the stream must carry the gate answer: {other:?}"),
+    }
+}
+
+/// Send one body and read it back from the echo of the peer.
+async fn echo_round(handle: &mut lptr_daemon::StreamHandle, round: usize) -> bool {
+    let body = format!("round {round}").into_bytes();
+    if handle.send(body.clone()).await.is_err() {
+        return false;
+    }
+    loop {
+        match tokio::time::timeout(DRAIN_STEP, handle.recv()).await {
+            Ok(Some(lptr_daemon::StreamEvent::Data(back))) => {
+                let len = u32::try_from(back.len()).unwrap_or(u32::MAX);
+                let _ = handle.grant_credit(len).await;
+                return back == body;
+            }
+            Ok(Some(lptr_daemon::StreamEvent::Credit(_))) => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// The active and the draining Session ID of one peer in one table.
+fn slots(daemon: &Daemon, peer: &DeviceId) -> (Option<SessionId>, Option<SessionId>) {
+    let table = daemon.sessions().lock().unwrap();
+    (
+        table.get(peer).map(Session::id),
+        table.draining(peer).map(Session::id),
+    )
+}
+
+/// The open data streams of one Session of one table.
+fn stream_count(daemon: &Daemon, peer: &DeviceId, id: SessionId) -> Option<usize> {
+    let table = daemon.sessions().lock().unwrap();
+    table
+        .get_by_id(peer, id)
+        .map(|session| session.mux().data_stream_count())
+}
+
+/// Close every data stream of the draining Session of a peer on its mux.
+///
+/// The task of the Session reads nothing of it until its next turn. A
+/// case thus holds a draining Session with no stream in the table.
+fn empty_the_draining_session(daemon: &Daemon, peer: &DeviceId) {
+    let mut table = daemon.sessions().lock().unwrap();
+    let id = table.draining(peer).expect("the loser drains").id();
+    let session = table.get_by_id_mut(peer, id).unwrap();
+    for stream in session.mux().data_stream_ids() {
+        session.mux_mut().close_stream(stream);
+    }
+    assert_eq!(session.mux().data_stream_count(), 0);
+}
+
+/// Wait until the draining slot of one peer is empty.
+async fn drain_ends_within(daemon: &Daemon, peer: &DeviceId, bound: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + bound;
+    while tokio::time::Instant::now() < deadline {
+        if slots(daemon, peer).1.is_none() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// Run the `paths` command of one Service for one peer.
+///
+/// The Local row needs a discovery entry of the peer. The call seeds one
+/// with the loopback address first. The peer has a Session, so the
+/// command dials nothing.
+async fn paths_of(daemon: &Arc<Daemon>, peer: &DeviceId) -> Vec<lptr_ipc::PathInfo> {
+    daemon
+        .discovery_cache()
+        .lock()
+        .unwrap()
+        .insert(lptr_transport::DiscoveredPoint {
+            device_id: peer.clone(),
+            addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port: 9,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    let dir = tempfile::TempDir::new().unwrap();
+    let socket = dir.path().join("paths.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    // SAFETY: `getuid` reads the real user of this process. It takes no
+    // argument and touches no memory.
+    let uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(daemon), uid);
+    let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    server.handle_connection(accepted).await;
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer.full(),
+        network: None,
+    })
+    .unwrap();
+    lptr_ipc::write_msg(
+        &mut client,
+        &lptr_ipc::ClientMsg::Request {
+            v: lptr_ipc::PROTOCOL_VERSION,
+            cmd: lptr_ipc::CMD_PATHS.to_string(),
+            params,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(DRAIN_STEP, lptr_ipc::read_msg(&mut client))
+        .await
+        .expect("the paths command must answer in time")
+        .expect("the answer must decode");
+    match reply {
+        lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => {
+            lptr_ipc::decode_body::<lptr_ipc::PathsResult>(&body)
+                .expect("the paths must decode")
+                .paths
+        }
+        other => panic!("the paths command must succeed: {other:?}"),
+    }
+}
+
+/// The `active` and `draining` flags of every path row.
+fn path_flags(paths: &[lptr_ipc::PathInfo]) -> Vec<(bool, bool)> {
+    paths.iter().map(|row| (row.active, row.draining)).collect()
+}
+
+/// The drain of a simultaneous dial with streams on both Sessions.
+struct DrainRace {
+    services: DrainServices,
+    /// The connection that the loser dialed: it drains.
+    lost: DrainLink,
+    /// The connection that the winner dialed: it is active.
+    won: DrainLink,
+    /// The streams of the loser on the Session that it dialed.
+    loser_streams: Vec<lptr_daemon::StreamHandle>,
+    /// The stream of the winner on the Session that it dialed.
+    winner_stream: Option<lptr_daemon::StreamHandle>,
+    /// The stream of the winner on the Session that the loser dialed.
+    winner_on_lost: Option<lptr_daemon::StreamHandle>,
+}
+
+impl DrainRace {
+    /// Run the race: each end opens streams on its own Session first.
+    ///
+    /// The loser dials first and opens `loser_streams` streams. The
+    /// winner then dials. A hold keeps the admission of the loser end.
+    /// The winner admits its Session and opens one stream when
+    /// `winner_stream` is set. The hold then releases.
+    async fn run(loser_streams: usize, winner_stream: bool) -> Self {
+        Self::run_with(loser_streams, false, winner_stream).await
+    }
+
+    /// Run the race with streams of both directions on the loser Session.
+    ///
+    /// The winner also opens a stream on the Session that the loser
+    /// dialed when `winner_on_lost` is set. It opens that stream before
+    /// its own dial.
+    async fn run_with(loser_streams: usize, winner_on_lost: bool, winner_stream: bool) -> Self {
+        let services = DrainServices::start();
+        let lost = DrainServices::link(&services.loser, &services.winner).await;
+        Self::run_on(services, lost, loser_streams, winner_on_lost, winner_stream).await
+    }
+
+    /// Run the race over a loser connection that the caller made.
+    async fn run_on(
+        services: DrainServices,
+        lost: DrainLink,
+        loser_streams: usize,
+        winner_on_lost: bool,
+        winner_stream: bool,
+    ) -> Self {
+        let winner_id = services.winner.identity().device_id().clone();
+        let mut opened = Vec::new();
+        for _ in 0..loser_streams {
+            opened.push(open_echo(&lost.dialer).await);
+        }
+        let on_lost = if winner_on_lost {
+            Some(open_echo(&lost.listener).await)
+        } else {
+            None
+        };
+        let (dial, listen) = DrainServices::handshake(&services.winner, &services.loser).await;
+        let dialer_id = dial.session.id();
+        let listener_id = listen.session.id();
+        let hold = services
+            .loser
+            .hold_admission_for_test(winner_id.clone())
+            .await
+            .unwrap();
+        let loser = Arc::clone(&services.loser);
+        let held = tokio::spawn(async move {
+            loser
+                .admit_session(listen.stream, listen.outcome, listen.session)
+                .await
+        });
+        let dialer = services
+            .winner
+            .admit_session(dial.stream, dial.outcome, dial.session)
+            .await
+            .expect("the winner must admit its Session");
+        assert_eq!(dialer.id(), dialer_id, "the winner Session is active");
+        // The open reaches the loser before its admission ends.
+        let mut stream = None;
+        if winner_stream {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            dialer
+                .try_send(SessionCmd::OpenStream {
+                    purpose: "terminal".to_string(),
+                    reply,
+                })
+                .unwrap();
+            stream = Some(answer.await.unwrap().expect("the stream must open"));
+        }
+        drop(hold);
+        let listener = tokio::time::timeout(DRAIN_STEP, held)
+            .await
+            .expect("the held admission must end")
+            .unwrap()
+            .expect("the loser end must admit the winner Session");
+        assert_eq!(listener.id(), listener_id, "the winner Session is active");
+        if let Some(stream) = stream.as_mut() {
+            read_admission(stream).await;
+        }
+        Self {
+            services,
+            lost,
+            won: DrainLink {
+                dialer,
+                dialer_id,
+                listener,
+                listener_id,
+            },
+            loser_streams: opened,
+            winner_stream: stream,
+            winner_on_lost: on_lost,
+        }
+    }
+
+    fn winner_id(&self) -> DeviceId {
+        self.services.winner.identity().device_id().clone()
+    }
+
+    fn loser_id(&self) -> DeviceId {
+        self.services.loser.identity().device_id().clone()
+    }
+}
+
+/// A simultaneous dial keeps the streams of both Sessions.
+///
+/// Each Service opens a terminal stream on the Session that it dialed
+/// before the second admission ends. Both streams then echo for ten
+/// rounds. Neither Session closes, and each table holds one active and
+/// one draining Session: the loser drains on both ends.
+///
+/// Falsification: in `admit_tracked`, retire the old Session as before
+/// when it carries streams (skip `start_drain`). The stream of the loser
+/// then ends, and its echo goes RED.
+#[tokio::test]
+async fn a_simultaneous_dial_keeps_both_streams() {
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    for round in 0..ECHO_ROUNDS {
+        assert!(
+            echo_round(&mut race.loser_streams[0], round).await,
+            "the stream of the loser must echo round {round}"
+        );
+        let stream = race.winner_stream.as_mut().unwrap();
+        assert!(
+            echo_round(stream, round).await,
+            "the stream of the winner must echo round {round}"
+        );
+    }
+    // Neither Session closed while its stream lives.
+    assert!(
+        !race.lost.dialer.is_closed(),
+        "the loser Session stays open"
+    );
+    assert!(!race.lost.listener.is_closed());
+    assert!(
+        !race.won.dialer.is_closed(),
+        "the winner Session stays open"
+    );
+    assert!(!race.won.listener.is_closed());
+    // Each table holds one active and one draining Session.
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "the winner end: the winner active, the loser draining"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(race.won.listener_id), Some(race.lost.dialer_id)),
+        "the loser end: the winner active, the loser draining"
+    );
+    assert_eq!(race.services.winner.sessions().lock().unwrap().len(), 1);
+    assert_eq!(race.services.loser.sessions().lock().unwrap().len(), 1);
+}
+
+/// Both ends name the same winner, and new streams go to it.
+///
+/// After the race each Service opens one new stream toward the peer.
+/// The local open takes the active Session. Both new streams run on the
+/// Session that the smaller Device ID dialed. No new stream runs on the
+/// draining loser.
+///
+/// Falsification: leave the channel of the loser in place in
+/// `admit_tracked` and skip the channel insert of the winner. The new
+/// streams then go to the loser, and the counts go RED.
+#[tokio::test]
+async fn both_ends_name_the_same_winner() {
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    assert!(
+        winner.as_bytes() < loser.as_bytes(),
+        "the smaller ID dialed the winner"
+    );
+    // A local open of each end takes the active Session of the peer.
+    let mut fresh = Vec::new();
+    for (daemon, peer) in [
+        (&race.services.winner, &loser),
+        (&race.services.loser, &winner),
+    ] {
+        let sender = daemon
+            .session_channels()
+            .lock()
+            .unwrap()
+            .get(peer)
+            .cloned()
+            .expect("the active Session must take new streams");
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        sender
+            .try_send(SessionCmd::OpenStream {
+                purpose: "terminal".to_string(),
+                reply,
+            })
+            .unwrap();
+        let mut handle = answer.await.unwrap().expect("the new stream must open");
+        read_admission(&mut handle).await;
+        assert!(echo_round(&mut handle, 0).await, "the new stream must echo");
+        fresh.push(handle);
+    }
+    // The winner is active on both ends, and it is the Session that the
+    // smaller ID dialed.
+    {
+        let table = race.services.winner.sessions().lock().unwrap();
+        let active = table.get(&loser).unwrap();
+        assert_eq!(active.id(), race.won.dialer_id);
+        assert!(active.is_initiator(), "the smaller ID dialed it");
+    }
+    {
+        let table = race.services.loser.sessions().lock().unwrap();
+        let active = table.get(&winner).unwrap();
+        assert_eq!(active.id(), race.won.listener_id);
+        assert!(!active.is_initiator());
+    }
+    // The winner carries its first stream and the two new ones.
+    assert_eq!(
+        stream_count(&race.services.winner, &loser, race.won.dialer_id),
+        Some(3)
+    );
+    assert_eq!(
+        stream_count(&race.services.loser, &winner, race.won.listener_id),
+        Some(3)
+    );
+    // No new stream runs on the loser.
+    assert_eq!(
+        stream_count(&race.services.winner, &loser, race.lost.listener_id),
+        Some(1)
+    );
+    assert_eq!(
+        stream_count(&race.services.loser, &winner, race.lost.dialer_id),
+        Some(1)
+    );
+    assert!(echo_round(&mut race.loser_streams[0], 1).await);
+    // The path list of each end: the winner row is active, and the
+    // loser row drains.
+    for (daemon, peer) in [
+        (&race.services.winner, &loser),
+        (&race.services.loser, &winner),
+    ] {
+        let paths = paths_of(daemon, peer).await;
+        assert_eq!(
+            path_flags(&paths),
+            vec![(true, false), (false, true)],
+            "one active row and one draining row: {paths:?}"
+        );
+    }
+}
+
+/// A loser with streams closes after its last stream, on both ends.
+///
+/// The loser carries two streams. The first ends, and the loser stays
+/// open on both ends. The second ends, and the loser closes on both ends
+/// inside the liveness interval. The close reason is `drained`.
+///
+/// Falsification: remove the drained check at the top of the session
+/// loop. The loser then stays open, and the wait goes RED.
+#[tokio::test]
+async fn a_streamed_loser_closes_after_its_last_stream() {
+    let capture = capture_across_threads();
+    let mut race = DrainRace::run(2, false).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    let second = race.loser_streams.pop().unwrap();
+    let first = race.loser_streams.pop().unwrap();
+    first.close().await;
+    drop(first);
+    // One stream still lives: the loser stays on both ends.
+    assert!(
+        !drain_ends_within(&race.services.winner, &loser, Duration::from_millis(300)).await,
+        "the loser stays open while one stream lives"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner).1,
+        Some(race.lost.dialer_id)
+    );
+    assert!(!race.lost.dialer.is_closed());
+    second.close().await;
+    drop(second);
+    // The liveness interval of a Session is 15 seconds.
+    let bound = Duration::from_secs(15);
+    assert!(
+        drain_ends_within(&race.services.loser, &winner, bound).await,
+        "the loser closes on the end that ended the stream"
+    );
+    assert!(
+        drain_ends_within(&race.services.winner, &loser, bound).await,
+        "the loser closes on the other end"
+    );
+    wait_task(&race.lost.dialer).await;
+    wait_task(&race.lost.listener).await;
+    for id in [race.lost.dialer_id, race.lost.listener_id] {
+        let closed = capture
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| {
+                line.contains("linked session closed") && has_session_field(line, "session_id", id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            closed
+                .iter()
+                .any(|line| line.contains("reason=\"drained\"")),
+            "the close reason of Session {id} is drained: {closed:?}"
+        );
+    }
+    // The winner stays active on both ends.
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), None)
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(race.won.listener_id), None)
+    );
+}
+
+/// A loser with no stream closes at once, as before.
+///
+/// No stream opens before the second admission. The loser closes with
+/// the released reason, and one Session remains on each Service. No
+/// Session drains.
+///
+/// Falsification: in `admit_tracked`, move every old Session to the
+/// draining slot, with or without streams. The loser then drains, and
+/// the slot assertion goes RED.
+#[tokio::test]
+async fn a_loser_with_no_stream_closes_at_once() {
+    let capture = capture_across_threads();
+    let race = DrainRace::run(0, false).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), None)
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(race.won.listener_id), None)
+    );
+    // The admission waited for the end of the old task.
+    assert!(
+        race.lost.dialer.task_is_finished(),
+        "the loser closed at once"
+    );
+    assert!(race.lost.listener.task_is_finished());
+    assert_eq!(race.services.winner.sessions().lock().unwrap().len(), 1);
+    assert_eq!(race.services.loser.sessions().lock().unwrap().len(), 1);
+    // One end retires the loser with the released reason. The other end
+    // retires it too, or reads the close of its peer first.
+    let mut replaced = 0;
+    for id in [race.lost.dialer_id, race.lost.listener_id] {
+        let closed = capture
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| {
+                line.contains("linked session closed") && has_session_field(line, "session_id", id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            closed.iter().any(|line| {
+                line.contains("reason=\"session_replaced\"") || line.contains("reason=\"read_eof\"")
+            }),
+            "a released reason of Session {id}: {closed:?}"
+        );
+        if closed
+            .iter()
+            .any(|line| line.contains("reason=\"session_replaced\""))
+        {
+            replaced += 1;
+        }
+    }
+    assert!(
+        replaced >= 1,
+        "the tie-break retires the loser on one end at least"
+    );
+}
+
+/// A stale reverse-grant open does not end a draining Session.
+///
+/// A grant request takes the request of a Session and sends its open
+/// later. The Session can start to drain in that gap. The open then
+/// meets the drain. The Session must stay, and its stream must echo.
+///
+/// Falsification: in the session loop, end the task on every error of
+/// the grant open (the wildcard arm only). The task then closes as a
+/// protocol violation, and the echo goes RED.
+#[tokio::test]
+async fn a_stale_grant_open_does_not_end_a_draining_session() {
+    let capture = capture_across_threads();
+    let mut race = DrainRace::run(1, true).await;
+    let winner = race.winner_id();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    race.lost
+        .dialer
+        .try_send(SessionCmd::OpenGrantStream { reply })
+        .expect("the draining Session task takes the command");
+    let answered = tokio::time::timeout(DRAIN_STEP, answer)
+        .await
+        .expect("the open must answer in time")
+        .expect("the Session must answer");
+    assert!(
+        matches!(answered, lptr_daemon::GrantStreamAnswer::SessionEnded),
+        "the caller reads that the Session takes no stream: {answered:?}"
+    );
+    let mut alive = true;
+    for round in 0..3 {
+        alive &= echo_round(&mut race.loser_streams[0], round).await;
+    }
+    let closed = capture
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            line.contains("linked session closed")
+                && has_session_field(line, "session_id", race.lost.dialer_id)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        alive,
+        "the stream of the draining Session must echo; close lines: {closed:?}"
+    );
+    assert!(closed.is_empty(), "the draining Session stays: {closed:?}");
+    assert!(
+        !race.lost.dialer.is_closed(),
+        "the draining Session stays open"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner).1,
+        Some(race.lost.dialer_id),
+        "the Session still drains"
+    );
+}
+
+/// A same-direction reconnect replaces the old Session at once.
+///
+/// One Service dials, opens a stream, and dials again. Both Sessions
+/// have the same dialer, so no tie-break runs. The old Session closes
+/// at once with the released reason on both ends, and its stream ends.
+/// No Session drains. The case runs for each Service as the dialer.
+///
+/// Falsification: in `admit_tracked`, drain a streamed old Session for
+/// any dialer. The old Session then drains, and the slot assertion goes
+/// RED.
+#[tokio::test]
+async fn a_same_direction_reconnect_replaces_at_once() {
+    for winner_dials in [true, false] {
+        let capture = capture_across_threads();
+        let services = DrainServices::start();
+        let (dialer, listener) = if winner_dials {
+            (&services.winner, &services.loser)
+        } else {
+            (&services.loser, &services.winner)
+        };
+        let (dialer_peer, listener_peer) = (
+            listener.identity().device_id().clone(),
+            dialer.identity().device_id().clone(),
+        );
+        let old = DrainServices::link(dialer, listener).await;
+        let mut stream = open_echo(&old.dialer).await;
+        assert!(echo_round(&mut stream, 0).await, "the old stream echoes");
+        let fresh = DrainServices::link(dialer, listener).await;
+        assert_eq!(
+            slots(dialer, &dialer_peer),
+            (Some(fresh.dialer_id), None),
+            "the dialer end: the new Session active, no drain"
+        );
+        assert_eq!(
+            slots(listener, &listener_peer),
+            (Some(fresh.listener_id), None),
+            "the listener end: the new Session active, no drain"
+        );
+        wait_task(&old.dialer).await;
+        wait_task(&old.listener).await;
+        assert!(
+            !echo_round(&mut stream, 1).await,
+            "the stream of the old Session ends with it"
+        );
+        for id in [old.dialer_id, old.listener_id] {
+            let closed = capture
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| {
+                    line.contains("linked session closed")
+                        && has_session_field(line, "session_id", id)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(
+                closed.iter().any(|line| {
+                    line.contains("reason=\"session_replaced\"")
+                        || line.contains("reason=\"read_eof\"")
+                }),
+                "a released reason of Session {id}: {closed:?}"
+            );
+            assert!(
+                !closed
+                    .iter()
+                    .any(|line| line.contains("reason=\"drained\"")),
+                "the old Session never drains: {closed:?}"
+            );
+        }
+        assert!(echo_round(&mut open_echo(&fresh.dialer).await, 2).await);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The retry of a stream open that meets the drain. Two Services run
+// over loopback. Each has a listener, a session holder, and an IPC socket.
+// ---------------------------------------------------------------------------
+
+/// One Service of a command race.
+struct ExecService {
+    /// The daemon state of the Service.
+    daemon: Arc<Daemon>,
+    /// The IPC socket of the Service.
+    socket: std::path::PathBuf,
+    /// The inbound gate. A write hold of the case keeps each inbound
+    /// connection before its admission.
+    inbound: Arc<tokio::sync::RwLock<()>>,
+    /// The tasks of the listener and of the IPC socket.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The stop of the session holder.
+    _holder: tokio::sync::oneshot::Sender<()>,
+    /// The data directory.
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for ExecService {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// Two Services that control each other and run real commands.
+struct ExecPoints {
+    /// The Service with the smaller Device ID: its dial wins.
+    winner: ExecService,
+    /// The other Service.
+    loser: ExecService,
+}
+
+impl ExecPoints {
+    /// Start both Services, their listeners, holders, and sockets.
+    async fn start() -> Self {
+        let mut one = Self::service().await;
+        let mut two = Self::service().await;
+        let (port_one, port_two) = (Self::listen(&mut one).await, Self::listen(&mut two).await);
+        for (owner, other, port, name) in
+            [(&one, &two, port_two, "two"), (&two, &one, port_one, "one")]
+        {
+            seed_trust(
+                owner.daemon.trust_store(),
+                PeerRecord {
+                    device_id: other.daemon.identity().device_id().clone(),
+                    public_key_spki: other.daemon.identity().public_key().clone(),
+                    display_name: name.to_string(),
+                    linked_at: 1000,
+                    last_seen: 1000,
+                    control_grant: Some(ControlGrant {
+                        controller_id: other.daemon.identity().device_id().clone(),
+                        granted_at: 1000,
+                        capabilities: Vec::new(),
+                    }),
+                    control_link: Some(ControlLink { since: 1000 }),
+                },
+            );
+            owner.daemon.discovery_cache().lock().unwrap().insert(
+                lptr_transport::DiscoveredPoint {
+                    device_id: other.daemon.identity().device_id().clone(),
+                    addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                    port,
+                    target_capable: true,
+                    seen_at: std::time::Instant::now(),
+                },
+            );
+        }
+        let one_id = one.daemon.identity().device_id().clone();
+        let two_id = two.daemon.identity().device_id().clone();
+        if lptr_secure::session::tiebreak_keep_initiator(&one_id, &two_id) {
+            Self {
+                winner: one,
+                loser: two,
+            }
+        } else {
+            Self {
+                winner: two,
+                loser: one,
+            }
+        }
+    }
+
+    /// Start one Service with its holder and its IPC socket.
+    async fn service() -> ExecService {
+        let dir = tempfile::TempDir::new().unwrap();
+        lptr_daemon::ipc_server::ensure_dir_permissions(dir.path()).unwrap();
+        let daemon = Arc::new(Daemon::start(dir.path().to_path_buf()).unwrap());
+        let holder = common::exec::start_holder(dir.path()).await;
+        let socket = dir.path().join("race.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        // SAFETY: `getuid` reads the real user of this process. It takes
+        // no argument and touches no memory.
+        let uid = unsafe { libc::getuid() };
+        let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&daemon), uid);
+        let ipc = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                server.handle_connection(stream).await;
+            }
+        });
+        ExecService {
+            daemon,
+            socket,
+            inbound: Arc::new(tokio::sync::RwLock::new(())),
+            tasks: vec![ipc],
+            _holder: holder,
+            _dir: dir,
+        }
+    }
+
+    /// Start the loopback listener of one Service and return its port.
+    ///
+    /// The listener admits each linked dial as the listener of the
+    /// Service does. Each connection waits at the inbound gate first.
+    async fn listen(service: &mut ExecService) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let daemon = Arc::clone(&service.daemon);
+        let inbound = Arc::clone(&service.inbound);
+        let configs = Arc::new(
+            lptr_secure::ServerConfigs::new(
+                daemon.identity().signer(),
+                Arc::new(lptr_daemon::TrustPeerLookup::new(Arc::clone(
+                    daemon.trust_store(),
+                ))),
+                Arc::new(lptr_daemon::TrustLinkGate::new(Arc::clone(
+                    daemon.link_manager(),
+                ))),
+            )
+            .unwrap(),
+        );
+        service.tasks.push(tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let _ = stream.set_nodelay(true);
+                let daemon = Arc::clone(&daemon);
+                let configs = Arc::clone(&configs);
+                let inbound = Arc::clone(&inbound);
+                tokio::spawn(async move {
+                    let Ok((stream, outcome)) = lptr_secure::accept(stream, configs.as_ref()).await
+                    else {
+                        return;
+                    };
+                    let _open = inbound.read().await;
+                    let session =
+                        Session::new(outcome.peer_device_id().clone(), SessionMode::Linked, false);
+                    let _ = daemon.admit_session(stream, outcome, session).await;
+                });
+            }
+        }));
+        port
+    }
+}
+
+impl ExecService {
+    /// The Device ID of this Service.
+    fn id(&self) -> DeviceId {
+        self.daemon.identity().device_id().clone()
+    }
+
+    /// Run `terminal exec` toward a peer and read the final answer.
+    ///
+    /// The answer is the exit code and the standard output, or the
+    /// error of the Service.
+    async fn exec(&self, peer: &DeviceId, words: &[&str]) -> Result<(i32, String), String> {
+        let mut client = tokio::net::UnixStream::connect(&self.socket).await.unwrap();
+        let params = lptr_ipc::encode_body(&lptr_ipc::TerminalExecParams {
+            point: peer.full(),
+            words: words.iter().map(|word| word.to_string()).collect(),
+            cwd: None,
+            session: None,
+            run_async: false,
+            network: None,
+        })
+        .unwrap();
+        lptr_ipc::write_msg(
+            &mut client,
+            &lptr_ipc::ClientMsg::Request {
+                v: lptr_ipc::PROTOCOL_VERSION,
+                cmd: lptr_ipc::CMD_TERMINAL_EXEC.to_string(),
+                params,
+            },
+        )
+        .await
+        .unwrap();
+        let mut stdout = Vec::new();
+        loop {
+            let message =
+                tokio::time::timeout(Duration::from_secs(60), lptr_ipc::read_msg(&mut client))
+                    .await
+                    .expect("the command must answer in time")
+                    .expect("the answer must decode");
+            match message {
+                lptr_ipc::ServerMsg::Update { body } => {
+                    if let Ok(lptr_ipc::TerminalExecUpdate::Output { fd: 1, data }) =
+                        lptr_ipc::decode_body(&body)
+                    {
+                        stdout.extend_from_slice(&data);
+                    }
+                }
+                lptr_ipc::ServerMsg::Final {
+                    ok: true, result, ..
+                } => {
+                    let result: lptr_ipc::TerminalExecResult = result
+                        .map(|body| lptr_ipc::decode_body(&body).unwrap())
+                        .unwrap();
+                    return Ok((
+                        result.code.unwrap_or(-1),
+                        String::from_utf8_lossy(&stdout).into_owned(),
+                    ));
+                }
+                lptr_ipc::ServerMsg::Final { error, .. } => {
+                    return Err(error.map(|error| error.code).unwrap_or_default());
+                }
+            }
+        }
+    }
+
+    /// The active and the draining Session ID of a peer.
+    fn slots(&self, peer: &DeviceId) -> (Option<SessionId>, Option<SessionId>) {
+        slots(&self.daemon, peer)
+    }
+
+    /// The open data streams of the active Session of a peer.
+    fn active_streams(&self, peer: &DeviceId) -> usize {
+        let table = self.daemon.sessions().lock().unwrap();
+        table
+            .get(peer)
+            .map_or(0, |session| session.mux().data_stream_count())
+    }
+}
+
+/// Wait until a condition holds, within one drain step.
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + DRAIN_STEP;
+    while !condition() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The retry lines of one Session in the log.
+fn retry_lines(capture: &Capture, id: SessionId) -> Vec<String> {
+    capture
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            line.contains("retries once on the active session")
+                && has_session_field(line, "session_id", id)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Return whether every retry line of one Session names one trigger.
+fn retries_name(capture: &Capture, id: SessionId, trigger: &str) -> bool {
+    let lines = retry_lines(capture, id);
+    let field = format!("trigger=\"{trigger}\"");
+    !lines.is_empty() && lines.iter().all(|line| line.contains(&field))
+}
+
+/// Simultaneous commands from fresh Sessions both pass.
+///
+/// Each Service runs one command toward the other at the same moment.
+/// Neither has a Session first, so each dials its own. The tie-break
+/// then closes the Session that the loser dialed on the winner end at
+/// once. The command of the loser retries on the winner and passes.
+/// The case runs five times, each time with fresh Services.
+///
+/// Falsification: in `open_gated_stream`, never retry (the retry
+/// closure gives nothing). The command of the loser then fails with a
+/// dial or Session error, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_commands_from_fresh_sessions_both_pass() {
+    let capture = capture_across_threads();
+    for trial in 0..5 {
+        let points = ExecPoints::start().await;
+        let (winner, loser) = (points.winner.id(), points.loser.id());
+        let (from_loser, from_winner) = tokio::join!(
+            points.loser.exec(&winner, &["echo", "from-loser"]),
+            points.winner.exec(&loser, &["echo", "from-winner"]),
+        );
+        let lines: Vec<String> = capture
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("session") || line.contains("stream"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            from_loser,
+            Ok((0, "from-loser\n".to_string())),
+            "trial {trial}: the command of the loser passes; log: {lines:#?}"
+        );
+        assert_eq!(
+            from_winner,
+            Ok((0, "from-winner\n".to_string())),
+            "trial {trial}: the command of the winner passes; log: {lines:#?}"
+        );
+    }
+}
+
+/// A dial of each end reaches the tie-break, even in one admission.
+///
+/// The winner holds its admission slot. A dial of the loser waits in
+/// it. A dial of the winner then arrives at the same Service. Each
+/// dialer has its own admission place, so the second candidate waits
+/// too, and the tie-break names the winner Session.
+///
+/// Falsification: in `reserve_admission_place`, key the place by the
+/// Point only. The dial of the winner then finds no place and ends,
+/// and the admission assertion goes RED.
+#[tokio::test]
+async fn a_dial_of_each_end_reaches_the_tie_break() {
+    let services = DrainServices::start();
+    let loser_id = services.loser.identity().device_id().clone();
+    let hold = services
+        .winner
+        .hold_admission_for_test(loser_id.clone())
+        .await
+        .unwrap();
+    // The dial of the loser waits in the admission of the winner.
+    let (lost_dial, lost_listen) =
+        DrainServices::handshake(&services.loser, &services.winner).await;
+    let winner = Arc::clone(&services.winner);
+    let inbound = tokio::spawn(async move {
+        winner
+            .admit_session(lost_listen.stream, lost_listen.outcome, lost_listen.session)
+            .await
+    });
+    wait_for_admission_references(&services.winner, &loser_id, 3).await;
+    // The dial of the winner arrives at the same moment.
+    let (won_dial, won_listen) = DrainServices::handshake(&services.winner, &services.loser).await;
+    let won_id = won_dial.session.id();
+    let winner = Arc::clone(&services.winner);
+    let outbound = tokio::spawn(async move {
+        winner
+            .admit_session(won_dial.stream, won_dial.outcome, won_dial.session)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !outbound.is_finished(),
+        "the dial of the winner waits for the slot and is not refused"
+    );
+    drop(hold);
+    let inbound = tokio::time::timeout(DRAIN_STEP, inbound)
+        .await
+        .unwrap()
+        .unwrap();
+    let outbound = tokio::time::timeout(DRAIN_STEP, outbound)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(inbound.is_ok(), "the dial of the loser is admitted first");
+    assert_eq!(
+        outbound.map(|request| request.id()).ok(),
+        Some(won_id),
+        "the dial of the winner is admitted and wins the tie-break"
+    );
+    assert_eq!(slots(&services.winner, &loser_id), (Some(won_id), None));
+    drop((lost_dial, won_listen));
+}
+
+impl ExecService {
+    /// The number of streams that the gate of this Service gave to a provider.
+    fn admitted_streams(&self) -> u64 {
+        self.daemon.providers().lock().unwrap().admitted_streams()
+    }
+}
+
+impl ExecService {
+    /// Run `grant add` toward a peer and read the final answer.
+    ///
+    /// The answer is the state of the result, or the error code of the
+    /// Service.
+    async fn grant_add(&self, peer: &DeviceId) -> Result<String, String> {
+        let mut client = tokio::net::UnixStream::connect(&self.socket).await.unwrap();
+        let params = lptr_ipc::encode_body(&lptr_ipc::GrantAddParams {
+            point: peer.full(),
+            network: None,
+            peer: None,
+        })
+        .unwrap();
+        lptr_ipc::write_msg(
+            &mut client,
+            &lptr_ipc::ClientMsg::Request {
+                v: lptr_ipc::PROTOCOL_VERSION,
+                cmd: lptr_ipc::CMD_GRANT_ADD.to_string(),
+                params,
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            let message =
+                tokio::time::timeout(Duration::from_secs(60), lptr_ipc::read_msg(&mut client))
+                    .await
+                    .expect("the command must answer in time")
+                    .expect("the answer must decode");
+            match message {
+                lptr_ipc::ServerMsg::Update { .. } => {}
+                lptr_ipc::ServerMsg::Final {
+                    ok: true, result, ..
+                } => {
+                    let result: lptr_ipc::GrantAddResult = result
+                        .map(|body| lptr_ipc::decode_body(&body).unwrap())
+                        .unwrap();
+                    return Ok(result.state);
+                }
+                lptr_ipc::ServerMsg::Final { error, .. } => {
+                    return Err(error.map(|error| error.code).unwrap_or_default());
+                }
+            }
+        }
+    }
+}
+
+/// A dial that the peer refuses reports the refusal at once from both ends.
+///
+/// The peer forgets the caller, so its listener refuses the dial after
+/// the handshake. The command reads `peer_rejected` within one second
+/// from each end. The end with the larger Device ID waits for no winner
+/// of a tie-break. Its Session recorded the refusal of the peer.
+///
+/// Falsification: in `lost_to_the_other_dialer`, skip the read of the
+/// recorded refusal. The larger end then waits three seconds, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_dial_reports_at_once_from_both_ends() {
+    for from_loser in [true, false] {
+        let points = ExecPoints::start().await;
+        let (winner, loser) = (points.winner.id(), points.loser.id());
+        let (caller, target, callee, forgotten) = if from_loser {
+            (&points.loser, &points.winner, winner.clone(), loser.clone())
+        } else {
+            (&points.winner, &points.loser, loser.clone(), winner.clone())
+        };
+        // The target forgets the caller, so its listener refuses the dial.
+        let _ = target
+            .daemon
+            .trust_store()
+            .lock()
+            .unwrap()
+            .remove(&forgotten);
+        let started = std::time::Instant::now();
+        let answer = caller.exec(&callee, &["echo", "never"]).await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            answer,
+            Err(lptr_ipc::ERR_PEER_REJECTED.to_string()),
+            "from the loser {from_loser}: the command reads the refusal"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "from the loser {from_loser}: the refusal comes at once, not after {elapsed:?}"
+        );
+    }
+}
+
+/// `grant add` over a Session that the peer drains retries once.
+///
+/// The reverse grant stream meets the drain like a terminal open. The
+/// peer refuses it with `session_draining`. The opener retries once on
+/// the active Session, and the grant is written. A second refusal reads
+/// as a lost Session, never as an internal error.
+///
+/// Falsification: in `open_grant_stream`, never retry on the drain
+/// refusal. The first command then fails, and the case goes RED. Map
+/// `session_draining` to the internal error in `refusal_to_ipc_error`.
+/// The second command then reads `internal_error`, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_add_on_a_draining_session_retries_on_the_winner() {
+    let capture = capture_across_threads();
+    for second_refusal in [false, true] {
+        // The second drain outlives the wait of the retry.
+        let drain = OneSidedDrain::start(if second_refusal { "14" } else { "3" }).await;
+        let points = Arc::clone(&drain.points);
+        let winner = points.winner.id();
+        // The loser gives the grant again: its record keeps the control link.
+        assert!(
+            points
+                .loser
+                .daemon
+                .trust_store()
+                .lock()
+                .unwrap()
+                .remove_grant(&winner)
+                .unwrap()
+        );
+        let runner = Arc::clone(&points);
+        let target = winner.clone();
+        let command = tokio::spawn(async move { runner.loser.grant_add(&target).await });
+        wait_until("the grant open meets the drain and retries", || {
+            !retry_lines(&capture, drain.lost).is_empty()
+        })
+        .await;
+        assert!(
+            retries_name(&capture, drain.lost, "session_draining"),
+            "the retry line names the drain refusal"
+        );
+        if !second_refusal {
+            drop(drain.inbound);
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(60), command)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry_lines(&capture, drain.lost).len(), 1, "one retry");
+        let granted = points
+            .loser
+            .daemon
+            .trust_store()
+            .lock()
+            .unwrap()
+            .get(&winner)
+            .is_some_and(|record| record.control_grant.is_some());
+        if second_refusal {
+            assert_eq!(
+                answer,
+                Err(lptr_ipc::ERR_SESSION_LOST.to_string()),
+                "the second refusal reads as a lost Session"
+            );
+            assert!(!granted, "no grant after the second refusal");
+        } else {
+            assert_eq!(
+                answer,
+                Ok("granted".to_string()),
+                "the retry writes the grant"
+            );
+            assert!(granted, "the grant stands");
+            assert_ne!(
+                points.loser.slots(&winner).0,
+                Some(drain.lost),
+                "the retry ran on the winner Session"
+            );
+        }
+        let first = tokio::time::timeout(Duration::from_secs(60), drain.first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, Ok((0, String::new())), "the first command ends well");
+    }
+}
+
+/// A Session that drains on the winner end and stays active on the loser end.
+struct OneSidedDrain {
+    /// The two Services.
+    points: Arc<ExecPoints>,
+    /// The Session that the loser dialed.
+    lost: SessionId,
+    /// The command whose stream keeps that Session streamed.
+    first: tokio::task::JoinHandle<Result<(i32, String), String>>,
+    /// The hold of the inbound gate of the loser: the winner Session
+    /// waits there.
+    inbound: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl OneSidedDrain {
+    /// Build the state of the case.
+    ///
+    /// The loser runs a command of `seconds`, so its Session carries a
+    /// stream. The inbound gate of the loser closes. The winner then
+    /// dials: its end drains the loser Session, and the loser end keeps
+    /// that Session active.
+    async fn start(seconds: &str) -> Self {
+        let points = Arc::new(ExecPoints::start().await);
+        let (winner, loser) = (points.winner.id(), points.loser.id());
+        let runner = Arc::clone(&points);
+        let target = winner.clone();
+        let words = ["sleep".to_string(), seconds.to_string()];
+        let first = tokio::spawn(async move {
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            runner.loser.exec(&target, &words).await
+        });
+        wait_until(
+            "the command of the loser holds a stream on the winner",
+            || points.winner.active_streams(&loser) == 1,
+        )
+        .await;
+        let lost = points
+            .loser
+            .slots(&winner)
+            .0
+            .expect("the loser dialed a Session");
+        let inbound = Arc::clone(&points.loser.inbound).write_owned().await;
+        lptr_daemon::dial_session_by_id(&points.winner.daemon, &loser)
+            .await
+            .expect("the winner dials");
+        // Each end gives the one connection its own Session ID.
+        assert!(
+            points.winner.slots(&loser).1.is_some(),
+            "the winner end drains the loser Session"
+        );
+        assert_eq!(
+            points.loser.slots(&winner),
+            (Some(lost), None),
+            "the loser end keeps the loser Session active"
+        );
+        Self {
+            points,
+            lost,
+            first,
+            inbound,
+        }
+    }
+}
+
+/// A stream open on a draining Session is refused and retried.
+///
+/// The loser end still holds its own Session active, and the winner
+/// end drains it. A command of the loser opens on that Session. The
+/// winner answers `session_draining`, and nothing starts for it. The
+/// opener retries once on the active Session: the winner Session, which
+/// the loser end admits after the refusal. The command sees no error.
+///
+/// Falsification: in `open_gated_stream`, report the refusal
+/// `session_draining` at once. The command then fails, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_on_a_draining_session_retries_on_the_winner() {
+    let capture = capture_across_threads();
+    let drain = OneSidedDrain::start("3").await;
+    let points = Arc::clone(&drain.points);
+    let winner = points.winner.id();
+    assert_eq!(
+        points.winner.admitted_streams(),
+        1,
+        "the first command runs"
+    );
+    let runner = Arc::clone(&points);
+    let target = winner.clone();
+    let second =
+        tokio::spawn(async move { runner.loser.exec(&target, &["echo", "retried"]).await });
+    // The refusal of the winner starts the retry on the loser end.
+    wait_until("the open meets the drain and retries", || {
+        !retry_lines(&capture, drain.lost).is_empty()
+    })
+    .await;
+    assert_eq!(
+        points.winner.admitted_streams(),
+        1,
+        "nothing starts for the refused open"
+    );
+    drop(drain.inbound);
+    let second = tokio::time::timeout(Duration::from_secs(60), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        second,
+        Ok((0, "retried\n".to_string())),
+        "the command sees no error"
+    );
+    assert_eq!(retry_lines(&capture, drain.lost).len(), 1, "one retry");
+    assert!(
+        retries_name(&capture, drain.lost, "session_draining"),
+        "the retry line names the drain refusal: {:?}",
+        retry_lines(&capture, drain.lost)
+    );
+    let active = points.loser.slots(&winner).0;
+    assert_ne!(
+        active,
+        Some(drain.lost),
+        "the retry ran on the winner Session"
+    );
+    assert_eq!(
+        points.winner.admitted_streams(),
+        2,
+        "the retried stream starts its command"
+    );
+    let first = drain.first.await.unwrap();
+    assert_eq!(first, Ok((0, String::new())), "the first command ends well");
+}
+
+/// A Session that lost before its `stream_ack` retries on the winner.
+///
+/// The loser dials and opens a stream. The winner end holds that
+/// Session at its inbound gate and dials its own. The tie-break then
+/// closes the loser Session on the winner end before any answer.
+///
+/// 1. The loser end admitted the winner first: the loser Session
+///    drained there, and the winner is active at the failure.
+/// 2. The loser end admits the winner after the close: the opener waits
+///    for the winner Session, which wins the tie-break.
+///
+/// In both orders the opener retries once on the winner Session, and
+/// the command sees no error.
+///
+/// 3. A second refusal reports a normal stream failure. The loser end
+///    keeps a Session active that the winner end drains, past the wait
+///    of the retry. The retry meets the drain again, and the command
+///    fails with a lost Session.
+///
+/// Falsification: in `lost_to_the_other_dialer`, read the active
+/// Session once and never wait for the winner. The second order then
+/// fails, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loser_before_the_ack_retries_on_the_winner() {
+    let capture = capture_across_threads();
+    for winner_first in [true, false] {
+        let points = Arc::new(ExecPoints::start().await);
+        let (winner, loser) = (points.winner.id(), points.loser.id());
+        let winner_gate = Arc::clone(&points.winner.inbound).write_owned().await;
+        let runner = Arc::clone(&points);
+        let target = winner.clone();
+        let command =
+            tokio::spawn(async move { runner.loser.exec(&target, &["echo", "after"]).await });
+        wait_until("the loser opens a stream on its own Session", || {
+            points.loser.active_streams(&winner) == 1
+        })
+        .await;
+        let lost = points
+            .loser
+            .slots(&winner)
+            .0
+            .expect("the loser dialed a Session");
+        let loser_gate = if winner_first {
+            None
+        } else {
+            Some(Arc::clone(&points.loser.inbound).write_owned().await)
+        };
+        lptr_daemon::dial_session_by_id(&points.winner.daemon, &loser)
+            .await
+            .expect("the winner dials");
+        if winner_first {
+            wait_until("the loser end drains its Session", || {
+                points.loser.slots(&winner).1 == Some(lost)
+            })
+            .await;
+        }
+        // The winner end closes the losing candidate before its answer.
+        drop(winner_gate);
+        if let Some(gate) = loser_gate {
+            wait_until("the loser Session ends on the loser end", || {
+                points.loser.slots(&winner).0.is_none()
+            })
+            .await;
+            assert!(
+                retry_lines(&capture, lost).is_empty(),
+                "the opener waits for the winner before its retry"
+            );
+            drop(gate);
+        }
+        let command = tokio::time::timeout(Duration::from_secs(60), command)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            command,
+            Ok((0, "after\n".to_string())),
+            "winner first {winner_first}: the command sees no error"
+        );
+        assert_eq!(
+            retry_lines(&capture, lost).len(),
+            1,
+            "winner first {winner_first}: one retry"
+        );
+        assert!(
+            retries_name(&capture, lost, "tie_break_lost"),
+            "winner first {winner_first}: the retry line names the lost tie-break: {:?}",
+            retry_lines(&capture, lost)
+        );
+        assert_eq!(
+            points.winner.admitted_streams(),
+            1,
+            "winner first {winner_first}: one command started"
+        );
+    }
+
+    // A second refusal reports a normal stream failure. The first
+    // command outlives the wait of the retry, so the drain stands.
+    let drain = OneSidedDrain::start("14").await;
+    let points = Arc::clone(&drain.points);
+    let winner = points.winner.id();
+    let failed = points.loser.exec(&winner, &["echo", "never"]).await;
+    assert_eq!(
+        failed,
+        Err(lptr_ipc::ERR_SESSION_LOST.to_string()),
+        "the second refusal reads as a lost Session"
+    );
+    assert_eq!(retry_lines(&capture, drain.lost).len(), 1, "one retry only");
+    assert_eq!(points.winner.admitted_streams(), 1, "nothing starts for it");
+    drop(drain.inbound);
+    let first = drain.first.await.unwrap();
+    assert_eq!(first, Ok((0, String::new())));
+}
+
+/// A local open of the smaller-ID end on a loser retries on the winner.
+///
+/// The larger-ID end dials the loser and holds its own admission of it.
+/// The smaller-ID end admits the loser and runs a command on it, through
+/// the production open path. The open waits for an answer. The
+/// smaller-ID end then dials the winner, so the loser drains there.
+/// The larger-ID end admits the winner, and then the held loser. The
+/// loser loses the tie-break as a candidate and closes before any
+/// answer. The opener retries once on the winner, and the command sees
+/// no error.
+///
+/// Falsification: in `lost_to_the_other_dialer`, accept only a loser
+/// that this end dialed. The smaller-ID opener then gets no retry, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_smaller_id_open_on_a_loser_retries_on_the_winner() {
+    let capture = capture_across_threads();
+    let points = Arc::new(ExecPoints::start().await);
+    let (winner, loser) = (points.winner.id(), points.loser.id());
+    // The larger-ID end dials the loser and keeps it out of admission.
+    let port = points
+        .loser
+        .daemon
+        .discovery_cache()
+        .lock()
+        .unwrap()
+        .get(&winner)
+        .expect("the larger-ID end knows the address of the peer")
+        .port;
+    let tcp = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let config = lptr_secure::client_config(
+        points.loser.daemon.identity().signer(),
+        lptr_secure::ClientPolicy::Target(winner.clone()),
+    )
+    .unwrap();
+    let (held_stream, held_outcome) =
+        lptr_secure::connect(tcp, config, lptr_secure::DialKind::Linked)
+            .await
+            .expect("the larger-ID end dials");
+    wait_until("the smaller-ID end admits the loser", || {
+        points.winner.slots(&loser).0.is_some()
+    })
+    .await;
+    let lost = points
+        .winner
+        .slots(&loser)
+        .0
+        .expect("the loser is active on the smaller-ID end");
+
+    let runner = Arc::clone(&points);
+    let target = loser.clone();
+    let command =
+        tokio::spawn(async move { runner.winner.exec(&target, &["echo", "smaller"]).await });
+    wait_until("the smaller-ID end opens a stream on the loser", || {
+        points.winner.active_streams(&loser) == 1
+    })
+    .await;
+    assert_eq!(
+        points.winner.slots(&loser).0,
+        Some(lost),
+        "the open runs on the loser"
+    );
+
+    // The smaller-ID end dials the winner. Its open stream keeps the
+    // loser there as a draining Session.
+    let won = lptr_daemon::dial_session_by_id(&points.winner.daemon, &loser)
+        .await
+        .expect("the smaller-ID end dials the winner")
+        .id();
+    wait_until("the smaller-ID end drains the loser", || {
+        points.winner.slots(&loser) == (Some(won), Some(lost))
+    })
+    .await;
+    wait_until("the larger-ID end admits the winner", || {
+        points.loser.slots(&winner).0.is_some()
+    })
+    .await;
+    assert!(
+        retry_lines(&capture, lost).is_empty(),
+        "no retry before the loser closes"
+    );
+
+    // The held loser now meets the winner on the larger-ID end. It loses
+    // the tie-break and closes before it reads the open.
+    let kept_on_larger = points.loser.slots(&winner).0;
+    let kept = points
+        .loser
+        .daemon
+        .admit_session(
+            held_stream,
+            held_outcome,
+            Session::new(winner.clone(), SessionMode::Linked, true),
+        )
+        .await
+        .expect("the admission answers with the kept Session");
+    assert_eq!(
+        Some(kept.id()),
+        kept_on_larger,
+        "the larger-ID end keeps the winner and drops the losing candidate"
+    );
+
+    let command = tokio::time::timeout(Duration::from_secs(60), command)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        command,
+        Ok((0, "smaller\n".to_string())),
+        "the command sees no error"
+    );
+    assert_eq!(retry_lines(&capture, lost).len(), 1, "one retry");
+    assert!(
+        retries_name(&capture, lost, "tie_break_lost"),
+        "the retry line names the lost tie-break: {:?}",
+        retry_lines(&capture, lost)
+    );
+    assert_eq!(
+        points.winner.slots(&loser).0,
+        Some(won),
+        "the winner stays active on the smaller-ID end"
+    );
+    assert_eq!(
+        points.loser.admitted_streams(),
+        1,
+        "only the retried stream starts its command"
+    );
+}
+
+/// A third Session during a drain.
+///
+/// 1. The loser drains with a stream. The winner end dials a third
+///    Session. The newer candidate closes, and the older loser keeps
+///    draining on both ends with its stream.
+/// 2. A new race: the loser drains with no stream. The task of such a
+///    Session closes it at its next turn. The case empties the stream
+///    table of the loser on both ends first. The third Session thus comes
+///    before that turn. The loser closes at once, and the newer
+///    candidate is admitted and becomes active.
+/// 3. The loser of the first race ends its last stream and closes. A
+///    third Session then finds no draining Session: it is admitted.
+///
+/// Falsification: in `admit_tracked`, skip the early close of a third
+/// candidate. The winner end then replaces its active Session, and the
+/// slot assertion goes RED. Skip the close of a loser with no stream
+/// (`empty_loser` false). The candidate of part 2 then closes, and the
+/// case goes RED.
+#[tokio::test]
+async fn a_third_session_during_a_drain() {
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    let (dial, listen) =
+        DrainServices::handshake(&race.services.winner, &race.services.loser).await;
+    let third_dialer = dial.session.id();
+    let (dialed, listened) = tokio::join!(
+        race.services
+            .winner
+            .admit_session(dial.stream, dial.outcome, dial.session),
+        race.services
+            .loser
+            .admit_session(listen.stream, listen.outcome, listen.session),
+    );
+    assert_eq!(
+        dialed.expect("the winner end answers").id(),
+        race.won.dialer_id,
+        "the newer candidate closes and the winner stays"
+    );
+    assert_eq!(
+        listened.expect("the loser end answers").id(),
+        race.won.listener_id
+    );
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "the older loser keeps draining on the winner end"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(race.won.listener_id), Some(race.lost.dialer_id)),
+        "the older loser keeps draining on the loser end"
+    );
+    assert!(echo_round(&mut race.loser_streams[0], 0).await);
+    assert!(echo_round(race.winner_stream.as_mut().unwrap(), 0).await);
+
+    // A loser with no stream closes at once at a third Session.
+    let empty = DrainRace::run(1, true).await;
+    let (dial, listen) =
+        DrainServices::handshake(&empty.services.winner, &empty.services.loser).await;
+    let (newer_dialer, newer_listener) = (dial.session.id(), listen.session.id());
+    // No step below waits before the admission reads the table. The
+    // task of the loser therefore runs no turn in between.
+    empty_the_draining_session(&empty.services.winner, &empty.loser_id());
+    empty_the_draining_session(&empty.services.loser, &empty.winner_id());
+    let (dialed, listened) = tokio::join!(
+        empty
+            .services
+            .winner
+            .admit_session(dial.stream, dial.outcome, dial.session),
+        empty
+            .services
+            .loser
+            .admit_session(listen.stream, listen.outcome, listen.session),
+    );
+    assert_eq!(
+        dialed.expect("the winner end admits").id(),
+        newer_dialer,
+        "the newer candidate is admitted on the winner end"
+    );
+    assert_eq!(
+        listened.expect("the loser end admits").id(),
+        newer_listener,
+        "the newer candidate is admitted on the loser end"
+    );
+    assert_eq!(
+        slots(&empty.services.winner, &empty.loser_id()),
+        (Some(newer_dialer), None),
+        "the empty loser closed at once on the winner end"
+    );
+    assert_eq!(
+        slots(&empty.services.loser, &empty.winner_id()),
+        (Some(newer_listener), None),
+        "the empty loser closed at once on the loser end"
+    );
+    wait_task(&empty.lost.listener).await;
+    wait_task(&empty.lost.dialer).await;
+    drop(empty);
+
+    // The loser ends its last stream and closes.
+    race.loser_streams.pop().unwrap().close().await;
+    let bound = Duration::from_secs(15);
+    assert!(drain_ends_within(&race.services.winner, &loser, bound).await);
+    assert!(drain_ends_within(&race.services.loser, &winner, bound).await);
+    let fresh = DrainServices::link(&race.services.winner, &race.services.loser).await;
+    assert_ne!(fresh.dialer_id, third_dialer);
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(fresh.dialer_id), None),
+        "the newer candidate is admitted"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(fresh.listener_id), None)
+    );
+}
+
+/// The active Session ends during a drain.
+///
+/// Two Services run over loopback. A command of the loser holds a
+/// stream on the Session that the loser dialed. The winner then dials,
+/// and the loser Session drains on both ends. The active Session ends
+/// on both ends, as on a path loss. The loser keeps draining and never
+/// becomes active. The next `terminal exec` of the winner dials a new
+/// Session through the IPC socket. That Session is active next to the
+/// drain, and the command passes.
+///
+/// Falsification: in the session table, move the draining Session to
+/// the active slot when the active one goes. The slot assertion then
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_draining_session_never_becomes_active() {
+    let points = Arc::new(ExecPoints::start().await);
+    let (winner, loser) = (points.winner.id(), points.loser.id());
+    // The command of the loser keeps its Session streamed.
+    let runner = Arc::clone(&points);
+    let target = winner.clone();
+    let first = tokio::spawn(async move { runner.loser.exec(&target, &["sleep", "8"]).await });
+    wait_until(
+        "the command of the loser holds a stream on the winner",
+        || points.winner.active_streams(&loser) == 1,
+    )
+    .await;
+    let lost = points
+        .loser
+        .slots(&winner)
+        .0
+        .expect("the loser dialed a Session");
+    lptr_daemon::dial_session_by_id(&points.winner.daemon, &loser)
+        .await
+        .expect("the winner dials");
+    wait_until("the loser end drains its Session", || {
+        let (active, draining) = points.loser.slots(&winner);
+        active.is_some() && draining == Some(lost)
+    })
+    .await;
+    let (won, lost_here) = points.winner.slots(&loser);
+    let (won, lost_here) = (
+        won.expect("the winner Session is active"),
+        lost_here.expect("the winner end drains the loser Session"),
+    );
+
+    // The active Session ends: the winner end drops it, and the loser
+    // end reads the end of the connection.
+    let removed = points
+        .winner
+        .daemon
+        .sessions()
+        .lock()
+        .unwrap()
+        .remove(&loser)
+        .map(|session| session.id());
+    assert_eq!(removed, Some(won));
+    wait_until("the active Session ends on the loser end", || {
+        points.loser.slots(&winner).0.is_none()
+    })
+    .await;
+    assert_eq!(points.winner.slots(&loser), (None, Some(lost_here)));
+    assert_eq!(
+        points.loser.slots(&winner),
+        (None, Some(lost)),
+        "the loser stays draining"
+    );
+    assert!(
+        points
+            .loser
+            .daemon
+            .session_request(&winner)
+            .unwrap()
+            .is_none(),
+        "no stream goes to the draining Session"
+    );
+
+    // The next command dials a new Session. It is active.
+    let answer = points.winner.exec(&loser, &["echo", "fresh"]).await;
+    assert_eq!(answer, Ok((0, "fresh\n".to_string())), "the command passes");
+    let (active, draining) = points.winner.slots(&loser);
+    assert!(
+        active.is_some_and(|id| id != won && id != lost_here),
+        "the command dialed a new Session: {active:?}"
+    );
+    assert_eq!(
+        draining,
+        Some(lost_here),
+        "the drain stays on the winner end"
+    );
+    let request = points
+        .winner
+        .daemon
+        .session_request(&loser)
+        .unwrap()
+        .expect("the new Session takes new streams");
+    assert_eq!(Some(request.id()), active);
+    assert!(request.dialed_here(), "the command dialed the new Session");
+    let (active_there, draining_there) = points.loser.slots(&winner);
+    assert!(
+        active_there.is_some_and(|id| id != lost),
+        "the new Session is active on the loser end: {active_there:?}"
+    );
+    assert_eq!(
+        draining_there,
+        Some(lost),
+        "the drain stays on the loser end"
+    );
+    let first = tokio::time::timeout(Duration::from_secs(60), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first,
+        Ok((0, String::new())),
+        "the drained command ends well"
+    );
+}
+
+/// A revoke during a drain closes one direction on both Sessions.
+///
+/// Each Session carries a stream of each direction. The winner revokes
+/// the grant of the loser while the loser drains. The streams that the
+/// loser opened close on both Sessions. The streams that the winner
+/// opened keep echoing, so both Sessions stay. The draining Session
+/// closes on both ends after the last stream of the winner on it. The
+/// active Session stays. A new stream of the loser meets the refusal of
+/// the gate. The record stays, because the control link remains.
+///
+/// Falsification: in `revoke_grant_by_prefix`, cancel every connection
+/// of the peer, as the removal does. The streams of the winner then
+/// end, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_closes_one_direction_on_both_sessions() {
+    let mut race = DrainRace::run_with(1, true, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    // The loser opens a stream on the active Session too.
+    let mut active = open_echo(&race.won.listener).await;
+    assert!(echo_round(&mut active, 0).await);
+    let mut winner_on_lost = race.winner_on_lost.take().unwrap();
+    assert!(echo_round(&mut winner_on_lost, 0).await);
+    assert!(echo_round(race.winner_stream.as_mut().unwrap(), 0).await);
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: loser.full(),
+        network: None,
+    })
+    .unwrap();
+    let reply =
+        lptr_daemon::router::route(&race.services.winner, lptr_ipc::CMD_GRANT_REVOKE, &params)
+            .await;
+    let revoked = match reply {
+        lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => lptr_ipc::decode_body::<lptr_ipc::GrantRevokeResult>(&body).unwrap(),
+        other => panic!("the revoke passes: {other:?}"),
+    };
+    assert_eq!(
+        revoked.sessions_closed, 0,
+        "no Session closes at the revoke"
+    );
+    // The streams that the loser opened close on both Sessions.
+    assert!(
+        !echo_round(&mut race.loser_streams[0], 1).await,
+        "the stream of the loser on the draining Session closes"
+    );
+    assert!(
+        !echo_round(&mut active, 1).await,
+        "the stream of the loser on the active Session closes"
+    );
+    // The streams that the winner opened keep echoing.
+    for round in 1..=3 {
+        assert!(
+            echo_round(&mut winner_on_lost, round).await,
+            "round {round}: the stream of the winner on the draining Session echoes"
+        );
+        assert!(
+            echo_round(race.winner_stream.as_mut().unwrap(), round).await,
+            "round {round}: the stream of the winner on the active Session echoes"
+        );
+    }
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "both Sessions stay on the winner end"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(race.won.listener_id), Some(race.lost.dialer_id)),
+        "both Sessions stay on the loser end"
+    );
+    // The loser closes when the last stream of the winner on it ends.
+    winner_on_lost.close().await;
+    let bound = Duration::from_secs(15);
+    assert!(drain_ends_within(&race.services.winner, &loser, bound).await);
+    assert!(drain_ends_within(&race.services.loser, &winner, bound).await);
+    wait_task(&race.lost.listener).await;
+    wait_task(&race.lost.dialer).await;
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), None),
+        "the active Session stays"
+    );
+    assert!(echo_round(race.winner_stream.as_mut().unwrap(), 4).await);
+    // A new stream of the loser meets the refusal of the gate.
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    race.won
+        .listener
+        .try_send(SessionCmd::OpenStream {
+            purpose: "terminal".to_string(),
+            reply,
+        })
+        .expect("the Session must take the open");
+    let mut refused = tokio::time::timeout(DRAIN_STEP, answer)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the open goes out");
+    match tokio::time::timeout(DRAIN_STEP, refused.recv()).await {
+        Ok(Some(lptr_daemon::StreamEvent::Data(body))) => assert_eq!(
+            lptr_daemon::decode_stream_msg(&body).unwrap(),
+            lptr_daemon::StreamMsg::refuse(lptr_ipc::ERR_NO_GRANT),
+            "the revoked direction takes no new stream"
+        ),
+        other => panic!("the gate must answer the open: {other:?}"),
+    }
+    assert!(
+        race.services
+            .winner
+            .trust_store()
+            .lock()
+            .unwrap()
+            .get(&loser)
+            .is_some(),
+        "the record stays with its control link"
+    );
+}
+
+/// `point remove` during a drain closes both Sessions.
+///
+/// Each end holds a stream on the active and on the draining Session.
+/// The winner end removes the loser. On that end both Sessions close
+/// with their streams. The loser end sees both closes: both of its
+/// Session tasks end, and its streams on both Sessions close too.
+///
+/// Falsification: in the removal, skip the cancel of the captured
+/// connections. Only the active Session then closes, the draining
+/// Session stays open, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_point_remove_closes_both_sessions() {
+    let mut race = DrainRace::run_with(1, true, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    // The loser end also holds a stream on the active Session.
+    let mut loser_on_active = open_echo(&race.won.listener).await;
+    let mut winner_on_lost = race.winner_on_lost.take().unwrap();
+    let mut winner_on_active = race.winner_stream.take().unwrap();
+    for stream in [
+        &mut winner_on_active,
+        &mut winner_on_lost,
+        &mut loser_on_active,
+        &mut race.loser_streams[0],
+    ] {
+        assert!(echo_round(stream, 0).await, "each stream echoes first");
+    }
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "the winner end drains the loser before the removal"
+    );
+
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: loser.full(),
+        network: None,
+    })
+    .unwrap();
+    let reply =
+        lptr_daemon::router::route(&race.services.winner, lptr_ipc::CMD_POINT_REMOVE, &params)
+            .await;
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the removal passes: {reply:?}"
+    );
+    // This end: the active and the draining Session close with their
+    // streams.
+    wait_task(&race.won.dialer).await;
+    wait_task(&race.lost.listener).await;
+    assert!(
+        stream_closes(&mut winner_on_active).await,
+        "the stream of this end on the active Session closes"
+    );
+    assert!(
+        stream_closes(&mut winner_on_lost).await,
+        "the stream of this end on the draining Session closes"
+    );
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (None, None),
+        "the table of this end holds no Session of the peer"
+    );
+    // The peer sees both ends.
+    wait_task(&race.won.listener).await;
+    wait_task(&race.lost.dialer).await;
+    assert!(
+        stream_closes(&mut loser_on_active).await,
+        "the stream of the peer on the active Session closes"
+    );
+    assert!(
+        stream_closes(&mut race.loser_streams[0]).await,
+        "the stream of the peer on the draining Session closes"
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (None, None),
+        "the table of the peer holds no Session of this end"
+    );
+}
+
+/// Return whether a stream closes within one drain step.
+///
+/// A credit event can come first. A data event or the bound reads as a
+/// stream that stays open.
+async fn stream_closes(handle: &mut lptr_daemon::StreamHandle) -> bool {
+    loop {
+        match tokio::time::timeout(DRAIN_STEP, handle.recv()).await {
+            Ok(None) => return true,
+            Ok(Some(lptr_daemon::StreamEvent::Credit(_))) => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// Liveness and key updates run on a draining Session.
+///
+/// Time is paused. It passes many liveness intervals and the time
+/// trigger of the key update (one hour). Each Session measured a probe.
+/// Each of the two Sessions on each of the two ends wrote a key update.
+/// The log holds four more update lines. One Session updates once at
+/// most in that time, so four lines name all four. The draining Session is still
+/// open with its stream, and the stream still echoes after the key
+/// update. No time bound closes the drain.
+///
+/// Falsification: in the mux, drop the PING of a draining Session. The
+/// liveness bound then closes the drain, and the case goes RED. Give a
+/// draining Session a key-update policy that never fires. The update
+/// count then stays under four, and the case goes RED.
+#[tokio::test(start_paused = true)]
+async fn liveness_and_key_updates_run_on_a_draining_session() {
+    let capture = capture_across_threads();
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    let before = count_lines(&capture, UPDATE_LINE);
+    let past_the_key_update = lptr_secure::TIME_TRIGGER + Duration::from_secs(120);
+    tokio::time::sleep(past_the_key_update).await;
+    let after = count_lines(&capture, UPDATE_LINE);
+    assert!(
+        after - before >= 4,
+        "each Session of each end updates its keys: before {before}, after {after}"
+    );
+    for (daemon, peer, id) in [
+        (&race.services.winner, &loser, race.lost.listener_id),
+        (&race.services.loser, &winner, race.lost.dialer_id),
+    ] {
+        let table = daemon.sessions().lock().unwrap();
+        let draining = table.draining(peer).expect("the loser still drains");
+        assert_eq!(draining.id(), id);
+        assert!(
+            draining.mux().last_latency().is_some(),
+            "the draining Session measured a probe"
+        );
+        assert!(
+            table.get(peer).unwrap().mux().last_latency().is_some(),
+            "the active Session measured a probe"
+        );
+    }
+    assert!(
+        !race.lost.dialer.is_closed(),
+        "no time bound closes the drain"
+    );
+    assert!(echo_round(&mut race.loser_streams[0], 1).await);
+    assert!(echo_round(race.winner_stream.as_mut().unwrap(), 1).await);
+}
+
+/// A draining Session ends on a liveness failure and on a Service stop.
+///
+/// Time is paused. Each run starts a race in which the loser drains
+/// with a stream.
+///
+/// 1. The draining Session runs over a relay. After one echo, the relay
+///    drops every byte of the loser end to the winner end on it. The
+///    winner end thus reads no probe answer and no other frame of the
+///    draining Session. That Session closes there with the reason
+///    `peer_silent`, within three idle times of 15 seconds. It stays
+///    open for two idle times, while the probe sends its two PINGs.
+///    The loser end reads that close. The active Session and its stream
+///    stay.
+/// 2. A second run stops the Service of the winner end. The stop calls
+///    `Daemon::stop_sessions`, the first stop step of `service run`. The
+///    draining Session ends with the active Session on both ends, and
+///    their streams close.
+#[tokio::test(start_paused = true)]
+async fn a_draining_session_ends_on_liveness_failure_and_service_stop() {
+    let capture = capture_across_threads();
+    let services = DrainServices::start();
+    let (lost, mute) = DrainServices::link_with_mute(&services.loser, &services.winner).await;
+    let mut race = DrainRace::run_on(services, lost, 1, false, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "the loser drains on the winner end"
+    );
+    // The last frame of the loser end on the drain comes with this echo.
+    assert!(echo_round(&mut race.loser_streams[0], 0).await);
+    mute.store(true, Ordering::SeqCst);
+    let muted_at = tokio::time::Instant::now();
+
+    // Two idle times: the probe sends PINGs, and the drain stays.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        slots(&race.services.winner, &loser).1,
+        Some(race.lost.listener_id),
+        "the drain stays open while the probe sends its PINGs"
+    );
+    // The third idle time ends the drain on the liveness failure.
+    assert!(
+        drain_ends_within(&race.services.winner, &loser, Duration::from_secs(16)).await,
+        "the drain ends within three idle times of the last frame"
+    );
+    let ended_after = muted_at.elapsed();
+    assert!(
+        ended_after <= Duration::from_secs(46),
+        "the liveness bound ends the drain: {ended_after:?}"
+    );
+    wait_task(&race.lost.listener).await;
+    let closed = capture
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| {
+            line.contains("linked session closed")
+                && has_session_field(line, "session_id", race.lost.listener_id)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        closed
+            .iter()
+            .any(|line| line.contains("reason=\"peer_silent\"")),
+        "the drain closes on the liveness failure: {closed:?}"
+    );
+    // The loser end reads the close. The active Session stays.
+    wait_task(&race.lost.dialer).await;
+    assert!(
+        stream_closes(&mut race.loser_streams[0]).await,
+        "the stream of the drain closes on the loser end"
+    );
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), None)
+    );
+    assert_eq!(
+        slots(&race.services.loser, &winner),
+        (Some(race.won.listener_id), None)
+    );
+    assert!(
+        echo_round(race.winner_stream.as_mut().unwrap(), 1).await,
+        "the stream of the active Session still echoes"
+    );
+
+    // The second run: a Service stop ends the drain with the active
+    // Session.
+    let mut race = DrainRace::run(1, true).await;
+    let (winner, loser) = (race.winner_id(), race.loser_id());
+    assert_eq!(
+        slots(&race.services.winner, &loser),
+        (Some(race.won.dialer_id), Some(race.lost.listener_id)),
+        "the loser drains before the stop"
+    );
+    let stopped = &race.services.winner;
+    stopped.stop_sessions();
+    for task in [
+        &race.won.dialer,
+        &race.lost.listener,
+        &race.won.listener,
+        &race.lost.dialer,
+    ] {
+        wait_task(task).await;
+    }
+    assert!(
+        stream_closes(race.winner_stream.as_mut().unwrap()).await,
+        "the stream of the active Session closes"
+    );
+    assert!(
+        stream_closes(&mut race.loser_streams[0]).await,
+        "the stream of the draining Session closes"
+    );
+    assert_eq!(slots(&race.services.loser, &winner), (None, None));
 }

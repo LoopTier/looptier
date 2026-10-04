@@ -30,6 +30,7 @@ pub fn print_paths_json(result: &PathsResult) {
                 "port": p.port,
                 "latency_us": p.latency_us,
                 "active": p.active,
+                "draining": p.draining,
             })
         })
         .collect();
@@ -43,7 +44,8 @@ pub fn print_paths_json(result: &PathsResult) {
 /// Format the paths table as a displayable string.
 ///
 /// Each path produces one row. The active path is marked with `*`, and
-/// its ACTIVE cell reads yes. Every other row reads no.
+/// its ACTIVE cell reads yes. The row of a draining Session reads
+/// draining. Every other row reads no.
 ///
 /// The network cell and the address cell hold the visible form of
 /// their value, on one line. Every column keeps the columns of its
@@ -82,7 +84,12 @@ pub fn format_paths(cat: &Catalog, result: &PathsResult) -> String {
         w_addr = w_addr.max(width_of(&address));
         w_port = w_port.max(width_of(&port));
         w_lat = w_lat.max(width_of(&latency));
-        cells.push((network, address, port, latency, cat.format_bool(p.active)));
+        let active = if p.draining {
+            cat.path_draining()
+        } else {
+            cat.format_bool(p.active)
+        };
+        cells.push((network, address, port, latency, active));
     }
 
     let gap = " ".repeat(COLUMN_GAP);
@@ -124,6 +131,7 @@ mod tests {
             port: 47100,
             latency_us: None,
             active,
+            draining: false,
         }
     }
 
@@ -145,5 +153,26 @@ mod tests {
         assert!(lines[1].starts_with("  local"), "{text}");
         assert!(lines[2].trim_end().ends_with("yes"), "{text}");
         assert!(lines[2].starts_with("* et-1"), "{text}");
+    }
+
+    /// The ACTIVE column reads draining on the row of a draining Session.
+    ///
+    /// Falsification: print the boolean on every row. The draining row
+    /// then reads no, and its assertion goes RED.
+    #[test]
+    fn active_column_marks_the_draining_session() {
+        let cat = Catalog::load(&["en".parse().expect("a valid language tag")]);
+        let mut draining = row("local", false);
+        draining.draining = true;
+        let result = PathsResult {
+            paths: vec![row("local", true), draining],
+        };
+        let text = format_paths(&cat, &result);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "the header and two rows: {text}");
+        assert!(lines[1].starts_with("* local"), "{text}");
+        assert!(lines[1].trim_end().ends_with("yes"), "{text}");
+        assert!(lines[2].starts_with("  local"), "{text}");
+        assert!(lines[2].trim_end().ends_with("draining"), "{text}");
     }
 }

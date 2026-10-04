@@ -1446,6 +1446,91 @@ async fn a_controller_that_stops_reading_loses_its_session() {
     assert!(gone, "the process group of the command must end");
 }
 
+/// A held write never delays the end of a revoked Session.
+///
+/// The Controller opened the only stream of the Session, so the Target
+/// holds no stream of its own. The command writes without an end, and
+/// the Controller reads no frame. The Session task of the Target then
+/// holds one write up to its long bound. A grant revoke comes during
+/// that write. The Session ends inside the deadline of the revoke, long
+/// before the bound of the write.
+///
+/// Falsification: let the end arm of `run_session`
+/// (`lptr-daemon/src/lib.rs`) hand every revoke to the main loop. That
+/// loop holds the write, so the Session ends only at the bound of the
+/// write. The case then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_write_never_delays_the_end_of_a_revoked_session() {
+    /// The write bound of the Session of this case.
+    ///
+    /// The bound stands far above the deadline of the revoke and above
+    /// the step bound of the case.
+    const STALL: Duration = Duration::from_secs(40);
+
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("group.pid");
+
+    let mut fixture = ExecFixture::start_with_write_stall(STALL).await;
+    let stream_id = fixture.open_exec().await;
+    // The command writes without an end. The Controller reads no
+    // frame of it, so every buffer between the two ends fills up.
+    fixture
+        .start_command(
+            stream_id,
+            &format!("echo $$ > {}; exec yes", pid_file.display()),
+        )
+        .await;
+    let leader = wait_for_pid(&pid_file).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+    // The Session task now holds a write that the Controller never
+    // takes.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        fixture
+            .daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .get(&fixture.peer_id())
+            .is_some(),
+        "the Session stands before the revoke"
+    );
+
+    let peer = fixture.peer_id();
+    let daemon = Arc::clone(&fixture.daemon);
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer.full(),
+        network: None,
+    })
+    .expect("the parameters must encode");
+    let started = std::time::Instant::now();
+    let revoke = tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
+    });
+    let closed = fixture.session_ended().await;
+    let took = started.elapsed();
+    let reply = tokio::time::timeout(STEP, revoke)
+        .await
+        .expect("the revoke must end inside the bound")
+        .expect("the revoke task must not panic");
+    let gone = process_gone_within(leader, MARGIN).await;
+    end_process(leader);
+
+    assert!(closed, "the revoke must end the Session: {took:?}");
+    assert!(
+        took < SECOND_SIGNAL_BOUND + MARGIN,
+        "the held write adds no wait to the end of the Session: {took:?}"
+    );
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke must answer with its result: {reply:?}"
+    );
+    assert!(gone, "the process group of the command must end");
+}
+
 /// A slow reader inside the bound loses no output.
 ///
 /// The Controller of this case stops reading for less than the write
