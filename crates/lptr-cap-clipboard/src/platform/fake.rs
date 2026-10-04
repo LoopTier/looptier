@@ -4,6 +4,9 @@
 //! it as a program of the Target does, and reads back what a Controller
 //! wrote. The fake counts its writes and can fail every call.
 //!
+//! A test can also refuse a number of calls as busy, and delay each read
+//! or write.
+//!
 //! The fake also models the owner of a selection. After a write it owns
 //! the item. A test queues paste requests of other programs, and the
 //! actor serves them in its event passes. A put of another program ends
@@ -37,6 +40,14 @@ pub struct MemoryPlatform {
     stopped: AtomicBool,
     /// The time that each read waits before it answers.
     read_delay: Mutex<std::time::Duration>,
+    /// The time that each write waits before it installs the item.
+    write_delay: Mutex<std::time::Duration>,
+    /// The number of later calls that the platform refuses as busy.
+    busy: AtomicU64,
+    /// The read calls, refused ones included.
+    read_calls: AtomicU64,
+    /// The write calls, refused ones included.
+    write_calls: AtomicU64,
 }
 
 impl MemoryPlatform {
@@ -83,6 +94,28 @@ impl MemoryPlatform {
         }
     }
 
+    /// Make each later write wait this long before it installs the item.
+    pub fn delay_writes(&self, delay: std::time::Duration) {
+        if let Ok(mut current) = self.write_delay.lock() {
+            *current = delay;
+        }
+    }
+
+    /// Refuse the next `calls` reads or writes as busy.
+    pub fn busy_times(&self, calls: u64) {
+        self.busy.store(calls, Ordering::SeqCst);
+    }
+
+    /// The read calls, refused ones included.
+    pub fn read_calls(&self) -> u64 {
+        self.read_calls.load(Ordering::SeqCst)
+    }
+
+    /// The write calls, refused ones included.
+    pub fn write_calls(&self) -> u64 {
+        self.write_calls.load(Ordering::SeqCst)
+    }
+
     /// Queue one paste request of another program.
     pub fn request_paste(&self) {
         self.queued.fetch_add(1, Ordering::SeqCst);
@@ -108,20 +141,32 @@ impl MemoryPlatform {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    /// The error that a test set, if any.
+    /// The error of this call: a busy refusal first, then the error that
+    /// a test set.
     fn failure(&self) -> Option<PlatformError> {
+        let busy = self
+            .busy
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if busy {
+            return Some(PlatformError::Busy);
+        }
         self.fail.lock().ok().and_then(|fail| fail.clone())
     }
 }
 
+/// Wait for the delay in one slot.
+fn wait(delay: &Mutex<std::time::Duration>) {
+    let delay = delay.lock().map(|delay| *delay).unwrap_or_default();
+    std::thread::sleep(delay);
+}
+
 impl Platform for Arc<MemoryPlatform> {
     fn read(&mut self) -> Result<Snapshot, PlatformError> {
-        let delay = self
-            .read_delay
-            .lock()
-            .map(|delay| *delay)
-            .unwrap_or_default();
-        std::thread::sleep(delay);
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        wait(&self.read_delay);
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -129,6 +174,8 @@ impl Platform for Arc<MemoryPlatform> {
     }
 
     fn write(&mut self, item: &Payload, origin: &str) -> Result<u64, PlatformError> {
+        self.write_calls.fetch_add(1, Ordering::SeqCst);
+        wait(&self.write_delay);
         if let Some(error) = self.failure() {
             return Err(error);
         }

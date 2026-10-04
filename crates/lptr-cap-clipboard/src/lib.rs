@@ -19,12 +19,22 @@ use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 /// The largest buffer that a `clip_set` reserves before its data
 /// arrives, in bytes. The declared size of the peer sets no larger
 /// reserve.
 const MAX_RESERVE: u64 = 1 << 20;
+
+/// The longest wait of a stop for the actor thread.
+///
+/// A thread that is still busy after this time is left to end alone.
+/// The stop of the Service then goes on.
+pub const ACTOR_STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// The pause between two checks of the actor thread at a stop.
+const STOP_POLL: Duration = Duration::from_millis(5);
 
 /// The stream is gone: the Session ended, or the stream closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -100,31 +110,49 @@ enum Command {
 
 /// The sequence state of the actor.
 ///
-/// The sequence rises at each new selection generation of the platform.
-/// An identical content in a new selection therefore raises it too.
+/// The sequence rises by each selection change of the platform. The
+/// generation of the platform counts these changes, also for an
+/// identical content. Several changes between two requests therefore
+/// raise the sequence by their number.
 #[derive(Debug, Default)]
 struct SeqState {
     /// The change sequence.
     seq: u64,
     /// The selection generation of the last counted item.
-    generation: Option<u64>,
+    generation: u64,
 }
 
 impl SeqState {
-    /// Count an observed item: a new generation raises the sequence.
+    /// Count an observed item: each change since the last count raises
+    /// the sequence.
     fn observe(&mut self, generation: u64) -> u64 {
-        if self.generation != Some(generation) {
-            self.seq = self.seq.saturating_add(1);
-            self.generation = Some(generation);
-        }
+        let changes = self.advance(generation);
+        self.seq = self.seq.saturating_add(changes);
         self.seq
     }
 
-    /// Count a written item: the sequence rises.
+    /// Count a written item: the write and each earlier change raise the
+    /// sequence.
     fn record_write(&mut self, generation: u64) -> u64 {
-        self.seq = self.seq.saturating_add(1);
-        self.generation = Some(generation);
+        let changes = self.advance(generation).max(1);
+        self.seq = self.seq.saturating_add(changes);
         self.seq
+    }
+
+    /// Take a new generation and return the number of its changes.
+    ///
+    /// A generation below the last one comes from a new platform. It
+    /// counts as one change.
+    fn advance(&mut self, generation: u64) -> u64 {
+        let changes = generation.checked_sub(self.generation).unwrap_or(1);
+        self.generation = generation;
+        changes
+    }
+
+    /// Count the generations of a new platform from zero.
+    #[cfg(any(test, feature = "test-util"))]
+    fn restart(&mut self) {
+        self.generation = 0;
     }
 }
 
@@ -180,6 +208,7 @@ fn run_actor(
             Some(Command::Swap(next)) => {
                 platform.stop();
                 platform = next;
+                state.restart();
             }
             Some(Command::Stop) => break,
             None => {}
@@ -235,11 +264,20 @@ impl PlatformActor {
 
     /// Stop the actor and join its thread.
     ///
-    /// A second call does nothing.
+    /// The wait for the thread ends after [`ACTOR_STOP_WAIT`]. A thread
+    /// that still runs then is left to end alone. A second call does
+    /// nothing.
     fn stop(&self) {
         self.send(Command::Stop);
         let thread = self.thread.lock().ok().and_then(|mut thread| thread.take());
-        if let Some(thread) = thread {
+        let Some(thread) = thread else {
+            return;
+        };
+        let deadline = Instant::now() + ACTOR_STOP_WAIT;
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(STOP_POLL);
+        }
+        if thread.is_finished() {
             let _ = thread.join();
         }
     }
@@ -309,7 +347,8 @@ impl ClipboardService {
     /// Stop the platform actor and join its thread.
     ///
     /// The actor gives up an owned selection first. A later request gets
-    /// `clipboard_busy`. The Service calls this at its stop.
+    /// `clipboard_busy`. The Service calls this at its stop. The call
+    /// returns after [`ACTOR_STOP_WAIT`] at most.
     pub fn stop(&self) {
         self.actor.stop();
     }
@@ -422,19 +461,29 @@ impl ClipboardService {
         if let Err(code) = check_payload(kind, &data) {
             return send_error(stream, code).await;
         }
+        match self.write(Payload { kind, data }, &peer.short_id).await {
+            Ok(seq) => send(stream, &ClipMsg::ClipDone { seq }).await,
+            Err(code) => send_error(stream, code).await,
+        }
+    }
+
+    /// Install one item through the actor and give its sequence.
+    ///
+    /// `origin` is the short ID of the writer: the value of the origin
+    /// mark.
+    async fn write(&self, payload: Payload, origin: &str) -> Result<u64, &'static str> {
         let (answer, answered) = oneshot::channel();
         let command = Command::Write {
-            payload: Payload { kind, data },
-            origin: peer.short_id.clone(),
+            payload,
+            origin: origin.to_string(),
             answer,
         };
         if !self.actor.send(command) {
-            return send_error(stream, lptr_ipc::ERR_CLIPBOARD_BUSY).await;
+            return Err(lptr_ipc::ERR_CLIPBOARD_BUSY);
         }
         match answered.await {
-            Ok(Ok(seq)) => send(stream, &ClipMsg::ClipDone { seq }).await,
-            Ok(Err(error)) => send_error(stream, error.code()).await,
-            Err(_) => send_error(stream, lptr_ipc::ERR_CLIPBOARD_BUSY).await,
+            Ok(written) => written.map_err(|error| error.code()),
+            Err(_) => Err(lptr_ipc::ERR_CLIPBOARD_BUSY),
         }
     }
 
@@ -887,6 +936,158 @@ mod tests {
             "the last set stays"
         );
         assert_eq!(service.seq(), 8);
+    }
+
+    /// `clip_done` follows the installed selection, also when the
+    /// platform takes 50 ms for the write.
+    ///
+    /// Falsification: let `ClipboardService::write` answer without the
+    /// answer of the actor. The write still waits, and the ownership
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn done_follows_the_installed_selection() {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.delay_writes(Duration::from_millis(50));
+        let service = service_over(&fake);
+        let events = exchange(&service, set_messages(b"hello")).await;
+        assert_eq!(events[0], Event::Sent(ClipMsg::ClipDone { seq: 1 }));
+        assert!(fake.owned(), "the selection is installed before the done");
+        assert_eq!(fake.writes(), 1);
+    }
+
+    /// A flag that a wake-up of the task sets.
+    struct WakeFlag(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl WakeFlag {
+        /// Wait at most two seconds for a wake-up, and clear the flag.
+        fn wait(&self) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.0.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.0.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    /// The actor sets the sequence of a write before it wakes the
+    /// caller. The test reads `seq()` after the wake-up and before the
+    /// caller runs again.
+    ///
+    /// Falsification: let the actor answer a write with its generation,
+    /// and count the sequence in `ClipboardService::write` after the
+    /// wake-up. The sequence assertion goes RED.
+    #[test]
+    fn the_sequence_is_set_before_the_caller_wakes() {
+        use std::future::Future;
+        let fake = Arc::new(MemoryPlatform::new());
+        let service = service_over(&fake);
+        let (stream, far) = stream();
+        let FarEnd {
+            to_task,
+            mut from_task,
+        } = far;
+        for msg in set_messages(b"hello") {
+            to_task
+                .send(clip_msg::encode(&msg).expect("encode"))
+                .expect("send");
+        }
+        drop(to_task);
+        let flag = Arc::new(WakeFlag(std::sync::atomic::AtomicBool::new(false)));
+        let waker = std::task::Waker::from(Arc::clone(&flag));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut serving = std::pin::pin!(service.serve(stream, peer()));
+        assert!(
+            serving.as_mut().poll(&mut cx).is_pending(),
+            "the set waits for the actor"
+        );
+        assert!(flag.wait(), "the actor answers the write");
+        assert_eq!(fake.writes(), 1);
+        assert_eq!(service.seq(), 1, "the sequence is set before the wake-up");
+        while serving.as_mut().poll(&mut cx).is_pending() {
+            assert!(flag.wait(), "the set ends");
+        }
+        let sent: Vec<Event> = std::iter::from_fn(|| from_task.try_recv().ok())
+            .filter(|event| !matches!(event, Event::Credit(_)))
+            .collect();
+        assert_eq!(
+            sent,
+            [Event::Sent(ClipMsg::ClipDone { seq: 1 }), Event::Closed]
+        );
+    }
+
+    /// The stop returns within its bound while the actor is still busy.
+    ///
+    /// Falsification: join the thread with no bound in
+    /// `PlatformActor::stop`. The time assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stop_is_bounded() {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.delay_writes(ACTOR_STOP_WAIT * 2);
+        let service = Arc::new(service_over(&fake));
+        let setter = Arc::clone(&service);
+        let setting = tokio::spawn(async move { exchange(&setter, set_messages(b"slow")).await });
+        assert!(
+            eventually(|| fake.write_calls() == 1).await,
+            "the write runs"
+        );
+        let start = Instant::now();
+        let stopping = Arc::clone(&service);
+        tokio::task::spawn_blocking(move || stopping.stop())
+            .await
+            .expect("the stop");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < ACTOR_STOP_WAIT + Duration::from_secs(1),
+            "the stop waited {elapsed:?}"
+        );
+        setting.abort();
+    }
+
+    /// Several changes between two requests raise the sequence by their
+    /// number: three local changes before a get, and two before a set.
+    ///
+    /// Falsification: let `SeqState::advance` give one change for any
+    /// new generation. The second assertion goes RED.
+    #[tokio::test]
+    async fn every_change_raises_the_sequence() {
+        let fake = Arc::new(MemoryPlatform::new());
+        let service = service_over(&fake);
+        let put = |text: &[u8]| {
+            fake.put(Snapshot {
+                text: Some(text.to_vec()),
+                ..Snapshot::default()
+            })
+        };
+        let get = || vec![ClipMsg::ClipGet { want: Want::Text }];
+        let seq_of = |events: Vec<Event>| match events.first() {
+            Some(Event::Sent(ClipMsg::ClipItem { seq, .. })) => *seq,
+            other => panic!("a header first: {other:?}"),
+        };
+        put(b"one");
+        assert_eq!(seq_of(exchange(&service, get()).await), 1);
+        put(b"two");
+        put(b"three");
+        put(b"four");
+        assert_eq!(
+            seq_of(exchange(&service, get()).await),
+            4,
+            "three changes, three sequences"
+        );
+        put(b"five");
+        put(b"six");
+        let events = exchange(&service, set_messages(b"seven")).await;
+        assert_eq!(
+            events[0],
+            Event::Sent(ClipMsg::ClipDone { seq: 7 }),
+            "two changes and the write"
+        );
+        assert_eq!(service.seq(), 7);
     }
 
     /// A new copy with the same content raises the sequence; a second

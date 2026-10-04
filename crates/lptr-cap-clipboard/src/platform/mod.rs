@@ -277,13 +277,17 @@ pub fn system() -> Box<dyn Platform> {
     Box::new(SystemPlatform::default())
 }
 
-/// Two refusals then a pass succeed; four refusals give `Busy`.
+/// Two refusals then a pass succeed; four refusals give `Busy`. The
+/// Service retries its platform reads and writes in the same way.
 ///
-/// Falsification: set `BUSY_TRIES` to 2. The first case goes RED.
+/// Falsification: set `BUSY_TRIES` to 2, and the helper cases go RED.
+/// Call the platform without `retry_busy` in the actor, and the Service
+/// cases go RED.
 #[cfg(test)]
 #[test]
 fn busy_retries() {
     use std::cell::Cell;
+    use std::sync::Arc;
     use std::time::Instant;
 
     let calls = Cell::new(0);
@@ -309,6 +313,42 @@ fn busy_retries() {
     assert_eq!(refused, Err(PlatformError::Busy));
     assert_eq!(calls.get(), 3);
     assert_eq!(PlatformError::Busy.code(), "clipboard_busy");
+
+    // The Service: the same tries through its actor.
+    let fake = Arc::new(fake::MemoryPlatform::new());
+    fake.put(Snapshot {
+        text: Some(b"x".to_vec()),
+        ..Snapshot::default()
+    });
+    let service = crate::ClipboardService::new(Box::new(Arc::clone(&fake)), Arc::new(|_| None))
+        .expect("a service");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    fake.busy_times(2);
+    let start = Instant::now();
+    let read = runtime.block_on(service.read()).map(|counted| counted.seq);
+    assert_eq!(read, Ok(1));
+    assert_eq!(fake.read_calls(), 3);
+    assert!(start.elapsed() >= BUSY_PAUSE * 2, "two pauses of 33 ms");
+    fake.busy_times(4);
+    let read = runtime.block_on(service.read()).map(|counted| counted.seq);
+    assert_eq!(read, Err("clipboard_busy"));
+    assert_eq!(fake.read_calls(), 6);
+    let item = Payload {
+        kind: ItemType::Text,
+        data: b"y".to_vec(),
+    };
+    fake.busy_times(2);
+    let start = Instant::now();
+    let written = runtime.block_on(service.write(item.clone(), "abcdefghijkl"));
+    assert_eq!(written, Ok(2));
+    assert_eq!(fake.write_calls(), 3);
+    assert!(start.elapsed() >= BUSY_PAUSE * 2, "two pauses of 33 ms");
+    fake.busy_times(4);
+    let written = runtime.block_on(service.write(item, "abcdefghijkl"));
+    assert_eq!(written, Err("clipboard_busy"));
+    assert_eq!(fake.write_calls(), 6);
 }
 
 #[cfg(test)]
