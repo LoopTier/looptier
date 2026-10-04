@@ -612,7 +612,9 @@ async fn cat_to_a_full_disk_fails() {
     }
     let transfer = Transfer::start().await;
     std::fs::write(transfer.home().join("a.bin"), random_bytes(300_000, 1)).expect("write");
-    std::fs::write(transfer.home().join("small.txt"), b"one short line\n").expect("write");
+    // A short text without a line end stays in the buffer of stdout
+    // until the flush.
+    std::fs::write(transfer.home().join("small.txt"), b"no line end").expect("write");
     for (verb, name) in [("cat", "a.bin"), ("get", "a.bin"), ("cat", "small.txt")] {
         let full = std::fs::OpenOptions::new()
             .write(true)
@@ -1370,4 +1372,31 @@ async fn ipc_chunks_and_credit() {
     assert_eq!(document["size"], 64 * MIB);
     assert_eq!(document["sha256"], expected);
     assert_eq!(sha_of(&back), expected);
+}
+
+/// A chunk that changes on the way to the Target makes `file put` fail
+/// with `hash_mismatch` and the name. No temporary file and no final file
+/// remain on the Target.
+///
+/// Falsification: skip the hash compare of `answer_write`. The changed
+/// file then takes its name, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_hash_mismatch() {
+    let transfer = Transfer::start().await;
+    std::fs::write(transfer.local().join("a.bin"), random_bytes(3 * MIB, 29)).expect("write");
+    transfer.files().corrupt_received_chunk(20);
+    let output = transfer
+        .file(&["put", "a.bin", &transfer.remote("a.bin")])
+        .await;
+    assert_eq!(output.code, 1, "a mismatch exits 1");
+    let path = transfer.home().join("a.bin");
+    assert!(
+        output.stderr.contains(&format!(
+            "the SHA-256 of {} differs between the two ends",
+            path.display()
+        )),
+        "the error is hash_mismatch and names the file: {}",
+        output.stderr
+    );
+    assert!(names_in(&transfer.home()).is_empty(), "no file remains");
 }

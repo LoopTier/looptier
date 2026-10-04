@@ -78,6 +78,9 @@ impl Default for ReadHooks {
 /// of the files service that the `test-hooks` feature adds.
 #[derive(Debug)]
 pub(crate) struct WriteHooks {
+    /// The index of the received chunk whose first byte flips, plus
+    /// one. Zero flips no byte.
+    pub(crate) corrupt_chunk: AtomicU64,
     /// The offset at which a write fails with `ENOSPC`, or `u64::MAX`.
     pub(crate) fail_at: AtomicU64,
     /// The offset at which the writer holds, or `u64::MAX`.
@@ -91,6 +94,7 @@ pub(crate) struct WriteHooks {
 impl Default for WriteHooks {
     fn default() -> Self {
         Self {
+            corrupt_chunk: AtomicU64::new(0),
             fail_at: AtomicU64::new(u64::MAX),
             hold_at: AtomicU64::new(u64::MAX),
             held: AtomicBool::new(false),
@@ -433,7 +437,14 @@ fn write_chunks(
 ) -> Result<Written, FileError> {
     let mut hasher = Sha256::new();
     let mut size = 0u64;
-    while let Some(chunk) = chunks.blocking_recv() {
+    let mut index = 0u64;
+    while let Some(mut chunk) = chunks.blocking_recv() {
+        index += 1;
+        if hooks.corrupt_chunk.load(Ordering::Relaxed) == index
+            && let Some(byte) = chunk.first_mut()
+        {
+            *byte ^= 0xff;
+        }
         let next = size.saturating_add(chunk.len() as u64);
         if next > hooks.fail_at.load(Ordering::Relaxed) {
             let error = io::Error::from_raw_os_error(libc::ENOSPC);

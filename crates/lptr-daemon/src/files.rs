@@ -37,6 +37,10 @@ pub struct FilesStreamHandle {
     credit: u32,
     /// The bodies of the peer that arrived during a wait for credit.
     inbound: VecDeque<Vec<u8>>,
+    /// The credit that this end spent on its sends.
+    spent: u64,
+    /// The credit that the peer gave back.
+    returned: u64,
 }
 
 impl FilesStreamHandle {
@@ -46,6 +50,8 @@ impl FilesStreamHandle {
             handle,
             credit: INITIAL_STREAM_CREDIT,
             inbound: VecDeque::new(),
+            spent: 0,
+            returned: 0,
         }
     }
 
@@ -63,6 +69,7 @@ impl FilesStreamHandle {
                 Ok(Some(body))
             }
             Some(StreamEvent::Credit(bytes)) => {
+                self.returned = self.returned.saturating_add(u64::from(bytes));
                 self.credit = self.credit.saturating_add(bytes).min(INITIAL_STREAM_CREDIT);
                 Ok(None)
             }
@@ -80,6 +87,7 @@ impl FilesStream for FilesStreamHandle {
             }
         }
         self.credit -= charge;
+        self.spent = self.spent.saturating_add(u64::from(charge));
         self.handle.send(body).await.map_err(|_| StreamGone)
     }
 
@@ -105,6 +113,7 @@ impl FilesStream for FilesStreamHandle {
     }
 
     fn in_flight(&self) -> u32 {
-        INITIAL_STREAM_CREDIT.saturating_sub(self.credit)
+        let in_flight = self.spent.saturating_sub(self.returned);
+        u32::try_from(in_flight).unwrap_or(u32::MAX)
     }
 }

@@ -149,6 +149,18 @@ impl FilesService {
         self.read_hooks.max_in_flight.load(Ordering::Relaxed)
     }
 
+    /// Flip the first byte of one received chunk of every later write.
+    ///
+    /// `index` counts the chunks of a write from one. The hash of the
+    /// Controller covers the bytes before the flip, so this end finds a
+    /// mismatch.
+    #[cfg(feature = "test-hooks")]
+    pub fn corrupt_received_chunk(&self, index: u64) {
+        self.write_hooks
+            .corrupt_chunk
+            .store(index, Ordering::Relaxed);
+    }
+
     /// Fail every later write with `ENOSPC` once it passes `offset`
     /// bytes.
     #[cfg(feature = "test-hooks")]
