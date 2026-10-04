@@ -8855,10 +8855,11 @@ async fn liveness_and_key_updates_run_on_a_draining_session() {
 ///    open for two idle times, while the probe sends its two PINGs.
 ///    The loser end reads that close. The active Session and its stream
 ///    stay.
-/// 2. A second run stops the Service of the winner end as `service run`
-///    does in its first stop step: the shutdown flag, no command
-///    channel, and an empty Session table. The draining Session ends
-///    with the active Session on both ends, and their streams close.
+/// 2. A second run stops the Service of the winner end. The stop
+///    follows the first stop step of `service run`: the shutdown flag,
+///    no command channel, and an empty Session table. The draining
+///    Session ends with the active Session on both ends, and their
+///    streams close.
 #[tokio::test(start_paused = true)]
 async fn a_draining_session_ends_on_liveness_failure_and_service_stop() {
     let capture = capture_across_threads();
