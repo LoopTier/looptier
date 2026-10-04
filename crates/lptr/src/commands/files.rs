@@ -16,7 +16,7 @@ use lptr_ipc::{
 
 use lptr::client::{self, ClientError, StreamEnd};
 use lptr::i18n::Catalog;
-use lptr::output::print_line;
+use lptr::output::{print_line, print_lines};
 use lptr::text::{COLUMN_GAP, pad_to, visible_one_line, width_of};
 
 /// The sort keys of `file ls`.
@@ -86,7 +86,9 @@ pub async fn run_ls(cat: &Catalog, data_dir: &Path, args: LsArgs) -> Result<(), 
     if args.json {
         print_line(ls_json(&result, &entries));
     } else {
-        print!("{}", ls_table(cat, &entries, args.all));
+        // The table goes out line by line. A reader that leaves early
+        // ends the output quietly.
+        print_lines(ls_table(cat, &entries, args.all));
     }
     Ok(())
 }
@@ -114,9 +116,7 @@ pub async fn run_stat(
     if json {
         print_line(stat_json(&result));
     } else {
-        for line in stat_lines(cat, &result) {
-            print_line(line);
-        }
+        print_lines(stat_lines(cat, &result));
     }
     Ok(())
 }
@@ -244,12 +244,12 @@ pub fn local_time_text(secs: i64) -> String {
 /// The number of columns of the listing table.
 const LS_COLUMNS: usize = 4;
 
-/// Build the table of a listing.
+/// Build the lines of the table of a listing.
 ///
 /// The columns are NAME, KIND, SIZE, and MODIFIED. Without `all` an
-/// entry whose name starts with `.` stays out. An empty listing prints
-/// nothing.
-fn ls_table(cat: &Catalog, entries: &[FileEntry], all: bool) -> String {
+/// entry whose name starts with `.` stays out. An empty listing gives
+/// no line.
+fn ls_table(cat: &Catalog, entries: &[FileEntry], all: bool) -> Vec<String> {
     let rows: Vec<[String; LS_COLUMNS]> = entries
         .iter()
         .filter(|entry| all || !entry.hidden)
@@ -263,7 +263,7 @@ fn ls_table(cat: &Catalog, entries: &[FileEntry], all: bool) -> String {
         })
         .collect();
     if rows.is_empty() {
-        return String::new();
+        return Vec::new();
     }
     let header: [String; LS_COLUMNS] = [
         cat.get("header-peer-name"),
@@ -277,7 +277,7 @@ fn ls_table(cat: &Catalog, entries: &[FileEntry], all: bool) -> String {
             *width = (*width).max(width_of(cell));
         }
     }
-    let mut table = String::new();
+    let mut table = Vec::with_capacity(rows.len() + 1);
     for row in std::iter::once(&header).chain(rows.iter()) {
         let mut line = String::new();
         for (index, (cell, width)) in row.iter().zip(widths).enumerate() {
@@ -287,8 +287,7 @@ fn ls_table(cat: &Catalog, entries: &[FileEntry], all: bool) -> String {
                 line.push_str(&pad_to(cell, width + COLUMN_GAP));
             }
         }
-        table.push_str(line.trim_end());
-        table.push('\n');
+        table.push(line.trim_end().to_string());
     }
     table
 }
@@ -453,6 +452,37 @@ mod tests {
         assert_eq!(
             sorted(SortKey::Kind, true),
             ["Zdir", "adir", "l", "C.txt", "b.txt", "a.txt"]
+        );
+    }
+
+    /// A table larger than the pipe buffer goes to a closed pipe line by
+    /// line. The write fails with a broken pipe, and nothing panics.
+    ///
+    /// Falsification: let `write_lines` panic at a failed write, as
+    /// `print!` does. The write to the closed pipe then panics, and the
+    /// test goes RED.
+    #[test]
+    fn a_large_table_ends_quietly_on_a_closed_pipe() {
+        let cat = Catalog::load(&["en".parse().expect("a locale tag")]);
+        let list: Vec<FileEntry> = (0..20_000)
+            .map(|index| {
+                entry(
+                    &format!("{index:05}-{}", "n".repeat(120)),
+                    "file",
+                    1,
+                    "2026-01-02T00:00:00Z",
+                )
+            })
+            .collect();
+        let table = ls_table(&cat, &list, false);
+        let bytes: usize = table.iter().map(|line| line.len() + 1).sum();
+        assert!(bytes > 1_000_000, "the table passes the pipe buffer");
+        let (reader, mut writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        let written = lptr::output::write_lines(&mut writer, table);
+        assert_eq!(
+            written.map_err(|error| error.kind()),
+            Err(std::io::ErrorKind::BrokenPipe)
         );
     }
 
