@@ -778,11 +778,12 @@ async fn send_put_bytes(
     mut progress: Progress<'_, std::io::Stderr>,
     size: Option<u64>,
 ) -> Result<Option<(u64, Vec<u8>)>, ClientError> {
-    let deadline = Duration::from_secs(client::FILES_FIRST_READ_TIMEOUT_SECS);
+    let secs =
+        client::first_reply_deadline(CMD_FILE_PUT).unwrap_or(client::FILES_FIRST_READ_TIMEOUT_SECS);
     let first = tokio::select! {
         Ok(()) = &mut *stop => return Ok(None),
-        first = tokio::time::timeout(deadline, messages.recv()) => first
-            .map_err(|_| ClientError::NoReply(client::FILES_FIRST_READ_TIMEOUT_SECS))?,
+        first = tokio::time::timeout(Duration::from_secs(secs), messages.recv()) => first
+            .map_err(|_| ClientError::NoReply(secs))?,
     };
     match first {
         Some(Ok(lptr_ipc::ServerMsg::Update { body })) => {
