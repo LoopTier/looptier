@@ -1818,7 +1818,7 @@ pub struct ClipboardGetParams {
 }
 
 /// Parameters for the `clipboard_set` command.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardSetParams {
     /// A prefix or full Device ID of the target Point.
     pub point: String,
@@ -1827,8 +1827,9 @@ pub struct ClipboardSetParams {
     /// A missing value lets the Service pick the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
-    /// The type of the item: `text` or `image`.
-    #[serde(rename = "type")]
+    /// The type of the item, `text` or `image`, under the key
+    /// `item_type`.
+    #[serde(rename = "item_type")]
     pub kind: String,
     /// The size of the item, in bytes.
     pub size: u64,
@@ -3033,10 +3034,11 @@ mod tests {
     }
 
     /// A type entry of a clipboard item names its type under
-    /// `item_type`, and the `ready` update carries its tag alone.
+    /// `item_type`, and the `ready` update carries its tag alone. The
+    /// parameters of `clipboard_set` use the same key.
     ///
-    /// Falsification: rename the `ClipboardType` key to `type`. The
-    /// key assertion goes RED.
+    /// Falsification: rename the `ClipboardType` key to `type`, or the
+    /// key of `ClipboardSetParams`. A key assertion goes RED.
     #[test]
     fn clipboard_entries_use_the_item_type_key() {
         let body = encode_body(&ClipboardUpdate::Item {
@@ -3062,5 +3064,24 @@ mod tests {
             decode_body::<ClipboardUpdate>(&ready),
             Ok(ClipboardUpdate::Ready)
         ));
+
+        let params = ClipboardSetParams {
+            point: "abcd".to_string(),
+            network: None,
+            kind: "text".to_string(),
+            size: 5,
+        };
+        let body = encode_body(&params).expect("encode");
+        let value: ciborium::Value = ciborium::de::from_reader(&body[..]).expect("cbor");
+        let keys: Vec<String> = value
+            .as_map()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, _)| key.as_text().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(keys, ["point", "item_type", "size"], "{value:?}");
+        assert_eq!(decode_body::<ClipboardSetParams>(&body).ok(), Some(params));
     }
 }
