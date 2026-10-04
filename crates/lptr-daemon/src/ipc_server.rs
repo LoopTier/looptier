@@ -857,16 +857,47 @@ async fn open_terminal_stream_after(
     let failed = match open_gated_stream(daemon, &peer, network.as_ref(), waits, None).await {
         Ok(handle) => return Ok((handle, peer)),
         Err(OpenEnd::Reply(reply)) => return Err(reply),
-        Err(OpenEnd::Retry(failed)) => failed,
+        Err(OpenEnd::Retry(failed, trigger)) => {
+            log_retry(&peer, failed, trigger);
+            failed
+        }
     };
-    tracing::debug!(peer = %peer.short(), session_id = failed.as_u64(),
-        "a stream open met the drain and retries on the active session");
     match open_gated_stream(daemon, &peer, network.as_ref(), waits, Some(failed)).await {
         Ok(handle) => Ok((handle, peer)),
         Err(OpenEnd::Reply(reply)) => Err(reply),
         // The retry reports each failure, so this arm takes no input.
-        Err(OpenEnd::Retry(_)) => Err(exec_session_lost()),
+        Err(OpenEnd::Retry(..)) => Err(exec_session_lost()),
     }
+}
+
+/// Why a stream open retries once on the active Session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryTrigger {
+    /// The peer refused the open with `session_draining`.
+    DrainRefusal,
+    /// The Session lost the tie-break before the answer of the gate.
+    TieBreakLost,
+}
+
+impl RetryTrigger {
+    /// The stable log value of the trigger.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DrainRefusal => "session_draining",
+            Self::TieBreakLost => "tie_break_lost",
+        }
+    }
+}
+
+/// Log the one retry of a stream open, with its trigger.
+pub(crate) fn log_retry(
+    peer: &lptr_identity::DeviceId,
+    failed: lptr_secure::session::SessionId,
+    trigger: RetryTrigger,
+) {
+    tracing::debug!(peer = %peer.short(), session_id = failed.as_u64(),
+        trigger = trigger.as_str(),
+        "a stream open on a losing session retries once on the active session");
 }
 
 /// The bound of the wait for another active Session before a retry.
@@ -877,8 +908,9 @@ const DRAIN_RETRY_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs
 
 /// The end of one failed stream open of a command.
 enum OpenEnd {
-    /// The open met the drain of its Session. The value names that Session.
-    Retry(lptr_secure::session::SessionId),
+    /// The open met the drain of its Session. The values name that
+    /// Session and the trigger of the retry.
+    Retry(lptr_secure::session::SessionId, RetryTrigger),
     /// The final reply for the client.
     Reply(ServerMsg),
 }
@@ -946,7 +978,7 @@ async fn open_gated_stream(
         .is_err()
     {
         if first && lost_to_the_other_dialer(daemon, peer, &session).await {
-            return Err(OpenEnd::Retry(session.id()));
+            return Err(OpenEnd::Retry(session.id(), RetryTrigger::TieBreakLost));
         }
         return Err(OpenEnd::Reply(session_end_msg(&session).await));
     }
@@ -956,13 +988,13 @@ async fn open_gated_stream(
         // this Point at the handshake carries its own line.
         Ok(Ok(Err(error))) => {
             if first && lost_to_the_other_dialer(daemon, peer, &session).await {
-                return Err(OpenEnd::Retry(session.id()));
+                return Err(OpenEnd::Retry(session.id(), RetryTrigger::TieBreakLost));
             }
             return Err(OpenEnd::Reply(stream_error_msg(error, &session).await));
         }
         _ => {
             if first && lost_to_the_other_dialer(daemon, peer, &session).await {
-                return Err(OpenEnd::Retry(session.id()));
+                return Err(OpenEnd::Retry(session.id(), RetryTrigger::TieBreakLost));
             }
             return Err(OpenEnd::Reply(session_end_msg(&session).await));
         }
@@ -989,7 +1021,7 @@ async fn open_gated_stream(
         // refused this Point at the handshake carries its own line.
         _ => {
             if first && lost_to_the_other_dialer(daemon, peer, &session).await {
-                return Err(OpenEnd::Retry(session.id()));
+                return Err(OpenEnd::Retry(session.id(), RetryTrigger::TieBreakLost));
             }
             return Err(OpenEnd::Reply(session_end_msg(&session).await));
         }
@@ -999,7 +1031,7 @@ async fn open_gated_stream(
         Ok(StreamMsg::StreamAck { code, .. }) => {
             let code = code.unwrap_or_else(|| ERR_NO_GRANT.to_string());
             if code == ERR_SESSION_DRAINING && first {
-                return Err(OpenEnd::Retry(session.id()));
+                return Err(OpenEnd::Retry(session.id(), RetryTrigger::DrainRefusal));
             }
             return Err(OpenEnd::Reply(ServerMsg::err(exec_refusal(&code))));
         }

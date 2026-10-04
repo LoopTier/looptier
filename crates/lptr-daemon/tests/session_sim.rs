@@ -7584,11 +7584,18 @@ fn retry_lines(capture: &Capture, id: SessionId) -> Vec<String> {
         .unwrap()
         .iter()
         .filter(|line| {
-            line.contains("a stream open met the drain")
+            line.contains("retries once on the active session")
                 && has_session_field(line, "session_id", id)
         })
         .cloned()
         .collect()
+}
+
+/// Return whether every retry line of one Session names one trigger.
+fn retries_name(capture: &Capture, id: SessionId, trigger: &str) -> bool {
+    let lines = retry_lines(capture, id);
+    let field = format!("trigger=\"{trigger}\"");
+    !lines.is_empty() && lines.iter().all(|line| line.contains(&field))
 }
 
 /// Simultaneous commands from fresh Sessions both pass.
@@ -7853,6 +7860,11 @@ async fn an_open_on_a_draining_session_retries_on_the_winner() {
         "the command sees no error"
     );
     assert_eq!(retry_lines(&capture, drain.lost).len(), 1, "one retry");
+    assert!(
+        retries_name(&capture, drain.lost, "session_draining"),
+        "the retry line names the drain refusal: {:?}",
+        retry_lines(&capture, drain.lost)
+    );
     let active = points.loser.slots(&winner).0;
     assert_ne!(
         active,
@@ -7950,6 +7962,11 @@ async fn a_loser_before_the_ack_retries_on_the_winner() {
             retry_lines(&capture, lost).len(),
             1,
             "winner first {winner_first}: one retry"
+        );
+        assert!(
+            retries_name(&capture, lost, "tie_break_lost"),
+            "winner first {winner_first}: the retry line names the lost tie-break: {:?}",
+            retry_lines(&capture, lost)
         );
         assert_eq!(
             points.winner.admitted_streams(),
