@@ -819,8 +819,8 @@ async fn send_put_bytes(
             Ok(()) = &mut *stop => return Ok(None),
             message = messages.recv() => return Err(put_stopped(message)),
             written = client::send_input(writer, body) => {
-                if written.is_err() {
-                    return Err(put_stopped(messages.recv().await));
+                if let Err(error) = written {
+                    return Err(after_failed_input(messages, error).await);
                 }
             }
         }
@@ -832,10 +832,29 @@ async fn send_put_bytes(
         sha256: sha256.clone(),
     })
     .map_err(|error| ClientError::Protocol(error.to_string()))?;
-    if client::send_input(writer, body).await.is_err() {
-        return Err(put_stopped(messages.recv().await));
+    if let Err(error) = client::send_input(writer, body).await {
+        return Err(after_failed_input(messages, error).await);
     }
     Ok(Some((sent, sha256)))
+}
+
+/// How long a put waits for the reason of the Service after a failed
+/// input write.
+const FAILED_INPUT_BOUND: Duration = Duration::from_secs(10);
+
+/// The error of a put after an input write failed.
+///
+/// A Service that ended the put sent its final error first, and it then
+/// closed the connection. A failure of this end gets no final, so the
+/// wait has a bound, and the write error is the answer.
+async fn after_failed_input(
+    messages: &mut tokio::sync::mpsc::Receiver<Result<lptr_ipc::ServerMsg, ClientError>>,
+    error: ClientError,
+) -> ClientError {
+    match tokio::time::timeout(FAILED_INPUT_BOUND, messages.recv()).await {
+        Ok(message) => put_stopped(message),
+        Err(_) => error,
+    }
 }
 
 /// The group of an entry: the folders come before every other kind.

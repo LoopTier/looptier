@@ -594,7 +594,10 @@ pub(crate) async fn answer_write<S: FilesStream>(
     .await;
     let (size, sha256) = match committed {
         Ok((Ok(()), size, sha256)) => (size, sha256),
-        Ok((Err(error), ..)) => return answer_error(stream, &error).await,
+        Ok((Err(error), ..)) => {
+            log_write_end(chunks, error.code);
+            return answer_error(stream, &error).await;
+        }
         Err(_) => {
             let error = FileError::new(ERR_IO_ERROR, &final_path);
             return answer_error(stream, &error).await;
