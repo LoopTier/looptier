@@ -235,7 +235,7 @@ async fn set_text_forms() {
         assert!(item.image.is_none() && !item.concealed && !item.transient);
     }
     assert!(
-        seqs.windows(2).all(|pair| pair[1] > pair[0]),
+        seqs.windows(2).all(|two| two[1] > two[0]),
         "the sequence rises: {seqs:?}"
     );
     assert_eq!(fake.writes(), 3);

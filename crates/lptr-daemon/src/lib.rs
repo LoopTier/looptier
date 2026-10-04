@@ -7265,7 +7265,14 @@ mod tests {
                 Some(Capability::Terminal),
                 "the provider serves the capability that it names"
             );
-            assert_eq!(registry.len(), 1, "this feature registers one provider");
+            assert_eq!(
+                registry
+                    .get(Capability::Clipboard)
+                    .map(|provider| provider.capability()),
+                Some(Capability::Clipboard),
+                "the Service serves the clipboard capability too"
+            );
+            assert_eq!(registry.len(), 2, "the Service registers two providers");
         }
 
         let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);
