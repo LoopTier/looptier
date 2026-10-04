@@ -854,9 +854,9 @@ async fn open_terminal_stream_after(
 
 /// Open one capability stream to a Point and read the answer of its gate.
 ///
-/// The stream takes the path of a terminal command: the dial gate of the
-/// Point, the Session settle, and the gate of the Target. The bounds are
-/// those of [`open_terminal_stream`].
+/// The stream takes the path of a terminal command. That path is the
+/// dial gate of the Point, the Session settle, and the gate of the
+/// Target. The bounds are those of [`open_terminal_stream`].
 pub(crate) async fn open_capability_stream(
     daemon: &Arc<Daemon>,
     point: &str,

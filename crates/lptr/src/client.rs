@@ -230,7 +230,7 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         CMD_TERMINAL_EXEC | CMD_TERMINAL_NEW | CMD_TERMINAL_ATTACH | CMD_TERMINAL_LIST
         | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
         // A clipboard command opens its stream on the path of a terminal
-        // command, so the same bounds hold its first reply.
+        // command. The same bounds therefore hold its first reply.
         CMD_CLIPBOARD_GET | CMD_CLIPBOARD_SET => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
@@ -1143,8 +1143,8 @@ mod tests {
         assert_eq!(first_reply_deadline(CMD_PING), Some(90), "ping keeps 90 s");
     }
 
-    /// Each clipboard command reads its first reply under the deadline
-    /// of a terminal command, because it opens its stream on that path.
+    /// Each clipboard command opens its stream on the path of a terminal
+    /// command. It therefore reads its first reply under that deadline.
     ///
     /// Falsification: drop the clipboard arm of `first_reply_deadline`.
     /// The assertion goes RED with 90 s.

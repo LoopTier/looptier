@@ -110,7 +110,7 @@ impl DisplayLookup {
     /// Find the display session now.
     ///
     /// The environment of the Service wins. Else the processes of the
-    /// user count in the order of their IDs: the first Wayland session
+    /// user count in the order of their IDs. The first Wayland session
     /// wins, else the first X11 session.
     pub fn find(&self) -> Option<DisplaySession> {
         if let Some(session) = DisplaySession::from_env(self.own_env) {

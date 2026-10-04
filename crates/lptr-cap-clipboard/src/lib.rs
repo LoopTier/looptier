@@ -240,8 +240,8 @@ impl ClipboardService {
 
     /// Take one `clip_set`: the chunks, the end, the write, and the answer.
     ///
-    /// A chunk past the declared size, a size that the end does not
-    /// meet, and any other message are protocol violations.
+    /// A chunk past the declared size is a protocol violation. So is a
+    /// size that the end does not meet, and any other message.
     async fn serve_set<S: ClipStream>(
         &self,
         stream: &mut S,

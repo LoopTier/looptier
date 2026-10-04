@@ -182,7 +182,7 @@ async fn get_text() {
 }
 
 /// The three forms of `clipboard set` write the text with the origin
-/// mark of the Controller, and the sequence rises each time.
+/// mark of the Controller. The sequence rises each time.
 ///
 /// Falsification: write the origin `"target"` in `serve_set`
 /// (`lptr-cap-clipboard/src/lib.rs`). The origin assertion goes RED.
@@ -422,8 +422,8 @@ async fn positional_rule() {
     }
 }
 
-/// A Controller without a grant gets `no_grant`, and a Target without
-/// the provider gives `no_provider`, each with exit 1 within 5 s.
+/// A Controller without a grant gets `no_grant`. A Target without the
+/// provider gives `no_provider`. Each exits 1 within 5 s.
 ///
 /// Falsification: admit the clipboard stream without the grant check in
 /// `StreamGate::answer` (`lptr-daemon/src/lib.rs`). The first case then
