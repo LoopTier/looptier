@@ -4,11 +4,11 @@
 //! local TCP listener, registers the DNS-SD advertisement, and handles IPC
 //! requests over a Unix domain socket.
 
-/// The registry of the processes on this Point, and the terminal capability.
 /// The files capability: the provider and the stream adapter.
 pub mod files;
 pub mod ipc_server;
 pub mod network;
+/// The registry of the processes on this Point, and the terminal capability.
 pub mod process;
 pub mod router;
 /// Linked session admission, completion, and terminal request results.
@@ -6475,7 +6475,8 @@ mod tests {
         }
     }
 
-    /// The gate hands a terminal stream over only while the grant stands.
+    /// The gate hands a terminal stream or a files stream over only while
+    /// the grant stands.
     ///
     /// The check of a stream and its hand-over are two steps, and a revoke
     /// can come between them. Three peers get no flow. The first has no
@@ -6483,10 +6484,11 @@ mod tests {
     /// grant of the third went. The hand-over fails, and a close of the
     /// peer finds nothing.
     /// With the grant the flow starts, and a close of the peer finds it.
+    /// The files arm answers the same way for each of the four peers.
     ///
-    /// Falsification: drop the grant check of `StreamGate::serve`. The
-    /// hand-over to the peer without a grant then passes, and its
-    /// assertion goes RED.
+    /// Falsification: drop the grant check of the files arm of
+    /// `StreamGate::serve`. The hand-over of a files stream to the peer
+    /// without a grant then passes, and its assertion goes RED.
     #[tokio::test]
     async fn the_gate_hands_over_no_stream_without_a_grant() {
         let tmp = tempfile::TempDir::new().expect("the data directory must exist");
@@ -6502,6 +6504,11 @@ mod tests {
             "a peer without a record gets no flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+        let handle = hand_out_stream(&mut open, 2);
+        assert!(
+            !gate.serve(Capability::Files, handle, &peer),
+            "a peer without a record gets no files stream"
+        );
 
         // The record keeps this marker when its grant goes.
         daemon
@@ -6516,6 +6523,11 @@ mod tests {
             "a peer without a grant gets no flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+        let handle = hand_out_stream(&mut open, 8);
+        assert!(
+            !gate.serve(Capability::Files, handle, &peer),
+            "a peer without a grant gets no files stream"
+        );
 
         daemon
             .trust_store()
@@ -6529,6 +6541,11 @@ mod tests {
             "a peer with a grant gets its flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 1);
+        let handle = hand_out_stream(&mut open, 4);
+        assert!(
+            gate.serve(Capability::Files, handle, &peer),
+            "a peer with a grant gets its files stream"
+        );
 
         daemon
             .trust_store()
@@ -6542,6 +6559,11 @@ mod tests {
             "a peer whose grant went gets no flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+        let handle = hand_out_stream(&mut open, 6);
+        assert!(
+            !gate.serve(Capability::Files, handle, &peer),
+            "a peer whose grant went gets no files stream"
+        );
     }
 
     /// A close that meets the drop of its slot returns.

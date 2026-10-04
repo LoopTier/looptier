@@ -435,6 +435,7 @@ async fn stat_file_and_folder() {
     assert_eq!(document["size"], 5);
     assert_eq!(document["mode"], 0o640);
     assert_eq!(document["mtime"], "2026-01-02T03:04:05Z");
+    assert_eq!(document["hidden"], false);
     assert!(document.get("children").is_none());
 
     let document = json(
@@ -446,6 +447,10 @@ async fn stat_file_and_folder() {
     assert_eq!(document["kind"], "folder");
     assert_eq!(document["children"], 7);
     assert_eq!(document["mtime"], "2026-01-02T03:04:05Z");
+    assert_eq!(document["hidden"], false);
+    let seven_meta = std::fs::metadata(&seven).expect("the folder stat");
+    assert_eq!(document["mode"], seven_meta.permissions().mode() & 0o7777);
+    assert_eq!(document["size"], seven_meta.len());
 }
 
 /// A relative path and `~/` resolve to the same absolute path under the
@@ -493,8 +498,9 @@ async fn path_resolution() {
 }
 
 /// A folder with mode 000 gives `permission_denied` with its path and
-/// exit 1. The protected-folder half runs on macOS only, in the Mac
-/// evidence run.
+/// exit 1. On macOS a list of `~/Documents` of the user gives
+/// `protected_folder` with the folder and the System Settings path, or
+/// a listing when a grant exists. The test prints which one it saw.
 ///
 /// Falsification: map `EACCES` to `io_error` in `fs::error_code`. The
 /// line then names the error number, and the test goes RED.
@@ -509,6 +515,9 @@ async fn denied_paths() {
 
     let output = browse.file(&["ls", &browse.remote("locked")]).await;
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    if cfg!(target_os = "macos") {
+        protected_documents(&browse).await;
+    }
     if readable {
         eprintln!("the test user reads a mode 000 folder; the denial cannot occur");
         assert_eq!(output.code, 0);
@@ -521,6 +530,40 @@ async fn denied_paths() {
             .stderr
             .contains(&format!("permission denied: {}", text(&locked))),
         "the error names the path: {}",
+        output.stderr
+    );
+}
+
+/// List the Documents folder of the user on macOS.
+///
+/// The Service of the test runs in the test process, so the grants of
+/// the terminal app apply. Without a grant the list fails with exit 1,
+/// `protected_folder`, the folder, and the System Settings path. With a
+/// grant it lists the folder, and the test records that.
+async fn protected_documents(browse: &Browse) {
+    let documents = dirs::home_dir()
+        .expect("the user has a home")
+        .join("Documents");
+    let output = browse
+        .file(&["ls", &browse.remote(&text(&documents))])
+        .await;
+    if output.code == 0 {
+        eprintln!("the grant exists: {} lists", text(&documents));
+        return;
+    }
+    assert_eq!(output.code, 1, "a protected folder exits 1");
+    assert!(
+        output
+            .stderr
+            .contains(&format!("macOS protects {}", text(&documents))),
+        "the line names the folder: {}",
+        output.stderr
+    );
+    assert!(
+        output
+            .stderr
+            .contains("System Settings > Privacy & Security > Files and Folders"),
+        "the line names the System Settings path: {}",
         output.stderr
     );
 }

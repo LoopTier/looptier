@@ -118,10 +118,16 @@ pub fn format_time(secs: i64, nanos: u32) -> String {
     }
 }
 
+/// The years that [`parse_time`] takes.
+///
+/// RFC 3339 writes the year with four digits. A peer sends the text, so
+/// the bound also keeps the day arithmetic far from an overflow.
+const PARSE_YEARS: std::ops::RangeInclusive<i64> = 0..=9999;
+
 /// Parse a time of [`format_time`] into seconds and nanoseconds.
 ///
 /// The parser takes the UTC form with zero to nine digits after the
-/// dot. Every other text gives nothing.
+/// dot. A year outside 0 to 9999 and every other text give nothing.
 pub fn parse_time(text: &str) -> Option<(i64, u32)> {
     let text = text.strip_suffix('Z')?;
     let (date, time) = text.split_once('T')?;
@@ -137,10 +143,13 @@ pub fn parse_time(text: &str) -> Option<(i64, u32)> {
     let hour: i64 = clock_parts.next()?.parse().ok()?;
     let minute: i64 = clock_parts.next()?.parse().ok()?;
     let second: i64 = clock_parts.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
-        return None;
-    }
-    if second > 60 {
+    if !PARSE_YEARS.contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
         return None;
     }
     let nanos = match fraction {
@@ -152,7 +161,9 @@ pub fn parse_time(text: &str) -> Option<(i64, u32)> {
         None => 0,
     };
     let days = days_from_civil(year, month, day);
-    Some((days * 86_400 + hour * 3600 + minute * 60 + second, nanos))
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)
+        .map(|secs| (secs, nanos))
 }
 
 /// Split a day count since 1970-01-01 into year, month, and day.
@@ -338,6 +349,29 @@ mod tests {
         );
         assert_eq!(parse_time("2026-10-03 10:00:00Z"), None);
         assert_eq!(parse_time("2026-13-03T10:00:00Z"), None);
+        assert_eq!(parse_time("-2026-10-03T10:00:00Z"), None);
+        assert_eq!(parse_time("2026-10-03T-1:00:00Z"), None);
+    }
+
+    /// A year of a hostile peer gives nothing, with no overflow. The
+    /// last year of four digits still parses.
+    ///
+    /// Falsification: drop the year bound from `parse_time`. The long
+    /// year then overflows the day arithmetic and panics in a debug
+    /// build, and the test goes RED.
+    #[test]
+    fn a_hostile_year_gives_nothing() {
+        for text in [
+            "99999999999999999-01-01T00:00:00Z",
+            "999999999999-01-01T00:00:00Z",
+            "10000-01-01T00:00:00Z",
+        ] {
+            assert_eq!(parse_time(text), None, "{text}");
+        }
+        assert_eq!(
+            parse_time("9999-12-31T23:59:59Z"),
+            Some((253_402_300_799, 0))
+        );
     }
 
     /// Each error number maps to its code.

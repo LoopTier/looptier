@@ -1748,6 +1748,34 @@ demo-multi =
         );
     }
 
+    /// The `protected_folder` code of the files capability renders with
+    /// the folder path and the System Settings path.
+    ///
+    /// The code reaches this Point as an IPC error with the path argument.
+    /// The line runs on every platform, so each host checks its text.
+    ///
+    /// Falsification: map `protected_folder` to the key of
+    /// `permission_denied` in `lptr_ipc::file_error_key`. The line then
+    /// names no System Settings path, and the test goes RED.
+    #[test]
+    fn protected_folder_names_the_folder_and_the_settings() {
+        let cat = Catalog::english();
+        let key =
+            lptr_ipc::file_error_key(lptr_ipc::ERR_PROTECTED_FOLDER).expect("the code has a key");
+        let mut args = std::collections::BTreeMap::new();
+        args.insert(
+            lptr_ipc::FILE_ARG_PATH.to_string(),
+            "/Users/kimi/Documents".to_string(),
+        );
+        let error = lptr_ipc::IpcError::with_args(lptr_ipc::ERR_PROTECTED_FOLDER, key, args);
+        let line = cat.render_ipc_error(&error);
+        assert!(line.contains("/Users/kimi/Documents"), "{line}");
+        assert!(
+            line.contains("System Settings > Privacy & Security > Files and Folders"),
+            "{line}"
+        );
+    }
+
     /// The placeholder guard in `render_ipc_error` must never emit a
     /// string that contains `{$` (Fluent's unresolved variable
     /// syntax). The guard fires on empty args, wrong arg names, and

@@ -646,6 +646,25 @@ fn no_old_command_word_in_en_catalog() {
     }
 }
 
+/// No English key waits for its translation.
+///
+/// The two key-set checks let the translated locales miss a key of the
+/// pending list. This strict check fails while the list holds a key.
+/// The release check runs it, and the translation step removes the
+/// list and the ignore mark.
+///
+/// Falsification: none needed now. The list holds keys, so the run of
+/// the ignored test is RED.
+#[test]
+#[ignore = "waits for the translation step"]
+fn pending_translation_list_is_empty() {
+    assert!(
+        lptr::i18n::PENDING_TRANSLATION_KEYS.is_empty(),
+        "keys wait for their translation: {:?}",
+        lptr::i18n::PENDING_TRANSLATION_KEYS
+    );
+}
+
 /// Every key-complete locale holds the full English key set, and no
 /// locale holds a key that English does not hold.
 ///
