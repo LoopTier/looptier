@@ -332,8 +332,9 @@ async fn get_temp_and_hash() {
 /// name. The local file stays and no temporary file remains. With
 /// `--overwrite` the file is replaced, and the hash matches.
 ///
-/// Falsification: skip the conflict check of `run_get`. The first get
-/// then replaces the file through the hard link, and the test goes RED.
+/// Falsification: skip the conflict check of `run_get`, and let
+/// `TempFile::commit` rename in every case. The first get then replaces
+/// the local file, and the test goes RED. Each guard alone keeps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn get_conflict() {
     let transfer = Transfer::start().await;
@@ -590,8 +591,8 @@ async fn cat_closed_pipe() {
 /// A missing path gives `not_found`. An empty file transfers with the
 /// SHA-256 of the empty input. Each holds for `cat` and for `get`.
 ///
-/// Falsification: drop the kind check of `open_file`. The folder then
-/// reads as an I/O error, and the test goes RED.
+/// Falsification: drop the kind checks of `open_file`. The FIFO then
+/// opens and reads as an empty file, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_refusals_and_empty() {
     let transfer = Transfer::start().await;
@@ -645,4 +646,41 @@ async fn read_refusals_and_empty() {
     let copy = transfer.local().join("empty");
     assert_eq!(std::fs::metadata(&copy).expect("stat").len(), 0);
     assert_eq!(sha_of(&copy), empty_sha);
+}
+
+/// A Target that stays silent in the middle of a read ends the command.
+///
+/// The Service waits at most the open ack bound of 10 s for each message
+/// of the Target. The command then exits 1 with the lost connection, and
+/// no local file remains.
+///
+/// Falsification: drop the bound of `FilesTarget::next`. The command
+/// then waits for the held Target past the bound, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_target_ends_the_read() {
+    let transfer = Transfer::start().await;
+    std::fs::write(transfer.home().join("a.bin"), random_bytes(MIB, 13)).expect("write");
+    transfer.files().hold_read_at(1);
+
+    let started = Instant::now();
+    let child = transfer
+        .command(&["get", &transfer.remote("a.bin")])
+        .spawn()
+        .expect("the lptr binary must start");
+    let output = wait_for_output(Guard::new(child)).await;
+    let elapsed = started.elapsed();
+    transfer.files().release_read();
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .contains("the connection to the target point ended"),
+        "the line of a lost Session: {}",
+        output.stderr
+    );
+    assert!(
+        elapsed >= Duration::from_secs(9) && elapsed < Duration::from_secs(30),
+        "the bound of one wait ends the command: {elapsed:?}"
+    );
+    assert!(transfer.local_names().is_empty(), "no file remains");
 }
