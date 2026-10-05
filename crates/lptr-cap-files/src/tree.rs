@@ -26,7 +26,7 @@ use std::time::SystemTime;
 use lptr_ipc::{
     ERR_EXISTS, ERR_HASH_MISMATCH, ERR_IO_ERROR, ERR_NAME_INVALID, ERR_NOT_A_FILE, ERR_SPECIAL_FILE,
 };
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
+use rustix::fs::{AtFlags, Mode, OFlags, RawMode, RenameFlags};
 use sha2::{Digest, Sha256};
 
 use crate::files_msg::EntryKind;
@@ -49,7 +49,8 @@ pub const TREE_MODE_BITS: u32 = 0o777;
 /// The mode of a received folder while its content arrives.
 ///
 /// The folder is never open to more accounts than its source. The owner
-/// keeps full access until the walk leaves the folder.
+/// keeps full access until the walk leaves the folder. The answer never
+/// exceeds `0o777`, so it fits the 16-bit mode type of macOS.
 pub fn creation_mode(mode: u32) -> u32 {
     (mode & TREE_MODE_BITS) | 0o700
 }
@@ -114,7 +115,10 @@ impl Folder {
         {
             let _ = File::from(fd).set_modified(mtime);
         }
-        let _ = rustix::fs::fchmod(&self.fd, Mode::from_raw_mode(mode & TREE_MODE_BITS));
+        // The mask keeps the value inside 16 bits, so the cast loses
+        // nothing. `RawMode` is 16 bits wide on macOS.
+        let raw = (mode & TREE_MODE_BITS) as RawMode;
+        let _ = rustix::fs::fchmod(&self.fd, Mode::from_raw_mode(raw));
     }
 
     /// Give a temporary file its final name, and never replace a name.
@@ -478,7 +482,7 @@ impl TreeWriter {
                     && let Err(error) = rustix::fs::mkdirat(
                         &folder.fd,
                         name,
-                        Mode::from_raw_mode(creation_mode(mode)),
+                        Mode::from_raw_mode(creation_mode(mode) as RawMode),
                     )
                 {
                     return result(STATUS_SKIPPED, Some(failed(error.into())));
