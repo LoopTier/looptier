@@ -2117,6 +2117,34 @@ mod option_serde_bytes {
 mod tests {
     use super::*;
 
+    /// The skip update of a watch keeps its wire words: `skip` and
+    /// `code`. A hand-written body decodes to the update, and the update
+    /// encodes to the same bytes.
+    ///
+    /// Falsification: rename `skip` in `ClipboardUpdate`. The case goes
+    /// RED.
+    #[test]
+    fn the_skip_update_keeps_its_word() {
+        let map = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("type".to_string()),
+                ciborium::Value::Text("skip".to_string()),
+            ),
+            (
+                ciborium::Value::Text("code".to_string()),
+                ciborium::Value::Text("clipboard_busy".to_string()),
+            ),
+        ]);
+        let mut raw = Vec::new();
+        ciborium::into_writer(&map, &mut raw).expect("raw encode");
+        let update: ClipboardUpdate = decode_body(&raw).expect("the skip decodes");
+        assert!(
+            matches!(&update, ClipboardUpdate::Skip { code } if code == "clipboard_busy"),
+            "{update:?}"
+        );
+        assert_eq!(encode_body(&update).expect("the skip encodes"), raw);
+    }
+
     /// The request kinds and the error codes carry the link words.
     ///
     /// The test reads [`REQUEST_KINDS`], the list that the router of

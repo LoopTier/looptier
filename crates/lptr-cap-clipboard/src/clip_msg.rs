@@ -600,4 +600,80 @@ mod tests {
             [true, true, true, false, false, false, false, false, false]
         );
     }
+
+    /// One CBOR map, written by hand with its keys in order.
+    fn raw_map(entries: &[(&str, &str)]) -> Vec<u8> {
+        let map = entries
+            .iter()
+            .map(|(key, value)| {
+                (
+                    ciborium::Value::Text((*key).to_string()),
+                    ciborium::Value::Text((*value).to_string()),
+                )
+            })
+            .collect();
+        let mut body = Vec::new();
+        ciborium::into_writer(&ciborium::Value::Map(map), &mut body).expect("raw encode");
+        body
+    }
+
+    /// The skip of a busy change and the end of a revoke keep their wire
+    /// words: `clip_skip`, `clipboard_busy`, `error`, and
+    /// `grant_revoked`. A hand-written body decodes to the message, and
+    /// the message encodes to the same bytes.
+    ///
+    /// Falsification: rename `clip_skip` in the enum, or change the value
+    /// of `END_GRANT_REVOKED`. The case goes RED.
+    #[test]
+    fn the_skip_and_the_revoke_end_keep_their_words() {
+        let skip = raw_map(&[("type", "clip_skip"), ("code", "clipboard_busy")]);
+        let msg = ClipMsg::ClipSkip {
+            code: "clipboard_busy".to_string(),
+        };
+        assert_eq!(decode(&skip).expect("the skip decodes"), msg);
+        assert_eq!(encode(&msg).expect("the skip encodes"), skip);
+
+        let end = raw_map(&[("type", "error"), ("code", "grant_revoked")]);
+        let msg = ClipMsg::Error {
+            code: END_GRANT_REVOKED.to_string(),
+        };
+        assert_eq!(decode(&end).expect("the end decodes"), msg);
+        assert_eq!(encode(&msg).expect("the end encodes"), end);
+    }
+
+    /// The code of a skip keeps the bound of an error code at both ends.
+    ///
+    /// Falsification: drop the code check of `ClipSkip` in `check`. The
+    /// case goes RED.
+    #[test]
+    fn a_skip_code_keeps_its_bound() {
+        for code in [
+            "Bad Code".to_string(),
+            "a".repeat(MAX_CODE_LEN + 1),
+            String::new(),
+        ] {
+            let msg = ClipMsg::ClipSkip { code };
+            assert_eq!(
+                encode(&msg),
+                Err(ClipMsgError::Bound {
+                    field: "clip_skip.code"
+                }),
+                "the encoder refuses {msg:?}"
+            );
+            let mut body = Vec::new();
+            ciborium::into_writer(&msg, &mut body).expect("raw encode");
+            assert_eq!(
+                decode(&body),
+                Err(ClipMsgError::Bound {
+                    field: "clip_skip.code"
+                }),
+                "the decoder refuses {msg:?}"
+            );
+        }
+        let longest = ClipMsg::ClipSkip {
+            code: "a".repeat(MAX_CODE_LEN),
+        };
+        let body = encode(&longest).expect("the longest code encodes");
+        assert_eq!(decode(&body).expect("the longest code decodes"), longest);
+    }
 }
