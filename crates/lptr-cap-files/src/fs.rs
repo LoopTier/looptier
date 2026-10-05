@@ -242,6 +242,23 @@ pub fn create_temporary(final_path: &Path) -> io::Result<(PathBuf, fs::File)> {
     Ok((path, file))
 }
 
+/// The longest name of one entry that a tree transfer writes, in bytes.
+pub const MAX_TREE_NAME_BYTES: usize = 255;
+
+/// Whether a relative path of a tree entry stays below its destination.
+///
+/// The path must not be empty or absolute, and must hold no NUL. Each
+/// name between the `/` signs must not be empty, `.`, or `..`, and
+/// must hold at most [`MAX_TREE_NAME_BYTES`] bytes.
+pub fn safe_relative(rel: &[u8]) -> bool {
+    !rel.is_empty()
+        && rel.first() != Some(&b'/')
+        && !rel.contains(&0)
+        && rel.split(|byte| *byte == b'/').all(|name| {
+            !name.is_empty() && name != b"." && name != b".." && name.len() <= MAX_TREE_NAME_BYTES
+        })
+}
+
 /// Give a temporary file its final name, and never replace a name.
 ///
 /// The call tries three ways in order. A rename with no replace comes
@@ -524,6 +541,32 @@ mod tests {
         commit_no_replace(&temporary, &final_path).expect("the name is free");
         assert_eq!(fs::read(&final_path).expect("read"), b"new");
         assert!(!temporary.exists(), "the temporary name is gone");
+    }
+
+    /// A relative path of a tree entry passes only when it stays below
+    /// the destination.
+    ///
+    /// Falsification: accept a `..` name. The escape then passes, and the
+    /// test goes RED.
+    #[test]
+    fn relative_paths_stay_below_the_destination() {
+        for good in [&b"a"[..], b"a/b", b"a/.b", b"..a", &[b'n'; 255]] {
+            assert!(safe_relative(good), "{:?}", String::from_utf8_lossy(good));
+        }
+        let long = [b'n'; 256];
+        for bad in [
+            &b""[..],
+            b"/etc/x",
+            b"../x",
+            b"a/../../x",
+            b"a/./b",
+            b"a//b",
+            b"a/",
+            b"a\0b",
+            &long,
+        ] {
+            assert!(!safe_relative(bad), "{:?}", String::from_utf8_lossy(bad));
+        }
     }
 
     /// A failed unlink after a good hard link leaves one name: the

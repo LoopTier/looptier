@@ -58,6 +58,8 @@ pub(crate) struct ReadHooks {
     pub(crate) released: AtomicBool,
     /// The most bytes that a read had in flight on its stream.
     pub(crate) max_in_flight: AtomicU64,
+    /// Whether a tree read adds files with unsafe names at its end.
+    pub(crate) unsafe_tree_names: AtomicBool,
 }
 
 impl Default for ReadHooks {
@@ -68,6 +70,7 @@ impl Default for ReadHooks {
             held: AtomicBool::new(false),
             released: AtomicBool::new(false),
             max_in_flight: AtomicU64::new(0),
+            unsafe_tree_names: AtomicBool::new(false),
         }
     }
 }
@@ -655,4 +658,271 @@ async fn answer_error<S: FilesStream>(stream: &mut S, error: &FileError) -> Writ
 /// Log the end of one write with its count of received chunks.
 fn log_write_end(chunks: u64, outcome: &str) {
     tracing::info!(chunks, outcome, "files write ended");
+}
+
+/// The bytes of a `tree_end` body that the list of skipped entries may
+/// take. The rest of the body holds the map around the list.
+const SKIPPED_LIST_BYTES: usize = crate::files_msg::MAX_BODY_BYTES - 1_024;
+
+/// Answer one tree read request on a stream.
+///
+/// A blocking task walks the tree and gives each message to the stream
+/// task through one bounded queue. The stream task sends a message only
+/// while the stream has credit, so the walk stops while the peer reads
+/// slowly. The peer can close the stream at any time. The task then
+/// stops the walk and answers [`ReadEnd::Cancelled`].
+pub(crate) async fn answer_tree_read<S: FilesStream>(
+    stream: &mut S,
+    root: PathBuf,
+    hooks: std::sync::Arc<ReadHooks>,
+) -> ReadEnd {
+    let (items_tx, mut items_rx) = tokio::sync::mpsc::channel(CHUNK_QUEUE);
+    let unsafe_names = hooks.unsafe_tree_names.load(Ordering::Relaxed);
+    let walker = tokio::task::spawn_blocking(move || walk_tree(&root, &items_tx, unsafe_names));
+    loop {
+        let item = tokio::select! {
+            item = items_rx.recv() => item,
+            body = stream.recv() => {
+                if body.is_some() {
+                    stream.report_violation().await;
+                }
+                return ReadEnd::Cancelled;
+            }
+        };
+        let Some(message) = item else {
+            break;
+        };
+        if send_msg(stream, &message).await.is_err() {
+            return ReadEnd::Cancelled;
+        }
+    }
+    let error = match walker.await {
+        Ok(Ok(())) => return ReadEnd::Answered,
+        Ok(Err(error)) => error,
+        Err(_) => FileError::new(ERR_IO_ERROR, &PathBuf::new()),
+    };
+    match crate::send_error(stream, &error).await {
+        Ok(()) => ReadEnd::Answered,
+        Err(StreamGone) => ReadEnd::Cancelled,
+    }
+}
+
+/// Join a relative path and one name with `/`.
+fn join_rel(rel: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut joined = Vec::with_capacity(rel.len() + 1 + name.len());
+    if !rel.is_empty() {
+        joined.extend_from_slice(rel);
+        joined.push(b'/');
+    }
+    joined.extend_from_slice(name);
+    joined
+}
+
+/// The entry message of one walked path.
+fn tree_entry(
+    rel: &[u8],
+    kind: crate::files_msg::EntryKind,
+    meta: &fs::Metadata,
+    target: Option<Vec<u8>>,
+) -> FilesMsg {
+    let nanos = u32::try_from(meta.mtime_nsec()).unwrap_or(0);
+    FilesMsg::TreeEntry {
+        rel: WireBytes(rel.to_vec()),
+        kind,
+        size: meta.len(),
+        mode: meta.mode() & MODE_BITS,
+        mtime: format_time(meta.mtime(), nanos),
+        target: target.map(WireBytes),
+    }
+}
+
+/// Open one regular file of a tree for a read.
+///
+/// The walk saw a regular file. The open never follows a link, so a
+/// file that became a link in the meantime fails.
+fn open_tree_file(path: &Path) -> Result<File, FileError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| FileError::from_io(&error, path))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| FileError::from_io(&error, path))?;
+    check_kind(&meta, path)?;
+    Ok(file)
+}
+
+/// Send the entry, the chunks, and the end of one file of a tree.
+///
+/// The answer is `false` when the queue closed: the stream is gone.
+fn send_tree_file(
+    mut file: File,
+    path: &Path,
+    rel: &[u8],
+    items: &tokio::sync::mpsc::Sender<FilesMsg>,
+) -> Result<bool, FileError> {
+    let meta = file
+        .metadata()
+        .map_err(|error| FileError::from_io(&error, path))?;
+    let entry = tree_entry(rel, crate::files_msg::EntryKind::File, &meta, None);
+    if items.blocking_send(entry).is_err() {
+        return Ok(false);
+    }
+    let mut hasher = Sha256::new();
+    loop {
+        let mut chunk = vec![0; MAX_CHUNK_BYTES];
+        let read = fill(&mut file, &mut chunk).map_err(|error| FileError::from_io(&error, path))?;
+        if read == 0 {
+            break;
+        }
+        chunk.truncate(read);
+        hasher.update(&chunk);
+        if items
+            .blocking_send(FilesMsg::Chunk { data: chunk })
+            .is_err()
+        {
+            return Ok(false);
+        }
+    }
+    let end = FilesMsg::FileEnd {
+        rel: WireBytes(rel.to_vec()),
+        sha256: hasher.finalize().to_vec(),
+    };
+    Ok(items.blocking_send(end).is_ok())
+}
+
+/// The unsafe names that the test hook of a tree read sends.
+const UNSAFE_TREE_NAMES: [&[u8]; 5] =
+    [b"../x", b"/etc/x", b"a/../../x", b"bad\0name", &[b'n'; 300]];
+
+/// Send one file with an unsafe name, for the test hook.
+///
+/// The answer is `false` when the queue closed.
+fn send_unsafe_file(rel: &[u8], items: &tokio::sync::mpsc::Sender<FilesMsg>) -> bool {
+    let data = b"outside".to_vec();
+    let entry = FilesMsg::TreeEntry {
+        rel: WireBytes(rel.to_vec()),
+        kind: crate::files_msg::EntryKind::File,
+        size: data.len() as u64,
+        mode: 0o644,
+        mtime: format_time(0, 0),
+        target: None,
+    };
+    let end = FilesMsg::FileEnd {
+        rel: WireBytes(rel.to_vec()),
+        sha256: Sha256::digest(&data).to_vec(),
+    };
+    items.blocking_send(entry).is_ok()
+        && items.blocking_send(FilesMsg::Chunk { data }).is_ok()
+        && items.blocking_send(end).is_ok()
+}
+
+/// Walk one folder tree and give its messages to the stream task.
+///
+/// Each folder sends its entry before its content. A link sends its
+/// target text and is never followed. A FIFO, a device node, a socket,
+/// and a path that does not open are skipped and listed. A failed read
+/// inside a file ends the whole walk with its error. A closed queue
+/// stops the walk: the stream is gone.
+///
+/// The test hook `unsafe_names` adds files with unsafe names at the end.
+fn walk_tree(
+    root: &Path,
+    items: &tokio::sync::mpsc::Sender<FilesMsg>,
+    unsafe_names: bool,
+) -> Result<(), FileError> {
+    use crate::files_msg::{EntryKind, Skipped};
+    use std::os::unix::ffi::OsStrExt;
+    let meta = fs::metadata(root).map_err(|error| FileError::from_io(&error, root))?;
+    if !meta.is_dir() {
+        return Err(FileError::new(ERR_NOT_A_FOLDER, root));
+    }
+    let mut files = 0u64;
+    let mut skipped = Vec::new();
+    let mut skip = |rel: &[u8], code: &str| {
+        skipped.push(Skipped {
+            rel: WireBytes(rel.to_vec()),
+            reason: code.to_string(),
+        });
+    };
+    let mut folders = vec![(root.to_path_buf(), Vec::new())];
+    while let Some((folder, rel)) = folders.pop() {
+        let mut names: Vec<std::ffi::OsString> = match fs::read_dir(&folder) {
+            Ok(read) => read
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect(),
+            Err(error) => {
+                skip(&rel, FileError::from_io(&error, &folder).code);
+                continue;
+            }
+        };
+        names.sort();
+        let mut inner = Vec::new();
+        for name in names {
+            let path = folder.join(&name);
+            let child = join_rel(&rel, name.as_bytes());
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    skip(&child, FileError::from_io(&error, &path).code);
+                    continue;
+                }
+            };
+            let kind = meta.file_type();
+            let message = if kind.is_dir() {
+                inner.push((path, child.clone()));
+                tree_entry(&child, EntryKind::Folder, &meta, None)
+            } else if kind.is_symlink() {
+                match fs::read_link(&path) {
+                    Ok(target) => {
+                        let target = target.into_os_string().into_encoded_bytes();
+                        tree_entry(&child, EntryKind::Link, &meta, Some(target))
+                    }
+                    Err(error) => {
+                        skip(&child, FileError::from_io(&error, &path).code);
+                        continue;
+                    }
+                }
+            } else if kind.is_file() {
+                match open_tree_file(&path) {
+                    Ok(file) => {
+                        if !send_tree_file(file, &path, &child, items)? {
+                            return Ok(());
+                        }
+                        files += 1;
+                    }
+                    Err(error) => skip(&child, error.code),
+                }
+                continue;
+            } else {
+                skip(&child, ERR_SPECIAL_FILE);
+                continue;
+            };
+            if items.blocking_send(message).is_err() {
+                return Ok(());
+            }
+        }
+        // The first name of the folder comes off the stack first.
+        folders.extend(inner.into_iter().rev());
+    }
+    if unsafe_names {
+        for rel in UNSAFE_TREE_NAMES {
+            if !send_unsafe_file(rel, items) {
+                return Ok(());
+            }
+        }
+    }
+    // The list keeps the entries that fit in one body.
+    let mut room = SKIPPED_LIST_BYTES;
+    skipped.retain(|entry| {
+        let cost = entry.rel.len() + entry.reason.len() + 32;
+        let keep = cost <= room;
+        room = room.saturating_sub(cost);
+        keep
+    });
+    // A closed queue needs no answer: the stream is gone.
+    let _ = items.blocking_send(FilesMsg::TreeEnd { files, skipped });
+    Ok(())
 }

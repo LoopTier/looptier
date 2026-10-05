@@ -184,6 +184,15 @@ impl Entry {
     }
 }
 
+/// One entry that a tree transfer skipped, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    /// The path of the entry, relative to the root of the tree.
+    pub rel: WireBytes,
+    /// The error code that names the reason.
+    pub reason: String,
+}
+
 /// One message of the files stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -308,6 +317,50 @@ pub enum FilesMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         children: Option<u64>,
     },
+    /// The request to read a folder tree.
+    ///
+    /// The Target walks the tree and sends the entries, folders before
+    /// their content. It never follows a link.
+    TreeRead {
+        /// The path of the folder, as the person wrote it.
+        path: String,
+    },
+    /// One entry of a tree.
+    ///
+    /// The chunks of a file and its [`FilesMsg::FileEnd`] follow the
+    /// entry of the file.
+    #[serde(rename = "entry")]
+    TreeEntry {
+        /// The path of the entry, relative to the root, with `/` between
+        /// the names.
+        rel: WireBytes,
+        /// The kind of the entry.
+        kind: EntryKind,
+        /// The size in bytes at the walk.
+        size: u64,
+        /// The Unix mode bits.
+        mode: u32,
+        /// The modification time: RFC 3339, UTC, nanoseconds when known.
+        mtime: String,
+        /// The target text of a link. Absent for every other kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<WireBytes>,
+    },
+    /// The end of the bytes of one file of a tree.
+    FileEnd {
+        /// The path of the file, relative to the root.
+        rel: WireBytes,
+        /// The SHA-256 of the bytes of the file.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+    /// The end of a tree read.
+    TreeEnd {
+        /// The number of files that the Target sent.
+        files: u64,
+        /// The entries that the Target skipped.
+        skipped: Vec<Skipped>,
+    },
     /// The error that ends an exchange.
     Error {
         /// The error code.
@@ -330,6 +383,7 @@ impl FilesMsg {
                 | FilesMsg::Stat { .. }
                 | FilesMsg::Read { .. }
                 | FilesMsg::Write { .. }
+                | FilesMsg::TreeRead { .. }
         )
     }
 
@@ -349,6 +403,10 @@ impl FilesMsg {
             FilesMsg::DirEntries { .. } => "dir_entries",
             FilesMsg::DirEntriesMore { .. } => "dir_entries_more",
             FilesMsg::StatInfo { .. } => "stat_info",
+            FilesMsg::TreeRead { .. } => "tree_read",
+            FilesMsg::TreeEntry { .. } => "entry",
+            FilesMsg::FileEnd { .. } => "file_end",
+            FilesMsg::TreeEnd { .. } => "tree_end",
             FilesMsg::Error { .. } => "error",
         }
     }
@@ -356,9 +414,28 @@ impl FilesMsg {
     /// Check every bound of the message.
     fn check(&self) -> Result<(), FilesMsgError> {
         match self {
-            FilesMsg::DirList { path, .. } | FilesMsg::Stat { path } | FilesMsg::Read { path } => {
-                bound("path", path.len(), MAX_PATH_BYTES)
+            FilesMsg::DirList { path, .. }
+            | FilesMsg::Stat { path }
+            | FilesMsg::Read { path }
+            | FilesMsg::TreeRead { path } => bound("path", path.len(), MAX_PATH_BYTES),
+            FilesMsg::TreeEntry {
+                rel, mtime, target, ..
+            } => {
+                bound("rel", rel.len(), MAX_PATH_BYTES)?;
+                bound("mtime", mtime.len(), MAX_LABEL_BYTES)?;
+                if let Some(target) = target {
+                    bound("target", target.len(), MAX_PATH_BYTES)?;
+                }
+                Ok(())
             }
+            FilesMsg::FileEnd { rel, sha256 } => {
+                bound("rel", rel.len(), MAX_PATH_BYTES)?;
+                hash_len(sha256)
+            }
+            FilesMsg::TreeEnd { skipped, .. } => skipped.iter().try_for_each(|skipped| {
+                bound("rel", skipped.rel.len(), MAX_PATH_BYTES)?;
+                bound("reason", skipped.reason.len(), MAX_LABEL_BYTES)
+            }),
             FilesMsg::ReadBegin { mtime, .. } => bound("mtime", mtime.len(), MAX_LABEL_BYTES),
             FilesMsg::Chunk { data } => bound("data", data.len(), MAX_CHUNK_BYTES),
             FilesMsg::ReadEnd { sha256, .. } | FilesMsg::WriteEnd { sha256 } => hash_len(sha256),
