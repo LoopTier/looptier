@@ -42,10 +42,13 @@ const SLOW: Duration = Duration::from_millis(2);
 /// last [`LATE_BODIES`] bodies.
 ///
 /// The Target then sends the end while bodies still wait for credit.
-const LATE: Duration = Duration::from_millis(300);
+const LATE: Duration = Duration::from_millis(100);
 
 /// The number of last bodies whose credit comes [`LATE`].
-const LATE_BODIES: usize = 12;
+///
+/// The window holds about 16 bodies. The slow credit therefore starts
+/// before the Target sends its last bodies.
+const LATE_BODIES: usize = 30;
 
 /// Read the English catalog.
 fn english() -> Catalog {
@@ -538,7 +541,7 @@ fn charge(len: usize) -> u32 {
 /// refuses every body past the window. It gives no credit back until
 /// the window is full, and the Target then sends nothing. Then it gives
 /// the credit of each body back, a little late, and reads the rest. The
-/// credit of the last 12 bodies comes 300 ms late each. The Target thus
+/// credit of the last 30 bodies comes 100 ms late each. The Target thus
 /// sends its end while bodies wait for credit. The end and every chunk
 /// still arrive.
 ///
