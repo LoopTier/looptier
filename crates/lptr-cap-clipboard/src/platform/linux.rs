@@ -819,6 +819,11 @@ struct RecordingOps {
     selections: Vec<u32>,
     /// The current owner.
     owner: u32,
+    /// Another program takes the selection at the next pass that finds
+    /// an owned item.
+    takeover: bool,
+    /// For each pass: whether it got an item to serve.
+    passes: Vec<bool>,
 }
 
 #[cfg(test)]
@@ -883,8 +888,17 @@ impl x11::SelectionOps for RecordingOps {
         None
     }
 
-    fn pump(&mut self, _owned: Option<&x11::Owned>) -> x11::Pumped {
-        x11::Pumped::default()
+    fn pump(&mut self, owned: Option<&x11::Owned>) -> x11::Pumped {
+        self.passes.push(owned.is_some());
+        let lost = self.takeover && owned.is_some();
+        if lost {
+            self.takeover = false;
+            self.owner = Self::OTHER;
+        }
+        x11::Pumped {
+            lost,
+            ..x11::Pumped::default()
+        }
     }
 }
 
@@ -926,6 +940,36 @@ fn clipboard_selection_only() {
         "{:?}",
         ops.selections
     );
+}
+
+/// After another program takes the selection, the X11 client owns no
+/// item. Its later passes serve nothing, and a read asks the new owner.
+///
+/// Falsification: keep the item at a lost selection in
+/// `x11::Client::pump`. The later pass then still serves the item, and
+/// the case goes RED.
+#[cfg(test)]
+#[test]
+fn a_takeover_ends_the_ownership() {
+    use super::super::clip_msg::ItemType;
+    let mut client = x11::Client::new(RecordingOps {
+        owner: RecordingOps::OTHER,
+        takeover: true,
+        ..RecordingOps::default()
+    });
+    let item = Payload {
+        kind: ItemType::Text,
+        data: b"to x11".to_vec(),
+    };
+    client.write(&item, "abcdefghijkl").expect("a write");
+    assert!(client.owns(), "the client owns the selection");
+    assert_eq!(client.pump(), Ok(0), "the takeover is no change");
+    assert!(!client.owns(), "the takeover ends the ownership");
+    assert_eq!(client.pump(), Ok(0));
+    let read = client.read().expect("a read");
+    assert_eq!(read.text.as_deref(), Some(&b"from x11"[..]));
+    let ops = client.into_ops();
+    assert_eq!(ops.passes, [true, false], "the later pass serves nothing");
 }
 
 /// Probe the display session of this host, read-only, and print it.

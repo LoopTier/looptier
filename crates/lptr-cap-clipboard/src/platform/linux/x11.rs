@@ -705,16 +705,27 @@ impl Live {
                 self.answers
                     .deleted(&mut Wire(&self.conn), notify.window, notify.atom, now);
             }
-            Event::SelectionClear(clear) if clear.selection == self.atoms.clipboard => {
-                pumped.lost = true;
-            }
-            Event::XfixesSelectionNotify(notify)
-                if notify.selection == self.atoms.clipboard && notify.owner != self.window =>
-            {
-                pumped.changes += 1;
-            }
-            _ => {}
+            _ => note_selection(event, &self.atoms, self.window, pumped),
         }
+    }
+}
+
+/// Note one selection event of the server in a pass.
+///
+/// A `SelectionClear` of CLIPBOARD tells that another client took the
+/// selection: the client lost its item. An XFixes notice of another
+/// owner counts as one change.
+fn note_selection(event: &Event, atoms: &Atoms, window: Window, pumped: &mut Pumped) {
+    match event {
+        Event::SelectionClear(clear) if clear.selection == atoms.clipboard => {
+            pumped.lost = true;
+        }
+        Event::XfixesSelectionNotify(notify)
+            if notify.selection == atoms.clipboard && notify.owner != window =>
+        {
+            pumped.changes += 1;
+        }
+        _ => {}
     }
 }
 
@@ -1194,6 +1205,31 @@ mod tests {
             .map(|(_, property)| *property)
             .collect();
         assert_eq!(refused, [x11rb::NONE, x11rb::NONE]);
+    }
+
+    /// A `SelectionClear` of CLIPBOARD from the server marks the item as
+    /// lost. The clear of another selection does not.
+    ///
+    /// Falsification: drop the `SelectionClear` arm of `note_selection`.
+    /// The case goes RED.
+    #[test]
+    fn a_selection_clear_marks_the_item_lost() {
+        const WINDOW: Window = 500;
+        let clear = |selection: Atom| {
+            Event::SelectionClear(xproto::SelectionClearEvent {
+                response_type: xproto::SELECTION_CLEAR_EVENT,
+                sequence: 0,
+                time: 0,
+                owner: WINDOW,
+                selection,
+            })
+        };
+        let mut pumped = Pumped::default();
+        note_selection(&clear(1), &ATOMS, WINDOW, &mut pumped);
+        assert!(!pumped.lost, "the clear of PRIMARY is not ours");
+        note_selection(&clear(ATOMS.clipboard), &ATOMS, WINDOW, &mut pumped);
+        assert!(pumped.lost, "another client took CLIPBOARD");
+        assert_eq!(pumped.changes, 0, "a clear is no change of another owner");
     }
 
     /// One authority entry in the file format.
