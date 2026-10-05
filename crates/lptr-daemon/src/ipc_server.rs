@@ -1173,6 +1173,48 @@ enum FilesClient {
     Chunk(Vec<u8>),
     /// The end of the bytes of a write, with their SHA-256.
     End(Vec<u8>),
+    /// One message of a tree write other than a chunk.
+    Tree(lptr_cap_files::files_msg::FilesMsg),
+}
+
+/// Map one tree input of the client to its message of the files stream.
+///
+/// A kind that names no tree entry gives nothing.
+fn tree_input(input: FilePutInput) -> Option<FilesClient> {
+    use lptr_cap_files::files_msg::{EntryKind, FilesMsg, WireBytes};
+    let message = match input {
+        FilePutInput::Chunk { data } => return Some(FilesClient::Chunk(data)),
+        FilePutInput::End { sha256 } => return Some(FilesClient::End(sha256)),
+        FilePutInput::Entry {
+            rel,
+            kind,
+            size,
+            mode,
+            mtime,
+            target,
+        } => {
+            let kind = match kind.as_str() {
+                "folder" => EntryKind::Folder,
+                "file" => EntryKind::File,
+                "link" => EntryKind::Link,
+                _ => return None,
+            };
+            FilesMsg::TreeEntry {
+                rel: WireBytes(rel),
+                kind,
+                size,
+                mode,
+                mtime,
+                target: target.map(WireBytes),
+            }
+        }
+        FilePutInput::EntryEnd { rel, sha256 } => FilesMsg::FileEnd {
+            rel: WireBytes(rel),
+            sha256,
+        },
+        FilePutInput::Done {} => FilesMsg::TreeDone {},
+    };
+    Some(FilesClient::Tree(message))
 }
 
 /// Read the input messages of one files client.
@@ -1195,12 +1237,11 @@ async fn read_files_client(
         permit.forget();
         let message: Result<ClientMsg, CodecError> = read_msg(&mut reader).await;
         let input = match message {
-            Ok(ClientMsg::Input { body }) => match decode_body::<FilePutInput>(&body) {
-                Ok(FilePutInput::Chunk { data }) => FilesClient::Chunk(data),
-                Ok(FilePutInput::End { sha256 }) => FilesClient::End(sha256),
+            Ok(ClientMsg::Input { body }) => decode_body::<FilePutInput>(&body)
+                .ok()
+                .and_then(tree_input)
                 // A stop input, and every other body, end the client.
-                Err(_) => FilesClient::Gone,
-            },
+                .unwrap_or(FilesClient::Gone),
             Ok(ClientMsg::Request { .. }) | Err(_) => FilesClient::Gone,
         };
         let gone = matches!(input, FilesClient::Gone);
@@ -1238,6 +1279,7 @@ async fn handle_files_flow(
     let tree = matches!(
         request,
         lptr_cap_files::files_msg::FilesMsg::TreeRead { .. }
+            | lptr_cap_files::files_msg::FilesMsg::TreeWrite { .. }
     );
     // The codec checks every bound of the request.
     let Ok(body) = lptr_cap_files::files_msg::encode(&request) else {
@@ -1288,6 +1330,7 @@ async fn handle_files_flow(
     let result = match cmd {
         CMD_FILE_LS => relay_listing(&mut target, writer).await,
         CMD_FILE_STAT => relay_stat(&mut target, writer).await,
+        CMD_FILE_PUT if tree => relay_tree_write(&mut target, writer).await,
         CMD_FILE_PUT => relay_write(&mut target, writer).await,
         _ if tree => relay_tree_read(&mut target, writer).await,
         _ => relay_read(&mut target, writer).await,
@@ -1327,6 +1370,14 @@ fn files_request(
         }
         CMD_FILE_PUT => {
             let p: FilePutParams = decode_body(params).ok()?;
+            if p.recursive {
+                let request = FilesMsg::TreeWrite {
+                    path: p.path,
+                    name: p.name.as_str().into(),
+                    overwrite: p.overwrite,
+                };
+                return Some((p.point, p.network, request));
+            }
             let request = FilesMsg::Write {
                 path: p.path,
                 name: p.name.as_str().into(),
@@ -1733,6 +1784,142 @@ async fn relay_tree_read(
     }
 }
 
+/// Relay a write of one folder tree from the client to the Target.
+///
+/// The client gets the ready update at once. The relay then reads one
+/// input of the client only after the Target took every sent byte, as
+/// for one file. Each input becomes its messages of the files stream,
+/// sent inside the credit. Each `entry_result` of the Target becomes
+/// one update as it comes. `tree_written` becomes the final with the
+/// counts. An error of the Target becomes the final error, at any
+/// point.
+async fn relay_tree_write(
+    target: &mut FilesTarget<'_>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    use lptr_cap_files::files_msg::{FilesMsg, MAX_CHUNK_BYTES, decode, encode};
+    let body = encode_body(&FilePutUpdate::Ready {})?;
+    timed_write_msg(writer, &ServerMsg::Update { body }).await?;
+    let mut outbox: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let (mut asked, mut done) = (false, false);
+    loop {
+        // Send what the credit allows.
+        while let Some(front) = outbox.front() {
+            let charge = lptr_proto::data_charge(front.len());
+            if target.credit < charge {
+                break;
+            }
+            let Some(body) = outbox.pop_front() else {
+                break;
+            };
+            target.credit -= charge;
+            let sent = tokio::select! {
+                sent = target.handle.send(body) => sent,
+                () = target.client_closed.closed() => return Ok(()),
+            };
+            if sent.is_err() {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        }
+        if !asked
+            && !done
+            && outbox.is_empty()
+            && target.credit >= lptr_proto::INITIAL_STREAM_CREDIT
+        {
+            target.reads.add_permits(1);
+            asked = true;
+        }
+        // The Target may take long for its final after `tree_done`.
+        let bound = if done && outbox.is_empty() {
+            FILES_WRITE_END_BOUND
+        } else {
+            tokio::time::Duration::MAX
+        };
+        tokio::select! {
+            input = target.client.recv(), if asked => {
+                asked = false;
+                let messages = match input {
+                    Some(FilesClient::Chunk(data)) => {
+                        let spent = lptr_proto::INITIAL_STREAM_CREDIT.saturating_sub(target.credit);
+                        let ahead = u64::from(spent).saturating_add(data.len() as u64);
+                        target.put_ahead.fetch_max(ahead, Ordering::Relaxed);
+                        data.chunks(MAX_CHUNK_BYTES)
+                            .map(|part| FilesMsg::Chunk { data: part.to_vec() })
+                            .collect()
+                    }
+                    Some(FilesClient::Tree(message)) => {
+                        done = matches!(message, FilesMsg::TreeDone {});
+                        vec![message]
+                    }
+                    // The end of one file belongs to a plain write.
+                    Some(FilesClient::End(_)) => {
+                        let reply = target.violation().await;
+                        return timed_write_msg(writer, &reply).await;
+                    }
+                    // The client went: the close of the stream cancels
+                    // the write.
+                    Some(FilesClient::Gone) | None => return Ok(()),
+                };
+                for message in messages {
+                    let Ok(body) = encode(&message) else {
+                        let reply = ServerMsg::err(IpcError::simple(
+                            "invalid_params",
+                            "error-invalid-params",
+                        ));
+                        return timed_write_msg(writer, &reply).await;
+                    };
+                    outbox.push_back(body);
+                }
+            }
+            event = tokio::time::timeout(bound, target.handle.recv()) => {
+                let body = match event {
+                    Err(_) => return files_wait_end(&FilesNext::Silent, writer).await,
+                    Ok(Some(StreamEvent::Credit(bytes))) => {
+                        target.add_credit(bytes);
+                        continue;
+                    }
+                    Ok(Some(StreamEvent::Data(body))) => body,
+                    Ok(Some(StreamEvent::Closed) | None) => {
+                        return timed_write_msg(writer, &exec_session_lost()).await;
+                    }
+                };
+                let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                let reply = match decode(&body) {
+                    Ok(FilesMsg::EntryResult { rel, status, reason }) => {
+                        let update = FilePutUpdate::EntryResult {
+                            rel: rel.0,
+                            status,
+                            reason,
+                        };
+                        let body = encode_body(&update)?;
+                        write_msg(writer, &ServerMsg::Update { body }).await?;
+                        target.grant(taken).await;
+                        continue;
+                    }
+                    Ok(FilesMsg::TreeWritten { files, skipped, rejected }) if done => {
+                        target.grant(taken).await;
+                        let result = FileTreeWritten {
+                            files,
+                            skipped,
+                            rejected,
+                        };
+                        match encode_body(&result) {
+                            Ok(body) => ServerMsg::ok_result(body),
+                            Err(_) => exec_session_lost(),
+                        }
+                    }
+                    Ok(FilesMsg::Error { code, path, errno }) => {
+                        ServerMsg::err(file_error(&code, path.map(|path| path.0), errno))
+                    }
+                    _ => target.violation().await,
+                };
+                return timed_write_msg(writer, &reply).await;
+            }
+            () = target.client_closed.closed() => return Ok(()),
+        }
+    }
+}
+
 /// Relay a write of one file from the client to the Target.
 ///
 /// The Target answers `write_ready`, and the client gets the ready
@@ -1805,6 +1992,11 @@ async fn relay_write(
                 continue;
             }
             Some(FilesClient::End(sha256)) => sha256,
+            // A tree input breaks the order of a plain write.
+            Some(FilesClient::Tree(_)) => {
+                let reply = target.violation().await;
+                return timed_write_msg(writer, &reply).await;
+            }
             // The client went: the close of the stream cancels the write.
             Some(FilesClient::Gone) | None => return Ok(()),
         };

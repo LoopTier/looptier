@@ -1714,6 +1714,24 @@ pub struct FilePutParams {
     /// A missing value lets the Service pick the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// Whether the source is a folder tree.
+    ///
+    /// A tree put sends `entry`, `chunk`, `entry_end`, and `done`
+    /// inputs. The Service answers `entry_result` updates, and the
+    /// final carries a [`FileTreeWritten`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
+}
+
+/// The final result of a tree put.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTreeWritten {
+    /// The number of written files.
+    pub files: u64,
+    /// The number of skipped entries.
+    pub skipped: u64,
+    /// The number of rejected entries.
+    pub rejected: u64,
 }
 
 /// One update of the `file_put` reply stream.
@@ -1722,6 +1740,17 @@ pub struct FilePutParams {
 pub enum FilePutUpdate {
     /// The Target holds its temporary file and waits for the bytes.
     Ready {},
+    /// The answer of the Target to one entry of a tree put.
+    EntryResult {
+        /// The path of the entry, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// `written`, `skipped`, or `rejected`.
+        status: String,
+        /// The error code of a skipped or rejected entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 /// One input of the `file_put` client.
@@ -1745,6 +1774,34 @@ pub enum FilePutInput {
         #[serde(with = "serde_bytes")]
         sha256: Vec<u8>,
     },
+    /// One entry of a tree put. The chunks of a file follow it.
+    Entry {
+        /// The path of the entry, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The kind: `folder`, `file`, or `link`.
+        kind: String,
+        /// The size in bytes at the walk.
+        size: u64,
+        /// The Unix mode bits.
+        mode: u32,
+        /// The modification time: RFC 3339, UTC.
+        mtime: String,
+        /// The target text of a link.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+        target: Option<Vec<u8>>,
+    },
+    /// The end of the bytes of one file of a tree put.
+    EntryEnd {
+        /// The path of the file, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The SHA-256 of the bytes of the file.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+    /// The end of the entries of a tree put.
+    Done {},
 }
 
 /// The final result of the `file_put` command.
