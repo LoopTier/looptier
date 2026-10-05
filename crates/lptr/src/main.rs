@@ -1497,7 +1497,11 @@ fn run_async(
 ) -> Result<(), CliError> {
     let runtime =
         tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
-    runtime.block_on(call).map_err(CliError::Client)
+    let result = runtime.block_on(call);
+    // A blocking read of stdin can wait for input that never comes. The
+    // command does not wait for it at the end.
+    runtime.shutdown_background();
+    result.map_err(CliError::Client)
 }
 
 /// Helper: decode a body or return an error string.
