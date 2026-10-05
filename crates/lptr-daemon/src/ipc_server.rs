@@ -879,15 +879,25 @@ async fn open_capability_stream_after(
     };
     // The first open can meet the drain of its Session. It then retries
     // once on the active Session of the peer.
-    let failed = match open_gated_stream(daemon, capability, &peer, network.as_ref(), waits, None).await {
-        Ok(handle) => return Ok((handle, peer)),
-        Err(OpenEnd::Reply(reply)) => return Err(reply),
-        Err(OpenEnd::Retry(failed, trigger)) => {
-            log_retry(&peer, failed, trigger);
-            failed
-        }
-    };
-    match open_gated_stream(daemon, capability, &peer, network.as_ref(), waits, Some(failed)).await {
+    let failed =
+        match open_gated_stream(daemon, capability, &peer, network.as_ref(), waits, None).await {
+            Ok(handle) => return Ok((handle, peer)),
+            Err(OpenEnd::Reply(reply)) => return Err(reply),
+            Err(OpenEnd::Retry(failed, trigger)) => {
+                log_retry(&peer, failed, trigger);
+                failed
+            }
+        };
+    match open_gated_stream(
+        daemon,
+        capability,
+        &peer,
+        network.as_ref(),
+        waits,
+        Some(failed),
+    )
+    .await
+    {
         Ok(handle) => Ok((handle, peer)),
         Err(OpenEnd::Reply(reply)) => Err(reply),
         // The retry reports each failure, so this arm takes no input.
@@ -1059,7 +1069,9 @@ async fn open_gated_stream(
             if code == ERR_SESSION_DRAINING && first {
                 return Err(OpenEnd::Retry(session.id(), RetryTrigger::DrainRefusal));
             }
-            return Err(OpenEnd::Reply(ServerMsg::err(stream_refusal(&code, capability))));
+            return Err(OpenEnd::Reply(ServerMsg::err(stream_refusal(
+                &code, capability,
+            ))));
         }
         Err(_) => return Err(OpenEnd::Reply(exec_session_lost())),
     }
@@ -1165,16 +1177,22 @@ enum FilesClient {
 
 /// Read the input messages of one files client.
 ///
-/// The task owns the read half of the connection. It passes the chunks
-/// of a write through a bounded queue. A client that writes faster than
-/// the Target reads thus waits on its socket. A stop, a request, a
-/// message that does not decode, and the end of the connection end the
-/// client.
+/// The task owns the read half of the connection. It reads one message
+/// for each permit of `reads`, and it passes the message through a
+/// bounded queue. A write gives one permit per input, so a client that
+/// writes faster than the Target reads waits on its socket. A stop, a
+/// request, a message that does not decode, and the end of the
+/// connection end the client.
 async fn read_files_client(
     mut reader: tokio::net::unix::OwnedReadHalf,
     inputs: tokio::sync::mpsc::Sender<FilesClient>,
+    reads: Arc<Semaphore>,
 ) {
     loop {
+        let Ok(permit) = reads.acquire().await else {
+            return;
+        };
+        permit.forget();
         let message: Result<ClientMsg, CodecError> = read_msg(&mut reader).await;
         let input = match message {
             Ok(ClientMsg::Input { body }) => match decode_body::<FilePutInput>(&body) {
@@ -1237,15 +1255,31 @@ async fn handle_files_flow(
         Ok(opened) => opened,
         Err(reply) => return timed_write_msg(writer, &reply).await,
     };
+    let charge = lptr_proto::data_charge(body.len());
     if handle.send(body).await.is_err() {
         return timed_write_msg(writer, &exec_session_lost()).await;
     }
+    // A write reads each input of the client only inside the credit of
+    // the Target. Every other flow reads the client freely.
+    let reads = if cmd == CMD_FILE_PUT {
+        Semaphore::new(0)
+    } else {
+        Semaphore::new(Semaphore::MAX_PERMITS)
+    };
+    let reads = Arc::new(reads);
+    // The watch reads no byte of the client. The task below reads every
+    // message of it.
+    let client_closed = CloseWatch::new(reader.as_ref());
     let (inputs_tx, mut inputs_rx) = tokio::sync::mpsc::channel(1);
-    let client = tokio::spawn(read_files_client(reader, inputs_tx));
+    let client = tokio::spawn(read_files_client(reader, inputs_tx, Arc::clone(&reads)));
     let mut target = FilesTarget {
         handle: &mut handle,
         client: &mut inputs_rx,
+        reads: &reads,
+        client_closed: &client_closed,
         bound: crate::EXEC_ACK_BOUND,
+        credit: lptr_proto::INITIAL_STREAM_CREDIT.saturating_sub(charge),
+        put_ahead: daemon.files_put_ahead(),
     };
     let result = match cmd {
         CMD_FILE_LS => relay_listing(&mut target, writer).await,
@@ -1303,8 +1337,27 @@ struct FilesTarget<'a> {
     handle: &'a mut StreamHandle,
     /// The inputs of the client: the chunks of a write, or its end.
     client: &'a mut tokio::sync::mpsc::Receiver<FilesClient>,
+    /// The read permits of the client task.
+    reads: &'a Semaphore,
+    /// The watch on the close of the client.
+    client_closed: &'a CloseWatch,
     /// The longest wait for one message of the Target.
     bound: tokio::time::Duration,
+    /// The bytes that the Target lets this end send now.
+    credit: u32,
+    /// The most bytes of write input that a relay held ahead of the
+    /// credit of its Target.
+    put_ahead: &'a std::sync::atomic::AtomicU64,
+}
+
+/// What one wait for the credit of the Target gave.
+enum CreditWait {
+    /// The credit covers the bytes.
+    Ready,
+    /// The Target sent a message, or the stream ended.
+    Early(Option<StreamEvent>),
+    /// The client went.
+    ClientGone,
 }
 
 /// What one wait of a files flow gave.
@@ -1332,11 +1385,15 @@ impl FilesTarget<'_> {
             let event = tokio::select! {
                 event = tokio::time::timeout(self.bound, self.handle.recv()) => event,
                 _ = self.client.recv() => return FilesNext::ClientGone,
+                () = self.client_closed.closed() => return FilesNext::ClientGone,
             };
             let body = match event {
                 Err(_) => return FilesNext::Silent,
                 Ok(Some(StreamEvent::Data(body))) => body,
-                Ok(Some(StreamEvent::Credit(_))) => continue,
+                Ok(Some(StreamEvent::Credit(bytes))) => {
+                    self.add_credit(bytes);
+                    continue;
+                }
                 Ok(Some(StreamEvent::Closed) | None) => return FilesNext::Ended,
             };
             let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
@@ -1348,6 +1405,52 @@ impl FilesTarget<'_> {
                 }
             };
         }
+    }
+
+    /// Apply one credit grant of the Target.
+    fn add_credit(&mut self, bytes: u32) {
+        self.credit = self
+            .credit
+            .saturating_add(bytes)
+            .min(lptr_proto::INITIAL_STREAM_CREDIT);
+    }
+
+    /// Wait until the credit of the Target covers `needed` bytes.
+    ///
+    /// The wait ends early at a message of the Target, at the end of the
+    /// stream, and at the close of the client.
+    async fn wait_credit(&mut self, needed: u32) -> CreditWait {
+        while self.credit < needed {
+            tokio::select! {
+                event = self.handle.recv() => match event {
+                    Some(StreamEvent::Credit(bytes)) => self.add_credit(bytes),
+                    other => return CreditWait::Early(other),
+                },
+                () = self.client_closed.closed() => return CreditWait::ClientGone,
+            }
+        }
+        CreditWait::Ready
+    }
+
+    /// Send one body of a write inside the credit of the Target.
+    ///
+    /// The answer is [`CreditWait::Ready`] after the send. A send that
+    /// fails gives the next event of the stream as an early end.
+    async fn send_within_credit(&mut self, body: Vec<u8>) -> CreditWait {
+        let charge = lptr_proto::data_charge(body.len());
+        match self.wait_credit(charge).await {
+            CreditWait::Ready => {}
+            other => return other,
+        }
+        self.credit -= charge;
+        let sent = tokio::select! {
+            sent = self.handle.send(body) => sent,
+            () = self.client_closed.closed() => return CreditWait::ClientGone,
+        };
+        if sent.is_err() {
+            return CreditWait::Early(self.handle.recv().await);
+        }
+        CreditWait::Ready
     }
 
     /// Give the credit of one message back to the Target.
@@ -1569,20 +1672,31 @@ async fn relay_write(
     let body = encode_body(&FilePutUpdate::Ready {})?;
     timed_write_msg(writer, &ServerMsg::Update { body }).await?;
     loop {
-        let input = tokio::select! {
-            input = target.client.recv() => input,
-            early = target.handle.recv() => {
-                // The credit of the sent chunks comes back all the time.
-                if matches!(early, Some(StreamEvent::Credit(_))) {
-                    continue;
-                }
+        // The next input waits until the Target took every sent byte.
+        // The relay thus holds at most one window ahead of the Target.
+        match target.wait_credit(lptr_proto::INITIAL_STREAM_CREDIT).await {
+            CreditWait::Ready => {}
+            CreditWait::Early(event) => return relay_write_early(target, event, writer).await,
+            CreditWait::ClientGone => return Ok(()),
+        }
+        target.reads.add_permits(1);
+        let input = loop {
+            tokio::select! {
+                input = target.client.recv() => break input,
                 // The Target speaks only at the end of a write. A message
                 // now is its error, or a break of the protocol.
-                return relay_write_early(target, early, writer).await;
+                event = target.handle.recv() => match event {
+                    Some(StreamEvent::Credit(bytes)) => target.add_credit(bytes),
+                    other => return relay_write_early(target, other, writer).await,
+                },
+                () = target.client_closed.closed() => return Ok(()),
             }
         };
         let sha256 = match input {
             Some(FilesClient::Chunk(data)) => {
+                let spent = lptr_proto::INITIAL_STREAM_CREDIT.saturating_sub(target.credit);
+                let ahead = u64::from(spent).saturating_add(data.len() as u64);
+                target.put_ahead.fetch_max(ahead, Ordering::Relaxed);
                 for part in data.chunks(MAX_CHUNK_BYTES) {
                     let message = FilesMsg::Chunk {
                         data: part.to_vec(),
@@ -1590,9 +1704,12 @@ async fn relay_write(
                     let Ok(body) = encode(&message) else {
                         return timed_write_msg(writer, &exec_session_lost()).await;
                     };
-                    if target.handle.send(body).await.is_err() {
-                        let early = target.handle.recv().await;
-                        return relay_write_early(target, early, writer).await;
+                    match target.send_within_credit(body).await {
+                        CreditWait::Ready => {}
+                        CreditWait::Early(event) => {
+                            return relay_write_early(target, event, writer).await;
+                        }
+                        CreditWait::ClientGone => return Ok(()),
                     }
                 }
                 continue;
@@ -1605,10 +1722,11 @@ async fn relay_write(
             let reply = target.violation().await;
             return timed_write_msg(writer, &reply).await;
         };
-        if target.handle.send(body).await.is_err() {
-            return timed_write_msg(writer, &exec_session_lost()).await;
+        match target.send_within_credit(body).await {
+            CreditWait::Ready => break,
+            CreditWait::Early(event) => return relay_write_early(target, event, writer).await,
+            CreditWait::ClientGone => return Ok(()),
         }
-        break;
     }
     target.bound = FILES_WRITE_END_BOUND;
     let reply = match target.next().await {

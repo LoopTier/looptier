@@ -619,6 +619,9 @@ pub struct Daemon {
     /// The provider registry holds it under the files capability. The
     /// session task gives every admitted files stream to it.
     files: Arc<FilesService>,
+    /// The most bytes of `file put` input that one relay of this
+    /// Service held ahead of the credit of its Target.
+    files_put_ahead: std::sync::atomic::AtomicU64,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
     /// The dial gate of each peer.
@@ -1827,6 +1830,7 @@ impl Daemon {
             processes,
             terminal,
             files,
+            files_put_ahead: std::sync::atomic::AtomicU64::new(0),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
             dial_gates: Mutex::new(HashMap::new()),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
@@ -2025,6 +2029,15 @@ impl Daemon {
     /// Return the files capability of this Service.
     pub fn files(&self) -> &Arc<FilesService> {
         &self.files
+    }
+
+    /// Return the most bytes of `file put` input that one relay of this
+    /// Service held ahead of the credit of its Target.
+    ///
+    /// The relay reads the next input only after the Target took every
+    /// sent byte. The value thus stays at most one window.
+    pub fn files_put_ahead(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.files_put_ahead
     }
 
     /// Return the shared process registry.
