@@ -317,7 +317,6 @@ label-attached = Connectés
 label-creator = Créateur
 label-client = Client
 kind-interactive = interactif
-kind-control = control
 
 # -- The process table --
 header-id = ID

@@ -310,7 +310,6 @@ label-attached = 接続数
 label-creator = 作成元
 label-client = クライアント
 kind-interactive = 対話型
-kind-control = control
 
 # -- The process table --
 header-id = ID

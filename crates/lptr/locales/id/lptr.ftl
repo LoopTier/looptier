@@ -309,7 +309,6 @@ label-attached = Terhubung
 label-creator = Pembuat
 label-client = Klien
 kind-interactive = interaktif
-kind-control = control
 
 # -- The process table --
 header-id = ID

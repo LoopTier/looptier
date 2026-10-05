@@ -319,7 +319,6 @@ label-attached = Приєднано
 label-creator = Творець
 label-client = Клієнт
 kind-interactive = інтерактивний
-kind-control = control
 
 # -- The process table --
 header-id = ID

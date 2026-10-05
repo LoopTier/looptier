@@ -317,7 +317,6 @@ label-attached = Đã kết nối
 label-creator = Người tạo
 label-client = Máy khách
 kind-interactive = tương tác
-kind-control = control
 
 # -- The process table --
 header-id = ID

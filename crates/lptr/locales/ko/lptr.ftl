@@ -318,7 +318,6 @@ label-attached = 연결 수
 label-creator = 생성자
 label-client = 클라이언트
 kind-interactive = 대화형
-kind-control = control
 
 # -- The process table --
 header-id = ID

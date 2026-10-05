@@ -309,7 +309,6 @@ label-attached = 已連線
 label-creator = 建立者
 label-client = 用戶端
 kind-interactive = 互動式
-kind-control = control
 
 # -- The process table --
 header-id = ID

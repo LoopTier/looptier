@@ -310,7 +310,6 @@ label-attached = Bağlı
 label-creator = Oluşturan
 label-client = İstemci
 kind-interactive = etkileşimli
-kind-control = control
 
 # -- The process table --
 header-id = KİMLİK

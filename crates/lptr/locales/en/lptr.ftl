@@ -318,7 +318,6 @@ label-attached = Attached
 label-creator = Creator
 label-client = Client
 kind-interactive = interactive
-kind-control = control
 
 # -- The process table --
 header-id = ID
