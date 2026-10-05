@@ -1086,6 +1086,45 @@ mod tests {
         assert_eq!(wire.take(REQUESTOR), None, "no part after the bound");
     }
 
+    /// An image above the request limit goes in parts too. Every part
+    /// has the type `image/png`, and the client gets every byte.
+    ///
+    /// Falsification: give no data for the image target in
+    /// `Owned::data`. The owner then refuses the request, and the
+    /// notification assertion goes RED.
+    #[test]
+    fn a_large_image_goes_in_parts() {
+        let mut wire = FakeWire {
+            max: XWAYLAND_MAX_REQUEST,
+            ..FakeWire::default()
+        };
+        let data: Vec<u8> = (0..20u32 << 20).map(|n| (n % 241) as u8).collect();
+        let image = Owned {
+            payload: Payload {
+                kind: ItemType::Image,
+                data: data.clone(),
+            },
+            origin: "abcdefghijkl".to_string(),
+        };
+        let mut answers = Answers::default();
+        let now = Instant::now();
+        answers.answer(&mut wire, &ATOMS, &request(ATOMS.image), Some(&image), now);
+        assert_eq!(wire.notified, [(request(ATOMS.image), REQUESTOR.1)]);
+        let (kind, _) = wire.take(REQUESTOR).expect("the INCR property");
+        assert_eq!(kind, ATOMS.incr);
+        let mut got = Vec::new();
+        for _ in 0..64 {
+            answers.deleted(&mut wire, REQUESTOR.0, REQUESTOR.1, now);
+            let (kind, part) = wire.take(REQUESTOR).expect("a part");
+            assert_eq!(kind, ATOMS.image, "the type of each part");
+            if part.is_empty() {
+                break;
+            }
+            got.extend_from_slice(&part);
+        }
+        assert!(got == data, "the client got {} bytes", got.len());
+    }
+
     /// A client that asks again on the property of an answer in parts
     /// ends that answer. The small answer goes out, and a later delete
     /// of the property sends no part of the old item.
