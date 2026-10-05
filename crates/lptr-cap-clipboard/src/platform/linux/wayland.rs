@@ -920,6 +920,11 @@ mod tests {
     /// [`crate::platform::PUMP_TICK`], as the actor gives them while a
     /// watch listens. Later passes count no more change.
     ///
+    /// The time runs from the write of the event. The first pass after
+    /// the event must count the change. A busy host can wake the test
+    /// thread late from its sleep. That delay is not a delay of the
+    /// client, so the check takes it out.
+    ///
     /// Falsification: count no change in `State::select`. The count
     /// assertion goes RED.
     #[test]
@@ -961,16 +966,25 @@ mod tests {
         let mut out = message(device, 0, &offer.to_ne_bytes());
         out.extend(message(offer, 0, &string_arg(TEXT_MIME)));
         out.extend(message(device, 1, &offer.to_ne_bytes()));
-        let start = Instant::now();
         events.write_all(&out).expect("the selection event");
+        let written = Instant::now();
         let mut changes = 0;
-        while changes == 0 && start.elapsed() < Duration::from_millis(250) {
+        let mut passes = 0;
+        let mut late = Duration::ZERO;
+        while changes == 0 && written.elapsed() < Duration::from_secs(5) {
+            let asleep = Instant::now();
             std::thread::sleep(crate::platform::PUMP_TICK);
+            late += asleep.elapsed().saturating_sub(crate::platform::PUMP_TICK);
             changes += client.pump().expect("a pass");
+            passes += 1;
         }
-        let took = start.elapsed();
+        let took = written.elapsed().saturating_sub(late);
         assert_eq!(changes, 1, "one change after {took:?}");
-        assert!(took <= Duration::from_millis(250), "{took:?}");
+        assert_eq!(passes, 1, "the first pass after the event counts it");
+        assert!(
+            took <= Duration::from_millis(250),
+            "{took:?} after the event, {late:?} late wake"
+        );
         for _ in 0..3 {
             assert_eq!(client.pump().expect("a pass"), 0, "the change counts once");
         }

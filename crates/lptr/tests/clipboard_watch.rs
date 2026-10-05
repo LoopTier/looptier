@@ -1149,6 +1149,12 @@ const SCRIPT_PERIOD: Duration = Duration::from_secs(10);
 /// A four-hour watch over the test overlay across key updates reports
 /// every change with a rising sequence. No gap and no reconnect occur.
 ///
+/// The watch stream lives on one Session, and the CLI never dials
+/// again. A lost Session thus ends the CLI, and the case fails. The
+/// count of Sessions of the Controller must also stay the same. A
+/// thread reads the error output, so a full pipe never stops the watch.
+/// Each error line must be the header of an item.
+///
 /// The evidence run gives the Controller and the Target through
 /// [`WATCH_DATA_DIR_VAR`] and [`WATCH_POINT_VAR`]. A script on the
 /// Target changes the clipboard every 10 s. Each line must raise the
@@ -1166,7 +1172,26 @@ fn four_hours() {
     command.args(["clipboard", "get", &point, "--watch", "--json"]);
     let mut child = command.spawn().expect("the lptr binary must start");
     let out = child.stdout.take().expect("a piped output");
+    let err = child.stderr.take().expect("a piped error output");
     let mut guard = Guard::new(child);
+    let (err_tx, err_lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(err).lines() {
+            let Ok(line) = line else { break };
+            if err_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let sessions = || {
+        let output = Fixture::command(std::path::Path::new(&data_dir), "C")
+            .args(["status", "--json"])
+            .output()
+            .expect("the status command must run");
+        let status: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("one JSON object");
+        status["sessions"].as_u64().expect("a Session count")
+    };
     let (lines_tx, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(out).lines() {
@@ -1179,6 +1204,7 @@ fn four_hours() {
     let started = Instant::now();
     let mut last = None;
     let mut count = 0u64;
+    let mut sessions_at_start = None;
     while started.elapsed() < FOUR_HOURS {
         let line = lines
             .recv_timeout(SCRIPT_PERIOD * 3)
@@ -1191,6 +1217,15 @@ fn four_hours() {
         last = Some(seq);
         count += 1;
         assert_eq!(guard.try_code(), None, "the watch runs on");
+        for line in std::iter::from_fn(|| err_lines.try_recv().ok()) {
+            assert!(line.starts_with("seq "), "an error line: {line}");
+        }
+        // One check every 60 lines: about ten minutes.
+        if count % 60 == 1 {
+            let now = sessions();
+            let first = *sessions_at_start.get_or_insert(now);
+            assert_eq!(now, first, "the Sessions stay after {count} lines");
+        }
     }
     let expected = FOUR_HOURS.as_secs() / SCRIPT_PERIOD.as_secs();
     assert!(
