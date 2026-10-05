@@ -306,7 +306,7 @@ async fn slow_client() {
         got.len()
     );
     assert!(got.len() <= 4, "the newest replaces the backlog: {got:?}");
-    assert!(got.windows(2).all(|pair| pair[0] < pair[1]), "{got:?}");
+    assert!(got.windows(2).all(|two| two[0] < two[1]), "{got:?}");
     assert!(
         reads_held <= 2,
         "one pending item at most: {reads_held} reads"
