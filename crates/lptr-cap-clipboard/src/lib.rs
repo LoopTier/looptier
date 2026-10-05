@@ -36,6 +36,14 @@ pub const ACTOR_STOP_WAIT: Duration = Duration::from_secs(3);
 /// The pause between two checks of the actor thread at a stop.
 const STOP_POLL: Duration = Duration::from_millis(5);
 
+/// The longest wait for the close of the Controller after the end of a
+/// get.
+///
+/// The close of this end drops the messages that still wait for the
+/// credit of the Controller. The Controller closes the stream when it
+/// read the end. After this time the stream closes anyway.
+pub const CLOSE_WAIT: Duration = Duration::from_secs(30);
+
 /// The stream is gone: the Session ended, or the stream closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the stream is gone")]
@@ -381,6 +389,9 @@ impl ClipboardService {
     }
 
     /// Answer one `clip_get`: the header, the chunks, and the end.
+    ///
+    /// The stream closes after the close of the Controller, so no
+    /// message that waits for credit is lost.
     async fn serve_get<S: ClipStream>(&self, stream: &mut S, want: Want) -> Result<(), StreamGone> {
         let Counted { snapshot, seq } = match self.read().await {
             Ok(counted) => counted,
@@ -413,7 +424,8 @@ impl ClipboardService {
             size: Some(len_u64(data.len())),
             sha256: Sha256::digest(data).to_vec(),
         };
-        send(stream, &end).await
+        send(stream, &end).await?;
+        wait_for_close(stream).await
     }
 
     /// Take one `clip_set`: the chunks, the end, the write, and the answer.
@@ -584,6 +596,18 @@ fn len_u64(len: usize) -> u64 {
 /// The credit of one consumed body.
 fn credit_of(body: &[u8]) -> u32 {
     u32::try_from(body.len()).unwrap_or(u32::MAX)
+}
+
+/// Wait for the close of the Controller after the last message.
+///
+/// The messages that wait for credit then reach the Controller before
+/// the close. A body of the Controller after the end is a protocol
+/// violation. The wait ends after [`CLOSE_WAIT`].
+async fn wait_for_close<S: ClipStream>(stream: &mut S) -> Result<(), StreamGone> {
+    match tokio::time::timeout(CLOSE_WAIT, stream.recv()).await {
+        Ok(Some(_)) => violation(stream).await,
+        Ok(None) | Err(_) => Ok(()),
+    }
 }
 
 /// Encode and send one message.
