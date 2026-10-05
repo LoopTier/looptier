@@ -21,9 +21,12 @@ use lptr_ipc::{
     ERR_HASH_MISMATCH, ERR_NAME_INVALID, ERR_NOT_A_FILE, ERR_SPECIAL_FILE, FILE_ARG_PATH,
     FileEntry, FileLsParams, FileLsResult, FileLsUpdate, FilePutInput, FilePutParams,
     FilePutResult, FilePutUpdate, FileReadParams, FileReadResult, FileReadUpdate, FileStatParams,
-    FileStatResult, FileTreeResult, IpcError, MAX_PUT_INPUT_DATA,
+    FileStatResult, FileTreeResult, FileTreeWritten, IpcError, MAX_PUT_INPUT_DATA,
 };
 use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
+
+use lptr_cap_files::files_msg::FilesMsg;
 
 use lptr::client::{self, ClientError, StreamEnd};
 use lptr::i18n::Catalog;
@@ -600,6 +603,8 @@ pub struct PutArgs {
     pub remote: String,
     /// Whether an existing file on the Point is replaced.
     pub overwrite: bool,
+    /// Whether the local path is a folder tree to copy.
+    pub recursive: bool,
     /// Whether the end prints as JSON.
     pub json: bool,
 }
@@ -725,6 +730,9 @@ fn put_stopped(message: Option<Result<lptr_ipc::ServerMsg, ClientError>>) -> Cli
 /// must match. Ctrl-C drops the connection: the Target then deletes its
 /// temporary file, and the command returns 130.
 pub async fn run_put(cat: &Catalog, data_dir: &Path, args: PutArgs) -> Result<GetEnd, ClientError> {
+    if args.recursive {
+        return run_put_tree(cat, data_dir, args).await;
+    }
     let source = open_source(&args.local)?;
     let params = lptr_ipc::encode_body(&FilePutParams {
         point: args.point,
@@ -735,6 +743,7 @@ pub async fn run_put(cat: &Catalog, data_dir: &Path, args: PutArgs) -> Result<Ge
         mode: source.mode,
         mtime: source.mtime,
         network: args.network,
+        recursive: false,
     })
     .map_err(|error| ClientError::Protocol(error.to_string()))?;
     let (reader, mut writer) = client::open_connection(data_dir).await?;
@@ -803,8 +812,13 @@ async fn send_put_bytes(
     };
     match first {
         Some(Ok(lptr_ipc::ServerMsg::Update { body })) => {
-            let FilePutUpdate::Ready {} = lptr_ipc::decode_body(&body)
+            let update: FilePutUpdate = lptr_ipc::decode_body(&body)
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            if update != (FilePutUpdate::Ready {}) {
+                return Err(ClientError::Protocol(
+                    "a put update out of order".to_string(),
+                ));
+            }
         }
         other => return Err(put_stopped(other)),
     }
@@ -1660,6 +1674,229 @@ async fn run_get_tree(
         .filter(|line| line.status == TREE_WRITTEN)
         .count() as u64;
     print_tree_end(cat, &tree.lines, files, args.json);
+    Ok(if tree.partial {
+        GetEnd::Partial
+    } else {
+        GetEnd::Done
+    })
+}
+
+/// Map one message of the local walk to the input of a tree put.
+///
+/// A chunk gives nothing here: the caller joins the chunks.
+fn walk_input(message: FilesMsg) -> Option<FilePutInput> {
+    match message {
+        FilesMsg::TreeEntry {
+            rel,
+            kind,
+            size,
+            mode,
+            mtime,
+            target,
+        } => Some(FilePutInput::Entry {
+            rel: rel.0,
+            kind: kind.as_word().to_string(),
+            size,
+            mode,
+            mtime,
+            target: target.map(|target| target.0),
+        }),
+        FilesMsg::FileEnd { rel, sha256 } => Some(FilePutInput::EntryEnd { rel: rel.0, sha256 }),
+        _ => None,
+    }
+}
+
+/// Walk the local tree and pass the inputs of a tree put on.
+///
+/// Consecutive chunks join up to [`MAX_PUT_INPUT_DATA`], so one input
+/// fills one credit window. The answer is the local skipped entries.
+fn walk_put_inputs(
+    root: &Path,
+    inputs: &tokio::sync::mpsc::Sender<FilePutInput>,
+) -> Result<Vec<TreeLine>, ClientError> {
+    let (items_tx, mut items_rx) = tokio::sync::mpsc::channel(4);
+    let walk_root = root.to_path_buf();
+    let walker = std::thread::spawn(move || lptr_cap_files::walk_tree(&walk_root, &items_tx));
+    let mut data: Vec<u8> = Vec::new();
+    let mut skipped = Vec::new();
+    let flush = |data: &mut Vec<u8>| -> bool {
+        data.is_empty()
+            || inputs
+                .blocking_send(FilePutInput::Chunk {
+                    data: std::mem::take(data),
+                })
+                .is_ok()
+    };
+    while let Some(message) = items_rx.blocking_recv() {
+        match message {
+            FilesMsg::Chunk { data: chunk } => {
+                if data.len() + chunk.len() > MAX_PUT_INPUT_DATA && !flush(&mut data) {
+                    break;
+                }
+                data.extend_from_slice(&chunk);
+            }
+            FilesMsg::TreeEnd { skipped: list, .. } => {
+                skipped = list
+                    .into_iter()
+                    .map(|entry| TreeLine {
+                        rel: entry.rel.0,
+                        status: TREE_SKIPPED,
+                        reason: Some(entry.reason),
+                    })
+                    .collect();
+            }
+            other => {
+                if !flush(&mut data) {
+                    break;
+                }
+                if let Some(input) = walk_input(other)
+                    && inputs.blocking_send(input).is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    drop(items_rx);
+    match walker.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(local_error(error.code, &error.path)),
+        Err(_) => return Err(local_error(lptr_ipc::ERR_IO_ERROR, root)),
+    }
+    let _ = inputs.blocking_send(FilePutInput::Done {});
+    Ok(skipped)
+}
+
+/// Run `file put --recursive`: copy one local folder tree to a Point.
+///
+/// The Target applies the copy-by-name rule with the base name of the
+/// local folder. Each file goes to a temporary file of its own and
+/// takes its name after its hash matches. The Target answers each
+/// entry. A conflict or a rejected name gives exit 1. A local special
+/// file is skipped and listed.
+async fn run_put_tree(
+    cat: &Catalog,
+    data_dir: &Path,
+    args: PutArgs,
+) -> Result<GetEnd, ClientError> {
+    let local = PathBuf::from(&args.local);
+    let meta = std::fs::metadata(&local).map_err(|error| local_io_error(&error, &local))?;
+    if !meta.is_dir() {
+        return Err(local_error(lptr_ipc::ERR_NOT_A_FOLDER, &local));
+    }
+    let name = tree_destination(&args.local, None)?;
+    let params = lptr_ipc::encode_body(&FilePutParams {
+        point: args.point,
+        path: args.remote,
+        name: name.to_string_lossy().into_owned(),
+        overwrite: args.overwrite,
+        size: None,
+        mode: meta.permissions().mode() & RECEIVED_MODE_BITS,
+        mtime: String::new(),
+        network: args.network,
+        recursive: true,
+    })
+    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+    let (reader, mut writer) = client::open_connection(data_dir).await?;
+    client::send_request(&mut writer, CMD_FILE_PUT, &params).await?;
+    let mut messages = client::spawn_server_reader(reader);
+    let (interrupt, mut stop) = on_interrupt();
+    let secs =
+        client::first_reply_deadline(CMD_FILE_PUT).unwrap_or(client::FILES_FIRST_READ_TIMEOUT_SECS);
+    let first = tokio::select! {
+        Ok(()) = &mut stop => {
+            interrupt.abort();
+            return Ok(GetEnd::Interrupted);
+        }
+        first = tokio::time::timeout(Duration::from_secs(secs), messages.recv()) => first
+            .map_err(|_| ClientError::NoReply(secs))?,
+    };
+    match first {
+        Some(Ok(lptr_ipc::ServerMsg::Update { body })) => {
+            let update: FilePutUpdate = lptr_ipc::decode_body(&body)
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            if update != (FilePutUpdate::Ready {}) {
+                return Err(ClientError::Protocol(
+                    "a put update out of order".to_string(),
+                ));
+            }
+        }
+        other => return Err(put_stopped(other)),
+    }
+    // One task sends the inputs. This task reads the answers at the
+    // same time, so neither end waits for the other.
+    let (inputs_tx, mut inputs_rx) = tokio::sync::mpsc::channel(1);
+    let walker = tokio::task::spawn_blocking(move || walk_put_inputs(&local, &inputs_tx));
+    let sender = tokio::spawn(async move {
+        while let Some(input) = inputs_rx.recv().await {
+            let body = lptr_ipc::encode_body(&input)
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            client::send_input(&mut writer, body).await?;
+        }
+        Ok::<_, ClientError>(writer)
+    });
+    let mut lines = Vec::new();
+    let ended = loop {
+        let message = tokio::select! {
+            Ok(()) = &mut stop => break None,
+            message = messages.recv() => message,
+        };
+        match message {
+            Some(Ok(lptr_ipc::ServerMsg::Update { body })) => {
+                let update: FilePutUpdate = lptr_ipc::decode_body(&body)
+                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+                if let FilePutUpdate::EntryResult {
+                    rel,
+                    status,
+                    reason,
+                } = update
+                {
+                    let status = match status.as_str() {
+                        TREE_WRITTEN => TREE_WRITTEN,
+                        TREE_REJECTED => TREE_REJECTED,
+                        _ => TREE_SKIPPED,
+                    };
+                    lines.push(TreeLine {
+                        rel,
+                        status,
+                        reason,
+                    });
+                }
+            }
+            other => break Some(other),
+        }
+    };
+    interrupt.abort();
+    sender.abort();
+    let Some(final_message) = ended else {
+        return Ok(GetEnd::Interrupted);
+    };
+    let body = match final_message {
+        Some(Ok(lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        })) => body,
+        other => return Err(put_stopped(other)),
+    };
+    let result: FileTreeWritten =
+        lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    let local_skipped = walker
+        .await
+        .map_err(|_| ClientError::Protocol("the local walk failed".to_string()))??;
+    let mut tree = TreeGet {
+        root: PathBuf::new(),
+        overwrite: false,
+        file: None,
+        dropping: false,
+        folders: Vec::new(),
+        lines: Vec::new(),
+        partial: false,
+    };
+    for line in lines.iter().chain(local_skipped.iter()) {
+        tree.list(&line.rel, line.status, line.reason.as_deref());
+    }
+    print_tree_end(cat, &tree.lines, result.files, args.json);
     Ok(if tree.partial {
         GetEnd::Partial
     } else {

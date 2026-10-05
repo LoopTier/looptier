@@ -1461,17 +1461,21 @@ fn main() {
                     local,
                     remote: path,
                     overwrite,
+                    recursive,
                     json,
                 };
-                let mut interrupted = false;
+                let mut ended = commands::files::GetEnd::Done;
                 let result = run_async(async {
-                    let end = commands::files::run_put(&cat, &data_dir, args).await?;
-                    interrupted = end == commands::files::GetEnd::Interrupted;
+                    ended = commands::files::run_put(&cat, &data_dir, args).await?;
                     Ok(())
                 });
-                if interrupted {
+                match ended {
                     // Ctrl-C: the Target deletes its temporary file.
-                    process::exit(130);
+                    commands::files::GetEnd::Interrupted => process::exit(130),
+                    // The skipped list is printed. The code is the code
+                    // of an error.
+                    commands::files::GetEnd::Partial => process::exit(lptr_ipc::EXIT_CODE_ERROR),
+                    commands::files::GetEnd::Done => {}
                 }
                 with_point_note(&cat, &point, result)
             }
