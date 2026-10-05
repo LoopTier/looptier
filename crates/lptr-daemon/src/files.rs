@@ -97,12 +97,14 @@ impl FilesStream for FilesStreamHandle {
 
     async fn recv(&mut self) -> Option<Vec<u8>> {
         loop {
-            if let Some(body) = self.inbound.pop_front() {
+            if let Some(body) = self.inbound.front() {
                 let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
-                // A closed stream takes no credit. The next read then
-                // finds the close.
+                // The grant comes before the take, so a cancelled call
+                // keeps the body and grants once on the next call. A
+                // closed stream takes no credit. The next read then finds
+                // the close.
                 let _ = self.handle.grant_credit(taken).await;
-                return Some(body);
+                return self.inbound.pop_front();
             }
             if self.next_event().await.is_err() {
                 return None;
