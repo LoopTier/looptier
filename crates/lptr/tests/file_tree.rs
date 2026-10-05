@@ -887,32 +887,33 @@ fn mode_of(path: &Path) -> u32 {
 }
 
 /// An empty tree arrives as its root folder, by a get and by a put. The
-/// root takes the mode of the source root.
+/// root takes the mode of the source root, also a mode without the
+/// write bit of the owner.
 ///
-/// Falsification: drop the root entry from `walk_tree`. The get then
-/// makes no folder, and the test goes RED.
+/// Falsification: leave the root out of `TreeWriter::finish`. The root
+/// then keeps the write bit of its creation, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn empty_tree_and_root_mode() {
     let tree = Tree::start().await;
     let empty = tree.home().join("empty");
     std::fs::create_dir(&empty).expect("mkdir");
-    std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o500)).expect("chmod");
     let output = tree.file(&["get", &tree.remote("empty"), "-r"]).await;
     assert_eq!(output.code, 0, "{}", output.stderr);
     let local = tree.local().join("empty");
     assert!(local.is_dir(), "the empty root arrives");
-    assert_eq!(mode_of(&local), 0o700, "the root keeps its mode");
+    assert_eq!(mode_of(&local), 0o500, "the root keeps its mode");
 
     let source = tree.local().join("bare");
     std::fs::create_dir(&source).expect("mkdir");
-    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o710)).expect("chmod");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o510)).expect("chmod");
     let output = tree
         .file(&["put", "bare", &tree.remote("bare"), "-r"])
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
     let remote = tree.home().join("bare");
     assert!(remote.is_dir(), "the empty root arrives");
-    assert_eq!(mode_of(&remote), 0o710, "the root keeps its mode");
+    assert_eq!(mode_of(&remote), 0o510, "the root keeps its mode");
 }
 
 /// More skipped entries than one frame body holds are each listed, by a
