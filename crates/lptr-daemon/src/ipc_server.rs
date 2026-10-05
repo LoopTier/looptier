@@ -1221,8 +1221,8 @@ fn tree_input(input: FilePutInput) -> Option<FilesClient> {
 ///
 /// The task owns the read half of the connection. It reads one message
 /// for each permit of `reads`, and it passes the message through a
-/// bounded queue. A write gives one permit per input, so a client that
-/// writes faster than the Target reads waits on its socket. A stop, a
+/// bounded queue. A write gives one permit per input. A client that
+/// writes faster than the Target reads thus waits on its socket. A stop, a
 /// request, a message that does not decode, and the end of the
 /// connection end the client.
 async fn read_files_client(
@@ -1478,8 +1478,8 @@ impl FilesTarget<'_> {
 
     /// Wait until the credit of the Target covers `needed` bytes.
     ///
-    /// The wait ends early at a message of the Target, at the end of the
-    /// stream, and at the close of the client.
+    /// A message of the Target, the end of the stream, and the close of
+    /// the client end the wait early.
     async fn wait_credit(&mut self, needed: u32) -> CreditWait {
         while self.credit < needed {
             tokio::select! {
@@ -1786,9 +1786,8 @@ async fn relay_tree_read(
 
 /// Relay a write of one folder tree from the client to the Target.
 ///
-/// The client gets the ready update at once. The relay then reads one
-/// input of the client only after the Target took every sent byte, as
-/// for one file. Each input becomes its messages of the files stream,
+/// The client gets the ready update at once. As for one file, the relay
+/// reads the next input only after the Target took every sent byte. Each input becomes its messages of the files stream,
 /// sent inside the credit. Each `entry_result` of the Target becomes
 /// one update as it comes. `tree_written` becomes the final with the
 /// counts. An error of the Target becomes the final error, at any

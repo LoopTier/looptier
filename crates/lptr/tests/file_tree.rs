@@ -158,8 +158,9 @@ fn write_file(path: &Path, bytes: &[u8], mode: u32) {
 
 /// Build the fixture tree of the round trip under `folder`.
 ///
-/// The tree holds a nested folder, a link to a file, a link outside the
-/// tree, a dangling link, an executable script, and set times.
+/// The tree holds a nested folder and an executable script with set
+/// times. It also holds a link to a file, a link outside the tree, and a
+/// dangling link.
 fn build_tree(folder: &Path) {
     std::fs::create_dir_all(folder.join("sub/deep")).expect("mkdir");
     write_file(&folder.join("a.txt"), b"alpha\n", 0o644);
@@ -173,10 +174,9 @@ fn build_tree(folder: &Path) {
         .expect("chmod");
 }
 
-/// A tree with a nested folder, three kinds of links, an executable
-/// script, and set times goes to the Target with `file put -r` and back
-/// with `file get -r`. Each copy compares equal: the same names, the
-/// same link texts, the same modes, the same times, and the same bytes.
+/// The fixture tree goes to the Target with `file put -r`. It comes back
+/// with `file get -r`. Each copy compares equal by name, link text,
+/// mode, time, and bytes.
 ///
 /// Falsification: follow a link in `walk_tree`. The link then arrives
 /// as a file, and the test goes RED.
@@ -238,8 +238,8 @@ async fn round_trip() {
     }
 }
 
-/// The copy-by-name rule: an existing folder takes the tree under its
-/// name, a new name becomes the copy, and a trailing slash changes
+/// The copy-by-name rule holds. An existing folder takes the tree under
+/// its name. A new name becomes the copy, and a trailing slash changes
 /// nothing. A folder without `-r` exits 1 with `not_a_file`.
 ///
 /// Falsification: always join the remote name in `tree_destination`.
@@ -727,8 +727,8 @@ async fn usage_errors() {
     assert!(output.stdout.is_empty());
 }
 
-/// A sparse file of 1 GiB with 1 MiB of data arrives as 1 GiB of data
-/// with a matching hash.
+/// A sparse file of 1 GiB with 1 MiB of data arrives whole. The size and
+/// the hash match.
 ///
 /// The case of a file above 4 GiB runs in the evidence run only.
 ///

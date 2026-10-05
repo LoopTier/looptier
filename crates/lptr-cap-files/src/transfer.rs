@@ -668,7 +668,7 @@ const SKIPPED_LIST_BYTES: usize = crate::files_msg::MAX_BODY_BYTES - 1_024;
 ///
 /// A blocking task walks the tree and gives each message to the stream
 /// task through one bounded queue. The stream task sends a message only
-/// while the stream has credit, so the walk stops while the peer reads
+/// while the stream has credit. The walk thus stops while the peer reads
 /// slowly. The peer can close the stream at any time. The task then
 /// stops the walk and answers [`ReadEnd::Cancelled`].
 pub(crate) async fn answer_tree_read<S: FilesStream>(
@@ -1208,7 +1208,7 @@ fn finish_folders(folders: &[(PathBuf, u32, String)]) {
 
 /// Answer one tree write request on a stream.
 ///
-/// The stream task checks the root, then passes each message of the
+/// The stream task checks the root. It then passes each message of the
 /// peer through one bounded queue to a blocking writer. The answers of
 /// the writer go back on the stream as they come. The close of the
 /// stream ends every wait, and the temporary file of the current file

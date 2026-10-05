@@ -184,8 +184,8 @@ impl FilesService {
     }
 
     /// Let every later tree read send five files with unsafe names at
-    /// its end: `../x`, `/etc/x`, `a/../../x`, a name with NUL, and a
-    /// name of 300 bytes.
+    /// its end. The names are `../x`, `/etc/x`, and `a/../../x`, a name
+    /// with NUL, and a name of 300 bytes.
     #[cfg(feature = "test-hooks")]
     pub fn send_unsafe_tree_names(&self) {
         self.read_hooks

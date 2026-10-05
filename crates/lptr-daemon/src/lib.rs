@@ -619,8 +619,8 @@ pub struct Daemon {
     /// The provider registry holds it under the files capability. The
     /// session task gives every admitted files stream to it.
     files: Arc<FilesService>,
-    /// The most bytes of `file put` input that one relay of this
-    /// Service held ahead of the credit of its Target.
+    /// The most `file put` input bytes that one relay held ahead of the
+    /// Target credit.
     files_put_ahead: std::sync::atomic::AtomicU64,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
@@ -2031,8 +2031,8 @@ impl Daemon {
         &self.files
     }
 
-    /// Return the most bytes of `file put` input that one relay of this
-    /// Service held ahead of the credit of its Target.
+    /// Return the most `file put` input bytes that one relay held ahead
+    /// of the Target credit.
     ///
     /// The relay reads the next input only after the Target took every
     /// sent byte. The value thus stays at most one window.
