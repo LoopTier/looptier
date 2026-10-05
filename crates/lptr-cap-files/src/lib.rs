@@ -82,6 +82,18 @@ pub trait FilesStream: Send + 'static {
     }
 }
 
+/// Walk one local folder tree, as the Target walks a tree read.
+///
+/// The messages are the entries, the chunks, the file ends, and one
+/// `tree_end` with the skipped entries. A put of a tree sends the same
+/// order. A closed queue stops the walk.
+pub fn walk_tree(
+    root: &std::path::Path,
+    items: &tokio::sync::mpsc::Sender<FilesMsg>,
+) -> Result<(), FileError> {
+    transfer::walk_tree(root, items, false)
+}
+
 /// The files capability of one Service.
 ///
 /// The provider registry of the Service holds it under the files
@@ -314,6 +326,22 @@ impl FilesService {
                     == transfer::ReadEnd::Cancelled
                 {
                     self.reads_cancelled.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            FilesMsg::TreeWrite {
+                path,
+                name,
+                overwrite,
+            } => {
+                let request = transfer::TreeWriteRequest {
+                    path: fs::resolve(&home, &path),
+                    name: name.0,
+                    overwrite,
+                };
+                if transfer::answer_tree_write(&mut stream, request).await
+                    == transfer::WriteEnd::Cancelled
+                {
+                    self.writes_cancelled.fetch_add(1, Ordering::Relaxed);
                 }
             }
             FilesMsg::Write {

@@ -361,6 +361,41 @@ pub enum FilesMsg {
         /// The entries that the Target skipped.
         skipped: Vec<Skipped>,
     },
+    /// The request to write a folder tree.
+    ///
+    /// The Controller then sends the entries, the chunks, the file ends,
+    /// and [`FilesMsg::TreeDone`]. The Target answers each entry.
+    TreeWrite {
+        /// The path of the destination, as the person wrote it.
+        path: String,
+        /// The base name of the source folder. An existing folder at
+        /// `path` takes the tree under this name.
+        #[serde(default)]
+        name: WireBytes,
+        /// Whether an existing file or link is replaced.
+        overwrite: bool,
+    },
+    /// The end of the entries of a tree write.
+    TreeDone {},
+    /// The answer of the Target to one entry of a tree write.
+    EntryResult {
+        /// The path of the entry, relative to the root.
+        rel: WireBytes,
+        /// `written`, `skipped`, or `rejected`.
+        status: String,
+        /// The error code of a skipped or rejected entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The last answer to a tree write.
+    TreeWritten {
+        /// The number of written files.
+        files: u64,
+        /// The number of skipped entries.
+        skipped: u64,
+        /// The number of rejected entries.
+        rejected: u64,
+    },
     /// The error that ends an exchange.
     Error {
         /// The error code.
@@ -384,6 +419,7 @@ impl FilesMsg {
                 | FilesMsg::Read { .. }
                 | FilesMsg::Write { .. }
                 | FilesMsg::TreeRead { .. }
+                | FilesMsg::TreeWrite { .. }
         )
     }
 
@@ -407,6 +443,10 @@ impl FilesMsg {
             FilesMsg::TreeEntry { .. } => "entry",
             FilesMsg::FileEnd { .. } => "file_end",
             FilesMsg::TreeEnd { .. } => "tree_end",
+            FilesMsg::TreeWrite { .. } => "tree_write",
+            FilesMsg::TreeDone {} => "tree_done",
+            FilesMsg::EntryResult { .. } => "entry_result",
+            FilesMsg::TreeWritten { .. } => "tree_written",
             FilesMsg::Error { .. } => "error",
         }
     }
@@ -431,6 +471,23 @@ impl FilesMsg {
             FilesMsg::FileEnd { rel, sha256 } => {
                 bound("rel", rel.len(), MAX_PATH_BYTES)?;
                 hash_len(sha256)
+            }
+            FilesMsg::TreeWrite { path, name, .. } => {
+                bound("path", path.len(), MAX_PATH_BYTES)?;
+                bound("name", name.len(), MAX_NAME_BYTES)
+            }
+            FilesMsg::TreeDone {} | FilesMsg::TreeWritten { .. } => Ok(()),
+            FilesMsg::EntryResult {
+                rel,
+                status,
+                reason,
+            } => {
+                bound("rel", rel.len(), MAX_PATH_BYTES)?;
+                bound("status", status.len(), MAX_LABEL_BYTES)?;
+                if let Some(reason) = reason {
+                    bound("reason", reason.len(), MAX_LABEL_BYTES)?;
+                }
+                Ok(())
             }
             FilesMsg::TreeEnd { skipped, .. } => skipped.iter().try_for_each(|skipped| {
                 bound("rel", skipped.rel.len(), MAX_PATH_BYTES)?;
