@@ -193,6 +193,10 @@ impl Platform for Arc<MemoryPlatform> {
         }
     }
 
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     fn needs_pump(&self) -> bool {
         self.owned()
     }

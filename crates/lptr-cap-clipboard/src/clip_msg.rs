@@ -140,6 +140,14 @@ pub enum ClipMsg {
         /// The type that the Controller wants.
         want: Want,
     },
+    /// The Controller asks for the current item and one item for every
+    /// later change, until it closes the stream.
+    #[serde(rename = "clip_watch")]
+    ClipWatch {
+        /// The data of a concealed or transient item follows its header
+        /// too.
+        include_concealed: bool,
+    },
     /// The Controller writes an item. The chunks and `clip_end` follow.
     #[serde(rename = "clip_set")]
     ClipSet {
@@ -204,7 +212,10 @@ pub enum ClipMsg {
 impl ClipMsg {
     /// Return true for a message that may open the stream.
     pub fn is_request(&self) -> bool {
-        matches!(self, ClipMsg::ClipGet { .. } | ClipMsg::ClipSet { .. })
+        matches!(
+            self,
+            ClipMsg::ClipGet { .. } | ClipMsg::ClipSet { .. } | ClipMsg::ClipWatch { .. }
+        )
     }
 
     /// Check every field bound of the message.
@@ -238,7 +249,10 @@ impl ClipMsg {
                 }
                 Ok(())
             }
-            ClipMsg::ClipGet { .. } | ClipMsg::ClipSet { .. } | ClipMsg::ClipDone { .. } => Ok(()),
+            ClipMsg::ClipGet { .. }
+            | ClipMsg::ClipSet { .. }
+            | ClipMsg::ClipWatch { .. }
+            | ClipMsg::ClipDone { .. } => Ok(()),
         }
     }
 }
@@ -364,6 +378,9 @@ mod tests {
     fn every_message() -> Vec<ClipMsg> {
         vec![
             ClipMsg::ClipGet { want: Want::Any },
+            ClipMsg::ClipWatch {
+                include_concealed: true,
+            },
             ClipMsg::ClipSet {
                 kind: ItemType::Text,
                 size: 5,
@@ -548,13 +565,13 @@ mod tests {
         assert!(matches!(decode(&unknown), Err(ClipMsgError::Decode { .. })));
     }
 
-    /// Only the two requests may open a stream.
+    /// Only the three requests may open a stream.
     #[test]
     fn only_requests_open_a_stream() {
         let requests: Vec<bool> = every_message().iter().map(ClipMsg::is_request).collect();
         assert_eq!(
             requests,
-            [true, true, false, false, false, false, false, false]
+            [true, true, true, false, false, false, false, false, false]
         );
     }
 }

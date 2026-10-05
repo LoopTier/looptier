@@ -176,6 +176,15 @@ pub trait Platform: Send {
     /// also notes a selection change and the loss of the selection.
     fn pump(&mut self) {}
 
+    /// The selection generation now.
+    ///
+    /// The value rises at each selection change that the platform
+    /// observed, in an event pass or in a call. The actor reads it after
+    /// each pass and tells every watch of a change.
+    fn generation(&self) -> u64 {
+        0
+    }
+
     /// Return true while the platform needs event passes.
     ///
     /// The actor then wakes at least every [`PUMP_TICK`]. Else it
@@ -349,6 +358,49 @@ fn busy_retries() {
     let written = runtime.block_on(service.write(item, "abcdefghijkl"));
     assert_eq!(written, Err("clipboard_busy"));
     assert_eq!(fake.write_calls(), 6);
+}
+
+/// The actor tells a listening watch of each change of the platform
+/// within 250 ms, with no request between. The fake platform stands for
+/// the change event of each path. The Linux paths raise the generation
+/// at the data-control `selection` event and at the XFixes event. Their
+/// own tests check that.
+///
+/// Falsification: give a watch no event pass in `run_actor`. The actor
+/// then sleeps until the next request, and the case goes RED.
+#[cfg(test)]
+#[test]
+fn listeners() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let fake = Arc::new(fake::MemoryPlatform::new());
+    let service = crate::ClipboardService::new(Box::new(Arc::clone(&fake)), Arc::new(|_| None))
+        .expect("a service");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    let mut changes = service.changes.subscribe();
+    // A first request wakes the actor, which then sees the watch.
+    let _ = runtime.block_on(service.read());
+    for n in 0..3u8 {
+        changes.borrow_and_update();
+        let start = Instant::now();
+        fake.put(Snapshot {
+            text: Some(vec![b'a' + n]),
+            ..Snapshot::default()
+        });
+        let changed = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(250), changes.changed()).await
+        });
+        assert!(
+            matches!(changed, Ok(Ok(()))),
+            "change {n} after {:?}",
+            start.elapsed()
+        );
+        assert_eq!(*changes.borrow(), fake.generation());
+    }
 }
 
 #[cfg(test)]

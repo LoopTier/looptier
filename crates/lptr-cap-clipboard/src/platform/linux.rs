@@ -414,6 +414,10 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn needs_pump(&self) -> bool {
         self.backend.is_some()
     }

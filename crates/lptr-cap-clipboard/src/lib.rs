@@ -20,7 +20,10 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+
+/// The selection generations that the actor publishes to every watch.
+type Changes = Arc<watch::Sender<u64>>;
 
 /// The largest buffer that a `clip_set` reserves before its data
 /// arrives, in bytes. The declared size of the peer sets no larger
@@ -198,14 +201,20 @@ impl SeqState {
 /// two requests it gives the platform event passes, so an owned
 /// selection serves later paste requests. At the stop it gives up the
 /// selection, and the Service joins the thread.
+///
+/// While a watch listens, the actor gives the platform an event pass at
+/// least every [`platform::PUMP_TICK`]. After each pass it publishes the
+/// selection generation, so each watch learns of each change.
 fn run_actor(
     mut platform: Box<dyn Platform>,
     commands: mpsc::Receiver<Command>,
     seq: Arc<AtomicU64>,
+    changes: Changes,
 ) {
     let mut state = SeqState::default();
     loop {
-        let command = if platform.needs_pump() {
+        let watched = changes.receiver_count() > 0;
+        let command = if platform.needs_pump() || watched {
             match commands.recv_timeout(platform::PUMP_TICK) {
                 Ok(command) => Some(command),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -248,6 +257,12 @@ fn run_actor(
             Some(Command::Stop) => break,
             None => {}
         }
+        let generation = platform.generation();
+        changes.send_if_modified(|seen| {
+            let changed = *seen != generation;
+            *seen = generation;
+            changed
+        });
     }
     platform.stop();
 }
@@ -276,11 +291,15 @@ impl std::fmt::Debug for Command {
 
 impl PlatformActor {
     /// Start the actor with one platform.
-    fn start(platform: Box<dyn Platform>, seq: Arc<AtomicU64>) -> std::io::Result<Self> {
+    fn start(
+        platform: Box<dyn Platform>,
+        seq: Arc<AtomicU64>,
+        changes: Changes,
+    ) -> std::io::Result<Self> {
         let (commands, queue) = mpsc::channel::<Command>();
         let thread = std::thread::Builder::new()
             .name("lptr-clipboard".to_string())
-            .spawn(move || run_actor(platform, queue, seq))?;
+            .spawn(move || run_actor(platform, queue, seq, changes))?;
         Ok(Self {
             commands: Mutex::new(commands),
             thread: Mutex::new(Some(thread)),
@@ -345,6 +364,8 @@ pub struct ClipboardService {
     actor: PlatformActor,
     /// The newest sequence of the actor.
     seq: Arc<AtomicU64>,
+    /// The selection generations of the actor, for the watches.
+    changes: Changes,
     /// The lookup of a full Device ID in the trusted Point records.
     resolver: Resolver,
     /// The fault of the answers (test hook).
@@ -368,9 +389,11 @@ impl ClipboardService {
     /// mark.
     pub fn new(platform: Box<dyn Platform>, resolver: Resolver) -> std::io::Result<Self> {
         let seq = Arc::new(AtomicU64::new(0));
+        let changes = Arc::new(watch::Sender::new(0));
         Ok(Self {
-            actor: PlatformActor::start(platform, Arc::clone(&seq))?,
+            actor: PlatformActor::start(platform, Arc::clone(&seq), Arc::clone(&changes))?,
             seq,
+            changes,
             resolver,
             #[cfg(any(test, feature = "test-util"))]
             fault: Mutex::new(AnswerFault::None),
@@ -460,6 +483,9 @@ impl ClipboardService {
         let served = match request {
             ClipMsg::ClipGet { want } => self.serve_get(&mut stream, want).await,
             ClipMsg::ClipSet { kind, size } => self.serve_set(&mut stream, &peer, kind, size).await,
+            ClipMsg::ClipWatch { include_concealed } => {
+                self.serve_watch(&mut stream, include_concealed).await
+            }
             _ => Ok(()),
         };
         if served.is_ok() {
@@ -482,6 +508,46 @@ impl ClipboardService {
         };
         self.send_item(stream, &snapshot, seq, Some(kind)).await?;
         wait_for_close(stream).await
+    }
+
+    /// Serve one `clip_watch`: the current item first, then one item for
+    /// each change, until the Controller closes the stream.
+    ///
+    /// The task reads the clipboard again only after the last item left
+    /// in full. The newest item thus replaces every change in between,
+    /// and the stream holds one pending item at most. The chunks of two
+    /// items never mix. A concealed or transient item sends its header
+    /// alone unless `include_concealed` is set. An empty item and a bad
+    /// representation send nothing. Any other read error ends the watch
+    /// with its code.
+    async fn serve_watch<S: ClipStream>(
+        &self,
+        stream: &mut S,
+        include_concealed: bool,
+    ) -> Result<(), StreamGone> {
+        let mut changes = self.changes.subscribe();
+        let mut last = None;
+        loop {
+            changes.borrow_and_update();
+            match self.read().await {
+                Ok(Counted { snapshot, seq }) if last != Some(seq) && !snapshot.is_empty() => {
+                    last = Some(seq);
+                    let hidden = (snapshot.concealed || snapshot.transient) && !include_concealed;
+                    let kind = if hidden {
+                        None
+                    } else {
+                        choose(&snapshot, Want::Any).ok()
+                    };
+                    self.send_item(stream, &snapshot, seq, kind).await?;
+                }
+                Ok(_) => {}
+                Err(code) if watch_skips(code) => {}
+                Err(code) => return send_error(stream, code).await,
+            }
+            if !next_change(stream, &mut changes).await? {
+                return Ok(());
+            }
+        }
     }
 
     /// Send one item: the header, then the chunks and the end of one
@@ -708,6 +774,48 @@ async fn wait_for_close<S: ClipStream>(stream: &mut S) -> Result<(), StreamGone>
             Ok(Inbound::Credit) => {}
             Ok(Inbound::Body(_)) => return violation(stream).await,
             Ok(Inbound::Closed) | Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// Return true for a read error that a watch passes over.
+///
+/// An empty item and an item of a bad representation show nothing. The
+/// watch then waits for the next change.
+fn watch_skips(code: &str) -> bool {
+    [
+        lptr_ipc::ERR_CLIPBOARD_EMPTY,
+        lptr_ipc::ERR_NOT_TEXT,
+        lptr_ipc::ERR_NOT_PNG,
+    ]
+    .contains(&code)
+}
+
+/// Wait for the next change of the clipboard or the close of the
+/// Controller.
+///
+/// The answer is true at a change and false at the close. A body of the
+/// Controller is a protocol violation. The stream task also ends when the
+/// actor is gone.
+async fn next_change<S: ClipStream>(
+    stream: &mut S,
+    changes: &mut watch::Receiver<u64>,
+) -> Result<bool, StreamGone> {
+    loop {
+        // Both waits can stop at any point: a change stays marked, and
+        // a stream event stays in its queue.
+        tokio::select! {
+            changed = changes.changed() => {
+                return match changed {
+                    Ok(()) => Ok(true),
+                    Err(_) => send_error(stream, lptr_ipc::ERR_CLIPBOARD_BUSY).await.map(|()| false),
+                };
+            }
+            event = stream.next_event() => match event {
+                Inbound::Credit => {}
+                Inbound::Body(_) => return violation(stream).await.map(|()| false),
+                Inbound::Closed => return Ok(false),
+            },
         }
     }
 }
