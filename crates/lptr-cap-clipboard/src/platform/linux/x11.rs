@@ -234,6 +234,14 @@ impl Answers {
         } else {
             request.property
         };
+        // A new request on the property of an answer in parts ends that
+        // answer. A later delete then sends no part of the old item.
+        let before = self.parts.len();
+        self.parts
+            .retain(|incr| (incr.window, incr.property) != (request.requestor, property));
+        if self.parts.len() != before {
+            self.unwatch(wire, request.requestor);
+        }
         let served = match owned {
             Some(item) if request.selection == atoms.clipboard => {
                 if request.target == atoms.targets {
@@ -270,8 +278,6 @@ impl Answers {
 
     /// Announce an answer in parts: the `INCR` property holds its size.
     fn start(&mut self, wire: &mut impl OwnerWire, atoms: &Atoms, incr: Incr) -> bool {
-        self.parts
-            .retain(|other| (other.window, other.property) != (incr.window, incr.property));
         wire.watch(incr.window, true);
         let size = u32::try_from(incr.data.len()).unwrap_or(u32::MAX);
         if wire
@@ -1078,6 +1084,34 @@ mod tests {
         assert!(!wire.watched.contains(&REQUESTOR.0), "the late answer ends");
         answers.deleted(&mut wire, REQUESTOR.0, REQUESTOR.1, now + ANSWER_WAIT);
         assert_eq!(wire.take(REQUESTOR), None, "no part after the bound");
+    }
+
+    /// A client that asks again on the property of an answer in parts
+    /// ends that answer. The small answer goes out, and a later delete
+    /// of the property sends no part of the old item.
+    ///
+    /// Falsification: keep the older answer in `Answers::answer`. The
+    /// delete then writes a part of the old item, and the test goes RED.
+    #[test]
+    fn a_new_request_ends_the_older_answer() {
+        let mut wire = FakeWire {
+            max: XWAYLAND_MAX_REQUEST,
+            ..FakeWire::default()
+        };
+        let large = owned(vec![7u8; 20 << 20]);
+        let mut answers = Answers::default();
+        let now = Instant::now();
+        answers.answer(&mut wire, &ATOMS, &request(ATOMS.text), Some(&large), now);
+        let (kind, _) = wire.take(REQUESTOR).expect("the INCR property");
+        assert_eq!(kind, ATOMS.incr);
+        answers.answer(&mut wire, &ATOMS, &request(ATOMS.origin), Some(&large), now);
+        assert_eq!(
+            wire.take(REQUESTOR),
+            Some((ATOMS.origin, b"abcdefghijkl".to_vec()))
+        );
+        answers.deleted(&mut wire, REQUESTOR.0, REQUESTOR.1, now);
+        assert_eq!(wire.take(REQUESTOR), None, "a part of the old item");
+        assert!(!wire.watched.contains(&REQUESTOR.0), "the watch ends");
     }
 
     /// The owner lists its targets and serves the origin mark. A text
