@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::services::{Fixture, Guard, Output, wait_for_output};
+use common::services::{Fixture, Guard, Output, wait_for_output_within};
 use sha2::{Digest, Sha256};
 
 /// One MiB.
@@ -76,14 +76,31 @@ impl Tree {
 
     /// Run one `file` command of the Controller and take its output.
     async fn file(&self, arguments: &[&str]) -> Output {
+        self.file_env(&[], arguments).await
+    }
+
+    /// Run one `file` command with extra variables and take its output.
+    async fn file_env(&self, variables: &[(&str, &str)], arguments: &[&str]) -> Output {
+        self.file_within(common::services::CLI_BOUND, variables, arguments)
+            .await
+    }
+
+    /// Run one `file` command inside `bound` and take its output.
+    async fn file_within(
+        &self,
+        bound: Duration,
+        variables: &[(&str, &str)],
+        arguments: &[&str],
+    ) -> Output {
         let mut command = Fixture::command(self.fixture.controllers[0].dir(), "C");
         command
             .current_dir(self.local())
             .env_remove("LPTR_POINT")
+            .envs(variables.iter().copied())
             .arg("file")
             .args(arguments);
         let child = command.spawn().expect("the lptr binary must start");
-        wait_for_output(Guard::new(child)).await
+        wait_for_output_within(Guard::new(child), bound).await
     }
 }
 
@@ -99,9 +116,11 @@ enum Node {
 }
 
 /// Read every path of a tree, relative to its root, without following
-/// a link.
+/// a link. The root itself is the empty path.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Node> {
     let mut nodes = BTreeMap::new();
+    let meta = std::fs::metadata(root).expect("the root must exist");
+    nodes.insert(PathBuf::new(), Node::Folder(meta.mode() & 0o7777));
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder).expect("the folder must list") {
@@ -160,26 +179,46 @@ fn write_file(path: &Path, bytes: &[u8], mode: u32) {
 ///
 /// The tree holds a nested folder and an executable script with set
 /// times. It also holds a link to a file, a link outside the tree, and a
-/// dangling link.
+/// dangling link. The script has the set-user-ID bit, `sub` the
+/// set-group-ID bit, and `sub/deep` the sticky bit. The root has the
+/// mode 0750.
 fn build_tree(folder: &Path) {
     std::fs::create_dir_all(folder.join("sub/deep")).expect("mkdir");
     write_file(&folder.join("a.txt"), b"alpha\n", 0o644);
-    write_file(&folder.join("run.sh"), b"#!/bin/sh\necho hi\n", 0o755);
+    write_file(&folder.join("run.sh"), b"#!/bin/sh\necho hi\n", 0o4755);
     write_file(&folder.join("sub/b.bin"), &[7u8; 200_000], 0o600);
     write_file(&folder.join("sub/deep/c.txt"), b"gamma", 0o640);
     std::os::unix::fs::symlink("a.txt", folder.join("to-a")).expect("link");
     std::os::unix::fs::symlink("/etc/hostname", folder.join("outside")).expect("link");
     std::os::unix::fs::symlink("missing/target", folder.join("dangling")).expect("link");
-    std::fs::set_permissions(folder.join("sub"), std::fs::Permissions::from_mode(0o750))
-        .expect("chmod");
+    for (path, mode) in [("sub/deep", 0o1755), ("sub", 0o2750), ("", 0o750)] {
+        std::fs::set_permissions(folder.join(path), std::fs::Permissions::from_mode(mode))
+            .expect("chmod");
+    }
+}
+
+/// The snapshot of a tree with the three special bits removed.
+fn without_special_bits(nodes: BTreeMap<PathBuf, Node>) -> BTreeMap<PathBuf, Node> {
+    nodes
+        .into_iter()
+        .map(|(path, node)| {
+            let node = match node {
+                Node::Folder(mode) => Node::Folder(mode & 0o777),
+                Node::File(mode, mtime, hash) => Node::File(mode & 0o777, mtime, hash),
+                link => link,
+            };
+            (path, node)
+        })
+        .collect()
 }
 
 /// The fixture tree goes to the Target with `file put -r`. It comes back
 /// with `file get -r`. Each copy compares equal by name, link text,
-/// mode, time, and bytes.
+/// mode, time, and bytes, with the root. Each copy has no special bit.
 ///
 /// Falsification: follow a link in `walk_tree`. The link then arrives
-/// as a file, and the test goes RED.
+/// as a file, and the test goes RED. Keep the special bits in
+/// `TREE_MODE_BITS`, or drop the root mode: the test goes RED too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn round_trip() {
     let tree = Tree::start().await;
@@ -192,9 +231,11 @@ async fn round_trip() {
     assert_eq!(output.code, 0, "{}", output.stderr);
     assert!(output.stderr.is_empty(), "{}", output.stderr);
     let remote = tree.home().join("dest/tree");
+    let expected = without_special_bits(snapshot(&source));
+    assert_ne!(expected, snapshot(&source), "the fixture has special bits");
     assert_eq!(
         snapshot(&remote),
-        snapshot(&source),
+        expected,
         "the remote copy compares equal"
     );
 
@@ -205,11 +246,7 @@ async fn round_trip() {
     assert_eq!(output.code, 0, "{}", output.stderr);
     assert!(output.stderr.is_empty(), "{}", output.stderr);
     let copy = tree.local().join("back/tree");
-    assert_eq!(
-        snapshot(&copy),
-        snapshot(&source),
-        "the copy compares equal"
-    );
+    assert_eq!(snapshot(&copy), expected, "the copy compares equal");
     assert_eq!(
         std::fs::read_link(copy.join("outside")).expect("readlink"),
         PathBuf::from("/etc/hostname"),
@@ -458,11 +495,15 @@ async fn special_files_skipped() {
 }
 
 /// Entries with unsafe names are rejected and listed with
-/// `name_invalid`. Nothing exists outside the destination, and the good
-/// entries arrive.
+/// `name_invalid`. A link to the parent of the root, then a file below
+/// that link, write nothing outside the root: the link stays a link,
+/// and the file is rejected. Nothing exists outside the destination, and
+/// the good entries arrive. A reason with terminal escapes prints as one
+/// fixed word.
 ///
-/// Falsification: drop the check of `safe_relative` in `TreeGet::entry`.
-/// A name then escapes the destination, and the test goes RED.
+/// Falsification: drop the check of `safe_relative` in
+/// `TreeWriter::entry`, or follow links in `Folder::child`. A name then
+/// escapes the destination, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unsafe_names_rejected() {
     let tree = Tree::start().await;
@@ -476,13 +517,28 @@ async fn unsafe_names_rejected() {
         .await;
     assert_eq!(output.code, 1, "{}", output.stderr);
     let rejected = output.stderr.matches(": name_invalid").count();
-    assert_eq!(rejected, 5, "five names are rejected: {}", output.stderr);
+    assert_eq!(rejected, 6, "six names are rejected: {}", output.stderr);
+    assert!(
+        output.stderr.contains("rejected jump/x: name_invalid"),
+        "{}",
+        output.stderr
+    );
     let local = tree.local();
     assert!(!local.join("x").exists() && !local.join("sub/x").exists());
     assert!(!tree.root.path().join("x").exists());
     assert_eq!(
+        std::fs::read_link(local.join("sub/dest/jump")).expect("the link stays a link"),
+        PathBuf::from("..")
+    );
+    assert_eq!(
         std::fs::read(local.join("sub/dest/good.txt")).expect("read"),
         b"good"
+    );
+    assert!(!output.stderr.contains('\u{1b}'), "{:?}", output.stderr);
+    assert!(
+        output.stderr.contains("skipped evil: unreadable_code"),
+        "{}",
+        output.stderr
     );
     let lines: Vec<serde_json::Value> = output
         .stdout
@@ -500,24 +556,33 @@ async fn unsafe_names_rejected() {
             .iter()
             .filter(|status| **status == "rejected")
             .count(),
-        5
+        6
     );
     assert_eq!(
         statuses
             .iter()
             .filter(|status| **status == "written")
             .count(),
-        1
+        2,
+        "the good file and the link"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| line["reason"] != "\u{1b}]0;pwn\u{7}\u{1b}[2J"),
+        "no escape in the JSON"
     );
 }
 
 /// A put whose client sends unsafe names gets each one rejected with
-/// `name_invalid`. Nothing exists outside the destination, and the good
-/// entry arrives. The test is its own IPC client, so it sends the
-/// names that no local walk makes.
+/// `name_invalid`. A link to the parent of the destination, then a file
+/// below that link, write nothing outside: the link stays a link, and
+/// the file is rejected. Nothing exists outside the destination, and
+/// the good entry arrives. The test is its own IPC client, so it sends
+/// the names that no local walk makes.
 ///
-/// Falsification: drop the check of `safe_relative` in `receive_tree`.
-/// A name then escapes the destination, and the test goes RED.
+/// Falsification: follow links in `Folder::child`. The file `jump/x`
+/// then lands outside the destination, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unsafe_names_rejected_on_put() {
     let tree = Tree::start().await;
@@ -540,15 +605,35 @@ async fn unsafe_names_rejected_on_put() {
     lptr::client::send_request(&mut writer, lptr_ipc::CMD_FILE_PUT, &params)
         .await
         .expect("the request goes out");
-    let names: [&[u8]; 6] = [
+    let names: [&[u8]; 7] = [
         b"good.txt",
         b"../x",
         b"/lptr-escape-x",
         b"a/../../x",
         b"bad\0name",
         &[b'n'; 300],
+        b"jump/x",
     ];
-    let mut inputs = Vec::new();
+    let mut inputs = vec![
+        lptr_ipc::FilePutInput::Entry {
+            rel: Vec::new(),
+            kind: "folder".to_string(),
+            size: 0,
+            mode: 0o755,
+            mtime: "2026-01-02T03:04:05Z".to_string(),
+            target: None,
+        },
+        // The link points to the parent of the destination. The file
+        // `jump/x` then tries to leave through it.
+        lptr_ipc::FilePutInput::Entry {
+            rel: b"jump".to_vec(),
+            kind: "link".to_string(),
+            size: 2,
+            mode: 0o777,
+            mtime: "2026-01-02T03:04:05Z".to_string(),
+            target: Some(b"..".to_vec()),
+        },
+    ];
     for rel in names {
         let data = b"payload".to_vec();
         inputs.push(lptr_ipc::FilePutInput::Entry {
@@ -608,14 +693,24 @@ async fn unsafe_names_rejected_on_put() {
     };
     let _writer = sender.await.expect("the sender must not panic");
     assert_eq!(written.files, 1, "the good entry arrives");
-    assert_eq!(written.rejected, 5, "five names are rejected");
+    assert_eq!(written.rejected, 6, "six names are rejected");
     let rejected = results
         .iter()
         .filter(|(_, status, reason)| {
             status == "rejected" && reason.as_deref() == Some("name_invalid")
         })
         .count();
-    assert_eq!(rejected, 5, "{results:?}");
+    assert_eq!(rejected, 6, "{results:?}");
+    assert!(
+        results
+            .iter()
+            .any(|(rel, status, _)| rel == b"jump/x" && status == "rejected"),
+        "{results:?}"
+    );
+    assert_eq!(
+        std::fs::read_link(tree.home().join("in/dest/jump")).expect("the link stays a link"),
+        PathBuf::from("..")
+    );
     let dest = tree.home().join("in/dest");
     assert_eq!(
         std::fs::read(dest.join("good.txt")).expect("read"),
@@ -659,8 +754,14 @@ async fn ten_thousand_files() {
             .expect("write");
         }
     }
+    // A loaded host takes up to 100 s for one half.
+    let bound = Duration::from_secs(240);
     let output = tree
-        .file(&["put", "many", &tree.remote("up"), "-r", "--json"])
+        .file_within(
+            bound,
+            &[],
+            &["put", "many", &tree.remote("up"), "-r", "--json"],
+        )
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
     let files_written = output
@@ -683,7 +784,11 @@ async fn ten_thousand_files() {
     std::fs::remove_dir_all(tree.local().join("many")).expect("remove");
 
     let output = tree
-        .file(&["get", &tree.remote("many"), "many", "-r", "--json"])
+        .file_within(
+            bound,
+            &[],
+            &["get", &tree.remote("many"), "many", "-r", "--json"],
+        )
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
     let written = output
@@ -699,11 +804,8 @@ async fn ten_thousand_files() {
         std::fs::read(copy.join("g9/f0999")).expect("read"),
         b"9-999"
     );
-    assert_eq!(
-        snapshot(&copy).len(),
-        10_010,
-        "every file and folder arrived"
-    );
+    assert_eq!(snapshot(&copy).len(), 10_011, "every path arrived");
+    assert_eq!(snapshot(&copy), snapshot(&dir), "the copy compares equal");
 }
 
 /// The recursive usage errors: a local folder without `-r` fails with
@@ -755,4 +857,266 @@ async fn sparse_and_large() {
     let document: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("one JSON line");
     assert_eq!(document["size"], 1024 * MIB);
+}
+
+/// The names of a folder that end with the temporary suffix.
+fn temporary_names(folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && !path.is_symlink() {
+                folders.push(path.clone());
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".lptr-part") {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+/// The mode bits of one path, without a follow of a link.
+fn mode_of(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path).expect("stat").mode() & 0o7777
+}
+
+/// An empty tree arrives as its root folder, by a get and by a put. The
+/// root takes the mode of the source root.
+///
+/// Falsification: drop the root entry from `walk_tree`. The get then
+/// makes no folder, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_tree_and_root_mode() {
+    let tree = Tree::start().await;
+    let empty = tree.home().join("empty");
+    std::fs::create_dir(&empty).expect("mkdir");
+    std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let output = tree.file(&["get", &tree.remote("empty"), "-r"]).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let local = tree.local().join("empty");
+    assert!(local.is_dir(), "the empty root arrives");
+    assert_eq!(mode_of(&local), 0o700, "the root keeps its mode");
+
+    let source = tree.local().join("bare");
+    std::fs::create_dir(&source).expect("mkdir");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o710)).expect("chmod");
+    let output = tree
+        .file(&["put", "bare", &tree.remote("bare"), "-r"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let remote = tree.home().join("bare");
+    assert!(remote.is_dir(), "the empty root arrives");
+    assert_eq!(mode_of(&remote), 0o710, "the root keeps its mode");
+}
+
+/// More skipped entries than one frame body holds are each listed, by a
+/// get and by a put. The JSON end line counts all of them.
+///
+/// Falsification: keep only the skipped entries that fit one body. The
+/// later entries then go missing, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_skipped_entries() {
+    let tree = Tree::start().await;
+    let count = 600;
+    let make = |folder: &Path| {
+        std::fs::create_dir(folder).expect("mkdir");
+        write_file(&folder.join("a.txt"), b"a", 0o644);
+        for index in 0..count {
+            let name = format!("{index:04}{}", "p".repeat(200));
+            let path =
+                std::ffi::CString::new(folder.join(name).into_os_string().into_encoded_bytes())
+                    .expect("no NUL");
+            // SAFETY: the pointer names a NUL-terminated path that lives
+            // for the whole call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+        }
+    };
+    let skipped_of = |output: &Output| {
+        let lines: Vec<serde_json::Value> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).expect("one JSON line"))
+            .collect();
+        let listed = lines
+            .iter()
+            .filter(|line| line["type"] == "entry" && line["reason"] == "special_file")
+            .count();
+        let end = lines
+            .iter()
+            .find(|line| line["type"] == "end")
+            .expect("an end line")["skipped"]
+            .as_u64()
+            .expect("a count");
+        (listed, end, output.stderr.matches(": special_file").count())
+    };
+    make(&tree.home().join("pipes"));
+    let output = tree
+        .file(&["get", &tree.remote("pipes"), "-r", "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(skipped_of(&output), (count, count as u64, count));
+    std::fs::remove_dir_all(tree.local().join("pipes")).expect("remove");
+
+    make(&tree.local().join("pipes"));
+    let output = tree
+        .file(&["put", "pipes", &tree.remote("up"), "-r", "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(skipped_of(&output), (count, count as u64, count));
+}
+
+/// A changed chunk of a tree ends the whole transfer with
+/// `hash_mismatch`, by a get and by a put. The changed file has no
+/// final name and no temporary file. A private folder of the source
+/// stays private on the receiver, though the transfer never finished.
+///
+/// Falsification: drop the hash compare of `TreeWriter::file_end`. The
+/// changed file then lands, and the test goes RED. Create the folders
+/// with the default mode: the private folder then opens to others, and
+/// the test goes RED too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_chunk_ends_the_tree() {
+    let tree = Tree::start().await;
+    let make = |folder: &Path| {
+        std::fs::create_dir_all(folder.join("private")).expect("mkdir");
+        write_file(&folder.join("private/a.txt"), b"first", 0o644);
+        write_file(&folder.join("private/b.txt"), b"second", 0o644);
+        std::fs::set_permissions(
+            folder.join("private"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("chmod");
+    };
+    make(&tree.home().join("src"));
+    // The chunk of `private/b.txt` is the second chunk of the walk.
+    tree.files().corrupt_chunk(2);
+    let output = tree.file(&["get", &tree.remote("src"), "-r"]).await;
+    tree.files().corrupt_chunk(0);
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("differs between the two ends"),
+        "{}",
+        output.stderr
+    );
+    let local = tree.local().join("src");
+    assert_eq!(
+        std::fs::read(local.join("private/a.txt")).expect("read"),
+        b"first"
+    );
+    assert!(!local.join("private/b.txt").exists(), "no final name");
+    assert!(temporary_names(&local).is_empty(), "no temporary file");
+    assert_eq!(
+        mode_of(&local.join("private")),
+        0o700,
+        "the folder stays private"
+    );
+
+    std::fs::remove_dir_all(&local).expect("remove");
+    make(&local);
+    tree.files().corrupt_received_chunk(2);
+    let output = tree.file(&["put", "src", &tree.remote("up"), "-r"]).await;
+    tree.files().corrupt_received_chunk(0);
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("differs between the two ends"),
+        "{}",
+        output.stderr
+    );
+    let remote = tree.home().join("up");
+    assert_eq!(
+        std::fs::read(remote.join("private/a.txt")).expect("read"),
+        b"first"
+    );
+    assert!(!remote.join("private/b.txt").exists(), "no final name");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !temporary_names(&remote).is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(temporary_names(&remote).is_empty(), "no temporary file");
+    assert_eq!(
+        mode_of(&remote.join("private")),
+        0o700,
+        "the folder stays private"
+    );
+}
+
+/// A read error in the local walk of a put ends the command at once with
+/// exit 1. The Target then deletes its temporary file.
+///
+/// Falsification: read the result of the walk only after the final
+/// message in `run_put_tree`. The command then hangs, and the test goes
+/// RED at the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_walk_error_ends_at_once() {
+    let tree = Tree::start().await;
+    let source = tree.local().join("src");
+    std::fs::create_dir(&source).expect("mkdir");
+    write_file(&source.join("a.txt"), b"a", 0o644);
+    write_file(&source.join("bad.bin"), &[3u8; 200_000], 0o644);
+    let started = std::time::Instant::now();
+    let output = tree
+        .file_env(
+            &[("LPTR_TEST_WALK_READ_ERROR", "bad.bin")],
+            &["put", "src", &tree.remote("up"), "-r"],
+        )
+        .await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "the command ends at once: {:?}",
+        started.elapsed()
+    );
+    assert!(output.stderr.contains("error 5"), "{}", output.stderr);
+    let remote = tree.home().join("up");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !temporary_names(&remote).is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(temporary_names(&remote).is_empty(), "no temporary file");
+    assert!(!remote.join("bad.bin").exists(), "no final name");
+}
+
+/// A sparse file of 5 GiB with 1 MiB of data arrives whole. The size and
+/// the hash match, so sizes and offsets above 4 GiB hold.
+///
+/// Falsification: count the size of a read in 32 bits. The size then
+/// wraps, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the 5 GiB copy writes 5 GiB of data and runs in the evidence run"]
+async fn large_file_above_4_gib() {
+    use std::io::{Seek, SeekFrom, Write};
+    let tree = Tree::start().await;
+    let path = tree.home().join("large.bin");
+    let mut file = std::fs::File::create(&path).expect("create");
+    file.set_len(5 * 1024 * MIB).expect("the size must apply");
+    file.seek(SeekFrom::Start(4 * 1024 * MIB + 7))
+        .expect("seek");
+    file.write_all(&vec![0xa5; MIB as usize]).expect("write");
+    drop(file);
+    let expected = sha_of(&path);
+    let bound = Duration::from_secs(1_200);
+    let output = tree
+        .file_within(
+            bound,
+            &[],
+            &["get", &tree.remote("large.bin"), "copy.bin", "--json"],
+        )
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let copy = tree.local().join("copy.bin");
+    assert_eq!(
+        std::fs::metadata(&copy).expect("stat").len(),
+        5 * 1024 * MIB
+    );
+    assert_eq!(sha_of(&copy), expected, "the hash matches");
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON line");
+    assert_eq!(document["size"], 5 * 1024 * MIB);
 }

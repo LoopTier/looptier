@@ -501,14 +501,18 @@ impl Drop for Guard {
 
 /// Wait for one command to end and take its output.
 #[allow(dead_code)]
-pub async fn wait_for_output(mut child: Guard) -> Output {
-    let collected = tokio::time::timeout(
-        CLI_BOUND,
-        tokio::task::spawn_blocking(move || child.output()),
-    )
-    .await
-    .expect("the command must end inside the bound")
-    .expect("the reader task must not panic");
+pub async fn wait_for_output(child: Guard) -> Output {
+    wait_for_output_within(child, CLI_BOUND).await
+}
+
+/// Wait for one command to end inside `bound` and take its output.
+#[allow(dead_code)]
+pub async fn wait_for_output_within(mut child: Guard, bound: Duration) -> Output {
+    let collected =
+        tokio::time::timeout(bound, tokio::task::spawn_blocking(move || child.output()))
+            .await
+            .expect("the command must end inside the bound")
+            .expect("the reader task must not panic");
     Output {
         code: collected.status.code().unwrap_or(-1),
         stdout: collected.stdout,
