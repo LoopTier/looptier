@@ -255,15 +255,33 @@ pub fn commit_no_replace(temporary: &Path, final_path: &Path) -> io::Result<()> 
         Err(error) if !refused_by_file_system(&error) => return Err(error),
         Err(_) => {}
     }
-    match fs::hard_link(temporary, final_path) {
-        Ok(()) => return fs::remove_file(temporary),
-        Err(error) if !refused_by_file_system(&error) => return Err(error),
-        Err(_) => {}
+    match link_then_unlink(temporary, final_path, |path| fs::remove_file(path)) {
+        Err(error) if refused_by_file_system(&error) => {}
+        linked => return linked,
     }
     if fs::symlink_metadata(final_path).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
     fs::rename(temporary, final_path)
+}
+
+/// Link a temporary file to its final name, then unlink the temporary
+/// name.
+///
+/// A failed unlink takes the new link away again. The file then keeps
+/// one name, and the call gives the error of the unlink. `unlink`
+/// removes the temporary name.
+fn link_then_unlink(
+    temporary: &Path,
+    final_path: &Path,
+    unlink: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    fs::hard_link(temporary, final_path)?;
+    unlink(temporary).inspect_err(|_| {
+        // The link of this call made the final name, so the name holds
+        // no other file.
+        let _ = fs::remove_file(final_path);
+    })
 }
 
 /// Whether a file system refused a call that it does not support.
@@ -506,6 +524,26 @@ mod tests {
         commit_no_replace(&temporary, &final_path).expect("the name is free");
         assert_eq!(fs::read(&final_path).expect("read"), b"new");
         assert!(!temporary.exists(), "the temporary name is gone");
+    }
+
+    /// A failed unlink after a good hard link leaves one name: the
+    /// temporary name. The call gives the error of the unlink.
+    ///
+    /// Falsification: keep the link after the failed unlink. The final
+    /// name then stays, and the test goes RED.
+    #[test]
+    fn a_failed_unlink_leaves_one_name() {
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let final_path = dir.path().join("a.txt");
+        let (temporary, file) = create_temporary(&final_path).expect("create");
+        drop(file);
+        let error = link_then_unlink(&temporary, &final_path, |_| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })
+        .expect_err("the unlink fails");
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert!(!final_path.exists(), "the final name is gone again");
+        assert!(temporary.exists(), "the temporary name stays for its drop");
     }
     use std::os::unix::fs::PermissionsExt;
 
