@@ -515,6 +515,119 @@ enum FileAction {
         #[arg(long)]
         json: bool,
     },
+    /// Make one folder on a Point.
+    ///
+    /// An existing name fails, and no parent folder is made. The output
+    /// is the absolute path.
+    ///
+    /// Example: `lptr file mkdir <point>:~/new`.
+    #[command(override_usage = "lptr file mkdir [<point>:]<path> [--network <name>] [--json]")]
+    Mkdir {
+        /// `[<point>:]<path>`: the new folder on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an empty file on a Point, or set the time of a file to now.
+    ///
+    /// The output is the absolute path.
+    ///
+    /// Example: `lptr file touch <point>:~/notes.txt`.
+    #[command(override_usage = "lptr file touch [<point>:]<path> [--network <name>] [--json]")]
+    Touch {
+        /// `[<point>:]<path>`: the file on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename or move one path on a Point.
+    ///
+    /// Both paths name the same Point. An existing target stays unless
+    /// `--overwrite` is given. `--dry-run` prints the plan and changes
+    /// nothing.
+    ///
+    /// Example: `lptr file mv <point>:~/a.txt <point>:~/b.txt`.
+    #[command(
+        override_usage = "lptr file mv [<point>:]<source> [<point>:]<target> [--overwrite] [--dry-run] [--network <name>] [--json]"
+    )]
+    Mv {
+        /// `[<point>:]<source>`: the path that moves.
+        #[arg(value_name = "source")]
+        source: String,
+        /// `[<point>:]<target>`: the new path, on the same Point.
+        #[arg(value_name = "target")]
+        target: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Replace an existing target.
+        #[arg(long)]
+        overwrite: bool,
+        /// Print the paths that would change, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one path on a Point.
+    ///
+    /// A folder with content needs `--recursive`. A link is removed, not
+    /// followed. The path after the colon must not be empty: write `~` to
+    /// name the home folder. `--dry-run` prints the plan and changes
+    /// nothing.
+    ///
+    /// Example: `lptr file rm <point>:~/old -r --dry-run`.
+    #[command(
+        override_usage = "lptr file rm [<point>:]<path> [-r | --recursive] [--dry-run] [--network <name>] [--json]"
+    )]
+    Rm {
+        /// `[<point>:]<path>`: the path on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Remove a folder with its content.
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// Print the paths that would go, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a terminal session in one folder of a Point.
+    ///
+    /// The command checks the folder first. A missing path or a file
+    /// fails before any session exists. The session then starts as with
+    /// `terminal new`, in the absolute path of the folder.
+    ///
+    /// Example: `lptr file terminal <point>:~/project --name build -d`.
+    #[command(
+        override_usage = "lptr file terminal [<point>:]<directory> [--name <name>] [-d | --detached] [--network <name>]"
+    )]
+    Terminal {
+        /// `[<point>:]<directory>`: the folder on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// The session name: 1 to 64 characters, no `:`, no `.`, no
+        /// control character, and no leading `-` or `$`.
+        #[arg(long, value_parser = commands::terminal::parse_session_name)]
+        name: Option<String>,
+        /// Create the session and return at once, without an attach.
+        #[arg(short = 'd', long = "detached")]
+        detached: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -925,29 +1038,8 @@ fn main() {
             } => {
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
-                let params = encode_body(&TerminalNewParams {
-                    point: point.value.clone(),
-                    name,
-                    cwd,
-                    shell,
-                    cols: commands::terminal::DEFAULT_COLS,
-                    rows: commands::terminal::DEFAULT_ROWS,
-                    attach: false,
-                    network: network.network,
-                })
-                .ok();
-                let result = cmd_ipc_with_params(
-                    &cat,
-                    &data_dir,
-                    CMD_TERMINAL_NEW,
-                    params.as_deref().unwrap_or(&[]),
-                    |body| {
-                        let result: TerminalNewResult = decode_body(body)?;
-                        commands::terminal::print_started(&result);
-                        Ok(())
-                    },
-                );
-                with_point_note(&cat, &point, result)
+                let session = NewSession { name, cwd, shell };
+                cmd_terminal_new_detached(&cat, &data_dir, &point, network.network, session)
             }
             TerminalAction::List {
                 point,
@@ -1375,6 +1467,117 @@ fn main() {
                 ));
                 with_point_note(&cat, &point, result)
             }
+            FileAction::Mkdir {
+                remote,
+                network,
+                json,
+            } => cmd_file_mkdir_touch(&cat, &data_dir, false, &remote, network.network, json),
+            FileAction::Touch {
+                remote,
+                network,
+                json,
+            } => cmd_file_mkdir_touch(&cat, &data_dir, true, &remote, network.network, json),
+            FileAction::Mv {
+                source,
+                target,
+                network,
+                overwrite,
+                dry_run,
+                json,
+            } => {
+                let (from_point, from) = defaults::split_remote(&source);
+                let (to_point, to) = defaults::split_remote(&target);
+                let point = connect_point(&cat, one_point(&cat, from_point, to_point));
+                let args = commands::files::MvArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    from,
+                    to,
+                    overwrite,
+                    dry_run,
+                    json,
+                };
+                let result = run_async(commands::files::run_mv(&cat, &data_dir, args));
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Rm {
+                remote,
+                network,
+                recursive,
+                dry_run,
+                json,
+            } => {
+                let (point, path) = defaults::split_remote(&remote);
+                // An unset variable of a shell must never name the home.
+                // `~` and `.` still name it.
+                if path.is_empty() {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-rm-empty-path")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                let point = connect_point(&cat, point);
+                let args = commands::files::RmArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    path,
+                    recursive,
+                    dry_run,
+                    json,
+                };
+                let result = run_async(commands::files::run_rm(&cat, &data_dir, args));
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Terminal {
+                remote,
+                network,
+                name,
+                detached,
+            } => {
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                // The folder first: no session starts for a missing path
+                // or a file.
+                let mut cwd = String::new();
+                let checked = run_async(async {
+                    cwd = commands::files::terminal_folder(
+                        &data_dir,
+                        point.value.clone(),
+                        network.network.clone(),
+                        path,
+                    )
+                    .await?;
+                    Ok(())
+                });
+                let session = NewSession {
+                    name,
+                    cwd: Some(cwd),
+                    shell: None,
+                };
+                match with_point_note(&cat, &point, checked) {
+                    Err(error) => Err(error),
+                    Ok(()) if detached => {
+                        cmd_terminal_new_detached(&cat, &data_dir, &point, network.network, session)
+                    }
+                    Ok(()) => {
+                        let target = lptr::attach::Target::New {
+                            name: session.name,
+                            cwd: session.cwd,
+                            shell: session.shell,
+                        };
+                        process::exit(cmd_terminal_attach(
+                            &cat,
+                            &data_dir,
+                            &point,
+                            network.network,
+                            target,
+                            None,
+                        ));
+                    }
+                }
+            }
             FileAction::Cat { remote, network } => {
                 let (point, path) = defaults::split_remote(&remote);
                 let point = connect_point(&cat, point);
@@ -1715,6 +1918,108 @@ fn cmd_terminal_attach(
         target,
         detach_keys,
     ))
+}
+
+/// The options of one new terminal session.
+struct NewSession {
+    /// The session name, when the person named one.
+    name: Option<String>,
+    /// The start directory on the Point.
+    cwd: Option<String>,
+    /// The shell on the Point.
+    shell: Option<String>,
+}
+
+/// Create one terminal session without an attach, and print its name.
+///
+/// `terminal new -d` and `file terminal -d` share this call.
+fn cmd_terminal_new_detached(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: &defaults::ResolvedPoint,
+    network: Option<String>,
+    session: NewSession,
+) -> Result<(), CliError> {
+    let params = encode_body(&TerminalNewParams {
+        point: point.value.clone(),
+        name: session.name,
+        cwd: session.cwd,
+        shell: session.shell,
+        cols: commands::terminal::DEFAULT_COLS,
+        rows: commands::terminal::DEFAULT_ROWS,
+        attach: false,
+        network,
+    })
+    .ok();
+    let result = cmd_ipc_with_params(
+        cat,
+        data_dir,
+        CMD_TERMINAL_NEW,
+        params.as_deref().unwrap_or(&[]),
+        |body| {
+            let result: TerminalNewResult = decode_body(body)?;
+            commands::terminal::print_started(&result);
+            Ok(())
+        },
+    );
+    with_point_note(cat, point, result)
+}
+
+/// `file mkdir` and `file touch`: one request, one absolute path.
+fn cmd_file_mkdir_touch(
+    cat: &Catalog,
+    data_dir: &Path,
+    touch: bool,
+    remote: &str,
+    network: Option<String>,
+    json: bool,
+) -> Result<(), CliError> {
+    let (point, path) = defaults::split_remote(remote);
+    let point = connect_point(cat, point);
+    let result = run_async(commands::files::run_mkdir_touch(
+        cat,
+        data_dir,
+        touch,
+        point.value.clone(),
+        network,
+        path,
+        json,
+    ));
+    with_point_note(cat, &point, result)
+}
+
+/// The one Point of the two paths of `file mv`.
+///
+/// Two prefixes name one Point only when one starts with the other.
+/// A path without a prefix takes the default Point, so its value must
+/// match the same way. Two Points are a usage error before any stream.
+fn one_point(cat: &Catalog, from: Option<String>, to: Option<String>) -> Option<String> {
+    let named = match (from, to) {
+        (None, None) => return None,
+        (Some(one), None) | (None, Some(one)) => {
+            let default = match defaults::resolve_point_here(None) {
+                Ok(default) => default.value,
+                Err(error) => process::exit(error.report(cat)),
+            };
+            (one, default)
+        }
+        (Some(from), Some(to)) => (from, to),
+    };
+    let (first, second) = (named.0.to_ascii_lowercase(), named.1.to_ascii_lowercase());
+    if first.starts_with(&second) || second.starts_with(&first) {
+        // The longer value names the Point more exactly.
+        return Some(if named.0.len() >= named.1.len() {
+            named.0
+        } else {
+            named.1
+        });
+    }
+    eprintln!(
+        "{}: {}",
+        cat.error_prefix(),
+        cat.get("usage-file-mv-cross-point")
+    );
+    process::exit(lptr_ipc::EXIT_CODE_USAGE);
 }
 
 /// `terminal attach --control`: run one control client.

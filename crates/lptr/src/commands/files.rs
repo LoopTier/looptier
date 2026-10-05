@@ -7,7 +7,10 @@
 //! cat` and `file get` read the chunks of one file. `file get` writes
 //! them under a hidden temporary name, compares the hash, and renames.
 //! `file put` sends a local file or stdin, and the Target writes it the
-//! same way.
+//! same way. `file mkdir`, `file touch`, `file mv`, and `file rm` send
+//! one request each and print the absolute paths of the answer. `file
+//! terminal` checks the folder with a stat, then starts a terminal
+//! session in it.
 
 use std::cmp::Ordering;
 use std::io::{IsTerminal, Write};
@@ -17,11 +20,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lptr_cap_files::fs::parse_time;
 use lptr_ipc::{
-    CMD_FILE_CAT, CMD_FILE_GET, CMD_FILE_LS, CMD_FILE_PUT, CMD_FILE_STAT, ERR_EXISTS,
-    ERR_HASH_MISMATCH, ERR_NOT_A_FILE, ERR_SPECIAL_FILE, FILE_ARG_PATH, FileEntry, FileLsParams,
-    FileLsResult, FileLsUpdate, FilePutInput, FilePutParams, FilePutResult, FilePutUpdate,
-    FileReadParams, FileReadResult, FileReadUpdate, FileStatParams, FileStatResult, FileTreeResult,
-    FileTreeWritten, IpcError, MAX_PUT_INPUT_DATA,
+    CMD_FILE_CAT, CMD_FILE_GET, CMD_FILE_LS, CMD_FILE_MKDIR, CMD_FILE_MV, CMD_FILE_PUT,
+    CMD_FILE_RM, CMD_FILE_STAT, CMD_FILE_TOUCH, ERR_EXISTS, ERR_HASH_MISMATCH, ERR_NAME_INVALID,
+    ERR_NOT_A_FILE, ERR_NOT_A_FOLDER, ERR_SPECIAL_FILE, FILE_ARG_PATH, FileEntry, FileLsParams,
+    FileLsResult, FileLsUpdate, FileManageResult, FileMvParams, FilePathParams, FilePutInput,
+    FilePutParams, FilePutResult, FilePutUpdate, FileReadParams, FileReadResult, FileReadUpdate,
+    FileRmParams, FileStatParams, FileStatResult, FileTreeResult, FileTreeWritten, IpcError,
+    MAX_PUT_INPUT_DATA,
 };
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
@@ -117,6 +122,22 @@ pub async fn run_stat(
     path: String,
     json: bool,
 ) -> Result<(), ClientError> {
+    let result = stat_call(data_dir, point, network, path).await?;
+    if json {
+        print_line(stat_json(&result));
+    } else {
+        print_lines(stat_lines(cat, &result));
+    }
+    Ok(())
+}
+
+/// Send one stat request and decode its answer.
+async fn stat_call(
+    data_dir: &Path,
+    point: String,
+    network: Option<String>,
+    path: String,
+) -> Result<FileStatResult, ClientError> {
     let params = lptr_ipc::encode_body(&FileStatParams {
         point,
         path,
@@ -126,14 +147,219 @@ pub async fn run_stat(
     let body = client::call_with_params(data_dir, CMD_FILE_STAT, &params)
         .await?
         .ok_or_else(|| ClientError::Protocol("the stat has no result".to_string()))?;
-    let result: FileStatResult =
-        lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
-    if json {
-        print_line(stat_json(&result));
+    lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))
+}
+
+/// The absolute path of a remote folder, for `file terminal`.
+///
+/// A stat resolves the path on the Point. A missing path gives
+/// `not_found`. A file, a link, or a special file gives `not_a_folder`.
+/// No terminal session exists before this check passes. A path that is
+/// no UTF-8 gives `name_invalid`, because a session takes a text.
+pub async fn terminal_folder(
+    data_dir: &Path,
+    point: String,
+    network: Option<String>,
+    path: String,
+) -> Result<String, ClientError> {
+    let result = stat_call(data_dir, point, network, path).await?;
+    let shown = PathBuf::from(std::ffi::OsStr::from_bytes(&result.path));
+    if result.kind != "folder" {
+        return Err(local_error(ERR_NOT_A_FOLDER, &shown));
+    }
+    String::from_utf8(result.path).map_err(|_| local_error(ERR_NAME_INVALID, &shown))
+}
+
+/// The options of one `file mv` command.
+#[derive(Debug, Clone)]
+pub struct MvArgs {
+    /// The Point of both paths: a prefix or a full Device ID.
+    pub point: String,
+    /// The network of the Session, when the person named one.
+    pub network: Option<String>,
+    /// The path that moves.
+    pub from: String,
+    /// The new path.
+    pub to: String,
+    /// Whether an existing `to` is replaced.
+    pub overwrite: bool,
+    /// Whether the command prints the plan and changes nothing.
+    pub dry_run: bool,
+    /// Whether the output is one JSON document.
+    pub json: bool,
+}
+
+/// The options of one `file rm` command.
+#[derive(Debug, Clone)]
+pub struct RmArgs {
+    /// The Point: a prefix or a full Device ID.
+    pub point: String,
+    /// The network of the Session, when the person named one.
+    pub network: Option<String>,
+    /// The path to remove. The caller refuses an empty path.
+    pub path: String,
+    /// Whether a folder goes with its content.
+    pub recursive: bool,
+    /// Whether the command prints the plan and changes nothing.
+    pub dry_run: bool,
+    /// Whether the output is one JSON document.
+    pub json: bool,
+}
+
+/// Send one manage request and decode its result.
+async fn manage_call(
+    data_dir: &Path,
+    cmd: &str,
+    params: Result<Vec<u8>, lptr_ipc::CodecError>,
+) -> Result<FileManageResult, ClientError> {
+    let params = params.map_err(|error| ClientError::Protocol(error.to_string()))?;
+    let body = client::call_with_params(data_dir, cmd, &params)
+        .await?
+        .ok_or_else(|| ClientError::Protocol("the manage command has no result".to_string()))?;
+    lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))
+}
+
+/// Run `file mkdir` or `file touch` and print the absolute path.
+///
+/// `touch` is true for `file touch`.
+pub async fn run_mkdir_touch(
+    cat: &Catalog,
+    data_dir: &Path,
+    touch: bool,
+    point: String,
+    network: Option<String>,
+    path: String,
+    json: bool,
+) -> Result<(), ClientError> {
+    let cmd = if touch {
+        CMD_FILE_TOUCH
     } else {
-        print_lines(stat_lines(cat, &result));
+        CMD_FILE_MKDIR
+    };
+    let params = lptr_ipc::encode_body(&FilePathParams {
+        point,
+        path,
+        network,
+    });
+    let result = manage_call(data_dir, cmd, params).await?;
+    print_manage(cat, &result, json, "")
+}
+
+/// Run `file mv` and print the two absolute paths, or the plan.
+pub async fn run_mv(cat: &Catalog, data_dir: &Path, args: MvArgs) -> Result<(), ClientError> {
+    let params = lptr_ipc::encode_body(&FileMvParams {
+        point: args.point,
+        from: args.from,
+        to: args.to,
+        overwrite: args.overwrite,
+        dry_run: args.dry_run,
+        network: args.network,
+    });
+    let result = manage_call(data_dir, CMD_FILE_MV, params).await?;
+    print_manage(cat, &result, args.json, "msg-file-plan-move")
+}
+
+/// Run `file rm` and print the removed path and count, or the plan.
+pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<(), ClientError> {
+    let params = lptr_ipc::encode_body(&FileRmParams {
+        point: args.point,
+        path: args.path,
+        recursive: args.recursive,
+        dry_run: args.dry_run,
+        network: args.network,
+    });
+    let result = manage_call(data_dir, CMD_FILE_RM, params).await?;
+    print_manage(cat, &result, args.json, "msg-file-plan-remove")
+}
+
+/// Print the result of one manage command.
+///
+/// `plan_key` names the line of each planned path. Every path is the
+/// absolute path on the Point. A path that is no UTF-8 prints with
+/// escapes, and the JSON adds its bytes.
+fn print_manage(
+    cat: &Catalog,
+    result: &FileManageResult,
+    json: bool,
+    plan_key: &str,
+) -> Result<(), ClientError> {
+    if json {
+        print_line(manage_json(result));
+        return Ok(());
+    }
+    match result {
+        FileManageResult::Done {
+            path: Some(path), ..
+        } => print_line(visible_bytes(path)),
+        FileManageResult::Done {
+            from: Some(from),
+            to: Some(to),
+            ..
+        } => print_line(cat.get2(
+            "msg-file-moved",
+            "from",
+            &visible_bytes(from),
+            "to",
+            &visible_bytes(to),
+        )),
+        FileManageResult::Done { .. } => {
+            return Err(ClientError::Protocol(
+                "a manage result without a path".to_string(),
+            ));
+        }
+        FileManageResult::Removed { path, count } => print_line(cat.get2(
+            "msg-file-removed",
+            "path",
+            &visible_bytes(path),
+            "count",
+            &count.to_string(),
+        )),
+        FileManageResult::Plan { entries, more } => {
+            let mut lines: Vec<String> = entries
+                .iter()
+                .map(|entry| cat.get1(plan_key, "path", &visible_bytes(entry)))
+                .collect();
+            if *more > 0 {
+                lines.push(cat.get1("msg-file-plan-more", "count", &more.to_string()));
+            }
+            print_lines(lines);
+        }
     }
     Ok(())
+}
+
+/// The JSON document of one manage result.
+fn manage_json(result: &FileManageResult) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    match result {
+        FileManageResult::Done { path, from, to } => {
+            object.insert("type".into(), "done".into());
+            for (key, value) in [("path", path), ("from", from), ("to", to)] {
+                if let Some(value) = value {
+                    put_bytes(&mut object, key, value);
+                }
+            }
+        }
+        FileManageResult::Removed { path, count } => {
+            object.insert("type".into(), "removed".into());
+            put_bytes(&mut object, "path", path);
+            object.insert("count".into(), (*count).into());
+        }
+        FileManageResult::Plan { entries, more } => {
+            object.insert("type".into(), "plan".into());
+            let entries: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|entry| {
+                    let mut item = serde_json::Map::new();
+                    put_bytes(&mut item, "path", entry);
+                    serde_json::Value::Object(item)
+                })
+                .collect();
+            object.insert("entries".into(), entries.into());
+            object.insert("more".into(), (*more).into());
+        }
+    }
+    serde_json::Value::Object(object)
 }
 
 /// The mode bits that a received file keeps: the permissions alone.

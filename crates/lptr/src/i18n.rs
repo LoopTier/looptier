@@ -1004,6 +1004,13 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "usage-file-recursive-stdin",
     "usage-file-recursive-stdout",
     "msg-file-tree-skipped",
+    "msg-file-moved",
+    "msg-file-removed",
+    "msg-file-plan-move",
+    "msg-file-plan-remove",
+    "msg-file-plan-more",
+    "usage-file-rm-empty-path",
+    "usage-file-mv-cross-point",
 ];
 
 /// Collect the message keys of one Fluent catalog.
