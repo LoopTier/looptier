@@ -529,6 +529,11 @@ pub struct Client {
     transfers: Vec<Transfer>,
     /// The tag of the last round trip that the client sent.
     sync_sent: u64,
+    /// The selection changes that an event pass already reported.
+    ///
+    /// A write also handles events in its round trip. A change there
+    /// goes out with the next pass.
+    reported: u64,
 }
 
 impl Client {
@@ -556,6 +561,8 @@ impl Client {
         };
         let mut state = State::default();
         queue.roundtrip(&mut state).map_err(failed)?;
+        // The selection at the connect is the start, not a change.
+        let reported = state.changes;
         Ok(Some(Self {
             conn,
             queue,
@@ -565,6 +572,7 @@ impl Client {
             owned: None,
             transfers: Vec::new(),
             sync_sent: 0,
+            reported,
         }))
     }
 
@@ -726,9 +734,10 @@ impl Client {
 
     /// Handle the events that wait now and return the selection changes.
     ///
-    /// An error means that the display is gone or ended the device.
+    /// The count also holds the changes that a write handled since the
+    /// last pass. An error means that the display is gone or ended the
+    /// device.
     pub fn pump(&mut self) -> Result<u64, PlatformError> {
-        let before = self.state.changes;
         flush(&self.queue)?;
         if let Some(guard) = self.queue.prepare_read() {
             match guard.read() {
@@ -743,7 +752,9 @@ impl Client {
         if self.state.finished {
             return Err(failed("the display ended the device"));
         }
-        Ok(self.state.changes.saturating_sub(before))
+        let changes = self.state.changes.saturating_sub(self.reported);
+        self.reported = self.state.changes;
+        Ok(changes)
     }
 
     /// Answer the type requests of other programs, and drop a source
@@ -800,6 +811,137 @@ mod tests {
         )
         .expect("two sockets");
         (UnixStream::from(reader), writer)
+    }
+
+    /// One message of the display: the object, the size and opcode, and
+    /// the arguments.
+    fn message(object: u32, opcode: u32, args: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + args.len()).expect("a short message");
+        let mut out = object.to_ne_bytes().to_vec();
+        out.extend_from_slice(&((size << 16) | opcode).to_ne_bytes());
+        out.extend_from_slice(args);
+        out
+    }
+
+    /// One string argument of the wire format, with its padding.
+    fn string_arg(value: &str) -> Vec<u8> {
+        let len = u32::try_from(value.len() + 1).expect("a short string");
+        let mut out = len.to_ne_bytes().to_vec();
+        out.extend_from_slice(value.as_bytes());
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    /// A display that offers the ext data-control protocol to one client.
+    ///
+    /// It answers every round trip. A selection of the client gets its
+    /// echo, then at once a selection of another program. The display
+    /// ends when the client closes the connection.
+    fn fake_display(mut stream: UnixStream) {
+        use std::io::Write;
+        const SEAT: u32 = 1;
+        const MANAGER: u32 = 2;
+        let mut registry = 0;
+        let mut manager = 0;
+        let mut device = 0;
+        let mut next_offer: u32 = 0xff00_0000;
+        let mut header = [0u8; 8];
+        while stream.read_exact(&mut header).is_ok() {
+            let [o0, o1, o2, o3, w0, w1, w2, w3] = header;
+            let object = u32::from_ne_bytes([o0, o1, o2, o3]);
+            let word = u32::from_ne_bytes([w0, w1, w2, w3]);
+            let mut args = vec![0u8; usize::try_from(word >> 16).expect("a size") - 8];
+            if stream.read_exact(&mut args).is_err() {
+                return;
+            }
+            let arg = |index: usize| {
+                let at = index * 4;
+                u32::from_ne_bytes([args[at], args[at + 1], args[at + 2], args[at + 3]])
+            };
+            let mut out = Vec::new();
+            match (object, word & 0xffff) {
+                // The round trip: `done`, then the release of its id.
+                (1, 0) => {
+                    out.extend(message(arg(0), 0, &0u32.to_ne_bytes()));
+                    out.extend(message(1, 1, &arg(0).to_ne_bytes()));
+                }
+                (1, 1) => {
+                    registry = arg(0);
+                    for (name, interface, version) in [
+                        (SEAT, "wl_seat", 7u32),
+                        (MANAGER, "ext_data_control_manager_v1", 1),
+                    ] {
+                        let mut global = name.to_ne_bytes().to_vec();
+                        global.extend(string_arg(interface));
+                        global.extend_from_slice(&version.to_ne_bytes());
+                        out.extend(message(registry, 0, &global));
+                    }
+                }
+                // A bind ends with the new id. The name selects the global.
+                (object, 0) if object == registry => {
+                    if arg(0) == MANAGER {
+                        manager = arg(args.len() / 4 - 1);
+                    }
+                }
+                (object, 1) if object == manager => device = arg(0),
+                (object, 0) if object == device && arg(0) != 0 => {
+                    for kind in ["echo", "foreign"] {
+                        let offer = next_offer;
+                        next_offer += 1;
+                        out.extend(message(device, 0, &offer.to_ne_bytes()));
+                        if kind == "foreign" {
+                            out.extend(message(offer, 0, &string_arg(TEXT_MIME)));
+                        }
+                        out.extend(message(device, 1, &offer.to_ne_bytes()));
+                    }
+                }
+                _ => {}
+            }
+            if stream.write_all(&out).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// A selection of another program inside the round trip of a write
+    /// reaches the next event pass. The sequence then counts it.
+    ///
+    /// Falsification: count only the changes of the pass itself in
+    /// `Client::pump`. The change of the round trip is then lost, and
+    /// the count assertion goes RED.
+    #[test]
+    fn a_change_inside_a_write_reaches_the_next_pass() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("display");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("a socket");
+        let display = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                fake_display(stream);
+            }
+        });
+        let display_name = WaylandDisplay {
+            display: path.to_string_lossy().into_owned(),
+            runtime_dir: None,
+        };
+        let mut client = Client::connect(&display_name)
+            .expect("the connect")
+            .expect("a client");
+        assert_eq!(client.pump().expect("a pass"), 0, "no change at the start");
+        let item = Payload {
+            kind: ItemType::Text,
+            data: b"hello".to_vec(),
+        };
+        client.write(&item, "abcdefghijkl").expect("the write");
+        let mut changes = 0;
+        for _ in 0..5 {
+            changes += client.pump().expect("a pass");
+        }
+        assert_eq!(changes, 1, "the change of the round trip");
+        drop(client);
+        display.join().expect("the display ends");
     }
 
     /// An answer reaches a slow reader whole. A reader that takes
