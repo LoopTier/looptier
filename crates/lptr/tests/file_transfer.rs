@@ -162,24 +162,43 @@ fn is_temporary_of(candidate: &str, name: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// One sample of a watcher: the names, and the size of the watched name
+/// when it exists.
+type Sample = (BTreeSet<String>, Option<u64>);
+
 /// A thread that samples the names of a folder until it stops.
 struct Watcher {
     /// Set to stop the thread.
     stop: Arc<AtomicBool>,
     /// The thread, which returns every sample in order.
-    thread: Option<std::thread::JoinHandle<Vec<BTreeSet<String>>>>,
+    thread: Option<std::thread::JoinHandle<Vec<Sample>>>,
 }
 
 impl Watcher {
     /// Start sampling a folder every millisecond.
     fn start(folder: &Path) -> Self {
+        Self::start_sized(folder, "")
+    }
+
+    /// Start sampling a folder every millisecond, with the size of the
+    /// file `name` in each sample.
+    fn start_sized(folder: &Path, name: &str) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let folder = folder.to_path_buf();
+        let name = name.to_string();
         let flag = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             let mut samples = Vec::new();
             while !flag.load(Ordering::Acquire) {
-                samples.push(names_in(&folder));
+                let names = names_in(&folder);
+                let size = if !name.is_empty() && names.contains(&name) {
+                    std::fs::metadata(folder.join(&name))
+                        .ok()
+                        .map(|meta| meta.len())
+                } else {
+                    None
+                };
+                samples.push((names, size));
                 std::thread::sleep(Duration::from_millis(1));
             }
             samples
@@ -190,8 +209,16 @@ impl Watcher {
         }
     }
 
-    /// Stop sampling and return the samples.
-    fn finish(mut self) -> Vec<BTreeSet<String>> {
+    /// Stop sampling and return the names of each sample.
+    fn finish(self) -> Vec<BTreeSet<String>> {
+        self.finish_sized()
+            .into_iter()
+            .map(|(names, _)| names)
+            .collect()
+    }
+
+    /// Stop sampling and return each sample with its size.
+    fn finish_sized(mut self) -> Vec<Sample> {
         self.stop.store(true, Ordering::Release);
         self.thread
             .take()
@@ -601,15 +628,14 @@ async fn cat_closed_pipe() {
 /// A full disk under stdout is no closed pipe. `file cat` and `file get
 /// <remote> -` into `/dev/full` exit 1 with the error of the system.
 ///
-/// The test runs on Linux only, because macOS has no `/dev/full`.
+/// The test runs on Linux only, because macOS has no `/dev/full`. On
+/// another host the run lists it as skipped, not as passed.
 ///
 /// Falsification: let `run_cat` treat every failed write as a closed
 /// pipe. Both commands then exit 0, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(target_os = "linux"), ignore = "the host has no /dev/full")]
 async fn cat_to_a_full_disk_fails() {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
     let transfer = Transfer::start().await;
     std::fs::write(transfer.home().join("a.bin"), random_bytes(300_000, 1)).expect("write");
     // A short text without a line end stays in the buffer of stdout
@@ -1004,12 +1030,23 @@ async fn put_temp_and_rename() {
         .expect("the time must apply");
     let expected = sha_of(&source);
 
-    let watcher = Watcher::start(&folder);
+    let watcher = Watcher::start_sized(&folder, "big.bin");
     let output = transfer
         .file(&["put", "big.bin", &transfer.remote("in")])
         .await;
-    let samples = watcher.finish();
+    let sized = watcher.finish_sized();
     assert_eq!(output.code, 0, "{}", output.stderr);
+    // A sample that holds the final name holds the whole file and no
+    // temporary name. The check covers every sample up to the exit.
+    for (names, size) in sized.iter().filter(|(names, _)| names.contains("big.bin")) {
+        assert_eq!(
+            names,
+            &BTreeSet::from(["big.bin".to_string()]),
+            "the final name never stands next to the temporary name"
+        );
+        assert_eq!(*size, Some(50 * MIB), "the final name holds the full size");
+    }
+    let samples: Vec<BTreeSet<String>> = sized.into_iter().map(|(names, _)| names).collect();
     let first_final = samples
         .iter()
         .position(|sample| sample.contains("big.bin"))
@@ -1216,8 +1253,6 @@ async fn put_lost_session() {
         *table = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
     }
     let dropped = Instant::now();
-    // The disk of the Target goes on: the writer takes its queued chunk.
-    transfer.files().release_write();
     let output = wait_for_output(Guard::new(child)).await;
     assert_eq!(output.code, 1, "{}", output.stderr);
     assert!(
@@ -1227,12 +1262,179 @@ async fn put_lost_session() {
         "the reason: {}",
         output.stderr
     );
+    // The writer stays held: the disk of the Target does not move.
     wait_until(CLEANUP_BOUND, "the temporary file goes", || {
         names_in(&home).is_empty()
     })
     .await;
-    assert!(dropped.elapsed() < CLEANUP_BOUND + Duration::from_secs(1));
+    assert!(dropped.elapsed() < CLEANUP_BOUND);
+    assert!(files.write_held(), "the writer is still held");
     assert_eq!(transfer.files().writes_cancelled(), 1);
+    transfer.files().release_write();
+}
+
+/// A client that dies while the Target writer is slow ends the write.
+/// The Target deletes its temporary file within 5 s, and the writer
+/// stays held during that check.
+///
+/// Falsification: drop the close watch of the client from the credit
+/// wait of `relay_write`. The relay then waits for credit, and the
+/// test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_killed_client_with_a_slow_target() {
+    let transfer = Transfer::start().await;
+    let source = std::fs::File::create(transfer.local().join("big.bin")).expect("create");
+    source.set_len(100 * MIB).expect("the size must apply");
+    drop(source);
+    transfer.files().hold_write_at(8 * MIB);
+    let mut guard = Guard::new(
+        transfer
+            .command(&["put", "big.bin", &transfer.remote("big.bin")])
+            .spawn()
+            .expect("the lptr binary must start"),
+    );
+    let files = Arc::clone(transfer.files());
+    wait_until(STATE_BOUND, "the write holds", || files.write_held()).await;
+    // The pipeline fills while the writer holds.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let home = transfer.home();
+    assert_eq!(names_in(&home).len(), 1, "one temporary file exists");
+    let pid = guard.pid().expect("the command runs").to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-KILL", &pid])
+        .status()
+        .expect("kill must run");
+    assert!(status.success());
+    let killed = Instant::now();
+    wait_until(CLEANUP_BOUND, "the command ends", || {
+        guard.try_code().is_some()
+    })
+    .await;
+    wait_until(CLEANUP_BOUND, "the temporary file goes", || {
+        names_in(&home).is_empty()
+    })
+    .await;
+    assert!(killed.elapsed() < CLEANUP_BOUND);
+    assert!(files.write_held(), "the writer is still held");
+    assert_eq!(files.writes_cancelled(), 1);
+    files.release_write();
+}
+
+/// A slow Target holds the client of a put. The Controller reads the
+/// next input of the client only after the Target took every sent byte.
+/// So the relay never holds more than one credit window.
+///
+/// Falsification: drop the credit wait before the next input of
+/// `relay_write`. The relay then reads ahead, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_reads_the_client_inside_the_credit() {
+    let transfer = Transfer::start().await;
+    let source = transfer.local().join("big.bin");
+    std::fs::write(&source, random_bytes(40 * MIB, 29)).expect("write");
+    let expected = sha_of(&source);
+    transfer.files().hold_write_at(2 * MIB);
+    let child = transfer
+        .command(&["put", "big.bin", &transfer.remote("big.bin")])
+        .spawn()
+        .expect("the lptr binary must start");
+    let files = Arc::clone(transfer.files());
+    wait_until(STATE_BOUND, "the write holds", || files.write_held()).await;
+    // The relay and the Target fill every queue while the writer holds.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let daemon = transfer.fixture.controllers[0].daemon();
+    let ahead = daemon
+        .files_put_ahead()
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        ahead > 0 && ahead <= MIB,
+        "the relay holds at most one window ahead of the Target: {ahead}"
+    );
+    files.release_write();
+    let output = wait_for_output(Guard::new(child)).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(sha_of(&transfer.home().join("big.bin")), expected);
+    let ahead = daemon
+        .files_put_ahead()
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(ahead <= MIB, "the bound holds to the end: {ahead}");
+}
+
+/// `file put -` from an open stdin that sends nothing ends at once on
+/// Ctrl-C with exit 130. An error of the Target ends such a put at once
+/// with exit 1 and the error text. Stdin stays open in both cases.
+///
+/// Falsification: drop the background shutdown of `run_async`. The
+/// command then waits for the end of stdin, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_stdin_open_ends_at_once() {
+    let transfer = Transfer::start().await;
+    let mut child = transfer
+        .command(&["put", "-", &transfer.remote("idle.bin")])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("the lptr binary must start");
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin.write_all(b"hello").expect("the bytes go in");
+    let mut guard = Guard::new(child);
+    let home = transfer.home();
+    wait_until(STATE_BOUND, "the Target holds its temporary file", || {
+        names_in(&home)
+            .iter()
+            .any(|name| is_temporary_of(name, "idle.bin"))
+    })
+    .await;
+    let pid = guard.pid().expect("the command runs").to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .expect("kill must run");
+    assert!(status.success());
+    let mut code = None;
+    wait_until(CLEANUP_BOUND, "Ctrl-C ends the command", || {
+        code = guard.try_code();
+        code.is_some()
+    })
+    .await;
+    assert_eq!(code, Some(130), "Ctrl-C exits 130");
+    wait_until(CLEANUP_BOUND, "the temporary file goes", || {
+        names_in(&home).is_empty()
+    })
+    .await;
+    drop(stdin);
+
+    transfer.files().fail_write_at(0);
+    let mut child = transfer
+        .command(&["put", "-", &transfer.remote("full.bin")])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the lptr binary must start");
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // More than one input, so the first input leaves the CLI.
+    stdin
+        .write_all(&random_bytes(3 * MIB, 31))
+        .expect("the bytes go in");
+    let started = Instant::now();
+    // Stdin closes only after the bound. A command that waits for it
+    // then ends late, and the check below fails.
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(CLEANUP_BOUND + Duration::from_secs(1));
+        drop(stdin);
+    });
+    let output = wait_for_output(Guard::new(child)).await;
+    assert!(
+        started.elapsed() < CLEANUP_BOUND,
+        "the error ends the command at once: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("the disk is full (ENOSPC)"),
+        "the error text: {}",
+        output.stderr
+    );
+    closer.join().expect("the closer must not panic");
+    assert!(names_in(&home).is_empty(), "no temporary file remains");
 }
 
 /// A local file that the CLI cannot read fails before any stream. The
