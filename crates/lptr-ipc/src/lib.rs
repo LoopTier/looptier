@@ -1594,6 +1594,31 @@ pub struct FileReadParams {
     /// A missing value lets the Service pick the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// Whether `path` names a folder tree to read.
+    ///
+    /// A tree read sends `entry`, `chunk`, and `entry_end` updates, and
+    /// its final carries a [`FileTreeResult`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
+}
+
+/// One entry that a tree transfer skipped, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSkipped {
+    /// The path of the entry, relative to the root of the tree.
+    #[serde(with = "serde_bytes")]
+    pub rel: Vec<u8>,
+    /// The error code that names the reason.
+    pub reason: String,
+}
+
+/// The final result of a tree read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTreeResult {
+    /// The number of files that the Target sent.
+    pub files: u64,
+    /// The entries that the Target skipped.
+    pub skipped: Vec<FileSkipped>,
 }
 
 /// One update of the `file_cat` and `file_get` reply streams.
@@ -1619,6 +1644,32 @@ pub enum FileReadUpdate {
         /// The bytes.
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
+    },
+    /// One entry of a tree read. The chunks of a file follow it.
+    Entry {
+        /// The path of the entry, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The kind: `folder`, `file`, or `link`.
+        kind: String,
+        /// The size in bytes at the walk.
+        size: u64,
+        /// The Unix mode bits.
+        mode: u32,
+        /// The modification time: RFC 3339, UTC, nanoseconds when known.
+        mtime: String,
+        /// The target text of a link.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+        target: Option<Vec<u8>>,
+    },
+    /// The end of the bytes of one file of a tree read.
+    EntryEnd {
+        /// The path of the file, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The SHA-256 of the bytes that the Target read.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
     },
 }
 

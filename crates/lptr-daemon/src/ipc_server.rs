@@ -1235,6 +1235,10 @@ async fn handle_files_flow(
     let Some((point, network, request)) = files_request(cmd, params) else {
         return timed_write_msg(writer, &invalid()).await;
     };
+    let tree = matches!(
+        request,
+        lptr_cap_files::files_msg::FilesMsg::TreeRead { .. }
+    );
     // The codec checks every bound of the request.
     let Ok(body) = lptr_cap_files::files_msg::encode(&request) else {
         return timed_write_msg(writer, &invalid()).await;
@@ -1285,6 +1289,7 @@ async fn handle_files_flow(
         CMD_FILE_LS => relay_listing(&mut target, writer).await,
         CMD_FILE_STAT => relay_stat(&mut target, writer).await,
         CMD_FILE_PUT => relay_write(&mut target, writer).await,
+        _ if tree => relay_tree_read(&mut target, writer).await,
         _ => relay_read(&mut target, writer).await,
     };
     client.abort();
@@ -1313,7 +1318,12 @@ fn files_request(
         }
         CMD_FILE_CAT | CMD_FILE_GET => {
             let p: FileReadParams = decode_body(params).ok()?;
-            Some((p.point, p.network, FilesMsg::Read { path: p.path }))
+            let request = if p.recursive && cmd == CMD_FILE_GET {
+                FilesMsg::TreeRead { path: p.path }
+            } else {
+                FilesMsg::Read { path: p.path }
+            };
+            Some((p.point, p.network, request))
         }
         CMD_FILE_PUT => {
             let p: FilePutParams = decode_body(params).ok()?;
@@ -1632,6 +1642,86 @@ async fn relay_read(
                 return timed_write_msg(writer, &ServerMsg::err(error)).await;
             }
             // Every other message breaks the order of a read.
+            _ => {
+                let reply = target.violation().await;
+                return timed_write_msg(writer, &reply).await;
+            }
+        };
+        let body = encode_body(&update)?;
+        write_msg(writer, &ServerMsg::Update { body }).await?;
+        target.grant(taken).await;
+    }
+}
+
+/// Relay a read of one folder tree to the client.
+///
+/// Each `entry` becomes one entry update, each `chunk` one chunk update,
+/// and each `file_end` one entry end update. `tree_end` becomes the
+/// final with the file count and the skipped entries. An error of the
+/// Target becomes the final error, at any point. The credit of one
+/// message returns after its update reaches the client, as in a read.
+async fn relay_tree_read(
+    target: &mut FilesTarget<'_>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    use lptr_cap_files::files_msg::FilesMsg;
+    // A chunk belongs to the file of the last entry.
+    let mut in_file = false;
+    loop {
+        let (message, taken) = match target.next().await {
+            FilesNext::Message(message, taken) => (message, taken),
+            other => return files_wait_end(&other, writer).await,
+        };
+        let update = match (message, in_file) {
+            (
+                FilesMsg::TreeEntry {
+                    rel,
+                    kind,
+                    size,
+                    mode,
+                    mtime,
+                    target: link,
+                },
+                false,
+            ) => {
+                in_file = kind == lptr_cap_files::files_msg::EntryKind::File;
+                FileReadUpdate::Entry {
+                    rel: rel.0,
+                    kind: kind.as_word().to_string(),
+                    size,
+                    mode,
+                    mtime,
+                    target: link.map(|link| link.0),
+                }
+            }
+            (FilesMsg::Chunk { data }, true) => FileReadUpdate::Chunk { data },
+            (FilesMsg::FileEnd { rel, sha256 }, true) => {
+                in_file = false;
+                FileReadUpdate::EntryEnd { rel: rel.0, sha256 }
+            }
+            (FilesMsg::TreeEnd { files, skipped }, false) => {
+                target.grant(taken).await;
+                let result = FileTreeResult {
+                    files,
+                    skipped: skipped
+                        .into_iter()
+                        .map(|skipped| FileSkipped {
+                            rel: skipped.rel.0,
+                            reason: skipped.reason,
+                        })
+                        .collect(),
+                };
+                let reply = match encode_body(&result) {
+                    Ok(body) => ServerMsg::ok_result(body),
+                    Err(_) => exec_session_lost(),
+                };
+                return timed_write_msg(writer, &reply).await;
+            }
+            (FilesMsg::Error { code, path, errno }, _) => {
+                let error = file_error(&code, path.map(|path| path.0), errno);
+                return timed_write_msg(writer, &ServerMsg::err(error)).await;
+            }
+            // Every other message breaks the order of a tree read.
             _ => {
                 let reply = target.violation().await;
                 return timed_write_msg(writer, &reply).await;
