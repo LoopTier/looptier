@@ -412,6 +412,15 @@ impl FilesService {
                 recursive,
                 dry_run,
             } => {
+                // An empty path names the home for every other request.
+                // A remove refuses it, so an unset variable of a shell
+                // never removes the home. `~` and `.` still name it.
+                if path.is_empty() {
+                    let error = FileError::new(lptr_ipc::ERR_NAME_INVALID, &PathBuf::new());
+                    let _ = send_error(&mut stream, &error).await;
+                    stream.close().await;
+                    return;
+                }
                 let request = manage::ManageRequest::Remove {
                     path: fs::resolve(&home, &path),
                     recursive,
@@ -1034,6 +1043,91 @@ mod tests {
         assert_eq!(code_of(&missing), lptr_ipc::ERR_NOT_FOUND);
         let root = manage(&service, remove("/", true, true)).await;
         assert_eq!(code_of(&root), lptr_ipc::ERR_NAME_INVALID);
+    }
+
+    /// A remove without `recursive` refuses a folder with a child, and
+    /// the child stays. An empty folder goes with a count of one.
+    ///
+    /// Falsification: remove the folder with `remove_dir_all` without
+    /// `recursive`. The child then goes, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_without_recursive_keeps_a_child() {
+        let (dir, service) = managed();
+        let home = dir.path();
+        let full = home.join("full");
+        std::fs::create_dir(&full).expect("mkdir");
+        std::fs::write(full.join("keep.txt"), b"KEEP").expect("write");
+        std::fs::create_dir(home.join("empty")).expect("mkdir");
+        let remove = |path: &str, dry_run| FilesMsg::Remove {
+            path: path.into(),
+            recursive: false,
+            dry_run,
+        };
+
+        let refused = manage(&service, remove("full", false)).await;
+        assert_eq!(code_of(&refused), lptr_ipc::ERR_NOT_EMPTY);
+        let FilesMsg::Error { path, .. } = &refused else {
+            panic!("an error answer: {refused:?}");
+        };
+        assert_eq!(
+            path.as_ref(),
+            Some(&wire(&full)),
+            "the error names the folder"
+        );
+        assert_eq!(
+            std::fs::read(full.join("keep.txt")).expect("the child stays"),
+            b"KEEP"
+        );
+        let planned = manage(&service, remove("full", true)).await;
+        assert_eq!(code_of(&planned), lptr_ipc::ERR_NOT_EMPTY);
+
+        assert_eq!(
+            manage(&service, remove("empty", false)).await,
+            FilesMsg::Removed {
+                path: wire(&home.join("empty")),
+                count: 1,
+            }
+        );
+        assert!(!home.join("empty").exists());
+    }
+
+    /// A hostile Controller sends a `remove` with an empty path. The
+    /// Target refuses it with `name_invalid` and removes nothing. `~`
+    /// and `.` still name the home, and a stat of the empty path too.
+    ///
+    /// Falsification: drop the empty check of the stream task. The
+    /// empty path then resolves to the home, the home goes, and the
+    /// test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_remove_path_is_refused() {
+        let (dir, service) = managed();
+        let home = dir.path().to_path_buf();
+        std::fs::write(home.join("a.txt"), b"A").expect("write");
+        let remove = |path: &str, dry_run| FilesMsg::Remove {
+            path: path.into(),
+            recursive: true,
+            dry_run,
+        };
+
+        for dry_run in [false, true] {
+            let refused = manage(&service, remove("", dry_run)).await;
+            assert_eq!(code_of(&refused), lptr_ipc::ERR_NAME_INVALID, "{dry_run}");
+        }
+        assert!(home.join("a.txt").exists(), "the home keeps its content");
+
+        for named in ["~", "."] {
+            let plan = manage(&service, remove(named, true)).await;
+            let FilesMsg::Plan { entries, .. } = plan else {
+                panic!("a plan for {named}: {plan:?}");
+            };
+            assert!(entries.contains(&wire(&home)), "{named} names the home");
+            assert!(entries.contains(&wire(&home.join("a.txt"))));
+        }
+        match manage(&service, FilesMsg::Stat { path: "".into() }).await {
+            FilesMsg::StatInfo { path, .. } => assert_eq!(path, wire(&home)),
+            other => panic!("a stat of the home: {other:?}"),
+        }
+        assert!(home.join("a.txt").exists(), "a dry run changes nothing");
     }
 
     /// A folder that the user cannot change gives `permission_denied`

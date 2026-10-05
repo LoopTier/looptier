@@ -59,8 +59,9 @@ fn wire(path: &Path) -> WireBytes {
 
 /// Check that a path ends in a name that a person can manage.
 ///
-/// The home itself, a root, and a path that ends in `..` give
-/// `name_invalid`.
+/// A root and a path that ends in `..` give `name_invalid`. The home
+/// itself passes, as `~` and `.` name it. The stream task refuses an
+/// empty `remove` path before it resolves the path.
 fn checked(path: &Path) -> Result<&Path, FileError> {
     match path.file_name() {
         Some(_) => Ok(path),
@@ -205,19 +206,23 @@ fn rename(from: &Path, to: &Path, overwrite: bool, dry_run: bool) -> Result<File
 }
 
 /// Remove one path. A folder with content needs `recursive`.
+///
+/// Without `recursive` a folder goes with one `rmdir`. The system then
+/// refuses a folder with content, also a child that appeared a moment
+/// ago. A dry run reads the folder, because it changes nothing.
 fn remove(path: &Path, recursive: bool, dry_run: bool) -> Result<FilesMsg, FileError> {
     let meta = fs::symlink_metadata(path).map_err(|error| FileError::from_io(&error, path))?;
     let folder = meta.is_dir();
-    if folder && !recursive {
-        let empty = fs::read_dir(path)
-            .map_err(|error| FileError::from_io(&error, path))?
-            .next()
-            .is_none();
-        if !empty {
-            return Err(FileError::new(ERR_NOT_EMPTY, path));
-        }
-    }
     if dry_run {
+        if folder && !recursive {
+            let empty = fs::read_dir(path)
+                .map_err(|error| FileError::from_io(&error, path))?
+                .next()
+                .is_none();
+            if !empty {
+                return Err(FileError::new(ERR_NOT_EMPTY, path));
+            }
+        }
         let mut plan = Plan::default();
         if folder {
             walk_down(path, &mut |visited| plan.add(visited))?;
@@ -226,10 +231,17 @@ fn remove(path: &Path, recursive: bool, dry_run: bool) -> Result<FilesMsg, FileE
         }
         return Ok(plan.message());
     }
-    let count = if folder {
+    let count = if folder && recursive {
         let count = walk_down(path, &mut |_| {})?;
         fs::remove_dir_all(path).map_err(|error| FileError::from_io(&error, path))?;
         count
+    } else if folder {
+        fs::remove_dir(path).map_err(|error| match error.raw_os_error() {
+            // POSIX allows `EEXIST` for a folder with content.
+            Some(libc::ENOTEMPTY | libc::EEXIST) => FileError::new(ERR_NOT_EMPTY, path),
+            _ => FileError::from_io(&error, path),
+        })?;
+        1
     } else {
         fs::remove_file(path).map_err(|error| FileError::from_io(&error, path))?;
         1
