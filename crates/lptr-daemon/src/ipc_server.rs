@@ -268,6 +268,10 @@ async fn handle_one_request(
                 || cmd == CMD_FILE_CAT
                 || cmd == CMD_FILE_GET
                 || cmd == CMD_FILE_PUT
+                || cmd == CMD_FILE_MKDIR
+                || cmd == CMD_FILE_TOUCH
+                || cmd == CMD_FILE_MV
+                || cmd == CMD_FILE_RM
             {
                 handle_files_flow(daemon, &cmd, &params, reader, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_NEW
@@ -1253,15 +1257,15 @@ async fn read_files_client(
     }
 }
 
-/// Handle `file_ls`, `file_stat`, `file_cat`, `file_get`, and
-/// `file_put`.
+/// Handle `file_ls`, `file_stat`, `file_cat`, `file_get`, `file_put`,
+/// and the four manage commands.
 ///
 /// The flow builds one request of the files protocol and opens one
 /// `files` stream to the Point. The open follows a terminal command. It
 /// takes the dial gate of the Point, settles the Session, and reads the
 /// answer of the Target gate. A listing sends one update per part and
-/// one final. A stat sends one final. A read sends the head and each
-/// chunk as updates, then one final.
+/// one final. A stat and a manage command send one final. A read sends
+/// the head and each chunk as updates, then one final.
 ///
 /// Each wait for a message of the Target ends after [`EXEC_ACK_BOUND`].
 /// A Target that stays silent that long ends the command. The flow also
@@ -1333,6 +1337,9 @@ async fn handle_files_flow(
     let result = match cmd {
         CMD_FILE_LS => relay_listing(&mut target, writer).await,
         CMD_FILE_STAT => relay_stat(&mut target, writer).await,
+        CMD_FILE_MKDIR | CMD_FILE_TOUCH | CMD_FILE_MV | CMD_FILE_RM => {
+            relay_manage(&mut target, writer).await
+        }
         CMD_FILE_PUT if tree => relay_tree_write(&mut target, writer).await,
         CMD_FILE_PUT => relay_write(&mut target, writer).await,
         _ if tree => relay_tree_read(&mut target, writer).await,
@@ -1361,6 +1368,34 @@ fn files_request(
         CMD_FILE_STAT => {
             let p: FileStatParams = decode_body(params).ok()?;
             Some((p.point, p.network, FilesMsg::Stat { path: p.path }))
+        }
+        CMD_FILE_MKDIR | CMD_FILE_TOUCH => {
+            let p: FilePathParams = decode_body(params).ok()?;
+            let request = if cmd == CMD_FILE_MKDIR {
+                FilesMsg::Mkdir { path: p.path }
+            } else {
+                FilesMsg::Touch { path: p.path }
+            };
+            Some((p.point, p.network, request))
+        }
+        CMD_FILE_MV => {
+            let p: FileMvParams = decode_body(params).ok()?;
+            let request = FilesMsg::Rename {
+                from: p.from,
+                to: p.to,
+                overwrite: p.overwrite,
+                dry_run: p.dry_run,
+            };
+            Some((p.point, p.network, request))
+        }
+        CMD_FILE_RM => {
+            let p: FileRmParams = decode_body(params).ok()?;
+            let request = FilesMsg::Remove {
+                path: p.path,
+                recursive: p.recursive,
+                dry_run: p.dry_run,
+            };
+            Some((p.point, p.network, request))
         }
         CMD_FILE_CAT | CMD_FILE_GET => {
             let p: FileReadParams = decode_body(params).ok()?;
@@ -1655,6 +1690,53 @@ async fn relay_stat(
             ServerMsg::err(file_error(&code, path.map(|path| path.0), errno))
         }
         _ => target.violation().await,
+    };
+    timed_write_msg(writer, &reply).await
+}
+
+/// Relay the one answer of a manage request to the client.
+///
+/// `done`, `removed`, and `plan` become the final result. An error of
+/// the Target becomes the final error.
+async fn relay_manage(
+    target: &mut FilesTarget<'_>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    use lptr_cap_files::files_msg::FilesMsg;
+    let message = match target.next().await {
+        FilesNext::Message(message, taken) => {
+            target.grant(taken).await;
+            message
+        }
+        other => return files_wait_end(&other, writer).await,
+    };
+    let bytes = |path: lptr_cap_files::files_msg::WireBytes| path.0;
+    let result = match message {
+        FilesMsg::Done { path, from, to } => FileManageResult::Done {
+            path: path.map(bytes),
+            from: from.map(bytes),
+            to: to.map(bytes),
+        },
+        FilesMsg::Removed { path, count } => FileManageResult::Removed {
+            path: path.0,
+            count,
+        },
+        FilesMsg::Plan { entries, more } => FileManageResult::Plan {
+            entries: entries.into_iter().map(bytes).collect(),
+            more,
+        },
+        FilesMsg::Error { code, path, errno } => {
+            let error = file_error(&code, path.map(|path| path.0), errno);
+            return timed_write_msg(writer, &ServerMsg::err(error)).await;
+        }
+        _ => {
+            let reply = target.violation().await;
+            return timed_write_msg(writer, &reply).await;
+        }
+    };
+    let reply = match encode_body(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(_) => exec_session_lost(),
     };
     timed_write_msg(writer, &reply).await
 }

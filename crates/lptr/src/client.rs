@@ -245,7 +245,8 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         CMD_TERMINAL_RESULT => None,
         CMD_TERMINAL_EXEC | CMD_TERMINAL_NEW | CMD_TERMINAL_ATTACH | CMD_TERMINAL_LIST
         | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
-        CMD_FILE_LS | CMD_FILE_STAT | CMD_FILE_CAT | CMD_FILE_GET | CMD_FILE_PUT => {
+        CMD_FILE_LS | CMD_FILE_STAT | CMD_FILE_CAT | CMD_FILE_GET | CMD_FILE_PUT
+        | CMD_FILE_MKDIR | CMD_FILE_TOUCH | CMD_FILE_MV | CMD_FILE_RM => {
             Some(FILES_FIRST_READ_TIMEOUT_SECS)
         }
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
@@ -1146,6 +1147,10 @@ mod tests {
             (CMD_FILE_CAT, Some(180)),
             (CMD_FILE_GET, Some(180)),
             (CMD_FILE_PUT, Some(180)),
+            (CMD_FILE_MKDIR, Some(180)),
+            (CMD_FILE_TOUCH, Some(180)),
+            (CMD_FILE_MV, Some(180)),
+            (CMD_FILE_RM, Some(180)),
         ];
         let mut surface: Vec<&str> = REQUEST_KINDS
             .iter()

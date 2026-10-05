@@ -610,6 +610,24 @@ pub const CMD_FILE_GET: &str = "file_get";
 /// bytes as [`FilePutInput`] messages. The final carries
 /// [`FilePutResult`].
 pub const CMD_FILE_PUT: &str = "file_put";
+/// Command name: make one folder on a Point.
+///
+/// The reply is one final with [`FileManageResult::Done`].
+pub const CMD_FILE_MKDIR: &str = "file_mkdir";
+/// Command name: create an empty file on a Point, or set its time to now.
+///
+/// The reply is one final with [`FileManageResult::Done`].
+pub const CMD_FILE_TOUCH: &str = "file_touch";
+/// Command name: rename or move one path on a Point.
+///
+/// The reply is one final with [`FileManageResult::Done`], or with
+/// [`FileManageResult::Plan`] for a dry run.
+pub const CMD_FILE_MV: &str = "file_mv";
+/// Command name: remove one path on a Point.
+///
+/// The reply is one final with [`FileManageResult::Removed`], or with
+/// [`FileManageResult::Plan`] for a dry run.
+pub const CMD_FILE_RM: &str = "file_rm";
 
 /// Every request kind of the IPC surface.
 ///
@@ -656,6 +674,10 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_FILE_CAT,
     CMD_FILE_GET,
     CMD_FILE_PUT,
+    CMD_FILE_MKDIR,
+    CMD_FILE_TOUCH,
+    CMD_FILE_MV,
+    CMD_FILE_RM,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1582,6 +1604,112 @@ pub struct FileStatParams {
     pub network: Option<String>,
 }
 
+/// Parameters for the `file_mkdir` and `file_touch` commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilePathParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path on the Point, as the person wrote it.
+    pub path: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// Parameters for the `file_mv` command.
+///
+/// Both paths name places on the one Point of `point`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileMvParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path that moves, as the person wrote it.
+    pub from: String,
+    /// The new path, as the person wrote it.
+    pub to: String,
+    /// Whether an existing `to` is replaced.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Whether the reply is the plan only. A dry run changes nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// Parameters for the `file_rm` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRmParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path to remove, as the person wrote it. It is never empty.
+    pub path: String,
+    /// Whether a folder goes with its content.
+    #[serde(default)]
+    pub recursive: bool,
+    /// Whether the reply is the plan only. A dry run changes nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// The result of `file_mkdir`, `file_touch`, `file_mv`, and `file_rm`.
+///
+/// Every path is the absolute path on the Point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileManageResult {
+    /// The folder or the file exists now, or the path moved.
+    Done {
+        /// The path of `file_mkdir` and `file_touch`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_serde_bytes"
+        )]
+        path: Option<Vec<u8>>,
+        /// The old path of `file_mv`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_serde_bytes"
+        )]
+        from: Option<Vec<u8>>,
+        /// The new path of `file_mv`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_serde_bytes"
+        )]
+        to: Option<Vec<u8>>,
+    },
+    /// The path is gone.
+    Removed {
+        /// The removed path.
+        #[serde(with = "serde_bytes")]
+        path: Vec<u8>,
+        /// The number of removed paths: the path and its content.
+        count: u64,
+    },
+    /// The paths that the request would change. Nothing changed.
+    Plan {
+        /// The listed paths.
+        #[serde(with = "vec_serde_bytes")]
+        entries: Vec<Vec<u8>>,
+        /// The number of paths that the list leaves out.
+        more: u64,
+    },
+}
+
 /// Parameters for the `file_cat` and `file_get` commands.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileReadParams {
@@ -2290,6 +2418,33 @@ mod option_serde_bytes {
     ) -> Result<Option<Vec<u8>>, D::Error> {
         Option::<serde_bytes::ByteBuf>::deserialize(deserializer)
             .map(|opt| opt.map(|bb| bb.into_vec()))
+    }
+}
+
+/// Serde helper module for `Vec<Vec<u8>>` that encodes each item as one
+/// CBOR byte string.
+mod vec_serde_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Serialize a list of byte vectors, each as a byte string.
+    pub fn serialize<S: Serializer>(value: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
+        let items: Vec<&serde_bytes::Bytes> = value
+            .iter()
+            .map(|bytes| serde_bytes::Bytes::new(bytes))
+            .collect();
+        items.serialize(serializer)
+    }
+
+    /// Deserialize a list of byte strings.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Vec<u8>>, D::Error> {
+        Vec::<serde_bytes::ByteBuf>::deserialize(deserializer).map(|items| {
+            items
+                .into_iter()
+                .map(serde_bytes::ByteBuf::into_vec)
+                .collect()
+        })
     }
 }
 
