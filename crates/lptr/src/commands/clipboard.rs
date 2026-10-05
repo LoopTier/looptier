@@ -70,9 +70,10 @@ pub enum InputError {
 
 /// Read the item of a `clipboard set` from its source.
 ///
-/// A file that starts with the PNG signature is an image. Every other
-/// input is text and must be valid UTF-8. A file that starts with the
-/// signature of another image format gives [`InputError::NotPng`].
+/// A file that starts with the PNG signature is an image. A file that
+/// starts with the signature of another image format gives
+/// [`InputError::NotPng`], also when its bytes are valid UTF-8. Every
+/// other input is text and must be valid UTF-8.
 pub fn read_item(source: &SetSource) -> Result<SetItem, InputError> {
     let (data, png_allowed) = match source {
         SetSource::Text(text) => (text.as_bytes().to_vec(), false),
@@ -99,10 +100,10 @@ fn item_of(data: Vec<u8>, png_allowed: bool) -> Result<SetItem, InputError> {
             data,
         });
     }
+    if png_allowed && is_other_image(&data) {
+        return Err(InputError::NotPng);
+    }
     if std::str::from_utf8(&data).is_err() {
-        if png_allowed && is_other_image(&data) {
-            return Err(InputError::NotPng);
-        }
         return Err(InputError::NotText);
     }
     Ok(SetItem { kind: "text", data })
@@ -112,7 +113,8 @@ fn item_of(data: Vec<u8>, png_allowed: bool) -> Result<SetItem, InputError> {
 /// format other than PNG.
 ///
 /// The formats are JPEG, GIF, WebP, TIFF, BMP, and the HEIF family
-/// (HEIC and AVIF). The caller checks only bytes that are no UTF-8.
+/// (HEIC and AVIF). Several of these signatures are valid UTF-8, so the
+/// check comes before the text check.
 fn is_other_image(data: &[u8]) -> bool {
     const HEIF_BRANDS: [&[u8]; 5] = [b"heic", b"heix", b"mif1", b"avif", b"avis"];
     data.starts_with(&[0xff, 0xd8, 0xff])
@@ -121,11 +123,27 @@ fn is_other_image(data: &[u8]) -> bool {
         || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP".as_slice()))
         || data.starts_with(b"II*\0")
         || data.starts_with(b"MM\0*")
-        || data.starts_with(b"BM")
+        || is_bmp(data)
         || (data.get(4..8) == Some(b"ftyp".as_slice())
             && data
                 .get(8..12)
                 .is_some_and(|brand| HEIF_BRANDS.contains(&brand)))
+}
+
+/// Return true for the file header of a BMP image.
+///
+/// Plain text can start with `BM`. The header therefore must also hold
+/// the file length at bytes 2 to 6 and zero at bytes 6 to 10.
+fn is_bmp(data: &[u8]) -> bool {
+    let (Some(size), Some(reserved)) = (data.get(2..6), data.get(6..10)) else {
+        return false;
+    };
+    let size = size
+        .try_into()
+        .map(u32::from_le_bytes)
+        .ok()
+        .and_then(|size| usize::try_from(size).ok());
+    data.starts_with(b"BM") && size == Some(data.len()) && reserved == [0; 4]
 }
 
 /// The error of a text that is not valid UTF-8.
@@ -672,6 +690,32 @@ mod tests {
             item_of(vec![0x00, 0xff, 0xd8], true),
             Err(InputError::NotText)
         ));
+    }
+
+    /// A GIF and a BMP whose bytes are valid UTF-8 still give `not_png`.
+    /// A text that starts with `BM` stays text.
+    ///
+    /// Falsification: check UTF-8 before the image signatures in
+    /// `item_of`. The GIF assertion goes RED. Take every `BM` start as a
+    /// BMP in `is_bmp`. The text assertion goes RED.
+    #[test]
+    fn image_signatures_come_before_the_text_check() {
+        // An unchanged GIF header of a 1x1 image with its trailer.
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
+        assert!(std::str::from_utf8(&gif).is_ok(), "the GIF is valid UTF-8");
+        assert!(matches!(item_of(gif, true), Err(InputError::NotPng)));
+        // A 2x2 black BMP of 70 bytes: the file and DIB headers, then
+        // two rows of 6 bytes with 2 bytes of padding each.
+        let mut bmp = b"BM\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00".to_vec();
+        bmp.extend_from_slice(b"\x28\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00");
+        bmp.extend_from_slice(b"\x01\x00\x18\x00\x00\x00\x00\x00\x10\x00\x00\x00");
+        bmp.extend_from_slice(&[0; 16]);
+        bmp.extend_from_slice(&[0; 16]);
+        assert_eq!(bmp.len(), 70);
+        assert!(std::str::from_utf8(&bmp).is_ok(), "the BMP is valid UTF-8");
+        assert!(matches!(item_of(bmp, true), Err(InputError::NotPng)));
+        let text = item_of(b"BMW makes cars.".to_vec(), true).expect("a text");
+        assert_eq!(text.kind, "text");
     }
 
     /// A received image must start with the PNG signature.
