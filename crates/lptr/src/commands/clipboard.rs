@@ -1003,6 +1003,36 @@ mod tests {
         assert_eq!(text.kind, "text");
     }
 
+    /// The strict BMP rule needs the file length in the size field. A
+    /// BMP whose size field is wrong is therefore no BMP. Its bytes then
+    /// meet the text check: bytes that are no UTF-8 give `not_text`, and
+    /// bytes below 0x80 go as text. The same bytes with the right size
+    /// field give `not_png`.
+    ///
+    /// Falsification: drop the size check in `is_bmp`. The wrong size
+    /// field then gives `not_png`, and the case goes RED.
+    #[test]
+    fn a_bmp_with_a_wrong_size_field_is_no_bmp() {
+        let bmp = |size: u8, pixel: u8| {
+            let mut bmp = b"BM".to_vec();
+            bmp.extend_from_slice(&[size, 0, 0, 0, 0, 0, 0, 0, 0x36, 0, 0, 0]);
+            bmp.extend_from_slice(&[0x28; 40]);
+            bmp.extend_from_slice(&[pixel; 16]);
+            bmp
+        };
+        assert_eq!(bmp(70, 0).len(), 70);
+        assert!(matches!(
+            item_of(bmp(70, 0xff), true),
+            Err(InputError::NotPng)
+        ));
+        assert!(matches!(
+            item_of(bmp(71, 0xff), true),
+            Err(InputError::NotText)
+        ));
+        let text = item_of(bmp(71, 0x20), true).expect("bytes below 0x80 go as text");
+        assert_eq!(text.kind, "text");
+    }
+
     /// A received image must start with the PNG signature.
     ///
     /// Falsification: pass every image in `checked_image`. The JPEG

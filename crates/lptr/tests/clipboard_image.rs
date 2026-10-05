@@ -233,7 +233,7 @@ async fn get_image() {
 /// breaks the protocol. `get` exits 1 with the typed error `not_text`,
 /// and no byte reaches the standard output.
 ///
-/// Falsification: accept every end type in `relay_get`
+/// Falsification: accept every end type in `end_fits`
 /// (`lptr-daemon/src/clipboard.rs`). The PNG then reaches the output,
 /// and the exit assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -259,6 +259,46 @@ async fn hostile_end_type() {
         got.stderr
     );
     assert!(got.stdout.is_empty(), "no byte reaches the output");
+}
+
+/// A Target whose end contradicts its header or its chunks breaks the
+/// protocol. The header can give another size than the end, or the
+/// chunks can hold fewer bytes than the end gives. Each time `get`
+/// exits 1 with the typed error `not_text`, and no byte reaches the
+/// standard output.
+///
+/// Falsification: drop the size match of the header in `end_fits`
+/// (`lptr-daemon/src/clipboard.rs`). The first fault then passes the
+/// relay, and the case goes RED. Drop the check of the received bytes.
+/// The second fault then reaches the CLI as a wrong hash, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hostile_end_size() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(Snapshot {
+        text: Some(b"hello".to_vec()),
+        ..Snapshot::default()
+    });
+    for fault in [AnswerFault::HeaderSize, AnswerFault::ShortData] {
+        fixture
+            .target
+            .daemon()
+            .clipboard()
+            .answer_fault_for_test(fault);
+        let got = clipboard(&fixture, 0, &["get"]).await;
+        assert_eq!(got.code, 1, "{fault:?} fails: {}", got.stderr);
+        assert!(
+            got.stderr
+                .contains(&english().get("error-clipboard-not-text")),
+            "{fault:?}: {}",
+            got.stderr
+        );
+        assert!(
+            got.stdout.is_empty(),
+            "{fault:?}: no byte reaches the output"
+        );
+    }
 }
 
 /// With text and an image, `get` prints the text. `--json` lists both
