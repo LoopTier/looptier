@@ -28,6 +28,9 @@ const FIRST_BOUND: Duration = Duration::from_secs(15);
 /// The bound of the end of a watch after a revoke or a lost Session.
 const END_BOUND: Duration = Duration::from_secs(5);
 
+/// The pause of a watch before each new read after a busy read.
+const BUSY_PAUSE: Duration = Duration::from_millis(250);
+
 /// The catalog key of the reason of a Session that the Target dropped.
 const LOST_SESSION_KEY: &str = "error-session-lost";
 
@@ -744,10 +747,8 @@ async fn busy_read() {
     // time.
     let calls = calls.join().expect("the read clock ends");
     let paused = calls[calls.len() - 1].duration_since(calls[CALLS_PER_READ as usize - 1]);
-    assert!(
-        paused >= lptr_cap_clipboard::WATCH_BUSY_PAUSE * 3,
-        "three busy pauses: {paused:?}"
-    );
+    // The spec value, not the constant: a changed constant must fail.
+    assert!(paused >= BUSY_PAUSE * 3, "three busy pauses: {paused:?}");
     let header = watch.err_line(CHANGE_BOUND).expect("a header line");
     assert!(header.contains("text, 4 bytes"), "{header}");
 
