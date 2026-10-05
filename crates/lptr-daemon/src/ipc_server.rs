@@ -890,15 +890,25 @@ async fn open_capability_stream_after(
     };
     // The first open can meet the drain of its Session. It then retries
     // once on the active Session of the peer.
-    let failed = match open_gated_stream(daemon, &peer, network.as_ref(), waits, capability, None).await {
-        Ok(handle) => return Ok((handle, peer)),
-        Err(OpenEnd::Reply(reply)) => return Err(reply),
-        Err(OpenEnd::Retry(failed, trigger)) => {
-            log_retry(&peer, failed, trigger);
-            failed
-        }
-    };
-    match open_gated_stream(daemon, &peer, network.as_ref(), waits, capability, Some(failed)).await {
+    let failed =
+        match open_gated_stream(daemon, &peer, network.as_ref(), waits, capability, None).await {
+            Ok(handle) => return Ok((handle, peer)),
+            Err(OpenEnd::Reply(reply)) => return Err(reply),
+            Err(OpenEnd::Retry(failed, trigger)) => {
+                log_retry(&peer, failed, trigger);
+                failed
+            }
+        };
+    match open_gated_stream(
+        daemon,
+        &peer,
+        network.as_ref(),
+        waits,
+        capability,
+        Some(failed),
+    )
+    .await
+    {
         Ok(handle) => Ok((handle, peer)),
         Err(OpenEnd::Reply(reply)) => Err(reply),
         // The retry reports each failure, so this arm takes no input.
@@ -1070,7 +1080,9 @@ async fn open_gated_stream(
             if code == ERR_SESSION_DRAINING && first {
                 return Err(OpenEnd::Retry(session.id(), RetryTrigger::DrainRefusal));
             }
-            return Err(OpenEnd::Reply(ServerMsg::err(stream_refusal(&code, capability))));
+            return Err(OpenEnd::Reply(ServerMsg::err(stream_refusal(
+                &code, capability,
+            ))));
         }
         Err(_) => return Err(OpenEnd::Reply(exec_session_lost())),
     }
