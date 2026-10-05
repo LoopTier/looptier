@@ -196,9 +196,9 @@ enum ClipboardAction {
     /// The text goes to the standard output unchanged, with no added
     /// newline. With `--image`, the PNG image of the Point goes to a file
     /// or to the standard output. With `--watch`, the command prints the
-    /// current item and then each change until you stop it: one header
-    /// line on stderr per item, the text on stdout. Without `<point>`,
-    /// the command uses `LPTR_POINT` or the default Point of
+    /// current item and then each change until you stop it. Each item
+    /// gets one header line on stderr and its text on stdout. Without
+    /// `<point>`, the command uses `LPTR_POINT` or the default Point of
     /// `lptr point use`.
     ///
     /// Example: `lptr clipboard get <point> --image shot.png`.

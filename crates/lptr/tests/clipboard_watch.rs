@@ -168,8 +168,8 @@ async fn clipboard(fixture: &Fixture, controller: usize, arguments: &[&str]) -> 
 }
 
 /// A watch prints the current item first. Then it prints each change
-/// within one second: three local copies with the Target origin and a
-/// rising sequence, and two sets with the origin of their Controller.
+/// within one second. Three local copies show the Target origin and a
+/// rising sequence. Two sets show the origin of their Controller.
 ///
 /// Falsification: count the current item as seen in `serve_watch`
 /// (`lptr-cap-clipboard/src/lib.rs`). The first line then misses, and
@@ -255,7 +255,7 @@ async fn concealed_skip() {
     assert_eq!(item["concealed"], true);
 }
 
-/// A client that reads nothing for 3 s while 50 copies of 1 MiB come
+/// A client reads nothing for 3 s while 50 copies of 1 MiB come. It
 /// gets the newest item once the hold ends. Each item it gets is whole.
 /// The Service reads one pending item at a time, so the client gets a
 /// few items, not 50.
@@ -357,9 +357,9 @@ async fn ends() {
     );
 }
 
-/// The human output: one header line on stderr per item, the text on
-/// stdout with an added newline, and an image to `<seq>.png` in the
-/// image folder with no content on stdout.
+/// The human output gives one header line on stderr per item. The text
+/// goes to stdout with an added newline. An image goes to `<seq>.png` in
+/// the image folder, with no content on stdout.
 ///
 /// Falsification: write no header line in `print_item`
 /// (`lptr/src/commands/clipboard.rs`). The header assertion goes RED.
@@ -430,7 +430,7 @@ async fn headless() {
 }
 
 /// A four-hour watch over the test overlay across key updates reports
-/// every change with a rising sequence, with no gap and no reconnect.
+/// every change with a rising sequence. No gap and no reconnect occur.
 #[tokio::test]
 #[ignore = "the evidence run executes the four-hour watch over the test overlay"]
 async fn four_hours() {}

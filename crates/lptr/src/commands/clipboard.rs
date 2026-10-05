@@ -135,8 +135,8 @@ fn is_other_image(data: &[u8]) -> bool {
 
 /// Return true for the file header of a BMP image.
 ///
-/// Plain text can start with `BM`. The header therefore must also hold
-/// the file length at bytes 2 to 6 and zero at bytes 6 to 10.
+/// Plain text can start with `BM`. Bytes 2 to 6 of the header must
+/// therefore hold the file length. Bytes 6 to 10 must be zero.
 fn is_bmp(data: &[u8]) -> bool {
     let (Some(size), Some(reserved)) = (data.get(2..6), data.get(6..10)) else {
         return false;
@@ -907,8 +907,8 @@ mod tests {
         let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
         assert!(std::str::from_utf8(&gif).is_ok(), "the GIF is valid UTF-8");
         assert!(matches!(item_of(gif, true), Err(InputError::NotPng)));
-        // A 2x2 black BMP of 70 bytes: the file and DIB headers, then
-        // two rows of 6 bytes with 2 bytes of padding each.
+        // A 2x2 black BMP of 70 bytes: the file and DIB headers first.
+        // Two rows of 6 bytes follow, each with 2 bytes of padding.
         let mut bmp = b"BM\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00".to_vec();
         bmp.extend_from_slice(b"\x28\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00");
         bmp.extend_from_slice(b"\x01\x00\x18\x00\x00\x00\x00\x00\x10\x00\x00\x00");
