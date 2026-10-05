@@ -649,8 +649,8 @@ mod tests {
     }
 
     /// A file of another image format gives `not_png`. The same bytes
-    /// on the standard input give `not_text`, and so does a file of
-    /// other bytes that are no UTF-8.
+    /// on the standard input give `not_text`. A file of other bytes that
+    /// are no UTF-8 gives `not_text` too.
     ///
     /// Falsification: give `NotText` for every input in `item_of`. The
     /// first assertion goes RED.
