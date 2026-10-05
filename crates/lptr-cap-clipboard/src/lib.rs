@@ -99,6 +99,9 @@ pub trait ClipStream: Send {
     }
 
     /// Send one message body.
+    ///
+    /// The call must be cancel safe: a dropped call sends nothing. A
+    /// watch drops a send that waits for credit at a revoke.
     fn send(&mut self, body: Vec<u8>) -> impl Future<Output = Result<(), StreamGone>> + Send;
 
     /// Give the credit of one consumed message back to the peer.
@@ -125,6 +128,12 @@ pub struct Peer {
 /// The Service answers from its trusted Point records. An unknown or an
 /// ambiguous short ID gives nothing.
 pub type Resolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Tell whether a Controller still holds its grant.
+///
+/// The argument is the full Device ID of the Controller. The Service
+/// answers from the same store and lock as its revoke.
+pub type GrantCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// One read with the sequence of its item.
 #[derive(Debug, Clone)]
@@ -365,6 +374,80 @@ pub enum AnswerFault {
     HeaderSize,
     /// The chunks hold one byte less than the end gives.
     ShortData,
+    /// A watch skips a busy change with an unknown code.
+    SkipCode,
+    /// The header of a watch item lists its types in the reverse order,
+    /// and the runs follow that order.
+    ReversedHeader,
+}
+
+/// The skip code that [`AnswerFault::SkipCode`] sends (test hook).
+#[cfg(any(test, feature = "test-util"))]
+pub const FAULT_SKIP_CODE: &str = "clipboard_jammed";
+
+/// The longest stop of a held step (test hook).
+#[cfg(any(test, feature = "test-util"))]
+pub const HOLD_BOUND: Duration = Duration::from_secs(30);
+
+/// One stop of a step of the provider (test hook).
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug)]
+struct HoldPoint {
+    /// Set when the step reached the stop.
+    reached: std::sync::atomic::AtomicBool,
+    /// Set when the test released the stop.
+    released: watch::Sender<bool>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Default for HoldPoint {
+    fn default() -> Self {
+        Self {
+            reached: std::sync::atomic::AtomicBool::new(false),
+            released: watch::Sender::new(false),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl HoldPoint {
+    /// Mark the stop as reached, then wait for the release or the bound.
+    async fn reach_and_wait(&self) {
+        let mut released = self.released.subscribe();
+        self.reached.store(true, Ordering::SeqCst);
+        let _ = tokio::time::timeout(HOLD_BOUND, released.wait_for(|released| *released)).await;
+    }
+}
+
+/// A hold on one step of the provider (test hook).
+///
+/// The step stops until the release. A drop of the hold releases the
+/// step.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug)]
+pub struct WatchHold {
+    /// The stop that the step waits at.
+    point: Arc<HoldPoint>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl WatchHold {
+    /// Return true when the step waits at the hold.
+    pub fn is_reached(&self) -> bool {
+        self.point.reached.load(Ordering::SeqCst)
+    }
+
+    /// Let the step go on.
+    pub fn release(self) {
+        self.point.released.send_replace(true);
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for WatchHold {
+    fn drop(&mut self) {
+        self.point.released.send_replace(true);
+    }
 }
 
 /// One running watch, so a revoke can end it.
@@ -411,6 +494,8 @@ pub struct ClipboardService {
     changes: Changes,
     /// The lookup of a full Device ID in the trusted Point records.
     resolver: Resolver,
+    /// The grant check of a new watch.
+    granted: GrantCheck,
     /// The running watches.
     watches: Mutex<Vec<WatchEntry>>,
     /// The number of the next watch.
@@ -418,6 +503,10 @@ pub struct ClipboardService {
     /// The fault of the answers (test hook).
     #[cfg(any(test, feature = "test-util"))]
     fault: Mutex<AnswerFault>,
+    /// The armed stop of the next watch before its registration (test
+    /// hook).
+    #[cfg(any(test, feature = "test-util"))]
+    registration_hold: Mutex<Option<Arc<HoldPoint>>>,
 }
 
 impl std::fmt::Debug for ClipboardService {
@@ -442,11 +531,25 @@ impl ClipboardService {
             seq,
             changes,
             resolver,
+            granted: Arc::new(|_| true),
             watches: Mutex::new(Vec::new()),
             next_watch: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             fault: Mutex::new(AnswerFault::None),
+            #[cfg(any(test, feature = "test-util"))]
+            registration_hold: Mutex::new(None),
         })
+    }
+
+    /// Give the provider the grant check of its Service.
+    ///
+    /// A new watch registers first and then asks the check. A watch of a
+    /// Controller with no grant ends at once with
+    /// [`clip_msg::END_GRANT_REVOKED`]. Without a call every Controller
+    /// counts as granted: the stream gate of the Service decides alone.
+    pub fn with_grant_check(mut self, granted: GrantCheck) -> Self {
+        self.granted = granted;
+        self
     }
 
     /// Build the provider over the clipboard of this system.
@@ -476,6 +579,37 @@ impl ClipboardService {
         }
     }
 
+    /// Stop the next watch after its admission and before its
+    /// registration (test hook).
+    ///
+    /// The watch waits until the release of the hold, or until
+    /// [`HOLD_BOUND`] passes.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_next_watch_registration_for_test(&self) -> WatchHold {
+        let point = Arc::new(HoldPoint::default());
+        if let Ok(mut armed) = self.registration_hold.lock() {
+            *armed = Some(Arc::clone(&point));
+        }
+        WatchHold { point }
+    }
+
+    /// Wait at the armed stop before a registration (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    async fn registration_pause(&self) {
+        let armed = self
+            .registration_hold
+            .lock()
+            .ok()
+            .and_then(|mut armed| armed.take());
+        if let Some(point) = armed {
+            point.reach_and_wait().await;
+        }
+    }
+
+    /// No stop outside the tests.
+    #[cfg(not(any(test, feature = "test-util")))]
+    async fn registration_pause(&self) {}
+
     /// The type and the hash of one answer, with the fault of a test.
     #[cfg(any(test, feature = "test-util"))]
     fn with_fault(&self, snapshot: &Snapshot, kind: ItemType) -> (ItemType, Option<Vec<u8>>) {
@@ -501,16 +635,52 @@ impl ClipboardService {
     #[cfg(any(test, feature = "test-util"))]
     fn header_types(&self, snapshot: &Snapshot) -> Vec<TypeSize> {
         let mut types = types_of(snapshot);
-        if self
-            .fault
-            .lock()
-            .is_ok_and(|fault| *fault == AnswerFault::HeaderSize)
-        {
+        let fault = self.fault.lock().map(|fault| *fault).unwrap_or_default();
+        if fault == AnswerFault::HeaderSize {
             for entry in &mut types {
                 entry.size = entry.size.saturating_add(1);
             }
         }
+        if fault == AnswerFault::ReversedHeader {
+            types.reverse();
+        }
         types
+    }
+
+    /// The types that a watch item sends, in order, with the fault of a
+    /// test.
+    #[cfg(any(test, feature = "test-util"))]
+    fn watch_kinds(&self, snapshot: &Snapshot) -> Vec<ItemType> {
+        self.header_types(snapshot)
+            .iter()
+            .map(|entry| entry.kind)
+            .collect()
+    }
+
+    /// The types that a watch item sends: the text first, then the
+    /// image.
+    #[cfg(not(any(test, feature = "test-util")))]
+    fn watch_kinds(&self, snapshot: &Snapshot) -> Vec<ItemType> {
+        types_of(snapshot).iter().map(|entry| entry.kind).collect()
+    }
+
+    /// The code of a skip, with the fault of a test.
+    #[cfg(any(test, feature = "test-util"))]
+    fn skip_code(&self, code: &str) -> String {
+        if self
+            .fault
+            .lock()
+            .is_ok_and(|fault| *fault == AnswerFault::SkipCode)
+        {
+            return FAULT_SKIP_CODE.to_string();
+        }
+        code.to_string()
+    }
+
+    /// The code of a skip: no fault outside the tests.
+    #[cfg(not(any(test, feature = "test-util")))]
+    fn skip_code(&self, code: &str) -> String {
+        code.to_string()
     }
 
     /// The type list of a header: no fault outside the tests.
@@ -557,7 +727,11 @@ impl ClipboardService {
     /// The Service calls this at a revoke of the grant of the Controller,
     /// before the Session ends. Each watch sends the end on its own
     /// stream and closes the stream. The call waits for those closes
-    /// within `bound`. The answer is the number of ended watches.
+    /// within `bound`. The answer is the number of watches that ended
+    /// within `bound`.
+    ///
+    /// The revoke removes the grant before this call. A watch that
+    /// registers after this call reads no grant and ends itself.
     pub async fn end_watches_of(&self, peer_id: &str, bound: Duration) -> usize {
         let ends: Vec<Arc<watch::Sender<bool>>> = match self.watches.lock() {
             Ok(list) => list
@@ -576,7 +750,7 @@ impl ClipboardService {
             }
         };
         let _ = tokio::time::timeout(bound, closed).await;
-        ends.len()
+        ends.iter().filter(|end| end.is_closed()).count()
     }
 
     /// Put one watch of a Controller in the list.
@@ -643,7 +817,8 @@ impl ClipboardService {
             Ok(kind) => kind,
             Err(code) => return send_error(stream, code).await,
         };
-        self.send_item(stream, &snapshot, seq, &[kind]).await?;
+        self.send_item(stream, &snapshot, seq, &[kind], None)
+            .await?;
         wait_for_close(stream).await
     }
 
@@ -668,10 +843,23 @@ impl ClipboardService {
         peer: &Peer,
         include_concealed: bool,
     ) -> Result<(), StreamGone> {
+        self.registration_pause().await;
+        // The order against a revoke: the watch registers, then it reads
+        // the grant. The revoke removes the grant, then it ends the
+        // registered watches. Both steps take a lock, so one of them
+        // sees the other: the revoke ends this watch, or the check below
+        // finds no grant.
         let (_slot, mut ended) = self.register_watch(peer);
+        if !(self.granted)(&peer.id) {
+            return end_revoked(stream).await;
+        }
         let mut changes = self.changes.subscribe();
         let mut last = None;
         loop {
+            // The end signal wins over every change: no read follows it.
+            if *ended.borrow() {
+                return end_revoked(stream).await;
+            }
             changes.borrow_and_update();
             match self.watch_read(&mut ended).await {
                 WatchRead::Item(Counted { snapshot, seq })
@@ -682,15 +870,20 @@ impl ClipboardService {
                     let kinds: Vec<ItemType> = if hidden {
                         Vec::new()
                     } else {
-                        types_of(&snapshot).iter().map(|entry| entry.kind).collect()
+                        self.watch_kinds(&snapshot)
                     };
-                    self.send_item(stream, &snapshot, seq, &kinds).await?;
+                    let sent = self
+                        .send_item(stream, &snapshot, seq, &kinds, Some(&mut ended))
+                        .await?;
+                    if sent == Sent::Ended {
+                        return end_revoked(stream).await;
+                    }
                 }
                 WatchRead::Item(_) => {}
                 WatchRead::Failed(code) if watch_skips(code) => {}
                 WatchRead::Failed(code) if code == lptr_ipc::ERR_CLIPBOARD_BUSY => {
                     let skip = ClipMsg::ClipSkip {
-                        code: code.to_string(),
+                        code: self.skip_code(code),
                     };
                     send(stream, &skip).await?;
                 }
@@ -733,13 +926,18 @@ impl ClipboardService {
     ///
     /// With no type the header goes alone: the item of a watch that the
     /// Controller does not show.
+    ///
+    /// The end signal of a watch stops the item before its next message,
+    /// also while a send waits for credit. The answer then is
+    /// [`Sent::Ended`].
     async fn send_item<S: ClipStream>(
         &self,
         stream: &mut S,
         snapshot: &Snapshot,
         seq: u64,
         kinds: &[ItemType],
-    ) -> Result<(), StreamGone> {
+        mut ended: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Sent, StreamGone> {
         let header = ClipMsg::ClipItem {
             seq,
             origin: self.origin_of(snapshot),
@@ -747,27 +945,30 @@ impl ClipboardService {
             concealed: snapshot.concealed,
             transient: snapshot.transient,
         };
-        send(stream, &header).await?;
+        if send_part(stream, &header, ended.as_deref_mut()).await? == Sent::Ended {
+            return Ok(Sent::Ended);
+        }
         for &kind in kinds {
             let (kind, spoiled) = self.with_fault(snapshot, kind);
             let data = snapshot.data(kind).unwrap_or_default();
             for part in self.sent_bytes(data).chunks(CHUNK_LIMIT) {
-                send(
-                    stream,
-                    &ClipMsg::Chunk {
-                        data: part.to_vec(),
-                    },
-                )
-                .await?;
+                let chunk = ClipMsg::Chunk {
+                    data: part.to_vec(),
+                };
+                if send_part(stream, &chunk, ended.as_deref_mut()).await? == Sent::Ended {
+                    return Ok(Sent::Ended);
+                }
             }
             let end = ClipMsg::ClipEnd {
                 kind: Some(kind),
                 size: Some(len_u64(data.len())),
                 sha256: spoiled.unwrap_or_else(|| Sha256::digest(data).to_vec()),
             };
-            send(stream, &end).await?;
+            if send_part(stream, &end, ended.as_deref_mut()).await? == Sent::Ended {
+                return Ok(Sent::Ended);
+            }
         }
-        Ok(())
+        Ok(Sent::Whole)
     }
 
     /// Take one `clip_set`: the chunks, the end, the write, and the answer.
@@ -991,6 +1192,36 @@ enum Next {
     Revoked,
 }
 
+/// How the send of an item ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Every message of the item went out.
+    Whole,
+    /// The end signal of the watch stopped the item.
+    Ended,
+}
+
+/// Send one message of an item, unless the end signal of a watch comes
+/// first.
+///
+/// The end signal also ends a send that waits for credit. The send of
+/// [`ClipStream`] is cancel safe, so the dropped send sends nothing.
+async fn send_part<S: ClipStream>(
+    stream: &mut S,
+    msg: &ClipMsg,
+    ended: Option<&mut watch::Receiver<bool>>,
+) -> Result<Sent, StreamGone> {
+    let Some(ended) = ended else {
+        return send(stream, msg).await.map(|()| Sent::Whole);
+    };
+    let body = clip_msg::encode(msg).map_err(|_| StreamGone)?;
+    tokio::select! {
+        biased;
+        () = revoked(ended) => Ok(Sent::Ended),
+        sent = stream.send(body) => sent.map(|()| Sent::Whole),
+    }
+}
+
 /// Wait for the next change of the clipboard, the close of the
 /// Controller, or a revoke.
 ///
@@ -1004,7 +1235,10 @@ async fn next_change<S: ClipStream>(
     loop {
         // Each wait can stop at any point: a change stays marked, and a
         // stream event stays in its queue.
+        // The end signal wins every race: a revoke never yields to a
+        // change that is ready at the same time.
         tokio::select! {
+            biased;
             () = revoked(ended) => return Ok(Next::Revoked),
             changed = changes.changed() => {
                 return match changed {
@@ -1035,12 +1269,13 @@ async fn revoked(ended: &mut watch::Receiver<bool>) {
 
 /// End a watch at a revoke of the grant of its Controller.
 ///
-/// The end code goes out first, and the stream then closes. The end of
-/// the call drops the end signal, so the revoke goes on.
+/// The end code goes out first. The end code can wait for credit, and a
+/// close drops a message that waits. The task therefore waits for the
+/// close of the Controller, as a get does. The stream then closes. The
+/// end of the watch drops the end signal, so the revoke goes on.
 async fn end_revoked<S: ClipStream>(stream: &mut S) -> Result<(), StreamGone> {
     send_error(stream, clip_msg::END_GRANT_REVOKED).await?;
-    stream.close().await;
-    Ok(())
+    wait_for_close(stream).await
 }
 
 /// Encode and send one message.
@@ -1738,5 +1973,253 @@ mod tests {
         );
         serving.await.expect("the task ends");
         drop(far.to_task);
+    }
+
+    /// A watch request, as the Controller sends it.
+    fn watch_request() -> Inbound {
+        Inbound::Body(
+            clip_msg::encode(&ClipMsg::ClipWatch {
+                include_concealed: false,
+            })
+            .expect("encode"),
+        )
+    }
+
+    /// When the end signal and a change are ready at once, the wait of a
+    /// watch gives the end. No read for the change follows.
+    ///
+    /// Falsification: drop `biased;` in `next_change`. The wait then
+    /// picks a ready branch at random, and one of the 40 rounds gives
+    /// the change.
+    #[tokio::test]
+    async fn the_end_wins_over_a_ready_change() {
+        for round in 0..40 {
+            let (mut stream, _far) = stream();
+            let changes = watch::Sender::new(0u64);
+            let mut seen = changes.subscribe();
+            changes.send_replace(1);
+            let (end, mut ended) = watch::channel(false);
+            end.send_replace(true);
+            let next = next_change(&mut stream, &mut seen, &mut ended)
+                .await
+                .expect("the stream stays");
+            assert_eq!(next, Next::Revoked, "round {round}");
+        }
+    }
+
+    /// A watch that the revoke ends before its first read ends with the
+    /// end code. It reads nothing and sends no item.
+    ///
+    /// The grant check holds the watch after its registration. The
+    /// revoke then signals the end, and the check still finds the grant.
+    ///
+    /// Falsification: drop the end check at the top of the loop of
+    /// `serve_watch`. The watch then reads the clipboard once, and the
+    /// read count goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_ended_at_its_registration_reads_nothing() {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(b"kept".to_vec()),
+            ..Snapshot::default()
+        });
+        let (entered, at_check) = std::sync::mpsc::channel::<()>();
+        let (go, wait_go) = std::sync::mpsc::channel::<()>();
+        let wait_go = Mutex::new(wait_go);
+        let check: GrantCheck = Arc::new(move |_| {
+            let _ = entered.send(());
+            if let Ok(wait_go) = wait_go.lock() {
+                let _ = wait_go.recv_timeout(Duration::from_secs(10));
+            }
+            true
+        });
+        let service = Arc::new(service_over(&fake).with_grant_check(check));
+        let reads = fake.read_calls();
+        let (stream, mut far) = stream();
+        far.to_task.send(watch_request()).expect("send");
+        let task = Arc::clone(&service);
+        let serving = tokio::spawn(async move { task.serve(stream, peer()).await });
+        tokio::task::spawn_blocking(move || at_check.recv_timeout(Duration::from_secs(10)))
+            .await
+            .expect("the wait ends")
+            .expect("the watch reaches its grant check");
+        let ended = service.end_watches_of(&peer().id, Duration::ZERO).await;
+        assert_eq!(ended, 0, "the held watch has not ended yet");
+        go.send(()).expect("release the check");
+        let first = next_sent(&mut far.from_task, Duration::from_secs(5)).await;
+        assert_eq!(
+            first,
+            Some(Event::Sent(ClipMsg::Error {
+                code: clip_msg::END_GRANT_REVOKED.to_string()
+            }))
+        );
+        // The Controller closes after the end code.
+        drop(far.to_task);
+        assert_eq!(
+            next_sent(&mut far.from_task, Duration::from_secs(5)).await,
+            Some(Event::Closed)
+        );
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the task ends")
+            .expect("the task ends cleanly");
+        assert_eq!(fake.read_calls(), reads, "the ended watch reads nothing");
+    }
+
+    /// A watch of a Controller whose grant is gone ends at once with the
+    /// end code. It reads nothing and sends no item.
+    ///
+    /// Falsification: drop the grant check after the registration in
+    /// `serve_watch`. The watch then sends the current item, and the case
+    /// goes RED.
+    #[tokio::test]
+    async fn a_watch_without_a_grant_ends_at_once() {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(b"kept".to_vec()),
+            ..Snapshot::default()
+        });
+        let service = service_over(&fake).with_grant_check(Arc::new(|_| false));
+        let reads = fake.read_calls();
+        let events = exchange_open(&service).await;
+        assert_eq!(
+            events,
+            [
+                Event::Sent(ClipMsg::Error {
+                    code: clip_msg::END_GRANT_REVOKED.to_string()
+                }),
+                Event::Closed,
+            ]
+        );
+        assert_eq!(
+            fake.read_calls(),
+            reads,
+            "no read for a watch with no grant"
+        );
+    }
+
+    /// Serve one watch whose Controller closes after its request.
+    async fn exchange_open(service: &ClipboardService) -> Vec<Event> {
+        let (stream, mut far) = stream();
+        far.to_task.send(watch_request()).expect("send");
+        drop(far.to_task);
+        tokio::time::timeout(Duration::from_secs(5), service.serve(stream, peer()))
+            .await
+            .expect("the watch ends at once");
+        let mut events = Vec::new();
+        while let Ok(event) = far.from_task.try_recv() {
+            if !matches!(event, Event::Credit(_)) {
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    /// A stream whose sends wait for credit, as a Session stream does.
+    struct CreditStream {
+        inner: TestStream,
+        credit: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl ClipStream for CreditStream {
+        async fn next_event(&mut self) -> Inbound {
+            self.inner.next_event().await
+        }
+        async fn send(&mut self, body: Vec<u8>) -> Result<(), StreamGone> {
+            let permit = self.credit.acquire().await.map_err(|_| StreamGone)?;
+            permit.forget();
+            self.inner.send(body).await
+        }
+        async fn grant_credit(&mut self, bytes: u32) {
+            self.inner.grant_credit(bytes).await;
+        }
+        async fn close(&mut self) {
+            self.inner.close().await;
+        }
+        async fn report_violation(&mut self) {
+            self.inner.report_violation().await;
+        }
+    }
+
+    /// The end signal stops an item whose send waits for credit. The rest
+    /// of the item never goes out. The end code follows once the
+    /// Controller gives credit again. A copy after the revoke never
+    /// reaches the Controller.
+    ///
+    /// Falsification: send the messages of an item without the end
+    /// signal in `send_part`. The held chunk then goes out after the
+    /// signal, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_end_stops_an_item_that_waits_for_credit() {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(vec![b'a'; CHUNK_LIMIT * 2 + 1]),
+            ..Snapshot::default()
+        });
+        let service = Arc::new(service_over(&fake));
+        let (inner, mut far) = stream();
+        // Credit for the header and the first chunk only.
+        let credit = Arc::new(tokio::sync::Semaphore::new(2));
+        let stream = CreditStream {
+            inner,
+            credit: Arc::clone(&credit),
+        };
+        far.to_task.send(watch_request()).expect("send");
+        let task = Arc::clone(&service);
+        let serving = tokio::spawn(async move { task.serve(stream, peer()).await });
+        let header = next_sent(&mut far.from_task, Duration::from_secs(5)).await;
+        assert!(
+            matches!(header, Some(Event::Sent(ClipMsg::ClipItem { .. }))),
+            "{header:?}"
+        );
+        let chunk = next_sent(&mut far.from_task, Duration::from_secs(5)).await;
+        assert!(
+            matches!(chunk, Some(Event::Sent(ClipMsg::Chunk { .. }))),
+            "{chunk:?}"
+        );
+        // The second chunk waits for credit now.
+        assert_eq!(
+            next_sent(&mut far.from_task, Duration::from_millis(200)).await,
+            None
+        );
+        let revoke = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                service
+                    .end_watches_of(&peer().id, Duration::from_secs(5))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let reads = fake.read_calls();
+        fake.put(Snapshot {
+            text: Some(b"after the revoke".to_vec()),
+            ..Snapshot::default()
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        credit.add_permits(16);
+        assert_eq!(
+            next_sent(&mut far.from_task, Duration::from_secs(5)).await,
+            Some(Event::Sent(ClipMsg::Error {
+                code: clip_msg::END_GRANT_REVOKED.to_string()
+            })),
+            "the end code comes next: no rest of the item"
+        );
+        // The Controller closes after the end code.
+        drop(far.to_task);
+        let ended = tokio::time::timeout(Duration::from_secs(5), revoke)
+            .await
+            .expect("the revoke ends")
+            .expect("the revoke task ends");
+        assert_eq!(ended, 1, "the held watch ends within the bound");
+        assert_eq!(
+            next_sent(&mut far.from_task, Duration::from_secs(5)).await,
+            Some(Event::Closed)
+        );
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the task ends")
+            .expect("the task ends cleanly");
+        assert_eq!(fake.read_calls(), reads, "no read after the end signal");
     }
 }

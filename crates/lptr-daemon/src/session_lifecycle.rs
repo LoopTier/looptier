@@ -72,6 +72,14 @@ const ADMISSION_PLACES_PER_PEER: usize = 1;
 /// The log code of a candidate that found no admission place.
 const NO_ADMISSION_PLACE_CODE: &str = "no_admission_place";
 
+/// The longest wait of a revoke for the end of the clipboard watches of
+/// the peer.
+///
+/// The end code needs the credit of the Controller. A Controller that
+/// gives none within this wait meets the close of its streams instead.
+/// The wait lies inside the deadline of the revoke.
+pub(crate) const WATCH_END_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// One reserved place in the admission of a Point.
 ///
 /// The guard stands from the reservation to the end of the admission.
@@ -1602,7 +1610,10 @@ impl Daemon {
         // Each clipboard watch of the peer sends the end code of the
         // revoke on its own stream. It then closes that stream. The
         // Controller thus reads the revoke before the Session closes.
-        let watch_bound = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // The wait is short, so the later stages keep their time.
+        let watch_bound = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(WATCH_END_WAIT);
         self.clipboard
             .end_watches_of(&peer.full(), watch_bound)
             .await;

@@ -12,7 +12,9 @@ use crate::ipc_server::{
 };
 use crate::{Capability, Daemon, Provider, StreamEvent, StreamHandle};
 use lptr_cap_clipboard::clip_msg::{self, ClipMsg, ItemType, Origin, SHA256_LEN, TypeSize, Want};
-use lptr_cap_clipboard::{ClipStream, ClipboardService, Inbound, Peer, Resolver, StreamGone};
+use lptr_cap_clipboard::{
+    ClipStream, ClipboardService, GrantCheck, Inbound, Peer, Resolver, StreamGone,
+};
 use lptr_identity::DeviceId;
 use lptr_ipc::*;
 use lptr_trust::store::TrustStore;
@@ -67,6 +69,17 @@ pub(crate) fn resolver(trust_store: &Arc<Mutex<TrustStore>>) -> Resolver {
             .filter(|record| record.device_id.short() == short_id);
         let first = found.next()?;
         found.next().is_none().then(|| first.device_id.full())
+    })
+}
+
+/// The grant check of a new watch.
+///
+/// The check takes the trust store lock, as the revoke does. An ID that
+/// does not parse holds no grant.
+pub(crate) fn grant_check(trust_store: &Arc<Mutex<TrustStore>>) -> GrantCheck {
+    let trust_store = Arc::clone(trust_store);
+    Arc::new(move |peer_id: &str| {
+        DeviceId::parse(peer_id).is_ok_and(|peer| crate::has_grant(&trust_store, &peer))
     })
 }
 
@@ -296,11 +309,26 @@ impl Feed {
     /// their order.
     ///
     /// A get sends its selected type. A watch sends every type of the
-    /// item: the text first, then the image.
+    /// item: the text first, then the image. The order comes from this
+    /// rule, never from the header of the peer.
     fn kinds(self, types: &[TypeSize]) -> Vec<ItemType> {
         match self {
             Feed::Get(want) => vec![selected_type(want, types)],
-            Feed::Watch { .. } => types.iter().map(|entry| entry.kind).collect(),
+            Feed::Watch { .. } => [ItemType::Text, ItemType::Image]
+                .into_iter()
+                .filter(|kind| types.iter().any(|entry| entry.kind == *kind))
+                .collect(),
+        }
+    }
+
+    /// Return true when the header lists its types in the order of the
+    /// feed.
+    ///
+    /// A watch header lists the text before the image.
+    fn in_order(self, types: &[TypeSize]) -> bool {
+        match self {
+            Feed::Get(_) => true,
+            Feed::Watch { .. } => types.iter().map(|entry| entry.kind).eq(self.kinds(types)),
         }
     }
 
@@ -483,6 +511,10 @@ async fn relay(
                     transient,
                 },
             ) => {
+                if !feed.in_order(&types) {
+                    handle.report_violation().await;
+                    return Ok(Relayed::Final(exec_session_lost()));
+                }
                 let item = ClipboardUpdate::Item {
                     seq,
                     origin: ipc_origin(origin),
@@ -556,6 +588,13 @@ async fn relay(
                 } else {
                     GetStep::Header
                 }
+            }
+            // A revoke can end a watch at any step of an item. The rest
+            // of the item never comes.
+            (GetStep::Data { .. }, ClipMsg::Error { code })
+                if watch && code == clip_msg::END_GRANT_REVOKED =>
+            {
+                return Ok(Relayed::Final(end_error(&code)));
             }
             _ => {
                 handle.report_violation().await;
