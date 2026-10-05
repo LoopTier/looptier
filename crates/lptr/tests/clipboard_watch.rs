@@ -82,9 +82,19 @@ struct Watch {
 impl Watch {
     /// Start `clipboard get <target> --watch` of one Controller.
     fn start(fixture: &Fixture, controller: usize, arguments: &[&str], held: bool) -> Self {
-        let mut command = Fixture::command(fixture.controllers[controller].dir(), "C");
+        Self::start_on(
+            fixture.controllers[controller].dir(),
+            &fixture.target_prefix(),
+            arguments,
+            held,
+        )
+    }
+
+    /// Start `clipboard get <point> --watch` from one data folder.
+    fn start_on(dir: &std::path::Path, point: &str, arguments: &[&str], held: bool) -> Self {
+        let mut command = Fixture::command(dir, "C");
         command
-            .args(["clipboard", "get", &fixture.target_prefix(), "--watch"])
+            .args(["clipboard", "get", point, "--watch"])
             .args(arguments);
         let mut child = command.spawn().expect("the lptr binary must start");
         let out = child.stdout.take().expect("a piped output");
@@ -464,7 +474,7 @@ async fn ends() {
     let revoke = fixture.target_run(&["grant", "revoke", &prefix]).await;
     assert_eq!(revoke.code, 0, "the revoke passes: {}", revoke.stderr);
     let code = revoked.exit(END_BOUND);
-    assert!(asked.elapsed() <= END_BOUND + Duration::from_secs(1));
+    assert!(asked.elapsed() <= END_BOUND, "{:?}", asked.elapsed());
     assert_eq!(code, Some(1), "the watch exits with 1");
     let text = revoked.err_text();
     assert!(squash(&text).contains(&no_grant), "{text}");
@@ -490,6 +500,7 @@ async fn ends() {
         .map(|session| session.id())
         .expect("a Session of the watch");
     let attempts = sink.lines_with("inbound connection").len();
+    let streams = admitted_streams(&fixture);
     // The table drops the Session alone. The Target still admits a new
     // Session, so a reconnect would show.
     let removed = fixture
@@ -515,6 +526,22 @@ async fn ends() {
         attempts,
         "no connection attempt follows the lost Session"
     );
+    assert_eq!(
+        admitted_streams(&fixture),
+        streams,
+        "no other stream opens on the old Session"
+    );
+}
+
+/// The number of streams that the gate of the Target admitted so far.
+fn admitted_streams(fixture: &Fixture) -> u64 {
+    fixture
+        .target
+        .daemon()
+        .providers()
+        .lock()
+        .expect("the registry must lock")
+        .admitted_streams()
 }
 
 /// A Target can send the end code of a revoke for a live grant. The
@@ -684,10 +711,13 @@ async fn mixed_item() {
 }
 
 /// A busy read gets three more reads, 250 ms apart. A change whose
-/// reads pass within them prints as usual. A change that stays busy
-/// gets one stderr skip line, and the watch goes on.
+/// reads pass within them prints as usual, after the three pauses. A
+/// change that stays busy gets one stderr skip line, and the watch goes
+/// on.
 ///
-/// Falsification: give a busy read no retry in `watch_read`
+/// Falsification: set `WATCH_BUSY_PAUSE` to 10 ms. The late item then
+/// comes before three pauses, and the case goes RED. Give a busy read
+/// no retry in `watch_read`
 /// (`lptr-cap-clipboard/src/lib.rs`). The first change is then skipped,
 /// and the case goes RED. End the watch at a busy read in
 /// `serve_watch`. The watch then exits, and the case goes RED.
@@ -706,8 +736,15 @@ async fn busy_read() {
 
     // The first read and two retries stay busy; the third retry passes.
     fake.busy_times(3 * CALLS_PER_READ);
+    let changed = Instant::now();
     fake.put(text_item("late"));
     assert_eq!(watch.line(bound).as_deref(), Some("late"));
+    // Three pauses come before the passing read.
+    let paused = changed.elapsed();
+    assert!(
+        paused >= lptr_cap_clipboard::WATCH_BUSY_PAUSE * 3,
+        "three busy pauses: {paused:?}"
+    );
     let header = watch.err_line(CHANGE_BOUND).expect("a header line");
     assert!(header.contains("text, 4 bytes"), "{header}");
 
@@ -835,6 +872,264 @@ async fn ctrl_c() {
     }
     tokio::time::sleep(QUIET).await;
     assert_eq!(fake.read_calls(), reads, "the Target reads no later change");
+}
+
+/// The bound of a revoke while a Controller holds its credit: the
+/// wait of the revoke for the watch ends, and a margin.
+const HELD_REVOKE_BOUND: Duration = Duration::from_millis(1500);
+
+/// A copy that a program of the Target makes after the revoke starts.
+const AFTER_REVOKE: &str = "copied-after-the-revoke";
+
+/// The short prefix of the Device ID of a Service.
+fn prefix_of(service: &Service) -> String {
+    service.device_id().full()[..12].to_string()
+}
+
+/// Fill the stream of a held watch: four copies of 1 MiB.
+///
+/// The client reads nothing, so the Target waits for credit inside an
+/// item.
+async fn fill_held(fake: &MemoryPlatform) {
+    const SIZE: usize = 1 << 20;
+    for n in 0..4u8 {
+        let letter = char::from(b'a' + n);
+        fake.put(text_item(&letter.to_string().repeat(SIZE)));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// The Target also controls Controller 0, and watches its clipboard.
+///
+/// The answer is the fake clipboard of Controller 0 and the watch of
+/// the Target. The watch already printed its first item.
+async fn reverse_watch(fixture: &mut Fixture) -> (Arc<MemoryPlatform>, Watch) {
+    fixture.controllers[0].listen().await;
+    let fake = fake_clipboard(&fixture.controllers[0]);
+    fake.put(text_item("reverse-zero"));
+    fixture.controllers[0].seed_record(&fixture.target, true, true, "target");
+    fixture
+        .target
+        .seed_record(&fixture.controllers[0], true, true, "controller");
+    fixture.target.seed_discovery(&fixture.controllers[0]);
+    let watch = Watch::start_on(
+        fixture.target.dir(),
+        &prefix_of(&fixture.controllers[0]),
+        &[],
+        false,
+    );
+    assert_eq!(watch.line(FIRST_BOUND).as_deref(), Some("reverse-zero"));
+    (fake, watch)
+}
+
+/// Read the lines of a watch until a wanted line comes.
+fn line_until(watch: &Watch, wanted: &str, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match watch.line(left) {
+            Some(line) if line == wanted => return true,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    false
+}
+
+/// A revoke ends every watch of the revoked Controller with `no_grant`.
+/// One watch holds its credit inside an item; the other reads. The
+/// revoke ends within 1.5 s. No copy made after the revoke start
+/// reaches the revoked Controller. The watch of another Controller
+/// stays, and so does the watch of the other direction. The case runs
+/// ten times.
+///
+/// Falsification: drop `biased;` in `send_part`
+/// (`lptr-cap-clipboard/src/lib.rs`) or the end arm there. The held
+/// watch then sends the rest of its item and the next copy. End only
+/// the first watch in `end_watches_of`. The second watch then reads
+/// on. Take the end code only at a header in `relay`
+/// (`lptr-daemon/src/clipboard.rs`). The held watch then ends with the
+/// reason of its Session. Each goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_revoke() {
+    let no_grant = squash(&english().get("error-no-grant"));
+    for trial in 0..10 {
+        let mut fixture = Fixture::start(2).await;
+        let fake = fake_clipboard(&fixture.target);
+        let (reverse_fake, reverse) = reverse_watch(&mut fixture).await;
+        fake.put(text_item("zero"));
+        let mut held = Watch::start(&fixture, 0, &["--json"], true);
+        let mut reading = Watch::start(&fixture, 0, &[], false);
+        let other = Watch::start(&fixture, 1, &[], false);
+        assert_eq!(reading.line(FIRST_BOUND).as_deref(), Some("zero"));
+        assert_eq!(other.line(FIRST_BOUND).as_deref(), Some("zero"));
+        fill_held(&fake).await;
+
+        let prefix = prefix_of(&fixture.controllers[0]);
+        let started = Instant::now();
+        let args = ["grant", "revoke", prefix.as_str()];
+        let revoke = fixture.target_run(&args);
+        let during = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            fake.put(text_item(AFTER_REVOKE));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            held.release();
+        };
+        let (revoked, ()) = tokio::join!(revoke, during);
+        let took = started.elapsed();
+        assert_eq!(revoked.code, 0, "trial {trial}: {}", revoked.stderr);
+        assert!(took <= HELD_REVOKE_BOUND, "trial {trial}: {took:?}");
+
+        for (name, watch) in [("held", &mut held), ("reading", &mut reading)] {
+            assert_eq!(watch.exit(END_BOUND), Some(1), "trial {trial}: {name}");
+            let text = watch.err_text();
+            assert!(
+                squash(&text).contains(&no_grant),
+                "trial {trial}: {name}: {text}"
+            );
+            let lines: Vec<String> = std::iter::from_fn(|| watch.stdout.try_recv().ok()).collect();
+            assert!(
+                !lines.iter().any(|line| line.contains(AFTER_REVOKE)),
+                "trial {trial}: {name}: a copy after the revoke reached the revoked Controller"
+            );
+        }
+
+        assert!(
+            line_until(&other, AFTER_REVOKE, FIRST_BOUND),
+            "trial {trial}: the other Controller keeps its watch"
+        );
+        fake.put(text_item("after"));
+        assert!(line_until(&other, "after", FIRST_BOUND), "trial {trial}");
+        reverse_fake.put(text_item("reverse-after"));
+        assert!(
+            line_until(&reverse, "reverse-after", FIRST_BOUND),
+            "trial {trial}: the other direction keeps its watch"
+        );
+    }
+}
+
+/// A Controller that holds its credit past the wait of the revoke
+/// never delays the revoke beyond 1.5 s. No copy made after the revoke
+/// start reaches it after the release, and its watch ends.
+///
+/// Falsification: drop the wait bound of `end_watches_of`
+/// (`lptr-cap-clipboard/src/lib.rs`), or raise `WATCH_END_WAIT`
+/// (`lptr-daemon/src/session_lifecycle.rs`) by 600 s. The revoke then
+/// waits for the held watch, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_past_the_wait() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("zero"));
+    let mut held = Watch::start(&fixture, 0, &["--json"], true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fill_held(&fake).await;
+    let prefix = prefix_of(&fixture.controllers[0]);
+    let args = ["grant", "revoke", prefix.as_str()];
+    let started = Instant::now();
+    let revoke = fixture.target_run(&args);
+    tokio::pin!(revoke);
+    let copy = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        fake.put(text_item(AFTER_REVOKE));
+        std::future::pending::<()>().await;
+    };
+    let first = tokio::select! {
+        out = tokio::time::timeout(HELD_REVOKE_BOUND, &mut revoke) => out,
+        () = copy => unreachable!("the copy never ends"),
+    };
+    let took = started.elapsed();
+    held.release();
+    let revoked = match first {
+        Ok(revoked) => revoked,
+        Err(_) => revoke.await,
+    };
+    assert_eq!(revoked.code, 0, "{}", revoked.stderr);
+    assert!(took <= HELD_REVOKE_BOUND, "the revoke took {took:?}");
+    assert_eq!(held.exit(END_BOUND), Some(1), "the held watch ends");
+    let lines: Vec<String> = std::iter::from_fn(|| held.stdout.try_recv().ok()).collect();
+    assert!(
+        !lines.iter().any(|line| line.contains(AFTER_REVOKE)),
+        "a copy after the revoke reached the revoked Controller"
+    );
+}
+
+/// A skip with an unknown code breaks the protocol. The watch ends with
+/// exit 1 and the reason of its Session, and the Session closes.
+///
+/// Falsification: accept every skip code in `relay`
+/// (`lptr-daemon/src/clipboard.rs`). The watch then goes on, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_skip_code() {
+    const CALLS_PER_READ: u64 = 3;
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("zero"));
+    let mut watch = Watch::start(&fixture, 0, &[], false);
+    assert_eq!(watch.line(FIRST_BOUND).as_deref(), Some("zero"));
+    fixture
+        .target
+        .daemon()
+        .clipboard()
+        .answer_fault_for_test(lptr_cap_clipboard::AnswerFault::SkipCode);
+    fake.busy_times(4 * CALLS_PER_READ);
+    fake.put(text_item("lost"));
+    assert_eq!(watch.exit(END_BOUND), Some(1), "the watch ends");
+    let text = watch.err_text();
+    assert!(
+        !squash(&text).contains(&squash(&english().get("msg-clipboard-watch-busy"))),
+        "{text}"
+    );
+    assert!(
+        squash(&text).contains(&squash(&english().get(LOST_SESSION_KEY))),
+        "the watch names the reason of its Session: {text}"
+    );
+    assert_eq!(
+        session_ids(&fixture, 0).1,
+        None,
+        "the Controller closes the Session"
+    );
+}
+
+/// A watch item whose header lists the image before the text breaks
+/// the protocol, also when the runs follow that order. The watch ends
+/// with exit 1 and prints nothing of the item.
+///
+/// Falsification: take the order of the runs from the header in
+/// `Feed::kinds` and drop `Feed::in_order`
+/// (`lptr-daemon/src/clipboard.rs`). The item then prints, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reversed_header() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("zero"));
+    let folder = tempfile::tempdir().expect("a folder");
+    let images = folder.path().join("out");
+    let mut watch = Watch::start(
+        &fixture,
+        0,
+        &["--image", images.to_str().expect("a UTF-8 path")],
+        false,
+    );
+    assert_eq!(watch.line(FIRST_BOUND).as_deref(), Some("zero"));
+    fixture
+        .target
+        .daemon()
+        .clipboard()
+        .answer_fault_for_test(lptr_cap_clipboard::AnswerFault::ReversedHeader);
+    fake.put(Snapshot {
+        text: Some(b"mixed".to_vec()),
+        image: Some(png_bytes(100)),
+        ..Snapshot::default()
+    });
+    assert_eq!(watch.exit(END_BOUND), Some(1), "the watch ends");
+    assert_eq!(watch.line(QUIET), None, "no text of the item");
+    assert!(
+        std::fs::read_dir(&images).map_or(true, |mut entries| entries.next().is_none()),
+        "no image of the item"
+    );
 }
 
 /// The variable that names the data folder of the Controller of the
