@@ -656,6 +656,12 @@ pub struct Daemon {
     /// [`SESSION_WRITE_STALL_SECS`].
     #[cfg(any(test, feature = "test-util"))]
     session_write_stall: Mutex<Option<Duration>>,
+    /// The end bound of a `file put`. Test use only.
+    ///
+    /// A case with a silent client lowers the bound, so it reads the end
+    /// of the write without a long wait.
+    #[cfg(any(test, feature = "test-util"))]
+    files_write_end_bound: Mutex<Option<Duration>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1842,6 +1848,8 @@ impl Daemon {
             echo_streams: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-util"))]
             session_write_stall: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            files_write_end_bound: Mutex::new(None),
         })
     }
 
@@ -1973,6 +1981,31 @@ impl Daemon {
         if let Ok(mut bound) = self.session_write_stall.lock() {
             *bound = Some(stall);
         }
+    }
+
+    /// Set the end bound of every later `file put`. Test use only.
+    ///
+    /// A case with a client that stops its input then reads the end of
+    /// the write without a long wait.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_files_write_end_bound_for_test(&self, bound: Duration) {
+        if let Ok(mut held) = self.files_write_end_bound.lock() {
+            *held = Some(bound);
+        }
+    }
+
+    /// The end bound of a `file put` of this Service.
+    ///
+    /// A put waits this long for the next input of its client, and for
+    /// the final answer of the Target.
+    pub(crate) fn files_write_end_bound(&self) -> Duration {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(bound) = self.files_write_end_bound.lock()
+            && let Some(bound) = *bound
+        {
+            return bound;
+        }
+        ipc_server::FILES_WRITE_END_BOUND
     }
 
     /// The write bound of a new Session of this Service.

@@ -1162,8 +1162,10 @@ pub(crate) async fn other_active_session(
 ///
 /// The Target writes the last chunk, syncs the file to its disk, and
 /// renames it before it answers. A large file on a slow disk takes
-/// longer than the bound of one message.
-const FILES_WRITE_END_BOUND: tokio::time::Duration = tokio::time::Duration::from_secs(120);
+/// longer than the bound of one message. A tree write also waits this
+/// long for the next input of its client.
+pub(crate) const FILES_WRITE_END_BOUND: tokio::time::Duration =
+    tokio::time::Duration::from_secs(120);
 
 /// What the client of a files flow sends.
 enum FilesClient {
@@ -1326,6 +1328,7 @@ async fn handle_files_flow(
         bound: crate::EXEC_ACK_BOUND,
         credit: lptr_proto::INITIAL_STREAM_CREDIT.saturating_sub(charge),
         put_ahead: daemon.files_put_ahead(),
+        end_bound: daemon.files_write_end_bound(),
     };
     let result = match cmd {
         CMD_FILE_LS => relay_listing(&mut target, writer).await,
@@ -1409,6 +1412,9 @@ struct FilesTarget<'a> {
     /// The most bytes of write input that a relay held ahead of the
     /// credit of its Target.
     put_ahead: &'a std::sync::atomic::AtomicU64,
+    /// The longest wait of a write for the next input of its client, and
+    /// for the final answer of the Target.
+    end_bound: tokio::time::Duration,
 }
 
 /// What one wait for the credit of the Target gave.
@@ -1826,7 +1832,7 @@ async fn relay_tree_write(
         // client that sends no input inside the same bound ends the
         // write: its walk failed, or it hangs.
         let bound = if (done && outbox.is_empty()) || asked {
-            FILES_WRITE_END_BOUND
+            target.end_bound
         } else {
             tokio::time::Duration::MAX
         };
@@ -2008,7 +2014,7 @@ async fn relay_write(
             CreditWait::ClientGone => return Ok(()),
         }
     }
-    target.bound = FILES_WRITE_END_BOUND;
+    target.bound = target.end_bound;
     let reply = match target.next().await {
         FilesNext::Message(FilesMsg::Written { path, size, sha256 }, taken) => {
             target.grant(taken).await;

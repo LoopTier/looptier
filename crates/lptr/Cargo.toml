@@ -24,8 +24,7 @@ close-test-hooks = [
 # therefore never reads `LPTR_TEST_SLOW_LINK_STATE_SECS`.
 #
 # The feature names the trust crate itself. The test feature of the
-# daemon crate also adds the test hooks of the daemon and the secure
-# crate. The tests of this crate call none of those hooks.
+# daemon crate comes in through the dev dependency below.
 #
 # The feature also adds the list padding of the session holder. A test
 # then reaches a list answer larger than one frame body.
@@ -94,6 +93,8 @@ hostname = "0.4.2"
 lptr-identity = { path = "../lptr-identity" }
 # The transfer tests corrupt one chunk and hold a read on the Target.
 lptr-cap-files = { path = "../lptr-cap-files", features = ["test-hooks"] }
+# The silent put case lowers the end bound of a put in the Service.
+lptr-daemon = { path = "../lptr-daemon", default-features = false, features = ["test-util"] }
 lptr-proto = { path = "../lptr-proto" }
 socket2 = "0.6.5"
 tempfile = "3"
