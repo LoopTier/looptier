@@ -8,11 +8,12 @@
 
 mod common;
 
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use common::log_sink::LogSink;
 use common::services::{Fixture, Guard, Output, Service, wait_for_output};
 use lptr::i18n::Catalog;
 use lptr_cap_clipboard::platform::fake::MemoryPlatform;
@@ -26,6 +27,13 @@ const FIRST_BOUND: Duration = Duration::from_secs(15);
 
 /// The bound of the end of a watch after a revoke or a lost Session.
 const END_BOUND: Duration = Duration::from_secs(5);
+
+/// The catalog key of the reason of a Session that the Target dropped.
+const LOST_SESSION_KEY: &str = "error-session-lost";
+
+/// The wait that shows that no further line, Session, or connection
+/// comes.
+const QUIET: Duration = Duration::from_millis(800);
 
 /// Read the English catalog.
 fn english() -> Catalog {
@@ -148,10 +156,68 @@ impl Watch {
 
     /// Every error line so far.
     fn err_text(&self) -> String {
-        std::iter::from_fn(|| self.stderr.try_recv().ok())
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.err_lines().join("\n")
     }
+
+    /// Every error line so far, one by one.
+    fn err_lines(&self) -> Vec<String> {
+        std::iter::from_fn(|| self.stderr.try_recv().ok()).collect()
+    }
+}
+
+/// The Session IDs between the Target and one Controller: the one in
+/// the table of the Target, and the one in the table of the Controller.
+fn session_ids(fixture: &Fixture, controller: usize) -> (Option<u64>, Option<u64>) {
+    let peer = fixture.controllers[controller].device_id();
+    let target = fixture.target.device_id();
+    let at_target = fixture
+        .target
+        .daemon()
+        .sessions()
+        .lock()
+        .expect("the table must lock")
+        .get(&peer)
+        .map(|session| session.id().as_u64());
+    let at_controller = fixture.controllers[controller]
+        .daemon()
+        .sessions()
+        .lock()
+        .expect("the table must lock")
+        .get(&target)
+        .map(|session| session.id().as_u64());
+    (at_target, at_controller)
+}
+
+/// Check that no new Session stands between the Target and one
+/// Controller. Each end holds the Session of `before`, or none.
+fn no_new_session(fixture: &Fixture, controller: usize, before: (Option<u64>, Option<u64>)) {
+    let after = session_ids(fixture, controller);
+    assert!(
+        after.0.is_none() || after.0 == before.0,
+        "the Target holds no new Session: {before:?} then {after:?}"
+    );
+    assert!(
+        after.1.is_none() || after.1 == before.1,
+        "the Controller holds no new Session: {before:?} then {after:?}"
+    );
+}
+
+/// The catalog line of the skip of a concealed or transient item,
+/// without its sequence and origin.
+fn skip_tail() -> String {
+    let words = english().get2("msg-clipboard-watch-skipped", "seq", "", "origin", "");
+    words
+        .split(": ")
+        .nth(1)
+        .expect("the catalog line has a tail")
+        .to_string()
+}
+
+/// A PNG of the signature and some bytes.
+fn png_bytes(len: usize) -> Vec<u8> {
+    let mut png = PNG_SIGNATURE.to_vec();
+    png.extend(std::iter::repeat_n(7, len));
+    png
 }
 
 /// The sequence of a JSON item.
@@ -167,14 +233,29 @@ async fn clipboard(fixture: &Fixture, controller: usize, arguments: &[&str]) -> 
     fixture.controller_run(controller, &all).await
 }
 
+/// Check the stderr header line of one JSON item: its sequence and its
+/// origin.
+fn assert_header(watch: &Watch, item: &serde_json::Value, origin: &str) {
+    let header = watch.err_line(CHANGE_BOUND).expect("a header line");
+    let seq = seq_of(item);
+    assert!(
+        header.starts_with(&format!("seq {seq} from {origin}")),
+        "{header}"
+    );
+}
+
 /// A watch prints the current item first. Then it prints each change
-/// within one second. Three local copies show the Target origin and a
-/// rising sequence. Two sets show the origin of their Controller.
+/// within one second: five change lines plus the current line, and no
+/// seventh line. Three local copies show the Target origin and a rising
+/// sequence. Two sets show the origin of their Controller. Each JSON
+/// item also gets its header line on stderr.
 ///
 /// Falsification: count the current item as seen in `serve_watch`
 /// (`lptr-cap-clipboard/src/lib.rs`). The first line then misses, and
 /// the case goes RED. Let the actor give no event pass to a watch in
 /// `run_actor`. The local copies then come late, and the case goes RED.
+/// Write no header in the JSON mode of `print_item`
+/// (`lptr/src/commands/clipboard.rs`). The header assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn changes() {
     let fixture = Fixture::start(2).await;
@@ -184,6 +265,7 @@ async fn changes() {
     let first = watch.json(FIRST_BOUND);
     assert_eq!(first["text"], "zero", "the current item comes first");
     assert_eq!(first["origin"], serde_json::json!({ "kind": "target" }));
+    assert_header(&watch, &first, "target");
     let mut last = seq_of(&first);
 
     for text in ["one", "two", "three"] {
@@ -194,21 +276,34 @@ async fn changes() {
         assert_eq!(item["text"], text);
         assert_eq!(item["origin"], serde_json::json!({ "kind": "target" }));
         assert!(seq_of(&item) > last, "the sequence rises: {item}");
+        assert_header(&watch, &item, "target");
         last = seq_of(&item);
     }
 
     for controller in [0, 1] {
         let text = format!("from {controller}");
+        let asked = Instant::now();
         let set = clipboard(&fixture, controller, &["set", &text]).await;
         assert_eq!(set.code, 0, "the set passes: {}", set.stderr);
+        let set_took = asked.elapsed();
         let item = watch.json(CHANGE_BOUND);
+        // The write of the item ends before the set returns. The line
+        // therefore comes within one second of that end.
+        assert!(
+            asked.elapsed() <= set_took + CHANGE_BOUND,
+            "the set took {set_took:?}, the line came after {:?}",
+            asked.elapsed()
+        );
         assert_eq!(item["text"], text);
         let short_id = fixture.controllers[controller].short_id();
         assert_eq!(item["origin"]["kind"], "controller");
         assert_eq!(item["origin"]["short_id"], short_id.as_str());
         assert!(seq_of(&item) > last, "the sequence rises: {item}");
+        assert_header(&watch, &item, &format!("controller {short_id}"));
         last = seq_of(&item);
     }
+    assert_eq!(watch.line(QUIET), None, "no seventh line");
+    assert!(watch.err_lines().is_empty(), "no further stderr line");
 }
 
 /// A watch prints one skip line for a concealed item and no content.
@@ -226,22 +321,31 @@ async fn concealed_skip() {
     assert_eq!(watch.line(FIRST_BOUND).as_deref(), Some("open"));
     let header = watch.err_line(CHANGE_BOUND).expect("a header line");
     assert!(header.contains("seq"), "{header}");
-    fake.put(Snapshot {
-        concealed: true,
-        ..text_item("s3cret")
-    });
-    let skipped = watch.err_line(CHANGE_BOUND).expect("a skip line");
-    let words = english().get2("msg-clipboard-watch-skipped", "seq", "", "origin", "");
-    let tail = words
-        .split(": ")
-        .nth(1)
-        .expect("the catalog line has a tail");
-    assert!(skipped.contains(tail), "{skipped}");
+    let tail = skip_tail();
+    for marked in [
+        Snapshot {
+            concealed: true,
+            ..text_item("s3cret")
+        },
+        Snapshot {
+            transient: true,
+            ..text_item("tr4nsient")
+        },
+    ] {
+        fake.put(marked);
+        let skipped = watch.err_line(CHANGE_BOUND).expect("a skip line");
+        assert!(skipped.contains(&tail), "{skipped}");
+        assert_eq!(watch.line(QUIET), None, "no content of a marked item");
+        assert!(
+            watch.err_lines().is_empty(),
+            "exactly one skip line for the item"
+        );
+    }
     fake.put(text_item("after"));
     assert_eq!(
         watch.line(CHANGE_BOUND).as_deref(),
         Some("after"),
-        "no content of the concealed item"
+        "no content of the marked items"
     );
     drop(watch);
 
@@ -253,16 +357,20 @@ async fn concealed_skip() {
     let item = shown.json(FIRST_BOUND);
     assert_eq!(item["text"], "s3cret");
     assert_eq!(item["concealed"], true);
+    assert_header(&shown, &item, "target");
 }
 
-/// A client reads nothing for 3 s while 50 copies of 1 MiB come. It
-/// gets the newest item once the hold ends. Each item it gets is whole.
-/// The Service reads one pending item at a time, so the client gets a
-/// few items, not 50.
+/// A client reads nothing for 12.5 s while 50 copies of 1 MiB come. The
+/// hold is longer than the stall bound of one IPC reply. The client
+/// keeps its watch and gets the newest item once the hold ends. Each
+/// item it gets is whole. The Service reads one pending item at a time,
+/// so the client gets a few items, not 50.
 ///
 /// Falsification: mark the changes as seen after each sent item in
 /// `serve_watch`. The newest item then never comes, and the case goes
-/// RED.
+/// RED. Write the watch updates with the stall bound in `put`
+/// (`lptr-daemon/src/clipboard.rs`). The Service then drops the held
+/// client, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_client() {
     const SIZE: usize = 1 << 20;
@@ -276,11 +384,22 @@ async fn slow_client() {
     // Let the current item fill the pipe of the held client.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let reads_before = fake.read_calls();
+    let held = Instant::now();
     for n in 1..=COPIES {
         fake.put(text_item(&format!("{}{n}", big(n))));
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    assert!(
+        held.elapsed() >= Duration::from_secs(12),
+        "{:?}",
+        held.elapsed()
+    );
     let reads_held = fake.read_calls() - reads_before;
+    assert_eq!(
+        watch.guard.try_code(),
+        None,
+        "the held client keeps its watch"
+    );
     watch.release();
     let newest = format!("{}{COPIES}", big(COPIES));
     let mut got = Vec::new();
@@ -313,20 +432,33 @@ async fn slow_client() {
     );
 }
 
-/// A revoke ends a running watch with `no_grant` within 5 s. A lost
-/// Session ends another watch with the Session reason, and the watch
-/// does not connect again.
+/// A revoke ends a running watch with `no_grant` within 5 s. The Target
+/// sends the end on the watch stream itself. No new Session follows on
+/// either end, and no connection attempt reaches the Target.
 ///
-/// Falsification: report the lost Session for every closed watch in
-/// `watch_end` (`lptr-daemon/src/clipboard.rs`). The revoke assertion
-/// goes RED.
+/// A lost Session ends another watch with the reason of that Session,
+/// never `no_grant`. The Target still admits Sessions, yet no new
+/// Session and no connection attempt follow.
+///
+/// Falsification: drop the end of the clipboard watches in
+/// `revoke_grant_by_prefix` (`lptr-daemon/src/session_lifecycle.rs`).
+/// The watch then reads the lost Session, and the revoke assertion goes
+/// RED. Map the end code of the revoke to the internal error in
+/// `end_error` (`lptr-daemon/src/clipboard.rs`). The revoke assertion
+/// goes RED as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ends() {
+    let sink = LogSink::install();
     let fixture = Fixture::start(2).await;
     let fake = fake_clipboard(&fixture.target);
     fake.put(text_item("kept"));
+    let no_grant = squash(&english().get("error-no-grant"));
+
     let mut revoked = Watch::start(&fixture, 0, &[], false);
     assert_eq!(revoked.line(FIRST_BOUND).as_deref(), Some("kept"));
+    let before = session_ids(&fixture, 0);
+    assert!(before.0.is_some() && before.1.is_some(), "{before:?}");
+    let attempts = sink.lines_with("inbound connection").len();
     let prefix = fixture.controllers[0].device_id().full()[..12].to_string();
     let asked = Instant::now();
     let revoke = fixture.target_run(&["grant", "revoke", &prefix]).await;
@@ -335,26 +467,88 @@ async fn ends() {
     assert!(asked.elapsed() <= END_BOUND + Duration::from_secs(1));
     assert_eq!(code, Some(1), "the watch exits with 1");
     let text = revoked.err_text();
-    assert!(
-        squash(&text).contains(&squash(&english().get("error-no-grant"))),
-        "{text}"
+    assert!(squash(&text).contains(&no_grant), "{text}");
+    tokio::time::sleep(QUIET).await;
+    no_new_session(&fixture, 0, before);
+    assert_eq!(
+        sink.lines_with("inbound connection").len(),
+        attempts,
+        "no connection attempt follows the revoke"
     );
 
     let mut lost = Watch::start(&fixture, 1, &[], false);
     assert_eq!(lost.line(FIRST_BOUND).as_deref(), Some("kept"));
-    fixture.target.daemon().stop_sessions();
+    let before = session_ids(&fixture, 1);
+    let peer = fixture.controllers[1].device_id();
+    let id = fixture
+        .target
+        .daemon()
+        .sessions()
+        .lock()
+        .expect("the table must lock")
+        .get(&peer)
+        .map(|session| session.id())
+        .expect("a Session of the watch");
+    let attempts = sink.lines_with("inbound connection").len();
+    // The table drops the Session alone. The Target still admits a new
+    // Session, so a reconnect would show.
+    let removed = fixture
+        .target
+        .daemon()
+        .sessions()
+        .lock()
+        .expect("the table must lock")
+        .remove_if_id(&peer, id);
+    assert!(removed, "the Session leaves the table");
     let code = lost.exit(END_BOUND + Duration::from_secs(1));
     assert_eq!(code, Some(1), "the watch exits with 1");
     let text = lost.err_text();
+    assert!(!squash(&text).contains(&no_grant), "{text}");
     assert!(
-        !squash(&text).contains(&squash(&english().get("error-no-grant"))),
+        squash(&text).contains(&squash(&english().get(LOST_SESSION_KEY))),
+        "the watch names the reason of its Session: {text}"
+    );
+    assert!(lost.line(QUIET).is_none(), "no new item");
+    no_new_session(&fixture, 1, before);
+    assert_eq!(
+        sink.lines_with("inbound connection").len(),
+        attempts,
+        "no connection attempt follows the lost Session"
+    );
+}
+
+/// A Target that sends the end code of a revoke for a live grant ends
+/// the watch with `no_grant` and exit 1. The Target owns its grant, so
+/// its word decides. The grant stays.
+///
+/// Falsification: map the end code of the revoke to the internal error
+/// in `end_error` (`lptr-daemon/src/clipboard.rs`). The `no_grant`
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hostile_revoke_end() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("kept"));
+    let mut watch = Watch::start(&fixture, 0, &[], false);
+    assert_eq!(watch.line(FIRST_BOUND).as_deref(), Some("kept"));
+    let peer = fixture.controllers[0].device_id().full();
+    let ended = fixture
+        .target
+        .daemon()
+        .clipboard()
+        .end_watches_of(&peer, END_BOUND)
+        .await;
+    assert_eq!(ended, 1, "one watch of the Controller ends");
+    assert_eq!(watch.exit(END_BOUND), Some(1), "the watch exits with 1");
+    let text = watch.err_text();
+    assert!(
+        squash(&text).contains(&squash(&english().get("error-no-grant"))),
         "{text}"
     );
-    assert!(!text.is_empty(), "the watch names the reason");
-    assert!(
-        lost.line(Duration::from_millis(200)).is_none(),
-        "no new item"
-    );
+    let grants = fixture.target_run(&["grant", "list", "--json"]).await;
+    assert_eq!(grants.code, 0, "{}", grants.stderr);
+    let listed = grants.stdout_text();
+    assert!(listed.contains(&peer[..12]), "the grant stays: {listed}");
 }
 
 /// The human output gives one header line on stderr per item. The text
@@ -427,6 +621,220 @@ async fn headless() {
         "{}",
         output.stderr
     );
+}
+
+/// A mixed item (text and an image) prints its text and, with
+/// `--image <folder>`, also saves its image as `<seq>.png`. The human
+/// watch gives one header line that names both types. The JSON watch
+/// gives one object with the text and the image path.
+///
+/// Falsification: send only the first type of an item in `serve_watch`
+/// (`lptr-cap-clipboard/src/lib.rs`). The image file then misses, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_item() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    let folder = tempfile::tempdir().expect("a folder");
+    let human_dir = folder.path().join("human");
+    let json_dir = folder.path().join("json");
+    let png = png_bytes(50);
+    fake.put(Snapshot {
+        text: Some(b"both".to_vec()),
+        image: Some(png.clone()),
+        ..Snapshot::default()
+    });
+    let human = Watch::start(
+        &fixture,
+        0,
+        &["--image", human_dir.to_str().expect("a UTF-8 path")],
+        false,
+    );
+    assert_eq!(human.line(FIRST_BOUND).as_deref(), Some("both"));
+    let header = human.err_line(CHANGE_BOUND).expect("a header line");
+    assert!(
+        header.contains("text, 4 bytes, and image, 58 bytes"),
+        "{header}"
+    );
+    let seq: u64 = header
+        .split_whitespace()
+        .nth(1)
+        .and_then(|seq| seq.parse().ok())
+        .expect("the sequence in the header");
+    let saved = std::fs::read(human_dir.join(format!("{seq}.png"))).expect("the image file");
+    assert!(saved == png, "the file holds the image");
+    assert!(human.err_lines().is_empty(), "one header line for the item");
+
+    let json = Watch::start(
+        &fixture,
+        0,
+        &[
+            "--json",
+            "--image",
+            json_dir.to_str().expect("a UTF-8 path"),
+        ],
+        false,
+    );
+    let item = json.json(FIRST_BOUND);
+    assert_eq!(item["text"], "both");
+    let path = json_dir.join(format!("{}.png", seq_of(&item)));
+    assert_eq!(item["image"], path.to_str().expect("a UTF-8 path"));
+    assert!(std::fs::read(&path).expect("the image file") == png);
+    assert_header(&json, &item, "target");
+}
+
+/// A busy read gets three more reads, 250 ms apart. A change whose
+/// reads pass within them prints as usual. A change that stays busy
+/// gets one stderr skip line, and the watch goes on.
+///
+/// Falsification: give a busy read no retry in `watch_read`
+/// (`lptr-cap-clipboard/src/lib.rs`). The first change is then skipped,
+/// and the case goes RED. End the watch at a busy read in
+/// `serve_watch`. The watch then exits, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_read() {
+    // The actor tries each read three times. A watch read refused as
+    // busy thus takes three platform calls.
+    const CALLS_PER_READ: u64 = 3;
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("zero"));
+    let mut watch = Watch::start(&fixture, 0, &[], false);
+    assert_eq!(watch.line(FIRST_BOUND).as_deref(), Some("zero"));
+    assert!(watch.err_line(CHANGE_BOUND).is_some(), "a header line");
+    let bound = CHANGE_BOUND * 2;
+
+    // The first read and two retries stay busy; the third retry passes.
+    fake.busy_times(3 * CALLS_PER_READ);
+    fake.put(text_item("late"));
+    assert_eq!(watch.line(bound).as_deref(), Some("late"));
+    let header = watch.err_line(CHANGE_BOUND).expect("a header line");
+    assert!(header.contains("text, 4 bytes"), "{header}");
+
+    // Every read of this change stays busy.
+    fake.busy_times(4 * CALLS_PER_READ);
+    fake.put(text_item("lost"));
+    let skipped = watch.err_line(bound).expect("a skip line");
+    assert!(
+        squash(&skipped).contains(&squash(&english().get("msg-clipboard-watch-busy"))),
+        "{skipped}"
+    );
+    assert_eq!(watch.line(QUIET), None, "no content of the skipped change");
+    assert!(watch.err_lines().is_empty(), "one skip line");
+    fake.put(text_item("after"));
+    assert_eq!(watch.line(CHANGE_BOUND).as_deref(), Some("after"));
+    assert_eq!(watch.guard.try_code(), None, "the watch goes on");
+}
+
+/// An empty item, a text that is not UTF-8, and an image that is not a
+/// PNG send nothing. The watch goes on and prints the next item.
+///
+/// Falsification: end the watch at a bad representation in
+/// `watch_skips` (`lptr-cap-clipboard/src/lib.rs`). The watch then
+/// exits, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_and_malformed() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("zero"));
+    let mut watch = Watch::start(&fixture, 0, &[], false);
+    assert_eq!(watch.line(FIRST_BOUND).as_deref(), Some("zero"));
+    assert!(watch.err_line(CHANGE_BOUND).is_some(), "a header line");
+    for item in [
+        Snapshot::default(),
+        Snapshot {
+            text: Some(vec![0xff, 0xfe, 0x00]),
+            ..Snapshot::default()
+        },
+        Snapshot {
+            image: Some(b"GIF89a no png".to_vec()),
+            ..Snapshot::default()
+        },
+    ] {
+        fake.put(item);
+        assert_eq!(watch.line(QUIET), None, "nothing on stdout");
+        assert!(watch.err_lines().is_empty(), "nothing on stderr");
+    }
+    fake.put(text_item("after"));
+    assert_eq!(watch.line(CHANGE_BOUND).as_deref(), Some("after"));
+    assert_eq!(watch.guard.try_code(), None, "the watch goes on");
+}
+
+/// Start a watch, read its first bytes, and close the reader of its
+/// standard output, as `head -c 4` does.
+fn watch_with_closed_output(
+    fixture: &Fixture,
+    arguments: &[&str],
+) -> (Guard, std::process::ChildStderr) {
+    let mut command = Fixture::command(fixture.controllers[0].dir(), "C");
+    command
+        .args(["clipboard", "get", &fixture.target_prefix(), "--watch"])
+        .args(arguments);
+    let mut child = command.spawn().expect("the lptr binary must start");
+    let mut out = child.stdout.take().expect("a piped output");
+    let err = child.stderr.take().expect("a piped error output");
+    let mut first = [0u8; 4];
+    out.read_exact(&mut first).expect("the first bytes");
+    drop(out);
+    (Guard::new(child), err)
+}
+
+/// A watch whose reader closes the standard output ends quietly with
+/// exit 0 at the next item: in JSON mode and in human mode. Its error
+/// output holds no error line.
+///
+/// Falsification: count a closed output as a failure in `out`
+/// (`lptr/src/commands/clipboard.rs`). The human watch then exits 1, and
+/// the case goes RED. Ignore the failed write in the JSON mode. That
+/// watch then runs on, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closed_output() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("zero"));
+    for (n, arguments) in [&["--json"][..], &[][..]].into_iter().enumerate() {
+        let (mut guard, mut err) = watch_with_closed_output(&fixture, arguments);
+        fake.put(text_item(&format!("change {n}")));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut code = None;
+        while code.is_none() && Instant::now() < deadline {
+            code = guard.try_code();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(code, Some(0), "{arguments:?}: a quiet end with 0");
+        let mut text = String::new();
+        let _ = err.read_to_string(&mut text);
+        assert!(!text.contains("error"), "{arguments:?}: {text}");
+    }
+}
+
+/// Ctrl-C ends the watch of the CLI. The Target then stops its watch:
+/// later changes cause no read.
+///
+/// Falsification: drop the arm of the gone client from the wait of the
+/// next item in `next_header_body` (`lptr-daemon/src/clipboard.rs`).
+/// The Target then reads each later change, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ctrl_c() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("zero"));
+    let mut watch = Watch::start(&fixture, 0, &[], false);
+    assert_eq!(watch.line(FIRST_BOUND).as_deref(), Some("zero"));
+    let pid = watch.guard.pid().expect("the process ID of the watch");
+    // SAFETY: kill(2) sends SIGINT to a child process of this test. The
+    // call reads and writes no memory of this process.
+    let sent = unsafe { libc::kill(pid, libc::SIGINT) };
+    assert_eq!(sent, 0, "the signal reaches the watch");
+    assert!(watch.exit(END_BOUND).is_some(), "the watch ends");
+    tokio::time::sleep(QUIET).await;
+    let reads = fake.read_calls();
+    for n in 0..3 {
+        fake.put(text_item(&format!("later {n}")));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(fake.read_calls(), reads, "the Target reads no later change");
 }
 
 /// A four-hour watch over the test overlay across key updates reports
