@@ -15,6 +15,7 @@
 pub mod files_msg;
 pub mod fs;
 mod transfer;
+pub mod tree;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -84,14 +85,26 @@ pub trait FilesStream: Send + 'static {
 
 /// Walk one local folder tree, as the Target walks a tree read.
 ///
-/// The messages are the entries, the chunks, the file ends, and one
-/// `tree_end` with the skipped entries. A put of a tree sends the same
-/// order. A closed queue stops the walk.
+/// The messages are the root entry, the entries, the chunks, the file
+/// ends, one `skipped` message per skipped entry, and one `tree_end`
+/// with the counts. A put of a tree sends the same order. A closed
+/// queue stops the walk.
+///
+/// With the `test-hooks` feature the walk reads the variable
+/// `LPTR_TEST_WALK_READ_ERROR`. The read of the file with that relative
+/// path then fails after its first chunk.
 pub fn walk_tree(
     root: &std::path::Path,
     items: &tokio::sync::mpsc::Sender<FilesMsg>,
 ) -> Result<(), FileError> {
-    transfer::walk_tree(root, items, false)
+    #[allow(unused_mut)]
+    let mut hooks = transfer::WalkHooks::default();
+    #[cfg(feature = "test-hooks")]
+    {
+        hooks.fail_read =
+            std::env::var_os("LPTR_TEST_WALK_READ_ERROR").map(|rel| rel.into_encoded_bytes());
+    }
+    transfer::walk_tree(root, items, &hooks)
 }
 
 /// The files capability of one Service.
@@ -183,9 +196,12 @@ impl FilesService {
             .store(index, Ordering::Relaxed);
     }
 
-    /// Let every later tree read send five files with unsafe names at
-    /// its end. The names are `../x`, `/etc/x`, and `a/../../x`, a name
-    /// with NUL, and a name of 300 bytes.
+    /// Let every later tree read send the entries of a hostile sender
+    /// at its end. Five files have unsafe names: `../x`, `/etc/x`,
+    /// `a/../../x`, a name with NUL, and a name of 300 bytes. Then the
+    /// link `jump` points to `..`, and the file `jump/x` follows it.
+    /// Last, the skipped entry `evil` carries terminal escapes in its
+    /// reason.
     #[cfg(feature = "test-hooks")]
     pub fn send_unsafe_tree_names(&self) {
         self.read_hooks
@@ -338,7 +354,8 @@ impl FilesService {
                     name: name.0,
                     overwrite,
                 };
-                if transfer::answer_tree_write(&mut stream, request).await
+                let hooks = Arc::clone(&self.write_hooks);
+                if transfer::answer_tree_write(&mut stream, request, hooks).await
                     == transfer::WriteEnd::Cancelled
                 {
                     self.writes_cancelled.fetch_add(1, Ordering::Relaxed);

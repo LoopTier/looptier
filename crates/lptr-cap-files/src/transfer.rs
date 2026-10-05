@@ -660,10 +660,6 @@ fn log_write_end(chunks: u64, outcome: &str) {
     tracing::info!(chunks, outcome, "files write ended");
 }
 
-/// The bytes of a `tree_end` body that the list of skipped entries may
-/// take. The rest of the body holds the map around the list.
-const SKIPPED_LIST_BYTES: usize = crate::files_msg::MAX_BODY_BYTES - 1_024;
-
 /// Answer one tree read request on a stream.
 ///
 /// A blocking task walks the tree and gives each message to the stream
@@ -677,8 +673,12 @@ pub(crate) async fn answer_tree_read<S: FilesStream>(
     hooks: std::sync::Arc<ReadHooks>,
 ) -> ReadEnd {
     let (items_tx, mut items_rx) = tokio::sync::mpsc::channel(CHUNK_QUEUE);
-    let unsafe_names = hooks.unsafe_tree_names.load(Ordering::Relaxed);
-    let walker = tokio::task::spawn_blocking(move || walk_tree(&root, &items_tx, unsafe_names));
+    let walk_hooks = WalkHooks {
+        unsafe_names: hooks.unsafe_tree_names.load(Ordering::Relaxed),
+        corrupt_chunk: hooks.corrupt_chunk.load(Ordering::Relaxed),
+        fail_read: None,
+    };
+    let walker = tokio::task::spawn_blocking(move || walk_tree(&root, &items_tx, &walk_hooks));
     loop {
         let item = tokio::select! {
             item = items_rx.recv() => item,
@@ -753,14 +753,29 @@ fn open_tree_file(path: &Path) -> Result<File, FileError> {
     Ok(file)
 }
 
+/// The test hooks of one tree walk.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct WalkHooks {
+    /// Whether the walk adds the entries of a hostile sender at its end.
+    pub(crate) unsafe_names: bool,
+    /// The index of the sent chunk whose first byte flips, plus one.
+    /// The index counts the chunks of the whole tree.
+    pub(crate) corrupt_chunk: u64,
+    /// The path of the file whose read fails after its first chunk.
+    pub(crate) fail_read: Option<Vec<u8>>,
+}
+
 /// Send the entry, the chunks, and the end of one file of a tree.
 ///
-/// The answer is `false` when the queue closed: the stream is gone.
+/// `chunks` counts the chunks of the whole walk. The answer is `false`
+/// when the queue closed: the stream is gone.
 fn send_tree_file(
     mut file: File,
     path: &Path,
     rel: &[u8],
     items: &tokio::sync::mpsc::Sender<FilesMsg>,
+    hooks: &WalkHooks,
+    chunks: &mut u64,
 ) -> Result<bool, FileError> {
     let meta = file
         .metadata()
@@ -770,7 +785,12 @@ fn send_tree_file(
         return Ok(false);
     }
     let mut hasher = Sha256::new();
+    let mut sent = 0u64;
     loop {
+        if sent > 0 && hooks.fail_read.as_deref() == Some(rel) {
+            let error = io::Error::from_raw_os_error(libc::EIO);
+            return Err(FileError::from_io(&error, path));
+        }
         let mut chunk = vec![0; MAX_CHUNK_BYTES];
         let read = fill(&mut file, &mut chunk).map_err(|error| FileError::from_io(&error, path))?;
         if read == 0 {
@@ -778,6 +798,13 @@ fn send_tree_file(
         }
         chunk.truncate(read);
         hasher.update(&chunk);
+        sent += 1;
+        *chunks += 1;
+        if *chunks == hooks.corrupt_chunk
+            && let Some(byte) = chunk.first_mut()
+        {
+            *byte ^= 0xff;
+        }
         if items
             .blocking_send(FilesMsg::Chunk { data: chunk })
             .is_err()
@@ -796,7 +823,10 @@ fn send_tree_file(
 const UNSAFE_TREE_NAMES: [&[u8]; 5] =
     [b"../x", b"/etc/x", b"a/../../x", b"bad\0name", &[b'n'; 300]];
 
-/// Send one file with an unsafe name, for the test hook.
+/// The name of the link that the test hook sends before a file below it.
+const LINKED_PARENT: &[u8] = b"jump";
+
+/// Send one file with any name, for the test hook.
 ///
 /// The answer is `false` when the queue closed.
 fn send_unsafe_file(rel: &[u8], items: &tokio::sync::mpsc::Sender<FilesMsg>) -> bool {
@@ -818,123 +848,145 @@ fn send_unsafe_file(rel: &[u8], items: &tokio::sync::mpsc::Sender<FilesMsg>) -> 
         && items.blocking_send(end).is_ok()
 }
 
+/// Send the entries of a hostile sender, for the test hook.
+///
+/// The five names leave the root by their text. The link `jump` points
+/// to the parent of the root, and the file `jump/x` then tries to leave
+/// the root through it. A skipped entry then carries terminal escapes
+/// in its reason. The answer is `false` when the queue closed.
+fn send_hostile_entries(items: &tokio::sync::mpsc::Sender<FilesMsg>) -> bool {
+    for rel in UNSAFE_TREE_NAMES {
+        if !send_unsafe_file(rel, items) {
+            return false;
+        }
+    }
+    let link = FilesMsg::TreeEntry {
+        rel: WireBytes(LINKED_PARENT.to_vec()),
+        kind: crate::files_msg::EntryKind::Link,
+        size: 2,
+        mode: 0o777,
+        mtime: format_time(0, 0),
+        target: Some(WireBytes(b"..".to_vec())),
+    };
+    let mut below = LINKED_PARENT.to_vec();
+    below.extend_from_slice(b"/x");
+    // A reason with terminal escapes must never reach a terminal.
+    let hostile_reason = FilesMsg::Skipped {
+        rel: WireBytes(b"evil".to_vec()),
+        reason: "\u{1b}]0;pwn\u{7}\u{1b}[2J".to_string(),
+    };
+    items.blocking_send(link).is_ok()
+        && send_unsafe_file(&below, items)
+        && items.blocking_send(hostile_reason).is_ok()
+}
+
+/// The names of one folder, sorted.
+fn sorted_names(folder: &Path) -> io::Result<std::vec::IntoIter<std::ffi::OsString>> {
+    let mut names: Vec<std::ffi::OsString> = fs::read_dir(folder)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    names.sort();
+    Ok(names.into_iter())
+}
+
 /// Walk one folder tree and give its messages to the stream task.
 ///
-/// Each folder sends its entry before its content. A link sends its
-/// target text and is never followed. A FIFO, a device node, a socket,
-/// and a path that does not open are skipped and listed. A failed read
-/// inside a file ends the whole walk with its error. A closed queue
-/// stops the walk: the stream is gone.
+/// The root folder goes first, as an entry with an empty path. The walk
+/// then goes depth first: the content of a folder follows its entry.
+/// A link sends its target text and is never followed. A FIFO, a device
+/// node, a socket, and a path that does not open are skipped, each with
+/// one message when the walk meets it. A failed read inside a file ends
+/// the whole walk with its error. A closed queue stops the walk: the
+/// stream is gone.
 ///
-/// The test hook `unsafe_names` adds files with unsafe names at the end.
+/// The walk keeps the names of the folders on the current path only.
 pub(crate) fn walk_tree(
     root: &Path,
     items: &tokio::sync::mpsc::Sender<FilesMsg>,
-    unsafe_names: bool,
+    hooks: &WalkHooks,
 ) -> Result<(), FileError> {
-    use crate::files_msg::{EntryKind, Skipped};
+    use crate::files_msg::EntryKind;
     use std::os::unix::ffi::OsStrExt;
     let meta = fs::metadata(root).map_err(|error| FileError::from_io(&error, root))?;
     if !meta.is_dir() {
         return Err(FileError::new(ERR_NOT_A_FOLDER, root));
     }
-    let mut files = 0u64;
-    let mut skipped = Vec::new();
-    let mut skip = |rel: &[u8], code: &str| {
-        skipped.push(Skipped {
-            rel: WireBytes(rel.to_vec()),
+    let names = sorted_names(root).map_err(|error| FileError::from_io(&error, root))?;
+    if items
+        .blocking_send(tree_entry(b"", EntryKind::Folder, &meta, None))
+        .is_err()
+    {
+        return Ok(());
+    }
+    let (mut files, mut skipped, mut chunks) = (0u64, 0u64, 0u64);
+    let skip = |rel: Vec<u8>, code: &str, skipped: &mut u64| {
+        *skipped += 1;
+        let message = FilesMsg::Skipped {
+            rel: WireBytes(rel),
             reason: code.to_string(),
-        });
+        };
+        items.blocking_send(message).is_ok()
     };
-    let mut folders = vec![(root.to_path_buf(), Vec::new())];
-    while let Some((folder, rel)) = folders.pop() {
-        let mut names: Vec<std::ffi::OsString> = match fs::read_dir(&folder) {
-            Ok(read) => read
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name())
-                .collect(),
+    let mut stack = vec![(root.to_path_buf(), Vec::new(), names)];
+    while let Some((folder, rel, names)) = stack.last_mut() {
+        let Some(name) = names.next() else {
+            stack.pop();
+            continue;
+        };
+        let path = folder.join(&name);
+        let child = join_rel(rel, name.as_bytes());
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
             Err(error) => {
-                skip(&rel, FileError::from_io(&error, &folder).code);
+                if !skip(child, FileError::from_io(&error, &path).code, &mut skipped) {
+                    return Ok(());
+                }
                 continue;
             }
         };
-        names.sort();
-        let mut inner = Vec::new();
-        for name in names {
-            let path = folder.join(&name);
-            let child = join_rel(&rel, name.as_bytes());
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(error) => {
-                    skip(&child, FileError::from_io(&error, &path).code);
-                    continue;
+        let kind = meta.file_type();
+        let sent = if kind.is_dir() {
+            match sorted_names(&path) {
+                Ok(names) => {
+                    let entry = tree_entry(&child, EntryKind::Folder, &meta, None);
+                    let sent = items.blocking_send(entry).is_ok();
+                    stack.push((path, child, names));
+                    sent
                 }
-            };
-            let kind = meta.file_type();
-            let message = if kind.is_dir() {
-                inner.push((path, child.clone()));
-                tree_entry(&child, EntryKind::Folder, &meta, None)
-            } else if kind.is_symlink() {
-                match fs::read_link(&path) {
-                    Ok(target) => {
-                        let target = target.into_os_string().into_encoded_bytes();
-                        tree_entry(&child, EntryKind::Link, &meta, Some(target))
-                    }
-                    Err(error) => {
-                        skip(&child, FileError::from_io(&error, &path).code);
-                        continue;
-                    }
-                }
-            } else if kind.is_file() {
-                match open_tree_file(&path) {
-                    Ok(file) => {
-                        if !send_tree_file(file, &path, &child, items)? {
-                            return Ok(());
-                        }
-                        files += 1;
-                    }
-                    Err(error) => skip(&child, error.code),
-                }
-                continue;
-            } else {
-                skip(&child, ERR_SPECIAL_FILE);
-                continue;
-            };
-            if items.blocking_send(message).is_err() {
-                return Ok(());
+                Err(error) => skip(child, FileError::from_io(&error, &path).code, &mut skipped),
             }
-        }
-        // The first name of the folder comes off the stack first.
-        folders.extend(inner.into_iter().rev());
-    }
-    if unsafe_names {
-        for rel in UNSAFE_TREE_NAMES {
-            if !send_unsafe_file(rel, items) {
-                return Ok(());
+        } else if kind.is_symlink() {
+            match fs::read_link(&path) {
+                Ok(target) => {
+                    let target = target.into_os_string().into_encoded_bytes();
+                    let entry = tree_entry(&child, EntryKind::Link, &meta, Some(target));
+                    items.blocking_send(entry).is_ok()
+                }
+                Err(error) => skip(child, FileError::from_io(&error, &path).code, &mut skipped),
             }
+        } else if kind.is_file() {
+            match open_tree_file(&path) {
+                Ok(file) => {
+                    files += 1;
+                    send_tree_file(file, &path, &child, items, hooks, &mut chunks)?
+                }
+                Err(error) => skip(child, error.code, &mut skipped),
+            }
+        } else {
+            skip(child, ERR_SPECIAL_FILE, &mut skipped)
+        };
+        if !sent {
+            return Ok(());
         }
     }
-    // The list keeps the entries that fit in one body.
-    let mut room = SKIPPED_LIST_BYTES;
-    skipped.retain(|entry| {
-        let cost = entry.rel.len() + entry.reason.len() + 32;
-        let keep = cost <= room;
-        room = room.saturating_sub(cost);
-        keep
-    });
+    if hooks.unsafe_names && !send_hostile_entries(items) {
+        return Ok(());
+    }
     // A closed queue needs no answer: the stream is gone.
     let _ = items.blocking_send(FilesMsg::TreeEnd { files, skipped });
     Ok(())
 }
-
-/// The status of a written tree entry.
-pub const STATUS_WRITTEN: &str = "written";
-
-/// The status of a skipped tree entry.
-pub const STATUS_SKIPPED: &str = "skipped";
-
-/// The status of a rejected tree entry.
-pub const STATUS_REJECTED: &str = "rejected";
 
 /// The request of one tree write, as the Controller sent it.
 #[derive(Debug, Clone)]
@@ -951,7 +1003,8 @@ pub(crate) struct TreeWriteRequest {
 ///
 /// An existing folder takes the tree under the base name of the source.
 /// Every other path becomes the copy. Its folder must exist: no folder
-/// is made above the root.
+/// is made above the root. The root itself is made when its entry
+/// arrives.
 fn tree_root(request: &TreeWriteRequest) -> Result<PathBuf, FileError> {
     use std::os::unix::ffi::OsStrExt;
     let root = match fs::metadata(&request.path) {
@@ -969,26 +1022,17 @@ fn tree_root(request: &TreeWriteRequest) -> Result<PathBuf, FileError> {
         Ok(meta) if meta.is_dir() => Ok(root),
         Ok(_) => Err(FileError::new(ERR_EXISTS, &root)),
         Err(_) => {
-            fs::create_dir(&root).map_err(|error| FileError::from_io(&error, &root))?;
+            let folder = root
+                .parent()
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .ok_or_else(|| FileError::new(lptr_ipc::ERR_NOT_FOUND, &root))?;
+            let meta = fs::metadata(folder).map_err(|error| FileError::from_io(&error, folder))?;
+            if !meta.is_dir() {
+                return Err(FileError::new(ERR_NOT_A_FOLDER, folder));
+            }
             Ok(root)
         }
     }
-}
-
-/// The file of a tree write that takes chunks now.
-struct TreePart {
-    /// The path of the file, relative to the root.
-    rel: Vec<u8>,
-    /// The final path.
-    path: PathBuf,
-    /// The temporary file, deleted on drop unless committed.
-    part: PartFile,
-    /// The open temporary file.
-    file: File,
-    /// The hash of the written bytes.
-    hasher: Sha256,
-    /// The mode and the time of the source.
-    request: WriteRequest,
 }
 
 /// The counts of a tree write.
@@ -1004,35 +1048,22 @@ struct TreeCounts {
 
 /// Write the entries of a tree that the stream task passes on.
 ///
-/// Each entry gets one answer on `results`. A file goes to a temporary
-/// file of its own and takes its name after its hash matches. A
-/// rejected or skipped file still takes its chunks, and drops them. A
-/// failed write ends the whole tree with its error.
+/// Each entry but the root gets one answer on `results`. The shared
+/// [`crate::tree::TreeWriter`] does the file work. A failed write ends
+/// the whole tree with its error.
 fn receive_tree(
     root: &Path,
     overwrite: bool,
+    hooks: &WriteHooks,
     messages: &mut tokio::sync::mpsc::Receiver<FilesMsg>,
     results: &tokio::sync::mpsc::UnboundedSender<FilesMsg>,
 ) -> Result<TreeCounts, FileError> {
-    use std::os::unix::ffi::OsStrExt;
+    use crate::tree::{STATUS_REJECTED, STATUS_SKIPPED, STATUS_WRITTEN};
     let mut counts = TreeCounts::default();
-    let mut current: Option<TreePart> = None;
-    let mut dropping = false;
-    let mut folders: Vec<(PathBuf, u32, String)> = Vec::new();
-    let answer = |counts: &mut TreeCounts, rel: &[u8], status: &str, reason: Option<&str>| {
-        match status {
-            STATUS_WRITTEN => {}
-            STATUS_SKIPPED => counts.skipped += 1,
-            _ => counts.rejected += 1,
-        }
-        let _ = results.send(FilesMsg::EntryResult {
-            rel: WireBytes(rel.to_vec()),
-            status: status.to_string(),
-            reason: reason.map(str::to_string),
-        });
-    };
+    let mut writer = crate::tree::TreeWriter::new(root.to_path_buf(), overwrite);
+    writer.corrupt_chunk(hooks.corrupt_chunk.load(Ordering::Relaxed));
     while let Some(message) = messages.blocking_recv() {
-        match message {
+        let result = match message {
             FilesMsg::TreeEntry {
                 rel,
                 kind,
@@ -1040,170 +1071,44 @@ fn receive_tree(
                 mtime,
                 target,
                 ..
-            } => {
-                if current.is_some() || dropping {
-                    return Err(FileError::new(ERR_IO_ERROR, root));
-                }
-                let is_file = kind == crate::files_msg::EntryKind::File;
-                if !crate::fs::safe_relative(&rel.0) {
-                    answer(
-                        &mut counts,
-                        &rel.0,
-                        STATUS_REJECTED,
-                        Some(lptr_ipc::ERR_NAME_INVALID),
-                    );
-                    dropping = is_file;
-                    continue;
-                }
-                let path = root.join(std::ffi::OsStr::from_bytes(&rel.0));
-                let existing = fs::symlink_metadata(&path).ok();
-                match kind {
-                    crate::files_msg::EntryKind::Folder => match existing {
-                        Some(meta) if meta.is_dir() => {
-                            folders.push((path, mode, mtime));
-                            answer(&mut counts, &rel.0, STATUS_WRITTEN, None);
-                        }
-                        Some(_) => answer(&mut counts, &rel.0, STATUS_SKIPPED, Some(ERR_EXISTS)),
-                        None => match fs::create_dir(&path) {
-                            Ok(()) => {
-                                folders.push((path, mode, mtime));
-                                answer(&mut counts, &rel.0, STATUS_WRITTEN, None);
-                            }
-                            Err(error) => {
-                                let code = FileError::from_io(&error, &path).code;
-                                answer(&mut counts, &rel.0, STATUS_SKIPPED, Some(code));
-                            }
-                        },
-                    },
-                    crate::files_msg::EntryKind::Link => {
-                        let target = target.map(|target| target.0).unwrap_or_default();
-                        if let Some(meta) = existing {
-                            if !overwrite || meta.is_dir() {
-                                answer(&mut counts, &rel.0, STATUS_SKIPPED, Some(ERR_EXISTS));
-                                continue;
-                            }
-                            if let Err(error) = fs::remove_file(&path) {
-                                let code = FileError::from_io(&error, &path).code;
-                                answer(&mut counts, &rel.0, STATUS_SKIPPED, Some(code));
-                                continue;
-                            }
-                        }
-                        let made =
-                            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target), &path);
-                        match made {
-                            Ok(()) => answer(&mut counts, &rel.0, STATUS_WRITTEN, None),
-                            Err(error) => {
-                                let code = FileError::from_io(&error, &path).code;
-                                answer(&mut counts, &rel.0, STATUS_SKIPPED, Some(code));
-                            }
-                        }
-                    }
-                    crate::files_msg::EntryKind::File => {
-                        let blocked = match &existing {
-                            Some(meta) if meta.is_dir() => Some(ERR_NOT_A_FILE),
-                            Some(_) if !overwrite => Some(ERR_EXISTS),
-                            _ => None,
-                        };
-                        if let Some(code) = blocked {
-                            answer(&mut counts, &rel.0, STATUS_SKIPPED, Some(code));
-                            dropping = true;
-                            continue;
-                        }
-                        match crate::fs::create_temporary(&path) {
-                            Ok((temporary, file)) => {
-                                current = Some(TreePart {
-                                    rel: rel.0.clone(),
-                                    path: path.clone(),
-                                    part: PartFile {
-                                        path: temporary,
-                                        committed: false,
-                                    },
-                                    file,
-                                    hasher: Sha256::new(),
-                                    request: WriteRequest {
-                                        path,
-                                        name: Vec::new(),
-                                        overwrite,
-                                        mode,
-                                        mtime,
-                                    },
-                                });
-                            }
-                            Err(error) => {
-                                let code = FileError::from_io(&error, &path).code;
-                                answer(&mut counts, &rel.0, STATUS_SKIPPED, Some(code));
-                                dropping = true;
-                            }
-                        }
-                    }
-                    crate::files_msg::EntryKind::Other => {
-                        answer(&mut counts, &rel.0, STATUS_SKIPPED, Some(ERR_SPECIAL_FILE));
-                    }
-                }
-            }
+            } => writer.entry(
+                &rel.0,
+                kind,
+                mode,
+                &mtime,
+                target.as_ref().map(WireBytes::as_bytes),
+            )?,
             FilesMsg::Chunk { data } => {
-                if dropping {
-                    continue;
-                }
-                let Some(part) = current.as_mut() else {
-                    return Err(FileError::new(ERR_IO_ERROR, root));
-                };
-                part.file
-                    .write_all(&data)
-                    .map_err(|error| FileError::from_io(&error, &part.path))?;
-                part.hasher.update(&data);
+                writer.chunk(data)?;
+                None
             }
-            FilesMsg::FileEnd { rel, sha256 } => {
-                if dropping {
-                    dropping = false;
-                    continue;
-                }
-                let Some(mut part) = current.take() else {
-                    return Err(FileError::new(ERR_IO_ERROR, root));
-                };
-                let hash = part.hasher.finalize_reset().to_vec();
-                if part.rel != rel.0 || hash != sha256 {
-                    return Err(FileError::new(ERR_HASH_MISMATCH, &part.path));
-                }
-                let written = Written {
-                    file: part.file,
-                    size: 0,
-                    sha256: hash,
-                };
-                match commit(&written, &mut part.part, &part.path, &part.request) {
-                    Ok(()) => {
-                        counts.files += 1;
-                        answer(&mut counts, &rel.0, STATUS_WRITTEN, None);
-                    }
-                    Err(error) => answer(&mut counts, &rel.0, STATUS_SKIPPED, Some(error.code)),
-                }
-            }
+            FilesMsg::FileEnd { rel, sha256 } => writer.file_end(&rel.0, &sha256)?,
             FilesMsg::TreeDone {} => {
-                if current.is_some() || dropping {
-                    return Err(FileError::new(ERR_IO_ERROR, root));
-                }
-                finish_folders(&folders);
+                writer.finish()?;
                 return Ok(counts);
             }
             _ => return Err(FileError::new(ERR_IO_ERROR, root)),
+        };
+        let Some(result) = result else { continue };
+        match result.status {
+            STATUS_WRITTEN if result.kind == crate::files_msg::EntryKind::File => counts.files += 1,
+            STATUS_WRITTEN => {}
+            STATUS_SKIPPED => counts.skipped += 1,
+            _ => counts.rejected += 1,
         }
+        let status = match result.status {
+            STATUS_WRITTEN => STATUS_WRITTEN,
+            STATUS_SKIPPED => STATUS_SKIPPED,
+            _ => STATUS_REJECTED,
+        };
+        let _ = results.send(FilesMsg::EntryResult {
+            rel: WireBytes(result.rel),
+            status: status.to_string(),
+            reason: result.reason.map(str::to_string),
+        });
     }
     // The queue closed before the end: the stream is gone.
     Err(FileError::new(ERR_IO_ERROR, root))
-}
-
-/// Give every received folder its mode and its time, the deepest first.
-fn finish_folders(folders: &[(PathBuf, u32, String)]) {
-    use std::os::unix::fs::PermissionsExt;
-    for (path, mode, mtime) in folders.iter().rev() {
-        if let Some(time) = parse_time(mtime).and_then(|(secs, nanos)| system_time(secs, nanos))
-            && let Ok(folder) = File::open(path)
-        {
-            let _ = folder.set_modified(time);
-        }
-        let mode = fs::Permissions::from_mode(mode & WRITTEN_MODE_BITS);
-        let _ = fs::set_permissions(path, mode);
-    }
 }
 
 /// Answer one tree write request on a stream.
@@ -1216,6 +1121,7 @@ fn finish_folders(folders: &[(PathBuf, u32, String)]) {
 pub(crate) async fn answer_tree_write<S: FilesStream>(
     stream: &mut S,
     request: TreeWriteRequest,
+    hooks: std::sync::Arc<WriteHooks>,
 ) -> WriteEnd {
     let checked = request.clone();
     let root = match tokio::task::spawn_blocking(move || tree_root(&checked)).await {
@@ -1230,7 +1136,7 @@ pub(crate) async fn answer_tree_write<S: FilesStream>(
     let (results_tx, mut results_rx) = tokio::sync::mpsc::unbounded_channel();
     let overwrite = request.overwrite;
     let writer = tokio::task::spawn_blocking(move || {
-        receive_tree(&root, overwrite, &mut messages_rx, &results_tx)
+        receive_tree(&root, overwrite, &hooks, &mut messages_rx, &results_tx)
     });
     let mut messages_tx = Some(messages_tx);
     loop {

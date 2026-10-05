@@ -1707,8 +1707,8 @@ async fn relay_read(
 /// Relay a read of one folder tree to the client.
 ///
 /// Each `entry` becomes one entry update, each `chunk` one chunk update,
-/// and each `file_end` one entry end update. `tree_end` becomes the
-/// final with the file count and the skipped entries. An error of the
+/// each `skipped` one skipped update, and each `file_end` one entry end
+/// update. `tree_end` becomes the final with the counts. An error of the
 /// Target becomes the final error, at any point. The credit of one
 /// message returns after its update reaches the client, as in a read.
 async fn relay_tree_read(
@@ -1750,18 +1750,12 @@ async fn relay_tree_read(
                 in_file = false;
                 FileReadUpdate::EntryEnd { rel: rel.0, sha256 }
             }
+            (FilesMsg::Skipped { rel, reason }, false) => {
+                FileReadUpdate::Skipped { rel: rel.0, reason }
+            }
             (FilesMsg::TreeEnd { files, skipped }, false) => {
                 target.grant(taken).await;
-                let result = FileTreeResult {
-                    files,
-                    skipped: skipped
-                        .into_iter()
-                        .map(|skipped| FileSkipped {
-                            rel: skipped.rel.0,
-                            reason: skipped.reason,
-                        })
-                        .collect(),
-                };
+                let result = FileTreeResult { files, skipped };
                 let reply = match encode_body(&result) {
                     Ok(body) => ServerMsg::ok_result(body),
                     Err(_) => exec_session_lost(),
@@ -1828,8 +1822,10 @@ async fn relay_tree_write(
             target.reads.add_permits(1);
             asked = true;
         }
-        // The Target may take long for its final after `tree_done`.
-        let bound = if done && outbox.is_empty() {
+        // The Target may take long for its final after `tree_done`. A
+        // client that sends no input inside the same bound ends the
+        // write: its walk failed, or it hangs.
+        let bound = if (done && outbox.is_empty()) || asked {
             FILES_WRITE_END_BOUND
         } else {
             tokio::time::Duration::MAX
@@ -1872,6 +1868,9 @@ async fn relay_tree_write(
             }
             event = tokio::time::timeout(bound, target.handle.recv()) => {
                 let body = match event {
+                    // The client sent no input inside the bound. The
+                    // close of the stream cancels the write.
+                    Err(_) if asked => return Ok(()),
                     Err(_) => return files_wait_end(&FilesNext::Silent, writer).await,
                     Ok(Some(StreamEvent::Credit(bytes))) => {
                         target.add_credit(bytes);

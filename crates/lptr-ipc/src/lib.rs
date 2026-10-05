@@ -1602,23 +1602,14 @@ pub struct FileReadParams {
     pub recursive: bool,
 }
 
-/// One entry that a tree transfer skipped, with the reason.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileSkipped {
-    /// The path of the entry, relative to the root of the tree.
-    #[serde(with = "serde_bytes")]
-    pub rel: Vec<u8>,
-    /// The error code that names the reason.
-    pub reason: String,
-}
-
 /// The final result of a tree read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTreeResult {
     /// The number of files that the Target sent.
     pub files: u64,
-    /// The entries that the Target skipped.
-    pub skipped: Vec<FileSkipped>,
+    /// The number of entries that the Target skipped. Each one came as
+    /// a `skipped` update.
+    pub skipped: u64,
 }
 
 /// One update of the `file_cat` and `file_get` reply streams.
@@ -1661,6 +1652,14 @@ pub enum FileReadUpdate {
         /// The target text of a link.
         #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
         target: Option<Vec<u8>>,
+    },
+    /// One entry that the walk of the Target skipped, with the reason.
+    Skipped {
+        /// The path of the entry, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The error code that names the reason.
+        reason: String,
     },
     /// The end of the bytes of one file of a tree read.
     EntryEnd {

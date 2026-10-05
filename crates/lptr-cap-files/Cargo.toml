@@ -29,6 +29,9 @@ libc = "0.2"
 lptr-ipc = { path = "../lptr-ipc" }
 # The frame bound of the protocol crate is the bound of one body.
 lptr-proto = { path = "../lptr-proto" }
+# A tree receiver opens each folder from its parent folder and never
+# follows a link on the way. The crate is already in the lock file.
+rustix = { version = "1.1", features = ["fs"] }
 serde = { workspace = true }
 # The data of a chunk and the hash travel as CBOR byte strings.
 serde_bytes = "0.11"

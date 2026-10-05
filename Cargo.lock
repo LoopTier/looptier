@@ -3215,6 +3215,7 @@ dependencies = [
  "libc",
  "lptr-ipc",
  "lptr-proto",
+ "rustix 1.1.4",
  "serde",
  "serde_bytes",
  "sha2 0.11.0",

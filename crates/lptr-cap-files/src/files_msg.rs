@@ -184,15 +184,6 @@ impl Entry {
     }
 }
 
-/// One entry that a tree transfer skipped, with the reason.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Skipped {
-    /// The path of the entry, relative to the root of the tree.
-    pub rel: WireBytes,
-    /// The error code that names the reason.
-    pub reason: String,
-}
-
 /// One message of the files stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -327,8 +318,10 @@ pub enum FilesMsg {
     },
     /// One entry of a tree.
     ///
-    /// The chunks of a file and its [`FilesMsg::FileEnd`] follow the
-    /// entry of the file.
+    /// The first entry of a tree is the root folder, with an empty
+    /// `rel`. The entries then follow a depth-first walk: the content of
+    /// a folder follows its entry. The chunks of a file and its
+    /// [`FilesMsg::FileEnd`] follow the entry of the file.
     #[serde(rename = "entry")]
     TreeEntry {
         /// The path of the entry, relative to the root, with `/` between
@@ -354,12 +347,22 @@ pub enum FilesMsg {
         #[serde(with = "serde_bytes")]
         sha256: Vec<u8>,
     },
+    /// One entry that a tree walk skipped, with the reason.
+    ///
+    /// The walk sends each skipped entry when it meets it, so no list
+    /// grows with the tree.
+    Skipped {
+        /// The path of the entry, relative to the root of the tree.
+        rel: WireBytes,
+        /// The error code that names the reason.
+        reason: String,
+    },
     /// The end of a tree read.
     TreeEnd {
         /// The number of files that the Target sent.
         files: u64,
-        /// The entries that the Target skipped.
-        skipped: Vec<Skipped>,
+        /// The number of entries that the Target skipped.
+        skipped: u64,
     },
     /// The request to write a folder tree.
     ///
@@ -442,6 +445,7 @@ impl FilesMsg {
             FilesMsg::TreeRead { .. } => "tree_read",
             FilesMsg::TreeEntry { .. } => "entry",
             FilesMsg::FileEnd { .. } => "file_end",
+            FilesMsg::Skipped { .. } => "skipped",
             FilesMsg::TreeEnd { .. } => "tree_end",
             FilesMsg::TreeWrite { .. } => "tree_write",
             FilesMsg::TreeDone {} => "tree_done",
@@ -489,10 +493,11 @@ impl FilesMsg {
                 }
                 Ok(())
             }
-            FilesMsg::TreeEnd { skipped, .. } => skipped.iter().try_for_each(|skipped| {
-                bound("rel", skipped.rel.len(), MAX_PATH_BYTES)?;
-                bound("reason", skipped.reason.len(), MAX_LABEL_BYTES)
-            }),
+            FilesMsg::Skipped { rel, reason } => {
+                bound("rel", rel.len(), MAX_PATH_BYTES)?;
+                bound("reason", reason.len(), MAX_LABEL_BYTES)
+            }
+            FilesMsg::TreeEnd { .. } => Ok(()),
             FilesMsg::ReadBegin { mtime, .. } => bound("mtime", mtime.len(), MAX_LABEL_BYTES),
             FilesMsg::Chunk { data } => bound("data", data.len(), MAX_CHUNK_BYTES),
             FilesMsg::ReadEnd { sha256, .. } | FilesMsg::WriteEnd { sha256 } => hash_len(sha256),
