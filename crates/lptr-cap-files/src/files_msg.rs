@@ -399,6 +399,63 @@ pub enum FilesMsg {
         /// The number of rejected entries.
         rejected: u64,
     },
+    /// The request to make one folder.
+    Mkdir {
+        /// The path of the folder, as the person wrote it.
+        path: String,
+    },
+    /// The request to create an empty file, or to set the time of a
+    /// file to now.
+    Touch {
+        /// The path of the file, as the person wrote it.
+        path: String,
+    },
+    /// The request to rename or move one path.
+    Rename {
+        /// The path that moves, as the person wrote it.
+        from: String,
+        /// The new path, as the person wrote it.
+        to: String,
+        /// Whether an existing `to` is replaced.
+        overwrite: bool,
+        /// Whether the answer is the plan only.
+        dry_run: bool,
+    },
+    /// The request to remove one path.
+    Remove {
+        /// The path, as the person wrote it.
+        path: String,
+        /// Whether a folder goes with its content.
+        recursive: bool,
+        /// Whether the answer is the plan only.
+        dry_run: bool,
+    },
+    /// The answer to a done `mkdir`, `touch`, or `rename`.
+    Done {
+        /// The absolute path of a `mkdir` or a `touch`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<WireBytes>,
+        /// The absolute old path of a `rename`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<WireBytes>,
+        /// The absolute new path of a `rename`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<WireBytes>,
+    },
+    /// The answer to a done `remove`.
+    Removed {
+        /// The absolute path that went.
+        path: WireBytes,
+        /// The number of paths that went: the folder and its content.
+        count: u64,
+    },
+    /// The answer to a dry run: the absolute paths that would change.
+    Plan {
+        /// The paths that fit one body.
+        entries: Vec<WireBytes>,
+        /// The number of paths that did not fit.
+        more: u64,
+    },
     /// The error that ends an exchange.
     Error {
         /// The error code.
@@ -423,6 +480,10 @@ impl FilesMsg {
                 | FilesMsg::Write { .. }
                 | FilesMsg::TreeRead { .. }
                 | FilesMsg::TreeWrite { .. }
+                | FilesMsg::Mkdir { .. }
+                | FilesMsg::Touch { .. }
+                | FilesMsg::Rename { .. }
+                | FilesMsg::Remove { .. }
         )
     }
 
@@ -451,6 +512,13 @@ impl FilesMsg {
             FilesMsg::TreeDone {} => "tree_done",
             FilesMsg::EntryResult { .. } => "entry_result",
             FilesMsg::TreeWritten { .. } => "tree_written",
+            FilesMsg::Mkdir { .. } => "mkdir",
+            FilesMsg::Touch { .. } => "touch",
+            FilesMsg::Rename { .. } => "rename",
+            FilesMsg::Remove { .. } => "remove",
+            FilesMsg::Done { .. } => "done",
+            FilesMsg::Removed { .. } => "removed",
+            FilesMsg::Plan { .. } => "plan",
             FilesMsg::Error { .. } => "error",
         }
     }
@@ -461,7 +529,22 @@ impl FilesMsg {
             FilesMsg::DirList { path, .. }
             | FilesMsg::Stat { path }
             | FilesMsg::Read { path }
-            | FilesMsg::TreeRead { path } => bound("path", path.len(), MAX_PATH_BYTES),
+            | FilesMsg::TreeRead { path }
+            | FilesMsg::Mkdir { path }
+            | FilesMsg::Touch { path }
+            | FilesMsg::Remove { path, .. } => bound("path", path.len(), MAX_PATH_BYTES),
+            FilesMsg::Rename { from, to, .. } => {
+                bound("from", from.len(), MAX_PATH_BYTES)?;
+                bound("to", to.len(), MAX_PATH_BYTES)
+            }
+            FilesMsg::Done { path, from, to } => [path, from, to]
+                .into_iter()
+                .flatten()
+                .try_for_each(|path| bound("path", path.len(), MAX_PATH_BYTES)),
+            FilesMsg::Removed { path, .. } => bound("path", path.len(), MAX_PATH_BYTES),
+            FilesMsg::Plan { entries, .. } => entries
+                .iter()
+                .try_for_each(|path| bound("path", path.len(), MAX_PATH_BYTES)),
             FilesMsg::TreeEntry {
                 rel, mtime, target, ..
             } => {

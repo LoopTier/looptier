@@ -14,6 +14,7 @@
 
 pub mod files_msg;
 pub mod fs;
+mod manage;
 mod transfer;
 pub mod tree;
 
@@ -383,6 +384,40 @@ impl FilesService {
                     self.writes_cancelled.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            FilesMsg::Mkdir { path } => {
+                let request = manage::ManageRequest::Mkdir(fs::resolve(&home, &path));
+                answer_manage(&mut stream, request).await;
+            }
+            FilesMsg::Touch { path } => {
+                let request = manage::ManageRequest::Touch(fs::resolve(&home, &path));
+                answer_manage(&mut stream, request).await;
+            }
+            FilesMsg::Rename {
+                from,
+                to,
+                overwrite,
+                dry_run,
+            } => {
+                let request = manage::ManageRequest::Rename {
+                    from: fs::resolve(&home, &from),
+                    to: fs::resolve(&home, &to),
+                    overwrite,
+                    dry_run,
+                };
+                answer_manage(&mut stream, request).await;
+            }
+            FilesMsg::Remove {
+                path,
+                recursive,
+                dry_run,
+            } => {
+                let request = manage::ManageRequest::Remove {
+                    path: fs::resolve(&home, &path),
+                    recursive,
+                    dry_run,
+                };
+                answer_manage(&mut stream, request).await;
+            }
             _ => {
                 stream.report_violation().await;
                 return;
@@ -420,6 +455,19 @@ impl FilesService {
                 let _ = send_error(stream, &error).await;
             }
         }
+    }
+}
+
+/// Answer one manage request: its result, its plan, or its error.
+async fn answer_manage<S: FilesStream>(stream: &mut S, request: manage::ManageRequest) {
+    let answer = tokio::task::spawn_blocking(move || manage::run(&request)).await;
+    let message = match answer {
+        Ok(Ok(message)) => message,
+        Ok(Err(error)) => error_msg(&error),
+        Err(_) => error_msg(&FileError::new(lptr_ipc::ERR_IO_ERROR, &PathBuf::new())),
+    };
+    if let Ok(body) = files_msg::encode(&message) {
+        let _ = stream.send(body).await;
     }
 }
 
@@ -794,5 +842,269 @@ mod tests {
             })
             .await;
         assert_eq!(answers.try_recv().ok(), Some(b"violation".to_vec()));
+    }
+
+    /// The one answer of a manage request.
+    async fn manage(service: &Arc<FilesService>, request: FilesMsg) -> FilesMsg {
+        let mut answers = exchange(service, &request).await;
+        assert_eq!(answers.len(), 1, "one answer: {answers:?}");
+        answers.remove(0)
+    }
+
+    /// The code of an error answer.
+    fn code_of(answer: &FilesMsg) -> &str {
+        match answer {
+            FilesMsg::Error { code, .. } => code,
+            other => panic!("an error answer: {other:?}"),
+        }
+    }
+
+    /// The wire form of a path.
+    fn wire(path: &std::path::Path) -> WireBytes {
+        WireBytes(path.as_os_str().as_encoded_bytes().to_vec())
+    }
+
+    /// A service whose home is a new temporary folder.
+    fn managed() -> (tempfile::TempDir, Arc<FilesService>) {
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let service = Arc::new(FilesService::new());
+        service.set_home(dir.path().to_path_buf());
+        (dir, service)
+    }
+
+    /// `mkdir` makes a folder and refuses an existing name. `touch`
+    /// creates an empty file and moves the time of an existing file
+    /// forward. A folder takes no `touch`.
+    ///
+    /// Falsification: make the folder with `create_dir_all`. The second
+    /// `mkdir` then passes, and the test goes RED. Drop the time of
+    /// `touch`: the time stays, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mkdir_and_touch() {
+        let (dir, service) = managed();
+        let mkdir = || FilesMsg::Mkdir { path: "d".into() };
+        let done = FilesMsg::Done {
+            path: Some(wire(&dir.path().join("d"))),
+            from: None,
+            to: None,
+        };
+        assert_eq!(manage(&service, mkdir()).await, done);
+        assert!(dir.path().join("d").is_dir());
+        assert_eq!(
+            code_of(&manage(&service, mkdir()).await),
+            lptr_ipc::ERR_EXISTS
+        );
+
+        let touch = || FilesMsg::Touch { path: "f".into() };
+        let file = dir.path().join("f");
+        assert!(matches!(
+            manage(&service, touch()).await,
+            FilesMsg::Done { path: Some(_), .. }
+        ));
+        assert_eq!(std::fs::metadata(&file).expect("the file exists").len(), 0);
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .expect("open")
+            .set_modified(old)
+            .expect("the old time applies");
+        assert!(matches!(
+            manage(&service, touch()).await,
+            FilesMsg::Done { .. }
+        ));
+        let modified = std::fs::metadata(&file)
+            .expect("stat")
+            .modified()
+            .expect("a time");
+        assert!(modified > old + std::time::Duration::from_secs(86_400));
+        let folder = manage(&service, FilesMsg::Touch { path: "d".into() }).await;
+        assert_eq!(code_of(&folder), lptr_ipc::ERR_NOT_A_FILE);
+    }
+
+    /// `rename` moves a path and refuses an existing name without
+    /// `overwrite`. With it the name is replaced. A dry run plans the one
+    /// path and changes nothing.
+    ///
+    /// Falsification: rename with a plain rename and no check. The
+    /// existing name is then replaced, and the test goes RED. Ignore
+    /// `dry_run`: the path moves, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_conflict_and_dry_run() {
+        let (dir, service) = managed();
+        let home = dir.path();
+        std::fs::write(home.join("a"), b"A").expect("write");
+        std::fs::write(home.join("b"), b"B").expect("write");
+        let rename = |from: &str, to: &str, overwrite, dry_run| FilesMsg::Rename {
+            from: from.into(),
+            to: to.into(),
+            overwrite,
+            dry_run,
+        };
+        assert_eq!(
+            manage(&service, rename("a", "c", false, false)).await,
+            FilesMsg::Done {
+                path: None,
+                from: Some(wire(&home.join("a"))),
+                to: Some(wire(&home.join("c"))),
+            }
+        );
+        assert!(!home.join("a").exists());
+        let refused = manage(&service, rename("c", "b", false, false)).await;
+        assert_eq!(code_of(&refused), lptr_ipc::ERR_EXISTS);
+        assert_eq!(std::fs::read(home.join("b")).expect("read"), b"B");
+        assert_eq!(std::fs::read(home.join("c")).expect("read"), b"A");
+
+        let plan = manage(&service, rename("c", "x", false, true)).await;
+        assert_eq!(
+            plan,
+            FilesMsg::Plan {
+                entries: vec![wire(&home.join("c"))],
+                more: 0,
+            }
+        );
+        assert!(home.join("c").exists() && !home.join("x").exists());
+
+        let replaced = manage(&service, rename("c", "b", true, false)).await;
+        assert!(matches!(replaced, FilesMsg::Done { .. }), "{replaced:?}");
+        assert_eq!(std::fs::read(home.join("b")).expect("read"), b"A");
+        assert!(!home.join("c").exists());
+        let missing = manage(&service, rename("nothing", "y", false, false)).await;
+        assert_eq!(code_of(&missing), lptr_ipc::ERR_NOT_FOUND);
+    }
+
+    /// `remove` deletes a file and refuses a folder with content without
+    /// `recursive`. With it the folder goes with its content. A dry run
+    /// lists every path that would go and changes nothing. The root
+    /// folder `/` takes no `remove`.
+    ///
+    /// Falsification: drop the content check of a folder. The folder
+    /// then goes without `recursive`, and the test goes RED. Ignore
+    /// `dry_run`: the folder goes, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_and_dry_run() {
+        let (dir, service) = managed();
+        let home = dir.path();
+        std::fs::write(home.join("f"), b"F").expect("write");
+        let tree = home.join("tree");
+        std::fs::create_dir_all(tree.join("a/b")).expect("mkdir");
+        for index in 0..8 {
+            std::fs::write(tree.join(format!("a/b/f{index}")), b"x").expect("write");
+        }
+        std::os::unix::fs::symlink("/etc", tree.join("link")).expect("link");
+        let remove = |path: &str, recursive, dry_run| FilesMsg::Remove {
+            path: path.into(),
+            recursive,
+            dry_run,
+        };
+        assert_eq!(
+            manage(&service, remove("f", false, false)).await,
+            FilesMsg::Removed {
+                path: wire(&home.join("f")),
+                count: 1,
+            }
+        );
+        assert!(!home.join("f").exists());
+        let refused = manage(&service, remove("tree", false, false)).await;
+        assert_eq!(code_of(&refused), lptr_ipc::ERR_NOT_EMPTY);
+        assert!(tree.exists());
+
+        let plan = manage(&service, remove("tree", true, true)).await;
+        let FilesMsg::Plan { entries, more } = plan else {
+            panic!("a plan: {plan:?}");
+        };
+        assert_eq!((entries.len(), more), (12, 0), "the folder and 11 paths");
+        assert!(entries.contains(&wire(&tree)));
+        assert!(tree.join("a/b/f7").exists(), "a dry run changes nothing");
+
+        assert_eq!(
+            manage(&service, remove("tree", true, false)).await,
+            FilesMsg::Removed {
+                path: wire(&tree),
+                count: 12,
+            }
+        );
+        assert!(!tree.exists());
+        assert!(
+            std::path::Path::new("/etc").exists(),
+            "a link is not followed"
+        );
+        let missing = manage(&service, remove("nothing", false, false)).await;
+        assert_eq!(code_of(&missing), lptr_ipc::ERR_NOT_FOUND);
+        let root = manage(&service, remove("/", true, true)).await;
+        assert_eq!(code_of(&root), lptr_ipc::ERR_NAME_INVALID);
+    }
+
+    /// A folder that the user cannot change gives `permission_denied`
+    /// with the path, for each of the four requests.
+    ///
+    /// Falsification: map `EACCES` to `io_error`. Each answer then names
+    /// another code, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_folder_is_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, service) = managed();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("mkdir");
+        std::fs::write(locked.join("x"), b"x").expect("write");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        // The superuser passes every permission check.
+        let denied = std::fs::write(locked.join("probe"), b"").is_err();
+        let answers = [
+            manage(
+                &service,
+                FilesMsg::Mkdir {
+                    path: "locked/d".into(),
+                },
+            )
+            .await,
+            manage(
+                &service,
+                FilesMsg::Touch {
+                    path: "locked/new".into(),
+                },
+            )
+            .await,
+            manage(
+                &service,
+                FilesMsg::Rename {
+                    from: "locked/x".into(),
+                    to: "locked/y".into(),
+                    overwrite: false,
+                    dry_run: false,
+                },
+            )
+            .await,
+            manage(
+                &service,
+                FilesMsg::Remove {
+                    path: "locked/x".into(),
+                    recursive: false,
+                    dry_run: false,
+                },
+            )
+            .await,
+        ];
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        if !denied {
+            return;
+        }
+        for answer in &answers {
+            assert_eq!(
+                code_of(answer),
+                lptr_ipc::ERR_PERMISSION_DENIED,
+                "{answer:?}"
+            );
+            let FilesMsg::Error {
+                path: Some(path), ..
+            } = answer
+            else {
+                panic!("the error names the path: {answer:?}");
+            };
+            assert!(
+                path.as_bytes()
+                    .starts_with(locked.as_os_str().as_encoded_bytes())
+            );
+        }
     }
 }
