@@ -10,8 +10,8 @@ use crate::ipc_server::{
     exec_session_lost, open_capability_stream, peer_code_detail, timed_write_msg,
 };
 use crate::{Capability, Daemon, Provider, StreamEvent, StreamHandle};
-use lptr_cap_clipboard::clip_msg::{self, ClipMsg, ItemType, Origin, SHA256_LEN, Want};
-use lptr_cap_clipboard::{ClipStream, ClipboardService, Peer, Resolver, StreamGone};
+use lptr_cap_clipboard::clip_msg::{self, ClipMsg, ItemType, Origin, SHA256_LEN, TypeSize, Want};
+use lptr_cap_clipboard::{ClipStream, ClipboardService, Inbound, Peer, Resolver, StreamGone};
 use lptr_identity::DeviceId;
 use lptr_ipc::*;
 use lptr_trust::store::TrustStore;
@@ -29,8 +29,12 @@ impl Provider for ClipboardService {
 struct ClipHandle(StreamHandle);
 
 impl ClipStream for ClipHandle {
-    async fn recv(&mut self) -> Option<Vec<u8>> {
-        next_body(&mut self.0).await
+    async fn next_event(&mut self) -> Inbound {
+        match self.0.recv().await {
+            Some(StreamEvent::Data(body)) => Inbound::Body(body),
+            Some(StreamEvent::Credit(_)) => Inbound::Credit,
+            Some(StreamEvent::Closed) | None => Inbound::Closed,
+        }
     }
 
     async fn send(&mut self, body: Vec<u8>) -> Result<(), StreamGone> {
@@ -139,6 +143,17 @@ fn update(body: &ClipboardUpdate) -> Result<ServerMsg, CodecError> {
     })
 }
 
+/// The type list of an item in the IPC form.
+fn ipc_types(types: &[TypeSize]) -> Vec<ClipboardType> {
+    types
+        .iter()
+        .map(|entry| ClipboardType {
+            kind: entry.kind.as_word().to_string(),
+            size: entry.size,
+        })
+        .collect()
+}
+
 /// The origin of an item in the IPC form.
 fn ipc_origin(origin: Origin) -> ClipboardOrigin {
     match origin {
@@ -191,28 +206,66 @@ pub(crate) async fn handle_get_flow(
     if handle.send(request).await.is_err() {
         return timed_write_msg(writer, &exec_session_lost()).await;
     }
-    let reply = relay_get(&mut handle, writer).await?;
+    let reply = relay_get(&mut handle, writer, want).await?;
     handle.close().await;
     timed_write_msg(writer, &reply).await
 }
 
 /// The step of the answer of a `clip_get`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum GetStep {
     /// The header or an error comes next.
     Header,
-    /// A chunk or the end comes next.
-    Data,
+    /// A chunk or the end comes next: the types of the header and the
+    /// bytes so far.
+    Data(Vec<TypeSize>, u64),
+}
+
+/// The type that the Target must send for a request.
+///
+/// With `any`, text wins when the header lists it.
+fn selected_type(want: Want, types: &[TypeSize]) -> ItemType {
+    match want {
+        Want::Text => ItemType::Text,
+        Want::Image => ItemType::Image,
+        Want::Any if types.iter().any(|entry| entry.kind == ItemType::Text) => ItemType::Text,
+        Want::Any => ItemType::Image,
+    }
+}
+
+/// Check the end of an item against the request and the header.
+///
+/// The end must name the selected type, which the header lists with
+/// the size of the end. The bytes of the chunks must meet that size.
+fn end_fits(want: Want, types: &[TypeSize], kind: ItemType, size: u64, received: u64) -> bool {
+    kind == selected_type(want, types)
+        && received == size
+        && types
+            .iter()
+            .any(|entry| entry.kind == kind && entry.size == size)
+}
+
+/// The error of an answer that contradicts the request.
+///
+/// The code names the type that the request selected.
+fn wrong_type_error(want: Want, types: &[TypeSize]) -> ServerMsg {
+    let code = match selected_type(want, types) {
+        ItemType::Text => ERR_NOT_TEXT,
+        ItemType::Image => ERR_NOT_PNG,
+    };
+    ServerMsg::err(target_error(code))
 }
 
 /// Relay the answer of a `clip_get` to the client.
 ///
 /// The answer is the final of the client. The credit of each body goes
 /// back after the client took its update, so a slow client slows the
-/// Target.
+/// Target. An end that contradicts the request or the header breaks the
+/// protocol. The final then carries the typed error of the wanted type.
 async fn relay_get(
     handle: &mut StreamHandle,
     writer: &mut OwnedWriteHalf,
+    want: Want,
 ) -> Result<ServerMsg, CodecError> {
     let mut step = GetStep::Header;
     loop {
@@ -237,35 +290,37 @@ async fn relay_get(
                     transient,
                 },
             ) => {
-                let types = types
-                    .into_iter()
-                    .map(|entry| ClipboardType {
-                        kind: entry.kind.as_word().to_string(),
-                        size: entry.size,
-                    })
-                    .collect();
                 let item = ClipboardUpdate::Item {
                     seq,
                     origin: ipc_origin(origin),
-                    types,
+                    types: ipc_types(&types),
                     concealed,
                     transient,
                 };
                 timed_write_msg(writer, &update(&item)?).await?;
-                GetStep::Data
+                GetStep::Data(types, 0)
             }
-            (GetStep::Data, ClipMsg::Chunk { data }) => {
+            (GetStep::Data(types, received), ClipMsg::Chunk { data }) => {
+                let received = received.saturating_add(len_u64(data.len()));
+                if types.iter().all(|entry| received > entry.size) {
+                    handle.report_violation().await;
+                    return Ok(wrong_type_error(want, &types));
+                }
                 timed_write_msg(writer, &update(&ClipboardUpdate::Chunk { data })?).await?;
-                GetStep::Data
+                GetStep::Data(types, received)
             }
             (
-                GetStep::Data,
+                GetStep::Data(types, received),
                 ClipMsg::ClipEnd {
                     kind: Some(kind),
                     size: Some(size),
                     sha256,
                 },
             ) => {
+                if !end_fits(want, &types, kind, size, received) {
+                    handle.report_violation().await;
+                    return Ok(wrong_type_error(want, &types));
+                }
                 let end = ClipboardUpdate::End {
                     kind: kind.as_word().to_string(),
                     size,

@@ -39,7 +39,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 lptr-cap-clipboard = { path = ".", features = ["test-util"] }
 # The display lookup reads a fake process table in a temporary folder.
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Wayland data-control client: the ext protocol, then the wlr one.

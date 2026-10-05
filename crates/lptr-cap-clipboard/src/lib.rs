@@ -36,12 +36,14 @@ pub const ACTOR_STOP_WAIT: Duration = Duration::from_secs(3);
 /// The pause between two checks of the actor thread at a stop.
 const STOP_POLL: Duration = Duration::from_millis(5);
 
-/// The longest wait for the close of the Controller after the end of a
-/// get.
+/// The longest wait with no progress for the close of the Controller
+/// after the end of a get.
 ///
 /// The close of this end drops the messages that still wait for the
 /// credit of the Controller. The Controller closes the stream when it
-/// read the end. After this time the stream closes anyway.
+/// read the end. Each credit of the Controller starts the wait again. A
+/// Controller that gives no credit and no close for this time loses the
+/// stream.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(30);
 
 /// The stream is gone: the Session ended, or the stream closed.
@@ -49,15 +51,40 @@ pub const CLOSE_WAIT: Duration = Duration::from_secs(30);
 #[error("the stream is gone")]
 pub struct StreamGone;
 
+/// One event of the peer on a stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inbound {
+    /// One message body of the peer.
+    Body(Vec<u8>),
+    /// The peer gave credit back: the messages that wait move on.
+    Credit,
+    /// The stream closed.
+    Closed,
+}
+
 /// One admitted `clipboard` stream, as the stream task sees it.
 ///
 /// The Service implements the trait for its own stream type. A send
 /// waits while the credit of the stream is empty.
 pub trait ClipStream: Send {
+    /// Take the next event of the peer: a body, a credit, or the close.
+    fn next_event(&mut self) -> impl Future<Output = Inbound> + Send;
+
     /// Take the next message body of the peer.
     ///
-    /// The answer is nothing when the stream closed.
-    fn recv(&mut self) -> impl Future<Output = Option<Vec<u8>>> + Send;
+    /// A credit event carries no body. The answer is nothing when the
+    /// stream closed.
+    fn recv(&mut self) -> impl Future<Output = Option<Vec<u8>>> + Send {
+        async move {
+            loop {
+                match self.next_event().await {
+                    Inbound::Body(body) => return Some(body),
+                    Inbound::Credit => {}
+                    Inbound::Closed => return None,
+                }
+            }
+        }
+    }
 
     /// Send one message body.
     fn send(&mut self, body: Vec<u8>) -> impl Future<Output = Result<(), StreamGone>> + Send;
@@ -291,6 +318,23 @@ impl PlatformActor {
     }
 }
 
+/// A fault that a test makes the provider put in its answers.
+///
+/// A black-box test checks the Controller against a wrong Target this
+/// way.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AnswerFault {
+    /// Honest answers.
+    #[default]
+    None,
+    /// The end of an item carries a wrong hash.
+    WrongHash,
+    /// The data and the end carry the other type of the item, when the
+    /// item holds it.
+    OtherType,
+}
+
 /// The clipboard provider of one Service.
 ///
 /// The provider serves each admitted `clipboard` stream in a task. One
@@ -303,6 +347,9 @@ pub struct ClipboardService {
     seq: Arc<AtomicU64>,
     /// The lookup of a full Device ID in the trusted Point records.
     resolver: Resolver,
+    /// The fault of the answers (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    fault: Mutex<AnswerFault>,
 }
 
 impl std::fmt::Debug for ClipboardService {
@@ -325,6 +372,8 @@ impl ClipboardService {
             actor: PlatformActor::start(platform, Arc::clone(&seq))?,
             seq,
             resolver,
+            #[cfg(any(test, feature = "test-util"))]
+            fault: Mutex::new(AnswerFault::None),
         })
     }
 
@@ -345,6 +394,36 @@ impl ClipboardService {
         } else {
             Err(std::io::Error::other("the clipboard actor is gone"))
         }
+    }
+
+    /// Put one fault in the later answers of the provider (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn answer_fault_for_test(&self, fault: AnswerFault) {
+        if let Ok(mut current) = self.fault.lock() {
+            *current = fault;
+        }
+    }
+
+    /// The type and the hash of one answer, with the fault of a test.
+    #[cfg(any(test, feature = "test-util"))]
+    fn with_fault(&self, snapshot: &Snapshot, kind: ItemType) -> (ItemType, Option<Vec<u8>>) {
+        let fault = self.fault.lock().map(|fault| *fault).unwrap_or_default();
+        let other = match kind {
+            ItemType::Text => ItemType::Image,
+            ItemType::Image => ItemType::Text,
+        };
+        match fault {
+            AnswerFault::None => (kind, None),
+            AnswerFault::WrongHash => (kind, Some(vec![0; 32])),
+            AnswerFault::OtherType if snapshot.data(other).is_some() => (other, None),
+            AnswerFault::OtherType => (kind, None),
+        }
+    }
+
+    /// The type and the hash of one answer: no fault outside the tests.
+    #[cfg(not(any(test, feature = "test-util")))]
+    fn with_fault(&self, _snapshot: &Snapshot, kind: ItemType) -> (ItemType, Option<Vec<u8>>) {
+        (kind, None)
     }
 
     /// The current change sequence.
@@ -401,15 +480,35 @@ impl ClipboardService {
             Ok(kind) => kind,
             Err(code) => return send_error(stream, code).await,
         };
-        let data = snapshot.data(kind).unwrap_or_default();
+        self.send_item(stream, &snapshot, seq, Some(kind)).await?;
+        wait_for_close(stream).await
+    }
+
+    /// Send one item: the header, then the chunks and the end of one
+    /// type.
+    ///
+    /// With no type the header goes alone: the item of a watch that the
+    /// Controller does not show.
+    async fn send_item<S: ClipStream>(
+        &self,
+        stream: &mut S,
+        snapshot: &Snapshot,
+        seq: u64,
+        kind: Option<ItemType>,
+    ) -> Result<(), StreamGone> {
         let header = ClipMsg::ClipItem {
             seq,
-            origin: self.origin_of(&snapshot),
-            types: types_of(&snapshot),
+            origin: self.origin_of(snapshot),
+            types: types_of(snapshot),
             concealed: snapshot.concealed,
             transient: snapshot.transient,
         };
         send(stream, &header).await?;
+        let Some(kind) = kind else {
+            return Ok(());
+        };
+        let (kind, spoiled) = self.with_fault(snapshot, kind);
+        let data = snapshot.data(kind).unwrap_or_default();
         for part in data.chunks(CHUNK_LIMIT) {
             send(
                 stream,
@@ -422,10 +521,9 @@ impl ClipboardService {
         let end = ClipMsg::ClipEnd {
             kind: Some(kind),
             size: Some(len_u64(data.len())),
-            sha256: Sha256::digest(data).to_vec(),
+            sha256: spoiled.unwrap_or_else(|| Sha256::digest(data).to_vec()),
         };
-        send(stream, &end).await?;
-        wait_for_close(stream).await
+        send(stream, &end).await
     }
 
     /// Take one `clip_set`: the chunks, the end, the write, and the answer.
@@ -602,11 +700,15 @@ fn credit_of(body: &[u8]) -> u32 {
 ///
 /// The messages that wait for credit then reach the Controller before
 /// the close. A body of the Controller after the end is a protocol
-/// violation. The wait ends after [`CLOSE_WAIT`].
+/// violation. Each credit starts the wait again. The wait ends after
+/// [`CLOSE_WAIT`] with no credit and no close.
 async fn wait_for_close<S: ClipStream>(stream: &mut S) -> Result<(), StreamGone> {
-    match tokio::time::timeout(CLOSE_WAIT, stream.recv()).await {
-        Ok(Some(_)) => violation(stream).await,
-        Ok(None) | Err(_) => Ok(()),
+    loop {
+        match tokio::time::timeout(CLOSE_WAIT, stream.next_event()).await {
+            Ok(Inbound::Credit) => {}
+            Ok(Inbound::Body(_)) => return violation(stream).await,
+            Ok(Inbound::Closed) | Err(_) => return Ok(()),
+        }
     }
 }
 
@@ -641,8 +743,8 @@ mod tests {
 
     /// The far end of a test stream.
     struct FarEnd {
-        /// The bodies that the Controller sends.
-        to_task: mpsc::UnboundedSender<Vec<u8>>,
+        /// The bodies and credits that the Controller sends.
+        to_task: mpsc::UnboundedSender<Inbound>,
         /// The bodies and events that the task gives.
         from_task: mpsc::UnboundedReceiver<Event>,
     }
@@ -658,13 +760,13 @@ mod tests {
 
     /// A stream over two channels.
     struct TestStream {
-        inbound: mpsc::UnboundedReceiver<Vec<u8>>,
+        inbound: mpsc::UnboundedReceiver<Inbound>,
         events: mpsc::UnboundedSender<Event>,
     }
 
     impl ClipStream for TestStream {
-        async fn recv(&mut self) -> Option<Vec<u8>> {
-            self.inbound.recv().await
+        async fn next_event(&mut self) -> Inbound {
+            self.inbound.recv().await.unwrap_or(Inbound::Closed)
         }
         async fn send(&mut self, body: Vec<u8>) -> Result<(), StreamGone> {
             let msg = clip_msg::decode(&body).map_err(|_| StreamGone)?;
@@ -726,7 +828,7 @@ mod tests {
         let (stream, mut far) = stream();
         for msg in &messages {
             far.to_task
-                .send(clip_msg::encode(msg).expect("encode"))
+                .send(Inbound::Body(clip_msg::encode(msg).expect("encode")))
                 .expect("send");
         }
         drop(far.to_task);
@@ -1020,7 +1122,7 @@ mod tests {
         } = far;
         for msg in set_messages(b"hello") {
             to_task
-                .send(clip_msg::encode(&msg).expect("encode"))
+                .send(Inbound::Body(clip_msg::encode(&msg).expect("encode")))
                 .expect("send");
         }
         drop(to_task);
@@ -1192,5 +1294,118 @@ mod tests {
         });
         let events = exchange(&service, vec![ClipMsg::ClipGet { want: Want::Text }]).await;
         assert_eq!(events, [error("not_png"), Event::Closed]);
+    }
+
+    /// Start a get of one text, and wait until the task sent the end.
+    ///
+    /// The far end stays open, so the task waits for the close.
+    async fn get_to_the_end(
+        service: Arc<ClipboardService>,
+    ) -> (FarEnd, tokio::task::JoinHandle<()>) {
+        let (stream, mut far) = stream();
+        far.to_task
+            .send(Inbound::Body(
+                clip_msg::encode(&ClipMsg::ClipGet { want: Want::Text }).expect("encode"),
+            ))
+            .expect("send");
+        let serving = tokio::spawn(async move { service.serve(stream, peer()).await });
+        loop {
+            match far.from_task.recv().await {
+                Some(Event::Sent(ClipMsg::ClipEnd { .. })) => break,
+                Some(_) => {}
+                None => panic!("the task ended before the end"),
+            }
+        }
+        (far, serving)
+    }
+
+    /// The next event of the task that is no credit, within a bound.
+    async fn next_sent(
+        from_task: &mut mpsc::UnboundedReceiver<Event>,
+        bound: Duration,
+    ) -> Option<Event> {
+        let wait = async {
+            loop {
+                match from_task.recv().await {
+                    Some(Event::Credit(_)) => {}
+                    other => return other,
+                }
+            }
+        };
+        tokio::time::timeout(bound, wait).await.ok().flatten()
+    }
+
+    /// A text provider for the close cases.
+    fn text_service() -> Arc<ClipboardService> {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(b"tail".to_vec()),
+            ..Snapshot::default()
+        });
+        Arc::new(service_over(&fake))
+    }
+
+    /// After the end of a get, the stream stays open until the
+    /// Controller closes it. The messages that wait for credit are then
+    /// not lost.
+    ///
+    /// Falsification: close the stream right after the end in
+    /// `serve_get`. The close comes before the far end closes, and the
+    /// case goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_get_waits_for_the_controller_close() {
+        let (mut far, serving) = get_to_the_end(text_service()).await;
+        let early = next_sent(&mut far.from_task, Duration::from_millis(200)).await;
+        assert_eq!(early, None, "no close before the Controller closes");
+        drop(far.to_task);
+        let closed = next_sent(&mut far.from_task, Duration::from_secs(1)).await;
+        assert_eq!(closed, Some(Event::Closed));
+        serving.await.expect("the task ends");
+    }
+
+    /// A slow Controller that gives credit every 25 s keeps the stream
+    /// open for 60 s, past [`CLOSE_WAIT`]. The stream closes after its
+    /// close.
+    ///
+    /// Falsification: give the wait one fixed bound of [`CLOSE_WAIT`]
+    /// that a credit does not start again. The stream then closes at
+    /// 30 s, and the case goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_controller_keeps_the_stream() {
+        let (mut far, serving) = get_to_the_end(text_service()).await;
+        let start = tokio::time::Instant::now();
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            far.to_task.send(Inbound::Credit).expect("a credit");
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let early = next_sent(&mut far.from_task, Duration::ZERO).await;
+        assert_eq!(early, None, "the stream stays open for 60 s of progress");
+        drop(far.to_task);
+        let closed = next_sent(&mut far.from_task, Duration::from_secs(1)).await;
+        assert_eq!(closed, Some(Event::Closed));
+        assert!(start.elapsed() >= Duration::from_secs(60));
+        serving.await.expect("the task ends");
+    }
+
+    /// A stalled Controller that gives no credit and no close loses the
+    /// stream after [`CLOSE_WAIT`].
+    ///
+    /// Falsification: wait for the close with no bound in
+    /// `wait_for_close`. No close comes within 40 s, and the case goes
+    /// RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_controller_loses_the_stream() {
+        let (mut far, serving) = get_to_the_end(text_service()).await;
+        let start = tokio::time::Instant::now();
+        let closed = next_sent(&mut far.from_task, Duration::from_secs(40)).await;
+        assert_eq!(closed, Some(Event::Closed), "the wait has its bound");
+        let waited = start.elapsed();
+        assert!(
+            waited >= CLOSE_WAIT && waited < CLOSE_WAIT + Duration::from_secs(1),
+            "the stream closed after {waited:?}"
+        );
+        serving.await.expect("the task ends");
+        drop(far.to_task);
     }
 }

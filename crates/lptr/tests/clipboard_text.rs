@@ -185,6 +185,23 @@ async fn get_text() {
         Sha256::digest(TEXT.as_bytes()).to_vec(),
         "the hash check passes"
     );
+
+    // A Target that sends a wrong hash: exit 1, the line, no text.
+    fixture
+        .target
+        .daemon()
+        .clipboard()
+        .answer_fault_for_test(lptr_cap_clipboard::AnswerFault::WrongHash);
+    let wrong = clipboard(&fixture, 0, &["get"]).await;
+    assert_eq!(wrong.code, 1, "a wrong hash fails: {}", wrong.stderr);
+    assert!(
+        wrong
+            .stderr
+            .contains(&english().get("error-clipboard-hash-mismatch")),
+        "{}",
+        wrong.stderr
+    );
+    assert!(wrong.stdout.is_empty(), "no text reaches the output");
 }
 
 /// The three forms of `clipboard set` write the text with the origin

@@ -15,6 +15,7 @@ use std::time::Duration;
 use common::services::{Fixture, Output, Service};
 use lptr::client::StreamEnd;
 use lptr::i18n::Catalog;
+use lptr_cap_clipboard::AnswerFault;
 use lptr_cap_clipboard::clip_msg::{self, ClipMsg, ItemType, Want};
 use lptr_cap_clipboard::platform::fake::MemoryPlatform;
 use lptr_cap_clipboard::platform::{IMAGE_MIME, IMAGE_TYPE_MACOS, PNG_SIGNATURE, Snapshot};
@@ -36,6 +37,15 @@ const QUIET: Duration = Duration::from_millis(800);
 ///
 /// The Target then waits for credit up to its last message.
 const SLOW: Duration = Duration::from_millis(2);
+
+/// The pause of the raw Controller before the credit of each of the
+/// last [`LATE_BODIES`] bodies.
+///
+/// The Target then sends the end while bodies still wait for credit.
+const LATE: Duration = Duration::from_millis(300);
+
+/// The number of last bodies whose credit comes [`LATE`].
+const LATE_BODIES: usize = 12;
 
 /// Read the English catalog.
 fn english() -> Catalog {
@@ -137,9 +147,15 @@ fn chunks_and_end(updates: Vec<ClipboardUpdate>) -> (Vec<Vec<u8>>, (String, u64,
 /// bytes, and the type is `image`. The platform names the type
 /// `public.png` on macOS and `image/png` on Linux.
 ///
+/// A Target that sends a wrong hash gets `hash_mismatch`, exit 1, and
+/// the catalog line. The file stays as it was, and the standard output
+/// stays empty.
+///
 /// Falsification: drop the image chunks in `serve_get`
 /// (`lptr-cap-clipboard/src/lib.rs`) by sending the text slice. The
-/// file then differs, and the file assertion goes RED.
+/// file then differs, and the file assertion goes RED. Pass every item
+/// in the hash check of `run_get`. The wrong hash then passes, and the
+/// exit assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn get_image() {
     let fixture = Fixture::start(1).await;
@@ -186,6 +202,58 @@ async fn get_image() {
         Sha256::digest(&data).to_vec(),
         "the hash check passes"
     );
+
+    // A Target that sends a wrong hash.
+    fixture
+        .target
+        .daemon()
+        .clipboard()
+        .answer_fault_for_test(AnswerFault::WrongHash);
+    let line = english().get("error-clipboard-hash-mismatch");
+    let before = std::fs::read(&out).expect("the image file");
+    let wrong = clipboard(&fixture, 0, &["get", "--image", out_text]).await;
+    assert_eq!(wrong.code, 1, "a wrong hash fails: {}", wrong.stderr);
+    assert!(wrong.stderr.contains(&line), "{}", wrong.stderr);
+    assert!(
+        std::fs::read(&out).expect("the image file") == before,
+        "the file stays as it was"
+    );
+    let wrong = clipboard(&fixture, 0, &["get", "--image", "-"]).await;
+    assert_eq!(wrong.code, 1, "a wrong hash fails: {}", wrong.stderr);
+    assert!(wrong.stderr.contains(&line), "{}", wrong.stderr);
+    assert!(wrong.stdout.is_empty(), "no image reaches the output");
+}
+
+/// A Target that answers a text request with the image of the item
+/// breaks the protocol. `get` exits 1 with the typed error `not_text`,
+/// and no byte reaches the standard output.
+///
+/// Falsification: accept every end type in `relay_get`
+/// (`lptr-daemon/src/clipboard.rs`). The PNG then reaches the output,
+/// and the exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hostile_end_type() {
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(Snapshot {
+        text: Some(b"hello".to_vec()),
+        image: Some(png(4096, 3)),
+        ..Snapshot::default()
+    });
+    fixture
+        .target
+        .daemon()
+        .clipboard()
+        .answer_fault_for_test(AnswerFault::OtherType);
+    let got = clipboard(&fixture, 0, &["get"]).await;
+    assert_eq!(got.code, 1, "the wrong type fails: {}", got.stderr);
+    assert!(
+        got.stderr
+            .contains(&english().get("error-clipboard-not-text")),
+        "{}",
+        got.stderr
+    );
+    assert!(got.stdout.is_empty(), "no byte reaches the output");
 }
 
 /// With text and an image, `get` prints the text. `--json` lists both
@@ -470,7 +538,8 @@ fn charge(len: usize) -> u32 {
 /// refuses every body past the window. It gives no credit back until
 /// the window is full, and the Target then sends nothing. Then it gives
 /// the credit of each body back, a little late, and reads the rest. The
-/// Target thus waits for credit up to its end. The end and every chunk
+/// credit of the last 12 bodies comes 300 ms late each. The Target thus
+/// sends its end while bodies wait for credit. The end and every chunk
 /// still arrive.
 ///
 /// Falsification: close the stream right after the end in `serve_get`
@@ -510,6 +579,8 @@ async fn large_image() {
     let mut peak = held;
     let mut chunks = Vec::new();
     let mut index = 0;
+    // The header, the chunks, and the end.
+    let total = data.len().div_ceil(CLIPBOARD_CHUNK_LIMIT) + 2;
     let (kind, size, sha256) = loop {
         if index == bodies.len() {
             let body = tokio::time::timeout(WAIT_BOUND, raw.next_body())
@@ -530,7 +601,12 @@ async fn large_image() {
             ClipMsg::ClipEnd { kind, size, sha256 } => break (kind, size, sha256),
             other => panic!("an image answer: {other:?}"),
         }
-        tokio::time::sleep(SLOW).await;
+        let pause = if index + LATE_BODIES > total {
+            LATE
+        } else {
+            SLOW
+        };
+        tokio::time::sleep(pause).await;
         raw.grant(charge(body.len())).await;
     };
     eprintln!(
