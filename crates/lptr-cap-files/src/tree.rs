@@ -260,9 +260,9 @@ struct CurrentFile {
 /// The receiver of one folder tree.
 ///
 /// The caller passes each message of the tree in order. Each entry
-/// gets at most one [`TreeResult`]. A failed write of a chunk, a hash
-/// that differs, and a message out of order end the whole tree with an
-/// error. The temporary file of the current file then goes.
+/// gets at most one [`TreeResult`]. Three faults end the whole tree with
+/// an error: a failed write of a chunk, a hash that differs, and a
+/// message out of order. The temporary file of the current file then goes.
 pub struct TreeWriter {
     /// The local path of the root.
     root: PathBuf,

@@ -851,8 +851,8 @@ fn send_unsafe_file(rel: &[u8], items: &tokio::sync::mpsc::Sender<FilesMsg>) -> 
 /// Send the entries of a hostile sender, for the test hook.
 ///
 /// The five names leave the root by their text. The link `jump` points
-/// to the parent of the root, and the file `jump/x` then tries to leave
-/// the root through it. A skipped entry then carries terminal escapes
+/// to the parent of the root. The file `jump/x` then tries to leave the
+/// root through it. A skipped entry then carries terminal escapes
 /// in its reason. The answer is `false` when the queue closed.
 fn send_hostile_entries(items: &tokio::sync::mpsc::Sender<FilesMsg>) -> bool {
     for rel in UNSAFE_TREE_NAMES {
@@ -894,9 +894,9 @@ fn sorted_names(folder: &Path) -> io::Result<std::vec::IntoIter<std::ffi::OsStri
 ///
 /// The root folder goes first, as an entry with an empty path. The walk
 /// then goes depth first: the content of a folder follows its entry.
-/// A link sends its target text and is never followed. A FIFO, a device
-/// node, a socket, and a path that does not open are skipped, each with
-/// one message when the walk meets it. A failed read inside a file ends
+/// A link sends its target text and is never followed. The walk skips
+/// a FIFO, a device node, a socket, and a path that does not open. Each
+/// skipped path gives one message when the walk meets it. A failed read inside a file ends
 /// the whole walk with its error. A closed queue stops the walk: the
 /// stream is gone.
 ///

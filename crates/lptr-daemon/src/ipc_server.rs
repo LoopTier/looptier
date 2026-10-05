@@ -1706,9 +1706,9 @@ async fn relay_read(
 
 /// Relay a read of one folder tree to the client.
 ///
-/// Each `entry` becomes one entry update, each `chunk` one chunk update,
-/// each `skipped` one skipped update, and each `file_end` one entry end
-/// update. `tree_end` becomes the final with the counts. An error of the
+/// Each `entry` becomes one entry update, and each `chunk` one chunk
+/// update. Each `skipped` becomes one skipped update, and each
+/// `file_end` one entry end update. `tree_end` becomes the final with the counts. An error of the
 /// Target becomes the final error, at any point. The credit of one
 /// message returns after its update reaches the client, as in a read.
 async fn relay_tree_read(

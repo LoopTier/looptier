@@ -86,9 +86,10 @@ pub trait FilesStream: Send + 'static {
 
 /// Walk one local folder tree, as the Target walks a tree read.
 ///
-/// The messages are the root entry, the entries, the chunks, the file
-/// ends, one `skipped` message per skipped entry, and one `tree_end`
-/// with the counts. A put of a tree sends the same order. A closed
+/// The messages are the root entry, the entries, the chunks, and the
+/// file ends. Each skipped entry gives one `skipped` message. One
+/// `tree_end` with the counts comes last. A put of a tree sends the
+/// same order. A closed
 /// queue stops the walk.
 ///
 /// With the `test-hooks` feature the walk reads the variable

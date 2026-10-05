@@ -495,9 +495,9 @@ async fn special_files_skipped() {
 }
 
 /// Entries with unsafe names are rejected and listed with
-/// `name_invalid`. A link to the parent of the root, then a file below
-/// that link, write nothing outside the root: the link stays a link,
-/// and the file is rejected. Nothing exists outside the destination, and
+/// `name_invalid`. The hook sends a link to the parent of the root, then
+/// a file below that link. The link stays a link, and the file is
+/// rejected. Nothing exists outside the destination, and
 /// the good entries arrive. A reason with terminal escapes prints as one
 /// fixed word.
 ///
@@ -575,8 +575,8 @@ async fn unsafe_names_rejected() {
 }
 
 /// A put whose client sends unsafe names gets each one rejected with
-/// `name_invalid`. A link to the parent of the destination, then a file
-/// below that link, write nothing outside: the link stays a link, and
+/// `name_invalid`. The client sends a link to the parent of the
+/// destination, then a file below that link. The link stays a link, and
 /// the file is rejected. Nothing exists outside the destination, and
 /// the good entry arrives. The test is its own IPC client, so it sends
 /// the names that no local walk makes.
