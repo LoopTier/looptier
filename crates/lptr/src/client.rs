@@ -231,7 +231,9 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
         // A clipboard command opens its stream on the path of a terminal
         // command. The same bounds therefore hold its first reply.
-        CMD_CLIPBOARD_GET | CMD_CLIPBOARD_SET => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
+        CMD_CLIPBOARD_GET | CMD_CLIPBOARD_SET | CMD_CLIPBOARD_WATCH => {
+            Some(TERMINAL_FIRST_READ_TIMEOUT_SECS)
+        }
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
 }
@@ -1174,7 +1176,10 @@ mod tests {
             .filter(|kind| kind.starts_with("clipboard_"))
             .collect();
         surface.sort_unstable();
-        assert_eq!(surface, [CMD_CLIPBOARD_GET, CMD_CLIPBOARD_SET]);
+        assert_eq!(
+            surface,
+            [CMD_CLIPBOARD_GET, CMD_CLIPBOARD_SET, CMD_CLIPBOARD_WATCH]
+        );
         for cmd in surface {
             assert_eq!(
                 first_reply_deadline(cmd),

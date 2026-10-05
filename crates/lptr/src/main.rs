@@ -195,20 +195,32 @@ enum ClipboardAction {
     ///
     /// The text goes to the standard output unchanged, with no added
     /// newline. With `--image`, the PNG image of the Point goes to a file
-    /// or to the standard output. Without `<point>`, the command uses
-    /// `LPTR_POINT` or the default Point of `lptr point use`.
+    /// or to the standard output. With `--watch`, the command prints the
+    /// current item and then each change until you stop it: one header
+    /// line on stderr per item, the text on stdout. Without `<point>`,
+    /// the command uses `LPTR_POINT` or the default Point of
+    /// `lptr point use`.
     ///
     /// Example: `lptr clipboard get <point> --image shot.png`.
     #[command(
-        override_usage = "lptr clipboard get [<point>] [--image <path>|-] [--network <name>] [--json]"
+        override_usage = "lptr clipboard get [<point>] [--watch] [--include-concealed] [--image <path>|-] [--network <name>] [--json]"
     )]
     Get {
         /// The Point (prefix or full Device ID). Omit it to use the default
         /// Point.
         #[arg(value_name = "point", num_args = 0..=1)]
         point: Vec<String>,
+        /// Print the current item, then each change of the clipboard,
+        /// until you stop the command.
+        #[arg(long)]
+        watch: bool,
+        /// With `--watch`, show the content of a concealed or transient
+        /// item too.
+        #[arg(long, requires = "watch")]
+        include_concealed: bool,
         /// Save the PNG image to this file, or write it to the standard
-        /// output with `-`.
+        /// output with `-`. With `--watch`, save each image to this
+        /// folder as `<seq>.png`.
         #[arg(long, value_name = "path")]
         image: Option<PathBuf>,
         #[command(flatten)]
@@ -736,6 +748,37 @@ fn main() {
         Command::Clipboard { action } => match action {
             ClipboardAction::Get {
                 point,
+                watch: true,
+                include_concealed,
+                image,
+                network,
+                json,
+            } => {
+                if image.as_ref().is_some_and(|path| path.as_os_str() == "-") {
+                    clipboard_usage("get", cat.get("error-clipboard-watch-image-folder"));
+                }
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
+                let options = commands::clipboard::WatchOptions {
+                    include_concealed,
+                    image_dir: image,
+                    json,
+                };
+                process::exit(run_async(
+                    &cat,
+                    commands::clipboard::run_watch(
+                        &cat,
+                        &data_dir,
+                        &point,
+                        network.network,
+                        options,
+                    ),
+                ));
+            }
+            ClipboardAction::Get {
+                point,
+                watch: false,
+                include_concealed: _,
                 image,
                 network,
                 json,
