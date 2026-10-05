@@ -60,6 +60,16 @@ pub trait FilesStream: Send + 'static {
     /// Close the stream.
     fn close(&mut self) -> impl Future<Output = ()> + Send;
 
+    /// Wait until the stream closes, and keep every body of the peer.
+    ///
+    /// A write calls this while its writer is slow. The call keeps the
+    /// bodies that arrive for [`FilesStream::recv`] and gives no credit
+    /// back for them. The peer therefore stays inside its window. The
+    /// call is cancel safe. A stream without this view never answers.
+    fn closed(&mut self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
     /// Report that the peer broke the protocol. The Session then closes.
     fn report_violation(&mut self) -> impl Future<Output = ()> + Send;
 

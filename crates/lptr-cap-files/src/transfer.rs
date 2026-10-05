@@ -549,9 +549,18 @@ pub(crate) async fn answer_write<S: FilesStream>(
         match crate::files_msg::decode(&body) {
             Ok(FilesMsg::Chunk { data }) => {
                 chunks += 1;
+                // A slow writer holds this send. The close of the stream
+                // ends the wait, and the temporary file goes at once.
+                let sent = tokio::select! {
+                    sent = chunks_tx.send(data) => sent,
+                    () = stream.closed() => {
+                        log_write_end(chunks, "cancelled");
+                        return WriteEnd::Cancelled;
+                    }
+                };
                 // A writer that failed has dropped its queue. Its error
                 // is the answer.
-                if chunks_tx.send(data).await.is_err() {
+                if sent.is_err() {
                     break None;
                 }
             }
@@ -564,13 +573,25 @@ pub(crate) async fn answer_write<S: FilesStream>(
         }
     };
     drop(chunks_tx);
-    let written = match writer.await {
+    // The writer can still hold the last chunks. The close of the
+    // stream ends this wait too.
+    let finished = tokio::select! {
+        finished = writer => finished,
+        () = stream.closed() => {
+            log_write_end(chunks, "cancelled");
+            return WriteEnd::Cancelled;
+        }
+    };
+    // Every error below deletes the temporary file before the answer.
+    let written = match finished {
         Ok(Ok(written)) => written,
         Ok(Err(error)) => {
             log_write_end(chunks, error.code);
+            drop(part);
             return answer_error(stream, &error).await;
         }
         Err(_) => {
+            drop(part);
             let error = FileError::new(ERR_IO_ERROR, &final_path);
             return answer_error(stream, &error).await;
         }
@@ -578,11 +599,13 @@ pub(crate) async fn answer_write<S: FilesStream>(
     let Some(expected) = expected else {
         // The queue closed while the writer still ran. Only an error
         // closes it, so the answer is an error of the system.
+        drop(part);
         let error = FileError::new(ERR_IO_ERROR, &final_path);
         return answer_error(stream, &error).await;
     };
     if expected != written.sha256 {
         log_write_end(chunks, ERR_HASH_MISMATCH);
+        drop(part);
         let error = FileError::new(ERR_HASH_MISMATCH, &final_path);
         return answer_error(stream, &error).await;
     }

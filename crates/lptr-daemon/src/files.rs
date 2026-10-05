@@ -27,16 +27,20 @@ impl Provider for FilesService {
 /// window, as the terminal relay does.
 ///
 /// The adapter gives the credit of each inbound body back to the peer
-/// when it reads the body. A body that arrives during a wait for credit
-/// waits in a queue. The credit of the peer bounds that queue.
+/// when [`FilesStream::recv`] hands the body on. A body that arrives
+/// during a wait for credit or for the close waits in a queue. The
+/// credit of the peer bounds that queue.
 #[derive(Debug)]
 pub struct FilesStreamHandle {
     /// The stream of the Session.
     handle: StreamHandle,
     /// The bytes that the peer lets this end send now.
     credit: u32,
-    /// The bodies of the peer that arrived during a wait for credit.
+    /// The bodies of the peer that wait for a read. Their credit is
+    /// not given back yet.
     inbound: VecDeque<Vec<u8>>,
+    /// Whether the stream ended.
+    gone: bool,
     /// The credit that this end spent on its sends.
     spent: u64,
     /// The credit that the peer gave back.
@@ -50,31 +54,33 @@ impl FilesStreamHandle {
             handle,
             credit: INITIAL_STREAM_CREDIT,
             inbound: VecDeque::new(),
+            gone: false,
             spent: 0,
             returned: 0,
         }
     }
 
-    /// Read the next event of the stream and apply a credit grant.
+    /// Read the next event of the stream.
     ///
-    /// The answer is a body of the peer, nothing for a grant, or the
-    /// end of the stream.
-    async fn next_event(&mut self) -> Result<Option<Vec<u8>>, StreamGone> {
+    /// A body of the peer goes to the queue, and a credit grant applies.
+    /// The answer is an error at the end of the stream. The call is
+    /// cancel safe: the queue takes a body in the same step as the read.
+    async fn next_event(&mut self) -> Result<(), StreamGone> {
+        if self.gone {
+            return Err(StreamGone);
+        }
         match self.handle.recv().await {
-            Some(StreamEvent::Data(body)) => {
-                let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
-                // A closed stream takes no credit. The next read then
-                // finds the close.
-                let _ = self.handle.grant_credit(taken).await;
-                Ok(Some(body))
-            }
+            Some(StreamEvent::Data(body)) => self.inbound.push_back(body),
             Some(StreamEvent::Credit(bytes)) => {
                 self.returned = self.returned.saturating_add(u64::from(bytes));
                 self.credit = self.credit.saturating_add(bytes).min(INITIAL_STREAM_CREDIT);
-                Ok(None)
             }
-            Some(StreamEvent::Closed) | None => Err(StreamGone),
+            Some(StreamEvent::Closed) | None => {
+                self.gone = true;
+                return Err(StreamGone);
+            }
         }
+        Ok(())
     }
 }
 
@@ -82,9 +88,7 @@ impl FilesStream for FilesStreamHandle {
     async fn send(&mut self, body: Vec<u8>) -> Result<(), StreamGone> {
         let charge = data_charge(body.len());
         while self.credit < charge {
-            if let Some(inbound) = self.next_event().await? {
-                self.inbound.push_back(inbound);
-            }
+            self.next_event().await?;
         }
         self.credit -= charge;
         self.spent = self.spent.saturating_add(u64::from(charge));
@@ -92,20 +96,26 @@ impl FilesStream for FilesStreamHandle {
     }
 
     async fn recv(&mut self) -> Option<Vec<u8>> {
-        if let Some(body) = self.inbound.pop_front() {
-            return Some(body);
-        }
         loop {
-            match self.next_event().await {
-                Ok(Some(body)) => return Some(body),
-                Ok(None) => continue,
-                Err(StreamGone) => return None,
+            if let Some(body) = self.inbound.pop_front() {
+                let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                // A closed stream takes no credit. The next read then
+                // finds the close.
+                let _ = self.handle.grant_credit(taken).await;
+                return Some(body);
+            }
+            if self.next_event().await.is_err() {
+                return None;
             }
         }
     }
 
     async fn close(&mut self) {
         self.handle.close().await;
+    }
+
+    async fn closed(&mut self) {
+        while self.next_event().await.is_ok() {}
     }
 
     async fn report_violation(&mut self) {
