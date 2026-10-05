@@ -214,9 +214,8 @@ async fn starts_in_the_folder() {
 /// session start.
 ///
 /// Falsification: skip the folder check of `terminal_folder`. The
-/// file `f` then reaches the terminal request, the holder refuses a
-/// file as the start directory with another error, and the test goes
-/// RED.
+/// file `f` then reaches the terminal request. The holder refuses it
+/// with another error, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn missing_folder_fails_first() {
     let log = LogSink::install_with(LOG_FILTER);

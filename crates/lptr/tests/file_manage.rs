@@ -140,9 +140,9 @@ async fn mkdir_and_touch() {
 /// `--overwrite`, and refuses two Points before any stream. A path
 /// without a prefix takes the default Point and must match too.
 ///
-/// Falsification: let the same-Point check pass every pair. The last
-/// command then reaches the Service and fails with exit 1, and the test
-/// goes RED.
+/// Falsification: let the same-Point check pass every pair. The fourth
+/// command then moves `b` on the Target with exit 0, and the test goes
+/// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mv() {
     let manage = Manage::start().await;
@@ -333,7 +333,7 @@ async fn dry_run() {
 
 /// Each manage command with `--json` reports the absolute paths. A
 /// folder that the user cannot change gives `permission_denied` with
-/// the path and exit 1, for each of the four commands.
+/// the path and exit 1. Each of the four commands does so.
 ///
 /// Falsification: drop the `from` field of the `mv` JSON. The document
 /// then misses the old path, and the test goes RED.

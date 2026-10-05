@@ -438,8 +438,8 @@ async fn conflicts_skipped() {
 
 /// A FIFO and a socket in a tree are skipped and listed, for a get and
 /// for a put. The rest arrives, and the exit code is 0 with the skip
-/// lines. A second get meets a conflict beside the same two entries: it
-/// exits 1, lists all three, and leaves the existing file unchanged.
+/// lines. A second get meets a conflict beside the same two entries.
+/// It exits 1, lists all three, and leaves the existing file unchanged.
 ///
 /// Falsification: send a special file as a file in `walk_tree`. The read
 /// then blocks or fails, and the test goes RED. Let a conflict leave the
@@ -952,8 +952,8 @@ fn temporary_files(folder: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// A put client that stops its input in the middle of a file ends at
-/// the end bound of the Service. The test lowers the bound to 2 s. The
+/// A put client stops its input in the middle of a file. The write
+/// ends at the end bound of the Service. The test lowers the bound to 2 s. The
 /// Service closes the connection, and the Target deletes its temporary
 /// file.
 ///
@@ -1072,7 +1072,7 @@ async fn a_silent_put_client_ends_at_the_bound() {
 ///
 /// Falsification: keep only the skipped entries that fit one body. The
 /// later entries then go missing, and the test goes RED. Change a final
-/// count of the Target: the counts differ from the records, the
+/// count of the Target: the counts then differ from the records. The
 /// command fails, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_skipped_entries() {

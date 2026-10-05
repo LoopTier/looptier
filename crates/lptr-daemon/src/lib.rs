@@ -658,8 +658,8 @@ pub struct Daemon {
     session_write_stall: Mutex<Option<Duration>>,
     /// The end bound of a `file put`. Test use only.
     ///
-    /// A case with a silent client lowers the bound, so it reads the end
-    /// of the write without a long wait.
+    /// A case with a silent client lowers the bound. It then reads the
+    /// end of the write without a long wait.
     #[cfg(any(test, feature = "test-util"))]
     files_write_end_bound: Mutex<Option<Duration>>,
 }

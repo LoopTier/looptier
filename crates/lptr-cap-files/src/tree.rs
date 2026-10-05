@@ -639,7 +639,7 @@ mod tests {
 
     /// An existing folder keeps its mode while the walk is inside it.
     /// The folder takes the source mode and time when the walk leaves
-    /// it, and at the end of a complete walk.
+    /// it. A complete walk gives the same end.
     ///
     /// Falsification: drop the time of `Folder::finish`. The folder then
     /// keeps the time of its last change, and the test goes RED.

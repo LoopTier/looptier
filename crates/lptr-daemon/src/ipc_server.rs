@@ -1447,8 +1447,8 @@ struct FilesTarget<'a> {
     /// The most bytes of write input that a relay held ahead of the
     /// credit of its Target.
     put_ahead: &'a std::sync::atomic::AtomicU64,
-    /// The longest wait of a write for the next input of its client, and
-    /// for the final answer of the Target.
+    /// The longest wait of a write for the next input of its client. The
+    /// final answer of the Target has the same bound.
     end_bound: tokio::time::Duration,
 }
 
