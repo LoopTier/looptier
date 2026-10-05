@@ -18,10 +18,10 @@ use std::time::{Duration, Instant, SystemTime};
 use lptr_cap_files::fs::parse_time;
 use lptr_ipc::{
     CMD_FILE_CAT, CMD_FILE_GET, CMD_FILE_LS, CMD_FILE_PUT, CMD_FILE_STAT, ERR_EXISTS,
-    ERR_HASH_MISMATCH, ERR_NOT_A_FILE, ERR_SPECIAL_FILE, FILE_ARG_PATH, FileEntry, FileLsParams,
-    FileLsResult, FileLsUpdate, FilePutInput, FilePutParams, FilePutResult, FilePutUpdate,
-    FileReadParams, FileReadResult, FileReadUpdate, FileStatParams, FileStatResult, IpcError,
-    MAX_PUT_INPUT_DATA,
+    ERR_HASH_MISMATCH, ERR_NAME_INVALID, ERR_NOT_A_FILE, ERR_SPECIAL_FILE, FILE_ARG_PATH,
+    FileEntry, FileLsParams, FileLsResult, FileLsUpdate, FilePutInput, FilePutParams,
+    FilePutResult, FilePutUpdate, FileReadParams, FileReadResult, FileReadUpdate, FileStatParams,
+    FileStatResult, FileTreeResult, IpcError, MAX_PUT_INPUT_DATA,
 };
 use sha2::{Digest, Sha256};
 
@@ -175,6 +175,7 @@ fn read_params(
         point,
         path,
         network,
+        recursive: false,
     })
     .map_err(|error| ClientError::Protocol(error.to_string()))
 }
@@ -182,6 +183,11 @@ fn read_params(
 /// Decode one update of a read.
 fn read_update(body: &[u8]) -> Result<FileReadUpdate, ClientError> {
     lptr_ipc::decode_body(body).map_err(|error| ClientError::Protocol(error.to_string()))
+}
+
+/// The error of a tree update in the read of one file.
+fn tree_update() -> ClientError {
+    ClientError::Protocol("a tree update in the read of one file".to_string())
 }
 
 /// Check the final of a read against the bytes that arrived.
@@ -229,6 +235,7 @@ pub async fn run_cat(
         &params,
         |body| match read_update(body)? {
             FileReadUpdate::Begin { .. } => Ok(()),
+            FileReadUpdate::Entry { .. } | FileReadUpdate::EntryEnd { .. } => Err(tree_update()),
             FileReadUpdate::Chunk { data } => {
                 hasher.update(&data);
                 received = received.saturating_add(data.len() as u64);
@@ -268,6 +275,8 @@ pub struct GetArgs {
     pub local: Option<String>,
     /// Whether an existing local file is replaced.
     pub overwrite: bool,
+    /// Whether the remote path is a folder tree to copy.
+    pub recursive: bool,
     /// Whether the end prints as JSON.
     pub json: bool,
 }
@@ -277,6 +286,9 @@ pub struct GetArgs {
 pub enum GetEnd {
     /// The file arrived.
     Done,
+    /// The tree arrived, but a conflict or a rejected name skipped some
+    /// entries. The skipped list is printed, and the code is 1.
+    Partial,
     /// The person pressed Ctrl-C. No file was left behind.
     Interrupted,
 }
@@ -513,6 +525,9 @@ pub async fn run_get(cat: &Catalog, data_dir: &Path, args: GetArgs) -> Result<Ge
         args.network.clone(),
         args.remote.clone(),
     )?;
+    if args.recursive {
+        return run_get_tree(cat, data_dir, args).await;
+    }
     if args.local.as_deref() == Some("-") {
         run_cat(data_dir, args.point, args.network, args.remote).await?;
         return Ok(GetEnd::Done);
@@ -541,6 +556,7 @@ pub async fn run_get(cat: &Catalog, data_dir: &Path, args: GetArgs) -> Result<Ge
                 head = Some((mtime, mode));
                 Ok(())
             }
+            FileReadUpdate::Entry { .. } | FileReadUpdate::EntryEnd { .. } => Err(tree_update()),
             FileReadUpdate::Chunk { data } => {
                 temp.file
                     .write_all(&data)
@@ -1259,4 +1275,394 @@ mod tests {
         assert_eq!(visible_bytes(b"bad\xffname"), "bad\\xffname");
         assert!(visible_bytes(b"a\x1bb").contains('\\'));
     }
+}
+
+/// The status word of an entry that a tree transfer wrote.
+const TREE_WRITTEN: &str = "written";
+
+/// The status word of an entry that a tree transfer skipped.
+const TREE_SKIPPED: &str = "skipped";
+
+/// The status word of an entry that a tree transfer rejected.
+const TREE_REJECTED: &str = "rejected";
+
+/// One listed entry of a tree transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeLine {
+    /// The path of the entry, relative to the root of the tree.
+    rel: Vec<u8>,
+    /// The status word: written, skipped, or rejected.
+    status: &'static str,
+    /// The error code of a skipped or rejected entry.
+    reason: Option<String>,
+}
+
+/// The file of a tree get that receives its chunks now.
+struct TreeFile {
+    /// The path of the file, relative to the root.
+    rel: Vec<u8>,
+    /// The final path of the file.
+    path: PathBuf,
+    /// The temporary file.
+    temp: TempFile,
+    /// The hash of the received bytes.
+    hasher: Sha256,
+    /// The Unix mode bits of the source.
+    mode: u32,
+    /// The modification time of the source.
+    mtime: Option<SystemTime>,
+}
+
+/// The local side of one tree get.
+///
+/// Each file goes to a temporary file of its own, and takes its name
+/// after its hash matches. A folder gets its mode and its time after
+/// its content, so a read-only folder still takes its files.
+struct TreeGet {
+    /// The local root of the copy.
+    root: PathBuf,
+    /// Whether an existing local file or link is replaced.
+    overwrite: bool,
+    /// The file that receives chunks now.
+    file: Option<TreeFile>,
+    /// Whether the chunks of the current file are read and dropped.
+    dropping: bool,
+    /// The folders and their mode and time, in the order of arrival.
+    folders: Vec<(PathBuf, u32, Option<SystemTime>)>,
+    /// The listed entries.
+    lines: Vec<TreeLine>,
+    /// Whether a conflict or a rejected name skipped an entry.
+    partial: bool,
+}
+
+impl TreeGet {
+    /// List one entry.
+    fn list(&mut self, rel: &[u8], status: &'static str, reason: Option<&str>) {
+        if status != TREE_WRITTEN && reason != Some(ERR_SPECIAL_FILE) {
+            self.partial = true;
+        }
+        self.lines.push(TreeLine {
+            rel: rel.to_vec(),
+            status,
+            reason: reason.map(str::to_string),
+        });
+    }
+
+    /// Take one entry of the Target.
+    fn entry(
+        &mut self,
+        rel: &[u8],
+        kind: &str,
+        mode: u32,
+        mtime: &str,
+        target: Option<&[u8]>,
+    ) -> Result<(), ClientError> {
+        if self.file.is_some() || self.dropping {
+            return Err(ClientError::Protocol("an entry inside a file".to_string()));
+        }
+        let is_file = kind == "file";
+        if !lptr_cap_files::fs::safe_relative(rel) {
+            self.list(rel, TREE_REJECTED, Some(ERR_NAME_INVALID));
+            self.dropping = is_file;
+            return Ok(());
+        }
+        let path = self.root.join(std::ffi::OsStr::from_bytes(rel));
+        let existing = std::fs::symlink_metadata(&path).ok();
+        match kind {
+            "folder" => match existing {
+                Some(meta) if meta.is_dir() => {
+                    self.folders.push((path, mode, time_of(mtime)));
+                }
+                Some(_) => self.list(rel, TREE_SKIPPED, Some(ERR_EXISTS)),
+                None => match std::fs::create_dir(&path) {
+                    Ok(()) => self.folders.push((path, mode, time_of(mtime))),
+                    Err(error) => self.list(rel, TREE_SKIPPED, Some(io_code(&error))),
+                },
+            },
+            "link" => {
+                let target = target.unwrap_or_default();
+                if let Some(meta) = existing {
+                    if !self.overwrite || meta.is_dir() {
+                        self.list(rel, TREE_SKIPPED, Some(ERR_EXISTS));
+                        return Ok(());
+                    }
+                    if let Err(error) = std::fs::remove_file(&path) {
+                        self.list(rel, TREE_SKIPPED, Some(io_code(&error)));
+                        return Ok(());
+                    }
+                }
+                match std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), &path) {
+                    Ok(()) => self.list(rel, TREE_WRITTEN, None),
+                    Err(error) => self.list(rel, TREE_SKIPPED, Some(io_code(&error))),
+                }
+            }
+            "file" => {
+                if existing.is_some() && !self.overwrite {
+                    self.list(rel, TREE_SKIPPED, Some(ERR_EXISTS));
+                    self.dropping = true;
+                    return Ok(());
+                }
+                match TempFile::create(&path) {
+                    Ok(temp) => {
+                        self.file = Some(TreeFile {
+                            rel: rel.to_vec(),
+                            path,
+                            temp,
+                            hasher: Sha256::new(),
+                            mode,
+                            mtime: time_of(mtime),
+                        });
+                    }
+                    Err(error) => {
+                        self.list(rel, TREE_SKIPPED, Some(client_code(&error)));
+                        self.dropping = true;
+                    }
+                }
+            }
+            _ => self.list(rel, TREE_SKIPPED, Some(ERR_SPECIAL_FILE)),
+        }
+        Ok(())
+    }
+
+    /// Take one chunk of the current file.
+    fn chunk(&mut self, data: &[u8]) -> Result<(), ClientError> {
+        if self.dropping {
+            return Ok(());
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Err(ClientError::Protocol("a chunk outside a file".to_string()));
+        };
+        file.temp
+            .file
+            .write_all(data)
+            .map_err(|error| local_io_error(&error, &file.temp.path))?;
+        file.hasher.update(data);
+        Ok(())
+    }
+
+    /// Take the end of the current file and give the file its name.
+    ///
+    /// A hash that differs ends the whole get with the hash error.
+    fn end(&mut self, rel: &[u8], sha256: &[u8]) -> Result<(), ClientError> {
+        if self.dropping {
+            self.dropping = false;
+            return Ok(());
+        }
+        let Some(file) = self.file.take() else {
+            return Err(ClientError::Protocol(
+                "a file end outside a file".to_string(),
+            ));
+        };
+        if file.rel != rel || file.hasher.finalize().as_slice() != sha256 {
+            return Err(local_error(ERR_HASH_MISMATCH, &file.path));
+        }
+        match file
+            .temp
+            .commit(&file.path, self.overwrite, file.mode, file.mtime)
+        {
+            Ok(()) => self.list(rel, TREE_WRITTEN, None),
+            Err(error) => self.list(rel, TREE_SKIPPED, Some(client_code(&error))),
+        }
+        Ok(())
+    }
+
+    /// Give every folder its mode and its time, the deepest first.
+    fn finish_folders(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode, mtime) in self.folders.iter().rev() {
+            if let Some(mtime) = mtime
+                && let Ok(folder) = std::fs::File::open(path)
+            {
+                let _ = folder.set_modified(*mtime);
+            }
+            let mode = std::fs::Permissions::from_mode(mode & RECEIVED_MODE_BITS);
+            let _ = std::fs::set_permissions(path, mode);
+        }
+    }
+}
+
+/// The error code of a local system error.
+fn io_code(error: &std::io::Error) -> &'static str {
+    lptr_cap_files::fs::FileError::from_io(error, Path::new("")).code
+}
+
+/// The error code of a client error, or `io_error`.
+fn client_code(error: &ClientError) -> &str {
+    match error {
+        ClientError::IpcError(error) => &error.code,
+        _ => lptr_ipc::ERR_IO_ERROR,
+    }
+}
+
+/// The local root of a tree get: the copy-by-name rule.
+///
+/// An existing local folder takes the tree under the base name of the
+/// remote folder. Every other local path becomes the copy. A trailing
+/// slash on the remote path has no meaning.
+fn tree_destination(remote: &str, local: Option<&str>) -> Result<PathBuf, ClientError> {
+    destination(remote.trim_end_matches('/'), local)
+}
+
+/// Print the listed entries and the end of a tree transfer.
+///
+/// The skipped and rejected entries go to stderr, one line each. With
+/// `--json` every entry is one JSON line on stdout, and one end line
+/// follows.
+fn print_tree_end(cat: &Catalog, lines: &[TreeLine], files: u64, json: bool) {
+    let skipped = lines.iter().filter(|line| line.status != TREE_WRITTEN);
+    for line in skipped.clone() {
+        eprintln!(
+            "{}",
+            cat.get3(
+                "msg-file-tree-skipped",
+                "status",
+                line.status,
+                "rel",
+                &visible_bytes(&line.rel),
+                "reason",
+                line.reason.as_deref().unwrap_or_default(),
+            )
+        );
+    }
+    if !json {
+        return;
+    }
+    for line in lines {
+        let mut object = serde_json::Map::new();
+        object.insert("type".into(), "entry".into());
+        put_bytes(&mut object, "rel", &line.rel);
+        object.insert("status".into(), line.status.into());
+        if let Some(reason) = &line.reason {
+            object.insert("reason".into(), reason.as_str().into());
+        }
+        print_line(serde_json::Value::Object(object));
+    }
+    let mut object = serde_json::Map::new();
+    object.insert("type".into(), "end".into());
+    object.insert("files".into(), files.into());
+    object.insert("skipped".into(), skipped.count().into());
+    print_line(serde_json::Value::Object(object));
+}
+
+/// Run `file get --recursive`: copy one remote folder tree.
+///
+/// The tree lands by the copy-by-name rule. Each file goes to a
+/// temporary file of its own and takes its name after its hash matches.
+/// A link is made again with the same target text. A conflict, a
+/// rejected name, and a special file are skipped and listed. A conflict
+/// or a rejected name gives exit 1.
+async fn run_get_tree(
+    cat: &Catalog,
+    data_dir: &Path,
+    args: GetArgs,
+) -> Result<GetEnd, ClientError> {
+    let params = lptr_ipc::encode_body(&FileReadParams {
+        point: args.point.clone(),
+        path: args.remote.clone(),
+        network: args.network.clone(),
+        recursive: true,
+    })
+    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+    let root = tree_destination(&args.remote, args.local.as_deref())?;
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(local_error(ERR_EXISTS, &root)),
+        Err(_) => {}
+    }
+    let mut tree = TreeGet {
+        root: root.clone(),
+        overwrite: args.overwrite,
+        file: None,
+        dropping: false,
+        folders: Vec::new(),
+        lines: Vec::new(),
+        partial: false,
+    };
+    let mut made_root = false;
+    let mut progress: Option<Progress<'_, std::io::Stderr>> = None;
+    let (interrupt, stop_rx) = on_interrupt();
+    let end = client::call_stream(
+        data_dir,
+        CMD_FILE_GET,
+        &params,
+        |body| {
+            // The root folder comes with the first update, so a wrong
+            // remote path leaves no local folder.
+            if !made_root {
+                made_root = true;
+                if !root.is_dir() {
+                    std::fs::create_dir(&root).map_err(|error| local_io_error(&error, &root))?;
+                }
+            }
+            match read_update(body)? {
+                FileReadUpdate::Entry {
+                    rel,
+                    kind,
+                    size,
+                    mode,
+                    mtime,
+                    target,
+                } => {
+                    tree.entry(&rel, &kind, mode, &mtime, target.as_deref())?;
+                    if tree.file.is_some() {
+                        let mut line = Progress::new(cat);
+                        line.total = size;
+                        progress = Some(line);
+                    }
+                    Ok(())
+                }
+                FileReadUpdate::Chunk { data } => {
+                    tree.chunk(&data)?;
+                    if let Some(line) = progress.as_mut() {
+                        line.add(data.len());
+                    }
+                    Ok(())
+                }
+                FileReadUpdate::EntryEnd { rel, sha256 } => {
+                    if let Some(mut line) = progress.take() {
+                        line.finish();
+                    }
+                    tree.end(&rel, &sha256)
+                }
+                FileReadUpdate::Begin { .. } => Err(ClientError::Protocol(
+                    "a file head in a tree read".to_string(),
+                )),
+            }
+        },
+        Some(stop_rx),
+    )
+    .await;
+    interrupt.abort();
+    drop(progress);
+    let end = match end {
+        Ok(StreamEnd::Stopped) => return Ok(GetEnd::Interrupted),
+        other => other?,
+    };
+    let StreamEnd::Final(Some(body)) = end else {
+        return Err(ClientError::Protocol(
+            "the tree read has no final".to_string(),
+        ));
+    };
+    let result: FileTreeResult =
+        lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    if tree.file.is_some() || tree.dropping {
+        return Err(ClientError::Protocol(
+            "the tree ended inside a file".to_string(),
+        ));
+    }
+    for skipped in &result.skipped {
+        tree.list(&skipped.rel, TREE_SKIPPED, Some(&skipped.reason));
+    }
+    tree.finish_folders();
+    let files = tree
+        .lines
+        .iter()
+        .filter(|line| line.status == TREE_WRITTEN)
+        .count() as u64;
+    print_tree_end(cat, &tree.lines, files, args.json);
+    Ok(if tree.partial {
+        GetEnd::Partial
+    } else {
+        GetEnd::Done
+    })
 }

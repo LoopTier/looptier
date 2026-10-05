@@ -447,7 +447,7 @@ enum FileAction {
     ///
     /// Example: `lptr file get <point>:~/big.bin ./copy.bin --json`.
     #[command(
-        override_usage = "lptr file get [<point>:]<remote> [<local>|-] [--overwrite] [--network <name>] [--json]"
+        override_usage = "lptr file get [<point>:]<remote> [<local>|-] [-r | --recursive] [--overwrite] [--network <name>] [--json]"
     )]
     Get {
         /// `[<point>:]<remote>`: the file on the Point.
@@ -458,6 +458,9 @@ enum FileAction {
         local: Option<String>,
         #[command(flatten)]
         network: NetworkArg,
+        /// Copy a folder tree. `-` takes no tree.
+        #[arg(short = 'r', long)]
+        recursive: bool,
         /// Replace an existing local file.
         #[arg(long)]
         overwrite: bool,
@@ -1387,9 +1390,18 @@ fn main() {
                 remote,
                 local,
                 network,
+                recursive,
                 overwrite,
                 json,
             } => {
+                if recursive && local.as_deref() == Some("-") {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-recursive-stdout")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
                 if json && local.as_deref() == Some("-") {
                     eprintln!(
                         "{}: {}",
@@ -1406,18 +1418,22 @@ fn main() {
                     remote: path,
                     local,
                     overwrite,
+                    recursive,
                     json,
                 };
-                let mut interrupted = false;
+                let mut ended = commands::files::GetEnd::Done;
                 let result = run_async(async {
-                    let end = commands::files::run_get(&cat, &data_dir, args).await?;
-                    interrupted = end == commands::files::GetEnd::Interrupted;
+                    ended = commands::files::run_get(&cat, &data_dir, args).await?;
                     Ok(())
                 });
-                if interrupted {
+                match ended {
                     // Ctrl-C: the temporary file is gone, and the code
                     // is the code of an interrupt.
-                    process::exit(130);
+                    commands::files::GetEnd::Interrupted => process::exit(130),
+                    // The skipped list is printed. The code is the code
+                    // of an error.
+                    commands::files::GetEnd::Partial => process::exit(lptr_ipc::EXIT_CODE_ERROR),
+                    commands::files::GetEnd::Done => {}
                 }
                 with_point_note(&cat, &point, result)
             }

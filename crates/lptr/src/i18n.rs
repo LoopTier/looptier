@@ -1002,6 +1002,8 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-file-target-silent",
     "usage-file-json-stdout",
     "usage-file-recursive-stdin",
+    "usage-file-recursive-stdout",
+    "msg-file-tree-skipped",
 ];
 
 /// Collect the message keys of one Fluent catalog.

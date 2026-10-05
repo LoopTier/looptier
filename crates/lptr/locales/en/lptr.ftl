@@ -392,4 +392,6 @@ error-file-io = the file operation failed at { $path } (error { $errno })
 error-file-target-silent = the target point sent nothing for 10 seconds, so the command stopped
 msg-file-progress = { $bytes } bytes, { $rate } bytes/s, { $secs } s
 usage-file-recursive-stdin = - (stdin) does not work with --recursive. Name a local folder.
+usage-file-recursive-stdout = - (stdout) does not work with --recursive. Name a local folder.
+msg-file-tree-skipped = { $status } { $rel }: { $reason }
 usage-file-json-stdout = --json does not work with - as the local file. Leave out --json, or name a local file.

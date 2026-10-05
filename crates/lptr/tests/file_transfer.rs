@@ -1489,6 +1489,7 @@ async fn ipc_chunks_and_credit() {
         point: transfer.fixture.target_prefix(),
         path: "big.bin".to_string(),
         network: None,
+        recursive: false,
     })
     .expect("the params encode");
     let (mut reader, mut writer) =
