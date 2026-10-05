@@ -6,6 +6,12 @@
 //! message. A `clip_set` carries its chunks the other way, and the Target
 //! answers `clip_done`. `error` ends any exchange.
 //!
+//! A `clip_watch` item with text and an image carries two runs of chunks,
+//! each with its own end: the text first, then the image. `clip_skip`
+//! tells the Controller of a watch that the Target passed over one change.
+//! The error code [`END_GRANT_REVOKED`] ends a watch at a revoke of the
+//! grant of the Controller.
+//!
 //! The codec checks every field bound when it encodes and when it
 //! decodes. A body that fails a check is a protocol violation of the peer.
 
@@ -33,6 +39,12 @@ pub const MAX_CODE_LEN: usize = 64;
 /// A full Device ID holds 52 characters. The bound leaves room for a
 /// longer form of a later version.
 pub const MAX_ID_LEN: usize = 128;
+
+/// The error code that ends a watch when the Target revokes the grant
+/// of the Controller.
+///
+/// The Target sends it on the watch stream before the stream closes.
+pub const END_GRANT_REVOKED: &str = "grant_revoked";
 
 /// The largest number of types of one item.
 pub const MAX_TYPES: usize = 2;
@@ -201,6 +213,12 @@ pub enum ClipMsg {
         /// The change sequence after the write.
         seq: u64,
     },
+    /// The Target passed over one change of a watch. The watch goes on.
+    #[serde(rename = "clip_skip")]
+    ClipSkip {
+        /// Why the Target passed over the change: `clipboard_busy`.
+        code: String,
+    },
     /// The exchange failed with this code.
     #[serde(rename = "error")]
     Error {
@@ -245,6 +263,14 @@ impl ClipMsg {
                 if !is_code(code) {
                     return Err(ClipMsgError::Bound {
                         field: "error.code",
+                    });
+                }
+                Ok(())
+            }
+            ClipMsg::ClipSkip { code } => {
+                if !is_code(code) {
+                    return Err(ClipMsgError::Bound {
+                        field: "clip_skip.code",
                     });
                 }
                 Ok(())

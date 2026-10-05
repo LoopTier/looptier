@@ -7,7 +7,8 @@
 //! the Point, the Session settle, and the gate of the Target.
 
 use crate::ipc_server::{
-    exec_session_lost, open_capability_stream, peer_code_detail, timed_write_msg,
+    exec_session_lost, open_capability_stream, open_capability_stream_on_session, peer_code_detail,
+    session_end_msg, timed_write_msg,
 };
 use crate::{Capability, Daemon, Provider, StreamEvent, StreamHandle};
 use lptr_cap_clipboard::clip_msg::{self, ClipMsg, ItemType, Origin, SHA256_LEN, TypeSize, Want};
@@ -214,12 +215,6 @@ pub(crate) async fn handle_get_flow(
     timed_write_msg(writer, &reply).await
 }
 
-/// The longest wait for the check of a closed watch.
-///
-/// The check opens one new clipboard stream. A refusal within this time
-/// names the end of the watch.
-const WATCH_END_CHECK: std::time::Duration = std::time::Duration::from_secs(4);
-
 /// Handle the `clipboard_watch` command with its streaming reply.
 ///
 /// The flow opens one clipboard stream, sends the `ready` update to the
@@ -227,10 +222,10 @@ const WATCH_END_CHECK: std::time::Duration = std::time::Duration::from_secs(4);
 /// updates, until the client closes the connection. The client checks
 /// the hash of each item.
 ///
-/// A revoke of the grant closes the stream with no message. When the
-/// stream closes, the flow therefore checks the gate once, and a
-/// `no_grant` refusal names the end. Else the Session was lost. The flow
-/// never resumes the watch.
+/// A revoke of the grant sends the end code of the revoke on the stream
+/// before the close: the client gets `no_grant`. A stream that closes
+/// with no end gets the end reason of its own Session. The flow opens no
+/// other stream, dials nothing, and never resumes the watch.
 pub(crate) async fn handle_watch_flow(
     daemon: &Arc<Daemon>,
     params: &[u8],
@@ -244,15 +239,15 @@ pub(crate) async fn handle_watch_flow(
     let Ok(request) = clip_msg::encode(&ClipMsg::ClipWatch { include_concealed }) else {
         return timed_write_msg(writer, &invalid_params()).await;
     };
-    let opened = open_capability_stream(
+    let opened = open_capability_stream_on_session(
         daemon,
         &params.point,
         params.network.as_deref(),
         Capability::Clipboard,
     )
     .await;
-    let mut handle = match opened {
-        Ok((handle, _peer)) => handle,
+    let (mut handle, session) = match opened {
+        Ok((handle, _peer, session)) => (handle, session),
         Err(reply) => return timed_write_msg(writer, &reply).await,
     };
     send_ready(writer).await?;
@@ -270,11 +265,8 @@ pub(crate) async fn handle_watch_flow(
     gone.abort();
     handle.close().await;
     match relayed? {
-        Relayed::Final(reply) => timed_write_msg(writer, &reply).await,
-        Relayed::Closed => {
-            let reply = watch_end(daemon, &params).await;
-            timed_write_msg(writer, &reply).await
-        }
+        Relayed::Final(reply) => write_msg(writer, &reply).await,
+        Relayed::Closed => write_msg(writer, &session_end_msg(&session).await).await,
         Relayed::ClientGone => Ok(()),
     }
 }
@@ -285,43 +277,6 @@ pub(crate) async fn handle_watch_flow(
 /// the connection, end the watch.
 async fn client_gone(mut reader: OwnedReadHalf) {
     let _ = read_msg::<ClientMsg>(&mut reader).await;
-}
-
-/// The final of a watch whose stream closed.
-///
-/// The flow opens one new clipboard stream and closes it at once. A
-/// `no_grant` refusal, or a refusal of this Point at the handshake,
-/// names the revoke. Every other outcome reports the lost Session.
-async fn watch_end(daemon: &Arc<Daemon>, params: &ClipboardWatchParams) -> ServerMsg {
-    let check = open_capability_stream(
-        daemon,
-        &params.point,
-        params.network.as_deref(),
-        Capability::Clipboard,
-    );
-    match tokio::time::timeout(WATCH_END_CHECK, check).await {
-        Ok(Err(reply)) if final_code(&reply) == Some(ERR_NO_GRANT) => reply,
-        // The revoke drops a record that holds no link. The Target then
-        // refuses the Point at the handshake: its grant is gone too.
-        Ok(Err(reply)) if final_code(&reply) == Some(ERR_PEER_REJECTED) => {
-            ServerMsg::err(IpcError::simple(ERR_NO_GRANT, "error-no-grant"))
-        }
-        Ok(Ok((handle, _peer))) => {
-            handle.close().await;
-            exec_session_lost()
-        }
-        Ok(Err(_)) | Err(_) => exec_session_lost(),
-    }
-}
-
-/// The error code of a final.
-fn final_code(reply: &ServerMsg) -> Option<&str> {
-    match reply {
-        ServerMsg::Final {
-            error: Some(error), ..
-        } => Some(error.code.as_str()),
-        _ => None,
-    }
 }
 
 /// What the relay reads from the Target.
@@ -337,11 +292,15 @@ enum Feed {
 }
 
 impl Feed {
-    /// The wanted type of each item: a watch takes text first.
-    fn want(self) -> Want {
+    /// The types that the Target sends for an item of this header, in
+    /// their order.
+    ///
+    /// A get sends its selected type. A watch sends every type of the
+    /// item: the text first, then the image.
+    fn kinds(self, types: &[TypeSize]) -> Vec<ItemType> {
         match self {
-            Feed::Get(want) => want,
-            Feed::Watch { .. } => Want::Any,
+            Feed::Get(want) => vec![selected_type(want, types)],
+            Feed::Watch { .. } => types.iter().map(|entry| entry.kind).collect(),
         }
     }
 
@@ -372,9 +331,15 @@ enum Relayed {
 enum GetStep {
     /// The header or an error comes next.
     Header,
-    /// A chunk or the end comes next: the types of the header and the
-    /// bytes so far.
-    Data(Vec<TypeSize>, u64),
+    /// A chunk or the end comes next.
+    Data {
+        /// The types of the header.
+        types: Vec<TypeSize>,
+        /// The types that the Target still sends, the current one first.
+        kinds: Vec<ItemType>,
+        /// The bytes of the current type so far.
+        received: u64,
+    },
 }
 
 /// Take the next body of the Target before the header of an item.
@@ -406,12 +371,19 @@ fn selected_type(want: Want, types: &[TypeSize]) -> ItemType {
     }
 }
 
-/// Check the end of an item against the request and the header.
+/// Check the end of one type of an item against the request and the
+/// header.
 ///
-/// The end must name the selected type, which the header lists with
-/// the size of the end. The bytes of the chunks must meet that size.
-fn end_fits(want: Want, types: &[TypeSize], kind: ItemType, size: u64, received: u64) -> bool {
-    kind == selected_type(want, types)
+/// The end must name the expected type, which the header lists with the
+/// size of the end. The bytes of the chunks must meet that size.
+fn end_fits(
+    expected: ItemType,
+    types: &[TypeSize],
+    kind: ItemType,
+    size: u64,
+    received: u64,
+) -> bool {
+    kind == expected
         && received == size
         && types
             .iter()
@@ -420,12 +392,39 @@ fn end_fits(want: Want, types: &[TypeSize], kind: ItemType, size: u64, received:
 
 /// The error of an answer that contradicts the request.
 ///
-/// The code names the type that the request selected.
-fn wrong_type_error(want: Want, types: &[TypeSize]) -> ServerMsg {
-    let code = match selected_type(want, types) {
+/// The code names the type that the flow expected.
+fn wrong_type_error(expected: ItemType) -> ServerMsg {
+    let code = match expected {
         ItemType::Text => ERR_NOT_TEXT,
         ItemType::Image => ERR_NOT_PNG,
     };
+    ServerMsg::err(target_error(code))
+}
+
+/// Write one update of a relay to the client.
+///
+/// A get writes within the stall bound of one reply. A watch writes with
+/// no bound, as the terminal flows do: a slow client holds the credit of
+/// the Target, and the provider keeps the newest item.
+async fn put(
+    writer: &mut OwnedWriteHalf,
+    feed: Feed,
+    body: &ClipboardUpdate,
+) -> Result<(), CodecError> {
+    let msg = update(body)?;
+    match feed {
+        Feed::Get(_) => timed_write_msg(writer, &msg).await,
+        Feed::Watch { .. } => write_msg(writer, &msg).await,
+    }
+}
+
+/// The final of an error code of the Target.
+///
+/// The end code of a revoke gives `no_grant`.
+fn end_error(code: &str) -> ServerMsg {
+    if code == clip_msg::END_GRANT_REVOKED {
+        return ServerMsg::err(IpcError::simple(ERR_NO_GRANT, "error-no-grant"));
+    }
     ServerMsg::err(target_error(code))
 }
 
@@ -434,7 +433,7 @@ fn wrong_type_error(want: Want, types: &[TypeSize]) -> ServerMsg {
 /// The credit of each body goes back after the client took its update,
 /// so a slow client slows the Target. An end that contradicts the
 /// request or the header breaks the protocol. The final then carries
-/// the typed error of the wanted type.
+/// the typed error of the expected type.
 ///
 /// A get ends after its one item. A watch goes on with the next header.
 /// `gone` ends the wait of a watch for its next item.
@@ -444,7 +443,7 @@ async fn relay(
     feed: Feed,
     mut gone: Option<&mut tokio::task::JoinHandle<()>>,
 ) -> Result<Relayed, CodecError> {
-    let want = feed.want();
+    let watch = matches!(feed, Feed::Watch { .. });
     let mut step = GetStep::Header;
     loop {
         let body = match step {
@@ -452,7 +451,7 @@ async fn relay(
                 Ok(body) => body,
                 Err(ended) => return Ok(ended),
             },
-            GetStep::Data(..) => next_target_body(handle).await,
+            GetStep::Data { .. } => next_target_body(handle).await,
         };
         let Some(body) = body else {
             return Ok(match feed {
@@ -466,7 +465,13 @@ async fn relay(
         };
         let next = match (step, message) {
             (GetStep::Header, ClipMsg::Error { code }) => {
-                return Ok(Relayed::Final(ServerMsg::err(target_error(&code))));
+                return Ok(Relayed::Final(end_error(&code)));
+            }
+            (GetStep::Header, ClipMsg::ClipSkip { code })
+                if watch && code == ERR_CLIPBOARD_BUSY =>
+            {
+                put(writer, feed, &ClipboardUpdate::Skip { code }).await?;
+                GetStep::Header
             }
             (
                 GetStep::Header,
@@ -485,44 +490,72 @@ async fn relay(
                     concealed,
                     transient,
                 };
-                timed_write_msg(writer, &update(&item)?).await?;
+                put(writer, feed, &item).await?;
                 if feed.hidden(concealed, transient) {
                     GetStep::Header
                 } else {
-                    GetStep::Data(types, 0)
+                    GetStep::Data {
+                        kinds: feed.kinds(&types),
+                        types,
+                        received: 0,
+                    }
                 }
             }
-            (GetStep::Data(types, received), ClipMsg::Chunk { data }) => {
+            (
+                GetStep::Data {
+                    types,
+                    kinds,
+                    received,
+                },
+                ClipMsg::Chunk { data },
+            ) => {
                 let received = received.saturating_add(len_u64(data.len()));
                 if types.iter().all(|entry| received > entry.size) {
                     handle.report_violation().await;
-                    return Ok(Relayed::Final(wrong_type_error(want, &types)));
+                    return Ok(Relayed::Final(wrong_type_error(first_kind(&kinds))));
                 }
-                timed_write_msg(writer, &update(&ClipboardUpdate::Chunk { data })?).await?;
-                GetStep::Data(types, received)
+                put(writer, feed, &ClipboardUpdate::Chunk { data }).await?;
+                GetStep::Data {
+                    types,
+                    kinds,
+                    received,
+                }
             }
             (
-                GetStep::Data(types, received),
+                GetStep::Data {
+                    types,
+                    mut kinds,
+                    received,
+                },
                 ClipMsg::ClipEnd {
                     kind: Some(kind),
                     size: Some(size),
                     sha256,
                 },
             ) => {
-                if !end_fits(want, &types, kind, size, received) {
+                let expected = first_kind(&kinds);
+                if !end_fits(expected, &types, kind, size, received) {
                     handle.report_violation().await;
-                    return Ok(Relayed::Final(wrong_type_error(want, &types)));
+                    return Ok(Relayed::Final(wrong_type_error(expected)));
                 }
                 let end = ClipboardUpdate::End {
                     kind: kind.as_word().to_string(),
                     size,
                     sha256,
                 };
-                timed_write_msg(writer, &update(&end)?).await?;
-                if let Feed::Get(_) = feed {
+                put(writer, feed, &end).await?;
+                kinds.remove(0);
+                if !kinds.is_empty() {
+                    GetStep::Data {
+                        types,
+                        kinds,
+                        received: 0,
+                    }
+                } else if let Feed::Get(_) = feed {
                     return Ok(Relayed::Final(ServerMsg::ok_empty()));
+                } else {
+                    GetStep::Header
                 }
-                GetStep::Header
             }
             _ => {
                 handle.report_violation().await;
@@ -534,6 +567,14 @@ async fn relay(
             .await;
         step = next;
     }
+}
+
+/// The type that the Target sends now.
+///
+/// A header with no type fails its check in the codec, so the list is
+/// never empty. The text stands in for that case.
+fn first_kind(kinds: &[ItemType]) -> ItemType {
+    kinds.first().copied().unwrap_or(ItemType::Text)
 }
 
 /// Handle the `clipboard_set` command.

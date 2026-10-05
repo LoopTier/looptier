@@ -49,6 +49,15 @@ const STOP_POLL: Duration = Duration::from_millis(5);
 /// stream.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(30);
 
+/// The number of times that a watch reads again after a busy read.
+///
+/// A change whose reads all stay busy is passed over with one
+/// `clip_skip`. The watch goes on.
+pub const WATCH_BUSY_RETRIES: u32 = 3;
+
+/// The pause of a watch before each new read after a busy read.
+pub const WATCH_BUSY_PAUSE: Duration = Duration::from_millis(250);
+
 /// The stream is gone: the Session ended, or the stream closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the stream is gone")]
@@ -352,6 +361,40 @@ pub enum AnswerFault {
     /// The data and the end carry the other type of the item, when the
     /// item holds it.
     OtherType,
+    /// The header gives each type one byte more than its data holds.
+    HeaderSize,
+    /// The chunks hold one byte less than the end gives.
+    ShortData,
+}
+
+/// One running watch, so a revoke can end it.
+#[derive(Debug)]
+struct WatchEntry {
+    /// The number of the watch in the list.
+    id: u64,
+    /// The full Device ID of the Controller of the watch.
+    peer: String,
+    /// The end signal. The watch drops its receiver after its stream
+    /// closed.
+    end: Arc<watch::Sender<bool>>,
+}
+
+/// The place of one watch in the list of the provider.
+///
+/// The drop takes the watch out of the list.
+struct WatchSlot<'a> {
+    /// The list of the provider.
+    list: &'a Mutex<Vec<WatchEntry>>,
+    /// The number of the watch.
+    id: u64,
+}
+
+impl Drop for WatchSlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut list) = self.list.lock() {
+            list.retain(|entry| entry.id != self.id);
+        }
+    }
 }
 
 /// The clipboard provider of one Service.
@@ -368,6 +411,10 @@ pub struct ClipboardService {
     changes: Changes,
     /// The lookup of a full Device ID in the trusted Point records.
     resolver: Resolver,
+    /// The running watches.
+    watches: Mutex<Vec<WatchEntry>>,
+    /// The number of the next watch.
+    next_watch: AtomicU64,
     /// The fault of the answers (test hook).
     #[cfg(any(test, feature = "test-util"))]
     fault: Mutex<AnswerFault>,
@@ -395,6 +442,8 @@ impl ClipboardService {
             seq,
             changes,
             resolver,
+            watches: Mutex::new(Vec::new()),
+            next_watch: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             fault: Mutex::new(AnswerFault::None),
         })
@@ -436,10 +485,9 @@ impl ClipboardService {
             ItemType::Image => ItemType::Text,
         };
         match fault {
-            AnswerFault::None => (kind, None),
             AnswerFault::WrongHash => (kind, Some(vec![0; 32])),
             AnswerFault::OtherType if snapshot.data(other).is_some() => (other, None),
-            AnswerFault::OtherType => (kind, None),
+            _ => (kind, None),
         }
     }
 
@@ -447,6 +495,47 @@ impl ClipboardService {
     #[cfg(not(any(test, feature = "test-util")))]
     fn with_fault(&self, _snapshot: &Snapshot, kind: ItemType) -> (ItemType, Option<Vec<u8>>) {
         (kind, None)
+    }
+
+    /// The type list of a header, with the fault of a test.
+    #[cfg(any(test, feature = "test-util"))]
+    fn header_types(&self, snapshot: &Snapshot) -> Vec<TypeSize> {
+        let mut types = types_of(snapshot);
+        if self
+            .fault
+            .lock()
+            .is_ok_and(|fault| *fault == AnswerFault::HeaderSize)
+        {
+            for entry in &mut types {
+                entry.size = entry.size.saturating_add(1);
+            }
+        }
+        types
+    }
+
+    /// The type list of a header: no fault outside the tests.
+    #[cfg(not(any(test, feature = "test-util")))]
+    fn header_types(&self, snapshot: &Snapshot) -> Vec<TypeSize> {
+        types_of(snapshot)
+    }
+
+    /// The bytes that the chunks carry, with the fault of a test.
+    #[cfg(any(test, feature = "test-util"))]
+    fn sent_bytes<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        if self
+            .fault
+            .lock()
+            .is_ok_and(|fault| *fault == AnswerFault::ShortData)
+        {
+            return &data[..data.len().saturating_sub(1)];
+        }
+        data
+    }
+
+    /// The bytes that the chunks carry: no fault outside the tests.
+    #[cfg(not(any(test, feature = "test-util")))]
+    fn sent_bytes<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        data
     }
 
     /// The current change sequence.
@@ -461,6 +550,53 @@ impl ClipboardService {
     /// returns after [`ACTOR_STOP_WAIT`] at most.
     pub fn stop(&self) {
         self.actor.stop();
+    }
+
+    /// End every watch of one Controller with [`clip_msg::END_GRANT_REVOKED`].
+    ///
+    /// The Service calls this at a revoke of the grant of the Controller,
+    /// before the Session ends. Each watch sends the end on its own
+    /// stream and closes the stream. The call waits for those closes
+    /// within `bound`. The answer is the number of ended watches.
+    pub async fn end_watches_of(&self, peer_id: &str, bound: Duration) -> usize {
+        let ends: Vec<Arc<watch::Sender<bool>>> = match self.watches.lock() {
+            Ok(list) => list
+                .iter()
+                .filter(|entry| entry.peer == peer_id)
+                .map(|entry| Arc::clone(&entry.end))
+                .collect(),
+            Err(_) => return 0,
+        };
+        for end in &ends {
+            end.send_replace(true);
+        }
+        let closed = async {
+            for end in &ends {
+                end.closed().await;
+            }
+        };
+        let _ = tokio::time::timeout(bound, closed).await;
+        ends.len()
+    }
+
+    /// Put one watch of a Controller in the list.
+    ///
+    /// The answer holds the place in the list and the end signal.
+    fn register_watch(&self, peer: &Peer) -> (WatchSlot<'_>, watch::Receiver<bool>) {
+        let id = self.next_watch.fetch_add(1, Ordering::SeqCst);
+        let (end, ended) = watch::channel(false);
+        if let Ok(mut list) = self.watches.lock() {
+            list.push(WatchEntry {
+                id,
+                peer: peer.id.clone(),
+                end: Arc::new(end),
+            });
+        }
+        let slot = WatchSlot {
+            list: &self.watches,
+            id,
+        };
+        (slot, ended)
     }
 
     /// Serve one admitted stream of one Controller.
@@ -484,7 +620,8 @@ impl ClipboardService {
             ClipMsg::ClipGet { want } => self.serve_get(&mut stream, want).await,
             ClipMsg::ClipSet { kind, size } => self.serve_set(&mut stream, &peer, kind, size).await,
             ClipMsg::ClipWatch { include_concealed } => {
-                self.serve_watch(&mut stream, include_concealed).await
+                self.serve_watch(&mut stream, &peer, include_concealed)
+                    .await
             }
             _ => Ok(()),
         };
@@ -506,7 +643,7 @@ impl ClipboardService {
             Ok(kind) => kind,
             Err(code) => return send_error(stream, code).await,
         };
-        self.send_item(stream, &snapshot, seq, Some(kind)).await?;
+        self.send_item(stream, &snapshot, seq, &[kind]).await?;
         wait_for_close(stream).await
     }
 
@@ -516,42 +653,83 @@ impl ClipboardService {
     /// The task reads the clipboard again only after the last item left
     /// in full. The newest item thus replaces every change in between,
     /// and the stream holds one pending item at most. The chunks of two
-    /// items never mix. A concealed or transient item sends its header
-    /// alone unless `include_concealed` is set. An empty item and a bad
-    /// representation send nothing. Any other read error ends the watch
-    /// with its code.
+    /// items never mix. An item sends each of its types: the text first,
+    /// then the image. A concealed or transient item sends its header
+    /// alone unless `include_concealed` is set.
+    ///
+    /// An empty item and a bad representation send nothing. A busy read
+    /// gets [`WATCH_BUSY_RETRIES`] more reads, each after
+    /// [`WATCH_BUSY_PAUSE`]. A change that stays busy sends one
+    /// `clip_skip`. Any other read error ends the watch with its code. A
+    /// revoke of the grant ends it with [`clip_msg::END_GRANT_REVOKED`].
     async fn serve_watch<S: ClipStream>(
         &self,
         stream: &mut S,
+        peer: &Peer,
         include_concealed: bool,
     ) -> Result<(), StreamGone> {
+        let (_slot, mut ended) = self.register_watch(peer);
         let mut changes = self.changes.subscribe();
         let mut last = None;
         loop {
             changes.borrow_and_update();
-            match self.read().await {
-                Ok(Counted { snapshot, seq }) if last != Some(seq) && !snapshot.is_empty() => {
+            match self.watch_read(&mut ended).await {
+                WatchRead::Item(Counted { snapshot, seq })
+                    if last != Some(seq) && !snapshot.is_empty() =>
+                {
                     last = Some(seq);
                     let hidden = (snapshot.concealed || snapshot.transient) && !include_concealed;
-                    let kind = if hidden {
-                        None
+                    let kinds: Vec<ItemType> = if hidden {
+                        Vec::new()
                     } else {
-                        choose(&snapshot, Want::Any).ok()
+                        types_of(&snapshot).iter().map(|entry| entry.kind).collect()
                     };
-                    self.send_item(stream, &snapshot, seq, kind).await?;
+                    self.send_item(stream, &snapshot, seq, &kinds).await?;
                 }
-                Ok(_) => {}
-                Err(code) if watch_skips(code) => {}
-                Err(code) => return send_error(stream, code).await,
+                WatchRead::Item(_) => {}
+                WatchRead::Failed(code) if watch_skips(code) => {}
+                WatchRead::Failed(code) if code == lptr_ipc::ERR_CLIPBOARD_BUSY => {
+                    let skip = ClipMsg::ClipSkip {
+                        code: code.to_string(),
+                    };
+                    send(stream, &skip).await?;
+                }
+                WatchRead::Failed(code) => return send_error(stream, code).await,
+                WatchRead::Revoked => return end_revoked(stream).await,
             }
-            if !next_change(stream, &mut changes).await? {
-                return Ok(());
+            match next_change(stream, &mut changes, &mut ended).await? {
+                Next::Change => {}
+                Next::Closed => return Ok(()),
+                Next::Revoked => return end_revoked(stream).await,
             }
         }
     }
 
-    /// Send one item: the header, then the chunks and the end of one
-    /// type.
+    /// Read the item of one change of a watch.
+    ///
+    /// A busy read gets [`WATCH_BUSY_RETRIES`] more reads, each after
+    /// [`WATCH_BUSY_PAUSE`]. A revoke ends the pauses.
+    async fn watch_read(&self, ended: &mut watch::Receiver<bool>) -> WatchRead {
+        let mut retries = 0;
+        loop {
+            match self.read().await {
+                Ok(counted) => return WatchRead::Item(counted),
+                Err(code)
+                    if code == lptr_ipc::ERR_CLIPBOARD_BUSY && retries < WATCH_BUSY_RETRIES =>
+                {
+                    retries += 1;
+                }
+                Err(code) => return WatchRead::Failed(code),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(WATCH_BUSY_PAUSE) => {}
+                () = revoked(ended) => return WatchRead::Revoked,
+            }
+        }
+    }
+
+    /// Send one item: the header, then the chunks and the end of each
+    /// type in `kinds`, in that order.
     ///
     /// With no type the header goes alone: the item of a watch that the
     /// Controller does not show.
@@ -560,36 +738,36 @@ impl ClipboardService {
         stream: &mut S,
         snapshot: &Snapshot,
         seq: u64,
-        kind: Option<ItemType>,
+        kinds: &[ItemType],
     ) -> Result<(), StreamGone> {
         let header = ClipMsg::ClipItem {
             seq,
             origin: self.origin_of(snapshot),
-            types: types_of(snapshot),
+            types: self.header_types(snapshot),
             concealed: snapshot.concealed,
             transient: snapshot.transient,
         };
         send(stream, &header).await?;
-        let Some(kind) = kind else {
-            return Ok(());
-        };
-        let (kind, spoiled) = self.with_fault(snapshot, kind);
-        let data = snapshot.data(kind).unwrap_or_default();
-        for part in data.chunks(CHUNK_LIMIT) {
-            send(
-                stream,
-                &ClipMsg::Chunk {
-                    data: part.to_vec(),
-                },
-            )
-            .await?;
+        for &kind in kinds {
+            let (kind, spoiled) = self.with_fault(snapshot, kind);
+            let data = snapshot.data(kind).unwrap_or_default();
+            for part in self.sent_bytes(data).chunks(CHUNK_LIMIT) {
+                send(
+                    stream,
+                    &ClipMsg::Chunk {
+                        data: part.to_vec(),
+                    },
+                )
+                .await?;
+            }
+            let end = ClipMsg::ClipEnd {
+                kind: Some(kind),
+                size: Some(len_u64(data.len())),
+                sha256: spoiled.unwrap_or_else(|| Sha256::digest(data).to_vec()),
+            };
+            send(stream, &end).await?;
         }
-        let end = ClipMsg::ClipEnd {
-            kind: Some(kind),
-            size: Some(len_u64(data.len())),
-            sha256: spoiled.unwrap_or_else(|| Sha256::digest(data).to_vec()),
-        };
-        send(stream, &end).await
+        Ok(())
     }
 
     /// Take one `clip_set`: the chunks, the end, the write, and the answer.
@@ -791,33 +969,78 @@ fn watch_skips(code: &str) -> bool {
     .contains(&code)
 }
 
-/// Wait for the next change of the clipboard or the close of the
-/// Controller.
+/// The read of one change of a watch.
+#[derive(Debug)]
+enum WatchRead {
+    /// The item of the change.
+    Item(Counted),
+    /// The read failed with this code.
+    Failed(&'static str),
+    /// A revoke of the grant ended the watch.
+    Revoked,
+}
+
+/// What a watch waits for between two items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// The clipboard changed.
+    Change,
+    /// The Controller closed the stream, or the stream broke.
+    Closed,
+    /// A revoke of the grant ended the watch.
+    Revoked,
+}
+
+/// Wait for the next change of the clipboard, the close of the
+/// Controller, or a revoke.
 ///
-/// The answer is true at a change and false at the close. A body of the
-/// Controller is a protocol violation. The stream task also ends when the
-/// actor is gone.
+/// A body of the Controller is a protocol violation. The stream task
+/// also ends when the actor is gone.
 async fn next_change<S: ClipStream>(
     stream: &mut S,
     changes: &mut watch::Receiver<u64>,
-) -> Result<bool, StreamGone> {
+    ended: &mut watch::Receiver<bool>,
+) -> Result<Next, StreamGone> {
     loop {
-        // Both waits can stop at any point: a change stays marked, and
-        // a stream event stays in its queue.
+        // Each wait can stop at any point: a change stays marked, and a
+        // stream event stays in its queue.
         tokio::select! {
+            () = revoked(ended) => return Ok(Next::Revoked),
             changed = changes.changed() => {
                 return match changed {
-                    Ok(()) => Ok(true),
-                    Err(_) => send_error(stream, lptr_ipc::ERR_CLIPBOARD_BUSY).await.map(|()| false),
+                    Ok(()) => Ok(Next::Change),
+                    Err(_) => send_error(stream, lptr_ipc::ERR_CLIPBOARD_BUSY)
+                        .await
+                        .map(|()| Next::Closed),
                 };
             }
             event = stream.next_event() => match event {
                 Inbound::Credit => {}
-                Inbound::Body(_) => return violation(stream).await.map(|()| false),
-                Inbound::Closed => return Ok(false),
+                Inbound::Body(_) => return violation(stream).await.map(|()| Next::Closed),
+                Inbound::Closed => return Ok(Next::Closed),
             },
         }
     }
+}
+
+/// Wait until a revoke ends the watch.
+///
+/// The end signal lives as long as the watch, so a closed signal never
+/// ends the wait.
+async fn revoked(ended: &mut watch::Receiver<bool>) {
+    if ended.wait_for(|ended| *ended).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// End a watch at a revoke of the grant of its Controller.
+///
+/// The end code goes out first, and the stream then closes. The end of
+/// the call drops the end signal, so the revoke goes on.
+async fn end_revoked<S: ClipStream>(stream: &mut S) -> Result<(), StreamGone> {
+    send_error(stream, clip_msg::END_GRANT_REVOKED).await?;
+    stream.close().await;
+    Ok(())
 }
 
 /// Encode and send one message.

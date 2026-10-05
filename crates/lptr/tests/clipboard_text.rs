@@ -173,7 +173,9 @@ async fn get_text() {
         match update {
             ClipboardUpdate::Chunk { data: part } => data.extend(part),
             ClipboardUpdate::End { kind, size, sha256 } => end = Some((kind, size, sha256)),
-            ClipboardUpdate::Item { .. } | ClipboardUpdate::Ready => {}
+            ClipboardUpdate::Item { .. }
+            | ClipboardUpdate::Ready
+            | ClipboardUpdate::Skip { .. } => {}
         }
     }
     let (kind, size, sha256) = end.expect("an end update");

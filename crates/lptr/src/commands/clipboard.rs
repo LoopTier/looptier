@@ -212,6 +212,9 @@ impl Received {
             Ok(ClipboardUpdate::End { kind, size, sha256 }) => {
                 self.end = Some((kind, size, sha256));
             }
+            Ok(ClipboardUpdate::Skip { .. }) => {
+                return Err(ClientError::Protocol("a skip in a get".to_string()));
+            }
             Err(error) => return Err(ClientError::Protocol(error.to_string())),
         }
         Ok(())
@@ -319,7 +322,7 @@ pub async fn run_get(
         if json {
             print_line(item_json(
                 received.item.as_ref(),
-                Some(("image", &out.label())),
+                &[("image", &out.label())],
             ));
         }
         return 0;
@@ -328,7 +331,7 @@ pub async fn run_get(
         let Ok(text) = String::from_utf8(received.data) else {
             return report(cat, point, &not_text_error());
         };
-        print_line(item_json(received.item.as_ref(), Some(("text", &text))));
+        print_line(item_json(received.item.as_ref(), &[("text", &text)]));
     } else if write_stdout(&received.data).is_err() {
         return EXIT_CODE_ERROR;
     }
@@ -369,7 +372,8 @@ pub struct WatchOptions {
 ///
 /// The command prints the current item and then each change, until the
 /// person stops it. A revoke and a lost Session end it with exit 1. The
-/// command does not connect again.
+/// command does not connect again. When the reader of the standard
+/// output goes away, the command ends quietly with exit 0.
 pub async fn run_watch(
     cat: &Catalog,
     data_dir: &Path,
@@ -389,6 +393,7 @@ pub async fn run_watch(
         cat,
         options,
         current: None,
+        closed: false,
     };
     let end = client::call_stream(
         data_dir,
@@ -398,6 +403,9 @@ pub async fn run_watch(
         None,
     )
     .await;
+    if feed.closed {
+        return 0;
+    }
     match end {
         Ok(StreamEnd::Final(_)) => 0,
         Ok(StreamEnd::Stopped) => EXIT_CODE_ERROR,
@@ -412,14 +420,29 @@ struct WatchFeed<'a> {
     /// The options of the command.
     options: WatchOptions,
     /// The item that arrives now.
-    current: Option<Received>,
+    current: Option<WatchItem>,
+    /// The reader of the standard output went away.
+    closed: bool,
+}
+
+/// One item of a watch while its types arrive.
+struct WatchItem {
+    /// The header update.
+    header: ClipboardUpdate,
+    /// The number of types that the header lists.
+    expected: usize,
+    /// The bytes of the type that arrives now.
+    data: Vec<u8>,
+    /// Each type that passed its check, with its bytes.
+    parts: Vec<(String, Vec<u8>)>,
 }
 
 impl WatchFeed<'_> {
     /// Take one update of the watch.
     ///
     /// A header that the Target sends alone gets the skip line. Every
-    /// other item prints at its end, after the hash check.
+    /// other item prints after the end of its last type. Each type must
+    /// pass the hash check first.
     fn take(&mut self, body: &[u8]) -> Result<(), ClientError> {
         let update = decode_body::<ClipboardUpdate>(body)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
@@ -429,6 +452,7 @@ impl WatchFeed<'_> {
                 let ClipboardUpdate::Item {
                     concealed,
                     transient,
+                    types,
                     ..
                 } = &item
                 else {
@@ -436,11 +460,13 @@ impl WatchFeed<'_> {
                 };
                 if (*concealed || *transient) && !self.options.include_concealed {
                     self.current = None;
-                    self.print_skipped(&item);
+                    self.print_skipped(&item)?;
                 } else {
-                    self.current = Some(Received {
-                        item: Some(item),
-                        ..Received::default()
+                    self.current = Some(WatchItem {
+                        expected: types.len(),
+                        header: item,
+                        data: Vec::new(),
+                        parts: Vec::new(),
                     });
                 }
             }
@@ -449,86 +475,141 @@ impl WatchFeed<'_> {
                 None => return Err(ClientError::Protocol("a chunk out of an item".to_string())),
             },
             ClipboardUpdate::End { kind, size, sha256 } => {
-                let Some(mut current) = self.current.take() else {
+                let Some(current) = self.current.as_mut() else {
                     return Err(ClientError::Protocol("an end out of an item".to_string()));
                 };
-                current.end = Some((kind, size, sha256));
-                current.verified()?;
-                self.print_item(current)?;
+                let data = std::mem::take(&mut current.data);
+                let length = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                if length != size || Sha256::digest(&data).as_slice() != sha256.as_slice() {
+                    return Err(hash_mismatch_error());
+                }
+                current.parts.push((kind, data));
+                if current.parts.len() >= current.expected
+                    && let Some(item) = self.current.take()
+                {
+                    self.print_item(item)?;
+                }
+            }
+            ClipboardUpdate::Skip { .. } => {
+                eprint_line(self.cat.get("msg-clipboard-watch-busy"));
             }
         }
         Ok(())
     }
 
-    /// Print the skip line of an item that the Target sent alone.
-    fn print_skipped(&self, item: &ClipboardUpdate) {
-        let (seq, origin) = header_words(item);
-        if self.options.json {
-            let mut value = item_json(Some(item), None);
-            value["skipped"] = true.into();
-            print_line(value);
-        } else {
-            eprint_line(self.cat.get2(
-                "msg-clipboard-watch-skipped",
-                "seq",
-                &seq,
-                "origin",
-                &origin,
-            ));
+    /// Write bytes to the standard output.
+    ///
+    /// A reader that went away ends the feed: the command then exits
+    /// quietly with 0.
+    fn out(&mut self, data: &[u8]) -> Result<(), ClientError> {
+        match write_stdout(data) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.closed = error.kind() == std::io::ErrorKind::BrokenPipe;
+                Err(ClientError::Io(error))
+            }
         }
     }
 
-    /// Print one item that passed the hash check.
+    /// Write one JSON line to the standard output.
+    fn out_json(&mut self, value: &serde_json::Value) -> Result<(), ClientError> {
+        self.out(format!("{value}\n").as_bytes())
+    }
+
+    /// Print the skip line of an item that the Target sent alone.
     ///
-    /// Text goes to stdout with a newline at its end. An image goes to
-    /// its file in the image folder, or nowhere.
-    fn print_item(&self, item: Received) -> Result<(), ClientError> {
-        let Some(header) = item.item.as_ref() else {
-            return Err(ClientError::Protocol(
-                "an item without a header".to_string(),
-            ));
+    /// The line goes to stderr. With `--json` the object of the item
+    /// follows on stdout with `skipped: true` and no content.
+    fn print_skipped(&mut self, item: &ClipboardUpdate) -> Result<(), ClientError> {
+        let (seq, origin) = header_words(item);
+        eprint_line(self.cat.get2(
+            "msg-clipboard-watch-skipped",
+            "seq",
+            &seq,
+            "origin",
+            &origin,
+        ));
+        if self.options.json {
+            let mut value = item_json(Some(item), &[]);
+            value["skipped"] = true.into();
+            self.out_json(&value)?;
+        }
+        Ok(())
+    }
+
+    /// Print one item whose types passed the hash check.
+    ///
+    /// The header line goes to stderr in both modes. Text goes to stdout
+    /// with a newline at its end. An image goes to its file in the image
+    /// folder, or nowhere. An item with text and an image does both.
+    fn print_item(&mut self, item: WatchItem) -> Result<(), ClientError> {
+        let WatchItem { header, parts, .. } = item;
+        let (seq, origin) = header_words(&header);
+        let part = |kind: &str| {
+            parts
+                .iter()
+                .find(|(name, _)| name == kind)
+                .map(|(_, data)| data.as_slice())
         };
-        let (seq, origin) = header_words(header);
-        let (kind, size) = item
-            .end
-            .as_ref()
-            .map(|(kind, size, _)| (kind.clone(), *size))
-            .unwrap_or_default();
+        let (text, image) = (part("text"), part("image"));
         let mut image_path = None;
-        if kind == "image" {
-            checked_image(&item.data)?;
+        if let Some(image) = image {
+            checked_image(image)?;
             if let Some(dir) = &self.options.image_dir {
                 std::fs::create_dir_all(dir).map_err(ClientError::Io)?;
                 let path = dir.join(format!("{seq}.png"));
-                std::fs::write(&path, &item.data).map_err(ClientError::Io)?;
+                std::fs::write(&path, image).map_err(ClientError::Io)?;
                 image_path = Some(path.to_string_lossy().into_owned());
             }
         }
+        let size = |data: &[u8]| data.len().to_string();
+        let line = match (text, image) {
+            (Some(text), Some(image)) => self.cat.get4(
+                "msg-clipboard-watch-mixed",
+                [
+                    ("seq", &seq),
+                    ("origin", &origin),
+                    ("text", &size(text)),
+                    ("image", &size(image)),
+                ],
+            ),
+            _ => {
+                let (kind, data) = parts
+                    .first()
+                    .map(|(kind, data)| (kind.as_str(), data.as_slice()))
+                    .unwrap_or_default();
+                self.cat.get4(
+                    "msg-clipboard-watch-item",
+                    [
+                        ("seq", &seq),
+                        ("origin", &origin),
+                        ("type", kind),
+                        ("size", &size(data)),
+                    ],
+                )
+            }
+        };
+        eprint_line(line);
         if self.options.json {
-            let content = if kind == "image" {
-                image_path.as_deref().map(|path| ("image", path))
-            } else {
-                let text = std::str::from_utf8(&item.data).map_err(|_| not_text_error())?;
-                Some(("text", text))
+            let text = match text {
+                Some(text) => Some(std::str::from_utf8(text).map_err(|_| not_text_error())?),
+                None => None,
             };
-            print_line(item_json(Some(header), content));
-            return Ok(());
+            let mut contents = Vec::new();
+            if let Some(text) = text {
+                contents.push(("text", text));
+            }
+            if let Some(path) = image_path.as_deref() {
+                contents.push(("image", path));
+            }
+            return self.out_json(&item_json(Some(&header), &contents));
         }
-        eprint_line(self.cat.get4(
-            "msg-clipboard-watch-item",
-            [
-                ("seq", &seq),
-                ("origin", &origin),
-                ("type", &kind),
-                ("size", &size.to_string()),
-            ],
-        ));
-        if kind == "text" {
-            let mut out = item.data;
+        if let Some(text) = text {
+            let mut out = text.to_vec();
             if !out.ends_with(b"\n") {
                 out.push(b'\n');
             }
-            write_stdout(&out).map_err(ClientError::Io)?;
+            self.out(&out)?;
         }
         Ok(())
     }
@@ -552,9 +633,10 @@ fn header_words(item: &ClipboardUpdate) -> (String, String) {
 
 /// The JSON object of one item: the header fields and the content.
 ///
-/// `content` names the field of the content and its value: the text,
-/// or the path of the image. An item with no content has no such field.
-fn item_json(item: Option<&ClipboardUpdate>, content: Option<(&str, &str)>) -> serde_json::Value {
+/// Each entry of `contents` names the field of one content and its
+/// value: the text, or the path of the image. An item with no content
+/// has no such field.
+fn item_json(item: Option<&ClipboardUpdate>, contents: &[(&str, &str)]) -> serde_json::Value {
     let mut fields = serde_json::Map::new();
     if let Some(ClipboardUpdate::Item {
         seq,
@@ -582,8 +664,8 @@ fn item_json(item: Option<&ClipboardUpdate>, content: Option<(&str, &str)>) -> s
         fields.insert("concealed".into(), (*concealed).into());
         fields.insert("transient".into(), (*transient).into());
     }
-    if let Some((name, value)) = content {
-        fields.insert(name.into(), value.into());
+    for (name, value) in contents {
+        fields.insert((*name).into(), (*value).into());
     }
     serde_json::Value::Object(fields)
 }

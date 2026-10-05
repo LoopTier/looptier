@@ -139,7 +139,9 @@ fn chunks_and_end(updates: Vec<ClipboardUpdate>) -> (Vec<Vec<u8>>, (String, u64,
         match update {
             ClipboardUpdate::Chunk { data } => chunks.push(data),
             ClipboardUpdate::End { kind, size, sha256 } => end = Some((kind, size, sha256)),
-            ClipboardUpdate::Item { .. } | ClipboardUpdate::Ready => {}
+            ClipboardUpdate::Item { .. }
+            | ClipboardUpdate::Ready
+            | ClipboardUpdate::Skip { .. } => {}
         }
     }
     (chunks, end.expect("an end update"))

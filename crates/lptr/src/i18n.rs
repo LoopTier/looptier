@@ -998,6 +998,8 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-clipboard-progress",
     "msg-clipboard-watch-item",
     "msg-clipboard-watch-skipped",
+    "msg-clipboard-watch-mixed",
+    "msg-clipboard-watch-busy",
     "error-clipboard-watch-image-folder",
 ];
 

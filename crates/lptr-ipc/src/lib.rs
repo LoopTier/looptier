@@ -590,11 +590,12 @@ pub const CMD_CLIPBOARD_SET: &str = "clipboard_set";
 /// Command name: watch the clipboard of a Point.
 ///
 /// The reply is a stream: `ready`, then for each item one `item`
-/// update, its `chunk` updates, and one `end` update. An item that the
-/// Target does not show sends its `item` update alone: a concealed or
-/// transient item without `include_concealed`. The watch runs until the
-/// client closes the connection. A final comes only when the Target or
-/// the Session ends the watch, and it carries the error.
+/// update and, for each of its types, the `chunk` updates and one `end`
+/// update. An item that the Target does not show sends its `item` update
+/// alone: a concealed or transient item without `include_concealed`. A
+/// change that the Target passed over sends one `skip` update. The watch
+/// runs until the client closes the connection. A final comes only when
+/// the Target or the Session ends the watch, and it carries the error.
 pub const CMD_CLIPBOARD_WATCH: &str = "clipboard_watch";
 
 /// Every request kind of the IPC surface.
@@ -1883,12 +1884,15 @@ pub struct ClipboardType {
     pub size: u64,
 }
 
-/// An update of the `clipboard_get` and `clipboard_set` reply streams.
+/// An update of the `clipboard_get`, `clipboard_set`, and
+/// `clipboard_watch` reply streams.
 ///
 /// The Service sends `ready` when the Target admitted the clipboard
 /// stream. A get then gets one `item` update, one `chunk` update per
-/// chunk of the Target, and one `end` update. No update carries
-/// localized text.
+/// chunk of the Target, and one `end` update. A watch item gets one run
+/// of `chunk` updates and one `end` for each of its types, the text
+/// first. A watch also gets `skip` for a change that the Target passed
+/// over. No update carries localized text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClipboardUpdate {
@@ -1931,6 +1935,12 @@ pub enum ClipboardUpdate {
         /// The SHA-256 hash of the data. The client checks it.
         #[serde(with = "serde_bytes")]
         sha256: Vec<u8>,
+    },
+    /// The Target passed over one change of a watch. The watch goes on.
+    #[serde(rename = "skip")]
+    Skip {
+        /// Why the Target passed over the change: `clipboard_busy`.
+        code: String,
     },
 }
 

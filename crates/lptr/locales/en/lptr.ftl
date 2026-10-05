@@ -380,4 +380,6 @@ error-clipboard-image-stdout-json = --json and --image - both write to the stand
 msg-clipboard-progress = { $bytes } bytes, { $rate } bytes/s, { $secs } s
 msg-clipboard-watch-item = seq { $seq } from { $origin }: { $type }, { $size } bytes
 msg-clipboard-watch-skipped = seq { $seq } from { $origin }: skipped a concealed or transient item; --include-concealed shows it
+msg-clipboard-watch-mixed = seq { $seq } from { $origin }: text, { $text } bytes, and image, { $image } bytes
+msg-clipboard-watch-busy = skipped a change: the clipboard of the point stayed busy
 error-clipboard-watch-image-folder = with --watch, --image takes a folder, not -

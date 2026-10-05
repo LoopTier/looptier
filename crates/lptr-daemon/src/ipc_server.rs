@@ -477,7 +477,9 @@ async fn session_reason(session: &crate::session_lifecycle::SessionRequest) -> S
 /// streams of the Session. The call therefore reads the Session again
 /// inside [`EXEC_END_REASON_BOUND`]. The deadline holds the whole
 /// lookup, so no step of it passes that bound.
-async fn session_end_msg(session: &crate::session_lifecycle::SessionRequest) -> ServerMsg {
+pub(crate) async fn session_end_msg(
+    session: &crate::session_lifecycle::SessionRequest,
+) -> ServerMsg {
     let deadline = tokio::time::Instant::now() + EXEC_END_REASON_BOUND;
     let lookup = async {
         loop {
@@ -851,7 +853,9 @@ async fn open_terminal_stream_after(
     network: Option<&str>,
     waits: TerminalWaits,
 ) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
-    open_capability_stream_after(daemon, crate::Capability::Terminal, point, network, waits).await
+    open_capability_stream_after(daemon, crate::Capability::Terminal, point, network, waits)
+        .await
+        .map(|(handle, peer, _session)| (handle, peer))
 }
 
 /// Open one capability stream to a Point and read the answer of its gate.
@@ -865,6 +869,29 @@ pub(crate) async fn open_capability_stream(
     network: Option<&str>,
     capability: crate::Capability,
 ) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
+    open_capability_stream_on_session(daemon, point, network, capability)
+        .await
+        .map(|(handle, peer, _session)| (handle, peer))
+}
+
+/// Open one capability stream to a Point, as [`open_capability_stream`]
+/// does, and name the Session of the stream.
+///
+/// A flow that outlives its stream reads the end reason of that Session
+/// with [`session_end_msg`]. It thus needs no new stream and no dial.
+pub(crate) async fn open_capability_stream_on_session(
+    daemon: &Arc<Daemon>,
+    point: &str,
+    network: Option<&str>,
+    capability: crate::Capability,
+) -> Result<
+    (
+        StreamHandle,
+        lptr_identity::DeviceId,
+        crate::session_lifecycle::SessionRequest,
+    ),
+    ServerMsg,
+> {
     let waits = TerminalWaits {
         first_gate: EXEC_DIAL_WAIT,
         settle: crate::TERMINAL_SETTLE_DEADLINE,
@@ -881,7 +908,14 @@ async fn open_capability_stream_after(
     point: &str,
     network: Option<&str>,
     waits: TerminalWaits,
-) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
+) -> Result<
+    (
+        StreamHandle,
+        lptr_identity::DeviceId,
+        crate::session_lifecycle::SessionRequest,
+    ),
+    ServerMsg,
+> {
     let peer = match router::resolve_controlled_point(daemon, point) {
         Ok(peer) => peer,
         Err(error) => return Err(ServerMsg::err(error)),
@@ -894,7 +928,7 @@ async fn open_capability_stream_after(
     // once on the active Session of the peer.
     let failed =
         match open_gated_stream(daemon, &peer, network.as_ref(), waits, capability, None).await {
-            Ok(handle) => return Ok((handle, peer)),
+            Ok((handle, session)) => return Ok((handle, peer, session)),
             Err(OpenEnd::Reply(reply)) => return Err(reply),
             Err(OpenEnd::Retry(failed, trigger)) => {
                 log_retry(&peer, failed, trigger);
@@ -911,7 +945,7 @@ async fn open_capability_stream_after(
     )
     .await
     {
-        Ok(handle) => Ok((handle, peer)),
+        Ok((handle, session)) => Ok((handle, peer, session)),
         Err(OpenEnd::Reply(reply)) => Err(reply),
         // The retry reports each failure, so this arm takes no input.
         Err(OpenEnd::Retry(..)) => Err(exec_session_lost()),
@@ -986,7 +1020,7 @@ async fn open_gated_stream(
     waits: TerminalWaits,
     capability: crate::Capability,
     retry_of: Option<lptr_secure::session::SessionId>,
-) -> Result<StreamHandle, OpenEnd> {
+) -> Result<(StreamHandle, crate::session_lifecycle::SessionRequest), OpenEnd> {
     let mut step = SettleStep::Gate;
     let settled = tokio::time::timeout(waits.settle, async {
         let first =
@@ -1088,7 +1122,7 @@ async fn open_gated_stream(
         }
         Err(_) => return Err(OpenEnd::Reply(exec_session_lost())),
     }
-    Ok(handle)
+    Ok((handle, session))
 }
 
 /// The bound of the wait for the winner of a tie-break.
