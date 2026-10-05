@@ -140,7 +140,7 @@ async fn mkdir_and_touch() {
 /// `--overwrite`, and refuses two Points before any stream. A path
 /// without a prefix takes the default Point and must match too.
 ///
-/// Falsification: let the same-Point check pass every pair. The fourth
+/// Falsification: let the same-Point check pass every two paths. The fourth
 /// command then moves `b` on the Target with exit 0, and the test goes
 /// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
