@@ -222,8 +222,8 @@ pub(crate) async fn handle_get_flow(
 /// updates, until the client closes the connection. The client checks
 /// the hash of each item.
 ///
-/// A revoke of the grant sends the end code of the revoke on the stream
-/// before the close: the client gets `no_grant`. A stream that closes
+/// At a revoke of the grant, the Target sends its end code on the stream
+/// before the close. The client then gets `no_grant`. A stream that closes
 /// with no end gets the end reason of its own Session. The flow opens no
 /// other stream, dials nothing, and never resumes the watch.
 pub(crate) async fn handle_watch_flow(
@@ -404,8 +404,8 @@ fn wrong_type_error(expected: ItemType) -> ServerMsg {
 /// Write one update of a relay to the client.
 ///
 /// A get writes within the stall bound of one reply. A watch writes with
-/// no bound, as the terminal flows do: a slow client holds the credit of
-/// the Target, and the provider keeps the newest item.
+/// no bound, as the terminal flows do. A slow client then holds the
+/// credit of the Target, and the provider keeps the newest item.
 async fn put(
     writer: &mut OwnedWriteHalf,
     feed: Feed,

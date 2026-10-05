@@ -589,9 +589,9 @@ pub const CMD_CLIPBOARD_GET: &str = "clipboard_get";
 pub const CMD_CLIPBOARD_SET: &str = "clipboard_set";
 /// Command name: watch the clipboard of a Point.
 ///
-/// The reply is a stream: `ready`, then for each item one `item`
-/// update and, for each of its types, the `chunk` updates and one `end`
-/// update. An item that the Target does not show sends its `item` update
+/// The reply is a stream. `ready` comes first, then one `item` update
+/// for each item. Each type of the item then gets its `chunk` updates
+/// and one `end` update. An item that the Target does not show sends its `item` update
 /// alone: a concealed or transient item without `include_concealed`. A
 /// change that the Target passed over sends one `skip` update. The watch
 /// runs until the client closes the connection. A final comes only when

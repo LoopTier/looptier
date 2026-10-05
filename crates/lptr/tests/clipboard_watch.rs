@@ -165,8 +165,8 @@ impl Watch {
     }
 }
 
-/// The Session IDs between the Target and one Controller: the one in
-/// the table of the Target, and the one in the table of the Controller.
+/// The Session IDs between the Target and one Controller. The first is
+/// in the table of the Target, the second in the table of the Controller.
 fn session_ids(fixture: &Fixture, controller: usize) -> (Option<u64>, Option<u64>) {
     let peer = fixture.controllers[controller].device_id();
     let target = fixture.target.device_id();
@@ -517,8 +517,8 @@ async fn ends() {
     );
 }
 
-/// A Target that sends the end code of a revoke for a live grant ends
-/// the watch with `no_grant` and exit 1. The Target owns its grant, so
+/// A Target can send the end code of a revoke for a live grant. The
+/// watch then ends with `no_grant` and exit 1. The Target owns its grant, so
 /// its word decides. The grant stays.
 ///
 /// Falsification: map the end code of the revoke to the internal error
@@ -780,7 +780,7 @@ fn watch_with_closed_output(
 }
 
 /// A watch whose reader closes the standard output ends quietly with
-/// exit 0 at the next item: in JSON mode and in human mode. Its error
+/// exit 0 at the next item. This holds in JSON mode and in human mode. Its error
 /// output holds no error line.
 ///
 /// Falsification: count a closed output as a failure in `out`

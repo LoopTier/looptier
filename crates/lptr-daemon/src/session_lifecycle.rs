@@ -1600,8 +1600,8 @@ impl Daemon {
         };
 
         // Each clipboard watch of the peer sends the end code of the
-        // revoke on its own stream and closes that stream. The Controller
-        // thus reads the revoke before the Session closes.
+        // revoke on its own stream. It then closes that stream. The
+        // Controller thus reads the revoke before the Session closes.
         let watch_bound = deadline.saturating_duration_since(tokio::time::Instant::now());
         self.clipboard
             .end_watches_of(&peer.full(), watch_bound)

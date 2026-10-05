@@ -634,7 +634,7 @@ fn header_words(item: &ClipboardUpdate) -> (String, String) {
 /// The JSON object of one item: the header fields and the content.
 ///
 /// Each entry of `contents` names the field of one content and its
-/// value: the text, or the path of the image. An item with no content
+/// value. The value is the text, or the path of the image. An item with no content
 /// has no such field.
 fn item_json(item: Option<&ClipboardUpdate>, contents: &[(&str, &str)]) -> serde_json::Value {
     let mut fields = serde_json::Map::new();
@@ -1005,8 +1005,8 @@ mod tests {
 
     /// The strict BMP rule needs the file length in the size field. A
     /// BMP whose size field is wrong is therefore no BMP. Its bytes then
-    /// meet the text check: bytes that are no UTF-8 give `not_text`, and
-    /// bytes below 0x80 go as text. The same bytes with the right size
+    /// meet the text check. Bytes that are no UTF-8 give `not_text`.
+    /// Bytes below 0x80 go as text. The same bytes with the right size
     /// field give `not_png`.
     ///
     /// Falsification: drop the size check in `is_bmp`. The wrong size
