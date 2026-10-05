@@ -837,8 +837,69 @@ async fn ctrl_c() {
     assert_eq!(fake.read_calls(), reads, "the Target reads no later change");
 }
 
+/// The variable that names the data folder of the Controller of the
+/// four-hour watch. Its Service runs with a Session over the test
+/// overlay.
+const WATCH_DATA_DIR_VAR: &str = "LPTR_TEST_WATCH_DATA_DIR";
+
+/// The variable that names the Target of the four-hour watch.
+const WATCH_POINT_VAR: &str = "LPTR_TEST_WATCH_POINT";
+
+/// The length of the long watch.
+const FOUR_HOURS: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// The time between two changes of the script on the Target.
+const SCRIPT_PERIOD: Duration = Duration::from_secs(10);
+
 /// A four-hour watch over the test overlay across key updates reports
 /// every change with a rising sequence. No gap and no reconnect occur.
-#[tokio::test]
+///
+/// The evidence run gives the Controller and the Target through
+/// [`WATCH_DATA_DIR_VAR`] and [`WATCH_POINT_VAR`]. A script on the
+/// Target changes the clipboard every 10 s. Each line must raise the
+/// sequence by one: a gap shows a lost change. The watch must run for
+/// the whole time: the CLI never connects again, so an end shows a
+/// lost Session. Without the variables the case fails.
+#[test]
 #[ignore = "the evidence run executes the four-hour watch over the test overlay"]
-async fn four_hours() {}
+fn four_hours() {
+    let data_dir = std::env::var_os(WATCH_DATA_DIR_VAR)
+        .unwrap_or_else(|| panic!("the evidence run sets {WATCH_DATA_DIR_VAR}"));
+    let point = std::env::var(WATCH_POINT_VAR)
+        .unwrap_or_else(|_| panic!("the evidence run sets {WATCH_POINT_VAR}"));
+    let mut command = Fixture::command(std::path::Path::new(&data_dir), "C");
+    command.args(["clipboard", "get", &point, "--watch", "--json"]);
+    let mut child = command.spawn().expect("the lptr binary must start");
+    let out = child.stdout.take().expect("a piped output");
+    let mut guard = Guard::new(child);
+    let (lines_tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    let mut last = None;
+    let mut count = 0u64;
+    while started.elapsed() < FOUR_HOURS {
+        let line = lines
+            .recv_timeout(SCRIPT_PERIOD * 3)
+            .unwrap_or_else(|_| panic!("no line for 30 s after {count} lines"));
+        let item: serde_json::Value = serde_json::from_str(&line).expect("one JSON object");
+        let seq = seq_of(&item);
+        if let Some(last) = last {
+            assert_eq!(seq, last + 1, "no gap after {count} lines");
+        }
+        last = Some(seq);
+        count += 1;
+        assert_eq!(guard.try_code(), None, "the watch runs on");
+    }
+    let expected = FOUR_HOURS.as_secs() / SCRIPT_PERIOD.as_secs();
+    assert!(
+        count + 10 >= expected,
+        "{count} lines, about {expected} expected"
+    );
+}

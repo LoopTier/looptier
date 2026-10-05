@@ -840,7 +840,13 @@ mod tests {
     /// It answers every round trip. A selection of the client gets its
     /// echo, then at once a selection of another program. The display
     /// ends when the client closes the connection.
-    fn fake_display(mut stream: UnixStream) {
+    fn fake_display(stream: UnixStream) {
+        serve_display(stream, &std::sync::atomic::AtomicU32::new(0));
+    }
+
+    /// The display of [`fake_display`]. It also names the data device of
+    /// its client in `device_out`.
+    fn serve_display(mut stream: UnixStream, device_out: &std::sync::atomic::AtomicU32) {
         use std::io::Write;
         const SEAT: u32 = 1;
         const MANAGER: u32 = 2;
@@ -886,7 +892,10 @@ mod tests {
                         manager = arg(args.len() / 4 - 1);
                     }
                 }
-                (object, 1) if object == manager => device = arg(0),
+                (object, 1) if object == manager => {
+                    device = arg(0);
+                    device_out.store(device, std::sync::atomic::Ordering::SeqCst);
+                }
                 (object, 0) if object == device && arg(0) != 0 => {
                     for kind in ["echo", "foreign"] {
                         let offer = next_offer;
@@ -904,6 +913,70 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// A selection of another program reaches an event pass as one
+    /// change within 250 ms. The passes come every
+    /// [`crate::platform::PUMP_TICK`], as the actor gives them while a
+    /// watch listens. Later passes count no more change.
+    ///
+    /// Falsification: count no change in `State::select`. The count
+    /// assertion goes RED.
+    #[test]
+    fn a_selection_of_another_program_raises_one_change() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("display");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("a socket");
+        let device = std::sync::Arc::new(AtomicU32::new(0));
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let display = {
+            let device = std::sync::Arc::clone(&device);
+            std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    let second = stream.try_clone().expect("a second handle");
+                    let _ = handle_tx.send(second);
+                    serve_display(stream, &device);
+                }
+            })
+        };
+        let display_name = WaylandDisplay {
+            display: path.to_string_lossy().into_owned(),
+            runtime_dir: None,
+        };
+        let mut client = Client::connect(&display_name)
+            .expect("the connect")
+            .expect("a client");
+        assert_eq!(client.pump().expect("a pass"), 0, "no change at the start");
+        let mut events = handle_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the display handle");
+        let device = device.load(Ordering::SeqCst);
+        assert_ne!(device, 0, "the client holds a data device");
+        // Another program copies: a new offer with its type, then the
+        // selection event of the seat. The display made no offer yet, so
+        // the offer takes the first ID of the display range.
+        let offer: u32 = 0xff00_0000;
+        let mut out = message(device, 0, &offer.to_ne_bytes());
+        out.extend(message(offer, 0, &string_arg(TEXT_MIME)));
+        out.extend(message(device, 1, &offer.to_ne_bytes()));
+        let start = Instant::now();
+        events.write_all(&out).expect("the selection event");
+        let mut changes = 0;
+        while changes == 0 && start.elapsed() < Duration::from_millis(250) {
+            std::thread::sleep(crate::platform::PUMP_TICK);
+            changes += client.pump().expect("a pass");
+        }
+        let took = start.elapsed();
+        assert_eq!(changes, 1, "one change after {took:?}");
+        assert!(took <= Duration::from_millis(250), "{took:?}");
+        for _ in 0..3 {
+            assert_eq!(client.pump().expect("a pass"), 0, "the change counts once");
+        }
+        drop(client);
+        drop(events);
+        display.join().expect("the display ends");
     }
 
     /// A selection of another program inside the round trip of a write
