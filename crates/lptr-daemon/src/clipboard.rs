@@ -206,12 +206,168 @@ pub(crate) async fn handle_get_flow(
     if handle.send(request).await.is_err() {
         return timed_write_msg(writer, &exec_session_lost()).await;
     }
-    let reply = relay_get(&mut handle, writer, want).await?;
+    let reply = match relay(&mut handle, writer, Feed::Get(want), None).await? {
+        Relayed::Final(reply) => reply,
+        Relayed::Closed | Relayed::ClientGone => exec_session_lost(),
+    };
     handle.close().await;
     timed_write_msg(writer, &reply).await
 }
 
-/// The step of the answer of a `clip_get`.
+/// The longest wait for the check of a closed watch.
+///
+/// The check opens one new clipboard stream. A refusal within this time
+/// names the end of the watch.
+const WATCH_END_CHECK: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Handle the `clipboard_watch` command with its streaming reply.
+///
+/// The flow opens one clipboard stream, sends the `ready` update to the
+/// client, and sends `clip_watch`. It relays each item of the Target as
+/// updates, until the client closes the connection. The client checks
+/// the hash of each item.
+///
+/// A revoke of the grant closes the stream with no message. When the
+/// stream closes, the flow therefore checks the gate once, and a
+/// `no_grant` refusal names the end. Else the Session was lost. The flow
+/// never resumes the watch.
+pub(crate) async fn handle_watch_flow(
+    daemon: &Arc<Daemon>,
+    params: &[u8],
+    reader: OwnedReadHalf,
+    writer: &mut OwnedWriteHalf,
+) -> Result<(), CodecError> {
+    let Ok(params) = decode_body::<ClipboardWatchParams>(params) else {
+        return timed_write_msg(writer, &invalid_params()).await;
+    };
+    let include_concealed = params.include_concealed;
+    let Ok(request) = clip_msg::encode(&ClipMsg::ClipWatch { include_concealed }) else {
+        return timed_write_msg(writer, &invalid_params()).await;
+    };
+    let opened = open_capability_stream(
+        daemon,
+        &params.point,
+        params.network.as_deref(),
+        Capability::Clipboard,
+    )
+    .await;
+    let mut handle = match opened {
+        Ok((handle, _peer)) => handle,
+        Err(reply) => return timed_write_msg(writer, &reply).await,
+    };
+    send_ready(writer).await?;
+    if handle.send(request).await.is_err() {
+        return timed_write_msg(writer, &exec_session_lost()).await;
+    }
+    let mut gone = tokio::spawn(client_gone(reader));
+    let relayed = relay(
+        &mut handle,
+        writer,
+        Feed::Watch { include_concealed },
+        Some(&mut gone),
+    )
+    .await;
+    gone.abort();
+    handle.close().await;
+    match relayed? {
+        Relayed::Final(reply) => timed_write_msg(writer, &reply).await,
+        Relayed::Closed => {
+            let reply = watch_end(daemon, &params).await;
+            timed_write_msg(writer, &reply).await
+        }
+        Relayed::ClientGone => Ok(()),
+    }
+}
+
+/// Wait until the client of a watch is gone.
+///
+/// The client sends nothing during a watch. Any message, and the end of
+/// the connection, end the watch.
+async fn client_gone(mut reader: OwnedReadHalf) {
+    let _ = read_msg::<ClientMsg>(&mut reader).await;
+}
+
+/// The final of a watch whose stream closed.
+///
+/// The flow opens one new clipboard stream and closes it at once. A
+/// `no_grant` refusal, or a refusal of this Point at the handshake,
+/// names the revoke. Every other outcome reports the lost Session.
+async fn watch_end(daemon: &Arc<Daemon>, params: &ClipboardWatchParams) -> ServerMsg {
+    let check = open_capability_stream(
+        daemon,
+        &params.point,
+        params.network.as_deref(),
+        Capability::Clipboard,
+    );
+    match tokio::time::timeout(WATCH_END_CHECK, check).await {
+        Ok(Err(reply)) if final_code(&reply) == Some(ERR_NO_GRANT) => reply,
+        // The revoke drops a record that holds no link. The Target then
+        // refuses the Point at the handshake: its grant is gone too.
+        Ok(Err(reply)) if final_code(&reply) == Some(ERR_PEER_REJECTED) => {
+            ServerMsg::err(IpcError::simple(ERR_NO_GRANT, "error-no-grant"))
+        }
+        Ok(Ok((handle, _peer))) => {
+            handle.close().await;
+            exec_session_lost()
+        }
+        Ok(Err(_)) | Err(_) => exec_session_lost(),
+    }
+}
+
+/// The error code of a final.
+fn final_code(reply: &ServerMsg) -> Option<&str> {
+    match reply {
+        ServerMsg::Final {
+            error: Some(error), ..
+        } => Some(error.code.as_str()),
+        _ => None,
+    }
+}
+
+/// What the relay reads from the Target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Feed {
+    /// One item of the wanted type.
+    Get(Want),
+    /// One item per change, until the client or the Target ends it.
+    Watch {
+        /// The data of a concealed or transient item follows too.
+        include_concealed: bool,
+    },
+}
+
+impl Feed {
+    /// The wanted type of each item: a watch takes text first.
+    fn want(self) -> Want {
+        match self {
+            Feed::Get(want) => want,
+            Feed::Watch { .. } => Want::Any,
+        }
+    }
+
+    /// Return true when the item of this header sends its header alone.
+    fn hidden(self, concealed: bool, transient: bool) -> bool {
+        matches!(
+            self,
+            Feed::Watch {
+                include_concealed: false
+            }
+        ) && (concealed || transient)
+    }
+}
+
+/// How a relay ended.
+#[derive(Debug)]
+enum Relayed {
+    /// The flow ends with this final.
+    Final(ServerMsg),
+    /// The stream closed between two items of a watch, or in an item.
+    Closed,
+    /// The client of a watch is gone.
+    ClientGone,
+}
+
+/// The step of the answer of a `clip_get` or a `clip_watch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GetStep {
     /// The header or an error comes next.
@@ -219,6 +375,23 @@ enum GetStep {
     /// A chunk or the end comes next: the types of the header and the
     /// bytes so far.
     Data(Vec<TypeSize>, u64),
+}
+
+/// Take the next body of the Target before the header of an item.
+///
+/// A get waits within the bound of one message. A watch waits until the
+/// next change, the close of the stream, or the end of the client.
+async fn next_header_body(
+    handle: &mut StreamHandle,
+    gone: Option<&mut tokio::task::JoinHandle<()>>,
+) -> Result<Option<Vec<u8>>, Relayed> {
+    let Some(gone) = gone else {
+        return Ok(next_target_body(handle).await);
+    };
+    tokio::select! {
+        body = next_body(handle) => Ok(body),
+        _ = gone => Err(Relayed::ClientGone),
+    }
 }
 
 /// The type that the Target must send for a request.
@@ -256,29 +429,44 @@ fn wrong_type_error(want: Want, types: &[TypeSize]) -> ServerMsg {
     ServerMsg::err(target_error(code))
 }
 
-/// Relay the answer of a `clip_get` to the client.
+/// Relay the items of the Target to the client.
 ///
-/// The answer is the final of the client. The credit of each body goes
-/// back after the client took its update, so a slow client slows the
-/// Target. An end that contradicts the request or the header breaks the
-/// protocol. The final then carries the typed error of the wanted type.
-async fn relay_get(
+/// The credit of each body goes back after the client took its update,
+/// so a slow client slows the Target. An end that contradicts the
+/// request or the header breaks the protocol. The final then carries
+/// the typed error of the wanted type.
+///
+/// A get ends after its one item. A watch goes on with the next header.
+/// `gone` ends the wait of a watch for its next item.
+async fn relay(
     handle: &mut StreamHandle,
     writer: &mut OwnedWriteHalf,
-    want: Want,
-) -> Result<ServerMsg, CodecError> {
+    feed: Feed,
+    mut gone: Option<&mut tokio::task::JoinHandle<()>>,
+) -> Result<Relayed, CodecError> {
+    let want = feed.want();
     let mut step = GetStep::Header;
     loop {
-        let Some(body) = next_target_body(handle).await else {
-            return Ok(exec_session_lost());
+        let body = match step {
+            GetStep::Header => match next_header_body(handle, gone.as_deref_mut()).await {
+                Ok(body) => body,
+                Err(ended) => return Ok(ended),
+            },
+            GetStep::Data(..) => next_target_body(handle).await,
+        };
+        let Some(body) = body else {
+            return Ok(match feed {
+                Feed::Get(_) => Relayed::Final(exec_session_lost()),
+                Feed::Watch { .. } => Relayed::Closed,
+            });
         };
         let Ok(message) = clip_msg::decode(&body) else {
             handle.report_violation().await;
-            return Ok(exec_session_lost());
+            return Ok(Relayed::Final(exec_session_lost()));
         };
         let next = match (step, message) {
             (GetStep::Header, ClipMsg::Error { code }) => {
-                return Ok(ServerMsg::err(target_error(&code)));
+                return Ok(Relayed::Final(ServerMsg::err(target_error(&code))));
             }
             (
                 GetStep::Header,
@@ -298,13 +486,17 @@ async fn relay_get(
                     transient,
                 };
                 timed_write_msg(writer, &update(&item)?).await?;
-                GetStep::Data(types, 0)
+                if feed.hidden(concealed, transient) {
+                    GetStep::Header
+                } else {
+                    GetStep::Data(types, 0)
+                }
             }
             (GetStep::Data(types, received), ClipMsg::Chunk { data }) => {
                 let received = received.saturating_add(len_u64(data.len()));
                 if types.iter().all(|entry| received > entry.size) {
                     handle.report_violation().await;
-                    return Ok(wrong_type_error(want, &types));
+                    return Ok(Relayed::Final(wrong_type_error(want, &types)));
                 }
                 timed_write_msg(writer, &update(&ClipboardUpdate::Chunk { data })?).await?;
                 GetStep::Data(types, received)
@@ -319,7 +511,7 @@ async fn relay_get(
             ) => {
                 if !end_fits(want, &types, kind, size, received) {
                     handle.report_violation().await;
-                    return Ok(wrong_type_error(want, &types));
+                    return Ok(Relayed::Final(wrong_type_error(want, &types)));
                 }
                 let end = ClipboardUpdate::End {
                     kind: kind.as_word().to_string(),
@@ -327,11 +519,14 @@ async fn relay_get(
                     sha256,
                 };
                 timed_write_msg(writer, &update(&end)?).await?;
-                return Ok(ServerMsg::ok_empty());
+                if let Feed::Get(_) = feed {
+                    return Ok(Relayed::Final(ServerMsg::ok_empty()));
+                }
+                GetStep::Header
             }
             _ => {
                 handle.report_violation().await;
-                return Ok(exec_session_lost());
+                return Ok(Relayed::Final(exec_session_lost()));
             }
         };
         let _ = handle

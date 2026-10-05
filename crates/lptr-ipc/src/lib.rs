@@ -587,6 +587,15 @@ pub const CMD_CLIPBOARD_GET: &str = "clipboard_get";
 /// The client sends `chunk` inputs and one `end` input after the
 /// request. The final carries the change sequence of the Target.
 pub const CMD_CLIPBOARD_SET: &str = "clipboard_set";
+/// Command name: watch the clipboard of a Point.
+///
+/// The reply is a stream: `ready`, then for each item one `item`
+/// update, its `chunk` updates, and one `end` update. An item that the
+/// Target does not show sends its `item` update alone: a concealed or
+/// transient item without `include_concealed`. The watch runs until the
+/// client closes the connection. A final comes only when the Target or
+/// the Session ends the watch, and it carries the error.
+pub const CMD_CLIPBOARD_WATCH: &str = "clipboard_watch";
 
 /// Every request kind of the IPC surface.
 ///
@@ -630,6 +639,7 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_PROCESS_STOP,
     CMD_CLIPBOARD_GET,
     CMD_CLIPBOARD_SET,
+    CMD_CLIPBOARD_WATCH,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1833,6 +1843,21 @@ pub struct ClipboardSetParams {
     pub kind: String,
     /// The size of the item, in bytes.
     pub size: u64,
+}
+
+/// Parameters for the `clipboard_watch` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardWatchParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Send the data of a concealed or transient item too.
+    #[serde(default)]
+    pub include_concealed: bool,
 }
 
 /// Who wrote a clipboard item.
