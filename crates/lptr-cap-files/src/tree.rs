@@ -558,9 +558,9 @@ impl TreeWriter {
         {
             *byte ^= 0xff;
         }
-        let root = self.root.clone();
+        let root = &self.root;
         let Some(file) = self.current.as_mut() else {
-            return Err(FileError::new(ERR_IO_ERROR, &root));
+            return Err(FileError::new(ERR_IO_ERROR, root));
         };
         file.part.file.write_all(&data).map_err(|error| {
             FileError::from_io(&error, &root.join(OsStr::from_bytes(&file.rel)))
@@ -609,5 +609,75 @@ impl TreeWriter {
             done.folder.finish(done.mode, done.mtime);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    /// A fixed modification time of the source folders, in seconds.
+    const MTIME: i64 = 1_767_323_045;
+
+    /// The permission bits of one path.
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path).expect("stat").mode() & 0o7777
+    }
+
+    /// Send one file with its bytes and its hash.
+    fn send_file(writer: &mut TreeWriter, rel: &[u8], bytes: &[u8], time: &str) {
+        let answer = writer
+            .entry(rel, EntryKind::File, 0o644, time, None)
+            .expect("the file entry");
+        assert_eq!(answer, None, "a file answers at its end");
+        writer.chunk(bytes.to_vec()).expect("the chunk");
+        let sha = Sha256::digest(bytes);
+        let end = writer.file_end(rel, &sha).expect("the file end");
+        assert_eq!(end.map(|result| result.status), Some(STATUS_WRITTEN));
+    }
+
+    /// An existing folder keeps its mode while the walk is inside it.
+    /// The folder takes the source mode and time when the walk leaves
+    /// it, and at the end of a complete walk.
+    ///
+    /// Falsification: drop the time of `Folder::finish`. The folder then
+    /// keeps the time of its last change, and the test goes RED.
+    #[test]
+    fn an_existing_folder_takes_the_source_mode_when_left() {
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let time = crate::fs::format_time(MTIME, 0);
+        for complete in [false, true] {
+            let root = dir.path().join(format!("dest-{complete}"));
+            let open = root.join("pub");
+            std::fs::create_dir_all(&open).expect("mkdir");
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+            let mut writer = TreeWriter::new(root.clone(), false);
+            writer
+                .entry(b"", EntryKind::Folder, 0o755, &time, None)
+                .expect("the root entry");
+            let entry = writer
+                .entry(b"pub", EntryKind::Folder, 0o700, &time, None)
+                .expect("the folder entry");
+            assert_eq!(entry.map(|result| result.status), Some(STATUS_WRITTEN));
+            send_file(&mut writer, b"pub/a.txt", b"secret", &time);
+            assert_eq!(
+                mode_of(&open),
+                0o777,
+                "inside the walk the folder keeps its mode"
+            );
+            if complete {
+                writer.finish().expect("the end of the tree");
+            } else {
+                // The next folder of the root: the walk leaves `pub`.
+                writer
+                    .entry(b"later", EntryKind::Folder, 0o755, &time, None)
+                    .expect("the next folder");
+            }
+            assert_eq!(mode_of(&open), 0o700, "a left folder takes the source mode");
+            let modified = std::fs::metadata(&open).expect("stat").mtime();
+            assert_eq!(modified, MTIME, "a left folder takes the source time");
+            assert_eq!(mode_of(&open.join("a.txt")), 0o644);
+        }
     }
 }

@@ -438,10 +438,12 @@ async fn conflicts_skipped() {
 
 /// A FIFO and a socket in a tree are skipped and listed, for a get and
 /// for a put. The rest arrives, and the exit code is 0 with the skip
-/// lines.
+/// lines. A second get meets a conflict beside the same two entries: it
+/// exits 1, lists all three, and leaves the existing file unchanged.
 ///
 /// Falsification: send a special file as a file in `walk_tree`. The read
-/// then blocks or fails, and the test goes RED.
+/// then blocks or fails, and the test goes RED. Let a conflict leave the
+/// partial state unset: the second get exits 0, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn special_files_skipped() {
     let tree = Tree::start().await;
@@ -492,6 +494,27 @@ async fn special_files_skipped() {
     let remote = tree.home().join("up/mixed");
     assert_eq!(std::fs::read(remote.join("a.txt")).expect("read"), b"a");
     assert!(!remote.join("pipe").exists() && !remote.join("sock").exists());
+
+    // The conflict half: the local copy holds `a.txt` already.
+    std::fs::write(local.join("a.txt"), b"local").expect("write");
+    let output = tree.file(&["get", &tree.remote("mixed"), "-r"]).await;
+    assert_eq!(output.code, 1, "a conflict gives exit 1: {}", output.stderr);
+    for line in [
+        "skipped pipe: special_file",
+        "skipped sock: special_file",
+        "skipped a.txt: exists",
+    ] {
+        assert!(
+            output.stderr.contains(line),
+            "{line} is listed: {}",
+            output.stderr
+        );
+    }
+    assert_eq!(
+        std::fs::read(local.join("a.txt")).expect("read"),
+        b"local",
+        "the existing file is unchanged"
+    );
 }
 
 /// Entries with unsafe names are rejected and listed with
@@ -916,11 +939,141 @@ async fn empty_tree_and_root_mode() {
     assert_eq!(mode_of(&remote), 0o510, "the root keeps its mode");
 }
 
+/// The temporary files of a tree write in one folder.
+fn temporary_files(folder: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.to_string_lossy().ends_with(".lptr-part"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A put client that stops its input in the middle of a file ends at
+/// the end bound of the Service. The test lowers the bound to 2 s. The
+/// Service closes the connection, and the Target deletes its temporary
+/// file.
+///
+/// Falsification: let the relay wait for the client without a bound.
+/// The connection then stays open past 30 s, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_put_client_ends_at_the_bound() {
+    let tree = Tree::start().await;
+    let bound = Duration::from_secs(2);
+    tree.fixture.controllers[0]
+        .daemon()
+        .set_files_write_end_bound_for_test(bound);
+    std::fs::create_dir(tree.home().join("in")).expect("mkdir");
+    let params = lptr_ipc::encode_body(&lptr_ipc::FilePutParams {
+        point: tree.fixture.target_prefix(),
+        path: "in/dest".to_string(),
+        name: "dest".to_string(),
+        overwrite: false,
+        size: None,
+        mode: 0o755,
+        mtime: String::new(),
+        network: None,
+        recursive: true,
+    })
+    .expect("the params encode");
+    let (mut reader, mut writer) = lptr::client::open_connection(tree.fixture.controllers[0].dir())
+        .await
+        .expect("the IPC socket must open");
+    lptr::client::send_request(&mut writer, lptr_ipc::CMD_FILE_PUT, &params)
+        .await
+        .expect("the request goes out");
+    let time = "2026-01-02T03:04:05Z".to_string();
+    // The root, one file of ten bytes, and three of its bytes. The
+    // client then sends nothing more and keeps its connection.
+    let inputs = [
+        lptr_ipc::FilePutInput::Entry {
+            rel: Vec::new(),
+            kind: "folder".to_string(),
+            size: 0,
+            mode: 0o755,
+            mtime: time.clone(),
+            target: None,
+        },
+        lptr_ipc::FilePutInput::Entry {
+            rel: b"big.bin".to_vec(),
+            kind: "file".to_string(),
+            size: 10,
+            mode: 0o644,
+            mtime: time,
+            target: None,
+        },
+        lptr_ipc::FilePutInput::Chunk {
+            data: b"abc".to_vec(),
+        },
+    ];
+    for input in inputs {
+        let body = lptr_ipc::encode_body(&input).expect("the input encodes");
+        lptr::client::send_input(&mut writer, body)
+            .await
+            .expect("the input goes out");
+    }
+    let started = std::time::Instant::now();
+    let dest = tree.home().join("in/dest");
+    let mut seen = false;
+    while started.elapsed() < Duration::from_millis(1500) {
+        if !temporary_files(&dest).is_empty() {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(seen, "the Target holds a temporary file before the bound");
+
+    // Every message up to the end: the ready update, then the close.
+    let mut messages = Vec::new();
+    let end = loop {
+        let read = tokio::time::timeout(
+            Duration::from_secs(30),
+            lptr_ipc::read_msg::<lptr_ipc::ServerMsg>(&mut reader),
+        )
+        .await
+        .expect("the Service must end the write inside 30 s");
+        match read {
+            Ok(message) => messages.push(message),
+            Err(error) => break error,
+        }
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= bound - Duration::from_millis(500),
+        "the write ends at the bound, not before: {elapsed:?}"
+    );
+    assert!(
+        matches!(messages.as_slice(), [lptr_ipc::ServerMsg::Update { .. }]),
+        "only the ready update comes before the close: {messages:?} {end}"
+    );
+    let gone = std::time::Instant::now();
+    while !temporary_files(&dest).is_empty() && gone.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        temporary_files(&dest),
+        Vec::<PathBuf>::new(),
+        "no temporary file stays"
+    );
+    assert!(
+        !dest.join("big.bin").exists(),
+        "the file takes no final name"
+    );
+    drop(writer);
+}
+
 /// More skipped entries than one frame body holds are each listed, by a
-/// get and by a put. The JSON end line counts all of them.
+/// get and by a put. The JSON end line counts all of them and the one
+/// written file. The final counts of the Target match the records.
 ///
 /// Falsification: keep only the skipped entries that fit one body. The
-/// later entries then go missing, and the test goes RED.
+/// later entries then go missing, and the test goes RED. Change a final
+/// count of the Target: the counts differ from the records, the
+/// command fails, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_skipped_entries() {
     let tree = Tree::start().await;
@@ -952,17 +1105,21 @@ async fn many_skipped_entries() {
         let end = lines
             .iter()
             .find(|line| line["type"] == "end")
-            .expect("an end line")["skipped"]
-            .as_u64()
-            .expect("a count");
-        (listed, end, output.stderr.matches(": special_file").count())
+            .expect("an end line");
+        let count_of = |key: &str| end[key].as_u64().expect("a count");
+        (
+            listed,
+            count_of("skipped"),
+            output.stderr.matches(": special_file").count(),
+            count_of("files"),
+        )
     };
     make(&tree.home().join("pipes"));
     let output = tree
         .file(&["get", &tree.remote("pipes"), "-r", "--json"])
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
-    assert_eq!(skipped_of(&output), (count, count as u64, count));
+    assert_eq!(skipped_of(&output), (count, count as u64, count, 1));
     std::fs::remove_dir_all(tree.local().join("pipes")).expect("remove");
 
     make(&tree.local().join("pipes"));
@@ -970,7 +1127,7 @@ async fn many_skipped_entries() {
         .file(&["put", "pipes", &tree.remote("up"), "-r", "--json"])
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
-    assert_eq!(skipped_of(&output), (count, count as u64, count));
+    assert_eq!(skipped_of(&output), (count, count as u64, count, 1));
 }
 
 /// A changed chunk of a tree ends the whole transfer with

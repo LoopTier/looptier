@@ -89,8 +89,7 @@ pub trait FilesStream: Send + 'static {
 /// The messages are the root entry, the entries, the chunks, and the
 /// file ends. Each skipped entry gives one `skipped` message. One
 /// `tree_end` with the counts comes last. A put of a tree sends the
-/// same order. A closed
-/// queue stops the walk.
+/// same order. A closed queue stops the walk.
 ///
 /// With the `test-hooks` feature the walk reads the variable
 /// `LPTR_TEST_WALK_READ_ERROR`. The read of the file with that relative

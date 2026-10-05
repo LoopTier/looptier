@@ -882,10 +882,11 @@ fn send_hostile_entries(items: &tokio::sync::mpsc::Sender<FilesMsg>) -> bool {
 
 /// The names of one folder, sorted.
 fn sorted_names(folder: &Path) -> io::Result<std::vec::IntoIter<std::ffi::OsString>> {
-    let mut names: Vec<std::ffi::OsString> = fs::read_dir(folder)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name())
-        .collect();
+    // A failed read of one entry fails the whole folder. The caller then
+    // sends one skipped record for the folder, so no entry vanishes.
+    let mut names = fs::read_dir(folder)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<std::ffi::OsString>>>()?;
     names.sort();
     Ok(names.into_iter())
 }
@@ -896,7 +897,8 @@ fn sorted_names(folder: &Path) -> io::Result<std::vec::IntoIter<std::ffi::OsStri
 /// then goes depth first: the content of a folder follows its entry.
 /// A link sends its target text and is never followed. The walk skips
 /// a FIFO, a device node, a socket, and a path that does not open. Each
-/// skipped path gives one message when the walk meets it. A failed read inside a file ends
+/// skipped path gives one message when the walk meets it. A folder whose
+/// listing fails is one skipped path. A failed read inside a file ends
 /// the whole walk with its error. A closed queue stops the walk: the
 /// stream is gone.
 ///
@@ -980,8 +982,14 @@ pub(crate) fn walk_tree(
             return Ok(());
         }
     }
-    if hooks.unsafe_names && !send_hostile_entries(items) {
-        return Ok(());
+    if hooks.unsafe_names {
+        if !send_hostile_entries(items) {
+            return Ok(());
+        }
+        // The hostile sender counts what it sent, as an honest one does:
+        // six files and one skipped entry.
+        files += UNSAFE_TREE_NAMES.len() as u64 + 1;
+        skipped += 1;
     }
     // A closed queue needs no answer: the stream is gone.
     let _ = items.blocking_send(FilesMsg::TreeEnd { files, skipped });

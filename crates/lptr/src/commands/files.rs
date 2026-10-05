@@ -1316,6 +1316,9 @@ async fn run_get_tree(
     // leaves no local folder.
     let mut tree = TreeWriter::new(root, args.overwrite);
     let mut out = TreeOutput::new(cat, args.json);
+    // The file entries and the skipped records of the Target, as they
+    // arrived. The final counts of the Target must match them.
+    let (mut sent_files, mut sent_skipped) = (0u64, 0u64);
     let mut progress: Option<Progress<'_, std::io::Stderr>> = None;
     let (interrupt, stop_rx) = on_interrupt();
     let end = client::call_stream(
@@ -1332,6 +1335,9 @@ async fn run_get_tree(
                 target,
             } => {
                 let kind = entry_kind(&kind);
+                if kind == EntryKind::File {
+                    sent_files += 1;
+                }
                 let result = tree
                     .entry(&rel, kind, mode, &mtime, target.as_deref())
                     .map_err(|error| file_error(&error))?;
@@ -1368,6 +1374,7 @@ async fn run_get_tree(
                 Ok(())
             }
             FileReadUpdate::Skipped { rel, reason } => {
+                sent_skipped += 1;
                 out.line(&rel, EntryKind::Other, STATUS_SKIPPED, Some(&reason));
                 Ok(())
             }
@@ -1389,10 +1396,19 @@ async fn run_get_tree(
             "the tree read has no final".to_string(),
         ));
     };
-    let _result: FileTreeResult =
+    let result: FileTreeResult =
         lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
     tree.finish().map_err(|error| file_error(&error))?;
+    if (result.files, result.skipped) != (sent_files, sent_skipped) {
+        return Err(tree_counts_differ());
+    }
     Ok(out.end(out.files))
+}
+
+/// The error of final counts that differ from the entries of the
+/// Target. Such a Target lost or added a record on the way.
+fn tree_counts_differ() -> ClientError {
+    ClientError::Protocol("the tree counts differ from the received entries".to_string())
 }
 
 /// Map one message of the local walk to the input of a tree put.
@@ -1555,6 +1571,9 @@ async fn run_put_tree(
         Ok::<_, ClientError>(writer)
     });
     let mut out = TreeOutput::new(cat, args.json);
+    // The entries that the Target did not write, as they arrived. The
+    // final counts of the Target must match them.
+    let mut refused = 0u64;
     let (mut walked, mut skips_open) = (false, true);
     let ended = loop {
         let message = tokio::select! {
@@ -1599,6 +1618,9 @@ async fn run_put_tree(
                     reason,
                 } = update
                 {
+                    if status != STATUS_WRITTEN {
+                        refused += 1;
+                    }
                     // The Target names no kind. A written entry counts
                     // as a file only in the final of the Target.
                     out.line(&rel, EntryKind::Other, &status, reason.as_deref());
@@ -1622,6 +1644,9 @@ async fn run_put_tree(
     };
     let result: FileTreeWritten =
         lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    if result.skipped.saturating_add(result.rejected) != refused {
+        return Err(tree_counts_differ());
+    }
     // The walk sent its end before the final, so its skipped entries
     // are in the queue now.
     if !walked {
