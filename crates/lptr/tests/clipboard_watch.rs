@@ -736,11 +736,14 @@ async fn busy_read() {
 
     // The first read and two retries stay busy; the third retry passes.
     fake.busy_times(3 * CALLS_PER_READ);
-    let changed = Instant::now();
+    let calls = read_times(&fake, 3 * CALLS_PER_READ + 1);
     fake.put(text_item("late"));
     assert_eq!(watch.line(bound).as_deref(), Some("late"));
-    // Three pauses come before the passing read.
-    let paused = changed.elapsed();
+    // Three watch pauses lie between the last call of the first read and
+    // the passing call. A late look at that first call only shortens the
+    // time.
+    let calls = calls.join().expect("the read clock ends");
+    let paused = calls[calls.len() - 1].duration_since(calls[CALLS_PER_READ as usize - 1]);
     assert!(
         paused >= lptr_cap_clipboard::WATCH_BUSY_PAUSE * 3,
         "three busy pauses: {paused:?}"
@@ -795,6 +798,29 @@ async fn empty_and_malformed() {
     fake.put(text_item("after"));
     assert_eq!(watch.line(CHANGE_BOUND).as_deref(), Some("after"));
     assert_eq!(watch.guard.try_code(), None, "the watch goes on");
+}
+
+/// Record the time of each of the next `count` platform read calls.
+///
+/// A thread looks at the call count every millisecond, for five seconds
+/// at most. It sees each call at its time or a little later.
+fn read_times(fake: &Arc<MemoryPlatform>, count: u64) -> std::thread::JoinHandle<Vec<Instant>> {
+    let fake = Arc::clone(fake);
+    let first = fake.read_calls();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut times = Vec::new();
+        let mut seen = first;
+        while seen < first + count && Instant::now() < deadline {
+            let now = fake.read_calls();
+            for _ in seen..now {
+                times.push(Instant::now());
+            }
+            seen = now;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        times
+    })
 }
 
 /// Start a watch, read its first bytes, and close the reader of its
@@ -874,8 +900,8 @@ async fn ctrl_c() {
     assert_eq!(fake.read_calls(), reads, "the Target reads no later change");
 }
 
-/// The bound of a revoke while a Controller holds its credit: the
-/// wait of the revoke for the watch ends, and a margin.
+/// The bound of a revoke while a Controller holds its credit. It holds
+/// the wait of the revoke for the watch ends, and a margin.
 const HELD_REVOKE_BOUND: Duration = Duration::from_millis(1500);
 
 /// A copy that a program of the Target makes after the revoke starts.
@@ -1092,9 +1118,9 @@ async fn unknown_skip_code() {
     );
 }
 
-/// A watch item whose header lists the image before the text breaks
-/// the protocol, also when the runs follow that order. The watch ends
-/// with exit 1 and prints nothing of the item.
+/// A watch item header can list the image before the text. That header
+/// breaks the protocol, also when the runs follow its order. The watch
+/// ends with exit 1 and prints nothing of the item.
 ///
 /// Falsification: take the order of the runs from the header in
 /// `Feed::kinds` and drop `Feed::in_order`

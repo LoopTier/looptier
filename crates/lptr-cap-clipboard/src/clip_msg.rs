@@ -617,8 +617,8 @@ mod tests {
         body
     }
 
-    /// The skip of a busy change and the end of a revoke keep their wire
-    /// words: `clip_skip`, `clipboard_busy`, `error`, and
+    /// The skip of a busy change keeps its wire words: `clip_skip` and
+    /// `clipboard_busy`. The end of a revoke keeps `error` and
     /// `grant_revoked`. A hand-written body decodes to the message, and
     /// the message encodes to the same bytes.
     ///

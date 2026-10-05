@@ -8677,13 +8677,13 @@ fn carries(seen: &[lptr_cap_clipboard::clip_msg::ClipMsg], marker: &[u8]) -> boo
 /// A revoke during a drain ends the clipboard watches of the revoked
 /// peer on both Sessions with the end code. The watch on the active
 /// Session holds its credit inside an item; it reads again 300 ms into
-/// the revoke. The revoke ends within 1.5 s. No copy made after the
-/// revoke start reaches the peer. The streams of the other direction
+/// the revoke. The revoke ends within 1.5 s. The held item stops, and no
+/// copy made after the revoke start reaches the peer. The streams of the other direction
 /// keep echoing, and both Sessions stay.
 ///
 /// Falsification: drop the end arm of `send_part`
 /// (`lptr-cap-clipboard/src/lib.rs`). The held watch then sends the
-/// rest of its item and the next copy, and the case goes RED.
+/// rest of its item, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoke_during_a_drain_ends_the_watches() {
     use lptr_cap_clipboard::platform::Snapshot;
@@ -8752,6 +8752,12 @@ async fn a_revoke_during_a_drain_ends_the_watches() {
     );
     assert!(!carries(&held, AFTER), "the held watch gets no later copy");
     assert!(
+        !held
+            .iter()
+            .any(|msg| matches!(msg, lptr_cap_clipboard::clip_msg::ClipMsg::ClipEnd { .. })),
+        "the held item stops at the revoke"
+    );
+    assert!(
         !carries(&drained, AFTER),
         "the draining watch gets no later copy"
     );
@@ -8777,9 +8783,9 @@ async fn a_revoke_during_a_drain_ends_the_watches() {
     );
 }
 
-/// A clipboard watch that the gate admits before a revoke, and that
-/// registers after the revoke removed the grant, ends at its
-/// registration with the end code. It sends no item.
+/// The gate admits a clipboard watch before a revoke. The watch
+/// registers after the revoke removed the grant. It then ends at its
+/// registration with the end code, and it sends no item.
 ///
 /// A hold stops the watch between its admission and its registration.
 /// A second hold stops the revoke after the removal of the grant, so the

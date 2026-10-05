@@ -846,9 +846,9 @@ impl ClipboardService {
         self.registration_pause().await;
         // The order against a revoke: the watch registers, then it reads
         // the grant. The revoke removes the grant, then it ends the
-        // registered watches. Both steps take a lock, so one of them
-        // sees the other: the revoke ends this watch, or the check below
-        // finds no grant.
+        // registered watches. Each step takes a lock, so one of them sees
+        // the other. The revoke ends this watch, or the check below finds
+        // no grant.
         let (_slot, mut ended) = self.register_watch(peer);
         if !(self.granted)(&peer.id) {
             return end_revoked(stream).await;
