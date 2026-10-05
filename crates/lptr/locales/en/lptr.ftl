@@ -377,3 +377,5 @@ error-clipboard-busy = the clipboard of the point is busy; run the command again
 error-clipboard-empty-text = the text is empty; clearing the clipboard is not a command
 error-clipboard-no-text = give the text, --stdin, or --file <path>
 error-clipboard-text-and-input = with --stdin or --file, give the point alone
+error-clipboard-image-stdout-json = --json and --image - both write to the standard output; give --image a file path
+msg-clipboard-progress = { $bytes } bytes, { $rate } bytes/s, { $secs } s

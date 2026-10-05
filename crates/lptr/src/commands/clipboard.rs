@@ -1,14 +1,20 @@
 //! The clipboard command of the CLI.
 //!
 //! `clipboard get` prints the clipboard text of a Point to the standard
-//! output, byte for byte, with no added newline. With `--json` it prints
-//! one object with the sequence, the origin, the types, the marks, and
-//! the text. The command checks the hash of the received bytes.
+//! output, byte for byte, with no added newline. With `--image` it
+//! writes the PNG image of the Point to a file or to the standard
+//! output. With `--json` it prints one object with the sequence, the
+//! origin, the types, the marks, and the text or the image path. The
+//! command checks the hash of the received bytes.
 //!
 //! `clipboard set` writes a text to the clipboard of a Point. The text
 //! comes from the command line, from the standard input, or from a file.
 //! It must be valid UTF-8, and it must not be empty. A file that starts
-//! with the PNG signature is sent as an image.
+//! with the PNG signature is sent as an image. A file of another image
+//! format is refused as no PNG.
+//!
+//! A large item shows a progress line on stderr when stderr is a
+//! terminal.
 
 use lptr::client::{self, ClientError, StreamEnd};
 use lptr::defaults::ResolvedPoint;
@@ -17,8 +23,17 @@ use lptr::output::{eprint_line, print_line};
 use lptr_cap_clipboard::platform::PNG_SIGNATURE;
 use lptr_ipc::*;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// The smallest item that shows a progress line, in bytes.
+pub const PROGRESS_FLOOR: u64 = 1 << 20;
+
+/// The time between two draws of the progress line.
+const PROGRESS_STEP: Duration = Duration::from_millis(200);
 
 /// Where the text of a `clipboard set` comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +62,8 @@ pub enum InputError {
     Empty,
     /// The bytes are not valid UTF-8.
     NotText,
+    /// The file holds an image of another format than PNG.
+    NotPng,
     /// The input could not be read.
     Io(std::io::Error),
 }
@@ -54,7 +71,8 @@ pub enum InputError {
 /// Read the item of a `clipboard set` from its source.
 ///
 /// A file that starts with the PNG signature is an image. Every other
-/// input is text and must be valid UTF-8.
+/// input is text and must be valid UTF-8. A file that starts with the
+/// signature of another image format gives [`InputError::NotPng`].
 pub fn read_item(source: &SetSource) -> Result<SetItem, InputError> {
     let (data, png_allowed) = match source {
         SetSource::Text(text) => (text.as_bytes().to_vec(), false),
@@ -82,9 +100,32 @@ fn item_of(data: Vec<u8>, png_allowed: bool) -> Result<SetItem, InputError> {
         });
     }
     if std::str::from_utf8(&data).is_err() {
+        if png_allowed && is_other_image(&data) {
+            return Err(InputError::NotPng);
+        }
         return Err(InputError::NotText);
     }
     Ok(SetItem { kind: "text", data })
+}
+
+/// Return true when the bytes start with the signature of an image
+/// format other than PNG.
+///
+/// The formats are JPEG, GIF, WebP, TIFF, BMP, and the HEIF family
+/// (HEIC and AVIF). The caller checks only bytes that are no UTF-8.
+fn is_other_image(data: &[u8]) -> bool {
+    const HEIF_BRANDS: [&[u8]; 5] = [b"heic", b"heix", b"mif1", b"avif", b"avis"];
+    data.starts_with(&[0xff, 0xd8, 0xff])
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP".as_slice()))
+        || data.starts_with(b"II*\0")
+        || data.starts_with(b"MM\0*")
+        || data.starts_with(b"BM")
+        || (data.get(4..8) == Some(b"ftyp".as_slice())
+            && data
+                .get(8..12)
+                .is_some_and(|brand| HEIF_BRANDS.contains(&brand)))
 }
 
 /// The error of a text that is not valid UTF-8.
@@ -92,6 +133,14 @@ pub fn not_text_error() -> ClientError {
     ClientError::IpcError(IpcError::simple(
         ERR_NOT_TEXT,
         clipboard_error_key(ERR_NOT_TEXT).unwrap_or("error-clipboard-not-text"),
+    ))
+}
+
+/// The error of a file that is neither a PNG nor UTF-8 text.
+pub fn not_png_error() -> ClientError {
+    ClientError::IpcError(IpcError::simple(
+        ERR_NOT_PNG,
+        clipboard_error_key(ERR_NOT_PNG).unwrap_or("error-clipboard-not-png"),
     ))
 }
 
@@ -116,11 +165,29 @@ struct Received {
 
 impl Received {
     /// Take one update of the reply stream.
-    fn take(&mut self, body: &[u8]) -> Result<(), ClientError> {
+    ///
+    /// The header gives the progress line the size of the wanted type.
+    /// Each chunk moves the line on.
+    fn take<W: Write>(
+        &mut self,
+        body: &[u8],
+        want: &str,
+        progress: &mut Progress<'_, W>,
+    ) -> Result<(), ClientError> {
         match decode_body::<ClipboardUpdate>(body) {
             Ok(ClipboardUpdate::Ready) => {}
-            Ok(item @ ClipboardUpdate::Item { .. }) => self.item = Some(item),
-            Ok(ClipboardUpdate::Chunk { data }) => self.data.extend_from_slice(&data),
+            Ok(item @ ClipboardUpdate::Item { .. }) => {
+                if let ClipboardUpdate::Item { types, .. } = &item
+                    && let Some(entry) = types.iter().find(|entry| entry.kind == want)
+                {
+                    progress.start(entry.size);
+                }
+                self.item = Some(item);
+            }
+            Ok(ClipboardUpdate::Chunk { data }) => {
+                progress.add(data.len());
+                self.data.extend_from_slice(&data);
+            }
             Ok(ClipboardUpdate::End { kind, size, sha256 }) => {
                 self.end = Some((kind, size, sha256));
             }
@@ -142,31 +209,68 @@ impl Received {
     }
 }
 
-/// Read the clipboard text of a Point and return the exit code.
+/// Where `clipboard get --image` writes the image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageOut {
+    /// The standard output.
+    Stdout,
+    /// A file. The command creates it or replaces it.
+    File(PathBuf),
+}
+
+impl ImageOut {
+    /// The output of one `--image` value: `-` is the standard output.
+    pub fn from_arg(path: PathBuf) -> Self {
+        if path.as_os_str() == "-" {
+            Self::Stdout
+        } else {
+            Self::File(path)
+        }
+    }
+
+    /// The text of the output in the JSON object.
+    fn label(&self) -> String {
+        match self {
+            Self::Stdout => "-".to_string(),
+            Self::File(path) => path.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+/// Read the clipboard of a Point and return the exit code.
+///
+/// Without `image` the command asks for the text and prints it. With
+/// `image` it asks for the image and writes it to the output. The bytes
+/// must pass the hash check, and an image must start with the PNG
+/// signature. The command writes nothing before both checks pass.
 pub async fn run_get(
     cat: &Catalog,
-    data_dir: &std::path::Path,
+    data_dir: &Path,
     point: &ResolvedPoint,
     network: Option<String>,
+    image: Option<ImageOut>,
     json: bool,
 ) -> i32 {
+    let want = if image.is_some() { "image" } else { "text" };
     let params = match encode_body(&ClipboardGetParams {
         point: point.value.clone(),
         network,
-        want: "text".to_string(),
+        want: want.to_string(),
     }) {
         Ok(params) => params,
         Err(error) => return report(cat, point, &ClientError::Protocol(error.to_string())),
     };
     let mut received = Received::default();
+    let mut progress = Progress::new(cat);
     let end = client::call_stream(
         data_dir,
         CMD_CLIPBOARD_GET,
         &params,
-        |body| received.take(body),
+        |body| received.take(body, want, &mut progress),
         None,
     )
     .await;
+    progress.finish();
     match end {
         Ok(StreamEnd::Final(_)) => {}
         Ok(StreamEnd::Stopped) => return EXIT_CODE_ERROR,
@@ -175,26 +279,62 @@ pub async fn run_get(
     if let Err(error) = received.verified() {
         return report(cat, point, &error);
     }
+    if let Some(out) = image {
+        if let Err(error) = checked_image(&received.data) {
+            return report(cat, point, &error);
+        }
+        match &out {
+            ImageOut::Stdout => {
+                if write_stdout(&received.data).is_err() {
+                    return EXIT_CODE_ERROR;
+                }
+            }
+            ImageOut::File(path) => {
+                if let Err(error) = std::fs::write(path, &received.data) {
+                    return report(cat, point, &ClientError::Io(error));
+                }
+            }
+        }
+        if json {
+            print_line(item_json(received.item.as_ref(), ("image", &out.label())));
+        }
+        return 0;
+    }
     if json {
         let Ok(text) = String::from_utf8(received.data) else {
             return report(cat, point, &not_text_error());
         };
-        print_line(item_json(received.item.as_ref(), &text));
-    } else {
-        let mut out = std::io::stdout();
-        if out
-            .write_all(&received.data)
-            .and_then(|()| out.flush())
-            .is_err()
-        {
-            return EXIT_CODE_ERROR;
-        }
+        print_line(item_json(received.item.as_ref(), ("text", &text)));
+    } else if write_stdout(&received.data).is_err() {
+        return EXIT_CODE_ERROR;
     }
     0
 }
 
-/// The JSON object of one item: the header fields and the text.
-fn item_json(item: Option<&ClipboardUpdate>, text: &str) -> serde_json::Value {
+/// Check that the received image is a PNG.
+///
+/// The Target checks its image too. A Target that sends other bytes
+/// thus writes no file here.
+fn checked_image(data: &[u8]) -> Result<(), ClientError> {
+    if data.starts_with(PNG_SIGNATURE) {
+        Ok(())
+    } else {
+        Err(not_png_error())
+    }
+}
+
+/// Write bytes to the standard output unchanged.
+fn write_stdout(data: &[u8]) -> std::io::Result<()> {
+    let mut out = std::io::stdout();
+    out.write_all(data)?;
+    out.flush()
+}
+
+/// The JSON object of one item: the header fields and the content.
+///
+/// `content` names the field of the content and its value: the text,
+/// or the path of the image.
+fn item_json(item: Option<&ClipboardUpdate>, content: (&str, &str)) -> serde_json::Value {
     let mut fields = serde_json::Map::new();
     if let Some(ClipboardUpdate::Item {
         seq,
@@ -222,7 +362,8 @@ fn item_json(item: Option<&ClipboardUpdate>, text: &str) -> serde_json::Value {
         fields.insert("concealed".into(), (*concealed).into());
         fields.insert("transient".into(), (*transient).into());
     }
-    fields.insert("text".into(), text.into());
+    let (name, value) = content;
+    fields.insert(name.into(), value.into());
     serde_json::Value::Object(fields)
 }
 
@@ -232,7 +373,7 @@ fn item_json(item: Option<&ClipboardUpdate>, text: &str) -> serde_json::Value {
 /// it the command prints nothing.
 pub async fn run_set(
     cat: &Catalog,
-    data_dir: &std::path::Path,
+    data_dir: &Path,
     point: &ResolvedPoint,
     network: Option<String>,
     item: SetItem,
@@ -252,7 +393,18 @@ pub async fn run_set(
             return report(cat, point, &ClientError::Protocol(error.to_string()));
         }
     };
-    let answer = client::call_with_inputs(data_dir, CMD_CLIPBOARD_SET, &params, inputs).await;
+    let mut progress = Progress::new(cat);
+    progress.start(size);
+    let sent = Arc::new(AtomicU64::new(0));
+    let call = client::call_with_counted_inputs(
+        data_dir,
+        CMD_CLIPBOARD_SET,
+        &params,
+        inputs,
+        Some(Arc::clone(&sent)),
+    );
+    let answer = progress.follow(call, &sent).await;
+    progress.finish();
     let body = match answer {
         Ok(Some(body)) => body,
         Ok(None) => {
@@ -283,6 +435,141 @@ fn set_inputs(data: &[u8]) -> Result<Vec<Vec<u8>>, CodecError> {
         sha256: Sha256::digest(data).to_vec(),
     })?);
     Ok(inputs)
+}
+
+/// The progress line of one large item.
+///
+/// The line shows the bytes, the total, the rate, and the time. It is
+/// rewritten in place on stderr, and only when stderr is a terminal. An
+/// item below [`PROGRESS_FLOOR`] shows no line. [`Progress::finish`]
+/// draws the last state and ends the line.
+struct Progress<'a, W: Write> {
+    /// The catalog of the line.
+    cat: &'a Catalog,
+    /// Where the line goes, when it shows.
+    out: Option<W>,
+    /// True while the line shows: the item is large.
+    shown: bool,
+    /// The start of the transfer.
+    start: Instant,
+    /// The last draw.
+    drawn: Option<Instant>,
+    /// The size of the item.
+    total: u64,
+    /// The bytes so far.
+    done: u64,
+}
+
+impl<'a> Progress<'a, std::io::Stderr> {
+    /// A progress line on stderr that shows only on a terminal.
+    fn new(cat: &'a Catalog) -> Self {
+        let stderr = std::io::stderr();
+        let out = stderr.is_terminal().then_some(stderr);
+        Self::to(cat, out)
+    }
+}
+
+impl<'a, W: Write> Progress<'a, W> {
+    /// A progress line to one writer, or a hidden one.
+    fn to(cat: &'a Catalog, out: Option<W>) -> Self {
+        Self {
+            cat,
+            out,
+            shown: false,
+            start: Instant::now(),
+            drawn: None,
+            total: 0,
+            done: 0,
+        }
+    }
+
+    /// Start the line for an item of `total` bytes.
+    fn start(&mut self, total: u64) {
+        self.total = total;
+        self.start = Instant::now();
+        self.shown = total >= PROGRESS_FLOOR;
+    }
+
+    /// Count bytes and draw the line at most once per step.
+    fn add(&mut self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.set(self.done.saturating_add(bytes));
+    }
+
+    /// Set the bytes so far and draw the line at most once per step.
+    fn set(&mut self, done: u64) {
+        self.done = done.min(self.total);
+        let now = Instant::now();
+        if self.drawn.is_none_or(|drawn| now - drawn >= PROGRESS_STEP) {
+            self.draw(now);
+        }
+    }
+
+    /// Run one call and draw the line from a byte counter meanwhile.
+    async fn follow<T>(
+        &mut self,
+        call: impl std::future::Future<Output = T>,
+        counter: &AtomicU64,
+    ) -> T {
+        if !self.shown || self.out.is_none() {
+            return call.await;
+        }
+        tokio::pin!(call);
+        let mut tick = tokio::time::interval(PROGRESS_STEP);
+        loop {
+            tokio::select! {
+                answer = &mut call => return answer,
+                _ = tick.tick() => self.set(counter.load(Ordering::Relaxed)),
+            }
+        }
+    }
+
+    /// The text of the line.
+    #[allow(clippy::cast_precision_loss)]
+    fn line(&self, now: Instant) -> String {
+        let secs = (now - self.start).as_secs_f64();
+        let rate = if secs > 0.0 {
+            (self.done as f64 / secs) as u64
+        } else {
+            0
+        };
+        self.cat.get3(
+            "msg-clipboard-progress",
+            "bytes",
+            &format!("{}/{}", self.done, self.total),
+            "rate",
+            &rate.to_string(),
+            "secs",
+            &format!("{secs:.1}"),
+        )
+    }
+
+    /// Draw the line in place. The erase clears the tail of a longer
+    /// line.
+    fn draw(&mut self, now: Instant) {
+        if !self.shown {
+            return;
+        }
+        self.drawn = Some(now);
+        let line = self.line(now);
+        if let Some(out) = self.out.as_mut() {
+            let _ = write!(out, "\r{line}\x1b[K");
+            let _ = out.flush();
+        }
+    }
+
+    /// Draw the last state and end the line.
+    ///
+    /// An error text that follows then starts on a line of its own.
+    fn finish(&mut self) {
+        if self.drawn.is_some() {
+            self.draw(Instant::now());
+            if let Some(out) = self.out.as_mut() {
+                let _ = writeln!(out);
+            }
+        }
+        self.shown = false;
+    }
 }
 
 /// Print one failure of this command and return its exit code.
@@ -326,6 +613,80 @@ mod tests {
         assert_eq!(item_of(png.clone(), true).expect("png").kind, "image");
         // Only a file may carry an image.
         assert!(matches!(item_of(png, false), Err(InputError::NotText)));
+    }
+
+    /// A large item draws its progress line and ends it. A small item
+    /// draws nothing.
+    ///
+    /// Falsification: show the line for every item in
+    /// `Progress::start`. The small item then draws, and the last
+    /// assertion goes RED.
+    #[test]
+    fn a_large_item_draws_its_progress() {
+        let cat = Catalog::load(&["en".parse().expect("a language tag")]);
+        let total = 2 * PROGRESS_FLOOR;
+        let mut screen = Vec::new();
+        {
+            let mut progress = Progress::to(&cat, Some(&mut screen));
+            progress.start(total);
+            progress.add(usize::try_from(PROGRESS_FLOOR).expect("a size"));
+            progress.add(usize::try_from(PROGRESS_FLOOR).expect("a size"));
+            progress.finish();
+        }
+        let text = String::from_utf8(screen).expect("UTF-8 text");
+        assert!(text.starts_with('\r'), "{text:?}");
+        assert!(text.contains(&format!("{total}/{total} bytes")), "{text:?}");
+        assert!(text.ends_with('\n'), "{text:?}");
+
+        let mut quiet = Vec::new();
+        {
+            let mut progress = Progress::to(&cat, Some(&mut quiet));
+            progress.start(PROGRESS_FLOOR - 1);
+            progress.add(1000);
+            progress.finish();
+        }
+        assert!(quiet.is_empty(), "{:?}", String::from_utf8_lossy(&quiet));
+    }
+
+    /// A file of another image format gives `not_png`. The same bytes
+    /// on the standard input give `not_text`, and so does a file of
+    /// other bytes that are no UTF-8.
+    ///
+    /// Falsification: give `NotText` for every input in `item_of`. The
+    /// first assertion goes RED.
+    #[test]
+    fn a_file_of_another_image_format_is_no_png() {
+        let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+        assert!(matches!(
+            item_of(jpeg.clone(), true),
+            Err(InputError::NotPng)
+        ));
+        let mut heic = vec![0, 0, 0, 0x18];
+        heic.extend_from_slice(b"ftypheic\xff");
+        assert!(matches!(item_of(heic, true), Err(InputError::NotPng)));
+        let mut webp = b"RIFF\xff\0\0\0WEBP".to_vec();
+        webp.push(0xff);
+        assert!(matches!(item_of(webp, true), Err(InputError::NotPng)));
+        assert!(matches!(item_of(jpeg, false), Err(InputError::NotText)));
+        assert!(matches!(
+            item_of(vec![0x00, 0xff, 0xd8], true),
+            Err(InputError::NotText)
+        ));
+    }
+
+    /// A received image must start with the PNG signature.
+    ///
+    /// Falsification: pass every image in `checked_image`. The JPEG
+    /// assertion goes RED.
+    #[test]
+    fn a_received_image_must_be_a_png() {
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.push(0);
+        assert!(checked_image(&png).is_ok());
+        assert!(matches!(
+            checked_image(&[0xff, 0xd8, 0xff, 0xe0]),
+            Err(ClientError::IpcError(error)) if error.code == ERR_NOT_PNG
+        ));
     }
 
     /// A large text splits into bounded chunks and one end.

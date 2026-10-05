@@ -985,6 +985,8 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-clipboard-empty-text",
     "error-clipboard-no-text",
     "error-clipboard-text-and-input",
+    "error-clipboard-image-stdout-json",
+    "msg-clipboard-progress",
 ];
 
 /// Collect the message keys of one Fluent catalog.

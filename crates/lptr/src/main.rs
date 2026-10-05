@@ -191,23 +191,30 @@ struct NetworkArg {
 
 #[derive(Subcommand)]
 enum ClipboardAction {
-    /// Print the clipboard text of a Point.
+    /// Print the clipboard text of a Point, or save its image.
     ///
     /// The text goes to the standard output unchanged, with no added
-    /// newline. Without `<point>`, the command uses `LPTR_POINT` or the
-    /// default Point of `lptr point use`.
+    /// newline. With `--image`, the PNG image of the Point goes to a file
+    /// or to the standard output. Without `<point>`, the command uses
+    /// `LPTR_POINT` or the default Point of `lptr point use`.
     ///
-    /// Example: `lptr clipboard get <point> --json`.
-    #[command(override_usage = "lptr clipboard get [<point>] [--network <name>] [--json]")]
+    /// Example: `lptr clipboard get <point> --image shot.png`.
+    #[command(
+        override_usage = "lptr clipboard get [<point>] [--image <path>|-] [--network <name>] [--json]"
+    )]
     Get {
         /// The Point (prefix or full Device ID). Omit it to use the default
         /// Point.
         #[arg(value_name = "point", num_args = 0..=1)]
         point: Vec<String>,
+        /// Save the PNG image to this file, or write it to the standard
+        /// output with `-`.
+        #[arg(long, value_name = "path")]
+        image: Option<PathBuf>,
         #[command(flatten)]
         network: NetworkArg,
         /// Print one JSON object with the sequence, the origin, the types,
-        /// the marks, and the text.
+        /// the marks, and the text or the image path.
         #[arg(long)]
         json: bool,
     },
@@ -230,7 +237,8 @@ enum ClipboardAction {
         /// Read the text from the standard input.
         #[arg(long, conflicts_with = "file")]
         stdin: bool,
-        /// Read the text from a file. A PNG file sets an image.
+        /// Read the text from a file. A PNG file sets an image. A file
+        /// that is neither a PNG nor UTF-8 text is refused.
         #[arg(long, value_name = "path")]
         file: Option<PathBuf>,
         #[command(flatten)]
@@ -728,14 +736,26 @@ fn main() {
         Command::Clipboard { action } => match action {
             ClipboardAction::Get {
                 point,
+                image,
                 network,
                 json,
             } => {
+                let image = image.map(commands::clipboard::ImageOut::from_arg);
+                if json && image == Some(commands::clipboard::ImageOut::Stdout) {
+                    clipboard_usage("get", cat.get("error-clipboard-image-stdout-json"));
+                }
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
                 process::exit(run_async(
                     &cat,
-                    commands::clipboard::run_get(&cat, &data_dir, &point, network.network, json),
+                    commands::clipboard::run_get(
+                        &cat,
+                        &data_dir,
+                        &point,
+                        network.network,
+                        image,
+                        json,
+                    ),
                 ));
             }
             ClipboardAction::Set {
@@ -750,13 +770,20 @@ fn main() {
                 let item = match commands::clipboard::read_item(&source) {
                     Ok(item) => item,
                     Err(commands::clipboard::InputError::Empty) => {
-                        clipboard_set_usage(cat.get("error-clipboard-empty-text"))
+                        clipboard_usage("set", cat.get("error-clipboard-empty-text"))
                     }
                     Err(commands::clipboard::InputError::NotText) => {
                         process::exit(commands::clipboard::report(
                             &cat,
                             &point,
                             &commands::clipboard::not_text_error(),
+                        ))
+                    }
+                    Err(commands::clipboard::InputError::NotPng) => {
+                        process::exit(commands::clipboard::report(
+                            &cat,
+                            &point,
+                            &commands::clipboard::not_png_error(),
                         ))
                     }
                     Err(commands::clipboard::InputError::Io(error)) => process::exit(
@@ -1403,7 +1430,7 @@ fn clipboard_set_source(
     use commands::clipboard::SetSource;
     if stdin || file.is_some() {
         if args.len() > 1 {
-            clipboard_set_usage(cat.get("error-clipboard-text-and-input"));
+            clipboard_usage("set", cat.get("error-clipboard-text-and-input"));
         }
         let source = match file {
             Some(path) => SetSource::File(path),
@@ -1414,18 +1441,19 @@ fn clipboard_set_source(
     let (point, rest) = defaults::split_point(args, 1);
     match rest.into_iter().next() {
         Some(text) => (point, SetSource::Text(text)),
-        None => clipboard_set_usage(cat.get("error-clipboard-no-text")),
+        None => clipboard_usage("set", cat.get("error-clipboard-no-text")),
     }
 }
 
-/// Stop `clipboard set` with a usage error in the clap format, code 2.
-fn clipboard_set_usage(message: String) -> ! {
+/// Stop one `clipboard` action with a usage error in the clap format,
+/// code 2.
+fn clipboard_usage(action: &str, message: String) -> ! {
     use clap::CommandFactory;
     let mut root = Cli::command();
     root.build();
     match root
         .find_subcommand_mut("clipboard")
-        .and_then(|group| group.find_subcommand_mut("set"))
+        .and_then(|group| group.find_subcommand_mut(action))
     {
         Some(command) => command
             .error(clap::error::ErrorKind::InvalidValue, message)

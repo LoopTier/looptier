@@ -534,13 +534,31 @@ pub async fn call_with_inputs(
     params: &[u8],
     inputs: Vec<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>, ClientError> {
+    call_with_counted_inputs(data_dir, cmd, params, inputs, None).await
+}
+
+/// [`call_with_inputs`] that counts the bytes of the sent inputs.
+///
+/// After each input the writer task adds the length of its body to
+/// `sent`. A progress line reads the counter while the call runs.
+pub async fn call_with_counted_inputs(
+    data_dir: &Path,
+    cmd: &str,
+    params: &[u8],
+    inputs: Vec<Vec<u8>>,
+    sent: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<Option<Vec<u8>>, ClientError> {
     let stream = connect(data_dir).await?;
     let (mut reader, mut writer) = stream.into_split();
     send_request(&mut writer, cmd, params).await?;
     let sender = tokio::spawn(async move {
         for body in inputs {
+            let length = u64::try_from(body.len()).unwrap_or(u64::MAX);
             if send_input(&mut writer, body).await.is_err() {
                 return;
+            }
+            if let Some(sent) = &sent {
+                sent.fetch_add(length, std::sync::atomic::Ordering::Relaxed);
             }
         }
         // The writer stays open until the final, so the Service reads
