@@ -254,3 +254,96 @@ async fn missing_folder_fails_first() {
         log.lines_with(SESSION_START)
     );
 }
+
+/// `file terminal` follows a link. A link to a folder starts the
+/// session at the absolute path of the link, and the shell runs in the
+/// folder behind it. A link to a file gives `not_a_folder`, and a broken
+/// link gives `not_found`. Both errors name the link, exit 1, and start
+/// no session.
+///
+/// Falsification: let `terminal_folder` take a link as no folder. The
+/// link to the folder then fails with `not_a_folder`, and the test goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follows_a_link() {
+    let log = LogSink::install_with(LOG_FILTER);
+    let terminal = Terminal::start().await;
+    let home = terminal.home();
+    let work = home.join("work");
+    std::fs::create_dir(&work).expect("mkdir");
+    std::fs::write(home.join("f"), b"F").expect("write");
+    // A relative link to the folder, an absolute link to the file, a
+    // link to a link to the folder, and a broken link.
+    std::os::unix::fs::symlink("work", home.join("to-work")).expect("link");
+    std::os::unix::fs::symlink(home.join("f"), home.join("to-file")).expect("link");
+    std::os::unix::fs::symlink("to-work", home.join("to-link")).expect("link");
+    std::os::unix::fs::symlink("nosuch", home.join("broken")).expect("link");
+    let prefix = terminal.fixture.target_prefix();
+
+    for (name, link) in [("w", "to-work"), ("l", "to-link")] {
+        let started = terminal
+            .run(&[
+                "file",
+                "terminal",
+                &terminal.remote(link),
+                "-d",
+                "--name",
+                name,
+            ])
+            .await;
+        assert_eq!(started.code, 0, "{link}: {}", started.stderr);
+        let ran = terminal
+            .run(&["terminal", "exec", &prefix, "--session", name, "--", "pwd"])
+            .await;
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let physical = std::fs::canonicalize(home.join(link)).expect("the link resolves");
+        assert_eq!(physical, work.canonicalize().expect("the folder resolves"));
+        assert!(
+            [
+                format!("{}\n", physical.display()),
+                format!("{}\n", home.join(link).display())
+            ]
+            .contains(&ran.stdout_text()),
+            "the shell runs in the folder: {}",
+            ran.stdout_text()
+        );
+    }
+    let sessions = terminal.sessions().await;
+    for (name, link) in [("w", "to-work"), ("l", "to-link")] {
+        let session = sessions
+            .iter()
+            .find(|session| session["name"] == name)
+            .unwrap_or_else(|| panic!("the list holds {name}: {sessions:?}"));
+        let named = home.join(link).display().to_string();
+        assert_eq!(session["directory"], named.as_str(), "the path as named");
+    }
+
+    let to_file = terminal
+        .run(&["file", "terminal", &terminal.remote("to-file"), "-d"])
+        .await;
+    assert_eq!(to_file.code, 1, "{}", to_file.stderr);
+    assert_eq!(
+        to_file.stderr.lines().collect::<Vec<_>>(),
+        vec![format!(
+            "error: {} is not a folder",
+            home.join("to-file").display()
+        )]
+    );
+    let broken = terminal
+        .run(&["file", "terminal", &terminal.remote("broken"), "-d"])
+        .await;
+    assert_eq!(broken.code, 1, "{}", broken.stderr);
+    assert_eq!(
+        broken.stderr.lines().collect::<Vec<_>>(),
+        vec![format!(
+            "error: {} does not exist on the target point",
+            home.join("broken").display()
+        )]
+    );
+    assert_eq!(terminal.sessions().await.len(), 2, "no third session");
+    assert_eq!(
+        log.lines_with(SESSION_START).len(),
+        2,
+        "the refusals start no session"
+    );
+}

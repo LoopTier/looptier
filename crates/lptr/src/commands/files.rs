@@ -22,11 +22,11 @@ use lptr_cap_files::fs::parse_time;
 use lptr_ipc::{
     CMD_FILE_CAT, CMD_FILE_GET, CMD_FILE_LS, CMD_FILE_MKDIR, CMD_FILE_MV, CMD_FILE_PUT,
     CMD_FILE_RM, CMD_FILE_STAT, CMD_FILE_TOUCH, ERR_EXISTS, ERR_HASH_MISMATCH, ERR_NAME_INVALID,
-    ERR_NOT_A_FILE, ERR_NOT_A_FOLDER, ERR_SPECIAL_FILE, FILE_ARG_PATH, FileEntry, FileLsParams,
-    FileLsResult, FileLsUpdate, FileManageResult, FileMvParams, FilePathParams, FilePutInput,
-    FilePutParams, FilePutResult, FilePutUpdate, FileReadParams, FileReadResult, FileReadUpdate,
-    FileRmParams, FileRmUpdate, FileStatParams, FileStatResult, FileTreeResult, FileTreeWritten,
-    IpcError, MAX_PUT_INPUT_DATA,
+    ERR_NOT_A_FILE, ERR_NOT_A_FOLDER, ERR_NOT_FOUND, ERR_SPECIAL_FILE, FILE_ARG_PATH, FileEntry,
+    FileLsParams, FileLsResult, FileLsUpdate, FileManageResult, FileMvParams, FilePathParams,
+    FilePutInput, FilePutParams, FilePutResult, FilePutUpdate, FileReadParams, FileReadResult,
+    FileReadUpdate, FileRmParams, FileRmUpdate, FileStatParams, FileStatResult, FileTreeResult,
+    FileTreeWritten, IpcError, MAX_PUT_INPUT_DATA,
 };
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
@@ -150,24 +150,59 @@ async fn stat_call(
     lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))
 }
 
+/// The most links that `file terminal` follows, as Linux does.
+const MAX_FOLLOWED_LINKS: usize = 40;
+
 /// The absolute path of a remote folder, for `file terminal`.
 ///
-/// A stat resolves the path on the Point. A missing path gives
-/// `not_found`. A file, a link, or a special file gives `not_a_folder`.
-/// No terminal session exists before this check passes. A path that is
-/// no UTF-8 gives `name_invalid`, because a session takes a text.
+/// A stat resolves the path on the Point. A link is followed: each link
+/// takes one more stat of its target, as `cd` does. A link to a folder
+/// passes with the absolute path of the link as named. A missing path,
+/// a broken link, and a loop of links give `not_found`. A file or a
+/// special file gives `not_a_folder`. Each error names the path as
+/// named. No terminal session exists before this check passes. A path
+/// that is no UTF-8 gives `name_invalid`, because a session takes a
+/// text.
 pub async fn terminal_folder(
     data_dir: &Path,
     point: String,
     network: Option<String>,
     path: String,
 ) -> Result<String, ClientError> {
-    let result = stat_call(data_dir, point, network, path).await?;
-    let shown = PathBuf::from(std::ffi::OsStr::from_bytes(&result.path));
-    if result.kind != "folder" {
-        return Err(local_error(ERR_NOT_A_FOLDER, &shown));
+    let named = stat_call(data_dir, point.clone(), network.clone(), path).await?;
+    let shown = PathBuf::from(std::ffi::OsStr::from_bytes(&named.path));
+    // The session starts at the path as named, so the path stays.
+    let named_path = named.path.clone();
+    let mut current = named;
+    for _ in 0..MAX_FOLLOWED_LINKS {
+        if current.kind != "link" {
+            break;
+        }
+        let Some(target) = current.target.take() else {
+            return Err(local_error(ERR_NOT_FOUND, &shown));
+        };
+        // A relative target starts at the folder of its link.
+        let link = PathBuf::from(std::ffi::OsStr::from_bytes(&current.path));
+        let target = PathBuf::from(std::ffi::OsStr::from_bytes(&target));
+        let next = link.parent().unwrap_or(Path::new("/")).join(target);
+        let next = next
+            .into_os_string()
+            .into_string()
+            .map_err(|_| local_error(ERR_NAME_INVALID, &shown))?;
+        current = match stat_call(data_dir, point.clone(), network.clone(), next).await {
+            Ok(next) => next,
+            Err(ClientError::IpcError(error)) if error.code == ERR_NOT_FOUND => {
+                return Err(local_error(ERR_NOT_FOUND, &shown));
+            }
+            Err(error) => return Err(error),
+        };
     }
-    String::from_utf8(result.path).map_err(|_| local_error(ERR_NAME_INVALID, &shown))
+    match current.kind.as_str() {
+        "folder" => {}
+        "link" => return Err(local_error(ERR_NOT_FOUND, &shown)),
+        _ => return Err(local_error(ERR_NOT_A_FOLDER, &shown)),
+    }
+    String::from_utf8(named_path).map_err(|_| local_error(ERR_NAME_INVALID, &shown))
 }
 
 /// The options of one `file mv` command.
