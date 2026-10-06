@@ -959,6 +959,8 @@ fn temporary_files(folder: &Path) -> Vec<PathBuf> {
 ///
 /// Falsification: let the relay wait for the client without a bound.
 /// The connection then stays open past 30 s, and the test goes RED.
+/// Let the relay wait the fixed 10 s in place of the set bound. The end
+/// then comes after the allowance, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_put_client_ends_at_the_bound() {
     let tree = Tree::start().await;
@@ -1045,6 +1047,12 @@ async fn a_silent_put_client_ends_at_the_bound() {
     assert!(
         elapsed >= bound - Duration::from_millis(500),
         "the write ends at the bound, not before: {elapsed:?}"
+    );
+    // A scheduling allowance of 3 s covers a loaded host. The fixed
+    // wait of 10 s of the other file commands lies well above it.
+    assert!(
+        elapsed < bound + Duration::from_secs(3),
+        "the write ends at the set bound: {elapsed:?}"
     );
     assert!(
         matches!(messages.as_slice(), [lptr_ipc::ServerMsg::Update { .. }]),
