@@ -494,8 +494,8 @@ async fn errors_and_json() {
     if !denied {
         return;
     }
-    // Each error names the path that the call failed on: the new name
-    // for `mkdir`, `touch`, and `mv`, the removed name for `rm`.
+    // Each error names the path that the call failed on. That is the new
+    // name for `mkdir`, `touch`, and `mv`, and the removed name for `rm`.
     for (output, name) in outputs.iter().zip(["d", "new", "y", "x"]) {
         assert_eq!(output.code, 1, "{}", output.stderr);
         assert_eq!(
@@ -515,7 +515,7 @@ async fn errors_and_json() {
 /// behind it keeps its file.
 ///
 /// Falsification: let the Target send no `removing` first. The Service
-/// then waits 10 s for the first answer, the command fails with the
+/// then waits 10 s for the first answer. The command fails with the
 /// silent Target, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rm_longer_than_the_fixed_wait() {
@@ -576,8 +576,8 @@ async fn rm_ctrl_c_stops_the_removal() {
 }
 
 /// A second Ctrl-C ends the command at once with 130, before the count
-/// arrives. A command that ends without a stop closes the stream, and
-/// that close stops the Target before its next entry too.
+/// arrives. A command that ends without a stop closes the stream. That
+/// close stops the Target before its next entry too.
 ///
 /// Falsification: let the Target ignore the close of the stream during
 /// a removal. After the killed command the tree then keeps shrinking,
@@ -632,8 +632,8 @@ async fn rm_second_ctrl_c_and_a_closed_stream() {
 }
 
 /// After the first Ctrl-C the command waits at most 5 s for the count.
-/// A Target that sends no count in that time leaves the command with
-/// exit 1 and the line without a count.
+/// The Target here sends no count in that time. The command then exits
+/// 1 with the line without a count.
 ///
 /// Falsification: let the command wait for the count with no bound.
 /// The command then ends only with the late answer, and the test goes
@@ -644,7 +644,7 @@ async fn rm_waits_five_seconds_for_the_count() {
     manage.tree(5);
     let before = manage.tree_paths();
     let guard = manage.slow_rm(Duration::from_millis(9_000));
-    // The first entry check holds the walk for 9 s, so the command
+    // The first entry check holds the walk for 9 s. The command thus
     // asks for the stop while the Target sleeps.
     tokio::time::sleep(Duration::from_millis(1_000)).await;
     signal(&guard, "-INT");

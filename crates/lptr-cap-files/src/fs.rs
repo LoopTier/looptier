@@ -263,11 +263,11 @@ pub fn safe_relative(rel: &[u8]) -> bool {
 ///
 /// The call tries three ways in order. A rename with no replace comes
 /// first. A file system that refuses that flag gets a hard link and an
-/// unlink. A file system without both, such as FAT, exFAT, or some
-/// network shares, gets a rename after a check of the name. Only that
-/// last way leaves a window: a name that another process makes between
-/// the check and the rename is replaced. A name that exists at the
-/// check gives [`io::ErrorKind::AlreadyExists`].
+/// unlink. A file system without both gets a rename after a check of
+/// the name. FAT, exFAT, and some network shares are such file systems.
+/// Only that last way leaves a window. A name that another process makes
+/// between the check and the rename is replaced. A name that exists at
+/// the check gives [`io::ErrorKind::AlreadyExists`].
 pub fn commit_no_replace(temporary: &Path, final_path: &Path) -> io::Result<()> {
     commit_steps(temporary, final_path, rename_no_replace, |from, to| {
         link_then_unlink(from, to, |path| fs::remove_file(path))

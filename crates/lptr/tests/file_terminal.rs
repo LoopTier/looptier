@@ -256,7 +256,7 @@ async fn missing_folder_fails_first() {
 }
 
 /// `file terminal` follows a link. A link to a folder starts the
-/// session at the absolute path of the link, and the shell runs in the
+/// session at the absolute path of the link. The shell runs in the
 /// folder behind it. A link to a file gives `not_a_folder`, and a broken
 /// link gives `not_found`. Both errors name the link, exit 1, and start
 /// no session.
@@ -272,8 +272,8 @@ async fn follows_a_link() {
     let work = home.join("work");
     std::fs::create_dir(&work).expect("mkdir");
     std::fs::write(home.join("f"), b"F").expect("write");
-    // A relative link to the folder, an absolute link to the file, a
-    // link to a link to the folder, and a broken link.
+    // The links: a relative link to the folder and an absolute link to
+    // the file. Then a link to that first link, and a broken link.
     std::os::unix::fs::symlink("work", home.join("to-work")).expect("link");
     std::os::unix::fs::symlink(home.join("f"), home.join("to-file")).expect("link");
     std::os::unix::fs::symlink("to-work", home.join("to-link")).expect("link");

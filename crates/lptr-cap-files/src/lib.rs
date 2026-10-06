@@ -568,7 +568,7 @@ async fn answer_manage<S: FilesStream>(
 /// `removing` goes out first, so the Controller waits with no fixed
 /// limit. The removal then runs on the blocking pool while this task
 /// reads the stream. `stop` and the close of the stream set the stop of
-/// the walk, and the walk stops before its next entry. Every other
+/// the walk. The walk then stops before its next entry. Every other
 /// message breaks the protocol and stops the walk too. The answer is
 /// `removed`, with `stopped` for a stop, or the error.
 async fn answer_removal<S: FilesStream>(
@@ -1366,9 +1366,9 @@ mod tests {
         }
     }
 
-    /// A move of a folder into its own child gives `name_invalid`, as a
-    /// dry run and as a move, with and without `overwrite`. The tree
-    /// stays.
+    /// A move of a folder into its own child gives `name_invalid`. The
+    /// dry run and the move give it, with and without `overwrite`. The
+    /// tree stays.
     ///
     /// Falsification: drop the check of `rename`. The dry run then plans
     /// the move, and the test goes RED.
