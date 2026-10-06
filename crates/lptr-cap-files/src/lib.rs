@@ -1319,6 +1319,86 @@ mod tests {
         assert!(home.join("a.txt").exists(), "a dry run changes nothing");
     }
 
+    /// `touch` keeps a link as a link and gives `not_a_file`. A FIFO and
+    /// a socket give `special_file`. The target of the link keeps its
+    /// time.
+    ///
+    /// Falsification: drop the kind check of `touch`. The FIFO then
+    /// gives `io_error`, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn touch_keeps_links_and_refuses_special_files() {
+        let (dir, service) = managed();
+        let home = dir.path();
+        std::fs::write(home.join("target"), b"T").expect("write");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(home.join("target"))
+            .expect("open")
+            .set_modified(old)
+            .expect("the old time applies");
+        std::os::unix::fs::symlink("target", home.join("link")).expect("link");
+        let made = std::process::Command::new("mkfifo")
+            .arg(home.join("pipe"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        let _socket =
+            std::os::unix::net::UnixListener::bind(home.join("sock")).expect("the socket binds");
+        let touch = |path: &str| FilesMsg::Touch {
+            controller: None,
+            path: path.into(),
+        };
+        let link = manage(&service, touch("link")).await;
+        assert_eq!(code_of(&link), lptr_ipc::ERR_NOT_A_FILE);
+        assert_eq!(
+            std::fs::read_link(home.join("link")).expect("still a link"),
+            std::path::Path::new("target")
+        );
+        let modified = std::fs::metadata(home.join("target"))
+            .expect("stat")
+            .modified()
+            .expect("a time");
+        assert_eq!(modified, old, "the target keeps its time");
+        for special in ["pipe", "sock"] {
+            let answer = manage(&service, touch(special)).await;
+            assert_eq!(code_of(&answer), lptr_ipc::ERR_SPECIAL_FILE, "{special}");
+        }
+    }
+
+    /// A move of a folder into its own child gives `name_invalid`, as a
+    /// dry run and as a move, with and without `overwrite`. The tree
+    /// stays.
+    ///
+    /// Falsification: drop the check of `rename`. The dry run then plans
+    /// the move, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_never_moves_into_itself() {
+        let (dir, service) = managed();
+        std::fs::create_dir_all(dir.path().join("d/inner")).expect("mkdir");
+        for overwrite in [false, true] {
+            for dry_run in [true, false] {
+                let answer = manage(
+                    &service,
+                    FilesMsg::Rename {
+                        controller: None,
+                        from: "d".into(),
+                        to: "d/inner/sub".into(),
+                        overwrite,
+                        dry_run,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    code_of(&answer),
+                    lptr_ipc::ERR_NAME_INVALID,
+                    "{overwrite} {dry_run}"
+                );
+            }
+        }
+        assert!(dir.path().join("d/inner").is_dir(), "the tree stays");
+    }
+
     /// A hostile Controller sends a `rename` with an empty path on one
     /// side. The Target refuses it with `name_invalid` and moves
     /// nothing, with and without `dry_run`. `~` still names the home.

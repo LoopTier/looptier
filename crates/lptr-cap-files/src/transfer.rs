@@ -677,6 +677,7 @@ pub(crate) async fn answer_tree_read<S: FilesStream>(
         unsafe_names: hooks.unsafe_tree_names.load(Ordering::Relaxed),
         corrupt_chunk: hooks.corrupt_chunk.load(Ordering::Relaxed),
         fail_read: None,
+        fail_entries: None,
     };
     let walker = tokio::task::spawn_blocking(move || walk_tree(&root, &items_tx, &walk_hooks));
     loop {
@@ -763,6 +764,9 @@ pub(crate) struct WalkHooks {
     pub(crate) corrupt_chunk: u64,
     /// The path of the file whose read fails after its first chunk.
     pub(crate) fail_read: Option<Vec<u8>>,
+    /// The relative path of the folder whose entry read fails. The root
+    /// has the empty path.
+    pub(crate) fail_entries: Option<Vec<u8>>,
 }
 
 /// Send the entry, the chunks, and the end of one file of a tree.
@@ -881,11 +885,19 @@ fn send_hostile_entries(items: &tokio::sync::mpsc::Sender<FilesMsg>) -> bool {
 }
 
 /// The names of one folder, sorted.
-fn sorted_names(folder: &Path) -> io::Result<std::vec::IntoIter<std::ffi::OsString>> {
+///
+/// With `fail` the read of the first entry fails, as a test hook.
+fn sorted_names(folder: &Path, fail: bool) -> io::Result<std::vec::IntoIter<std::ffi::OsString>> {
     // A failed read of one entry fails the whole folder. The caller then
     // sends one skipped record for the folder, so no entry vanishes.
     let mut names = fs::read_dir(folder)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
+        .enumerate()
+        .map(|(index, entry)| {
+            if fail && index == 0 {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            entry.map(|entry| entry.file_name())
+        })
         .collect::<io::Result<Vec<std::ffi::OsString>>>()?;
     names.sort();
     Ok(names.into_iter())
@@ -914,7 +926,8 @@ pub(crate) fn walk_tree(
     if !meta.is_dir() {
         return Err(FileError::new(ERR_NOT_A_FOLDER, root));
     }
-    let names = sorted_names(root).map_err(|error| FileError::from_io(&error, root))?;
+    let fails = |rel: &[u8]| hooks.fail_entries.as_deref() == Some(rel);
+    let names = sorted_names(root, fails(b"")).map_err(|error| FileError::from_io(&error, root))?;
     if items
         .blocking_send(tree_entry(b"", EntryKind::Folder, &meta, None))
         .is_err()
@@ -949,7 +962,7 @@ pub(crate) fn walk_tree(
         };
         let kind = meta.file_type();
         let sent = if kind.is_dir() {
-            match sorted_names(&path) {
+            match sorted_names(&path, fails(&child)) {
                 Ok(names) => {
                     let entry = tree_entry(&child, EntryKind::Folder, &meta, None);
                     let sent = items.blocking_send(entry).is_ok();
@@ -1212,5 +1225,61 @@ pub(crate) async fn answer_tree_write<S: FilesStream>(
     match send_msg(stream, &message).await {
         Ok(()) => WriteEnd::Answered,
         Err(StreamGone) => WriteEnd::Cancelled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder whose entry read fails becomes one skipped record. The
+    /// walk sends none of its entries and goes on with the next folder.
+    /// The end counts the skipped folder.
+    ///
+    /// Falsification: let `sorted_names` drop a failed entry and keep the
+    /// rest. The folder then arrives with its other files, and the test
+    /// goes RED.
+    #[test]
+    fn a_failed_entry_read_skips_its_folder() {
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let root = dir.path().join("root");
+        for folder in ["bad", "good"] {
+            std::fs::create_dir_all(root.join(folder)).expect("mkdir");
+            for index in 0..3 {
+                std::fs::write(root.join(format!("{folder}/f{index}")), b"x").expect("write");
+            }
+        }
+        let hooks = WalkHooks {
+            fail_entries: Some(b"bad".to_vec()),
+            ..WalkHooks::default()
+        };
+        let (items, mut messages) = tokio::sync::mpsc::channel(64);
+        walk_tree(&root, &items, &hooks).expect("the walk ends");
+        drop(items);
+        let mut rels = Vec::new();
+        let mut skipped = Vec::new();
+        let mut end = None;
+        while let Ok(message) = messages.try_recv() {
+            match message {
+                FilesMsg::TreeEntry { rel, .. } => rels.push(rel.0),
+                FilesMsg::Skipped { rel, reason } => skipped.push((rel.0, reason)),
+                FilesMsg::TreeEnd { files, skipped } => end = Some((files, skipped)),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            skipped,
+            vec![(b"bad".to_vec(), lptr_ipc::ERR_IO_ERROR.to_string())],
+            "one record for the folder"
+        );
+        assert!(
+            rels.iter().all(|rel| !rel.starts_with(b"bad")),
+            "no entry of the folder: {rels:?}"
+        );
+        assert!(
+            rels.contains(&b"good/f2".to_vec()),
+            "the next folder: {rels:?}"
+        );
+        assert_eq!(end, Some((3, 1)), "three files and one skipped folder");
     }
 }

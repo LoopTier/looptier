@@ -21,7 +21,7 @@ use std::time::Duration;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use lptr_ipc::{ERR_EXISTS, ERR_NAME_INVALID, ERR_NOT_EMPTY};
+use lptr_ipc::{ERR_EXISTS, ERR_NAME_INVALID, ERR_NOT_A_FILE, ERR_NOT_EMPTY, ERR_SPECIAL_FILE};
 
 use crate::files_msg::{FilesMsg, MAX_BODY_BYTES, WireBytes};
 use crate::fs::FileError;
@@ -354,7 +354,7 @@ pub(crate) fn run(request: &ManageRequest, controls: &Controls) -> Result<FilesM
         }
         ManageRequest::Touch(path) => {
             let path = checked(path)?;
-            touch(path).map_err(|error| FileError::from_io(&error, path))?;
+            touch(path)?;
             Ok(FilesMsg::Done {
                 path: Some(wire(path)),
                 from: None,
@@ -377,16 +377,42 @@ pub(crate) fn run(request: &ManageRequest, controls: &Controls) -> Result<FilesM
 
 /// Create an empty file, or set the time of an existing file to now.
 ///
-/// The open follows no link and takes no terminal. A folder gives
-/// `not_a_file`.
-fn touch(path: &Path) -> io::Result<()> {
+/// A link stays as it is and gives `not_a_file`, as a folder does. A
+/// FIFO, a socket, and a device give `special_file`. The check comes
+/// first, so no device opens. The open then follows no link and takes no
+/// terminal, so a name that changed meanwhile gives the same codes.
+fn touch(path: &Path) -> Result<(), FileError> {
+    let special = || FileError::new(ERR_SPECIAL_FILE, path);
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let kind = meta.file_type();
+        if kind.is_symlink() || kind.is_dir() {
+            return Err(FileError::new(ERR_NOT_A_FILE, path));
+        }
+        if !kind.is_file() {
+            return Err(special());
+        }
+    }
     let file = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .mode(0o644)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)?;
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            // `O_NOFOLLOW` meets a link.
+            Some(libc::ELOOP) => FileError::new(ERR_NOT_A_FILE, path),
+            // A FIFO without a reader, or a socket.
+            Some(libc::ENXIO) => special(),
+            _ => FileError::from_io(&error, path),
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|error| FileError::from_io(&error, path))?;
+    if !meta.is_file() {
+        return Err(special());
+    }
     file.set_modified(std::time::SystemTime::now())
+        .map_err(|error| FileError::from_io(&error, path))
 }
 
 /// Rename one path. Without `overwrite` an existing `to` stays.
@@ -397,7 +423,10 @@ fn rename(
     dry_run: bool,
     controls: &Controls,
 ) -> Result<FilesMsg, FileError> {
-    fs::symlink_metadata(from).map_err(|error| FileError::from_io(&error, from))?;
+    let meta = fs::symlink_metadata(from).map_err(|error| FileError::from_io(&error, from))?;
+    if meta.is_dir() && below(to, from) {
+        return Err(FileError::new(ERR_NAME_INVALID, to));
+    }
     if !overwrite && fs::symlink_metadata(to).is_ok() {
         return Err(FileError::new(ERR_EXISTS, to));
     }
@@ -422,6 +451,18 @@ fn rename(
         from: Some(wire(from)),
         to: Some(wire(to)),
     })
+}
+
+/// Whether the new name of a folder lies inside that folder.
+///
+/// The system refuses such a move with `EINVAL`. The check gives the
+/// dry run and the move one code: `name_invalid`. A parent that does
+/// not resolve leaves the error to the move itself.
+fn below(to: &Path, folder: &Path) -> bool {
+    let (Some(parent), Ok(folder)) = (to.parent(), fs::canonicalize(folder)) else {
+        return false;
+    };
+    fs::canonicalize(parent).is_ok_and(|parent| parent.starts_with(folder))
 }
 
 /// Remove one path. A folder with content needs `recursive`.
