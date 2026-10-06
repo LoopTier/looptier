@@ -1011,6 +1011,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-file-plan-more",
     "usage-file-rm-empty-path",
     "usage-file-mv-cross-point",
+    "usage-file-mv-empty-path",
     "msg-file-rm-stopped",
     "msg-file-rm-stopped-no-count",
 ];

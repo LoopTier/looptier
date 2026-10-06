@@ -1487,6 +1487,16 @@ fn main() {
             } => {
                 let (from_point, from) = defaults::split_remote(&source);
                 let (to_point, to) = defaults::split_remote(&target);
+                // An unset variable of a shell must never move the home.
+                // `~` and `.` still name it.
+                if from.is_empty() || to.is_empty() {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-mv-empty-path")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
                 let point = connect_point(&cat, one_point(&cat, from_point, to_point));
                 let args = commands::files::MvArgs {
                     point: point.value.clone(),

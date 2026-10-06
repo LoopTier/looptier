@@ -14,6 +14,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::services::{Fixture, Guard, Output, wait_for_output_within};
 
+/// The usage line of an empty `file rm` path, with its prefix.
+const RM_EMPTY_LINE: &str =
+    "error: file rm needs a path. An empty path names no file. To name the home folder, write ~.";
+
+/// The usage line of an empty `file mv` path, with its prefix.
+const MV_EMPTY_LINE: &str = "error: file mv needs a path on both sides. An empty path names no file. To name the home folder, write ~.";
+
 /// The bound of one state that a removal case waits for.
 const STATE_BOUND: Duration = Duration::from_secs(20);
 
@@ -263,6 +270,31 @@ async fn mv() {
     );
     assert!(home.join("b").exists(), "nothing moved");
 
+    // An empty path on either side is a usage error before any stream.
+    for (from, to) in [
+        (manage.remote(""), manage.remote("x")),
+        (manage.remote("b"), manage.remote("")),
+        (manage.remote("b"), String::new()),
+    ] {
+        let empty = manage.file(&["mv", &from, &to]).await;
+        assert_eq!(empty.code, 2, "{from} {to}: {}", empty.stderr);
+        assert_eq!(
+            empty.stderr.lines().collect::<Vec<_>>(),
+            vec![MV_EMPTY_LINE],
+            "the usage line of {from:?} {to:?}"
+        );
+    }
+    assert!(home.join("b").exists() && !home.join("x").exists());
+
+    // The same Point in upper case and in lower case passes the check.
+    let upper = format!("{}:b", manage.fixture.target_prefix().to_ascii_uppercase());
+    let lower = format!("{}:b2", manage.fixture.target_prefix().to_ascii_lowercase());
+    let cased = manage.file(&["mv", &upper, &lower]).await;
+    assert_eq!(cased.code, 0, "one Point in two cases: {}", cased.stderr);
+    assert!(!home.join("b").exists());
+    assert_eq!(std::fs::read(home.join("b2")).expect("read"), b"A");
+    std::fs::rename(home.join("b2"), home.join("b")).expect("rename back");
+
     // The default Point names another Point than the prefix.
     let defaulted = manage
         .file_env(
@@ -323,15 +355,15 @@ async fn rm() {
     assert!(!home.join("dir").exists());
 
     std::fs::write(home.join("keep"), b"K").expect("write");
-    let empty = manage.file(&["rm", &manage.remote(""), "-r"]).await;
-    assert_eq!(empty.code, 2, "an empty path: {}", empty.stderr);
-    assert!(
-        empty
-            .stderr
-            .contains("file rm needs a path after the colon. To name the home folder, write ~."),
-        "{}",
-        empty.stderr
-    );
+    for empty_path in [manage.remote(""), String::new()] {
+        let empty = manage.file(&["rm", &empty_path, "-r"]).await;
+        assert_eq!(empty.code, 2, "an empty path: {}", empty.stderr);
+        assert_eq!(
+            empty.stderr.lines().collect::<Vec<_>>(),
+            vec![RM_EMPTY_LINE],
+            "the usage line fits {empty_path:?}"
+        );
+    }
     assert!(home.join("keep").exists(), "the home keeps its content");
 
     let planned = manage
@@ -462,14 +494,17 @@ async fn errors_and_json() {
     if !denied {
         return;
     }
-    for output in &outputs {
+    // Each error names the path that the call failed on: the new name
+    // for `mkdir`, `touch`, and `mv`, the removed name for `rm`.
+    for (output, name) in outputs.iter().zip(["d", "new", "y", "x"]) {
         assert_eq!(output.code, 1, "{}", output.stderr);
-        assert!(
-            output
-                .stderr
-                .contains(&format!("permission denied: {}", text(&locked))),
-            "the error names the path: {}",
-            output.stderr
+        assert_eq!(
+            output.stderr.lines().collect::<Vec<_>>(),
+            vec![format!(
+                "error: permission denied: {}",
+                text(&locked.join(name))
+            )],
+            "the error names the path"
         );
         assert!(output.stdout.is_empty(), "no JSON on a failure");
     }

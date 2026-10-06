@@ -462,6 +462,14 @@ impl FilesService {
                 dry_run,
                 ..
             } => {
+                // A rename refuses an empty path on either side, as a
+                // remove does. `~` and `.` still name the home.
+                if from.is_empty() || to.is_empty() {
+                    let error = FileError::new(lptr_ipc::ERR_NAME_INVALID, &PathBuf::new());
+                    let _ = send_error(&mut stream, &error).await;
+                    stream.close().await;
+                    return;
+                }
                 let request = manage::ManageRequest::Rename {
                     from: fs::resolve(&home, &from),
                     to: fs::resolve(&home, &to),
@@ -476,9 +484,10 @@ impl FilesService {
                 dry_run,
                 ..
             } => {
-                // An empty path names the home for every other request.
-                // A remove refuses it, so an unset variable of a shell
-                // never removes the home. `~` and `.` still name it.
+                // An empty path names the home for the other requests
+                // but a rename. A remove refuses it, so an unset variable
+                // of a shell never removes the home. `~` and `.` still
+                // name it.
                 if path.is_empty() {
                     let error = FileError::new(lptr_ipc::ERR_NAME_INVALID, &PathBuf::new());
                     let _ = send_error(&mut stream, &error).await;
@@ -1308,6 +1317,51 @@ mod tests {
             other => panic!("a stat of the home: {other:?}"),
         }
         assert!(home.join("a.txt").exists(), "a dry run changes nothing");
+    }
+
+    /// A hostile Controller sends a `rename` with an empty path on one
+    /// side. The Target refuses it with `name_invalid` and moves
+    /// nothing, with and without `dry_run`. `~` still names the home.
+    ///
+    /// Falsification: drop the empty check of a rename in the stream
+    /// task. The empty source then names the home, the home moves, and
+    /// the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_rename_path_is_refused() {
+        let (dir, service) = managed();
+        let home = dir.path().to_path_buf();
+        std::fs::write(home.join("a.txt"), b"A").expect("write");
+        let outside = tempfile::TempDir::new().expect("a temporary folder");
+        let away = outside.path().join("moved");
+        let away = away.to_str().expect("a text path").to_string();
+        let rename = |from: &str, to: &str, dry_run| FilesMsg::Rename {
+            controller: None,
+            from: from.into(),
+            to: to.into(),
+            overwrite: false,
+            dry_run,
+        };
+        for dry_run in [false, true] {
+            for (from, to) in [("", away.as_str()), ("a.txt", "")] {
+                let refused = manage(&service, rename(from, to, dry_run)).await;
+                assert_eq!(
+                    code_of(&refused),
+                    lptr_ipc::ERR_NAME_INVALID,
+                    "{from:?} {to:?} {dry_run}"
+                );
+            }
+        }
+        assert!(home.join("a.txt").exists(), "the home keeps its content");
+        assert!(!outside.path().join("moved").exists(), "nothing moved");
+        let plan = manage(&service, rename("~", &away, true)).await;
+        assert_eq!(
+            plan,
+            FilesMsg::Plan {
+                entries: vec![wire(&home)],
+                more: 0,
+            },
+            "~ names the home"
+        );
     }
 
     /// A folder that the user cannot change gives `permission_denied`
