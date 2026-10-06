@@ -1173,8 +1173,11 @@ pub(crate) const FILES_WRITE_END_BOUND: tokio::time::Duration =
 
 /// What the client of a files flow sends.
 enum FilesClient {
-    /// The client asks for the end of the command, or it is gone.
+    /// The client is gone, or it sent a body that no flow takes.
     Gone,
+    /// The client asks for the stop: the person pressed Ctrl-C. A
+    /// removal forwards it to the Target. Every other flow ends.
+    Stop,
     /// One chunk of the bytes of a write.
     Chunk(Vec<u8>),
     /// The end of the bytes of a write, with their SHA-256.
@@ -1243,11 +1246,14 @@ async fn read_files_client(
         permit.forget();
         let message: Result<ClientMsg, CodecError> = read_msg(&mut reader).await;
         let input = match message {
-            Ok(ClientMsg::Input { body }) => decode_body::<FilePutInput>(&body)
-                .ok()
-                .and_then(tree_input)
-                // A stop input, and every other body, end the client.
-                .unwrap_or(FilesClient::Gone),
+            Ok(ClientMsg::Input { body }) => match decode_body::<StopInput>(&body) {
+                Ok(StopInput { stop: true }) => FilesClient::Stop,
+                _ => decode_body::<FilePutInput>(&body)
+                    .ok()
+                    .and_then(tree_input)
+                    // Every other body ends the client.
+                    .unwrap_or(FilesClient::Gone),
+            },
             Ok(ClientMsg::Request { .. }) | Err(_) => FilesClient::Gone,
         };
         let gone = matches!(input, FilesClient::Gone);
@@ -1286,6 +1292,10 @@ async fn handle_files_flow(
         request,
         lptr_cap_files::files_msg::FilesMsg::TreeRead { .. }
             | lptr_cap_files::files_msg::FilesMsg::TreeWrite { .. }
+    );
+    let removal = matches!(
+        request,
+        lptr_cap_files::files_msg::FilesMsg::Remove { dry_run: false, .. }
     );
     // The codec checks every bound of the request.
     let Ok(body) = lptr_cap_files::files_msg::encode(&request) else {
@@ -1337,6 +1347,7 @@ async fn handle_files_flow(
     let result = match cmd {
         CMD_FILE_LS => relay_listing(&mut target, writer).await,
         CMD_FILE_STAT => relay_stat(&mut target, writer).await,
+        CMD_FILE_RM if removal => relay_removal(&mut target, writer).await,
         CMD_FILE_MKDIR | CMD_FILE_TOUCH | CMD_FILE_MV | CMD_FILE_RM => {
             relay_manage(&mut target, writer).await
         }
@@ -1720,8 +1731,9 @@ async fn relay_stat(
 
 /// Relay the one answer of a manage request to the client.
 ///
-/// `done`, `removed`, and `plan` become the final result. An error of
-/// the Target becomes the final error.
+/// `done` and `plan` become the final result. An error of the Target
+/// becomes the final error. A removal that is no dry run takes
+/// [`relay_removal`].
 async fn relay_manage(
     target: &mut FilesTarget<'_>,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
@@ -1741,10 +1753,6 @@ async fn relay_manage(
             from: from.map(bytes),
             to: to.map(bytes),
         },
-        FilesMsg::Removed { path, count } => FileManageResult::Removed {
-            path: path.0,
-            count,
-        },
         FilesMsg::Plan { entries, more } => FileManageResult::Plan {
             entries: entries.into_iter().map(bytes).collect(),
             more,
@@ -1763,6 +1771,110 @@ async fn relay_manage(
         Err(_) => exec_session_lost(),
     };
     timed_write_msg(writer, &reply).await
+}
+
+/// Relay a removal that is no dry run to the client.
+///
+/// The Target answers `removing` at once. The flow then sends the
+/// removing update, and the first-reply bound of this flow and of the
+/// client ends there. The wait for `removed` or `error` has no fixed
+/// limit: a large tree takes long. A stop of the client goes to the
+/// Target as `stop {}`, once, and the flow waits on for the answer. A
+/// client that goes closes the stream, and the Target stops too. A lost
+/// Session ends the wait with its error.
+async fn relay_removal(
+    target: &mut FilesTarget<'_>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    use lptr_cap_files::files_msg::FilesMsg;
+    let first = tokio::time::Instant::now() + target.bound;
+    let mut removing = false;
+    let mut stop_sent = false;
+    loop {
+        let deadline = if removing {
+            // No fixed limit: the wait ends with the answer, the end of
+            // the stream, or the client.
+            None
+        } else {
+            Some(first)
+        };
+        let next = async {
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, target.handle.recv()).await,
+                None => Ok(target.handle.recv().await),
+            }
+        };
+        let event = tokio::select! {
+            event = next => event,
+            input = target.client.recv(), if !stop_sent => {
+                if !matches!(input, Some(FilesClient::Stop)) {
+                    return Ok(());
+                }
+                stop_sent = true;
+                let Ok(body) = lptr_cap_files::files_msg::encode(&FilesMsg::Stop {}) else {
+                    return timed_write_msg(writer, &exec_session_lost()).await;
+                };
+                match target.send_within_credit(body).await {
+                    CreditWait::Ready => continue,
+                    CreditWait::ClientGone => return Ok(()),
+                    CreditWait::Early(event) => Ok(event),
+                }
+            }
+            () = target.client_closed.closed() => return Ok(()),
+        };
+        let body = match event {
+            Err(_) => return files_wait_end(&FilesNext::Silent, writer).await,
+            Ok(Some(StreamEvent::Data(body))) => body,
+            Ok(Some(StreamEvent::Credit(bytes))) => {
+                target.add_credit(bytes);
+                continue;
+            }
+            Ok(Some(StreamEvent::Closed) | None) => {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        let Ok(message) = lptr_cap_files::files_msg::decode(&body) else {
+            let reply = target.violation().await;
+            return timed_write_msg(writer, &reply).await;
+        };
+        target.grant(taken).await;
+        match (message, removing) {
+            (FilesMsg::Removing {}, false) => {
+                removing = true;
+                let body = encode_body(&FileRmUpdate::Removing {})?;
+                timed_write_msg(writer, &ServerMsg::Update { body }).await?;
+            }
+            (
+                FilesMsg::Removed {
+                    path,
+                    count,
+                    stopped,
+                },
+                true,
+            ) => {
+                let result = FileManageResult::Removed {
+                    path: path.0,
+                    count,
+                    stopped,
+                };
+                let reply = match encode_body(&result) {
+                    Ok(body) => ServerMsg::ok_result(body),
+                    Err(_) => exec_session_lost(),
+                };
+                return timed_write_msg(writer, &reply).await;
+            }
+            (FilesMsg::Error { code, path, errno }, _) => {
+                let error = file_error(&code, path.map(|path| path.0), errno);
+                return timed_write_msg(writer, &ServerMsg::err(error)).await;
+            }
+            // Every other message breaks the order of a removal.
+            _ => {
+                let reply = target.violation().await;
+                return timed_write_msg(writer, &reply).await;
+            }
+        }
+    }
 }
 
 /// Relay a read of one file to the client.
@@ -1965,7 +2077,7 @@ async fn relay_tree_write(
                     }
                     // The client went: the close of the stream cancels
                     // the write.
-                    Some(FilesClient::Gone) | None => return Ok(()),
+                    Some(FilesClient::Gone | FilesClient::Stop) | None => return Ok(()),
                 };
                 for message in messages {
                     let Ok(body) = encode(&message) else {
@@ -2108,7 +2220,7 @@ async fn relay_write(
                 return timed_write_msg(writer, &reply).await;
             }
             // The client went: the close of the stream cancels the write.
-            Some(FilesClient::Gone) | None => return Ok(()),
+            Some(FilesClient::Gone | FilesClient::Stop) | None => return Ok(()),
         };
         let Ok(body) = encode(&FilesMsg::WriteEnd { sha256 }) else {
             let reply = target.violation().await;

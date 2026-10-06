@@ -2,14 +2,24 @@
 //!
 //! A Controller makes a folder, touches a file, renames a path, or
 //! removes a path on the Target. Each request gets one answer: `done`,
-//! `removed`, or, with `dry_run`, the `plan` of the paths that would
-//! change. A dry run changes nothing. Every call blocks, so the stream
-//! task runs it on the blocking pool.
+//! or, with `dry_run`, the `plan` of the paths that would change. A
+//! removal answers `removing` first and `removed` at its end. A dry run
+//! changes nothing. Every call blocks, so the stream task runs it on the
+//! blocking pool.
 
+use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::io::Errno;
 
 use lptr_ipc::{ERR_EXISTS, ERR_NAME_INVALID, ERR_NOT_EMPTY};
 
@@ -61,7 +71,7 @@ fn wire(path: &Path) -> WireBytes {
 ///
 /// A root and a path that ends in `..` give `name_invalid`. The home
 /// itself passes, as `~` and `.` name it. The stream task refuses an
-/// empty `remove` path before it resolves the path.
+/// empty `remove` or `rename` path before it resolves the path.
 fn checked(path: &Path) -> Result<&Path, FileError> {
     match path.file_name() {
         Some(_) => Ok(path),
@@ -72,22 +82,34 @@ fn checked(path: &Path) -> Result<&Path, FileError> {
 /// A plan of the paths that a request would change.
 ///
 /// The plan keeps the paths that fit one body. `more` counts the rest.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Plan {
     /// The listed paths.
     entries: Vec<WireBytes>,
     /// The bytes of the listed paths.
     used: usize,
+    /// The bytes that the listed paths may take.
+    limit: usize,
     /// The paths that did not fit.
     more: u64,
 }
 
 impl Plan {
+    /// An empty plan whose paths may take `limit` bytes.
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            used: 0,
+            limit,
+            more: 0,
+        }
+    }
+
     /// Add one path.
     fn add(&mut self, path: &Path) {
         let path = wire(path);
         let cost = path.len() + PLAN_PATH_OVERHEAD;
-        if self.more == 0 && self.used + cost <= PLAN_BYTES {
+        if self.more == 0 && self.used + cost <= self.limit {
             self.used += cost;
             self.entries.push(path);
         } else {
@@ -104,31 +126,222 @@ impl Plan {
     }
 }
 
-/// Visit a folder tree without a follow of a link, the content before
-/// its folder. The answer is the number of visited paths.
-fn walk_down(root: &Path, visit: &mut impl FnMut(&Path)) -> Result<u64, FileError> {
-    let mut count = 0u64;
-    let mut stack = vec![(root.to_path_buf(), false)];
-    while let Some((path, opened)) = stack.pop() {
-        let meta =
-            fs::symlink_metadata(&path).map_err(|error| FileError::from_io(&error, &path))?;
-        if meta.is_dir() && !opened {
-            stack.push((path.clone(), true));
-            let entries = fs::read_dir(&path).map_err(|error| FileError::from_io(&error, &path))?;
-            for entry in entries {
-                let entry = entry.map_err(|error| FileError::from_io(&error, &path))?;
-                stack.push((entry.path(), false));
+/// The controls of one manage request.
+#[derive(Debug, Clone)]
+pub(crate) struct Controls {
+    /// Set when the Controller asks for the stop, or when the stream
+    /// closes. A removal checks it before each entry.
+    pub(crate) stop: Arc<AtomicBool>,
+    /// The wait before each entry of a removal. Only a test sets it.
+    pub(crate) entry_delay: Duration,
+    /// The bytes that the paths of one plan may take.
+    pub(crate) plan_bytes: usize,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            entry_delay: Duration::ZERO,
+            plan_bytes: PLAN_BYTES,
+        }
+    }
+}
+
+impl Controls {
+    /// Whether the walk stops before its next entry.
+    ///
+    /// The wait of a test comes first, so a stop during the wait counts.
+    fn stopped(&self) -> bool {
+        if !self.entry_delay.is_zero() {
+            std::thread::sleep(self.entry_delay);
+        }
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+/// The end of a removal walk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Removal {
+    /// The paths that went, or that the plan holds.
+    count: u64,
+    /// Whether the walk stopped before its end.
+    stopped: bool,
+}
+
+/// One open folder of a walk.
+struct OpenFolder {
+    /// The entry reader of the folder. Its descriptor opens the children.
+    dir: Dir,
+    /// The name of the folder in its parent.
+    name: CString,
+    /// The absolute path of the folder, for the plan and the errors.
+    path: PathBuf,
+    /// The entries that this pass over the folder removed.
+    removed: u64,
+}
+
+/// The flags that open one folder of a walk: never through a link.
+fn folder_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// Map an error of the system on one path to its protocol error.
+fn walk_error(error: Errno, path: &Path) -> FileError {
+    FileError::from_io(&io::Error::from(error), path)
+}
+
+/// Walk one folder tree, the content before its folder, and remove or
+/// plan each path.
+///
+/// The walk opens each folder with `O_NOFOLLOW` under its parent and
+/// never descends into a link. It removes a link as a link. Without a
+/// plan each path goes when the walk meets it, and the count grows with
+/// each removal. The walk checks the stop before each entry. A stop
+/// keeps the rest of the tree. The walk holds one open folder per level,
+/// so its memory grows with the depth, not with the width.
+///
+/// A folder that is not empty at its end gets one more pass. That pass
+/// takes an entry that the reader skipped or that appeared meanwhile. A
+/// pass that removes nothing ends the walk with `not_empty`.
+fn walk(
+    root: &Path,
+    controls: &Controls,
+    mut plan: Option<&mut Plan>,
+) -> Result<Removal, FileError> {
+    let mut removal = Removal::default();
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+        return Err(FileError::new(ERR_NAME_INVALID, root));
+    };
+    let name = CString::new(name.as_bytes()).map_err(|_| FileError::new(ERR_NAME_INVALID, root))?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let top = rustix::fs::open(parent, flags, Mode::empty())
+        .map_err(|error| walk_error(error, parent))?;
+    if controls.stopped() {
+        removal.stopped = true;
+        return Ok(removal);
+    }
+    let folder = match rustix::fs::openat(&top, &name, folder_flags(), Mode::empty()) {
+        Ok(folder) => folder,
+        // The root is no folder now: it goes as one entry.
+        Err(Errno::NOTDIR | Errno::LOOP) => {
+            match plan {
+                Some(plan) => plan.add(root),
+                None => rustix::fs::unlinkat(&top, &name, AtFlags::empty())
+                    .map_err(|error| walk_error(error, root))?,
             }
+            removal.count = 1;
+            return Ok(removal);
+        }
+        Err(error) => return Err(walk_error(error, root)),
+    };
+    let dir = Dir::new(folder).map_err(|error| walk_error(error, root))?;
+    let mut stack = vec![OpenFolder {
+        dir,
+        name,
+        path: root.to_path_buf(),
+        removed: 0,
+    }];
+    while let Some(open) = stack.last_mut() {
+        let entry = match open.dir.read() {
+            Some(Ok(entry)) => entry,
+            Some(Err(error)) => return Err(walk_error(error, &open.path)),
+            None => {
+                if controls.stopped() {
+                    removal.stopped = true;
+                    return Ok(removal);
+                }
+                let Some(mut done) = stack.pop() else {
+                    break;
+                };
+                let held = match stack.last() {
+                    Some(parent) => parent.dir.fd(),
+                    None => Ok(top.as_fd()),
+                };
+                let held = held.map_err(|error| walk_error(error, &done.path))?;
+                let Some(plan) = plan.as_deref_mut() else {
+                    match rustix::fs::unlinkat(held, &done.name, AtFlags::REMOVEDIR) {
+                        Ok(()) => {
+                            removal.count += 1;
+                            if let Some(parent) = stack.last_mut() {
+                                parent.removed += 1;
+                            }
+                        }
+                        // POSIX allows `EEXIST` for a folder with content.
+                        Err(Errno::NOTEMPTY | Errno::EXIST) if done.removed > 0 => {
+                            done.dir.rewind();
+                            done.removed = 0;
+                            stack.push(done);
+                        }
+                        Err(Errno::NOTEMPTY | Errno::EXIST) => {
+                            return Err(FileError::new(ERR_NOT_EMPTY, &done.path));
+                        }
+                        Err(error) => return Err(walk_error(error, &done.path)),
+                    }
+                    continue;
+                };
+                plan.add(&done.path);
+                removal.count += 1;
+                continue;
+            }
+        };
+        let child = entry.file_name();
+        if child == c"." || child == c".." {
             continue;
         }
-        visit(&path);
-        count += 1;
+        if controls.stopped() {
+            removal.stopped = true;
+            return Ok(removal);
+        }
+        let path = open
+            .path
+            .join(std::ffi::OsStr::from_bytes(child.to_bytes()));
+        let fd = open
+            .dir
+            .fd()
+            .map_err(|error| walk_error(error, &open.path))?;
+        let folder = match entry.file_type() {
+            FileType::Directory => true,
+            FileType::Unknown => rustix::fs::statat(fd, child, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory),
+            _ => false,
+        };
+        if folder {
+            match rustix::fs::openat(fd, child, folder_flags(), Mode::empty()) {
+                Ok(opened) => {
+                    let dir = Dir::new(opened).map_err(|error| walk_error(error, &path))?;
+                    let name = child.to_owned();
+                    stack.push(OpenFolder {
+                        dir,
+                        name,
+                        path,
+                        removed: 0,
+                    });
+                    continue;
+                }
+                // The folder became a link or a file: it goes as one.
+                Err(Errno::NOTDIR | Errno::LOOP) => {}
+                // Another process took the folder meanwhile.
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(walk_error(error, &path)),
+            }
+        }
+        match plan.as_deref_mut() {
+            Some(plan) => plan.add(&path),
+            None => match rustix::fs::unlinkat(fd, child, AtFlags::empty()) {
+                Ok(()) => open.removed += 1,
+                // Another process took the entry meanwhile.
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(walk_error(error, &path)),
+            },
+        }
+        removal.count += 1;
     }
-    Ok(count)
+    Ok(removal)
 }
 
 /// Run one manage request and give its answer.
-pub(crate) fn run(request: &ManageRequest) -> Result<FilesMsg, FileError> {
+pub(crate) fn run(request: &ManageRequest, controls: &Controls) -> Result<FilesMsg, FileError> {
     match request {
         ManageRequest::Mkdir(path) => {
             let path = checked(path)?;
@@ -153,12 +366,12 @@ pub(crate) fn run(request: &ManageRequest) -> Result<FilesMsg, FileError> {
             to,
             overwrite,
             dry_run,
-        } => rename(checked(from)?, checked(to)?, *overwrite, *dry_run),
+        } => rename(checked(from)?, checked(to)?, *overwrite, *dry_run, controls),
         ManageRequest::Remove {
             path,
             recursive,
             dry_run,
-        } => remove(checked(path)?, *recursive, *dry_run),
+        } => remove(checked(path)?, *recursive, *dry_run, controls),
     }
 }
 
@@ -177,13 +390,19 @@ fn touch(path: &Path) -> io::Result<()> {
 }
 
 /// Rename one path. Without `overwrite` an existing `to` stays.
-fn rename(from: &Path, to: &Path, overwrite: bool, dry_run: bool) -> Result<FilesMsg, FileError> {
+fn rename(
+    from: &Path,
+    to: &Path,
+    overwrite: bool,
+    dry_run: bool,
+    controls: &Controls,
+) -> Result<FilesMsg, FileError> {
     fs::symlink_metadata(from).map_err(|error| FileError::from_io(&error, from))?;
     if !overwrite && fs::symlink_metadata(to).is_ok() {
         return Err(FileError::new(ERR_EXISTS, to));
     }
     if dry_run {
-        let mut plan = Plan::default();
+        let mut plan = Plan::new(controls.plan_bytes);
         plan.add(from);
         return Ok(plan.message());
     }
@@ -209,8 +428,14 @@ fn rename(from: &Path, to: &Path, overwrite: bool, dry_run: bool) -> Result<File
 ///
 /// Without `recursive` a folder goes with one `rmdir`. The system then
 /// refuses a folder with content, also a child that appeared a moment
-/// ago. A dry run reads the folder, because it changes nothing.
-fn remove(path: &Path, recursive: bool, dry_run: bool) -> Result<FilesMsg, FileError> {
+/// ago. With it the folder goes in one walk that counts as it removes.
+/// A dry run reads the folder, because it changes nothing.
+fn remove(
+    path: &Path,
+    recursive: bool,
+    dry_run: bool,
+    controls: &Controls,
+) -> Result<FilesMsg, FileError> {
     let meta = fs::symlink_metadata(path).map_err(|error| FileError::from_io(&error, path))?;
     let folder = meta.is_dir();
     if dry_run {
@@ -223,31 +448,77 @@ fn remove(path: &Path, recursive: bool, dry_run: bool) -> Result<FilesMsg, FileE
                 return Err(FileError::new(ERR_NOT_EMPTY, path));
             }
         }
-        let mut plan = Plan::default();
+        let mut plan = Plan::new(controls.plan_bytes);
         if folder {
-            walk_down(path, &mut |visited| plan.add(visited))?;
+            walk(path, controls, Some(&mut plan))?;
         } else {
             plan.add(path);
         }
         return Ok(plan.message());
     }
-    let count = if folder && recursive {
-        let count = walk_down(path, &mut |_| {})?;
-        fs::remove_dir_all(path).map_err(|error| FileError::from_io(&error, path))?;
-        count
+    let removal = if folder && recursive {
+        walk(path, controls, None)?
+    } else if controls.stopped() {
+        Removal {
+            count: 0,
+            stopped: true,
+        }
     } else if folder {
         fs::remove_dir(path).map_err(|error| match error.raw_os_error() {
             // POSIX allows `EEXIST` for a folder with content.
             Some(libc::ENOTEMPTY | libc::EEXIST) => FileError::new(ERR_NOT_EMPTY, path),
             _ => FileError::from_io(&error, path),
         })?;
-        1
+        Removal {
+            count: 1,
+            stopped: false,
+        }
     } else {
         fs::remove_file(path).map_err(|error| FileError::from_io(&error, path))?;
-        1
+        Removal {
+            count: 1,
+            stopped: false,
+        }
     };
     Ok(FilesMsg::Removed {
         path: wire(path),
-        count,
+        count: removal.count,
+        stopped: removal.stopped,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plan longer than its limit lists the paths that fit and counts
+    /// the rest in `more`. The two parts name every path once.
+    ///
+    /// Falsification: let `Plan::add` count no path in `more`. The sum
+    /// then falls short, and the test goes RED.
+    #[test]
+    fn a_long_plan_counts_the_rest() {
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).expect("mkdir");
+        for index in 0..40 {
+            std::fs::write(tree.join(format!("file-{index:03}")), b"x").expect("write");
+        }
+        let controls = Controls {
+            plan_bytes: 1_000,
+            ..Controls::default()
+        };
+        let request = ManageRequest::Remove {
+            path: tree.clone(),
+            recursive: true,
+            dry_run: true,
+        };
+        let FilesMsg::Plan { entries, more } = run(&request, &controls).expect("a plan") else {
+            panic!("a plan answer");
+        };
+        assert!(more > 0, "the limit cuts the list: {}", entries.len());
+        assert!(!entries.is_empty(), "the list holds the first paths");
+        assert_eq!(entries.len() as u64 + more, 41, "the folder and 40 files");
+        assert!(tree.join("file-039").exists(), "a dry run changes nothing");
+    }
 }

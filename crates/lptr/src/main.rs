@@ -1527,7 +1527,16 @@ fn main() {
                     dry_run,
                     json,
                 };
-                let result = run_async(commands::files::run_rm(&cat, &data_dir, args));
+                let mut ended = commands::files::RmEnd::Done;
+                let result = run_async(async {
+                    ended = commands::files::run_rm(&cat, &data_dir, args).await?;
+                    Ok(())
+                });
+                // A stopped removal printed its count. The code is the
+                // code of an error.
+                if ended == commands::files::RmEnd::Stopped {
+                    process::exit(lptr_ipc::EXIT_CODE_ERROR);
+                }
                 with_point_note(&cat, &point, result)
             }
             FileAction::Terminal {

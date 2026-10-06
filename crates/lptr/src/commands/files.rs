@@ -25,8 +25,8 @@ use lptr_ipc::{
     ERR_NOT_A_FILE, ERR_NOT_A_FOLDER, ERR_SPECIAL_FILE, FILE_ARG_PATH, FileEntry, FileLsParams,
     FileLsResult, FileLsUpdate, FileManageResult, FileMvParams, FilePathParams, FilePutInput,
     FilePutParams, FilePutResult, FilePutUpdate, FileReadParams, FileReadResult, FileReadUpdate,
-    FileRmParams, FileStatParams, FileStatResult, FileTreeResult, FileTreeWritten, IpcError,
-    MAX_PUT_INPUT_DATA,
+    FileRmParams, FileRmUpdate, FileStatParams, FileStatResult, FileTreeResult, FileTreeWritten,
+    IpcError, MAX_PUT_INPUT_DATA,
 };
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
@@ -259,8 +259,27 @@ pub async fn run_mv(cat: &Catalog, data_dir: &Path, args: MvArgs) -> Result<(), 
     print_manage(cat, &result, args.json, "msg-file-plan-move")
 }
 
+/// How a `file rm` ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RmEnd {
+    /// The path went, or the plan is printed.
+    Done,
+    /// The person pressed Ctrl-C, and the removal stopped. The count is
+    /// printed when it arrived, and the code is 1.
+    Stopped,
+}
+
+/// The longest wait for the count of a stopped removal.
+const REMOVAL_STOP_WAIT: Duration = Duration::from_secs(5);
+
 /// Run `file rm` and print the removed path and count, or the plan.
-pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<(), ClientError> {
+///
+/// A removal waits with no fixed limit after the Target starts it. The
+/// first Ctrl-C asks the Target to stop before its next entry. The
+/// command then prints the count of the removed paths on stderr. It
+/// waits at most 5 s for that count. A second Ctrl-C ends the command
+/// at once, and the closed stream stops the Target too.
+pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<RmEnd, ClientError> {
     let params = lptr_ipc::encode_body(&FileRmParams {
         point: args.point,
         path: args.path,
@@ -268,9 +287,84 @@ pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<(), 
         dry_run: args.dry_run,
         network: args.network,
     });
-    let result = manage_call(data_dir, CMD_FILE_RM, params).await?;
-    print_manage(cat, &result, args.json, "msg-file-plan-remove")
+    if args.dry_run {
+        let result = manage_call(data_dir, CMD_FILE_RM, params).await?;
+        print_manage(cat, &result, args.json, "msg-file-plan-remove")?;
+        return Ok(RmEnd::Done);
+    }
+    let params = params.map_err(|error| ClientError::Protocol(error.to_string()))?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let interrupt = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = stop_tx.send(());
+            // The second Ctrl-C does not wait for the count.
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(EXIT_INTERRUPTED);
+            }
+        }
+    });
+    let end = client::call_stream_stoppable(
+        data_dir,
+        CMD_FILE_RM,
+        &params,
+        |body| {
+            let FileRmUpdate::Removing {} = lptr_ipc::decode_body(body)
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            Ok(())
+        },
+        stop_rx,
+        REMOVAL_STOP_WAIT,
+    )
+    .await;
+    interrupt.abort();
+    let body = match end? {
+        StreamEnd::Final(Some(body)) => body,
+        StreamEnd::Stopped => {
+            eprintln!("{}", cat.get("msg-file-rm-stopped-no-count"));
+            return Ok(RmEnd::Stopped);
+        }
+        StreamEnd::Final(None) => {
+            return Err(ClientError::Protocol(
+                "the removal has no result".to_string(),
+            ));
+        }
+    };
+    let result: FileManageResult =
+        lptr_ipc::decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    match &result {
+        FileManageResult::Removed {
+            path,
+            count,
+            stopped: true,
+        } => {
+            if args.json {
+                print_line(manage_json(&result));
+            } else {
+                eprintln!(
+                    "{}",
+                    cat.get2(
+                        "msg-file-rm-stopped",
+                        "path",
+                        &visible_bytes(path),
+                        "count",
+                        &count.to_string(),
+                    )
+                );
+            }
+            Ok(RmEnd::Stopped)
+        }
+        FileManageResult::Removed { .. } => {
+            print_manage(cat, &result, args.json, "msg-file-plan-remove")?;
+            Ok(RmEnd::Done)
+        }
+        _ => Err(ClientError::Protocol(
+            "a removal answered no removal".to_string(),
+        )),
+    }
 }
+
+/// The exit code of a command that Ctrl-C ended.
+const EXIT_INTERRUPTED: i32 = 130;
 
 /// Print the result of one manage command.
 ///
@@ -307,7 +401,7 @@ fn print_manage(
                 "a manage result without a path".to_string(),
             ));
         }
-        FileManageResult::Removed { path, count } => print_line(cat.get2(
+        FileManageResult::Removed { path, count, .. } => print_line(cat.get2(
             "msg-file-removed",
             "path",
             &visible_bytes(path),
@@ -340,10 +434,17 @@ fn manage_json(result: &FileManageResult) -> serde_json::Value {
                 }
             }
         }
-        FileManageResult::Removed { path, count } => {
+        FileManageResult::Removed {
+            path,
+            count,
+            stopped,
+        } => {
             object.insert("type".into(), "removed".into());
             put_bytes(&mut object, "path", path);
             object.insert("count".into(), (*count).into());
+            if *stopped {
+                object.insert("stopped".into(), true.into());
+            }
         }
         FileManageResult::Plan { entries, more } => {
             object.insert("type".into(), "plan".into());

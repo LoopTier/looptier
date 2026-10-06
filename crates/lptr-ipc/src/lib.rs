@@ -625,8 +625,10 @@ pub const CMD_FILE_TOUCH: &str = "file_touch";
 pub const CMD_FILE_MV: &str = "file_mv";
 /// Command name: remove one path on a Point.
 ///
-/// The reply is one final with [`FileManageResult::Removed`], or with
-/// [`FileManageResult::Plan`] for a dry run.
+/// A removal sends one [`FileRmUpdate::Removing`] update, then one final
+/// with [`FileManageResult::Removed`]. A dry run sends one final with
+/// [`FileManageResult::Plan`]. The client may send one [`StopInput`]: the
+/// Target then stops before its next entry.
 pub const CMD_FILE_RM: &str = "file_rm";
 
 /// Every request kind of the IPC surface.
@@ -1692,13 +1694,17 @@ pub enum FileManageResult {
         )]
         to: Option<Vec<u8>>,
     },
-    /// The path is gone.
+    /// The path is gone, or the removal stopped.
     Removed {
         /// The removed path.
         #[serde(with = "serde_bytes")]
         path: Vec<u8>,
         /// The number of removed paths: the path and its content.
         count: u64,
+        /// Whether the removal stopped before its end. The rest of the
+        /// tree then stays, and `count` names the paths that went.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
     /// The paths that the request would change. Nothing changed.
     Plan {
@@ -1708,6 +1714,17 @@ pub enum FileManageResult {
         /// The number of paths that the list leaves out.
         more: u64,
     },
+}
+
+/// One update of the `file_rm` reply stream.
+///
+/// A removal that is no dry run sends it once, when the Target starts
+/// the removal. The client then waits with no fixed limit for the final.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileRmUpdate {
+    /// The Target removes the path now.
+    Removing {},
 }
 
 /// Parameters for the `file_cat` and `file_get` commands.
@@ -3171,6 +3188,27 @@ mod tests {
         assert_eq!(ERR_CWD_UNREADABLE, "cwd_unreadable");
         assert_eq!(ERR_SPAWN_FAILED, "spawn_failed");
         assert_eq!(ERR_SESSION_LOST, "session_lost");
+    }
+
+    /// The removal bodies round-trip. A stopped removal carries its
+    /// flag, and a whole one leaves the flag out of the body.
+    #[test]
+    fn removal_bodies_round_trip() {
+        let update = encode_body(&FileRmUpdate::Removing {}).expect("the update must encode");
+        let back: FileRmUpdate = decode_body(&update).expect("the update must decode");
+        assert_eq!(back, FileRmUpdate::Removing {});
+        for stopped in [false, true] {
+            let result = FileManageResult::Removed {
+                path: b"/x".to_vec(),
+                count: 7,
+                stopped,
+            };
+            let body = encode_body(&result).expect("the result must encode");
+            let back: FileManageResult = decode_body(&body).expect("the result must decode");
+            assert_eq!(back, result);
+            let named = body.windows(7).any(|window| window == b"stopped");
+            assert_eq!(named, stopped, "the flag travels only when set");
+        }
     }
 
     /// The registry bodies round-trip through the embedded CBOR codec.

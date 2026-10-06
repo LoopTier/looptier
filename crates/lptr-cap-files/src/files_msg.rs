@@ -521,12 +521,27 @@ pub enum FilesMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<WireBytes>,
     },
+    /// The first answer to a `remove` that is no dry run: the removal
+    /// runs.
+    ///
+    /// The Controller then waits with no fixed limit for
+    /// [`FilesMsg::Removed`] or an error. It may send [`FilesMsg::Stop`].
+    Removing {},
+    /// The request of the Controller to stop a running removal.
+    ///
+    /// The Target stops before its next entry. A closed stream stops it
+    /// the same way.
+    Stop {},
     /// The answer to a done `remove`.
     Removed {
-        /// The absolute path that went.
+        /// The absolute path that went, or the path of a stopped removal.
         path: WireBytes,
         /// The number of paths that went: the folder and its content.
         count: u64,
+        /// Whether the removal stopped before its end. The rest of the
+        /// tree then stays.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
     /// The answer to a dry run: the absolute paths that would change.
     Plan {
@@ -638,6 +653,8 @@ impl FilesMsg {
             FilesMsg::Rename { .. } => "rename",
             FilesMsg::Remove { .. } => "remove",
             FilesMsg::Done { .. } => "done",
+            FilesMsg::Removing {} => "removing",
+            FilesMsg::Stop {} => "stop",
             FilesMsg::Removed { .. } => "removed",
             FilesMsg::Plan { .. } => "plan",
             FilesMsg::Error { .. } => "error",
@@ -703,7 +720,10 @@ impl FilesMsg {
                 bound("path", path.len(), MAX_PATH_BYTES)?;
                 bound("name", name.len(), MAX_NAME_BYTES)
             }
-            FilesMsg::TreeDone {} | FilesMsg::TreeWritten { .. } => Ok(()),
+            FilesMsg::TreeDone {}
+            | FilesMsg::TreeWritten { .. }
+            | FilesMsg::Removing {}
+            | FilesMsg::Stop {} => Ok(()),
             FilesMsg::EntryResult {
                 rel,
                 status,
@@ -977,6 +997,18 @@ mod tests {
                 path: WireBytes::from("/home/user/in/big.bin"),
                 size: 1 << 33,
                 sha256: vec![9; SHA256_BYTES],
+            },
+            FilesMsg::Removing {},
+            FilesMsg::Stop {},
+            FilesMsg::Removed {
+                path: WireBytes::from("/home/user/tree"),
+                count: 3,
+                stopped: true,
+            },
+            FilesMsg::Removed {
+                path: WireBytes::from("/home/user/tree"),
+                count: 12,
+                stopped: false,
             },
         ];
         for message in messages {

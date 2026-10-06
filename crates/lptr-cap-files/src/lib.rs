@@ -136,6 +136,9 @@ pub struct FilesService {
     read_hooks: Arc<transfer::ReadHooks>,
     /// The test hooks of a write.
     write_hooks: Arc<transfer::WriteHooks>,
+    /// The wait before each entry of a removal, in milliseconds.
+    #[cfg(any(test, feature = "test-hooks"))]
+    removal_entry_delay_ms: AtomicU64,
     /// The Controller of the last request, as the stream task set it.
     #[cfg(any(test, feature = "test-hooks"))]
     last_controller: Mutex<Option<files_msg::ControllerInfo>>,
@@ -297,6 +300,28 @@ impl FilesService {
         self.read_hooks.released.store(true, Ordering::Release);
     }
 
+    /// Wait `delay` before each entry of every later removal.
+    ///
+    /// A small tree then takes as long as a large one. A test uses it
+    /// for a removal longer than a fixed wait, and for its stop.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn slow_removal(&self, delay: std::time::Duration) {
+        let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.removal_entry_delay_ms.store(millis, Ordering::Relaxed);
+    }
+
+    /// The controls of one manage request.
+    fn manage_controls(&self) -> manage::Controls {
+        #[allow(unused_mut)]
+        let mut controls = manage::Controls::default();
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let millis = self.removal_entry_delay_ms.load(Ordering::Relaxed);
+            controls.entry_delay = std::time::Duration::from_millis(millis);
+        }
+        controls
+    }
+
     /// The Controller of the last request, as the provider saw it.
     ///
     /// The stream task sets the value before the request runs. A test
@@ -424,11 +449,11 @@ impl FilesService {
             }
             FilesMsg::Mkdir { path, .. } => {
                 let request = manage::ManageRequest::Mkdir(fs::resolve(&home, &path));
-                answer_manage(&mut stream, request).await;
+                answer_manage(&mut stream, request, self.manage_controls()).await;
             }
             FilesMsg::Touch { path, .. } => {
                 let request = manage::ManageRequest::Touch(fs::resolve(&home, &path));
-                answer_manage(&mut stream, request).await;
+                answer_manage(&mut stream, request, self.manage_controls()).await;
             }
             FilesMsg::Rename {
                 from,
@@ -443,7 +468,7 @@ impl FilesService {
                     overwrite,
                     dry_run,
                 };
-                answer_manage(&mut stream, request).await;
+                answer_manage(&mut stream, request, self.manage_controls()).await;
             }
             FilesMsg::Remove {
                 path,
@@ -465,7 +490,12 @@ impl FilesService {
                     recursive,
                     dry_run,
                 };
-                answer_manage(&mut stream, request).await;
+                let controls = self.manage_controls();
+                if dry_run {
+                    answer_manage(&mut stream, request, controls).await;
+                } else {
+                    answer_removal(&mut stream, request, controls).await;
+                }
             }
             _ => {
                 stream.report_violation().await;
@@ -508,8 +538,61 @@ impl FilesService {
 }
 
 /// Answer one manage request: its result, its plan, or its error.
-async fn answer_manage<S: FilesStream>(stream: &mut S, request: manage::ManageRequest) {
-    let answer = tokio::task::spawn_blocking(move || manage::run(&request)).await;
+async fn answer_manage<S: FilesStream>(
+    stream: &mut S,
+    request: manage::ManageRequest,
+    controls: manage::Controls,
+) {
+    let answer = tokio::task::spawn_blocking(move || manage::run(&request, &controls)).await;
+    let message = match answer {
+        Ok(Ok(message)) => message,
+        Ok(Err(error)) => error_msg(&error),
+        Err(_) => error_msg(&FileError::new(lptr_ipc::ERR_IO_ERROR, &PathBuf::new())),
+    };
+    if let Ok(body) = files_msg::encode(&message) {
+        let _ = stream.send(body).await;
+    }
+}
+
+/// Answer a removal that is no dry run.
+///
+/// `removing` goes out first, so the Controller waits with no fixed
+/// limit. The removal then runs on the blocking pool while this task
+/// reads the stream. `stop` and the close of the stream set the stop of
+/// the walk, and the walk stops before its next entry. Every other
+/// message breaks the protocol and stops the walk too. The answer is
+/// `removed`, with `stopped` for a stop, or the error.
+async fn answer_removal<S: FilesStream>(
+    stream: &mut S,
+    request: manage::ManageRequest,
+    controls: manage::Controls,
+) {
+    let Ok(body) = files_msg::encode(&FilesMsg::Removing {}) else {
+        return;
+    };
+    if stream.send(body).await.is_err() {
+        return;
+    }
+    let stop = Arc::clone(&controls.stop);
+    let mut work = tokio::task::spawn_blocking(move || manage::run(&request, &controls));
+    let mut reading = true;
+    let answer = loop {
+        tokio::select! {
+            answer = &mut work => break answer,
+            body = stream.recv(), if reading => {
+                // One message at most: a stop, a close, or a violation.
+                reading = false;
+                stop.store(true, Ordering::Release);
+                let asked = body
+                    .as_deref()
+                    .map(files_msg::decode)
+                    .is_none_or(|message| matches!(message, Ok(FilesMsg::Stop {})));
+                if !asked {
+                    stream.report_violation().await;
+                }
+            }
+        }
+    };
     let message = match answer {
         Ok(Ok(message)) => message,
         Ok(Err(error)) => error_msg(&error),
@@ -671,6 +754,9 @@ mod tests {
         sent: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         /// The authenticated Controller of the stream.
         controller: Option<files_msg::ControllerInfo>,
+        /// Whether the stream closes after the inbound bodies. Else it
+        /// stays open and silent.
+        closes: bool,
     }
 
     impl FilesStream for TestStream {
@@ -684,6 +770,9 @@ mod tests {
 
         async fn recv(&mut self) -> Option<Vec<u8>> {
             if self.inbound.is_empty() {
+                if self.closes {
+                    return None;
+                }
                 // The peer of a test sends nothing more and keeps the
                 // stream open.
                 return std::future::pending().await;
@@ -707,6 +796,7 @@ mod tests {
                 inbound: vec![body],
                 sent,
                 controller: None,
+                closes: false,
             })
             .await;
         let mut messages = Vec::new();
@@ -900,6 +990,7 @@ mod tests {
                 inbound: vec![body],
                 sent,
                 controller: None,
+                closes: false,
             })
             .await;
         assert_eq!(answers.try_recv().ok(), Some(b"violation".to_vec()));
@@ -910,6 +1001,16 @@ mod tests {
         let mut answers = exchange(service, &request).await;
         assert_eq!(answers.len(), 1, "one answer: {answers:?}");
         answers.remove(0)
+    }
+
+    /// The last answer of a removal that is no dry run.
+    ///
+    /// The Target answers `removing` at once, then the end.
+    async fn removal(service: &Arc<FilesService>, request: FilesMsg) -> FilesMsg {
+        let mut answers = exchange(service, &request).await;
+        assert_eq!(answers.len(), 2, "two answers: {answers:?}");
+        assert_eq!(answers[0], FilesMsg::Removing {}, "removing comes first");
+        answers.remove(1)
     }
 
     /// The code of an error answer.
@@ -1074,14 +1175,15 @@ mod tests {
             dry_run,
         };
         assert_eq!(
-            manage(&service, remove("f", false, false)).await,
+            removal(&service, remove("f", false, false)).await,
             FilesMsg::Removed {
                 path: wire(&home.join("f")),
                 count: 1,
+                stopped: false,
             }
         );
         assert!(!home.join("f").exists());
-        let refused = manage(&service, remove("tree", false, false)).await;
+        let refused = removal(&service, remove("tree", false, false)).await;
         assert_eq!(code_of(&refused), lptr_ipc::ERR_NOT_EMPTY);
         assert!(tree.exists());
 
@@ -1094,10 +1196,11 @@ mod tests {
         assert!(tree.join("a/b/f7").exists(), "a dry run changes nothing");
 
         assert_eq!(
-            manage(&service, remove("tree", true, false)).await,
+            removal(&service, remove("tree", true, false)).await,
             FilesMsg::Removed {
                 path: wire(&tree),
                 count: 12,
+                stopped: false,
             }
         );
         assert!(!tree.exists());
@@ -1105,7 +1208,7 @@ mod tests {
             std::path::Path::new("/etc").exists(),
             "a link is not followed"
         );
-        let missing = manage(&service, remove("nothing", false, false)).await;
+        let missing = removal(&service, remove("nothing", false, false)).await;
         assert_eq!(code_of(&missing), lptr_ipc::ERR_NOT_FOUND);
         let root = manage(&service, remove("/", true, true)).await;
         assert_eq!(code_of(&root), lptr_ipc::ERR_NAME_INVALID);
@@ -1131,7 +1234,7 @@ mod tests {
             dry_run,
         };
 
-        let refused = manage(&service, remove("full", false)).await;
+        let refused = removal(&service, remove("full", false)).await;
         assert_eq!(code_of(&refused), lptr_ipc::ERR_NOT_EMPTY);
         let FilesMsg::Error { path, .. } = &refused else {
             panic!("an error answer: {refused:?}");
@@ -1149,10 +1252,11 @@ mod tests {
         assert_eq!(code_of(&planned), lptr_ipc::ERR_NOT_EMPTY);
 
         assert_eq!(
-            manage(&service, remove("empty", false)).await,
+            removal(&service, remove("empty", false)).await,
             FilesMsg::Removed {
                 path: wire(&home.join("empty")),
                 count: 1,
+                stopped: false,
             }
         );
         assert!(!home.join("empty").exists());
@@ -1249,7 +1353,7 @@ mod tests {
                 },
             )
             .await,
-            manage(
+            removal(
                 &service,
                 FilesMsg::Remove {
                     controller: None,
@@ -1314,6 +1418,7 @@ mod tests {
                     inbound: vec![body],
                     sent,
                     controller: authenticated.clone(),
+                    closes: false,
                 })
                 .await;
             let answer = answers.try_recv().expect("one answer");
@@ -1326,6 +1431,139 @@ mod tests {
                 authenticated,
                 "the provider sees the authenticated peer, never {forged:?}"
             );
+        }
+    }
+
+    /// A tree of `files` files under `tree`, with one link to a folder
+    /// outside the tree. The answer is the path of the outside file.
+    fn tree_with_a_link(home: &std::path::Path, files: usize) -> std::path::PathBuf {
+        let tree = home.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).expect("mkdir");
+        for index in 0..files {
+            std::fs::write(tree.join(format!("sub/f{index:03}")), b"x").expect("write");
+        }
+        let outside = home.join("outside");
+        std::fs::create_dir(&outside).expect("mkdir");
+        std::fs::write(outside.join("keep.txt"), b"KEEP").expect("write");
+        std::os::unix::fs::symlink(&outside, tree.join("link")).expect("link");
+        std::os::unix::fs::symlink(&outside, tree.join("sub/link")).expect("link");
+        outside.join("keep.txt")
+    }
+
+    /// The number of entries below a folder, the folder not counted.
+    fn entries_below(folder: &std::path::Path) -> u64 {
+        let mut count = 0;
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            count += 1;
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                count += entries_below(&entry.path());
+            }
+        }
+        count
+    }
+
+    /// A removal removes a link as a link and never enters it. The
+    /// folder behind the link keeps its file. The count names every
+    /// path of the tree, the two links too.
+    ///
+    /// Falsification: open each child folder without `O_NOFOLLOW` and
+    /// treat a link to a folder as a folder. The walk then empties the
+    /// outside folder, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_keeps_the_folder_behind_a_link() {
+        let (dir, service) = managed();
+        let keep = tree_with_a_link(dir.path(), 5);
+        let tree = dir.path().join("tree");
+        let request = FilesMsg::Remove {
+            controller: None,
+            path: "tree".into(),
+            recursive: true,
+            dry_run: false,
+        };
+        assert_eq!(
+            removal(&service, request).await,
+            FilesMsg::Removed {
+                path: wire(&tree),
+                count: 9,
+                stopped: false,
+            },
+            "the root, sub, five files, and two links"
+        );
+        assert!(!tree.exists());
+        assert_eq!(std::fs::read(&keep).expect("the file stays"), b"KEEP");
+    }
+
+    /// A `stop` of the Controller stops the removal before its next
+    /// entry. The answer counts the paths that went, and the rest of the
+    /// tree stays. A closed stream stops the removal the same way. A
+    /// message other than `stop` breaks the protocol and stops it too.
+    ///
+    /// Falsification: let the stream task ignore the stream during the
+    /// removal. The tree then goes whole, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_or_a_close_ends_a_removal() {
+        let request = FilesMsg::Remove {
+            controller: None,
+            path: "tree".into(),
+            recursive: true,
+            dry_run: false,
+        };
+        let stop = files_msg::encode(&FilesMsg::Stop {}).expect("encodes");
+        let other = files_msg::encode(&FilesMsg::Mkdir {
+            controller: None,
+            path: "x".into(),
+        })
+        .expect("encodes");
+        for (label, later, closes) in [
+            ("stop", vec![stop], false),
+            ("close", Vec::new(), true),
+            ("violation", vec![other], false),
+        ] {
+            let (dir, service) = managed();
+            let keep = tree_with_a_link(dir.path(), 200);
+            let tree = dir.path().join("tree");
+            let before = entries_below(&tree) + 1;
+            service.slow_removal(std::time::Duration::from_millis(5));
+            let (sent, mut answers) = tokio::sync::mpsc::unbounded_channel();
+            let mut inbound = vec![files_msg::encode(&request).expect("encodes")];
+            inbound.extend(later);
+            Arc::clone(&service)
+                .run(TestStream {
+                    inbound,
+                    sent,
+                    controller: None,
+                    closes,
+                })
+                .await;
+            let mut bodies = Vec::new();
+            while let Ok(body) = answers.try_recv() {
+                bodies.push(body);
+            }
+            let violated = bodies.iter().any(|body| body == b"violation");
+            assert_eq!(violated, label == "violation", "{label}");
+            let messages: Vec<FilesMsg> = bodies
+                .iter()
+                .filter(|body| body.as_slice() != b"violation")
+                .map(|body| files_msg::decode(body).expect("decodes"))
+                .collect();
+            let [
+                FilesMsg::Removing {},
+                FilesMsg::Removed {
+                    count,
+                    stopped: true,
+                    ..
+                },
+            ] = messages.as_slice()
+            else {
+                panic!("{label}: removing, then a stopped end: {messages:?}");
+            };
+            let left = entries_below(&tree) + 1;
+            assert!(left > 100, "{label}: the rest stays: {left} of {before}");
+            assert_eq!(count + left, before, "{label}: the count names what went");
+            assert_eq!(std::fs::read(&keep).expect("the file stays"), b"KEEP");
         }
     }
 }

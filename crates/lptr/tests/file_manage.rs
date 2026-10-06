@@ -10,9 +10,12 @@ mod common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::services::{Fixture, Guard, Output, wait_for_output_within};
+
+/// The bound of one state that a removal case waits for.
+const STATE_BOUND: Duration = Duration::from_secs(20);
 
 /// One Target with a fixture home and one Controller.
 struct Manage {
@@ -63,6 +66,12 @@ impl Manage {
 
     /// Run one `file` command with extra variables and take its output.
     async fn file_env(&self, variables: &[(&str, &str)], arguments: &[&str]) -> Output {
+        let child = self.spawn_env(variables, arguments);
+        wait_for_output_within(child, common::services::CLI_BOUND).await
+    }
+
+    /// Start one `file` command with extra variables.
+    fn spawn_env(&self, variables: &[(&str, &str)], arguments: &[&str]) -> Guard {
         let mut command = Fixture::command(self.fixture.controllers[0].dir(), "C");
         command
             .current_dir(self.root.path())
@@ -70,9 +79,62 @@ impl Manage {
             .envs(variables.iter().copied())
             .arg("file")
             .args(arguments);
-        let child = command.spawn().expect("the lptr binary must start");
-        wait_for_output_within(Guard::new(child), common::services::CLI_BOUND).await
+        Guard::new(command.spawn().expect("the lptr binary must start"))
     }
+
+    /// Start a `file rm -r` of `tree` while each entry of the Target
+    /// takes `delay`.
+    fn slow_rm(&self, delay: Duration) -> Guard {
+        self.fixture.target.daemon().files().slow_removal(delay);
+        self.spawn_env(&[], &["rm", &self.remote("tree"), "-r"])
+    }
+
+    /// Make the folder `tree` with `files` files and one link to a
+    /// folder outside the tree. The answer is the outside file.
+    fn tree(&self, files: usize) -> PathBuf {
+        let tree = self.home().join("tree");
+        std::fs::create_dir(&tree).expect("mkdir");
+        for index in 0..files {
+            std::fs::write(tree.join(format!("f{index:03}")), b"x").expect("write");
+        }
+        let outside = self.home().join("outside");
+        std::fs::create_dir(&outside).expect("mkdir");
+        std::fs::write(outside.join("keep.txt"), b"KEEP").expect("write");
+        std::os::unix::fs::symlink(&outside, tree.join("link")).expect("link");
+        outside.join("keep.txt")
+    }
+
+    /// The number of entries in `tree`, and one for the folder itself.
+    fn tree_paths(&self) -> u64 {
+        match std::fs::read_dir(self.home().join("tree")) {
+            Ok(entries) => entries.count() as u64 + 1,
+            Err(_) => 0,
+        }
+    }
+}
+
+/// Send one signal to a running command.
+fn signal(guard: &Guard, name: &str) {
+    let pid = guard.pid().expect("the command runs").to_string();
+    let status = std::process::Command::new("kill")
+        .args([name, &pid])
+        .status()
+        .expect("kill must run");
+    assert!(status.success(), "the signal {name} must reach the command");
+}
+
+/// Wait until `ready` holds, inside `bound`.
+async fn wait_until(bound: Duration, what: &str, mut ready: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < bound, "{what} inside {bound:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until a command ends, inside `bound`, and give its output.
+async fn ended_within(guard: Guard, bound: Duration) -> Output {
+    wait_for_output_within(guard, bound).await
 }
 
 /// The one JSON document of an output.
@@ -411,4 +473,200 @@ async fn errors_and_json() {
         );
         assert!(output.stdout.is_empty(), "no JSON on a failure");
     }
+}
+
+/// A removal that takes longer than the fixed wait of 10 s ends with its
+/// count and exit 0. The link in the tree goes as a link, and the folder
+/// behind it keeps its file.
+///
+/// Falsification: let the Target send no `removing` first. The Service
+/// then waits 10 s for the first answer, the command fails with the
+/// silent Target, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_longer_than_the_fixed_wait() {
+    let manage = Manage::start().await;
+    let keep = manage.tree(8);
+    let tree = manage.home().join("tree");
+    let started = Instant::now();
+    let guard = manage.slow_rm(Duration::from_millis(1_100));
+    let output = ended_within(guard, Duration::from_secs(60)).await;
+    let elapsed = started.elapsed();
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert!(elapsed > Duration::from_secs(10), "{elapsed:?}");
+    assert_eq!(
+        output.lines(),
+        vec![format!("removed {}: 10 path(s) in total", text(&tree))],
+        "the folder, eight files, and the link"
+    );
+    assert!(!tree.exists());
+    assert_eq!(std::fs::read(&keep).expect("the file stays"), b"KEEP");
+}
+
+/// The first Ctrl-C stops a removal before the next entry of the
+/// Target. The command prints the count on stderr and exits 1. The rest
+/// of the tree stays, and the Target removes nothing more.
+///
+/// Falsification: let the Service drop the stop input of the client.
+/// The Target then removes the whole tree, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_ctrl_c_stops_the_removal() {
+    let manage = Manage::start().await;
+    let keep = manage.tree(40);
+    let tree = manage.home().join("tree");
+    let before = manage.tree_paths();
+    let guard = manage.slow_rm(Duration::from_millis(200));
+    wait_until(STATE_BOUND, "three paths go", || {
+        manage.tree_paths() <= before - 3
+    })
+    .await;
+    signal(&guard, "-INT");
+    let output = ended_within(guard, Duration::from_secs(10)).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(output.stdout.is_empty(), "the count goes to stderr");
+    let left = manage.tree_paths();
+    let line = output.stderr.lines().next().unwrap_or_default().to_string();
+    let count = before - left;
+    assert_eq!(
+        line,
+        format!(
+            "stopped the removal of {}: {count} path(s) removed, the rest stays",
+            text(&tree)
+        ),
+        "the count names the paths that went"
+    );
+    assert!(left > 1, "the rest stays: {left}");
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(manage.tree_paths(), left, "the Target removes nothing more");
+    assert_eq!(std::fs::read(&keep).expect("the file stays"), b"KEEP");
+}
+
+/// A second Ctrl-C ends the command at once with 130, before the count
+/// arrives. A command that ends without a stop closes the stream, and
+/// that close stops the Target before its next entry too.
+///
+/// Falsification: let the Target ignore the close of the stream during
+/// a removal. After the killed command the tree then keeps shrinking,
+/// and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_second_ctrl_c_and_a_closed_stream() {
+    let manage = Manage::start().await;
+    manage.tree(20);
+    let before = manage.tree_paths();
+    let mut guard = manage.slow_rm(Duration::from_millis(3_000));
+    wait_until(STATE_BOUND, "one path goes", || {
+        manage.tree_paths() < before
+    })
+    .await;
+    signal(&guard, "-INT");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    signal(&guard, "-INT");
+    let second = Instant::now();
+    let mut code = None;
+    wait_until(Duration::from_secs(2), "the command ends at once", || {
+        code = guard.try_code();
+        code.is_some()
+    })
+    .await;
+    assert_eq!(code, Some(130), "a second Ctrl-C exits 130");
+    assert!(second.elapsed() < Duration::from_secs(2));
+
+    // A command that ends without a stop: only the close reaches the
+    // Target.
+    let left = manage.tree_paths();
+    std::fs::remove_dir_all(manage.home().join("tree")).expect("clean");
+    std::fs::remove_dir_all(manage.home().join("outside")).expect("clean");
+    manage.tree(20);
+    assert!(left > 1, "the first command left the rest: {left}");
+    let guard = manage.slow_rm(Duration::from_millis(500));
+    wait_until(STATE_BOUND, "two paths go", || {
+        manage.tree_paths() <= before - 2
+    })
+    .await;
+    signal(&guard, "-KILL");
+    drop(guard);
+    // The Target sees the close and stops before its next entry.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let stopped = manage.tree_paths();
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    assert_eq!(
+        manage.tree_paths(),
+        stopped,
+        "the Target removes nothing more"
+    );
+    assert!(stopped > 1, "the rest stays: {stopped}");
+}
+
+/// After the first Ctrl-C the command waits at most 5 s for the count.
+/// A Target that sends no count in that time leaves the command with
+/// exit 1 and the line without a count.
+///
+/// Falsification: let the command wait for the count with no bound.
+/// The command then ends only with the late answer, and the test goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_waits_five_seconds_for_the_count() {
+    let manage = Manage::start().await;
+    manage.tree(5);
+    let before = manage.tree_paths();
+    let guard = manage.slow_rm(Duration::from_millis(9_000));
+    // The first entry check holds the walk for 9 s, so the command
+    // asks for the stop while the Target sleeps.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    signal(&guard, "-INT");
+    let asked = Instant::now();
+    let output = ended_within(guard, Duration::from_secs(20)).await;
+    let elapsed = asked.elapsed();
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert_eq!(
+        output.stderr.lines().collect::<Vec<_>>(),
+        vec!["stopped the removal. The target point sent no count within 5 seconds."]
+    );
+    // A scheduling allowance of 2 s on each side of the 5 s wait.
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(7),
+        "{elapsed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    assert_eq!(
+        manage.tree_paths(),
+        before,
+        "the stop came before any entry"
+    );
+}
+
+/// A lost Session ends the wait of a removal with its reason and exit
+/// 1. The Target sees the end of the stream and stops before its next
+/// entry.
+///
+/// Falsification: let the removal relay wait past the end of the
+/// stream. The command then never ends, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_lost_session() {
+    let manage = Manage::start().await;
+    manage.tree(40);
+    let before = manage.tree_paths();
+    let guard = manage.slow_rm(Duration::from_millis(200));
+    wait_until(STATE_BOUND, "two paths go", || {
+        manage.tree_paths() <= before - 2
+    })
+    .await;
+    {
+        let daemon = manage.fixture.controllers[0].daemon();
+        let mut table = daemon.sessions().lock().expect("the table lock must hold");
+        *table = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
+    }
+    let output = ended_within(guard, Duration::from_secs(10)).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .contains("the connection to the target point ended"),
+        "the reason: {}",
+        output.stderr
+    );
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let left = manage.tree_paths();
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(manage.tree_paths(), left, "the Target removes nothing more");
+    assert!(left > 1, "the rest stays: {left}");
 }

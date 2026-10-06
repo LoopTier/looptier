@@ -1011,6 +1011,8 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-file-plan-more",
     "usage-file-rm-empty-path",
     "usage-file-mv-cross-point",
+    "msg-file-rm-stopped",
+    "msg-file-rm-stopped-no-count",
 ];
 
 /// Collect the message keys of one Fluent catalog.

@@ -402,3 +402,5 @@ msg-file-plan-remove = would remove { $path }
 msg-file-plan-more = and { $count } more path(s)
 usage-file-rm-empty-path = file rm needs a path after the colon. To name the home folder, write ~.
 usage-file-mv-cross-point = file mv works on one point. The source and the target name two points.
+msg-file-rm-stopped = stopped the removal of { $path }: { $count } path(s) removed, the rest stays
+msg-file-rm-stopped-no-count = stopped the removal. The target point sent no count within 5 seconds.
