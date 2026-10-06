@@ -72,6 +72,15 @@ pub trait FilesStream: Send + 'static {
         std::future::pending()
     }
 
+    /// The authenticated Controller of the stream.
+    ///
+    /// The Target Service names the peer of the Session here. The stream
+    /// task puts this value into the request and drops the value that
+    /// the Controller sent. A stream without that record answers nothing.
+    fn controller(&self) -> Option<files_msg::ControllerInfo> {
+        None
+    }
+
     /// Report that the peer broke the protocol. The Session then closes.
     fn report_violation(&mut self) -> impl Future<Output = ()> + Send;
 
@@ -127,6 +136,9 @@ pub struct FilesService {
     read_hooks: Arc<transfer::ReadHooks>,
     /// The test hooks of a write.
     write_hooks: Arc<transfer::WriteHooks>,
+    /// The Controller of the last request, as the stream task set it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    last_controller: Mutex<Option<files_msg::ControllerInfo>>,
 }
 
 impl FilesService {
@@ -285,6 +297,18 @@ impl FilesService {
         self.read_hooks.released.store(true, Ordering::Release);
     }
 
+    /// The Controller of the last request, as the provider saw it.
+    ///
+    /// The stream task sets the value before the request runs. A test
+    /// reads it to see that a forged value never reaches the provider.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn last_controller(&self) -> Option<files_msg::ControllerInfo> {
+        self.last_controller
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Serve one admitted stream in a task of its own.
     ///
     /// The call must run inside a Tokio runtime. The task ends when the
@@ -299,7 +323,7 @@ impl FilesService {
         let Some(body) = stream.recv().await else {
             return;
         };
-        let request = match files_msg::decode(&body) {
+        let mut request = match files_msg::decode(&body) {
             Ok(request) if request.is_request() => request,
             // A body that does not decode, and an answer in the place of
             // the request, break the protocol.
@@ -308,7 +332,20 @@ impl FilesService {
                 return;
             }
         };
-        tracing::info!(request = request.kind(), "files request");
+        // The authenticated peer names the Controller. A value that the
+        // Controller sent never reaches the provider.
+        request.set_controller(stream.controller());
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            *self
+                .last_controller
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = request.controller().cloned();
+        }
+        let peer = request
+            .controller()
+            .map_or("", |controller| controller.short_id.as_str());
+        tracing::info!(request = request.kind(), peer, "files request");
         let Some(home) = self.home() else {
             let _ = send_error(
                 &mut stream,
@@ -323,11 +360,11 @@ impl FilesService {
                 let path = fs::resolve(&home, &path);
                 self.answer_list(&mut stream, path).await;
             }
-            FilesMsg::Stat { path } => {
+            FilesMsg::Stat { path, .. } => {
                 let path = fs::resolve(&home, &path);
                 answer_stat(&mut stream, path).await;
             }
-            FilesMsg::Read { path } => {
+            FilesMsg::Read { path, .. } => {
                 let path = fs::resolve(&home, &path);
                 let hooks = Arc::clone(&self.read_hooks);
                 if transfer::answer_read(&mut stream, path, hooks).await
@@ -336,7 +373,7 @@ impl FilesService {
                     self.reads_cancelled.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            FilesMsg::TreeRead { path } => {
+            FilesMsg::TreeRead { path, .. } => {
                 let path = fs::resolve(&home, &path);
                 let hooks = Arc::clone(&self.read_hooks);
                 if transfer::answer_tree_read(&mut stream, path, hooks).await
@@ -349,6 +386,7 @@ impl FilesService {
                 path,
                 name,
                 overwrite,
+                ..
             } => {
                 let request = transfer::TreeWriteRequest {
                     path: fs::resolve(&home, &path),
@@ -384,11 +422,11 @@ impl FilesService {
                     self.writes_cancelled.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            FilesMsg::Mkdir { path } => {
+            FilesMsg::Mkdir { path, .. } => {
                 let request = manage::ManageRequest::Mkdir(fs::resolve(&home, &path));
                 answer_manage(&mut stream, request).await;
             }
-            FilesMsg::Touch { path } => {
+            FilesMsg::Touch { path, .. } => {
                 let request = manage::ManageRequest::Touch(fs::resolve(&home, &path));
                 answer_manage(&mut stream, request).await;
             }
@@ -397,6 +435,7 @@ impl FilesService {
                 to,
                 overwrite,
                 dry_run,
+                ..
             } => {
                 let request = manage::ManageRequest::Rename {
                     from: fs::resolve(&home, &from),
@@ -410,6 +449,7 @@ impl FilesService {
                 path,
                 recursive,
                 dry_run,
+                ..
             } => {
                 // An empty path names the home for every other request.
                 // A remove refuses it, so an unset variable of a shell
@@ -629,9 +669,15 @@ mod tests {
         inbound: Vec<Vec<u8>>,
         /// The bodies that the service sent.
         sent: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        /// The authenticated Controller of the stream.
+        controller: Option<files_msg::ControllerInfo>,
     }
 
     impl FilesStream for TestStream {
+        fn controller(&self) -> Option<files_msg::ControllerInfo> {
+            self.controller.clone()
+        }
+
         async fn send(&mut self, body: Vec<u8>) -> Result<(), StreamGone> {
             self.sent.send(body).map_err(|_| StreamGone)
         }
@@ -660,6 +706,7 @@ mod tests {
             .run(TestStream {
                 inbound: vec![body],
                 sent,
+                controller: None,
             })
             .await;
         let mut messages = Vec::new();
@@ -687,6 +734,7 @@ mod tests {
         let answers = exchange(
             &service,
             &FilesMsg::DirList {
+                controller: None,
                 path: String::new(),
                 all: false,
             },
@@ -736,6 +784,7 @@ mod tests {
         service.set_home(dir.path().to_path_buf());
 
         let read = |path: &str| FilesMsg::Read {
+            controller: None,
             path: path.to_string(),
         };
         let answers = exchange(&service, &read("a.bin")).await;
@@ -798,6 +847,7 @@ mod tests {
         let answers = exchange(
             &service,
             &FilesMsg::Stat {
+                controller: None,
                 path: "docs".into(),
             },
         )
@@ -822,6 +872,7 @@ mod tests {
         let answers = exchange(
             &service,
             &FilesMsg::Stat {
+                controller: None,
                 path: "~/nothing".into(),
             },
         )
@@ -848,6 +899,7 @@ mod tests {
             .run(TestStream {
                 inbound: vec![body],
                 sent,
+                controller: None,
             })
             .await;
         assert_eq!(answers.try_recv().ok(), Some(b"violation".to_vec()));
@@ -891,7 +943,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn mkdir_and_touch() {
         let (dir, service) = managed();
-        let mkdir = || FilesMsg::Mkdir { path: "d".into() };
+        let mkdir = || FilesMsg::Mkdir {
+            controller: None,
+            path: "d".into(),
+        };
         let done = FilesMsg::Done {
             path: Some(wire(&dir.path().join("d"))),
             from: None,
@@ -904,7 +959,10 @@ mod tests {
             lptr_ipc::ERR_EXISTS
         );
 
-        let touch = || FilesMsg::Touch { path: "f".into() };
+        let touch = || FilesMsg::Touch {
+            controller: None,
+            path: "f".into(),
+        };
         let file = dir.path().join("f");
         assert!(matches!(
             manage(&service, touch()).await,
@@ -927,7 +985,14 @@ mod tests {
             .modified()
             .expect("a time");
         assert!(modified > old + std::time::Duration::from_secs(86_400));
-        let folder = manage(&service, FilesMsg::Touch { path: "d".into() }).await;
+        let folder = manage(
+            &service,
+            FilesMsg::Touch {
+                controller: None,
+                path: "d".into(),
+            },
+        )
+        .await;
         assert_eq!(code_of(&folder), lptr_ipc::ERR_NOT_A_FILE);
     }
 
@@ -945,6 +1010,7 @@ mod tests {
         std::fs::write(home.join("a"), b"A").expect("write");
         std::fs::write(home.join("b"), b"B").expect("write");
         let rename = |from: &str, to: &str, overwrite, dry_run| FilesMsg::Rename {
+            controller: None,
             from: from.into(),
             to: to.into(),
             overwrite,
@@ -1002,6 +1068,7 @@ mod tests {
         }
         std::os::unix::fs::symlink("/etc", tree.join("link")).expect("link");
         let remove = |path: &str, recursive, dry_run| FilesMsg::Remove {
+            controller: None,
             path: path.into(),
             recursive,
             dry_run,
@@ -1058,6 +1125,7 @@ mod tests {
         std::fs::write(full.join("keep.txt"), b"KEEP").expect("write");
         std::fs::create_dir(home.join("empty")).expect("mkdir");
         let remove = |path: &str, dry_run| FilesMsg::Remove {
+            controller: None,
             path: path.into(),
             recursive: false,
             dry_run,
@@ -1103,6 +1171,7 @@ mod tests {
         let home = dir.path().to_path_buf();
         std::fs::write(home.join("a.txt"), b"A").expect("write");
         let remove = |path: &str, dry_run| FilesMsg::Remove {
+            controller: None,
             path: path.into(),
             recursive: true,
             dry_run,
@@ -1122,7 +1191,15 @@ mod tests {
             assert!(entries.contains(&wire(&home)), "{named} names the home");
             assert!(entries.contains(&wire(&home.join("a.txt"))));
         }
-        match manage(&service, FilesMsg::Stat { path: "".into() }).await {
+        match manage(
+            &service,
+            FilesMsg::Stat {
+                controller: None,
+                path: "".into(),
+            },
+        )
+        .await
+        {
             FilesMsg::StatInfo { path, .. } => assert_eq!(path, wire(&home)),
             other => panic!("a stat of the home: {other:?}"),
         }
@@ -1148,6 +1225,7 @@ mod tests {
             manage(
                 &service,
                 FilesMsg::Mkdir {
+                    controller: None,
                     path: "locked/d".into(),
                 },
             )
@@ -1155,6 +1233,7 @@ mod tests {
             manage(
                 &service,
                 FilesMsg::Touch {
+                    controller: None,
                     path: "locked/new".into(),
                 },
             )
@@ -1162,6 +1241,7 @@ mod tests {
             manage(
                 &service,
                 FilesMsg::Rename {
+                    controller: None,
                     from: "locked/x".into(),
                     to: "locked/y".into(),
                     overwrite: false,
@@ -1172,6 +1252,7 @@ mod tests {
             manage(
                 &service,
                 FilesMsg::Remove {
+                    controller: None,
                     path: "locked/x".into(),
                     recursive: false,
                     dry_run: false,
@@ -1198,6 +1279,52 @@ mod tests {
             assert!(
                 path.as_bytes()
                     .starts_with(locked.as_os_str().as_encoded_bytes())
+            );
+        }
+    }
+
+    /// A hostile Controller names another Controller in its request.
+    /// The provider sees the authenticated peer of the stream. A stream
+    /// without that record gives the provider no Controller at all.
+    ///
+    /// Falsification: drop the `set_controller` call of the stream task.
+    /// The provider then sees the forged value, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forged_controller_never_reaches_the_provider() {
+        let (dir, service) = managed();
+        let real = files_msg::ControllerInfo {
+            id: "real-id".to_string(),
+            short_id: "real".to_string(),
+            name: "real Controller".to_string(),
+        };
+        let forged = files_msg::ControllerInfo {
+            id: "forged-id".to_string(),
+            short_id: "forged".to_string(),
+            name: "forged Controller".to_string(),
+        };
+        let request = FilesMsg::Stat {
+            path: String::new(),
+            controller: Some(forged.clone()),
+        };
+        for authenticated in [Some(real.clone()), None] {
+            let (sent, mut answers) = tokio::sync::mpsc::unbounded_channel();
+            let body = files_msg::encode(&request).expect("the request encodes");
+            Arc::clone(&service)
+                .run(TestStream {
+                    inbound: vec![body],
+                    sent,
+                    controller: authenticated.clone(),
+                })
+                .await;
+            let answer = answers.try_recv().expect("one answer");
+            match files_msg::decode(&answer).expect("the answer decodes") {
+                FilesMsg::StatInfo { path, .. } => assert_eq!(path, wire(dir.path())),
+                other => panic!("a stat answer: {other:?}"),
+            }
+            assert_eq!(
+                service.last_controller(),
+                authenticated,
+                "the provider sees the authenticated peer, never {forged:?}"
             );
         }
     }

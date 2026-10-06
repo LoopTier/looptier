@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 
+use lptr_cap_files::files_msg::ControllerInfo;
 use lptr_cap_files::{FilesService, FilesStream, StreamGone};
 use lptr_proto::{INITIAL_STREAM_CREDIT, data_charge};
 
@@ -45,11 +46,14 @@ pub struct FilesStreamHandle {
     spent: u64,
     /// The credit that the peer gave back.
     returned: u64,
+    /// The authenticated Controller: the peer of the Session, with the
+    /// name of its record on this Service.
+    controller: ControllerInfo,
 }
 
 impl FilesStreamHandle {
-    /// Wrap one admitted stream.
-    pub fn new(handle: StreamHandle) -> Self {
+    /// Wrap one admitted stream of the authenticated `controller`.
+    pub fn new(handle: StreamHandle, controller: ControllerInfo) -> Self {
         Self {
             handle,
             credit: INITIAL_STREAM_CREDIT,
@@ -57,6 +61,7 @@ impl FilesStreamHandle {
             gone: false,
             spent: 0,
             returned: 0,
+            controller,
         }
     }
 
@@ -122,6 +127,10 @@ impl FilesStream for FilesStreamHandle {
 
     async fn report_violation(&mut self) {
         self.handle.report_violation().await;
+    }
+
+    fn controller(&self) -> Option<ControllerInfo> {
+        Some(self.controller.clone())
     }
 
     fn in_flight(&self) -> u32 {

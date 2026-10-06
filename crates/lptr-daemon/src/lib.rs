@@ -1178,14 +1178,22 @@ impl StreamGate {
                 let Ok(store) = self.trust_store.lock() else {
                     return false;
                 };
-                if store
+                // The stream names the Controller by the record of this
+                // Service. The peer itself never names it.
+                let Some(record) = store
                     .get(peer)
-                    .and_then(|record| record.control_grant.as_ref())
-                    .is_none()
-                {
+                    .filter(|record| record.control_grant.is_some())
+                else {
                     return false;
-                }
-                self.files.serve(files::FilesStreamHandle::new(handle));
+                };
+                let controller = process::terminal::controller_of(peer, &record.display_name);
+                let controller = lptr_cap_files::files_msg::ControllerInfo {
+                    id: controller.id,
+                    short_id: controller.short_id,
+                    name: controller.name,
+                };
+                self.files
+                    .serve(files::FilesStreamHandle::new(handle, controller));
                 drop(store);
                 true
             }

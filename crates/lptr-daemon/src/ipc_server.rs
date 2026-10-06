@@ -1360,6 +1360,7 @@ fn files_request(
         CMD_FILE_LS => {
             let p: FileLsParams = decode_body(params).ok()?;
             let request = FilesMsg::DirList {
+                controller: None,
                 path: p.path,
                 all: p.all,
             };
@@ -1367,20 +1368,34 @@ fn files_request(
         }
         CMD_FILE_STAT => {
             let p: FileStatParams = decode_body(params).ok()?;
-            Some((p.point, p.network, FilesMsg::Stat { path: p.path }))
+            Some((
+                p.point,
+                p.network,
+                FilesMsg::Stat {
+                    controller: None,
+                    path: p.path,
+                },
+            ))
         }
         CMD_FILE_MKDIR | CMD_FILE_TOUCH => {
             let p: FilePathParams = decode_body(params).ok()?;
             let request = if cmd == CMD_FILE_MKDIR {
-                FilesMsg::Mkdir { path: p.path }
+                FilesMsg::Mkdir {
+                    controller: None,
+                    path: p.path,
+                }
             } else {
-                FilesMsg::Touch { path: p.path }
+                FilesMsg::Touch {
+                    controller: None,
+                    path: p.path,
+                }
             };
             Some((p.point, p.network, request))
         }
         CMD_FILE_MV => {
             let p: FileMvParams = decode_body(params).ok()?;
             let request = FilesMsg::Rename {
+                controller: None,
                 from: p.from,
                 to: p.to,
                 overwrite: p.overwrite,
@@ -1391,6 +1406,7 @@ fn files_request(
         CMD_FILE_RM => {
             let p: FileRmParams = decode_body(params).ok()?;
             let request = FilesMsg::Remove {
+                controller: None,
                 path: p.path,
                 recursive: p.recursive,
                 dry_run: p.dry_run,
@@ -1400,9 +1416,15 @@ fn files_request(
         CMD_FILE_CAT | CMD_FILE_GET => {
             let p: FileReadParams = decode_body(params).ok()?;
             let request = if p.recursive && cmd == CMD_FILE_GET {
-                FilesMsg::TreeRead { path: p.path }
+                FilesMsg::TreeRead {
+                    controller: None,
+                    path: p.path,
+                }
             } else {
-                FilesMsg::Read { path: p.path }
+                FilesMsg::Read {
+                    controller: None,
+                    path: p.path,
+                }
             };
             Some((p.point, p.network, request))
         }
@@ -1410,6 +1432,7 @@ fn files_request(
             let p: FilePutParams = decode_body(params).ok()?;
             if p.recursive {
                 let request = FilesMsg::TreeWrite {
+                    controller: None,
                     path: p.path,
                     name: p.name.as_str().into(),
                     overwrite: p.overwrite,
@@ -1417,6 +1440,7 @@ fn files_request(
                 return Some((p.point, p.network, request));
             }
             let request = FilesMsg::Write {
+                controller: None,
                 path: p.path,
                 name: p.name.as_str().into(),
                 overwrite: p.overwrite,

@@ -33,6 +33,12 @@ pub const MAX_NAME_BYTES: usize = 1_024;
 /// The largest time text, error code, or other label, in bytes.
 pub const MAX_LABEL_BYTES: usize = 64;
 
+/// The largest display name of a Controller, in bytes.
+///
+/// A name holds at most 64 characters, and one character takes at most
+/// four bytes in UTF-8.
+pub const MAX_CONTROLLER_NAME_BYTES: usize = 256;
+
 /// The largest data of one chunk, in bytes.
 ///
 /// One body of [`MAX_BODY_BYTES`] holds the chunk and the map around it.
@@ -184,6 +190,39 @@ impl Entry {
     }
 }
 
+/// The identity of the Controller of one request.
+///
+/// The Target Service fills it from the authenticated peer of the
+/// Session, as for a terminal request. A value that the Controller sent
+/// never reaches the provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerInfo {
+    /// The full Device ID.
+    pub id: String,
+    /// The short Device ID.
+    pub short_id: String,
+    /// The display name that the record of the Controller holds.
+    pub name: String,
+}
+
+impl ControllerInfo {
+    /// Check every bound of the identity.
+    fn check(&self) -> Result<(), FilesMsgError> {
+        bound("controller.id", self.id.len(), MAX_LABEL_BYTES)?;
+        bound("controller.short_id", self.short_id.len(), MAX_LABEL_BYTES)?;
+        bound(
+            "controller.name",
+            self.name.len(),
+            MAX_CONTROLLER_NAME_BYTES,
+        )
+    }
+}
+
+/// Check the identity of a request, when it holds one.
+fn check_controller(controller: &Option<ControllerInfo>) -> Result<(), FilesMsgError> {
+    controller.as_ref().map_or(Ok(()), ControllerInfo::check)
+}
+
 /// One message of the files stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -197,16 +236,28 @@ pub enum FilesMsg {
         path: String,
         /// Whether the person asked for the hidden entries.
         all: bool,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// The request to describe one path.
     Stat {
         /// The path, as the person wrote it.
         path: String,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// The request to read one file.
     Read {
         /// The path of the file, as the person wrote it.
         path: String,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// The first answer to a read: the file as the Target opened it.
     ///
@@ -252,6 +303,10 @@ pub enum FilesMsg {
         mode: u32,
         /// The modification time of the source: RFC 3339, UTC.
         mtime: String,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// The Target holds its temporary file and waits for the chunks.
     WriteReady {},
@@ -315,6 +370,10 @@ pub enum FilesMsg {
     TreeRead {
         /// The path of the folder, as the person wrote it.
         path: String,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// One entry of a tree.
     ///
@@ -377,6 +436,10 @@ pub enum FilesMsg {
         name: WireBytes,
         /// Whether an existing file or link is replaced.
         overwrite: bool,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// The end of the entries of a tree write.
     TreeDone {},
@@ -403,12 +466,20 @@ pub enum FilesMsg {
     Mkdir {
         /// The path of the folder, as the person wrote it.
         path: String,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// The request to create an empty file, or to set the time of a
     /// file to now.
     Touch {
         /// The path of the file, as the person wrote it.
         path: String,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// The request to rename or move one path.
     Rename {
@@ -420,6 +491,10 @@ pub enum FilesMsg {
         overwrite: bool,
         /// Whether the answer is the plan only.
         dry_run: bool,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// The request to remove one path.
     Remove {
@@ -429,6 +504,10 @@ pub enum FilesMsg {
         recursive: bool,
         /// Whether the answer is the plan only.
         dry_run: bool,
+        /// The Controller of the request. The Target Service fills it
+        /// from the authenticated peer and replaces a received value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<ControllerInfo>,
     },
     /// The answer to a done `mkdir`, `touch`, or `rename`.
     Done {
@@ -487,6 +566,48 @@ impl FilesMsg {
         )
     }
 
+    /// Set the Controller of a request.
+    ///
+    /// The Target Service calls this with the authenticated peer of the
+    /// Session, before the request runs. A value that the Controller
+    /// sent is replaced, also by nothing. The answer is false for a
+    /// message that is no request, and the message then stays as it was.
+    pub fn set_controller(&mut self, value: Option<ControllerInfo>) -> bool {
+        match self {
+            FilesMsg::DirList { controller, .. }
+            | FilesMsg::Stat { controller, .. }
+            | FilesMsg::Read { controller, .. }
+            | FilesMsg::Write { controller, .. }
+            | FilesMsg::TreeRead { controller, .. }
+            | FilesMsg::TreeWrite { controller, .. }
+            | FilesMsg::Mkdir { controller, .. }
+            | FilesMsg::Touch { controller, .. }
+            | FilesMsg::Rename { controller, .. }
+            | FilesMsg::Remove { controller, .. } => {
+                *controller = value;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The Controller of a request, when the message holds one.
+    pub fn controller(&self) -> Option<&ControllerInfo> {
+        match self {
+            FilesMsg::DirList { controller, .. }
+            | FilesMsg::Stat { controller, .. }
+            | FilesMsg::Read { controller, .. }
+            | FilesMsg::Write { controller, .. }
+            | FilesMsg::TreeRead { controller, .. }
+            | FilesMsg::TreeWrite { controller, .. }
+            | FilesMsg::Mkdir { controller, .. }
+            | FilesMsg::Touch { controller, .. }
+            | FilesMsg::Rename { controller, .. }
+            | FilesMsg::Remove { controller, .. } => controller.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The wire word of the message type.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -526,14 +647,27 @@ impl FilesMsg {
     /// Check every bound of the message.
     fn check(&self) -> Result<(), FilesMsgError> {
         match self {
-            FilesMsg::DirList { path, .. }
-            | FilesMsg::Stat { path }
-            | FilesMsg::Read { path }
-            | FilesMsg::TreeRead { path }
-            | FilesMsg::Mkdir { path }
-            | FilesMsg::Touch { path }
-            | FilesMsg::Remove { path, .. } => bound("path", path.len(), MAX_PATH_BYTES),
-            FilesMsg::Rename { from, to, .. } => {
+            FilesMsg::DirList {
+                path, controller, ..
+            }
+            | FilesMsg::Stat { path, controller }
+            | FilesMsg::Read { path, controller }
+            | FilesMsg::TreeRead { path, controller }
+            | FilesMsg::Mkdir { path, controller }
+            | FilesMsg::Touch { path, controller }
+            | FilesMsg::Remove {
+                path, controller, ..
+            } => {
+                check_controller(controller)?;
+                bound("path", path.len(), MAX_PATH_BYTES)
+            }
+            FilesMsg::Rename {
+                from,
+                to,
+                controller,
+                ..
+            } => {
+                check_controller(controller)?;
                 bound("from", from.len(), MAX_PATH_BYTES)?;
                 bound("to", to.len(), MAX_PATH_BYTES)
             }
@@ -559,7 +693,13 @@ impl FilesMsg {
                 bound("rel", rel.len(), MAX_PATH_BYTES)?;
                 hash_len(sha256)
             }
-            FilesMsg::TreeWrite { path, name, .. } => {
+            FilesMsg::TreeWrite {
+                path,
+                name,
+                controller,
+                ..
+            } => {
+                check_controller(controller)?;
                 bound("path", path.len(), MAX_PATH_BYTES)?;
                 bound("name", name.len(), MAX_NAME_BYTES)
             }
@@ -585,8 +725,13 @@ impl FilesMsg {
             FilesMsg::Chunk { data } => bound("data", data.len(), MAX_CHUNK_BYTES),
             FilesMsg::ReadEnd { sha256, .. } | FilesMsg::WriteEnd { sha256 } => hash_len(sha256),
             FilesMsg::Write {
-                path, name, mtime, ..
+                path,
+                name,
+                mtime,
+                controller,
+                ..
             } => {
+                check_controller(controller)?;
                 bound("path", path.len(), MAX_PATH_BYTES)?;
                 bound("name", name.len(), MAX_NAME_BYTES)?;
                 bound("mtime", mtime.len(), MAX_LABEL_BYTES)
@@ -762,10 +907,12 @@ mod tests {
     fn every_message_round_trips() {
         let messages = [
             FilesMsg::DirList {
+                controller: None,
                 path: "~/docs".to_string(),
                 all: true,
             },
             FilesMsg::Stat {
+                controller: None,
                 path: String::new(),
             },
             FilesMsg::DirEntries {
@@ -798,6 +945,7 @@ mod tests {
                 errno: Some(5),
             },
             FilesMsg::Read {
+                controller: None,
                 path: "~/big.bin".to_string(),
             },
             FilesMsg::ReadBegin {
@@ -813,6 +961,7 @@ mod tests {
                 sha256: vec![7; SHA256_BYTES],
             },
             FilesMsg::Write {
+                controller: None,
                 path: "~/in".to_string(),
                 name: WireBytes::from("big.bin"),
                 overwrite: true,
@@ -880,6 +1029,7 @@ mod tests {
         ));
 
         let long_path = FilesMsg::Stat {
+            controller: None,
             path: "a".repeat(MAX_PATH_BYTES + 1),
         };
         assert!(matches!(
@@ -922,6 +1072,7 @@ mod tests {
     #[test]
     fn malformed_bodies_fail() {
         let mut body = encode(&FilesMsg::Stat {
+            controller: None,
             path: "x".to_string(),
         })
         .expect("encodes");
@@ -936,5 +1087,46 @@ mod tests {
             decode(&unknown),
             Err(FilesMsgError::Decode { .. })
         ));
+    }
+
+    /// The `controller` field of a request round-trips, passes its
+    /// bounds, and may be absent. A request without it decodes as one
+    /// without a Controller. An answer takes no Controller.
+    ///
+    /// Falsification: drop the controller check of a request. The long
+    /// name then encodes, and the test goes RED.
+    #[test]
+    fn a_request_carries_a_bounded_controller() {
+        let controller = ControllerInfo {
+            id: "id".to_string(),
+            short_id: "short".to_string(),
+            name: "name".to_string(),
+        };
+        let mut request = FilesMsg::Remove {
+            path: "x".to_string(),
+            recursive: true,
+            dry_run: false,
+            controller: None,
+        };
+        let plain = encode(&request).expect("encodes");
+        assert_eq!(decode(&plain).expect("decodes").controller(), None);
+        assert!(request.set_controller(Some(controller.clone())));
+        let body = encode(&request).expect("encodes");
+        assert_eq!(decode(&body).expect("decodes"), request);
+        assert_eq!(request.controller(), Some(&controller));
+
+        let mut long = controller.clone();
+        long.name = "n".repeat(MAX_CONTROLLER_NAME_BYTES + 1);
+        assert!(request.set_controller(Some(long)));
+        assert!(matches!(
+            encode(&request),
+            Err(FilesMsgError::FieldTooLong {
+                field: "controller.name",
+                ..
+            })
+        ));
+        let mut answer = FilesMsg::TreeDone {};
+        assert!(!answer.set_controller(Some(controller)));
+        assert_eq!(answer, FilesMsg::TreeDone {});
     }
 }

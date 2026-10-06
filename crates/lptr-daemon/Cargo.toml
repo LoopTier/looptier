@@ -53,6 +53,8 @@ aws-lc-rs = { workspace = true }
 # The leak scan compares a secret with its written forms. The encoder
 # gives the base64 and the base32 form of a byte string.
 data-encoding = "2.11.1"
+# The stream gate test reads the Controller that the files provider saw.
+lptr-cap-files = { path = "../lptr-cap-files", features = ["test-hooks"] }
 lptr-daemon = { path = ".", default-features = false, features = ["test-util"] }
 lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
 tempfile = "3"
