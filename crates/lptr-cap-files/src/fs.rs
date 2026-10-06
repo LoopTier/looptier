@@ -263,19 +263,40 @@ pub fn safe_relative(rel: &[u8]) -> bool {
 ///
 /// The call tries three ways in order. A rename with no replace comes
 /// first. A file system that refuses that flag gets a hard link and an
-/// unlink. A file system without hard links gets a rename after a
-/// check of the name. Only that last way leaves a short window. A name
-/// that exists gives [`io::ErrorKind::AlreadyExists`].
+/// unlink. A file system without both, such as FAT, exFAT, or some
+/// network shares, gets a rename after a check of the name. Only that
+/// last way leaves a window: a name that another process makes between
+/// the check and the rename is replaced. A name that exists at the
+/// check gives [`io::ErrorKind::AlreadyExists`].
 pub fn commit_no_replace(temporary: &Path, final_path: &Path) -> io::Result<()> {
-    match rename_no_replace(temporary, final_path) {
+    commit_steps(temporary, final_path, rename_no_replace, |from, to| {
+        link_then_unlink(from, to, |path| fs::remove_file(path))
+    })
+}
+
+/// The three ways of [`commit_no_replace`], with the two atomic ways as
+/// arguments.
+///
+/// The check and the plain rename run only after both atomic ways
+/// refuse. Any other error of an atomic way ends the call with that
+/// error.
+fn commit_steps(
+    temporary: &Path,
+    final_path: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match rename(temporary, final_path) {
         Ok(()) => return Ok(()),
         Err(error) if !refused_by_file_system(&error) => return Err(error),
         Err(_) => {}
     }
-    match link_then_unlink(temporary, final_path, |path| fs::remove_file(path)) {
+    match link(temporary, final_path) {
         Err(error) if refused_by_file_system(&error) => {}
         linked => return linked,
     }
+    // The window: a name made after this check is replaced. Neither
+    // atomic way works on this file system.
     if fs::symlink_metadata(final_path).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
@@ -737,5 +758,69 @@ mod tests {
             stat(&root.join("nothing")).map_err(|error| error.code),
             Err(ERR_NOT_FOUND)
         );
+    }
+
+    /// The check and the plain rename run only after both atomic ways
+    /// refuse. A refusal of the rename alone goes to the link. Another
+    /// error of either way ends the call, and nothing moves. A name that
+    /// exists at the check stays.
+    ///
+    /// Falsification: go from a refused rename straight to the check.
+    /// The failed link then no longer stops the move, and the test goes
+    /// RED.
+    #[test]
+    fn the_last_way_runs_only_after_both_refuse() {
+        use std::cell::RefCell;
+        let refused = || Err(io::Error::from_raw_os_error(libc::EINVAL));
+        let no_links = || Err(io::Error::from_raw_os_error(libc::EPERM));
+        let failed = || Err(io::Error::from_raw_os_error(libc::EIO));
+        type Way = fn() -> io::Result<()>;
+        let cases: [(&str, Way, Way, bool, Option<i32>); 4] = [
+            ("both refuse", refused, no_links, true, None),
+            ("the link fails", refused, failed, false, Some(libc::EIO)),
+            ("the rename fails", failed, no_links, false, Some(libc::EIO)),
+            ("the link moves", refused, || Ok(()), false, None),
+        ];
+        for (label, rename, link, moved, error) in cases {
+            let dir = tempfile::TempDir::new().expect("a temporary folder");
+            let temporary = dir.path().join("t");
+            let final_path = dir.path().join("f");
+            fs::write(&temporary, b"new").expect("write");
+            let calls = RefCell::new(Vec::new());
+            let result = commit_steps(
+                &temporary,
+                &final_path,
+                |_, _| {
+                    calls.borrow_mut().push("rename");
+                    rename()
+                },
+                |_, _| {
+                    calls.borrow_mut().push("link");
+                    link()
+                },
+            );
+            assert_eq!(
+                result.as_ref().err().and_then(io::Error::raw_os_error),
+                error,
+                "{label}"
+            );
+            assert_eq!(final_path.exists(), moved, "{label}: the last way ran");
+            let expected = if label == "the rename fails" {
+                vec!["rename"]
+            } else {
+                vec!["rename", "link"]
+            };
+            assert_eq!(*calls.borrow(), expected, "{label}");
+        }
+
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let temporary = dir.path().join("t");
+        let final_path = dir.path().join("f");
+        fs::write(&temporary, b"new").expect("write");
+        fs::write(&final_path, b"old").expect("write");
+        let error = commit_steps(&temporary, &final_path, |_, _| refused(), |_, _| no_links())
+            .expect_err("the name exists");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&final_path).expect("read"), b"old");
     }
 }
