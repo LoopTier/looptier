@@ -8,8 +8,9 @@ description = "LoopTier clipboard capability: the clipboard messages, the platfo
 
 [features]
 # The fake clipboard of the tests and the platform swap of a Service.
-# A shipped build holds neither.
-test-util = []
+# A shipped build holds neither. A held hand-over gives its worker
+# thread to another thread, which needs the multi-thread runtime.
+test-util = ["tokio/rt-multi-thread"]
 
 [lints]
 workspace = true

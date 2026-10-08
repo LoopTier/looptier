@@ -448,13 +448,19 @@ impl HoldPoint {
     /// Mark the stop as reached, then block the thread until the release
     /// or the bound.
     ///
-    /// The step runs in a call that cannot yield, so the wait blocks.
+    /// The step runs in a call that cannot yield, so the wait blocks. On
+    /// a worker thread of a runtime, the wait first gives the other tasks
+    /// of that worker to another thread. A task that the step woke
+    /// therefore runs during the wait. The runtime must then have more
+    /// than one thread.
     fn reach_and_block(&self) {
         self.reached.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + HOLD_BOUND;
-        while !*self.released.borrow() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        tokio::task::block_in_place(|| {
+            while !*self.released.borrow() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
     }
 }
 
