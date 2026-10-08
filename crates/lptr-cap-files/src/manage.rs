@@ -24,7 +24,7 @@ use lptr_ipc::{
     ERR_EXISTS, ERR_NAME_INVALID, ERR_NOT_A_FILE, ERR_NOT_EMPTY, ERR_SPECIAL_FILE, ERR_TOO_DEEP,
 };
 
-use crate::files_msg::{FilesMsg, MAX_BODY_BYTES, WireBytes};
+use crate::files_msg::{FilesMsg, MAX_BODY_BYTES, MAX_PATH_BYTES, WireBytes};
 use crate::fs::FileError;
 
 /// The bytes of a `plan` body that its paths may take. The rest of the
@@ -185,16 +185,40 @@ impl Controls {
     /// Report one entry that the walk leaves, by its path below `root`.
     ///
     /// The call waits while the queue is full, so the report keeps the
-    /// pace of the stream. A closed queue drops the report.
+    /// pace of the stream. A closed queue drops the report. A path over
+    /// the bound of the protocol keeps its start, so the report encodes.
     fn skip(&self, path: &Path, root: &Path, reason: &str) {
         if let Some(skips) = &self.skips {
             let rel = path.strip_prefix(root).unwrap_or(path);
+            let mut rel = rel.as_os_str().as_bytes().to_vec();
+            rel.truncate(path_cut(&rel));
             let _ = skips.blocking_send(FilesMsg::Skipped {
-                rel: wire(rel),
+                rel: WireBytes(rel),
                 reason: reason.to_string(),
             });
         }
     }
+}
+
+/// The length of the start of `path` that fits the path bound of the
+/// protocol.
+///
+/// A longer path loses its end. The cut never splits a UTF-8 character:
+/// it moves back over the continuation bytes at the cut.
+fn path_cut(path: &[u8]) -> usize {
+    if path.len() <= MAX_PATH_BYTES {
+        return path.len();
+    }
+    let mut cut = MAX_PATH_BYTES;
+    // A UTF-8 character takes at most four bytes, so three steps reach
+    // its first byte. A path of other bytes moves back three bytes at most.
+    for _ in 0..3 {
+        if path[cut] & 0xC0 != 0x80 {
+            break;
+        }
+        cut -= 1;
+    }
+    cut
 }
 
 /// The end of a removal walk.
@@ -672,5 +696,28 @@ mod tests {
             std::os::unix::fs::FileTypeExt::is_fifo(&kind),
             "the FIFO stays"
         );
+    }
+
+    /// A path over the bound keeps its start up to the bound. The cut
+    /// moves back to the first byte of a split character, and at most
+    /// three bytes for a path of other bytes.
+    ///
+    /// Falsification: let the cut take the bound alone. The split
+    /// character then stays half, and the test goes RED.
+    #[test]
+    fn a_long_skip_path_keeps_its_start() {
+        let short = vec![b'a'; MAX_PATH_BYTES];
+        assert_eq!(path_cut(&short), MAX_PATH_BYTES);
+        let ascii = vec![b'a'; MAX_PATH_BYTES + 9];
+        assert_eq!(path_cut(&ascii), MAX_PATH_BYTES);
+        // A character of four bytes stands across the bound.
+        let mut wide = vec![b'a'; MAX_PATH_BYTES - 2];
+        wide.extend_from_slice("\u{1F600}".as_bytes());
+        wide.extend_from_slice(b"tail");
+        let cut = path_cut(&wide);
+        assert_eq!(cut, MAX_PATH_BYTES - 2);
+        assert!(std::str::from_utf8(&wide[..cut]).is_ok());
+        let other = vec![0x80; MAX_PATH_BYTES + 9];
+        assert_eq!(path_cut(&other), MAX_PATH_BYTES - 3);
     }
 }

@@ -1015,3 +1015,54 @@ async fn rm_skips_a_folder_deeper_than_the_bound() {
     );
     assert!(chain.join("deep/y").exists(), "the deep file stays");
 }
+
+/// A skipped folder whose path below the root passes 4096 bytes keeps
+/// the start of its path in the report. The person sees the skipped
+/// line, the count of the rest, and exit 1.
+///
+/// The chain has 129 levels of 40-byte names, so its path below the
+/// root takes 5288 bytes. No call of the system takes a path that long.
+/// The test therefore makes two chains below the bound and moves one
+/// into the other. Each name holds two-byte characters, so the cut at
+/// 4096 bytes falls inside a character.
+///
+/// Falsification: let the Target send the whole path. The report then
+/// does not encode, the skipped line never prints, and the test goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_skips_a_folder_with_a_long_path() {
+    let manage = Manage::start().await;
+    let tree = manage.home().join("tree");
+    let name = "\u{e9}".repeat(20);
+    let upper: PathBuf = std::iter::repeat_n(name.as_str(), 64).collect();
+    let lower: PathBuf = std::iter::repeat_n(name.as_str(), 65).collect();
+    std::fs::create_dir_all(tree.join(&upper)).expect("mkdir");
+    let staging = manage.home().join("staging");
+    std::fs::create_dir_all(staging.join(&lower)).expect("mkdir");
+    std::fs::write(staging.join(&lower).join("leaf"), b"L").expect("write");
+    std::fs::rename(staging.join(&name), tree.join(&upper).join(&name)).expect("move");
+    std::fs::remove_dir(&staging).expect("rmdir");
+    for index in 0..5 {
+        std::fs::write(tree.join(format!("top{index}")), b"T").expect("write");
+    }
+    let rel = vec![name.as_str(); 129].join("/");
+    assert_eq!(rel.len(), 5288);
+    // Byte 4096 is the second byte of a character, so the cut keeps
+    // 4095 bytes.
+    assert!(!rel.is_char_boundary(4096) && rel.is_char_boundary(4095));
+
+    let output = manage.file(&["rm", &manage.remote("tree"), "-r"]).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert_eq!(
+        output.stderr.lines().collect::<Vec<_>>(),
+        vec![format!("skipped {}: too_deep", &rel[..4095])],
+        "one skipped line with the start of the path"
+    );
+    assert_eq!(
+        output.lines(),
+        vec![format!("removed {}: 5 path(s) in total", text(&tree))],
+        "the five files at the root"
+    );
+    assert!((0..5).all(|index| !tree.join(format!("top{index}")).exists()));
+    assert!(tree.join(&upper).is_dir(), "the chain stays");
+}

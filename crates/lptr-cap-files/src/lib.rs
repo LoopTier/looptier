@@ -615,11 +615,13 @@ async fn answer_removal<S: FilesStream>(
         tokio::select! {
             answer = &mut work => break answer,
             Some(message) = skipped.recv() => {
-                let sent = match files_msg::encode(&message) {
-                    Ok(body) => stream.send(body).await.is_ok(),
+                // A report that does not encode is lost alone. Only a
+                // failed send means that the stream is gone.
+                let gone = match files_msg::encode(&message) {
+                    Ok(body) => stream.send(body).await.is_err(),
                     Err(_) => false,
                 };
-                if !sent {
+                if gone {
                     // The stream is gone: the walk stops before its next
                     // entry, as for a close.
                     stop.store(true, Ordering::Release);
