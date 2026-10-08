@@ -563,6 +563,15 @@ mod tests {
         assert!(more > 0, "the limit cuts the list: {}", entries.len());
         assert!(!entries.is_empty(), "the list holds the first paths");
         assert_eq!(entries.len() as u64 + more, 41, "the folder and 40 files");
+        let mut expected: std::collections::BTreeSet<Vec<u8>> = (0..40)
+            .map(|index| wire(&tree.join(format!("file-{index:03}"))).0)
+            .collect();
+        expected.insert(wire(&tree).0);
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &entries {
+            assert!(expected.contains(&entry.0), "an expected path: {entry:?}");
+            assert!(seen.insert(entry.0.clone()), "a path once: {entry:?}");
+        }
         assert!(tree.join("file-039").exists(), "a dry run changes nothing");
     }
 }

@@ -1276,10 +1276,10 @@ mod tests {
             rels.iter().all(|rel| !rel.starts_with(b"bad")),
             "no entry of the folder: {rels:?}"
         );
-        assert!(
-            rels.contains(&b"good/f2".to_vec()),
-            "the next folder: {rels:?}"
-        );
+        for name in ["good/f0", "good/f1", "good/f2"] {
+            let seen = rels.iter().filter(|rel| *rel == name.as_bytes()).count();
+            assert_eq!(seen, 1, "{name} arrives once: {rels:?}");
+        }
         assert_eq!(end, Some((3, 1)), "three files and one skipped folder");
     }
 }

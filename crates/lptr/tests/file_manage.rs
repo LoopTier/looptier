@@ -261,12 +261,11 @@ async fn mv() {
     let other = format!("{}:c", manage.other_prefix());
     let crossed = manage.file(&["mv", &manage.remote("b"), &other]).await;
     assert_eq!(crossed.code, 2, "two Points: {}", crossed.stderr);
-    assert!(
-        crossed
-            .stderr
-            .contains("file mv works on one point. The source and the target name two points."),
-        "{}",
-        crossed.stderr
+    let crossed_lines: Vec<&str> = crossed.stderr.lines().collect();
+    assert_eq!(
+        crossed_lines,
+        vec!["error: file mv works on one point. The source and the target name two points."],
+        "the one usage line"
     );
     assert!(home.join("b").exists(), "nothing moved");
 
@@ -306,6 +305,11 @@ async fn mv() {
         defaulted.code, 2,
         "a default of another Point: {}",
         defaulted.stderr
+    );
+    assert_eq!(
+        defaulted.stderr.lines().collect::<Vec<_>>(),
+        crossed_lines,
+        "the default Point gives the same usage error"
     );
     assert!(home.join("b").exists() && !home.join("e").exists());
 }
@@ -400,10 +404,15 @@ async fn dry_run() {
         .file(&["rm", &manage.remote("tree"), "-r", "--dry-run"])
         .await;
     assert_eq!(planned.code, 0, "{}", planned.stderr);
-    let lines = planned.lines();
-    assert_eq!(lines.len(), 12, "the folder and 11 paths: {lines:?}");
-    assert!(lines.iter().all(|line| line.starts_with("would remove ")));
-    assert!(lines.contains(&format!("would remove {}", text(&tree))));
+    let mut lines = planned.lines();
+    lines.sort();
+    let mut expected: Vec<String> = ["", "/x", "/x/y"]
+        .iter()
+        .map(|rest| format!("would remove {}{rest}", text(&tree)))
+        .collect();
+    expected.extend((0..9).map(|index| format!("would remove {}/x/y/f{index}", text(&tree))));
+    expected.sort();
+    assert_eq!(lines, expected, "the folder and its 11 paths, each once");
     assert!(tree.join("x/y/f8").exists(), "the tree stays");
 
     let moved = manage
