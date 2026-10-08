@@ -569,7 +569,7 @@ impl EndState {
     ///
     /// The check and the call run under one lock. A revoke that sets the
     /// state therefore comes fully before or fully after the call. The
-    /// revoke removes the grant under the same lock, so the call also
+    /// revoke removes the grant under the same lock. The call thus also
     /// comes fully before or fully after the removal. The answer is
     /// nothing when the state was set.
     pub fn hand_over<R>(&self, hand_over: impl FnOnce() -> R) -> Option<R> {
