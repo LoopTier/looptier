@@ -819,3 +819,33 @@ async fn rm_json_stopped_forms() {
     tokio::time::sleep(Duration::from_millis(4_000)).await;
     assert_eq!(manage.tree_paths(), left, "no path went");
 }
+
+/// A tree under a parent folder with write and search permission but no
+/// read permission goes, as with `rm -rf`. The walk never opens that
+/// parent for reading.
+///
+/// Falsification: let the walk open the parent of the root for
+/// reading. The removal then fails with `permission_denied` on the
+/// parent, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_under_a_parent_without_read() {
+    let manage = Manage::start().await;
+    let dropbox = manage.home().join("dropbox");
+    let tree = dropbox.join("tree");
+    std::fs::create_dir_all(tree.join("sub")).expect("mkdir");
+    std::fs::write(tree.join("a"), b"A").expect("write");
+    std::fs::write(tree.join("sub/b"), b"B").expect("write");
+    std::fs::set_permissions(&dropbox, std::fs::Permissions::from_mode(0o300)).expect("chmod");
+    let output = manage
+        .file(&["rm", &manage.remote("dropbox/tree"), "-r"])
+        .await;
+    let gone = !tree.exists();
+    std::fs::set_permissions(&dropbox, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(
+        output.lines(),
+        vec![format!("removed {}: 4 path(s) in total", text(&tree))],
+        "two files, one folder, and the root"
+    );
+    assert!(gone, "the tree is gone");
+}

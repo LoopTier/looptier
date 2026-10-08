@@ -10,7 +10,6 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -177,7 +176,8 @@ struct Removal {
 struct OpenFolder {
     /// The entry reader of the folder. Its descriptor opens the children.
     dir: Dir,
-    /// The name of the folder in its parent.
+    /// The name of the folder in its parent. The root has its whole
+    /// path here, as it opens under the current folder.
     name: CString,
     /// The absolute path of the folder, for the plan and the errors.
     path: PathBuf,
@@ -198,8 +198,9 @@ fn walk_error(error: Errno, path: &Path) -> FileError {
 /// Walk one folder tree, the content before its folder, and remove or
 /// plan each path.
 ///
-/// The walk opens each folder with `O_NOFOLLOW` under its parent and
-/// never descends into a link. It removes a link as a link. Without a
+/// The walk opens the root by its path and each other folder under its
+/// parent. Each open takes `O_NOFOLLOW`, so the walk never descends into
+/// a link. It removes a link as a link. Without a
 /// plan each path goes when the walk meets it, and the count grows with
 /// each removal. The walk checks the stop before each entry. A stop
 /// keeps the rest of the tree. The walk holds one open folder per level,
@@ -214,24 +215,22 @@ fn walk(
     mut plan: Option<&mut Plan>,
 ) -> Result<Removal, FileError> {
     let mut removal = Removal::default();
-    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
-        return Err(FileError::new(ERR_NAME_INVALID, root));
-    };
-    let name = CString::new(name.as_bytes()).map_err(|_| FileError::new(ERR_NAME_INVALID, root))?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let top = rustix::fs::open(parent, flags, Mode::empty())
-        .map_err(|error| walk_error(error, parent))?;
+    // The root opens by its whole path, as `rm -rf` opens it. A parent
+    // that gives no read permission thus does not stop the removal.
+    let name = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| FileError::new(ERR_NAME_INVALID, root))?;
+    let top = rustix::fs::CWD;
     if controls.stopped() {
         removal.stopped = true;
         return Ok(removal);
     }
-    let folder = match rustix::fs::openat(&top, &name, folder_flags(), Mode::empty()) {
+    let folder = match rustix::fs::openat(top, &name, folder_flags(), Mode::empty()) {
         Ok(folder) => folder,
         // The root is no folder now: it goes as one entry.
         Err(Errno::NOTDIR | Errno::LOOP) => {
             match plan {
                 Some(plan) => plan.add(root),
-                None => rustix::fs::unlinkat(&top, &name, AtFlags::empty())
+                None => rustix::fs::unlinkat(top, &name, AtFlags::empty())
                     .map_err(|error| walk_error(error, root))?,
             }
             removal.count = 1;
@@ -260,7 +259,7 @@ fn walk(
                 };
                 let held = match stack.last() {
                     Some(parent) => parent.dir.fd(),
-                    None => Ok(top.as_fd()),
+                    None => Ok(top),
                 };
                 let held = held.map_err(|error| walk_error(error, &done.path))?;
                 let Some(plan) = plan.as_deref_mut() else {
