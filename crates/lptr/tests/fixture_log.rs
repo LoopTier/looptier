@@ -451,3 +451,85 @@ fn service_process_inner() {
     assert!(service.port > 0);
     drop(service);
 }
+
+/// The name of the inner case of the in-process listener.
+const LISTENER_CASE: &str = "listener_inner";
+
+/// The listener of an in-process Service writes one start line and one
+/// stop line.
+///
+/// The inner case starts one Service inside the test process, opens its
+/// loopback listener, and drops the Service. The start line names the
+/// test process and `127.0.0.1` with the port. The stop line names the
+/// same process and the end `in_process`.
+///
+/// Falsification: let `Service::listen` skip its start line. The log
+/// then holds the stop line alone, and the count assertion goes RED.
+#[test]
+fn records_loopback_listeners() {
+    let dir = tempfile::tempdir().expect("the directory must open");
+    let log = dir.path().join("fixture.jsonl");
+    let exe = std::env::current_exe().expect("the test binary must have a path");
+    let output = assert_cmd::Command::new(&exe)
+        .args([
+            "--exact",
+            LISTENER_CASE,
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(INNER_VAR, "1")
+        .env(LOG_VAR, &log)
+        .env(ROUND_VAR, "round-selftest")
+        .env("NEXTEST_TEST_NAME", LISTENER_CASE)
+        .timeout(INNER_BOUND)
+        .output()
+        .expect("the inner case must run");
+    assert!(
+        output.status.success(),
+        "the inner case must pass: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = read_lines(&log);
+    assert_eq!(lines.len(), 2, "one start and one stop: {lines:?}");
+    let (start, stop) = (&lines[0], &lines[1]);
+    assert_eq!(start["event"], "start");
+    assert_eq!(stop["event"], "stop");
+    for line in [start, stop] {
+        assert_eq!(line["test"], LISTENER_CASE);
+        assert_eq!(line["round"], "round-selftest");
+        assert_eq!(
+            line["exe"]
+                .as_str()
+                .and_then(|path| Path::new(path).file_name()),
+            exe.file_name(),
+            "the test process: {line:?}"
+        );
+    }
+    assert_eq!(stop["pid"], start["pid"]);
+    let listen = start["listen"].as_array().expect("the listeners");
+    assert_eq!(listen.len(), 1, "{start:?}");
+    let port: u16 = listen[0]
+        .as_str()
+        .and_then(|address| address.strip_prefix("127.0.0.1:"))
+        .and_then(|port| port.parse().ok())
+        .expect("the listener is 127.0.0.1 and the port");
+    assert!(port > 0);
+    assert_eq!(stop["listen"], start["listen"]);
+    assert_eq!(stop["end"], "in_process");
+}
+
+/// The inner case of [`records_loopback_listeners`].
+///
+/// It starts one in-process Service, opens its listener, and drops it.
+/// Without the inner variable it does nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_inner() {
+    if std::env::var_os(INNER_VAR).is_none() {
+        return;
+    }
+    let mut service = common::services::Service::start();
+    service.listen().await;
+    assert!(service.port() > 0);
+    drop(service);
+}

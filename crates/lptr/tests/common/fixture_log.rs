@@ -27,7 +27,8 @@
 //!
 //! A `stop` line adds two keys. `end` is the observed end: `{"code": n}`,
 //! `{"signal": n}`, `"not_a_child"` when the fixture cannot wait for the
-//! process, or null when no end came inside the bound of the fixture.
+//! process, `"in_process"` for a loopback listener of the test process
+//! itself, or null when no end came inside the bound of the fixture.
 //! `still_alive` tells whether the same process ID with the same start
 //! time still runs right after the stop. A `stop` line alone records an
 //! attempt; `still_alive: false` is the proof that the process is gone.
@@ -130,6 +131,9 @@ pub enum End {
     NotAChild,
     /// The fixture waited, and no end came inside its bound.
     Unobserved,
+    /// The record names a listener of the test process itself. The
+    /// listener closed, and the process runs on.
+    InProcess,
 }
 
 impl End {
@@ -153,6 +157,7 @@ impl End {
             Self::Code(code) => json!({ "code": code }),
             Self::Signal(signal) => json!({ "signal": signal }),
             Self::NotAChild => json!("not_a_child"),
+            Self::InProcess => json!("in_process"),
             Self::Unobserved => Value::Null,
         }
     }

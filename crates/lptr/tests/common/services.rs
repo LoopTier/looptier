@@ -44,6 +44,8 @@ pub struct Service {
     ipc: Option<tokio::task::JoinHandle<()>>,
     /// The data directory. The service ends when it drops.
     dir: tempfile::TempDir,
+    /// The fixture log record of the loopback listener, while it runs.
+    listener: Option<super::fixture_log::Tracked>,
 }
 
 #[allow(dead_code)]
@@ -61,6 +63,7 @@ impl Service {
             accept: None,
             ipc: None,
             dir,
+            listener: None,
         }
     }
 
@@ -116,6 +119,13 @@ impl Service {
             .local_addr()
             .expect("the listener must report its address")
             .port();
+        // The listener lives in the test process. The fixture log names
+        // it with the process of the test.
+        let tracked =
+            super::fixture_log::Tracked::found(i32::try_from(std::process::id()).unwrap_or(-1))
+                .listen(format!("127.0.0.1:{}", self.port));
+        tracked.log_start();
+        self.listener = Some(tracked);
         let configs = self.configs();
         self.daemon
             .set_handshake_materials(self.port, Arc::clone(&configs));
@@ -254,6 +264,9 @@ impl Drop for Service {
     fn drop(&mut self) {
         if let Some(task) = self.accept.take() {
             task.abort();
+        }
+        if let Some(tracked) = self.listener.take() {
+            tracked.log_stop(super::fixture_log::End::InProcess);
         }
         if let Some(task) = self.ipc.take() {
             task.abort();
@@ -506,13 +519,28 @@ pub async fn wait_for_output(child: Guard) -> Output {
 }
 
 /// Wait for one command to end inside `bound` and take its output.
+///
+/// A command that passes the bound gets SIGKILL, and the reader reaps it
+/// before the case fails. No command thus outlives its case.
 #[allow(dead_code)]
 pub async fn wait_for_output_within(mut child: Guard, bound: Duration) -> Output {
-    let collected =
-        tokio::time::timeout(bound, tokio::task::spawn_blocking(move || child.output()))
-            .await
-            .expect("the command must end inside the bound")
-            .expect("the reader task must not panic");
+    let pid = child.pid();
+    let mut reader = tokio::task::spawn_blocking(move || child.output());
+    let collected = match tokio::time::timeout(bound, &mut reader).await {
+        Ok(collected) => collected.expect("the reader task must not panic"),
+        Err(_) => {
+            if let Some(pid) = pid {
+                // SAFETY: `kill` takes two numbers and touches no memory
+                // of this process. The pid names the child of this guard,
+                // which the reader has not reaped yet.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), reader).await;
+            panic!("the command must end inside the bound of {bound:?}");
+        }
+    };
     Output {
         code: collected.status.code().unwrap_or(-1),
         stdout: collected.stdout,
