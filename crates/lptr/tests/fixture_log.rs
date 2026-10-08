@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::ServiceProcess;
-use common::fixture_log::{End, LOG_VAR, ROUND_VAR, Settings, Tracked, rfc3339, running_program};
+use common::fixture_log::{
+    End, LOG_VAR, ROUND_VAR, Settings, Tracked, note_line, rfc3339, running_program,
+};
 use serde_json::{Map, Value, json};
 
 /// The variable that lets the inner case run.
@@ -532,4 +534,39 @@ async fn listener_inner() {
     service.listen().await;
     assert!(service.port() > 0);
     drop(service);
+}
+
+/// A `note` line carries the common keys of the test process, then the
+/// name and the value that the case measured.
+///
+/// Falsification: let `note_line` leave out the value. The key list and
+/// the value assertion then go RED.
+#[test]
+fn a_note_line_carries_the_value() {
+    let dir = tempfile::tempdir().expect("the directory must open");
+    let settings = Settings::from_values(
+        Some(dir.path().join("log.jsonl").into()),
+        Some("round-7".to_string()),
+    )
+    .expect("a path turns the log on");
+    let value = json!({"get_mib_s": 42.5, "get_ms": 24_000});
+    assert!(settings.append(&note_line(&settings, "rate", value.clone())));
+
+    let lines = read_lines(&settings.path);
+    assert_eq!(lines.len(), 1, "one line per append");
+    let line = &lines[0];
+    let mut keys: Vec<&str> = line.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "event", "host", "name", "pid", "round", "test", "time", "value"
+        ]
+    );
+    assert_eq!(line["event"], "note");
+    assert_eq!(line["round"], "round-7");
+    assert_eq!(line["pid"], json!(std::process::id()));
+    assert!(line["time"].as_str().is_some_and(is_rfc3339), "{line:?}");
+    assert_eq!(line["name"], "rate");
+    assert_eq!(line["value"], value);
 }

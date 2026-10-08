@@ -1,5 +1,5 @@
 //! The opt-in fixture log: one JSON line per start and stop of a test
-//! process.
+//! process, and one per value that a case measured.
 //!
 //! Other work on the same host watches the processes and the listeners
 //! that come and go. When the variable [`LOG_VAR`] names a file, the
@@ -9,7 +9,7 @@
 //! log. Without the variable the log is off. A failed write prints one
 //! warning line on stderr and never fails a test.
 //!
-//! Every line carries these keys:
+//! Every `start` and `stop` line carries these keys:
 //!
 //! - `event`: `start` or `stop`.
 //! - `round`: the value of [`ROUND_VAR`], or null.
@@ -32,6 +32,11 @@
 //! `still_alive` tells whether the same process ID with the same start
 //! time still runs right after the stop. A `stop` line alone records an
 //! attempt; `still_alive: false` is the proof that the process is gone.
+//!
+//! A `note` line records a value that a case measured, such as the rate
+//! of a transfer. It names no fixture process. It carries `event`,
+//! `round`, `host`, `time`, `test`, and the `pid` of the test process,
+//! then `name` and `value`.
 //!
 //! The tests of other crates take this file through a `path` attribute,
 //! so it uses only the standard library, `libc`, and `serde_json`.
@@ -116,6 +121,27 @@ impl Settings {
                 false
             }
         }
+    }
+}
+
+/// Build one `note` line: a value that a case measured.
+pub fn note_line(settings: &Settings, name: &str, value: Value) -> Value {
+    let mut line = serde_json::Map::new();
+    line.insert("event".into(), "note".into());
+    line.insert("round".into(), settings.round.clone().into());
+    line.insert("host".into(), host_name().into());
+    line.insert("time".into(), now_rfc3339().into());
+    line.insert("test".into(), test_name().into());
+    line.insert("pid".into(), std::process::id().into());
+    line.insert("name".into(), name.into());
+    line.insert("value".into(), value);
+    Value::Object(line)
+}
+
+/// Write one `note` line, when the log is on.
+pub fn log_note(name: &str, value: Value) {
+    if let Some(settings) = Settings::from_env() {
+        settings.append(&note_line(&settings, name, value));
     }
 }
 

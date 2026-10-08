@@ -688,6 +688,35 @@ fn timed_file(controller: &Path, local: &Path, arguments: &[&str]) -> (Output, D
     (output, started.elapsed())
 }
 
+/// The distance between two marks of the file of the tailnet case.
+///
+/// The step is shorter than one chunk of the wire, so each chunk holds
+/// at least one mark.
+#[cfg(feature = "net-tailscale")]
+const MARK_STEP: u64 = 32 * 1024;
+
+/// Make a sparse file of `len` bytes that holds its own offset every
+/// [`MARK_STEP`] bytes.
+///
+/// Each chunk of a transfer holds a mark of its own. A chunk that moves,
+/// repeats, or goes thus changes the hash. Only one page per mark takes
+/// space on the disk.
+#[cfg(feature = "net-tailscale")]
+fn marked(path: &Path, len: u64) {
+    use std::os::unix::fs::FileExt;
+    sparse(path, len);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("the file must open");
+    let mut offset = 0u64;
+    while offset + 8 <= len {
+        file.write_all_at(&offset.to_le_bytes(), offset)
+            .expect("the mark must write");
+        offset += MARK_STEP;
+    }
+}
+
 /// The rate of one transfer in MiB per second.
 #[cfg(feature = "net-tailscale")]
 fn rate(bytes: u64, took: Duration) -> f64 {
@@ -696,16 +725,18 @@ fn rate(bytes: u64, took: Duration) -> f64 {
 
 /// One gibibyte and one byte goes both ways over a headscale tailnet,
 /// and the hash matches on both ends. The Session refreshes its keys
-/// inside the run, and the case prints the rate of each direction.
+/// inside the run. The case prints the rate of each direction and
+/// writes it to the fixture log. The file holds a mark in each chunk, so
+/// a chunk out of order changes the hash.
 ///
 /// Two Services join one tailnet and reach no discovery daemon. The
 /// Target runs with a temporary `HOME` and writes its debug records. The
 /// Controller gets the file from the Target and puts it back under a new
 /// name.
 ///
-/// Falsification: let the Target drop one chunk after the first
-/// mebibyte of a read. The get then fails with `hash_mismatch`, and the
-/// case goes RED.
+/// Falsification: let the Target send chunk 20 of a read after chunk 21.
+/// The get then fails with `hash_mismatch`, and the case goes RED. A file
+/// of zeros alone would hide the swap.
 #[cfg(feature = "net-tailscale")]
 #[test]
 fn lan_gigabyte_over_overlay() {
@@ -767,7 +798,7 @@ fn lan_gigabyte_over_overlay() {
         .short();
 
     let source = home.path().join("big.bin");
-    sparse(&source, ONE_GIB_AND_ONE);
+    marked(&source, ONE_GIB_AND_ONE);
     let expected = sha_of(&source);
     let ready = common::lptr_cmd(controller_dir.path())
         .env("LC_ALL", "C")
@@ -805,10 +836,24 @@ fn lan_gigabyte_over_overlay() {
         expected,
         "the put hash"
     );
-    eprintln!(
-        "rate: get {:.1} MiB/s in {got_took:?}, put {:.1} MiB/s in {put_took:?}",
+    let (get_rate, put_rate) = (
         rate(ONE_GIB_AND_ONE, got_took),
-        rate(ONE_GIB_AND_ONE, put_took)
+        rate(ONE_GIB_AND_ONE, put_took),
+    );
+    eprintln!(
+        "rate: get {get_rate:.1} MiB/s in {got_took:?}, put {put_rate:.1} MiB/s in {put_took:?}"
+    );
+    // A passing case keeps no output in the junit report. The fixture
+    // log keeps the rate.
+    common::fixture_log::log_note(
+        "rate",
+        serde_json::json!({
+            "bytes": ONE_GIB_AND_ONE,
+            "get_mib_s": get_rate,
+            "get_ms": got_took.as_millis(),
+            "put_mib_s": put_rate,
+            "put_ms": put_took.as_millis(),
+        }),
     );
     assert!(
         target_service
