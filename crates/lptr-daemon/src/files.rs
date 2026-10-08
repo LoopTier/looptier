@@ -147,9 +147,9 @@ impl FilesStream for FilesStreamHandle {
 /// The test hold of the close of a `files` stream on the Target.
 ///
 /// A test arms the hold. The close of each `files` stream then reserves
-/// its place, and waits until the Session drops the slot of the stream,
+/// its place. It waits until the Session drops the slot of the stream,
 /// or until [`HOLD_BOUND`] passes. The close then goes on. The peer
-/// closes the stream at the end of a transfer, so the hold forces the
+/// closes the stream at the end of a transfer. The hold thus forces the
 /// close race: the close meets the drop of its slot.
 #[cfg(feature = "test-util")]
 pub mod close_hold {
@@ -178,8 +178,9 @@ pub mod close_hold {
         ARMED.load(Ordering::Acquire)
     }
 
-    /// The closes that the hold took, the closes whose slot the Session
-    /// dropped before the send, and the closes that returned.
+    /// The three counts of the hold. The first counts the closes that it
+    /// took. The second counts the closes that met the drop of their
+    /// slot. The third counts the closes that returned.
     pub fn counts() -> (u64, u64, u64) {
         (
             HELD.load(Ordering::Acquire),

@@ -318,8 +318,8 @@ const REMOVAL_STOP_WAIT: Duration = Duration::from_secs(5);
 /// waits at most 5 s for that count. A second Ctrl-C ends the command
 /// at once, and the closed stream stops the Target too.
 ///
-/// A result that arrives after the first Ctrl-C counts as stopped, also
-/// when the Target ended its walk before the stop reached it.
+/// A result that arrives after the first Ctrl-C counts as stopped. This
+/// holds also when the Target ended its walk before the stop came.
 pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<RmEnd, ClientError> {
     let params = lptr_ipc::encode_body(&FileRmParams {
         point: args.point,
