@@ -558,9 +558,8 @@ struct StreamSlot<'a> {
 
 impl Drop for StreamSlot<'_> {
     fn drop(&mut self) {
-        if let Ok(mut list) = self.list.lock() {
-            list.retain(|entry| entry.id != self.id);
-        }
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        list.retain(|entry| entry.id != self.id);
     }
 }
 
@@ -823,9 +822,9 @@ impl ClipboardService {
     /// A stream that registers after this call asks the grant check. It
     /// finds no grant and ends itself.
     pub fn end_streams_of(&self, peer_id: &str) -> usize {
-        let Ok(list) = self.streams.lock() else {
-            return 0;
-        };
+        // A poisoned list still holds whole entries. The revoke must
+        // reach each of them, so the lock never fails here.
+        let list = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
         let mut ended = 0;
         for entry in list.iter().filter(|entry| entry.peer == peer_id) {
             entry.end.set();
@@ -864,13 +863,14 @@ impl ClipboardService {
     fn register_stream(&self, peer: &Peer) -> (StreamSlot<'_>, Ending) {
         let id = self.next_stream.fetch_add(1, Ordering::SeqCst);
         let ending = Ending::new();
-        if let Ok(mut list) = self.streams.lock() {
-            list.push(StreamEntry {
+        self.streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(StreamEntry {
                 id,
                 peer: peer.id.clone(),
                 end: Arc::clone(&ending.state),
             });
-        }
         let slot = StreamSlot {
             list: &self.streams,
             id,
@@ -2749,6 +2749,50 @@ mod tests {
             1,
             "the get ends within the bound"
         );
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the task ends")
+            .expect("the task ends cleanly");
+    }
+
+    /// A poisoned stream list still registers each stream, and the revoke
+    /// still ends it.
+    ///
+    /// Falsification: give up at a poisoned lock in `end_streams_of`. The
+    /// revoke then ends no stream, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poisoned_stream_list_still_ends_the_streams() {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(b"kept".to_vec()),
+            ..Snapshot::default()
+        });
+        let service = Arc::new(service_over(&fake));
+        let poisoner = Arc::clone(&service);
+        let poisoned = std::thread::spawn(move || {
+            let _list = poisoner.streams.lock();
+            panic!("poison the stream list");
+        })
+        .join();
+        assert!(poisoned.is_err(), "the thread panicked");
+        assert!(service.streams.is_poisoned());
+        let (stream, mut far) = stream();
+        far.to_task.send(watch_request()).expect("send");
+        let task = Arc::clone(&service);
+        let serving = tokio::spawn(async move { task.serve(stream, peer()).await });
+        let header = next_sent(&mut far.from_task, Duration::from_secs(5)).await;
+        assert!(
+            matches!(header, Some(Event::Sent(ClipMsg::ClipItem { .. }))),
+            "{header:?}"
+        );
+        assert_eq!(
+            service.end_streams_of(&peer().id),
+            1,
+            "the revoke ends the watch"
+        );
+        let events = sent_until_the_end(&mut far).await;
+        assert_eq!(events.last(), Some(&revoke_end()), "{events:?}");
+        drop(far.to_task);
         tokio::time::timeout(Duration::from_secs(5), serving)
             .await
             .expect("the task ends")
