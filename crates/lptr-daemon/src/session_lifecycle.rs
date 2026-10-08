@@ -1604,8 +1604,8 @@ impl Daemon {
             let processes_ended = self.terminal.close_flows_counting(&peer);
 
             // Every clipboard stream of the peer ends in the same step as
-            // the removal. From now on no stream of the peer hands over a
-            // message, and no write of the peer reaches the clipboard.
+            // the removal. After this, no stream of the peer hands over a
+            // message. No write of the peer then reaches the clipboard.
             // Lock order: the trust store, then the stream list and each
             // end state of the clipboard.
             self.clipboard.end_streams_of(&peer.full());

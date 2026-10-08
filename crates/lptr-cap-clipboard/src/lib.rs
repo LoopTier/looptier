@@ -469,8 +469,8 @@ impl Drop for WatchHold {
 
 /// The end state of one clipboard stream.
 ///
-/// A revoke of the grant sets the state under the trust store lock, in
-/// the same step as the removal of the grant. Each outbound message of
+/// A revoke of the grant sets the state under the trust store lock. It
+/// does this in the same step as the removal of the grant. Each outbound message of
 /// the stream goes through [`EndState::hand_over`]. The check of the
 /// state and the hand-over of the message take one lock. A message thus
 /// leaves before the removal, or it never leaves.
@@ -807,10 +807,11 @@ impl ClipboardService {
 
     /// Set the end state of every stream of one Controller.
     ///
-    /// The Service calls this at a revoke of the grant of the Controller,
-    /// under the trust store lock, in the same step as the removal. From
-    /// then on no stream of the Controller hands over a message, and no
-    /// write of the Controller reaches the actor. Each stream then sends
+    /// The Service calls this at a revoke of the grant of the Controller.
+    /// The call runs under the trust store lock, in the same step as the
+    /// removal. After it, no stream of the Controller hands over a
+    /// message. No write of the Controller then reaches the actor. Each
+    /// stream then sends
     /// [`clip_msg::END_GRANT_REVOKED`] and waits for the close of the
     /// Controller. The answer is the number of streams that the call
     /// ended.
@@ -885,8 +886,8 @@ impl ClipboardService {
     /// closes. The stream closes at the end of the exchange.
     ///
     /// Every stream registers after its request, so a revoke can end it.
-    /// The order against a revoke: the stream registers, then it asks the
-    /// grant check before it reads or writes the clipboard. The revoke
+    /// The order against a revoke: the stream registers first. It then
+    /// asks the grant check before it reads or writes the clipboard. The revoke
     /// removes the grant and sets the end state of every registered
     /// stream under the trust store lock. The check takes the same lock.
     /// The revoke thus ends the stream, or the check finds no grant.
@@ -2479,8 +2480,8 @@ mod tests {
         assert_eq!(fake.read_calls(), reads, "no read after the end signal");
     }
 
-    /// A stream whose revoke lands after the wait for room and before the
-    /// hand-over of one message, as a revoke on another thread can.
+    /// A stream whose revoke lands between the wait for room and the
+    /// hand-over of one message. A revoke on another thread can do that.
     struct RaceStream {
         inner: TestStream,
         /// The number of the message whose hand-over meets the revoke.

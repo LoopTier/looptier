@@ -8987,9 +8987,9 @@ fn holds_grant(target: &Arc<Daemon>, peer: &DeviceId) -> bool {
 /// A watch that sends an item while the revoke removes the grant stops
 /// that item. The Controller holds its credit inside a 3 MiB item. A
 /// hold stops the revoke after the removal, before its wait and before
-/// the Session closes the streams. The Controller then reads all that
-/// the Target sends during the hold: the end code, and no end of the
-/// held item. A copy made during the hold never reaches it.
+/// the Session closes the streams. The Controller then reads each
+/// message of the Target during the hold. It gets the end code, and no
+/// end of the held item. A copy made during the hold never reaches it.
 ///
 /// Falsification: drop the call of `end_streams_of` under the trust lock
 /// in `revoke_grant_by_prefix` (`lptr-daemon/src/session_lifecycle.rs`).
