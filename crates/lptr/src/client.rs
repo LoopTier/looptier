@@ -349,6 +349,18 @@ pub enum StreamEnd {
     Stopped,
 }
 
+/// How a stoppable reply stream ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppableEnd {
+    /// How the stream ended.
+    pub end: StreamEnd,
+    /// Whether the client sent the stop input before that end.
+    ///
+    /// The remote work can finish before the stop reaches it. Its final
+    /// then carries no stop. The caller still reports a stopped command.
+    pub stop_sent: bool,
+}
+
 /// Send a command and read its stream of updates and its final.
 ///
 /// A long command answers with zero or more updates and one final
@@ -378,7 +390,9 @@ where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
     let first_bound = first_reply_deadline(cmd);
-    stream_with(data_dir, cmd, params, on_update, stop, first_bound, None).await
+    stream_with(data_dir, cmd, params, on_update, stop, first_bound, None)
+        .await
+        .map(|ended| ended.end)
 }
 
 /// Send a command and read its stream; a stop asks the Service and reads
@@ -388,7 +402,8 @@ where
 /// call sends the stop input and reads on for at most `after_stop`. A
 /// final in that time ends the call as usual: the remote work tells
 /// what it did before it stopped. No final in that time gives
-/// [`StreamEnd::Stopped`].
+/// [`StreamEnd::Stopped`]. The answer tells whether the call sent the
+/// stop input, so a final after the stop still counts as stopped.
 pub async fn call_stream_stoppable<F>(
     data_dir: &Path,
     cmd: &str,
@@ -396,7 +411,7 @@ pub async fn call_stream_stoppable<F>(
     on_update: F,
     stop: tokio::sync::oneshot::Receiver<()>,
     after_stop: Duration,
-) -> Result<StreamEnd, ClientError>
+) -> Result<StoppableEnd, ClientError>
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
@@ -429,14 +444,17 @@ pub async fn call_stream_unbounded<F>(
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
-    stream_with(data_dir, cmd, params, on_update, stop, None, None).await
+    stream_with(data_dir, cmd, params, on_update, stop, None, None)
+        .await
+        .map(|ended| ended.end)
 }
 
 /// Send a command and read its stream of updates and its final.
 ///
 /// With `first_bound`, the first server message carries that deadline in
 /// seconds. Without `after_stop` a stop ends the read at once. With it
-/// the read goes on for that time after the stop input.
+/// the read goes on for that time after the stop input. The answer
+/// tells whether the call sent the stop input.
 async fn stream_with<F>(
     data_dir: &Path,
     cmd: &str,
@@ -445,7 +463,7 @@ async fn stream_with<F>(
     mut stop: Option<tokio::sync::oneshot::Receiver<()>>,
     first_bound: Option<u64>,
     after_stop: Option<Duration>,
-) -> Result<StreamEnd, ClientError>
+) -> Result<StoppableEnd, ClientError>
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
@@ -455,6 +473,7 @@ where
 
     let mut bound = first_bound;
     let mut stop_deadline = None;
+    let mut stop_sent = false;
     loop {
         let message = match (stop.as_mut(), stop_deadline) {
             (Some(asked), _) => {
@@ -462,8 +481,12 @@ where
                     biased;
                     _ = &mut *asked => {
                         send_stop_input(&mut writer).await?;
+                        stop_sent = true;
                         let Some(after_stop) = after_stop else {
-                            return Ok(StreamEnd::Stopped);
+                            return Ok(StoppableEnd {
+                                end: StreamEnd::Stopped,
+                                stop_sent,
+                            });
                         };
                         stop = None;
                         stop_deadline = Some(tokio::time::Instant::now() + after_stop);
@@ -475,7 +498,12 @@ where
             (None, Some(deadline)) => {
                 match tokio::time::timeout_at(deadline, read_reply(&mut reader, bound)).await {
                     Ok(message) => message?,
-                    Err(_) => return Ok(StreamEnd::Stopped),
+                    Err(_) => {
+                        return Ok(StoppableEnd {
+                            end: StreamEnd::Stopped,
+                            stop_sent,
+                        });
+                    }
                 }
             }
             (None, None) => read_reply(&mut reader, bound).await?,
@@ -485,7 +513,12 @@ where
             ServerMsg::Update { body } => on_update(&body)?,
             ServerMsg::Final {
                 ok: true, result, ..
-            } => return Ok(StreamEnd::Final(result)),
+            } => {
+                return Ok(StoppableEnd {
+                    end: StreamEnd::Final(result),
+                    stop_sent,
+                });
+            }
             ServerMsg::Final {
                 error: Some(error), ..
             } => return Err(ClientError::IpcError(error)),

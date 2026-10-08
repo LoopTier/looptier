@@ -139,6 +139,9 @@ pub struct FilesService {
     /// The wait before each entry of a removal, in milliseconds.
     #[cfg(any(test, feature = "test-hooks"))]
     removal_entry_delay_ms: AtomicU64,
+    /// The wait after the end of a removal, in milliseconds.
+    #[cfg(any(test, feature = "test-hooks"))]
+    removal_answer_delay_ms: AtomicU64,
     /// The Controller of the last request, as the stream task set it.
     #[cfg(any(test, feature = "test-hooks"))]
     last_controller: Mutex<Option<files_msg::ControllerInfo>>,
@@ -310,6 +313,17 @@ impl FilesService {
         self.removal_entry_delay_ms.store(millis, Ordering::Relaxed);
     }
 
+    /// Wait `delay` after the end of every later removal walk.
+    ///
+    /// The answer then goes after the wait. A stop in that time comes
+    /// after the last stop check of the walk.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn slow_removal_answer(&self, delay: std::time::Duration) {
+        let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.removal_answer_delay_ms
+            .store(millis, Ordering::Relaxed);
+    }
+
     /// The controls of one manage request.
     fn manage_controls(&self) -> manage::Controls {
         #[allow(unused_mut)]
@@ -318,6 +332,8 @@ impl FilesService {
         {
             let millis = self.removal_entry_delay_ms.load(Ordering::Relaxed);
             controls.entry_delay = std::time::Duration::from_millis(millis);
+            let millis = self.removal_answer_delay_ms.load(Ordering::Relaxed);
+            controls.answer_delay = std::time::Duration::from_millis(millis);
         }
         controls
     }
@@ -583,7 +599,13 @@ async fn answer_removal<S: FilesStream>(
         return;
     }
     let stop = Arc::clone(&controls.stop);
-    let mut work = tokio::task::spawn_blocking(move || manage::run(&request, &controls));
+    let mut work = tokio::task::spawn_blocking(move || {
+        let answer = manage::run(&request, &controls);
+        if !controls.answer_delay.is_zero() {
+            std::thread::sleep(controls.answer_delay);
+        }
+        answer
+    });
     let mut reading = true;
     let answer = loop {
         tokio::select! {

@@ -34,7 +34,7 @@ use std::os::unix::fs::PermissionsExt;
 use lptr_cap_files::files_msg::{EntryKind, FilesMsg};
 use lptr_cap_files::tree::{STATUS_REJECTED, STATUS_SKIPPED, STATUS_WRITTEN, TreeWriter};
 
-use lptr::client::{self, ClientError, StreamEnd};
+use lptr::client::{self, ClientError, StoppableEnd, StreamEnd};
 use lptr::i18n::Catalog;
 use lptr::output::{print_line, print_lines};
 use lptr::text::{COLUMN_GAP, pad_to, visible_one_line, width_of};
@@ -314,6 +314,9 @@ const REMOVAL_STOP_WAIT: Duration = Duration::from_secs(5);
 /// command then prints the count of the removed paths on stderr. It
 /// waits at most 5 s for that count. A second Ctrl-C ends the command
 /// at once, and the closed stream stops the Target too.
+///
+/// A result that arrives after the first Ctrl-C counts as stopped, also
+/// when the Target ended its walk before the stop reached it.
 pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<RmEnd, ClientError> {
     let params = lptr_ipc::encode_body(&FileRmParams {
         point: args.point,
@@ -352,10 +355,15 @@ pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<RmEn
     )
     .await;
     interrupt.abort();
-    let body = match end? {
+    let StoppableEnd { end, stop_sent } = end?;
+    let body = match end {
         StreamEnd::Final(Some(body)) => body,
         StreamEnd::Stopped => {
-            eprintln!("{}", cat.get("msg-file-rm-stopped-no-count"));
+            if args.json {
+                print_line(serde_json::json!({ "type": "removed", "stopped": true }));
+            } else {
+                eprintln!("{}", cat.get("msg-file-rm-stopped-no-count"));
+            }
             return Ok(RmEnd::Stopped);
         }
         StreamEnd::Final(None) => {
@@ -370,10 +378,14 @@ pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<RmEn
         FileManageResult::Removed {
             path,
             count,
-            stopped: true,
-        } => {
+            stopped,
+        } if *stopped || stop_sent => {
             if args.json {
-                print_line(manage_json(&result));
+                print_line(manage_json(&FileManageResult::Removed {
+                    path: path.clone(),
+                    count: *count,
+                    stopped: true,
+                }));
             } else {
                 eprintln!(
                     "{}",

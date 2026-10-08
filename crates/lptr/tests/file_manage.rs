@@ -559,15 +559,14 @@ async fn rm_ctrl_c_stops_the_removal() {
     assert_eq!(output.code, 1, "{}", output.stderr);
     assert!(output.stdout.is_empty(), "the count goes to stderr");
     let left = manage.tree_paths();
-    let line = output.stderr.lines().next().unwrap_or_default().to_string();
     let count = before - left;
     assert_eq!(
-        line,
-        format!(
+        output.stderr.lines().collect::<Vec<_>>(),
+        vec![format!(
             "stopped the removal of {}: {count} path(s) removed, the rest stays",
             text(&tree)
-        ),
-        "the count names the paths that went"
+        )],
+        "the one line names the paths that went"
     );
     assert!(left > 1, "the rest stays: {left}");
     tokio::time::sleep(Duration::from_millis(1_000)).await;
@@ -704,4 +703,119 @@ async fn rm_lost_session() {
     tokio::time::sleep(Duration::from_millis(1_000)).await;
     assert_eq!(manage.tree_paths(), left, "the Target removes nothing more");
     assert!(left > 1, "the rest stays: {left}");
+}
+
+/// A Ctrl-C after the last entry of the walk and before the answer
+/// still stops the command. The Target here ends its walk first and
+/// answers without `stopped`. The command reports the stop with the
+/// count and exits 1, in text and in JSON.
+///
+/// Falsification: let the command ignore the stop that it sent. The
+/// late answer then prints the plain removal line with exit 0, and the
+/// test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_stop_after_the_last_entry() {
+    let manage = Manage::start().await;
+    let tree = manage.home().join("tree");
+    let files = manage.fixture.target.daemon().files();
+    // The answer waits 2 s after the walk, so the stop falls after
+    // its last check.
+    files.slow_removal_answer(Duration::from_millis(2_000));
+    for json in [false, true] {
+        let keep = manage.tree(3);
+        let mut arguments = vec!["rm".to_string(), manage.remote("tree"), "-r".to_string()];
+        if json {
+            arguments.push("--json".to_string());
+        }
+        let borrowed: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let guard = manage.spawn_env(&[], &borrowed);
+        wait_until(STATE_BOUND, "the tree goes", || !tree.exists()).await;
+        signal(&guard, "-INT");
+        let output = ended_within(guard, Duration::from_secs(10)).await;
+        assert_eq!(output.code, 1, "json {json}: {}", output.stderr);
+        if json {
+            assert!(output.stderr.is_empty(), "{}", output.stderr);
+            let document: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("one JSON document");
+            assert_eq!(
+                document,
+                serde_json::json!({
+                    "type": "removed",
+                    "path": text(&tree),
+                    "count": 5,
+                    "stopped": true
+                })
+            );
+        } else {
+            assert!(output.stdout.is_empty(), "the count goes to stderr");
+            assert_eq!(
+                output.stderr.lines().collect::<Vec<_>>(),
+                vec![format!(
+                    "stopped the removal of {}: 5 path(s) removed, the rest stays",
+                    text(&tree)
+                )],
+                "three files, the link, and the folder"
+            );
+        }
+        assert_eq!(std::fs::read(&keep).expect("the file stays"), b"KEEP");
+        std::fs::remove_dir_all(manage.home().join("outside")).expect("clean");
+    }
+}
+
+/// A stopped removal with `--json` prints one document on stdout and
+/// nothing on stderr, and exits 1. With the count the document holds
+/// the path, the count, and `stopped`. Without a count in 5 s it holds
+/// `stopped` and no count.
+///
+/// Falsification: print the text line without a count in JSON mode
+/// too. The no-count case then has an empty stdout, and the test goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_json_stopped_forms() {
+    let manage = Manage::start().await;
+    let keep = manage.tree(40);
+    let tree = manage.home().join("tree");
+    let before = manage.tree_paths();
+    let files = manage.fixture.target.daemon().files();
+    files.slow_removal(Duration::from_millis(200));
+    let guard = manage.spawn_env(&[], &["rm", &manage.remote("tree"), "-r", "--json"]);
+    wait_until(STATE_BOUND, "three paths go", || {
+        manage.tree_paths() <= before - 3
+    })
+    .await;
+    signal(&guard, "-INT");
+    let output = ended_within(guard, Duration::from_secs(10)).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    let count = before - manage.tree_paths();
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON document");
+    assert_eq!(
+        document,
+        serde_json::json!({
+            "type": "removed",
+            "path": text(&tree),
+            "count": count,
+            "stopped": true
+        })
+    );
+    assert_eq!(std::fs::read(&keep).expect("the file stays"), b"KEEP");
+
+    // The first entry check holds the walk for 9 s: no count in 5 s.
+    let left = manage.tree_paths();
+    files.slow_removal(Duration::from_millis(9_000));
+    let guard = manage.spawn_env(&[], &["rm", &manage.remote("tree"), "-r", "--json"]);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    signal(&guard, "-INT");
+    let output = ended_within(guard, Duration::from_secs(20)).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON document");
+    assert_eq!(
+        document,
+        serde_json::json!({"type": "removed", "stopped": true})
+    );
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    assert_eq!(manage.tree_paths(), left, "no path went");
 }

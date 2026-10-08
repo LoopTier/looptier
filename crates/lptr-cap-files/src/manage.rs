@@ -134,6 +134,9 @@ pub(crate) struct Controls {
     pub(crate) stop: Arc<AtomicBool>,
     /// The wait before each entry of a removal. Only a test sets it.
     pub(crate) entry_delay: Duration,
+    /// The wait after the end of a removal, before its answer goes. Only
+    /// a test sets it, for a stop that comes after the last entry.
+    pub(crate) answer_delay: Duration,
     /// The bytes that the paths of one plan may take.
     pub(crate) plan_bytes: usize,
 }
@@ -143,6 +146,7 @@ impl Default for Controls {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
             entry_delay: Duration::ZERO,
+            answer_delay: Duration::ZERO,
             plan_bytes: PLAN_BYTES,
         }
     }
