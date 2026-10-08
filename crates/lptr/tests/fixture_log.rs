@@ -207,12 +207,13 @@ fn lines_carry_every_field() {
     let (_, mut other) = start_sleep();
     let pid = i32::try_from(other.id()).expect("the process ID must fit");
     // The start of a command returns before the kernel shows its new
-    // arguments. The case thus waits for them with a bound.
+    // arguments. Until then the child shows the command line of the
+    // test. The case thus waits for the arguments of `sleep` with a bound.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let (found, found_line) = loop {
         let found = Tracked::found(pid);
         let line = found.start_line(&settings);
-        if line["args"] != json!([]) || std::time::Instant::now() > deadline {
+        if line["args"] == json!(["30"]) || std::time::Instant::now() > deadline {
             break (found, line);
         }
         std::thread::sleep(Duration::from_millis(10));
