@@ -849,3 +849,104 @@ async fn rm_under_a_parent_without_read() {
     );
     assert!(gone, "the tree is gone");
 }
+
+/// An entry that appears in a folder after the walk read its last entry
+/// goes in one more pass. The removal ends with the count and exit 0.
+///
+/// Falsification: let the walk give a folder no second pass. The late
+/// entry then makes the end of the folder fail with `not_empty`, and
+/// the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_takes_a_late_entry_in_a_second_pass() {
+    let manage = Manage::start().await;
+    let tree = manage.home().join("tree");
+    std::fs::create_dir(&tree).expect("mkdir");
+    for index in 0..3 {
+        std::fs::write(tree.join(format!("f{index}")), b"x").expect("write");
+    }
+    // The walk waits 800 ms at the end of the folder, before its
+    // removal. The late entry comes in that time.
+    let guard = manage.slow_rm(Duration::from_millis(800));
+    wait_until(STATE_BOUND, "the three files go", || {
+        std::fs::read_dir(&tree).is_ok_and(|entries| entries.count() == 0)
+    })
+    .await;
+    std::fs::write(tree.join("late"), b"late").expect("write");
+    let output = ended_within(guard, Duration::from_secs(30)).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(
+        output.lines(),
+        vec![format!("removed {}: 5 path(s) in total", text(&tree))],
+        "three files, the late file, and the folder"
+    );
+    assert!(!tree.exists(), "the tree is gone");
+}
+
+/// A folder that becomes a link while the walk waits for it goes as a
+/// link. The walk never enters the folder behind the link.
+///
+/// Falsification: let the open of a child folder fail on a link in
+/// place of a removal of the link. The removal then ends with an error,
+/// and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_takes_a_folder_that_became_a_link_as_a_link() {
+    let manage = Manage::start().await;
+    let home = manage.home();
+    let tree = home.join("tree");
+    let outside = home.join("outside");
+    let trash = home.join("trash");
+    std::fs::create_dir_all(outside.join("more")).expect("mkdir");
+    std::fs::create_dir(&trash).expect("mkdir");
+    std::fs::write(outside.join("keep"), b"KEEP").expect("write");
+    std::fs::write(outside.join("more/keep2"), b"KEEP2").expect("write");
+    for folder in ["a", "b", "c"] {
+        std::fs::create_dir_all(tree.join(folder)).expect("mkdir");
+        for index in 0..8 {
+            std::fs::write(tree.join(folder).join(format!("f{index}")), b"x").expect("write");
+        }
+    }
+    let guard = manage.slow_rm(Duration::from_millis(250));
+    let entries =
+        |folder: &str| std::fs::read_dir(tree.join(folder)).map_or(8, |entries| entries.count());
+    wait_until(STATE_BOUND, "the walk is inside one folder", || {
+        ["a", "b", "c"]
+            .iter()
+            .map(|folder| entries(folder))
+            .sum::<usize>()
+            < 24
+    })
+    .await;
+    // Each folder that the walk did not enter yet becomes a link to the
+    // outside folder.
+    let mut replaced = Vec::new();
+    for folder in ["a", "b", "c"] {
+        if entries(folder) == 8 {
+            std::fs::rename(tree.join(folder), trash.join(folder)).expect("move out");
+            std::os::unix::fs::symlink(&outside, tree.join(folder)).expect("link");
+            replaced.push(folder);
+        }
+    }
+    let output = ended_within(guard, Duration::from_secs(60)).await;
+    assert_eq!(replaced.len(), 2, "two folders wait: {replaced:?}");
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(
+        output.lines(),
+        vec![format!("removed {}: 12 path(s) in total", text(&tree))],
+        "one folder with eight files, two links, and the root"
+    );
+    assert!(!tree.exists(), "the tree is gone");
+    assert_eq!(std::fs::read(outside.join("keep")).expect("keep"), b"KEEP");
+    assert_eq!(
+        std::fs::read(outside.join("more/keep2")).expect("keep2"),
+        b"KEEP2"
+    );
+    for folder in replaced {
+        assert_eq!(
+            std::fs::read_dir(trash.join(folder))
+                .expect("moved")
+                .count(),
+            8,
+            "the moved folder {folder} keeps its files"
+        );
+    }
+}
