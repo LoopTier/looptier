@@ -351,9 +351,13 @@ async fn put_across_a_restart() {
 /// transfer runs on a Session of its own, and each file arrives with its
 /// own hash.
 ///
+/// The case waits until both temporary files hold more than 4 MiB at one
+/// time. Only two transfers that run side by side pass that point. It
+/// then waits until the Target holds one Session for each Controller.
+///
 /// Falsification: let the Target serve one `files` stream at a time per
-/// Service. The second get then waits for the first, the two transfers
-/// never overlap, and the test goes RED.
+/// Service. The second get then waits for the first, the two temporary
+/// files never grow at one time, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_controllers() {
     let robust = Robust::start(2).await;
@@ -373,31 +377,40 @@ async fn two_controllers() {
     let locals: Vec<PathBuf> = (0..2)
         .map(|index| robust.local(index).to_path_buf())
         .collect();
-    wait_until(STATE_BOUND, "both transfers run", || {
-        locals.iter().enumerate().all(|(index, local)| {
-            names_in(local)
-                .iter()
-                .any(|name| is_temporary_of(name, &format!("f{index}.bin")))
-        })
-    })
+    let grown = |index: usize| -> u64 {
+        names_in(&locals[index])
+            .iter()
+            .filter(|name| is_temporary_of(name, &format!("f{index}.bin")))
+            .filter_map(|name| std::fs::metadata(locals[index].join(name)).ok())
+            .map(|meta| meta.len())
+            .sum()
+    };
+    wait_until(
+        STATE_BOUND,
+        "both temporary files hold more than 4 MiB at one time",
+        || grown(0) > 4 * MIB && grown(1) > 4 * MIB,
+    )
     .await;
-    let peers: BTreeSet<String> = robust
-        .fixture
-        .target
-        .daemon()
-        .session_channels()
-        .lock()
-        .expect("the channel lock must hold")
-        .keys()
-        .map(|peer| peer.full())
-        .collect();
     let controllers: BTreeSet<String> = robust
         .fixture
         .controllers
         .iter()
         .map(|controller| controller.device_id().full())
         .collect();
-    assert_eq!(peers, controllers, "one Session per Controller");
+    let daemon = robust.fixture.target.daemon();
+    let peers = || -> BTreeSet<String> {
+        daemon
+            .session_channels()
+            .lock()
+            .expect("the channel lock must hold")
+            .keys()
+            .map(|peer| peer.full())
+            .collect()
+    };
+    wait_until(STATE_BOUND, "one Session per Controller", || {
+        peers() == controllers
+    })
+    .await;
     for (index, guard) in guards.into_iter().enumerate() {
         let output = wait_for_output(guard).await;
         assert_eq!(output.code, 0, "{index}: {}", output.stderr);
