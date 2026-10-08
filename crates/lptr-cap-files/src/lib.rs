@@ -1748,4 +1748,95 @@ mod tests {
             assert_eq!(std::fs::read(&keep).expect("the file stays"), b"KEEP");
         }
     }
+
+    /// A stream whose second read blocks the thread of the runtime for
+    /// 400 ms. The walk then ends, and its last report waits in the
+    /// queue, before the stream task polls again.
+    struct BlockedRecv {
+        /// The stream that answers the reads.
+        inner: TestStream,
+        /// The reads so far.
+        calls: u32,
+    }
+
+    impl FilesStream for BlockedRecv {
+        fn controller(&self) -> Option<files_msg::ControllerInfo> {
+            self.inner.controller()
+        }
+
+        async fn send(&mut self, body: Vec<u8>) -> Result<(), StreamGone> {
+            self.inner.send(body).await
+        }
+
+        async fn recv(&mut self) -> Option<Vec<u8>> {
+            self.calls += 1;
+            if self.calls == 2 {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+            self.inner.recv().await
+        }
+
+        async fn close(&mut self) {}
+
+        async fn report_violation(&mut self) {}
+    }
+
+    /// The last `skipped` report of a removal reaches the Controller
+    /// when it still waits in the queue at the end of the walk.
+    ///
+    /// The runtime has one thread, and the second read of the stream
+    /// blocks it. The walk on the blocking pool then skips the folder
+    /// at level 129 and ends. The stream task next sees the end of the
+    /// walk and the queued report at one time. The case runs 24 rounds.
+    ///
+    /// Falsification: drop the drain of the queue after the end of the
+    /// walk. Most rounds then lose the report, and the test goes RED.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_last_skip_arrives_after_the_walk() {
+        let request = FilesMsg::Remove {
+            controller: None,
+            path: "tree".into(),
+            recursive: true,
+            dry_run: false,
+        };
+        for round in 0..24 {
+            let (dir, service) = managed();
+            let mut chain = dir.path().join("tree");
+            for _ in 0..128 {
+                chain.push("c");
+            }
+            std::fs::create_dir_all(chain.join("deep")).expect("the chain must exist");
+            let (sent, mut answers) = tokio::sync::mpsc::unbounded_channel();
+            Arc::clone(&service)
+                .run(BlockedRecv {
+                    inner: TestStream {
+                        inbound: vec![files_msg::encode(&request).expect("the request encodes")],
+                        sent,
+                        controller: None,
+                        closes: false,
+                    },
+                    calls: 0,
+                })
+                .await;
+            let mut messages = Vec::new();
+            while let Ok(body) = answers.try_recv() {
+                messages.push(files_msg::decode(&body).expect("each answer decodes"));
+            }
+            let [
+                FilesMsg::Removing {},
+                FilesMsg::Skipped { rel, reason },
+                FilesMsg::Removed {
+                    count: 0,
+                    stopped: false,
+                    ..
+                },
+            ] = messages.as_slice()
+            else {
+                panic!("round {round}: removing, skipped, removed: {messages:?}");
+            };
+            assert_eq!(reason, lptr_ipc::ERR_TOO_DEEP, "round {round}");
+            let expected = format!("{}/deep", vec!["c"; 128].join("/"));
+            assert_eq!(rel.0, expected.as_bytes(), "round {round}");
+        }
+    }
 }
