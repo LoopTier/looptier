@@ -178,8 +178,10 @@ async fn wait_until(bound: Duration, what: &str, mut condition: impl FnMut() -> 
     }
 }
 
-/// Check the end of a transfer that lost its Session: exit 1 with the
-/// reason, and no name left in the folder of the receiver within 5 s.
+/// Check the end of a transfer that lost its Session.
+///
+/// The command exits 1 with the reason. The folder of the receiver holds
+/// no name within 5 s.
 async fn ends_with_the_reason(output: &Output, receiver: &Path, ended: Instant) {
     assert_eq!(output.code, 1, "{}", output.stderr);
     assert!(
@@ -271,8 +273,8 @@ async fn ends_mid_transfer() {
 }
 
 /// A put whose Target Service stops at 30 % ends with exit 1 and the
-/// reason. After the new start of the Service, the home of the Target
-/// holds no temporary file within 5 s of the stop.
+/// reason. The Service then starts again. Its home holds no temporary
+/// file within 5 s of the stop.
 async fn put_across_a_restart() {
     let mut controller = Service::start();
     controller.serve_ipc();
@@ -413,15 +415,15 @@ async fn two_controllers() {
 const RACE_ROUNDS: u64 = 200;
 
 /// A transfer that ends while the peer closes the stream ends the
-/// command within 5 s, 200 times in a row. A test hold stands between
-/// the reserve and the send of the close on the Target. The Controller
-/// closes the stream at the end of the transfer, so each close of the
-/// Target meets the drop of its slot: during the hold, or before its
-/// reserve. Every held close returns.
+/// command within 5 s. The case runs 200 transfers. A test hold stands
+/// between the reserve and the send of the close on the Target. The
+/// Controller closes the stream at the end of the transfer. Each close
+/// of the Target thus meets the drop of its slot. The drop comes during
+/// the hold or before the reserve. Every held close returns.
 ///
 /// Falsification: let the close of the Target wait for the answer of
 /// the Session alone. A close that meets the drop of its slot then
-/// never returns, and the count of the returned closes goes RED.
+/// never returns. The count of the returned closes goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_race() {
     let robust = Robust::start(1).await;
@@ -452,9 +454,9 @@ async fn close_race() {
     lptr_daemon::files::close_hold::arm(false);
 }
 
-/// A Controller that stops reading holds the Target. The Target sends
-/// no more than one credit window while the client reads nothing for
-/// 2 s, and drops nothing: every byte arrives with the hash of the
+/// A Controller that stops reading holds the Target. The client reads
+/// nothing for 2 s. The Target then sends no more than one credit
+/// window. It drops nothing: every byte arrives with the hash of the
 /// source.
 ///
 /// Falsification: let the files stream of the Target send without
