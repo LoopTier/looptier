@@ -198,9 +198,14 @@ async fn ends_with_the_reason(output: &Output, receiver: &Path, ended: Instant) 
 
 /// A transfer whose Session ends in the middle ends with exit 1 and the
 /// reason. The receiver deletes its temporary file within 5 s. The
-/// Session ends three ways: a lost path, a revoke on the Target, and a
-/// restart of the Target Service. The revoked Controller then gets
-/// `no_grant` on its next `files` stream.
+/// Session ends in two ways here: a lost path and a revoke on the
+/// Target. The restart of the Target Service is the case
+/// `lan_put_across_a_restart`.
+///
+/// The revoke runs twice. When the Target also controls the Controller,
+/// the record stays, and the next `files` stream of the Controller gets
+/// `no_grant`. A revoke of the grant alone drops the record, and the
+/// next command meets the handshake refusal.
 ///
 /// Falsification: let the CLI keep its temporary file when the stream
 /// of a get ends early. The lost path and the revoke then leave the
@@ -227,16 +232,43 @@ async fn ends_mid_transfer() {
     files.release_read();
     drop(robust);
 
-    // A revoke on the Target during a get. The Target controls the
-    // Controller too, so the revoke keeps the record, and the next
-    // stream meets the stream gate.
-    let robust = Robust::start(1).await;
-    robust.fixture.target.seed_record(
-        &robust.fixture.controllers[0],
-        true,
-        true,
-        &common::services::controller_name(0),
+    let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let catalog = lptr::i18n::Catalog::load(&["en".parse().expect("a valid language tag")]);
+
+    // The Target controls the Controller too, so the revoke keeps the
+    // record, and the next stream meets the stream gate.
+    let listed = revoke_during_a_get(true).await;
+    let no_grant = catalog.get("error-no-grant");
+    assert!(
+        squash(&listed.stderr).contains(&squash(&no_grant)),
+        "the revoked Controller gets no_grant: {}",
+        listed.stderr
     );
+
+    // The revoke of the grant alone drops the record.
+    let listed = revoke_during_a_get(false).await;
+    let refused = catalog.get("error-peer-rejected");
+    assert!(
+        squash(&listed.stderr).contains(&squash(&refused)),
+        "the Controller without a record meets the handshake refusal: {}",
+        listed.stderr
+    );
+}
+
+/// Revoke the grant of the Controller on the Target during a get, and
+/// check the end of the get. `link_back` gives the Target control of the
+/// Controller too. The answer is the output of the next `file ls` of the
+/// Controller, which must fail with exit 1.
+async fn revoke_during_a_get(link_back: bool) -> Output {
+    let robust = Robust::start(1).await;
+    if link_back {
+        robust.fixture.target.seed_record(
+            &robust.fixture.controllers[0],
+            true,
+            true,
+            &common::services::controller_name(0),
+        );
+    }
     sparse(&robust.home().join("big.bin"), 500 * MIB);
     robust.files().hold_read_at(150 * MIB);
     let child = robust.spawn(0, &["get", &robust.remote("big.bin"), "big.bin"]);
@@ -259,23 +291,22 @@ async fn ends_mid_transfer() {
     files.release_read();
     let listed = wait_for_output(robust.spawn(0, &["ls", &robust.remote("")])).await;
     assert_eq!(listed.code, 1, "{}", listed.stderr);
-    let no_grant = lptr::i18n::Catalog::load(&["en".parse().expect("a valid language tag")])
-        .get("error-no-grant");
-    let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        squash(&listed.stderr).contains(&squash(&no_grant)),
-        "the revoked Controller gets no_grant: {}",
-        listed.stderr
-    );
-    drop(robust);
-
-    put_across_a_restart().await;
+    listed
 }
 
 /// A put whose Target Service stops at 30 % ends with exit 1 and the
 /// reason. The Service then starts again. Its home holds no temporary
 /// file within 5 s of the stop.
-async fn put_across_a_restart() {
+///
+/// The Target runs as an `lptr service run` process. It tries the
+/// default port first, so the case carries the `lan_` prefix and runs
+/// in the serial group.
+///
+/// Falsification: let the Target keep the temporary file of a write
+/// that its Session lost. The restarted Service then finds the name,
+/// and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_put_across_a_restart() {
     let mut controller = Service::start();
     controller.serve_ipc();
     let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
