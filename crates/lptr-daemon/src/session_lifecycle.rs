@@ -72,7 +72,7 @@ const ADMISSION_PLACES_PER_PEER: usize = 1;
 /// The log code of a candidate that found no admission place.
 const NO_ADMISSION_PLACE_CODE: &str = "no_admission_place";
 
-/// The longest wait of a revoke for the end of the clipboard watches of
+/// The longest wait of a revoke for the end of the clipboard streams of
 /// the peer.
 ///
 /// The end code needs the credit of the Controller. A Controller that
@@ -1536,8 +1536,13 @@ impl Daemon {
     /// after its last stream. A waiting candidate and a link-only flow
     /// end at the cancel signal.
     ///
+    /// Each clipboard stream of the peer ends under the trust lock, in
+    /// the same step as the removal. The call then waits a short time
+    /// for the end codes of those streams.
+    ///
     /// Lock order: the link manager, the trust store, the terminal flow
-    /// table, then the registry mirror.
+    /// table, then the registry mirror. The clipboard stream list and
+    /// each end state follow under the trust store.
     ///
     /// The call waits for the ends of the connections together under
     /// one deadline. It counts a Session as closed only after its
@@ -1598,6 +1603,13 @@ impl Daemon {
             // ends.
             let processes_ended = self.terminal.close_flows_counting(&peer);
 
+            // Every clipboard stream of the peer ends in the same step as
+            // the removal. From now on no stream of the peer hands over a
+            // message, and no write of the peer reaches the clipboard.
+            // Lock order: the trust store, then the stream list and each
+            // end state of the clipboard.
+            self.clipboard.end_streams_of(&peer.full());
+
             // The link request of the peer goes now. A link flow that
             // reaches its commit with no wait writes no marker. The
             // connections stay open until the flows of the peer end.
@@ -1607,15 +1619,15 @@ impl Daemon {
             (peer, name, connections, row, processes_ended)
         };
 
-        // Each clipboard watch of the peer sends the end code of the
-        // revoke on its own stream. It then closes that stream. The
+        // Each ended clipboard stream of the peer sends the end code of
+        // the revoke on its own stream. It then closes that stream. The
         // Controller thus reads the revoke before the Session closes.
         // The wait is short, so the later stages keep their time.
         let watch_bound = deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(WATCH_END_WAIT);
         self.clipboard
-            .end_watches_of(&peer.full(), watch_bound)
+            .wait_for_stream_ends(&peer.full(), watch_bound)
             .await;
         // The gate of every Session already refuses the peer, so the
         // wait opens no new capability. A streamed exec of the peer

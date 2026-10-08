@@ -562,12 +562,13 @@ async fn hostile_revoke_end() {
     let mut watch = Watch::start(&fixture, 0, &[], false);
     assert_eq!(watch.line(FIRST_BOUND).as_deref(), Some("kept"));
     let peer = fixture.controllers[0].device_id().full();
-    let ended = fixture
-        .target
-        .daemon()
-        .clipboard()
-        .end_watches_of(&peer, END_BOUND)
-        .await;
+    let clipboard = fixture.target.daemon().clipboard();
+    assert_eq!(
+        clipboard.end_streams_of(&peer),
+        1,
+        "one stream of the Controller"
+    );
+    let ended = clipboard.wait_for_stream_ends(&peer, END_BOUND).await;
     assert_eq!(ended, 1, "one watch of the Controller ends");
     assert_eq!(watch.exit(END_BOUND), Some(1), "the watch exits with 1");
     let text = watch.err_text();

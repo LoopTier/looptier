@@ -8813,7 +8813,7 @@ async fn a_watch_admitted_before_a_revoke_ends_at_its_registration() {
     let registration = services
         .winner
         .clipboard()
-        .hold_next_watch_registration_for_test();
+        .hold_next_registration_for_test();
     let removal = services.winner.hold_next_removal_for_test().unwrap();
     let mut stream = open_watch(&link.dialer).await;
     let deadline = std::time::Instant::now() + DRAIN_STEP;

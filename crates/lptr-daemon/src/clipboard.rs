@@ -13,7 +13,7 @@ use crate::ipc_server::{
 use crate::{Capability, Daemon, Provider, StreamEvent, StreamHandle};
 use lptr_cap_clipboard::clip_msg::{self, ClipMsg, ItemType, Origin, SHA256_LEN, TypeSize, Want};
 use lptr_cap_clipboard::{
-    ClipStream, ClipboardService, GrantCheck, Inbound, Peer, Resolver, StreamGone,
+    ClipStream, ClipboardService, EndState, GrantCheck, Inbound, Peer, Resolver, StreamGone,
 };
 use lptr_identity::DeviceId;
 use lptr_ipc::*;
@@ -44,6 +44,18 @@ impl ClipStream for ClipHandle {
         self.0.send(body).await.map_err(|_| StreamGone)
     }
 
+    async fn send_unless_ended(
+        &mut self,
+        body: Vec<u8>,
+        end: &EndState,
+    ) -> Result<bool, StreamGone> {
+        // The wait for room in the stream comes first. The hand-over
+        // then puts the body in the stream with no wait, under the lock
+        // of the end state.
+        let permit = self.0.reserve().await.map_err(|_| StreamGone)?;
+        Ok(end.hand_over(move || permit.send(body)).is_some())
+    }
+
     async fn grant_credit(&mut self, bytes: u32) {
         let _ = self.0.grant_credit(bytes).await;
     }
@@ -72,7 +84,7 @@ pub(crate) fn resolver(trust_store: &Arc<Mutex<TrustStore>>) -> Resolver {
     })
 }
 
-/// The grant check of a new watch.
+/// The grant check of each clipboard stream.
 ///
 /// The check takes the trust store lock, as the revoke does. An ID that
 /// does not parse holds no grant.
@@ -589,10 +601,10 @@ async fn relay(
                     GetStep::Header
                 }
             }
-            // A revoke can end a watch at any step of an item. The rest
-            // of the item never comes.
+            // A revoke can end a get or a watch at any step of an item.
+            // The rest of the item never comes.
             (GetStep::Data { .. }, ClipMsg::Error { code })
-                if watch && code == clip_msg::END_GRANT_REVOKED =>
+                if code == clip_msg::END_GRANT_REVOKED =>
             {
                 return Ok(Relayed::Final(end_error(&code)));
             }
@@ -709,6 +721,8 @@ pub(crate) async fn handle_set_flow(
 }
 
 /// Read the answer of the Target to a `clip_set`.
+///
+/// The end code of a revoke gives `no_grant`.
 async fn read_set_answer(handle: &mut StreamHandle) -> ServerMsg {
     let Some(body) = next_target_body(handle).await else {
         return exec_session_lost();
@@ -721,7 +735,7 @@ async fn read_set_answer(handle: &mut StreamHandle) -> ServerMsg {
             Ok(result) => ServerMsg::ok_result(result),
             Err(_) => exec_session_lost(),
         },
-        Ok(ClipMsg::Error { code }) => ServerMsg::err(target_error(&code)),
+        Ok(ClipMsg::Error { code }) => end_error(&code),
         Ok(_) | Err(_) => {
             handle.report_violation().await;
             exec_session_lost()

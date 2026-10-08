@@ -1479,6 +1479,20 @@ impl StreamSender {
             .map_err(|_| StreamError::SessionEnded)
     }
 
+    /// Wait for room for one message body, and keep that room.
+    ///
+    /// The caller then sends the body through the permit with no
+    /// further wait. The call returns an error when the Session ended.
+    /// The call is cancel safe: a dropped call keeps no room.
+    pub(crate) async fn reserve(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Permit<'_, Vec<u8>>, StreamError> {
+        self.data
+            .reserve()
+            .await
+            .map_err(|_| StreamError::SessionEnded)
+    }
+
     /// Report the inbound bytes of one message that the consumer took.
     ///
     /// The session gives the bytes back to the peer as credit, so the
@@ -1579,6 +1593,15 @@ impl StreamHandle {
     /// See [`StreamSender::send`].
     pub async fn send(&self, body: Vec<u8>) -> Result<(), StreamError> {
         self.sender.send(body).await
+    }
+
+    /// Wait for room for one message body, and keep that room.
+    ///
+    /// See [`StreamSender::reserve`].
+    pub(crate) async fn reserve(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Permit<'_, Vec<u8>>, StreamError> {
+        self.sender.reserve().await
     }
 
     /// Report the inbound bytes of one message that the consumer took.
@@ -1780,8 +1803,8 @@ impl Daemon {
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
         // The clipboard capability starts its platform actor here. The
         // trusted Point records resolve the short ID of an origin mark.
-        // A new watch reads the grant from the same store and lock as
-        // the revoke.
+        // Each clipboard stream reads the grant from the same store and
+        // lock as the revoke.
         let clipboard =
             lptr_cap_clipboard::ClipboardService::system(clipboard::resolver(&trust_store))
                 .map_err(|source| DaemonError::Io {
