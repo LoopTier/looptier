@@ -118,6 +118,11 @@ impl FilesStream for FilesStreamHandle {
     }
 
     async fn close(&mut self) {
+        #[cfg(feature = "test-util")]
+        if close_hold::armed() {
+            self.handle.close_held().await;
+            return;
+        }
         self.handle.close().await;
     }
 
@@ -136,5 +141,65 @@ impl FilesStream for FilesStreamHandle {
     fn in_flight(&self) -> u32 {
         let in_flight = self.spent.saturating_sub(self.returned);
         u32::try_from(in_flight).unwrap_or(u32::MAX)
+    }
+}
+
+/// The test hold of the close of a `files` stream on the Target.
+///
+/// A test arms the hold. The close of each `files` stream then reserves
+/// its place, and waits until the Session drops the slot of the stream,
+/// or until [`HOLD_BOUND`] passes. The close then goes on. The peer
+/// closes the stream at the end of a transfer, so the hold forces the
+/// close race: the close meets the drop of its slot.
+#[cfg(feature = "test-util")]
+pub mod close_hold {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    /// The longest hold of one close.
+    pub const HOLD_BOUND: Duration = Duration::from_secs(2);
+
+    /// Whether the hold is on.
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    /// The closes that the hold took.
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    /// The held closes whose slot the Session dropped before the send.
+    static RACED: AtomicU64 = AtomicU64::new(0);
+    /// The held closes that returned.
+    static RETURNED: AtomicU64 = AtomicU64::new(0);
+
+    /// Turn the hold on or off for every later close.
+    pub fn arm(on: bool) {
+        ARMED.store(on, Ordering::Release);
+    }
+
+    /// Whether the hold is on.
+    pub fn armed() -> bool {
+        ARMED.load(Ordering::Acquire)
+    }
+
+    /// The closes that the hold took, the closes whose slot the Session
+    /// dropped before the send, and the closes that returned.
+    pub fn counts() -> (u64, u64, u64) {
+        (
+            HELD.load(Ordering::Acquire),
+            RACED.load(Ordering::Acquire),
+            RETURNED.load(Ordering::Acquire),
+        )
+    }
+
+    /// Count one close that the hold took.
+    pub(crate) fn note_held() {
+        HELD.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Count one close that met the drop of its slot.
+    pub(crate) fn note_raced() {
+        RACED.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Count one held close that returned.
+    pub(crate) fn note_returned() {
+        RETURNED.fetch_add(1, Ordering::AcqRel);
     }
 }

@@ -1524,6 +1524,31 @@ impl StreamSender {
         self.close_with(permit).await;
     }
 
+    /// Close the stream as [`StreamSender::close`] does, with the test
+    /// hold between the reserve and the send.
+    ///
+    /// The hold waits until the Session drops the slot of the stream, or
+    /// until its bound passes. The close then meets a dropped slot.
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn close_held(&self) {
+        files::close_hold::note_held();
+        let Ok(permit) = self.control.reserve().await else {
+            // The Session dropped the slot before the reserve.
+            files::close_hold::note_raced();
+            files::close_hold::note_returned();
+            return;
+        };
+        let bound = files::close_hold::HOLD_BOUND;
+        if tokio::time::timeout(bound, self.control.closed())
+            .await
+            .is_ok()
+        {
+            files::close_hold::note_raced();
+        }
+        self.close_with(permit).await;
+        files::close_hold::note_returned();
+    }
+
     /// Send the close on a reserved place, and wait for its answer.
     ///
     /// The Session can drop the slot of the stream after the reserve.
@@ -1610,6 +1635,15 @@ impl StreamHandle {
     /// See [`StreamSender::close`].
     pub async fn close(&self) {
         self.sender.close().await;
+    }
+
+    /// Close the stream with the test hold between the reserve and the
+    /// send.
+    ///
+    /// See [`StreamSender::close_held`].
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn close_held(&self) {
+        self.sender.close_held().await;
     }
 
     /// Report that the peer broke the protocol of this stream.
