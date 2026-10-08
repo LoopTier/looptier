@@ -18,7 +18,7 @@ use platform::{PNG_SIGNATURE, Payload, Platform, PlatformError, Snapshot, retry_
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
@@ -171,8 +171,11 @@ enum Command {
         payload: Payload,
         /// The short ID of the writer: the value of the origin mark.
         origin: String,
-        /// The answer: the sequence after the write.
-        answer: oneshot::Sender<Result<u64, PlatformError>>,
+        /// The end state of the stream that asks for the write.
+        end: Arc<EndState>,
+        /// The answer: the sequence after the write. The answer is
+        /// nothing when the end state was set: the write never ran.
+        answer: oneshot::Sender<WriteAnswer>,
     },
     /// Replace the platform (test hook).
     #[cfg(any(test, feature = "test-util"))]
@@ -276,10 +279,17 @@ fn run_actor(
             Some(Command::Write {
                 payload,
                 origin,
+                end,
                 answer,
             }) => {
-                let written = retry_busy(|| platform.write(&payload, &origin))
-                    .map(|generation| state.record_write(generation));
+                // The platform write runs inside the hand-over of its
+                // stream. A revoke thus removes the grant before the
+                // write starts or after it ended. A set state stops the
+                // write.
+                let written = end.hand_over(|| {
+                    retry_busy(|| platform.write(&payload, &origin))
+                        .map(|generation| state.record_write(generation))
+                });
                 seq.store(state.seq, Ordering::SeqCst);
                 let _ = answer.send(written);
             }
@@ -434,6 +444,56 @@ impl HoldPoint {
         self.reached.store(true, Ordering::SeqCst);
         let _ = tokio::time::timeout(HOLD_BOUND, released.wait_for(|released| *released)).await;
     }
+
+    /// Mark the stop as reached, then block the thread until the release
+    /// or the bound.
+    ///
+    /// The step runs in a call that cannot yield, so the wait blocks.
+    fn reach_and_block(&self) {
+        self.reached.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + HOLD_BOUND;
+        while !*self.released.borrow() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// The place in a hand-over where a test stops the stream (test hook).
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandOverStop {
+    /// Before the check of the end state. The lock of the state is free.
+    BeforeTheCheck,
+    /// After the check, under the lock of the end state.
+    UnderTheLock,
+}
+
+/// One armed stop of the hand-overs of one stream (test hook).
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug)]
+struct ArmedHandOver {
+    /// The number of hand-overs that go on before the stop.
+    passed: usize,
+    /// The place of the stop in the hand-over.
+    step: HandOverStop,
+    /// The stop.
+    point: Arc<HoldPoint>,
+}
+
+/// The stop of one hand-over, when a test armed it (test hook).
+#[cfg(any(test, feature = "test-util"))]
+struct HandOverStopAt(Option<(HandOverStop, Arc<HoldPoint>)>);
+
+#[cfg(any(test, feature = "test-util"))]
+impl HandOverStopAt {
+    /// Block the thread when `step` is the place of the stop.
+    fn wait_at(&self, step: HandOverStop) {
+        if let Some((at, point)) = &self.0
+            && *at == step
+        {
+            point.reach_and_block();
+        }
+    }
 }
 
 /// A hold on one step of the provider (test hook).
@@ -469,11 +529,13 @@ impl Drop for WatchHold {
 
 /// The end state of one clipboard stream.
 ///
-/// A revoke of the grant sets the state under the trust store lock. It
-/// does this in the same step as the removal of the grant. Each outbound message of
-/// the stream goes through [`EndState::hand_over`]. The check of the
-/// state and the hand-over of the message take one lock. A message thus
-/// leaves before the removal, or it never leaves.
+/// A revoke holds the lock of the state while it removes the grant (see
+/// [`ClipboardService::end_streams_with_removal`]). It sets the state
+/// after the removal and before it releases the lock. Each outbound
+/// message of the stream goes through [`EndState::hand_over`]. So does
+/// the platform write of a set. The check of the state and the
+/// hand-over take the same lock. A message or a write thus comes fully
+/// before the removal, or it never comes.
 #[derive(Debug)]
 pub struct EndState {
     /// True after a revoke. The lock also covers each hand-over.
@@ -481,6 +543,9 @@ pub struct EndState {
     /// The wake of the waits of the stream task. The task drops its
     /// receiver when its stream closed.
     signal: watch::Sender<bool>,
+    /// The armed stop of a hand-over of this stream (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    hold: Mutex<Option<ArmedHandOver>>,
 }
 
 impl EndState {
@@ -489,6 +554,8 @@ impl EndState {
         Self {
             ended: Mutex::new(false),
             signal: watch::Sender::new(false),
+            #[cfg(any(test, feature = "test-util"))]
+            hold: Mutex::new(None),
         }
     }
 
@@ -496,25 +563,71 @@ impl EndState {
     ///
     /// The check and the call run under one lock. A revoke that sets the
     /// state therefore comes fully before or fully after the call. The
-    /// answer is nothing when the state was set.
+    /// revoke removes the grant under the same lock, so the call also
+    /// comes fully before or fully after the removal. The answer is
+    /// nothing when the state was set.
     pub fn hand_over<R>(&self, hand_over: impl FnOnce() -> R) -> Option<R> {
-        let ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(any(test, feature = "test-util"))]
+        let stop = self.next_stop_for_test();
+        #[cfg(any(test, feature = "test-util"))]
+        stop.wait_at(HandOverStop::BeforeTheCheck);
+        let ended = self.lock();
         if *ended {
             return None;
         }
+        #[cfg(any(test, feature = "test-util"))]
+        stop.wait_at(HandOverStop::UnderTheLock);
         Some(hand_over())
     }
 
     /// Return true after a revoke set the state.
     pub fn is_set(&self) -> bool {
-        *self.ended.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.lock()
+    }
+
+    /// Take the lock of the state. A poisoned lock still holds the state.
+    fn lock(&self) -> MutexGuard<'_, bool> {
+        self.ended.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Set the state and wake the waits of the stream task.
     fn set(&self) {
-        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
-        *ended = true;
+        let mut ended = self.lock();
+        self.set_locked(&mut ended);
+    }
+
+    /// Set the state under its held lock, and wake the waits of the
+    /// stream task.
+    fn set_locked(&self, ended: &mut MutexGuard<'_, bool>) {
+        **ended = true;
         self.signal.send_replace(true);
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl EndState {
+    /// A state that is not set, outside a provider (test hook).
+    pub fn unset_for_test() -> Self {
+        Self::new()
+    }
+
+    /// Set the state and wake the waits, as a revoke does (test hook).
+    pub fn set_for_test(&self) {
+        self.set();
+    }
+
+    /// Count one hand-over against the armed stop, and give the stop
+    /// when this hand-over is the one to hold.
+    fn next_stop_for_test(&self) -> HandOverStopAt {
+        let mut armed = self.hold.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(hold) = armed.as_mut() else {
+            return HandOverStopAt(None);
+        };
+        if hold.passed > 0 {
+            hold.passed -= 1;
+            return HandOverStopAt(None);
+        }
+        HandOverStopAt(armed.take().map(|hold| (hold.step, hold.point)))
     }
 }
 
@@ -590,6 +703,9 @@ pub struct ClipboardService {
     /// hook).
     #[cfg(any(test, feature = "test-util"))]
     registration_hold: Mutex<Option<Arc<HoldPoint>>>,
+    /// The armed stop of a hand-over of the next stream (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    hand_over_hold: Mutex<Option<ArmedHandOver>>,
 }
 
 impl std::fmt::Debug for ClipboardService {
@@ -621,6 +737,8 @@ impl ClipboardService {
             fault: Mutex::new(AnswerFault::None),
             #[cfg(any(test, feature = "test-util"))]
             registration_hold: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            hand_over_hold: Mutex::new(None),
         })
     }
 
@@ -674,6 +792,39 @@ impl ClipboardService {
             *armed = Some(Arc::clone(&point));
         }
         WatchHold { point }
+    }
+
+    /// Stop one hand-over of the next stream that registers (test hook).
+    ///
+    /// The first `passed` hand-overs of that stream go on. The next one
+    /// stops at `step` until the release of the hold, or until
+    /// [`HOLD_BOUND`] passes. The stop blocks the thread of the
+    /// hand-over: a worker thread of a stream task, or the actor thread
+    /// at the write of a set.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_hand_over_for_test(&self, passed: usize, step: HandOverStop) -> WatchHold {
+        let point = Arc::new(HoldPoint::default());
+        if let Ok(mut armed) = self.hand_over_hold.lock() {
+            *armed = Some(ArmedHandOver {
+                passed,
+                step,
+                point: Arc::clone(&point),
+            });
+        }
+        WatchHold { point }
+    }
+
+    /// Give the armed stop of a hand-over to a new stream (test hook).
+    #[cfg(any(test, feature = "test-util"))]
+    fn arm_hand_over(&self, end: &EndState) {
+        let armed = self
+            .hand_over_hold
+            .lock()
+            .ok()
+            .and_then(|mut armed| armed.take());
+        if let Some(armed) = armed {
+            *end.hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(armed);
+        }
     }
 
     /// Wait at the armed stop before a registration (test hook).
@@ -805,23 +956,63 @@ impl ClipboardService {
         self.actor.stop();
     }
 
-    /// Set the end state of every stream of one Controller.
+    /// Remove the grant of one Controller and end each of its streams in
+    /// one step.
     ///
-    /// The Service calls this at a revoke of the grant of the Controller.
-    /// The call runs under the trust store lock, in the same step as the
-    /// removal. After it, no stream of the Controller hands over a
-    /// message. No write of the Controller then reaches the actor. Each
-    /// stream then sends
-    /// [`clip_msg::END_GRANT_REVOKED`] and waits for the close of the
-    /// Controller. The answer is the number of streams that the call
-    /// ended.
+    /// The Service calls this at a revoke, under the trust store lock.
+    /// The call takes the stream list lock and the lock of each end state
+    /// of the Controller. It runs `remove` while it holds all of them. A
+    /// hand-over of such a stream thus comes fully before the removal, or
+    /// it never comes. This covers each message and each platform write.
+    ///
+    /// After a removal that gives true, the call sets each end state and
+    /// wakes its stream task. It then releases the locks. A removal that
+    /// fails or gives false ends no stream. The answer is the answer of
+    /// `remove`.
+    ///
+    /// Each ended stream then sends [`clip_msg::END_GRANT_REVOKED`] and
+    /// waits for the close of the Controller.
     ///
     /// Lock order: the caller holds the trust store lock. The call takes
-    /// the stream list lock, then the lock of each end state. No path
-    /// takes the trust store lock under either of them.
+    /// the stream list lock, then the lock of each end state in list
+    /// order. No holder of an end state lock takes another lock of this
+    /// order. Only this call holds more than one end state lock.
     ///
     /// A stream that registers after this call asks the grant check. It
     /// finds no grant and ends itself.
+    pub fn end_streams_with_removal<E>(
+        &self,
+        peer_id: &str,
+        remove: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        // A poisoned list still holds whole entries. The revoke must
+        // reach each of them, so the lock never fails here.
+        let list = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held: Vec<(&EndState, MutexGuard<'_, bool>)> = list
+            .iter()
+            .filter(|entry| entry.peer == peer_id)
+            .map(|entry| (&*entry.end, entry.end.lock()))
+            .collect();
+        if !remove()? {
+            return Ok(false);
+        }
+        for (end, ended) in &mut held {
+            end.set_locked(ended);
+        }
+        Ok(true)
+    }
+
+    /// Set the end state of every stream of one Controller.
+    ///
+    /// The call removes no grant. A revoke calls
+    /// [`ClipboardService::end_streams_with_removal`] instead, so the
+    /// removal and the end are one step. After this call no stream of
+    /// the Controller hands over a message or a write. Each stream then
+    /// sends [`clip_msg::END_GRANT_REVOKED`] and waits for the close of
+    /// the Controller. The answer is the number of streams that the call
+    /// ended.
+    ///
+    /// Lock order: the stream list lock, then the lock of each end state.
     pub fn end_streams_of(&self, peer_id: &str) -> usize {
         // A poisoned list still holds whole entries. The revoke must
         // reach each of them, so the lock never fails here.
@@ -836,19 +1027,23 @@ impl ClipboardService {
 
     /// Wait for the closes of the ended streams of one Controller.
     ///
-    /// The Service calls this after [`ClipboardService::end_streams_of`],
-    /// outside the trust store lock. The wait ends after `bound`. The
-    /// answer is the number of ended streams whose task closed within
-    /// `bound`.
+    /// The Service calls this after
+    /// [`ClipboardService::end_streams_with_removal`], outside the trust
+    /// store lock. The wait ends after `bound`. The answer is the number
+    /// of ended streams in the list at the call whose task closed within
+    /// `bound`. A stream that closed before the call is not in the list,
+    /// and it does not count.
     pub async fn wait_for_stream_ends(&self, peer_id: &str, bound: Duration) -> usize {
-        let ends: Vec<Arc<EndState>> = match self.streams.lock() {
-            Ok(list) => list
-                .iter()
-                .filter(|entry| entry.peer == peer_id && entry.end.is_set())
-                .map(|entry| Arc::clone(&entry.end))
-                .collect(),
-            Err(_) => return 0,
-        };
+        // A poisoned list still holds whole entries, as in the end of
+        // the streams.
+        let ends: Vec<Arc<EndState>> = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|entry| entry.peer == peer_id && entry.end.is_set())
+            .map(|entry| Arc::clone(&entry.end))
+            .collect();
         let closed = async {
             for end in &ends {
                 end.signal.closed().await;
@@ -864,6 +1059,8 @@ impl ClipboardService {
     fn register_stream(&self, peer: &Peer) -> (StreamSlot<'_>, Ending) {
         let id = self.next_stream.fetch_add(1, Ordering::SeqCst);
         let ending = Ending::new();
+        #[cfg(any(test, feature = "test-util"))]
+        self.arm_hand_over(&ending.state);
         self.streams
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1110,10 +1307,10 @@ impl ClipboardService {
     /// A chunk past the declared size is a protocol violation. So is a
     /// size that the end does not meet, and any other message.
     ///
-    /// The grant check comes before the write. The write reaches the
-    /// actor through the end state, so a revoke stops it. A revoke during
-    /// the upload ends the stream at once. The rest of the upload is then
-    /// taken and dropped.
+    /// The grant check comes before the write. The actor runs the
+    /// platform write through the end state, so a revoke stops a write
+    /// that has not started. A revoke during the upload ends the stream
+    /// at once. The rest of the upload is then taken and dropped.
     async fn serve_set<S: ClipStream>(
         &self,
         stream: &mut S,
@@ -1165,7 +1362,7 @@ impl ClipboardService {
             return end_revoked(stream).await;
         }
         let written = self
-            .write_unless_ended(Payload { kind, data }, &peer.short_id, &ending.state)
+            .write_unless_ended(Payload { kind, data }, &peer.short_id, ending)
             .await;
         match written {
             None => end_revoked(stream).await,
@@ -1183,30 +1380,40 @@ impl ClipboardService {
     /// mark.
     #[cfg(test)]
     async fn write(&self, payload: Payload, origin: &str) -> Result<u64, &'static str> {
-        let (command, answered) = write_command(payload, origin);
+        let (command, answered) = write_command(payload, origin, Arc::new(EndState::new()));
         if !self.actor.send(command) {
             return Err(lptr_ipc::ERR_CLIPBOARD_BUSY);
         }
-        written(answered).await
+        written(answered)
+            .await
+            .unwrap_or(Err(lptr_ipc::ERR_CLIPBOARD_BUSY))
     }
 
     /// Install one item through the actor unless the end state is set.
     ///
-    /// The write reaches the actor through [`EndState::hand_over`]. The
-    /// answer is nothing when the state was set: the actor never sees
-    /// the write. Else it is the sequence after the write, or the code of
-    /// the failed write.
+    /// The actor runs the platform write through [`EndState::hand_over`].
+    /// A revoke thus comes fully before the write or fully after it. The
+    /// answer is nothing when the state was set before the write: the
+    /// write never lands. The answer is also nothing when the end signal
+    /// comes during the wait for the actor. Else it is the sequence after
+    /// the write, or the code of the failed write.
     async fn write_unless_ended(
         &self,
         payload: Payload,
         origin: &str,
-        end: &EndState,
+        ending: &mut Ending,
     ) -> Option<Result<u64, &'static str>> {
-        let (command, answered) = write_command(payload, origin);
-        if !end.hand_over(|| self.actor.send(command))? {
+        let (command, answered) = write_command(payload, origin, Arc::clone(&ending.state));
+        if !self.actor.send(command) {
             return Some(Err(lptr_ipc::ERR_CLIPBOARD_BUSY));
         }
-        Some(written(answered).await)
+        // The end signal comes only after the removal. A write that
+        // landed then landed before the removal.
+        tokio::select! {
+            biased;
+            () = revoked(&mut ending.signal) => None,
+            written = written(answered) => written,
+        }
     }
 
     /// Read the clipboard through the actor.
@@ -1308,27 +1515,34 @@ fn credit_of(body: &[u8]) -> u32 {
     u32::try_from(body.len()).unwrap_or(u32::MAX)
 }
 
+/// The answer of the actor to one write.
+type WriteAnswer = Option<Result<u64, PlatformError>>;
+
 /// The write command of one item and the wait for its answer.
+///
+/// The actor runs the write under `end`.
 fn write_command(
     payload: Payload,
     origin: &str,
-) -> (Command, oneshot::Receiver<Result<u64, PlatformError>>) {
+    end: Arc<EndState>,
+) -> (Command, oneshot::Receiver<WriteAnswer>) {
     let (answer, answered) = oneshot::channel();
     let command = Command::Write {
         payload,
         origin: origin.to_string(),
+        end,
         answer,
     };
     (command, answered)
 }
 
 /// The answer of the actor to one write: the sequence after it.
-async fn written(
-    answered: oneshot::Receiver<Result<u64, PlatformError>>,
-) -> Result<u64, &'static str> {
+///
+/// The answer is nothing when the end state stopped the write.
+async fn written(answered: oneshot::Receiver<WriteAnswer>) -> Option<Result<u64, &'static str>> {
     match answered.await {
-        Ok(written) => written.map_err(|error| error.code()),
-        Err(_) => Err(lptr_ipc::ERR_CLIPBOARD_BUSY),
+        Ok(written) => written.map(|written| written.map_err(|error| error.code())),
+        Err(_) => Some(Err(lptr_ipc::ERR_CLIPBOARD_BUSY)),
     }
 }
 
@@ -2736,6 +2950,9 @@ mod tests {
             "{chunk:?}"
         );
         assert_eq!(service.end_streams_of(&peer().id), 1);
+        // The wait starts in a task before the close of the Controller,
+        // as the revoke starts it. The get then still stands in the list.
+        let waiting = start_stream_wait(&service).await;
         credit.add_permits(16);
         assert_eq!(
             next_sent(&mut far.from_task, Duration::from_secs(5)).await,
@@ -2743,14 +2960,199 @@ mod tests {
             "the end code comes next: no rest of the item"
         );
         drop(far.to_task);
-        assert_eq!(
-            service
-                .wait_for_stream_ends(&peer().id, Duration::from_secs(5))
-                .await,
-            1,
-            "the get ends within the bound"
-        );
+        let ended = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the wait ends")
+            .expect("the wait task ends");
+        assert_eq!(ended, 1, "the get ends within the bound");
         tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the task ends")
+            .expect("the task ends cleanly");
+    }
+
+    /// Start the wait for the stream ends of the Controller in a task.
+    ///
+    /// The answer comes after the first poll of the wait. That poll reads
+    /// the list of the provider, so a later close still counts.
+    async fn start_stream_wait(service: &Arc<ClipboardService>) -> tokio::task::JoinHandle<usize> {
+        let service = Arc::clone(service);
+        let (listed, was_listed) = oneshot::channel();
+        let waiting = tokio::spawn(async move {
+            let controller = peer();
+            let wait = service.wait_for_stream_ends(&controller.id, Duration::from_secs(5));
+            tokio::pin!(wait);
+            // A timeout of zero polls the wait once.
+            let first = tokio::time::timeout(Duration::ZERO, &mut wait).await;
+            let _ = listed.send(());
+            match first {
+                Ok(ended) => ended,
+                Err(_) => wait.await,
+            }
+        });
+        was_listed.await.expect("the wait reads the list");
+        waiting
+    }
+
+    /// The bodies of the messages of a set of one text.
+    fn set_bodies(data: &[u8]) -> Vec<Inbound> {
+        set_messages(data)
+            .iter()
+            .map(|msg| Inbound::Body(clip_msg::encode(msg).expect("encode")))
+            .collect()
+    }
+
+    /// Wait for a number of credit events of a stream, and keep every
+    /// other event.
+    async fn credits(far: &mut FarEnd, count: usize) -> Vec<Event> {
+        let mut seen = 0;
+        let mut other = Vec::new();
+        while seen < count {
+            let event = tokio::time::timeout(Duration::from_secs(5), far.from_task.recv())
+                .await
+                .expect("an event in time")
+                .expect("the task stays");
+            match event {
+                Event::Credit(_) => seen += 1,
+                event => other.push(event),
+            }
+        }
+        other
+    }
+
+    /// A set whose write waits in the queue of the actor when the revoke
+    /// comes never writes. A slow read holds the actor, and the set
+    /// queues its write behind it. The revoke then removes the grant and
+    /// sets the end state. The actor finds the state set at the write.
+    /// The clipboard stays, and the set ends with the end code.
+    ///
+    /// Falsification: let the actor write without the hand-over of the
+    /// end state in `run_actor`. The queued write then lands after the
+    /// removal, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_queued_before_a_revoke_never_lands() {
+        const READ_DELAY: Duration = Duration::from_millis(1500);
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(b"kept".to_vec()),
+            ..Snapshot::default()
+        });
+        let service = Arc::new(service_over(&fake));
+        let writes = fake.write_calls();
+        fake.delay_reads(READ_DELAY);
+        let reads = fake.read_calls();
+        // A watch of the same Controller reads first, slowly.
+        let (watch, watch_far) = stream();
+        watch_far.to_task.send(watch_request()).expect("send");
+        let task = Arc::clone(&service);
+        let watching = tokio::spawn(async move { task.serve(watch, peer()).await });
+        assert!(
+            eventually(|| fake.read_calls() > reads).await,
+            "the slow read starts"
+        );
+        let read_started = Instant::now();
+        let (set, mut far) = stream();
+        for body in set_bodies(b"planted") {
+            far.to_task.send(body).expect("send");
+        }
+        let task = Arc::clone(&service);
+        let setting = tokio::spawn(async move { task.serve(set, peer()).await });
+        // The set takes its three messages. It then queues its write
+        // with no wait.
+        assert_eq!(credits(&mut far, 3).await, []);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(read_started.elapsed() < READ_DELAY, "the read still runs");
+        assert_eq!(fake.write_calls(), writes, "the write waits in the queue");
+        let removed = service.end_streams_with_removal(&peer().id, || Ok::<bool, ()>(true));
+        assert_eq!(removed, Ok(true));
+        assert_eq!(
+            next_sent(&mut far.from_task, Duration::from_secs(5)).await,
+            Some(revoke_end()),
+            "the set ends with the end code"
+        );
+        tokio::time::sleep(READ_DELAY).await;
+        assert_eq!(fake.write_calls(), writes, "the queued write never runs");
+        assert_eq!(fake.item().text.as_deref(), Some(&b"kept"[..]));
+        drop(far.to_task);
+        drop(watch_far.to_task);
+        for serving in [setting, watching] {
+            tokio::time::timeout(Duration::from_secs(5), serving)
+                .await
+                .expect("the task ends")
+                .expect("the task ends cleanly");
+        }
+        let rest: Vec<Event> = std::iter::from_fn(|| far.from_task.try_recv().ok())
+            .filter(|event| !matches!(event, Event::Credit(_)))
+            .collect();
+        assert_eq!(rest, [Event::Closed], "no `clip_done` after the end code");
+    }
+
+    /// A revoke that comes while the platform write of a set holds the
+    /// lock of its end state waits for that write. The write lands
+    /// before the removal of the grant. A hold stops the write under the
+    /// lock. The removal runs on another thread, and it runs only after
+    /// the release.
+    ///
+    /// Falsification: run the removal in `end_streams_with_removal`
+    /// before the locks of the end states. The removal then comes during
+    /// the hold, before the write, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_waits_for_a_write_under_the_lock() {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(b"kept".to_vec()),
+            ..Snapshot::default()
+        });
+        let service = Arc::new(service_over(&fake));
+        let writes = fake.write_calls();
+        let hold = service.hold_hand_over_for_test(0, HandOverStop::UnderTheLock);
+        let (set, mut far) = stream();
+        for body in set_bodies(b"planted") {
+            far.to_task.send(body).expect("send");
+        }
+        let task = Arc::clone(&service);
+        let setting = tokio::spawn(async move { task.serve(set, peer()).await });
+        assert!(
+            eventually(|| hold.is_reached()).await,
+            "the write stops under the lock"
+        );
+        assert_eq!(fake.write_calls(), writes, "the write has not run");
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revoke = {
+            let service = Arc::clone(&service);
+            let fake = Arc::clone(&fake);
+            let released = Arc::clone(&released);
+            std::thread::spawn(move || {
+                let mut at_removal = None;
+                let removed = service.end_streams_with_removal(&peer().id, || {
+                    at_removal = Some((released.load(Ordering::SeqCst), fake.write_calls()));
+                    Ok::<bool, ()>(true)
+                });
+                (removed, at_removal)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!revoke.is_finished(), "the removal waits for the write");
+        released.store(true, Ordering::SeqCst);
+        hold.release();
+        let (removed, at_removal) = revoke.join().expect("the revoke thread ends");
+        assert_eq!(removed, Ok(true));
+        assert_eq!(
+            at_removal,
+            Some((true, writes + 1)),
+            "the removal comes after the release and after the write"
+        );
+        assert_eq!(fake.item().text.as_deref(), Some(&b"planted"[..]));
+        // The write landed before the removal. The set answers with
+        // `clip_done` or with the end code.
+        let answer = next_sent(&mut far.from_task, Duration::from_secs(5)).await;
+        assert!(
+            matches!(answer, Some(Event::Sent(ClipMsg::ClipDone { .. })))
+                || answer == Some(revoke_end()),
+            "{answer:?}"
+        );
+        drop(far.to_task);
+        tokio::time::timeout(Duration::from_secs(5), setting)
             .await
             .expect("the task ends")
             .expect("the task ends cleanly");

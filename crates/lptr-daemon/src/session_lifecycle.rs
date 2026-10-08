@@ -1540,9 +1540,11 @@ impl Daemon {
     /// the same step as the removal. The call then waits a short time
     /// for the end codes of those streams.
     ///
-    /// Lock order: the link manager, the trust store, the terminal flow
-    /// table, then the registry mirror. The clipboard stream list and
-    /// each end state follow under the trust store.
+    /// Lock order: the link manager, the trust store, the clipboard
+    /// stream list, then each end state of the peer. The call removes
+    /// the grant under all of them and releases the last two. The
+    /// terminal flow table and the registry mirror then follow under the
+    /// trust store.
     ///
     /// The call waits for the ends of the connections together under
     /// one deadline. It counts a Session as closed only after its
@@ -1588,7 +1590,18 @@ impl Daemon {
             let (peer, name) = granted[index].clone();
             let connections = self.capture_connections(&peer)?;
             let row = self.capture_row(&peer)?;
-            if !trust.remove_grant(&peer)? {
+            // The removal and the end of every clipboard stream of the
+            // peer are one step. The call holds the stream list and each
+            // end state of the peer while it removes the grant. A message
+            // or a write of such a stream thus comes fully before the
+            // removal, or it never comes. A failed removal ends no
+            // stream.
+            // Lock order: the trust store, then the stream list and each
+            // end state of the clipboard.
+            let removed = self
+                .clipboard
+                .end_streams_with_removal(&peer.full(), || trust.remove_grant(&peer))?;
+            if !removed {
                 return Ok(None);
             }
             // Both locks still stand, and the grant is gone. A failed
@@ -1602,13 +1615,6 @@ impl Daemon {
             // the flows. The count thus holds each child that the close
             // ends.
             let processes_ended = self.terminal.close_flows_counting(&peer);
-
-            // Every clipboard stream of the peer ends in the same step as
-            // the removal. After this, no stream of the peer hands over a
-            // message. No write of the peer then reaches the clipboard.
-            // Lock order: the trust store, then the stream list and each
-            // end state of the clipboard.
-            self.clipboard.end_streams_of(&peer.full());
 
             // The link request of the peer goes now. A link flow that
             // reaches its commit with no wait writes no marker. The
