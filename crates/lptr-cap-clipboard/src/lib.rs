@@ -3264,6 +3264,181 @@ mod tests {
         assert_eq!(ended, 1, "the wait counts the close of the watch");
     }
 
+    /// Wait until a watch sent one whole item, and give the other events.
+    async fn whole_item(far: &mut FarEnd) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Some(event) = next_sent(&mut far.from_task, Duration::from_secs(5)).await {
+            let end = matches!(event, Event::Sent(ClipMsg::ClipEnd { .. }));
+            events.push(event);
+            if end {
+                return events;
+            }
+        }
+        panic!("no whole item: {events:?}");
+    }
+
+    /// A removal that fails, and one that gives false, end no stream. A
+    /// watch and a set of the Controller stand during both. The watch
+    /// then still sends a new copy. The set then still writes, and its
+    /// busy try still runs again. A later removal that gives true still
+    /// ends the watch.
+    ///
+    /// Falsification: in `end_streams_with_removal`, set the end states
+    /// before the answer of the removal is checked. The watch and the
+    /// set then end at the failed removal, and the case goes RED. Never
+    /// clear the "revoke pending" mark. The busy try of the set then
+    /// runs only once, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_removal_ends_no_stream() {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(b"kept".to_vec()),
+            ..Snapshot::default()
+        });
+        let service = Arc::new(service_over(&fake));
+        let (watch, mut watch_far) = stream();
+        watch_far.to_task.send(watch_request()).expect("send");
+        let task = Arc::clone(&service);
+        let watching = tokio::spawn(async move { task.serve(watch, peer()).await });
+        let first = whole_item(&mut watch_far).await;
+        assert!(
+            matches!(first.first(), Some(Event::Sent(ClipMsg::ClipItem { .. }))),
+            "{first:?}"
+        );
+        // The set takes its request and its chunk. Its end comes after
+        // the failed removals.
+        let (set, mut set_far) = stream();
+        let mut bodies = set_bodies(b"after a failed removal");
+        let set_end = bodies.pop().expect("the end of the set");
+        for body in bodies {
+            set_far.to_task.send(body).expect("send");
+        }
+        let task = Arc::clone(&service);
+        let setting = tokio::spawn(async move { task.serve(set, peer()).await });
+        assert_eq!(credits(&mut set_far, 2).await, []);
+        assert!(
+            eventually(|| service.streams.lock().is_ok_and(|list| list.len() == 2)).await,
+            "both streams stand in the list"
+        );
+        assert_eq!(
+            service.end_streams_with_removal(&peer().id, || Err::<bool, &str>("the store failed")),
+            Err("the store failed")
+        );
+        assert_eq!(
+            service.end_streams_with_removal(&peer().id, || Ok::<bool, &str>(false)),
+            Ok(false)
+        );
+        // A later message of the watch still passes.
+        fake.put(Snapshot {
+            text: Some(b"a new copy".to_vec()),
+            ..Snapshot::default()
+        });
+        let next = whole_item(&mut watch_far).await;
+        assert!(
+            matches!(next.first(), Some(Event::Sent(ClipMsg::ClipItem { .. }))),
+            "the watch sends the new copy: {next:?}"
+        );
+        // A later write of the set still lands, after one busy answer.
+        fake.busy_times(1);
+        let writes = fake.write_calls();
+        set_far.to_task.send(set_end).expect("send");
+        let done = next_sent(&mut set_far.from_task, Duration::from_secs(5)).await;
+        assert!(
+            matches!(done, Some(Event::Sent(ClipMsg::ClipDone { .. }))),
+            "the set writes: {done:?}"
+        );
+        assert_eq!(fake.write_calls(), writes + 2, "the busy try runs again");
+        assert_eq!(
+            fake.item().text.as_deref(),
+            Some(&b"after a failed removal"[..])
+        );
+        drop(set_far.to_task);
+        tokio::time::timeout(Duration::from_secs(5), setting)
+            .await
+            .expect("the set ends")
+            .expect("the set ends cleanly");
+        // A removal that gives true still ends the watch.
+        assert_eq!(
+            service.end_streams_with_removal(&peer().id, || Ok::<bool, &str>(true)),
+            Ok(true)
+        );
+        let events = sent_until_the_end(&mut watch_far).await;
+        assert_eq!(events.last(), Some(&revoke_end()), "{events:?}");
+        drop(watch_far.to_task);
+        tokio::time::timeout(Duration::from_secs(5), watching)
+            .await
+            .expect("the watch ends")
+            .expect("the watch ends cleanly");
+    }
+
+    /// A removal that panics poisons the stream list and the end state
+    /// of the watch. The revoke path still works after that. The watch
+    /// still sends a new copy. A second watch still registers. The next
+    /// removal ends both watches, and its wait counts both closes.
+    ///
+    /// Falsification: in `end_streams_with_removal`, give up at a
+    /// poisoned list and run only the removal. The next removal then
+    /// ends no watch, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poisoned_stream_list_still_ends_the_streams_at_the_removal() {
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(b"kept".to_vec()),
+            ..Snapshot::default()
+        });
+        let service = Arc::new(service_over(&fake));
+        let (first, mut first_far) = stream();
+        first_far.to_task.send(watch_request()).expect("send");
+        let task = Arc::clone(&service);
+        let first_task = tokio::spawn(async move { task.serve(first, peer()).await });
+        whole_item(&mut first_far).await;
+        let poisoner = Arc::clone(&service);
+        let poisoned = std::thread::spawn(move || {
+            let _ = poisoner.end_streams_with_removal(&peer().id, || -> Result<bool, ()> {
+                panic!("the removal panics")
+            });
+        })
+        .join();
+        assert!(poisoned.is_err(), "the removal panicked");
+        assert!(service.streams.is_poisoned(), "the stream list is poisoned");
+        fake.put(Snapshot {
+            text: Some(b"a new copy".to_vec()),
+            ..Snapshot::default()
+        });
+        let next = whole_item(&mut first_far).await;
+        assert!(
+            matches!(next.first(), Some(Event::Sent(ClipMsg::ClipItem { .. }))),
+            "the watch still sends: {next:?}"
+        );
+        let (second, mut second_far) = stream();
+        second_far.to_task.send(watch_request()).expect("send");
+        let task = Arc::clone(&service);
+        let second_task = tokio::spawn(async move { task.serve(second, peer()).await });
+        whole_item(&mut second_far).await;
+        assert_eq!(
+            service.end_streams_with_removal(&peer().id, || Ok::<bool, ()>(true)),
+            Ok(true)
+        );
+        let waiting = start_stream_wait(&service).await;
+        for far in [&mut first_far, &mut second_far] {
+            let events = sent_until_the_end(far).await;
+            assert_eq!(events.last(), Some(&revoke_end()), "{events:?}");
+        }
+        drop(first_far.to_task);
+        drop(second_far.to_task);
+        for serving in [first_task, second_task] {
+            tokio::time::timeout(Duration::from_secs(5), serving)
+                .await
+                .expect("the watch ends")
+                .expect("the watch ends cleanly");
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the wait ends")
+            .expect("the wait task ends");
+        assert_eq!(ended, 2, "the wait counts both closes");
+    }
+
     /// A revoke that waits for a running platform write stops the busy
     /// tries of that write. Each try takes one second and the platform
     /// answers busy. The revoke comes during the first try. The write
