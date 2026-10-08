@@ -77,3 +77,22 @@ fn default_point_rows() {
     );
     assert!(used.contains("--clear"), "use: the clear flag: {used}");
 }
+
+/// The help of `file rm` names both Ctrl-C ends of a removal.
+///
+/// Falsification: drop the Ctrl-C paragraph from the `Rm` doc comment
+/// in `main.rs`. The help then lacks the sentences, and the test goes
+/// RED.
+#[test]
+fn file_rm_names_ctrl_c() {
+    let tmp = TempDir::new().expect("a data directory");
+    let text = help_of(tmp.path(), &["file", "rm"]);
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for sentence in [
+        "The first Ctrl-C stops the removal before its next path.",
+        "The command prints the count of the removed paths and exits 1.",
+        "The second Ctrl-C ends the command at once with exit 130.",
+    ] {
+        assert!(flat.contains(sentence), "{sentence}: {text}");
+    }
+}

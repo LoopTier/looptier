@@ -584,6 +584,10 @@ enum FileAction {
     /// name the home folder. `--dry-run` prints the plan and changes
     /// nothing.
     ///
+    /// The first Ctrl-C stops the removal before its next path. The
+    /// command prints the count of the removed paths and exits 1. The
+    /// second Ctrl-C ends the command at once with exit 130.
+    ///
     /// Example: `lptr file rm <point>:~/old -r --dry-run`.
     #[command(
         override_usage = "lptr file rm [<point>:]<path> [-r | --recursive] [--dry-run] [--network <name>] [--json]"
