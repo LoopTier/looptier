@@ -590,7 +590,7 @@ async fn answer_manage<S: FilesStream>(
 async fn answer_removal<S: FilesStream>(
     stream: &mut S,
     request: manage::ManageRequest,
-    controls: manage::Controls,
+    mut controls: manage::Controls,
 ) {
     let Ok(body) = files_msg::encode(&FilesMsg::Removing {}) else {
         return;
@@ -599,6 +599,10 @@ async fn answer_removal<S: FilesStream>(
         return;
     }
     let stop = Arc::clone(&controls.stop);
+    // One `skipped` message waits at most, so the walk keeps the pace of
+    // the stream.
+    let (skips, mut skipped) = tokio::sync::mpsc::channel(1);
+    controls.skips = Some(skips);
     let mut work = tokio::task::spawn_blocking(move || {
         let answer = manage::run(&request, &controls);
         if !controls.answer_delay.is_zero() {
@@ -610,6 +614,18 @@ async fn answer_removal<S: FilesStream>(
     let answer = loop {
         tokio::select! {
             answer = &mut work => break answer,
+            Some(message) = skipped.recv() => {
+                let sent = match files_msg::encode(&message) {
+                    Ok(body) => stream.send(body).await.is_ok(),
+                    Err(_) => false,
+                };
+                if !sent {
+                    // The stream is gone: the walk stops before its next
+                    // entry, as for a close.
+                    stop.store(true, Ordering::Release);
+                    skipped.close();
+                }
+            }
             body = stream.recv(), if reading => {
                 // One message at most: a stop, a close, or a violation.
                 reading = false;
@@ -624,6 +640,14 @@ async fn answer_removal<S: FilesStream>(
             }
         }
     };
+    // The last report can wait in the queue after the end of the walk.
+    while let Ok(message) = skipped.try_recv() {
+        if let Ok(body) = files_msg::encode(&message)
+            && stream.send(body).await.is_err()
+        {
+            return;
+        }
+    }
     let message = match answer {
         Ok(Ok(message)) => message,
         Ok(Err(error)) => error_msg(&error),

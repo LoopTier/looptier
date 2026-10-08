@@ -1781,7 +1781,8 @@ async fn relay_manage(
 /// limit: a large tree takes long. A stop of the client goes to the
 /// Target as `stop {}`, once, and the flow waits on for the answer. A
 /// client that goes closes the stream, and the Target stops too. A lost
-/// Session ends the wait with its error.
+/// Session ends the wait with its error. Each `skipped` of the Target
+/// becomes one skipped update.
 async fn relay_removal(
     target: &mut FilesTarget<'_>,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
@@ -1843,6 +1844,10 @@ async fn relay_removal(
             (FilesMsg::Removing {}, false) => {
                 removing = true;
                 let body = encode_body(&FileRmUpdate::Removing {})?;
+                timed_write_msg(writer, &ServerMsg::Update { body }).await?;
+            }
+            (FilesMsg::Skipped { rel, reason }, true) => {
+                let body = encode_body(&FileRmUpdate::Skipped { rel: rel.0, reason })?;
                 timed_write_msg(writer, &ServerMsg::Update { body }).await?;
             }
             (

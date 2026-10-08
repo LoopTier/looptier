@@ -302,6 +302,9 @@ pub enum RmEnd {
     /// The person pressed Ctrl-C, and the removal stopped. The count is
     /// printed when it arrived, and the code is 1.
     Stopped,
+    /// The removal ended, but the walk left a skipped entry. The skipped
+    /// entries and the count are printed, and the code is 1.
+    Partial,
 }
 
 /// The longest wait for the count of a stopped removal.
@@ -341,13 +344,18 @@ pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<RmEn
             }
         }
     });
+    let mut partial = false;
     let end = client::call_stream_stoppable(
         data_dir,
         CMD_FILE_RM,
         &params,
         |body| {
-            let FileRmUpdate::Removing {} = lptr_ipc::decode_body(body)
+            let update: FileRmUpdate = lptr_ipc::decode_body(body)
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            if let FileRmUpdate::Skipped { rel, reason } = update {
+                partial = true;
+                print_rm_skipped(cat, &rel, &reason, args.json);
+            }
             Ok(())
         },
         stop_rx,
@@ -402,11 +410,39 @@ pub async fn run_rm(cat: &Catalog, data_dir: &Path, args: RmArgs) -> Result<RmEn
         }
         FileManageResult::Removed { .. } => {
             print_manage(cat, &result, args.json, "msg-file-plan-remove")?;
-            Ok(RmEnd::Done)
+            Ok(if partial { RmEnd::Partial } else { RmEnd::Done })
         }
         _ => Err(ClientError::Protocol(
             "a removal answered no removal".to_string(),
         )),
+    }
+}
+
+/// Print one entry that a removal left.
+///
+/// The line goes to stderr, as the skipped line of a tree transfer.
+/// With `--json` the entry is one JSON line on stdout.
+fn print_rm_skipped(cat: &Catalog, rel: &[u8], reason: &str, json: bool) {
+    let reason = reason_text(reason);
+    if json {
+        let mut object = serde_json::Map::new();
+        object.insert("type".into(), "skipped".into());
+        put_bytes(&mut object, "rel", rel);
+        object.insert("reason".into(), reason.into());
+        print_line(serde_json::Value::Object(object));
+    } else {
+        eprintln!(
+            "{}",
+            cat.get3(
+                "msg-file-tree-skipped",
+                "status",
+                STATUS_SKIPPED,
+                "rel",
+                &visible_bytes(rel),
+                "reason",
+                reason,
+            )
+        );
     }
 }
 

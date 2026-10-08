@@ -465,6 +465,9 @@ pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
 ///
 /// The `errno` argument holds the error number.
 pub const ERR_IO_ERROR: &str = "io_error";
+/// Reason of a skipped entry of a removal: the folder lies deeper than
+/// the walk opens. The folder and the folders above it stay.
+pub const ERR_TOO_DEEP: &str = "too_deep";
 
 /// Error code of the files capability: the Target sent nothing inside
 /// the bound of one wait.
@@ -1718,13 +1721,22 @@ pub enum FileManageResult {
 
 /// One update of the `file_rm` reply stream.
 ///
-/// A removal that is no dry run sends it once, when the Target starts
-/// the removal. The client then waits with no fixed limit for the final.
+/// A removal that is no dry run sends `removing` once, when the Target
+/// starts the removal. The client then waits with no fixed limit for the
+/// final. A `skipped` update names each entry that the walk left.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FileRmUpdate {
     /// The Target removes the path now.
     Removing {},
+    /// The walk left one entry and the folders above it.
+    Skipped {
+        /// The path of the entry, relative to the removed path.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The error code that names the reason.
+        reason: String,
+    },
 }
 
 /// Parameters for the `file_cat` and `file_get` commands.
@@ -3197,6 +3209,13 @@ mod tests {
         let update = encode_body(&FileRmUpdate::Removing {}).expect("the update must encode");
         let back: FileRmUpdate = decode_body(&update).expect("the update must decode");
         assert_eq!(back, FileRmUpdate::Removing {});
+        let skipped = FileRmUpdate::Skipped {
+            rel: b"a/\xffb".to_vec(),
+            reason: ERR_TOO_DEEP.to_string(),
+        };
+        let update = encode_body(&skipped).expect("the update must encode");
+        let back: FileRmUpdate = decode_body(&update).expect("the update must decode");
+        assert_eq!(back, skipped);
         for stopped in [false, true] {
             let result = FileManageResult::Removed {
                 path: b"/x".to_vec(),

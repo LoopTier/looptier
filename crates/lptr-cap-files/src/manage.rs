@@ -20,7 +20,9 @@ use std::time::Duration;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use lptr_ipc::{ERR_EXISTS, ERR_NAME_INVALID, ERR_NOT_A_FILE, ERR_NOT_EMPTY, ERR_SPECIAL_FILE};
+use lptr_ipc::{
+    ERR_EXISTS, ERR_NAME_INVALID, ERR_NOT_A_FILE, ERR_NOT_EMPTY, ERR_SPECIAL_FILE, ERR_TOO_DEEP,
+};
 
 use crate::files_msg::{FilesMsg, MAX_BODY_BYTES, WireBytes};
 use crate::fs::FileError;
@@ -31,6 +33,14 @@ const PLAN_BYTES: usize = MAX_BODY_BYTES - 1_024;
 
 /// The bytes that one path adds to a plan beyond its own length.
 const PLAN_PATH_OVERHEAD: usize = 8;
+
+/// The deepest folder level below its root that a removal opens.
+///
+/// The walk holds one open folder per level. macOS gives a launchd job
+/// 256 descriptors by default. The bound keeps half of them for the
+/// Sessions, the sockets, and the files of the Service. A deeper folder
+/// is skipped and stays.
+const MAX_REMOVAL_DEPTH: usize = 128;
 
 /// One manage request, with its paths resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +148,9 @@ pub(crate) struct Controls {
     pub(crate) answer_delay: Duration,
     /// The bytes that the paths of one plan may take.
     pub(crate) plan_bytes: usize,
+    /// The queue of the `skipped` messages of a removal. A dry run has
+    /// none, and its plan leaves a skipped folder out.
+    pub(crate) skips: Option<tokio::sync::mpsc::Sender<FilesMsg>>,
     /// A step between the kind check and the open of `touch`. Only a
     /// test sets it, to change the name in that window.
     #[cfg(test)]
@@ -151,6 +164,7 @@ impl Default for Controls {
             entry_delay: Duration::ZERO,
             answer_delay: Duration::ZERO,
             plan_bytes: PLAN_BYTES,
+            skips: None,
             #[cfg(test)]
             before_touch_open: None,
         }
@@ -166,6 +180,20 @@ impl Controls {
             std::thread::sleep(self.entry_delay);
         }
         self.stop.load(Ordering::Acquire)
+    }
+
+    /// Report one entry that the walk leaves, by its path below `root`.
+    ///
+    /// The call waits while the queue is full, so the report keeps the
+    /// pace of the stream. A closed queue drops the report.
+    fn skip(&self, path: &Path, root: &Path, reason: &str) {
+        if let Some(skips) = &self.skips {
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            let _ = skips.blocking_send(FilesMsg::Skipped {
+                rel: wire(rel),
+                reason: reason.to_string(),
+            });
+        }
     }
 }
 
@@ -189,6 +217,9 @@ struct OpenFolder {
     path: PathBuf,
     /// The entries that this pass over the folder removed.
     removed: u64,
+    /// Whether a skipped entry stays below the folder. The folder then
+    /// stays too.
+    kept: bool,
 }
 
 /// The flags that open one folder of a walk: never through a link.
@@ -215,6 +246,10 @@ fn walk_error(error: Errno, path: &Path) -> FileError {
 /// A folder that is not empty at its end gets one more pass. That pass
 /// takes an entry that the reader skipped or that appeared meanwhile. A
 /// pass that removes nothing ends the walk with `not_empty`.
+///
+/// The walk opens no folder deeper than [`MAX_REMOVAL_DEPTH`]. It
+/// reports such a folder as skipped with `too_deep` and goes on. That
+/// folder and the folders above it stay.
 fn walk(
     root: &Path,
     controls: &Controls,
@@ -250,8 +285,13 @@ fn walk(
         name,
         path: root.to_path_buf(),
         removed: 0,
+        kept: false,
     }];
-    while let Some(open) = stack.last_mut() {
+    loop {
+        let depth = stack.len();
+        let Some(open) = stack.last_mut() else {
+            break;
+        };
         let entry = match open.dir.read() {
             Some(Ok(entry)) => entry,
             Some(Err(error)) => return Err(walk_error(error, &open.path)),
@@ -263,6 +303,12 @@ fn walk(
                 let Some(mut done) = stack.pop() else {
                     break;
                 };
+                if done.kept {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.kept = true;
+                    }
+                    continue;
+                }
                 let held = match stack.last() {
                     Some(parent) => parent.dir.fd(),
                     None => Ok(top),
@@ -315,6 +361,11 @@ fn walk(
                 .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory),
             _ => false,
         };
+        if folder && depth > MAX_REMOVAL_DEPTH {
+            open.kept = true;
+            controls.skip(&path, root, ERR_TOO_DEEP);
+            continue;
+        }
         if folder {
             match rustix::fs::openat(fd, child, folder_flags(), Mode::empty()) {
                 Ok(opened) => {
@@ -325,6 +376,7 @@ fn walk(
                         name,
                         path,
                         removed: 0,
+                        kept: false,
                     });
                     continue;
                 }

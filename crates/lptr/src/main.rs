@@ -1546,9 +1546,9 @@ fn main() {
                     ended = commands::files::run_rm(&cat, &data_dir, args).await?;
                     Ok(())
                 });
-                // A stopped removal printed its count. The code is the
-                // code of an error.
-                if ended == commands::files::RmEnd::Stopped {
+                // A stopped removal printed its count, and a partial one
+                // its skipped entries. The code is the code of an error.
+                if ended != commands::files::RmEnd::Done {
                     process::exit(lptr_ipc::EXIT_CODE_ERROR);
                 }
                 with_point_note(&cat, &point, result)

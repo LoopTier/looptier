@@ -959,3 +959,59 @@ async fn rm_takes_a_folder_that_became_a_link_as_a_link() {
         );
     }
 }
+
+/// A removal opens no folder deeper than 128 levels below its root. It
+/// reports a deeper folder as skipped with `too_deep`, removes the rest,
+/// and exits 1. The skipped folder and the folders above it stay.
+///
+/// Falsification: drop the depth check of the walk. The removal then
+/// takes the whole tree with exit 0, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rm_skips_a_folder_deeper_than_the_bound() {
+    let manage = Manage::start().await;
+    let tree = manage.home().join("tree");
+    let rel_chain = vec!["c"; 128].join("/");
+    let chain = tree.join(&rel_chain);
+    std::fs::create_dir_all(chain.join("deep")).expect("mkdir");
+    std::fs::write(tree.join("a"), b"A").expect("write");
+    std::fs::write(chain.join("x"), b"X").expect("write");
+    std::fs::write(chain.join("deep/y"), b"Y").expect("write");
+
+    let output = manage.file(&["rm", &manage.remote("tree"), "-r"]).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert_eq!(
+        output.stderr.lines().collect::<Vec<_>>(),
+        vec![format!("skipped {rel_chain}/deep: too_deep")],
+        "one skipped line"
+    );
+    assert_eq!(
+        output.lines(),
+        vec![format!("removed {}: 2 path(s) in total", text(&tree))],
+        "the file at the root and the file beside the deep folder"
+    );
+    assert!(!tree.join("a").exists() && !chain.join("x").exists());
+    assert_eq!(std::fs::read(chain.join("deep/y")).expect("stays"), b"Y");
+
+    let output = manage
+        .file(&["rm", &manage.remote("tree"), "-r", "--json"])
+        .await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    let documents: Vec<serde_json::Value> = output
+        .lines()
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("one JSON line"))
+        .collect();
+    assert_eq!(
+        documents,
+        vec![
+            serde_json::json!({
+                "type": "skipped",
+                "rel": format!("{rel_chain}/deep"),
+                "reason": "too_deep"
+            }),
+            serde_json::json!({"type": "removed", "path": text(&tree), "count": 0}),
+        ]
+    );
+    assert!(chain.join("deep/y").exists(), "the deep file stays");
+}
