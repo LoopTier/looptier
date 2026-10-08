@@ -138,6 +138,10 @@ pub(crate) struct Controls {
     pub(crate) answer_delay: Duration,
     /// The bytes that the paths of one plan may take.
     pub(crate) plan_bytes: usize,
+    /// A step between the kind check and the open of `touch`. Only a
+    /// test sets it, to change the name in that window.
+    #[cfg(test)]
+    pub(crate) before_touch_open: Option<fn(&Path)>,
 }
 
 impl Default for Controls {
@@ -147,6 +151,8 @@ impl Default for Controls {
             entry_delay: Duration::ZERO,
             answer_delay: Duration::ZERO,
             plan_bytes: PLAN_BYTES,
+            #[cfg(test)]
+            before_touch_open: None,
         }
     }
 }
@@ -357,7 +363,7 @@ pub(crate) fn run(request: &ManageRequest, controls: &Controls) -> Result<FilesM
         }
         ManageRequest::Touch(path) => {
             let path = checked(path)?;
-            touch(path)?;
+            touch(path, controls)?;
             Ok(FilesMsg::Done {
                 path: Some(wire(path)),
                 from: None,
@@ -384,7 +390,7 @@ pub(crate) fn run(request: &ManageRequest, controls: &Controls) -> Result<FilesM
 /// FIFO, a socket, and a device give `special_file`. The check comes
 /// first, so no device opens. The open then follows no link and takes no
 /// terminal, so a name that changed meanwhile gives the same codes.
-fn touch(path: &Path) -> Result<(), FileError> {
+fn touch(path: &Path, controls: &Controls) -> Result<(), FileError> {
     let special = || FileError::new(ERR_SPECIAL_FILE, path);
     if let Ok(meta) = fs::symlink_metadata(path) {
         let kind = meta.file_type();
@@ -395,6 +401,12 @@ fn touch(path: &Path) -> Result<(), FileError> {
             return Err(special());
         }
     }
+    #[cfg(test)]
+    if let Some(step) = controls.before_touch_open {
+        step(path);
+    }
+    #[cfg(not(test))]
+    let _ = controls;
     let file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -573,5 +585,40 @@ mod tests {
             assert!(seen.insert(entry.0.clone()), "a path once: {entry:?}");
         }
         assert!(tree.join("file-039").exists(), "a dry run changes nothing");
+    }
+
+    /// Replace the file at `path` with a FIFO that has no reader.
+    fn fifo_in_place(path: &Path) {
+        std::fs::remove_file(path).expect("the checked file goes");
+        let made = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "the FIFO exists");
+    }
+
+    /// A file that becomes a FIFO between the kind check and the open of
+    /// `touch` gives `special_file`. The open takes no reader, so the
+    /// system answers `ENXIO`.
+    ///
+    /// Falsification: map `ENXIO` to the plain I/O error. The answer is
+    /// then `io_error`, and the test goes RED.
+    #[test]
+    fn touch_takes_a_fifo_after_the_check_as_special() {
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"").expect("write");
+        let controls = Controls {
+            before_touch_open: Some(fifo_in_place),
+            ..Controls::default()
+        };
+        let error =
+            run(&ManageRequest::Touch(path.clone()), &controls).expect_err("a FIFO is no file");
+        assert_eq!(error.code, ERR_SPECIAL_FILE, "{error:?}");
+        let kind = std::fs::symlink_metadata(&path).expect("stat").file_type();
+        assert!(
+            std::os::unix::fs::FileTypeExt::is_fifo(&kind),
+            "the FIFO stays"
+        );
     }
 }
