@@ -3158,11 +3158,13 @@ mod tests {
             .expect("the task ends cleanly");
     }
 
-    /// A poisoned stream list still registers each stream, and the revoke
-    /// still ends it.
+    /// A poisoned stream list still registers each stream, the revoke
+    /// still ends it, and the wait of the revoke still counts its close.
     ///
     /// Falsification: give up at a poisoned lock in `end_streams_of`. The
-    /// revoke then ends no stream, and the case goes RED.
+    /// revoke then ends no stream, and the case goes RED. Give up at a
+    /// poisoned lock in `wait_for_stream_ends`. The wait then counts no
+    /// close, and the case goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_poisoned_stream_list_still_ends_the_streams() {
         let fake = Arc::new(MemoryPlatform::new());
@@ -3193,6 +3195,7 @@ mod tests {
             1,
             "the revoke ends the watch"
         );
+        let waiting = start_stream_wait(&service).await;
         let events = sent_until_the_end(&mut far).await;
         assert_eq!(events.last(), Some(&revoke_end()), "{events:?}");
         drop(far.to_task);
@@ -3200,5 +3203,10 @@ mod tests {
             .await
             .expect("the task ends")
             .expect("the task ends cleanly");
+        let ended = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the wait ends")
+            .expect("the wait task ends");
+        assert_eq!(ended, 1, "the wait counts the close of the watch");
     }
 }
