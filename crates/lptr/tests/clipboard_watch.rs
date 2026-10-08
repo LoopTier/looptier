@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use common::log_sink::LogSink;
 use common::services::{Fixture, Guard, Output, Service, wait_for_output};
 use lptr::i18n::Catalog;
+use lptr_cap_clipboard::HandOverStop;
 use lptr_cap_clipboard::platform::fake::MemoryPlatform;
 use lptr_cap_clipboard::platform::{PNG_SIGNATURE, PlatformError, Snapshot};
 
@@ -1140,6 +1141,75 @@ async fn set_during_a_revoke() {
     );
     assert_eq!(fake.write_calls(), writes, "the set writes nothing");
     assert_eq!(fake.item().text, kept.text, "the clipboard stays");
+}
+
+/// The debug line of the Service at a protocol violation of a stream.
+const VIOLATION_LINE: &str = "reported a protocol violation";
+
+/// A get that the Target holds after its item header meets a revoke
+/// before the rest of the item. The get exits 1 with `no_grant`. No
+/// protocol violation follows, and no part of the item reaches stdout.
+///
+/// A hold stops the get on the Target before the hand-over of its first
+/// chunk. The Controller already read the header. The revoke removes the
+/// grant and ends the stream during the hold. After the release the
+/// hand-over finds the end state set, and the end code follows.
+///
+/// Falsification: take the end code at a data step for a watch only in
+/// `relay` (`lptr-daemon/src/clipboard.rs`). The get then reports a
+/// protocol violation and the reason of its Session, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_during_a_revoke() {
+    const HELD: &str = "held-after-its-header";
+    let sink = LogSink::install_with("info,lptr_daemon=debug");
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item(HELD));
+    let hold = fixture
+        .target
+        .daemon()
+        .clipboard()
+        .hold_hand_over_for_test(1, HandOverStop::BeforeTheCheck);
+    let get = clipboard(&fixture, 0, &["get"]);
+    let prefix = prefix_of(&fixture.controllers[0]);
+    let args = ["grant", "revoke", prefix.as_str()];
+    let revoke_at_the_hold = async {
+        let deadline = Instant::now() + FIRST_BOUND;
+        while !hold.is_reached() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(hold.is_reached(), "the get stops after its header");
+        let revoke = fixture.target_run(&args);
+        let release = async {
+            grant_gone(&fixture, 0).await;
+            hold.release();
+        };
+        let (revoked, ()) = tokio::join!(revoke, release);
+        revoked
+    };
+    let (got, revoked) = tokio::join!(get, revoke_at_the_hold);
+    assert_eq!(revoked.code, 0, "{}", revoked.stderr);
+    assert_eq!(got.code, 1, "the get fails: {}", got.stdout_text());
+    assert!(
+        squash(&got.stderr).contains(&squash(&english().get("error-no-grant"))),
+        "{}",
+        got.stderr
+    );
+    assert!(
+        !squash(&got.stderr).contains(&squash(&english().get(LOST_SESSION_KEY))),
+        "the get names no lost Session: {}",
+        got.stderr
+    );
+    assert!(
+        !got.stdout_text().contains(HELD),
+        "no part of the item reaches stdout"
+    );
+    assert_eq!(
+        sink.lines_with(VIOLATION_LINE),
+        Vec::<String>::new(),
+        "no protocol violation"
+    );
 }
 
 /// A skip with an unknown code breaks the protocol. The watch ends with
