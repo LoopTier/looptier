@@ -740,14 +740,16 @@ async fn busy_read() {
 
     // The first read and two retries stay busy; the third retry passes.
     fake.busy_times(3 * CALLS_PER_READ);
-    let calls = read_times(&fake, 3 * CALLS_PER_READ + 1);
+    let first = fake.read_times().len();
     fake.put(text_item("late"));
     assert_eq!(watch.line(bound).as_deref(), Some("late"));
     // Three watch pauses lie between the last call of the first read and
-    // the passing call. A late look at that first call only shortens the
-    // time.
-    let calls = calls.join().expect("the read clock ends");
-    let paused = calls[calls.len() - 1].duration_since(calls[CALLS_PER_READ as usize - 1]);
+    // the passing call. The fake takes the time of each call itself.
+    let calls = fake.read_times();
+    let last_busy = first + CALLS_PER_READ as usize - 1;
+    let passing = first + 3 * CALLS_PER_READ as usize;
+    assert!(calls.len() > passing, "{} reads", calls.len() - first);
+    let paused = calls[passing].duration_since(calls[last_busy]);
     // The spec value, not the constant: a changed constant must fail.
     assert!(paused >= BUSY_PAUSE * 3, "three busy pauses: {paused:?}");
     let header = watch.err_line(CHANGE_BOUND).expect("a header line");
@@ -800,29 +802,6 @@ async fn empty_and_malformed() {
     fake.put(text_item("after"));
     assert_eq!(watch.line(CHANGE_BOUND).as_deref(), Some("after"));
     assert_eq!(watch.guard.try_code(), None, "the watch goes on");
-}
-
-/// Record the time of each of the next `count` platform read calls.
-///
-/// A thread looks at the call count every millisecond, for five seconds
-/// at most. It sees each call at its time or a little later.
-fn read_times(fake: &Arc<MemoryPlatform>, count: u64) -> std::thread::JoinHandle<Vec<Instant>> {
-    let fake = Arc::clone(fake);
-    let first = fake.read_calls();
-    std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut times = Vec::new();
-        let mut seen = first;
-        while seen < first + count && Instant::now() < deadline {
-            let now = fake.read_calls();
-            for _ in seen..now {
-                times.push(Instant::now());
-            }
-            seen = now;
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        times
-    })
 }
 
 /// Start a watch, read its first bytes, and close the reader of its
@@ -951,6 +930,30 @@ async fn reverse_watch(fixture: &mut Fixture) -> (Arc<MemoryPlatform>, Watch) {
     (fake, watch)
 }
 
+/// Wait until the Target holds no grant of a Controller.
+///
+/// A copy made after this wait comes after the removal of the grant.
+/// The time of the CLI start thus never moves it.
+async fn grant_gone(fixture: &Fixture, controller: usize) {
+    let peer = fixture.controllers[controller].device_id();
+    let deadline = Instant::now() + HELD_REVOKE_BOUND;
+    loop {
+        let held = fixture
+            .target
+            .daemon()
+            .trust_store()
+            .lock()
+            .expect("the store must lock")
+            .grant_for(&peer)
+            .is_some();
+        if !held {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the grant stays past the bound");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 /// Read the lines of a watch until a wanted line comes.
 fn line_until(watch: &Watch, wanted: &str, bound: Duration) -> bool {
     let deadline = Instant::now() + bound;
@@ -966,15 +969,15 @@ fn line_until(watch: &Watch, wanted: &str, bound: Duration) -> bool {
 
 /// A revoke ends every watch of the revoked Controller with `no_grant`.
 /// One watch holds its credit inside an item; the other reads. The
-/// revoke ends within 1.5 s. No copy made after the revoke start
-/// reaches the revoked Controller. The watch of another Controller
+/// revoke ends within 1.5 s. No copy made after the removal of the
+/// grant reaches the revoked Controller. The watch of another Controller
 /// stays, and so does the watch of the other direction. The case runs
 /// ten times.
 ///
 /// Falsification: drop `biased;` in `send_part`
 /// (`lptr-cap-clipboard/src/lib.rs`) or the end arm there. The held
 /// watch then sends the rest of its item and the next copy. End only
-/// the first watch in `end_watches_of`. The second watch then reads
+/// the first stream in `end_streams_of`. The second watch then reads
 /// on. Take the end code only at a header in `relay`
 /// (`lptr-daemon/src/clipboard.rs`). The held watch then ends with the
 /// reason of its Session. Each goes RED.
@@ -998,7 +1001,7 @@ async fn held_revoke() {
         let args = ["grant", "revoke", prefix.as_str()];
         let revoke = fixture.target_run(&args);
         let during = async {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            grant_gone(&fixture, 0).await;
             fake.put(text_item(AFTER_REVOKE));
             tokio::time::sleep(Duration::from_millis(150)).await;
             held.release();
@@ -1037,10 +1040,10 @@ async fn held_revoke() {
 }
 
 /// A Controller that holds its credit past the wait of the revoke
-/// never delays the revoke beyond 1.5 s. No copy made after the revoke
-/// start reaches it after the release, and its watch ends.
+/// never delays the revoke beyond 1.5 s. No copy made after the removal
+/// of the grant reaches it after the release, and its watch ends.
 ///
-/// Falsification: drop the wait bound of `end_watches_of`
+/// Falsification: drop the wait bound of `wait_for_stream_ends`
 /// (`lptr-cap-clipboard/src/lib.rs`), or raise `WATCH_END_WAIT`
 /// (`lptr-daemon/src/session_lifecycle.rs`) by 600 s. The revoke then
 /// waits for the held watch, and the case goes RED.
@@ -1058,7 +1061,7 @@ async fn held_past_the_wait() {
     let revoke = fixture.target_run(&args);
     tokio::pin!(revoke);
     let copy = async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        grant_gone(&fixture, 0).await;
         fake.put(text_item(AFTER_REVOKE));
         std::future::pending::<()>().await;
     };
@@ -1122,12 +1125,14 @@ async fn unknown_skip_code() {
 
 /// A watch item header can list the image before the text. That header
 /// breaks the protocol, also when the runs follow its order. The watch
-/// ends with exit 1 and prints nothing of the item.
+/// ends with exit 1 and prints nothing of the item. The Session closes
+/// on both ends.
 ///
 /// Falsification: take the order of the runs from the header in
 /// `Feed::kinds` and drop `Feed::in_order`
 /// (`lptr-daemon/src/clipboard.rs`). The item then prints, and the case
-/// goes RED.
+/// goes RED. Drop the report of the violation there. The Session then
+/// stays, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reversed_header() {
     let fixture = Fixture::start(1).await;
@@ -1158,6 +1163,15 @@ async fn reversed_header() {
         std::fs::read_dir(&images).map_or(true, |mut entries| entries.next().is_none()),
         "no image of the item"
     );
+    let deadline = Instant::now() + END_BOUND;
+    while session_ids(&fixture, 0) != (None, None) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        session_ids(&fixture, 0),
+        (None, None),
+        "the Session closes on both ends"
+    );
 }
 
 /// The variable that names the data folder of the Controller of the
@@ -1167,6 +1181,14 @@ const WATCH_DATA_DIR_VAR: &str = "LPTR_TEST_WATCH_DATA_DIR";
 
 /// The variable that names the Target of the four-hour watch.
 const WATCH_POINT_VAR: &str = "LPTR_TEST_WATCH_POINT";
+
+/// The variable that names the log file of the Service of the
+/// Controller of the four-hour watch. The Service runs with
+/// `RUST_LOG=lptr_daemon=debug`.
+const WATCH_SERVICE_LOG_VAR: &str = "LPTR_TEST_WATCH_SERVICE_LOG";
+
+/// The log line of the Service for each new Session.
+const SESSION_READY_LINE: &str = "linked session ready";
 
 /// The length of the long watch.
 const FOUR_HOURS: Duration = Duration::from_secs(4 * 60 * 60);
@@ -1179,12 +1201,15 @@ const SCRIPT_PERIOD: Duration = Duration::from_secs(10);
 ///
 /// The watch stream lives on one Session, and the CLI never dials
 /// again. A lost Session thus ends the CLI, and the case fails. The
-/// count of Sessions of the Controller must also stay the same. A
-/// thread reads the error output, so a full pipe never stops the watch.
-/// Each error line must be the header of an item.
+/// Service of the Controller logs each new Session. The count of these
+/// lines must stay the same from the first item to the end: a
+/// reconnect adds one. A thread reads the error output, so a full pipe
+/// never stops the watch. Each error line must be the header of an
+/// item.
 ///
-/// The evidence run gives the Controller and the Target through
-/// [`WATCH_DATA_DIR_VAR`] and [`WATCH_POINT_VAR`]. A script on the
+/// The evidence run gives the Controller, its Service log, and the
+/// Target through [`WATCH_DATA_DIR_VAR`], [`WATCH_SERVICE_LOG_VAR`], and
+/// [`WATCH_POINT_VAR`]. A script on the
 /// Target changes the clipboard every 10 s. Each line must raise the
 /// sequence by one: a gap shows a lost change. The watch must run for
 /// the whole time: the CLI never connects again, so an end shows a
@@ -1196,6 +1221,8 @@ fn four_hours() {
         .unwrap_or_else(|| panic!("the evidence run sets {WATCH_DATA_DIR_VAR}"));
     let point = std::env::var(WATCH_POINT_VAR)
         .unwrap_or_else(|_| panic!("the evidence run sets {WATCH_POINT_VAR}"));
+    let service_log = std::env::var_os(WATCH_SERVICE_LOG_VAR)
+        .unwrap_or_else(|| panic!("the evidence run sets {WATCH_SERVICE_LOG_VAR}"));
     let mut command = Fixture::command(std::path::Path::new(&data_dir), "C");
     command.args(["clipboard", "get", &point, "--watch", "--json"]);
     let mut child = command.spawn().expect("the lptr binary must start");
@@ -1211,14 +1238,14 @@ fn four_hours() {
             }
         }
     });
-    let sessions = || {
-        let output = Fixture::command(std::path::Path::new(&data_dir), "C")
-            .args(["status", "--json"])
-            .output()
-            .expect("the status command must run");
-        let status: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("one JSON object");
-        status["sessions"].as_u64().expect("a Session count")
+    // The count of new Sessions since the Service started. It only
+    // rises, so a reconnect between two checks still shows.
+    let sessions_started = || {
+        std::fs::read_to_string(&service_log)
+            .expect("the Service log must read")
+            .lines()
+            .filter(|line| line.contains(SESSION_READY_LINE))
+            .count()
     };
     let (lines_tx, lines) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1232,7 +1259,7 @@ fn four_hours() {
     let started = Instant::now();
     let mut last = None;
     let mut count = 0u64;
-    let mut sessions_at_start = None;
+    let mut started_at_first = None;
     while started.elapsed() < FOUR_HOURS {
         let line = lines
             .recv_timeout(SCRIPT_PERIOD * 3)
@@ -1248,13 +1275,20 @@ fn four_hours() {
         for line in std::iter::from_fn(|| err_lines.try_recv().ok()) {
             assert!(line.starts_with("seq "), "an error line: {line}");
         }
-        // One check every 60 lines: about ten minutes.
+        // One check every 60 lines: about ten minutes. The first line
+        // fixes the count: the watch may dial its Session before it.
         if count % 60 == 1 {
-            let now = sessions();
-            let first = *sessions_at_start.get_or_insert(now);
-            assert_eq!(now, first, "the Sessions stay after {count} lines");
+            let now = sessions_started();
+            let first = *started_at_first.get_or_insert(now);
+            assert!(first > 0, "the Service log holds the Session of the watch");
+            assert_eq!(now, first, "no new Session after {count} lines");
         }
     }
+    assert_eq!(
+        Some(sessions_started()),
+        started_at_first,
+        "no new Session in the run"
+    );
     let expected = FOUR_HOURS.as_secs() / SCRIPT_PERIOD.as_secs();
     assert!(
         count + 10 >= expected,

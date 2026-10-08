@@ -46,6 +46,8 @@ pub struct MemoryPlatform {
     busy: AtomicU64,
     /// The read calls, refused ones included.
     read_calls: AtomicU64,
+    /// The time of each read call, refused ones included.
+    read_times: Mutex<Vec<std::time::Instant>>,
     /// The write calls, refused ones included.
     write_calls: AtomicU64,
 }
@@ -111,6 +113,17 @@ impl MemoryPlatform {
         self.read_calls.load(Ordering::SeqCst)
     }
 
+    /// The time of each read call so far, refused ones included.
+    ///
+    /// The fake takes the time at the start of the call, so a slow
+    /// observer never moves it.
+    pub fn read_times(&self) -> Vec<std::time::Instant> {
+        self.read_times
+            .lock()
+            .map(|times| times.clone())
+            .unwrap_or_default()
+    }
+
     /// The write calls, refused ones included.
     pub fn write_calls(&self) -> u64 {
         self.write_calls.load(Ordering::SeqCst)
@@ -165,6 +178,9 @@ fn wait(delay: &Mutex<std::time::Duration>) {
 
 impl Platform for Arc<MemoryPlatform> {
     fn read(&mut self) -> Result<Snapshot, PlatformError> {
+        if let Ok(mut times) = self.read_times.lock() {
+            times.push(std::time::Instant::now());
+        }
         self.read_calls.fetch_add(1, Ordering::SeqCst);
         wait(&self.read_delay);
         if let Some(error) = self.failure() {
