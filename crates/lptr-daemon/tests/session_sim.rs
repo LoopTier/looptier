@@ -9002,14 +9002,17 @@ fn grant_on_disk(services: &DrainServices, peer: &DeviceId) -> bool {
 
 /// The removal of a grant waits for a hand-over that holds the lock of
 /// its end state. A hold stops a get under that lock, at the hand-over
-/// of its item header. The revoke then takes the trust store and waits.
-/// The grant stays on disk during the hold. After the release the
-/// header reaches the Controller as a message of before the removal.
-/// The rest of the item stops, and the end code follows.
+/// of its item header. The revoke then waits, with no lock of the trust
+/// store or the link manager. The grant stays during the hold. After the
+/// release the header reaches the Controller as a message of before the
+/// removal. The rest of the item stops, and the end code follows.
 ///
 /// Falsification: in `revoke_grant_by_prefix`, remove the grant before
 /// `end_streams_with_removal` takes the locks of the end states. The
-/// grant then leaves the disk during the hold, and the case goes RED.
+/// grant then leaves during the hold, and the case goes RED. Take the
+/// link manager and the trust store before that call, as the earlier
+/// order did. The revoke then holds them during the hold, and the case
+/// goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_removal_waits_for_a_hand_over_under_its_lock() {
     use lptr_cap_clipboard::HandOverStop;
@@ -9031,18 +9034,19 @@ async fn the_removal_waits_for_a_hand_over_under_its_lock() {
         "the get holds its header under the lock",
     );
     let revoke = start_revoke(&services.winner, &loser);
-    wait_reached(
-        || services.winner.trust_store().try_lock().is_err(),
-        "the revoke holds the trust store",
-    );
     std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        services.winner.trust_store().try_lock().is_err(),
-        "the revoke still holds the trust store"
-    );
+    assert!(!revoke.is_finished(), "the revoke waits");
     assert!(!removal.is_reached(), "the revoke stays in its lock scope");
     assert!(
-        grant_on_disk(&services, &loser),
+        services.winner.trust_store().try_lock().is_ok(),
+        "the revoke waits with no lock of the trust store"
+    );
+    assert!(
+        services.winner.link_manager().try_lock().is_ok(),
+        "the revoke waits with no lock of the link manager"
+    );
+    assert!(
+        holds_grant(&services.winner, &loser) && grant_on_disk(&services, &loser),
         "the removal waits for the hand-over"
     );
     hand_over.release();
@@ -9073,6 +9077,86 @@ async fn the_removal_waits_for_a_hand_over_under_its_lock() {
             .iter()
             .any(|msg| matches!(msg, ClipMsg::ClipEnd { .. })),
         "the item stops at the removal"
+    );
+}
+
+/// A revoke that meets a running platform write waits for it with no
+/// lock of the trust store or the link manager. The write of a set takes
+/// two seconds. The revoke runs on a worker thread, as the IPC server
+/// runs it. During its wait a trust read and a lock of the link manager
+/// end at once, and the grant stays. The write lands before the removal.
+/// The set then ends, and the grant goes.
+///
+/// Falsification: in `revoke_grant_by_prefix`, take the link manager and
+/// the trust store before `end_streams_with_removal`, as the earlier
+/// order did. The trust read then waits for the write, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_waits_for_a_slow_write_with_no_trust_lock() {
+    use lptr_cap_clipboard::clip_msg::ClipMsg;
+    const PLANTED: &[u8] = b"planted-before-the-removal";
+    const WRITE_DELAY: Duration = Duration::from_secs(2);
+    let services = DrainServices::start();
+    let fake = fake_clipboard_of(&services.winner);
+    fake.put(text_snapshot(b"kept"));
+    let link = DrainServices::link(&services.loser, &services.winner).await;
+    let loser = services.loser.identity().device_id().clone();
+    let mut set = open_clipboard(&link.dialer).await;
+    fake.delay_writes(WRITE_DELAY);
+    let writes = fake.write_calls();
+    for msg in &set_upload(PLANTED) {
+        send_clip(&set, msg).await;
+    }
+    let deadline = std::time::Instant::now() + DRAIN_STEP;
+    while fake.write_calls() == writes && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fake.write_calls(), writes + 1, "the slow write runs");
+    let write_started = std::time::Instant::now();
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: loser.full(),
+        network: None,
+    })
+    .unwrap();
+    let daemon = Arc::clone(&services.winner);
+    let revoke = tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        write_started.elapsed() < WRITE_DELAY,
+        "the write still runs"
+    );
+    assert!(!revoke.is_finished(), "the revoke waits for the write");
+    let read_started = std::time::Instant::now();
+    let granted = holds_grant(&services.winner, &loser);
+    let read_took = read_started.elapsed();
+    assert!(
+        read_took < Duration::from_millis(500),
+        "a trust read ends during the wait: {read_took:?}"
+    );
+    assert!(granted, "the grant stays during the wait");
+    assert!(
+        services.winner.link_manager().try_lock().is_ok(),
+        "the revoke waits with no lock of the link manager"
+    );
+    let (answer, closed) = watch_messages(&mut set, Duration::from_secs(5)).await;
+    let reply = tokio::time::timeout(DRAIN_STEP, revoke)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke passes: {reply:?}"
+    );
+    assert!(!holds_grant(&services.winner, &loser), "the grant is gone");
+    assert_eq!(fake.writes(), 1, "the write landed before the removal");
+    assert_eq!(fake.item().text.as_deref(), Some(PLANTED));
+    assert!(
+        closed
+            && (ends_with_the_revoke(&answer)
+                || matches!(answer.first(), Some(ClipMsg::ClipDone { .. }))),
+        "the set ends: {answer:?}"
     );
 }
 

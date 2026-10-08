@@ -14,10 +14,12 @@ pub mod clip_msg;
 pub mod platform;
 
 use clip_msg::{CHUNK_LIMIT, ClipMsg, ItemType, Origin, TypeSize, Want};
-use platform::{PNG_SIGNATURE, Payload, Platform, PlatformError, Snapshot, retry_busy};
+use platform::{
+    PNG_SIGNATURE, Payload, Platform, PlatformError, Snapshot, retry_busy, retry_busy_unless,
+};
 use sha2::{Digest, Sha256};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
@@ -285,10 +287,14 @@ fn run_actor(
                 // The platform write runs inside the hand-over of its
                 // stream. A revoke thus removes the grant before the
                 // write starts or after it ended. A set state stops the
-                // write.
+                // write. A revoke that waits for this write stops the
+                // busy retries, so it waits for one try only.
                 let written = end.hand_over(|| {
-                    retry_busy(|| platform.write(&payload, &origin))
-                        .map(|generation| state.record_write(generation))
+                    retry_busy_unless(
+                        || platform.write(&payload, &origin),
+                        || end.is_revoke_pending(),
+                    )
+                    .map(|generation| state.record_write(generation))
                 });
                 seq.store(state.seq, Ordering::SeqCst);
                 let _ = answer.send(written);
@@ -546,6 +552,9 @@ impl Drop for WatchHold {
 pub struct EndState {
     /// True after a revoke. The lock also covers each hand-over.
     ended: Mutex<bool>,
+    /// True while a revoke waits for the lock of the state. The platform
+    /// write of a set then makes no further busy try.
+    revoke_pending: AtomicBool,
     /// The wake of the waits of the stream task. The task drops its
     /// receiver when its stream closed.
     signal: watch::Sender<bool>,
@@ -559,6 +568,7 @@ impl EndState {
     fn new() -> Self {
         Self {
             ended: Mutex::new(false),
+            revoke_pending: AtomicBool::new(false),
             signal: watch::Sender::new(false),
             #[cfg(any(test, feature = "test-util"))]
             hold: Mutex::new(None),
@@ -589,6 +599,11 @@ impl EndState {
     /// Return true after a revoke set the state.
     pub fn is_set(&self) -> bool {
         *self.lock()
+    }
+
+    /// Return true while a revoke waits for the lock of the state.
+    fn is_revoke_pending(&self) -> bool {
+        self.revoke_pending.load(Ordering::SeqCst)
     }
 
     /// Take the lock of the state. A poisoned lock still holds the state.
@@ -634,6 +649,20 @@ impl EndState {
             return HandOverStopAt(None);
         }
         HandOverStopAt(armed.take().map(|hold| (hold.step, hold.point)))
+    }
+}
+
+/// The "revoke pending" mark of the end states that one revoke waits
+/// for.
+///
+/// The drop clears the mark, also at a panic of the removal.
+struct PendingMark<'a>(&'a [&'a EndState]);
+
+impl Drop for PendingMark<'_> {
+    fn drop(&mut self) {
+        for end in self.0 {
+            end.revoke_pending.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -965,11 +994,19 @@ impl ClipboardService {
     /// Remove the grant of one Controller and end each of its streams in
     /// one step.
     ///
-    /// The Service calls this at a revoke, under the trust store lock.
-    /// The call takes the stream list lock and the lock of each end state
-    /// of the Controller. It runs `remove` while it holds all of them. A
-    /// hand-over of such a stream thus comes fully before the removal, or
-    /// it never comes. This covers each message and each platform write.
+    /// The Service calls this at a revoke, with no lock of the trust
+    /// store. The call takes the stream list lock and the lock of each
+    /// end state of the Controller. This is the wait for a running
+    /// hand-over, such as a platform write. The call then runs `remove`
+    /// while it holds all of them. `remove` takes the trust store lock
+    /// itself. A hand-over of such a stream thus comes fully before the
+    /// removal, or it never comes. This covers each message and each
+    /// platform write.
+    ///
+    /// Before the wait, the call marks each end state of the Controller
+    /// as "revoke pending". A platform write under such a state makes no
+    /// further busy try, so the wait covers one try at most. The mark
+    /// goes before the locks go.
     ///
     /// After a removal that gives true, the call sets each end state and
     /// wakes its stream task. It then releases the locks. A removal that
@@ -979,10 +1016,11 @@ impl ClipboardService {
     /// Each ended stream then sends [`clip_msg::END_GRANT_REVOKED`] and
     /// waits for the close of the Controller.
     ///
-    /// Lock order: the caller holds the trust store lock. The call takes
-    /// the stream list lock, then the lock of each end state in list
-    /// order. No holder of an end state lock takes another lock of this
-    /// order. Only this call holds more than one end state lock.
+    /// Lock order: the stream list lock, then the lock of each end state
+    /// in list order, then the locks of `remove`. No holder of an end
+    /// state lock takes another lock of this order. Only this call holds
+    /// more than one end state lock. The caller holds no lock that a
+    /// hand-over or a grant check waits for.
     ///
     /// A stream that registers after this call asks the grant check. It
     /// finds no grant and ends itself.
@@ -994,11 +1032,19 @@ impl ClipboardService {
         // A poisoned list still holds whole entries. The revoke must
         // reach each of them, so the lock never fails here.
         let list = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut held: Vec<(&EndState, MutexGuard<'_, bool>)> = list
+        let ends: Vec<&EndState> = list
             .iter()
             .filter(|entry| entry.peer == peer_id)
-            .map(|entry| (&*entry.end, entry.end.lock()))
+            .map(|entry| &*entry.end)
             .collect();
+        for end in &ends {
+            end.revoke_pending.store(true, Ordering::SeqCst);
+        }
+        let mut held: Vec<(&EndState, MutexGuard<'_, bool>)> =
+            ends.iter().map(|end| (*end, end.lock())).collect();
+        // The guard drops before the locks of the states. A write after a
+        // failed removal thus retries again as before.
+        let _pending = PendingMark(&ends);
         if !remove()? {
             return Ok(false);
         }
@@ -1090,10 +1136,11 @@ impl ClipboardService {
     ///
     /// Every stream registers after its request, so a revoke can end it.
     /// The order against a revoke: the stream registers first. It then
-    /// asks the grant check before it reads or writes the clipboard. The revoke
-    /// removes the grant and sets the end state of every registered
-    /// stream under the trust store lock. The check takes the same lock.
-    /// The revoke thus ends the stream, or the check finds no grant.
+    /// asks the grant check before it reads or writes the clipboard. The
+    /// revoke holds the stream list while it removes the grant and sets
+    /// the end state of every registered stream. A registration waits for
+    /// the list. The revoke thus ends the stream, or the check finds no
+    /// grant.
     pub async fn serve<S: ClipStream>(&self, mut stream: S, peer: Peer) {
         let Some(first) = stream.recv().await else {
             return;
@@ -3215,5 +3262,84 @@ mod tests {
             .expect("the wait ends")
             .expect("the wait task ends");
         assert_eq!(ended, 1, "the wait counts the close of the watch");
+    }
+
+    /// A revoke that waits for a running platform write stops the busy
+    /// tries of that write. Each try takes one second and the platform
+    /// answers busy. The revoke comes during the first try. The write
+    /// makes no second try, so the revoke waits for one try only. The
+    /// write never lands, and the set ends with no `clip_done`.
+    ///
+    /// Falsification: in `run_actor`, retry the write with no check of
+    /// the "revoke pending" mark. The write then makes three tries and
+    /// lands, the revoke waits for all of them, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoke_stops_the_busy_tries_of_a_running_write() {
+        const TRY: Duration = Duration::from_secs(1);
+        let fake = Arc::new(MemoryPlatform::new());
+        fake.put(Snapshot {
+            text: Some(b"kept".to_vec()),
+            ..Snapshot::default()
+        });
+        let service = Arc::new(service_over(&fake));
+        fake.delay_writes(TRY);
+        fake.busy_times(2);
+        let (set, mut far) = stream();
+        for body in set_bodies(b"planted") {
+            far.to_task.send(body).expect("send");
+        }
+        let task = Arc::clone(&service);
+        let setting = tokio::spawn(async move { task.serve(set, peer()).await });
+        assert!(
+            eventually(|| fake.write_calls() == 1).await,
+            "the first try runs"
+        );
+        let revoke = {
+            let service = Arc::clone(&service);
+            let fake = Arc::clone(&fake);
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let mut at_removal = None;
+                let removed = service.end_streams_with_removal(&peer().id, || {
+                    at_removal = Some(fake.write_calls());
+                    Ok::<bool, ()>(true)
+                });
+                (removed, at_removal, started.elapsed())
+            })
+        };
+        let (removed, at_removal, waited) = tokio::task::spawn_blocking(move || revoke.join())
+            .await
+            .expect("the join task ends")
+            .expect("the revoke thread ends");
+        assert_eq!(removed, Ok(true));
+        assert_eq!(at_removal, Some(1), "the removal comes after one try");
+        assert!(
+            waited < TRY + TRY / 2,
+            "the revoke waits for one try: {waited:?}"
+        );
+        let answer = sent_until_the_end(&mut far).await;
+        assert!(
+            !answer
+                .iter()
+                .any(|event| matches!(event, Event::Sent(ClipMsg::ClipDone { .. }))),
+            "the set is not done: {answer:?}"
+        );
+        assert!(
+            matches!(
+                answer.last(),
+                Some(Event::Sent(ClipMsg::Error { code }))
+                    if code == clip_msg::END_GRANT_REVOKED || code == lptr_ipc::ERR_CLIPBOARD_BUSY
+            ),
+            "the set ends with the end code or the busy code: {answer:?}"
+        );
+        tokio::time::sleep(TRY * 2).await;
+        assert_eq!(fake.write_calls(), 1, "no further try");
+        assert_eq!(fake.writes(), 0, "the write never lands");
+        assert_eq!(fake.item().text.as_deref(), Some(&b"kept"[..]));
+        drop(far.to_task);
+        tokio::time::timeout(Duration::from_secs(5), setting)
+            .await
+            .expect("the task ends")
+            .expect("the task ends cleanly");
     }
 }

@@ -2090,12 +2090,18 @@ impl Fixture {
     /// removal. The removal takes the link manager and waits for the store.
     /// The flow then goes on, and its commit waits for the link manager.
     ///
+    /// A revoke first resolves the peer under a short trust lock. With
+    /// `resolves_first`, `start` comes first, and a hold stops the revoke
+    /// after that step. The test then holds the store and releases the
+    /// hold.
+    ///
     /// The test releases the store. The removal stops after both of its
     /// locks go, so the commit takes the link manager during that stop.
     /// The removal goes on after the end of the flow.
     async fn race_a_verified_commit(
         &self,
         start: fn(&Fixture) -> JoinHandle<lptr_ipc::ServerMsg>,
+        resolves_first: bool,
     ) -> CommitRace {
         let peer = self.peer.device_id();
         let record = || {
@@ -2125,12 +2131,29 @@ impl Fixture {
             "the flow must stop after the right pick"
         );
 
-        let trust = self
-            .daemon
-            .trust_store()
-            .lock()
-            .expect("the trust store lock must hold");
-        let command = start(self);
+        let lock_trust = || {
+            self.daemon
+                .trust_store()
+                .lock()
+                .expect("the trust store lock must hold")
+        };
+        let (trust, command) = if resolves_first {
+            let resolved = self
+                .daemon
+                .hold_next_resolved_revoke_for_test()
+                .expect("the hold of the resolve must arm");
+            let command = start(self);
+            assert!(
+                wait_blocking(STATE_WAIT, || resolved.is_reached()),
+                "the revoke must stop after it resolved the peer"
+            );
+            let trust = lock_trust();
+            resolved.release();
+            (trust, command)
+        } else {
+            let trust = lock_trust();
+            (trust, start(self))
+        };
         let manager_taken = wait_blocking(STATE_WAIT, || {
             self.daemon.link_manager().try_lock().is_err()
         });
@@ -2195,7 +2218,7 @@ impl Fixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoke_cancels_a_verified_commit_that_waits_for_the_link_manager() {
     let fixture = Fixture::start(Relation::Grant);
-    let race = fixture.race_a_verified_commit(start_revoke).await;
+    let race = fixture.race_a_verified_commit(start_revoke, true).await;
 
     assert!(
         !race.ended_under_locks,
@@ -2538,7 +2561,9 @@ async fn point_remove_ends_an_active_link_only_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn point_remove_cancels_a_verified_commit_that_waits_for_the_link_manager() {
     let fixture = Fixture::start(Relation::Grant);
-    let race = fixture.race_a_verified_commit(start_point_remove).await;
+    let race = fixture
+        .race_a_verified_commit(start_point_remove, false)
+        .await;
 
     assert!(
         !race.ended_under_locks,

@@ -247,13 +247,24 @@ pub fn origin_from_mark(value: &[u8]) -> Option<String> {
 ///
 /// The call makes at most [`BUSY_TRIES`] tries with [`BUSY_PAUSE`]
 /// between two of them. The last refusal gives [`PlatformError::Busy`].
-pub fn retry_busy<T>(
+pub fn retry_busy<T>(call: impl FnMut() -> Result<T, PlatformError>) -> Result<T, PlatformError> {
+    retry_busy_unless(call, || false)
+}
+
+/// Run one platform call, and try again while the platform is busy,
+/// unless `stop` gives true.
+///
+/// The call makes at most [`BUSY_TRIES`] tries, as [`retry_busy`] does.
+/// After each busy answer it asks `stop` first. When `stop` gives true,
+/// the call makes no further try and gives [`PlatformError::Busy`].
+pub(crate) fn retry_busy_unless<T>(
     mut call: impl FnMut() -> Result<T, PlatformError>,
+    stop: impl Fn() -> bool,
 ) -> Result<T, PlatformError> {
     let mut tries = 1;
     loop {
         match call() {
-            Err(PlatformError::Busy) if tries < BUSY_TRIES => {
+            Err(PlatformError::Busy) if tries < BUSY_TRIES && !stop() => {
                 tries += 1;
                 std::thread::sleep(BUSY_PAUSE);
             }
