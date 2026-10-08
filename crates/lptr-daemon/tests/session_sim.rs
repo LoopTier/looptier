@@ -9160,6 +9160,106 @@ async fn a_revoke_waits_for_a_slow_write_with_no_trust_lock() {
     );
 }
 
+/// A revoke acts only when its prefix still names the same peer after
+/// the wait for the clipboard streams. The prefix names the one granted
+/// peer when the revoke resolves it. A hold stops a get of that peer
+/// under the lock of its end state, so the revoke waits there. A second
+/// grant whose Device ID shares the prefix then comes. After the release
+/// the prefix names two grants. The revoke answers `no_grant`, both
+/// grants stay, and the get ends its item.
+///
+/// Falsification: in `revoke_grant_by_prefix`, drop the second resolve
+/// of the prefix under the trust store. The revoke then removes the
+/// grant of the first peer, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_acts_only_on_the_peer_that_its_prefix_still_names() {
+    use lptr_cap_clipboard::HandOverStop;
+    use lptr_cap_clipboard::clip_msg::ClipMsg;
+    let services = DrainServices::start();
+    let fake = fake_clipboard_of(&services.winner);
+    fake.put(text_snapshot(b"kept"));
+    let link = DrainServices::link(&services.loser, &services.winner).await;
+    let loser = services.loser.identity().device_id().clone();
+    let full = loser.full();
+    let prefix = full[..20].to_string();
+    let other_char = if full.as_bytes()[20] == b'a' {
+        "b"
+    } else {
+        "a"
+    };
+    let other = DeviceId::parse(&format!("{}{other_char}{}", &full[..20], &full[21..]))
+        .expect("a Device ID that shares the prefix");
+    let key = services
+        .winner
+        .trust_store()
+        .lock()
+        .unwrap()
+        .get(&loser)
+        .expect("the record of the peer")
+        .public_key_spki
+        .clone();
+    let mut stream = open_clipboard(&link.dialer).await;
+    let hand_over = services
+        .winner
+        .clipboard()
+        .hold_hand_over_for_test(0, HandOverStop::UnderTheLock);
+    send_clip(&stream, &get_request()).await;
+    wait_reached(
+        || hand_over.is_reached(),
+        "the get holds its header under the lock",
+    );
+    let resolved = services
+        .winner
+        .hold_next_resolved_revoke_for_test()
+        .unwrap();
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: prefix,
+        network: None,
+    })
+    .unwrap();
+    let daemon = Arc::clone(&services.winner);
+    let revoke = tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
+    });
+    wait_reached(|| resolved.is_reached(), "the revoke resolved the peer");
+    services
+        .winner
+        .trust_store()
+        .lock()
+        .unwrap()
+        .add_grant(&other, &key, "other", 0)
+        .expect("the second grant");
+    resolved.release();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!revoke.is_finished(), "the revoke waits for the hand-over");
+    hand_over.release();
+    let reply = tokio::time::timeout(DRAIN_STEP, revoke)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            &reply,
+            lptr_ipc::ServerMsg::Final { ok: false, error: Some(error), .. }
+                if error.code == "no_grant"
+        ),
+        "the prefix names two grants now: {reply:?}"
+    );
+    assert!(
+        holds_grant(&services.winner, &loser),
+        "the first grant stays"
+    );
+    assert!(
+        holds_grant(&services.winner, &other),
+        "the second grant stays"
+    );
+    let (seen, _) = watch_messages(&mut stream, Duration::from_secs(1)).await;
+    assert!(
+        matches!(seen.last(), Some(ClipMsg::ClipEnd { .. })),
+        "the get ends its item: {seen:?}"
+    );
+}
+
 /// A set whose write waits in the queue of the actor behind a slow read
 /// never writes after a revoke. The Controller reads the end code at
 /// once, and no `clip_done`. The clipboard of the Target stays after the
