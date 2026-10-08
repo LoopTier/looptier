@@ -518,10 +518,14 @@ pub async fn wait_for_output(child: Guard) -> Output {
     wait_for_output_within(child, CLI_BOUND).await
 }
 
+/// The bound of the reap of a command after its SIGKILL.
+const REAP_BOUND: Duration = Duration::from_secs(5);
+
 /// Wait for one command to end inside `bound` and take its output.
 ///
-/// A command that passes the bound gets SIGKILL, and the reader reaps it
-/// before the case fails. No command thus outlives its case.
+/// A command that passes the bound gets SIGKILL. The reader must then
+/// reap it within 5 s, before the case fails. A reader that does not end
+/// fails the case with that reason. No command thus outlives its case.
 #[allow(dead_code)]
 pub async fn wait_for_output_within(mut child: Guard, bound: Duration) -> Output {
     let pid = child.pid();
@@ -537,7 +541,11 @@ pub async fn wait_for_output_within(mut child: Guard, bound: Duration) -> Output
                     libc::kill(pid, libc::SIGKILL);
                 }
             }
-            let _ = tokio::time::timeout(Duration::from_secs(5), reader).await;
+            let reaped = tokio::time::timeout(REAP_BOUND, reader).await.is_ok();
+            assert!(
+                reaped,
+                "the reader must reap the command within {REAP_BOUND:?} of the kill"
+            );
             panic!("the command must end inside the bound of {bound:?}");
         }
     };

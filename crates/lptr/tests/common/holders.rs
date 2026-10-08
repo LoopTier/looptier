@@ -141,6 +141,19 @@ pub fn alive(pid: i32) -> bool {
 }
 
 #[allow(dead_code)]
+/// Report whether a process ID names no process at all.
+///
+/// A process that ended and waits for its parent still counts: its
+/// parent has not reaped it.
+pub fn absent(pid: i32) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps must run");
+    String::from_utf8_lossy(&output.stdout).trim().is_empty()
+}
+
+#[allow(dead_code)]
 /// Wait until `ready` answers true, or until the bound passes.
 pub fn wait_until(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + bound;

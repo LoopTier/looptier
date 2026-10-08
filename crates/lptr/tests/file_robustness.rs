@@ -546,28 +546,46 @@ async fn slow_controller_holds_the_target() {
 /// fails. The wait sends SIGKILL and reaps the command, so no child of
 /// the case outlives it.
 ///
-/// Falsification: drop the SIGKILL of `wait_for_output_within`. The
-/// command then runs on after the failed wait, and the test goes RED.
+/// The command starts a child of its own that holds the output pipes
+/// for 2 s. The reader of the wait thus reaps the command about 2 s
+/// after the start, long after the kill. Only a wait for the reader
+/// sees the command reaped before the case fails.
+///
+/// Falsification: drop the SIGKILL of `wait_for_output_within`, or its
+/// wait for the reader after the kill. The command then stays as a
+/// running or an unreaped process, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ends_children() {
-    let mut command = std::process::Command::new("sleep");
+    let mut command = std::process::Command::new("sh");
     command
-        .arg("30")
+        .args(["-c", "(sleep 2) & exec sleep 30"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let guard = Guard::new(command.spawn().expect("sleep must start"));
+    let guard = Guard::new(command.spawn().expect("sh must start"));
     let pid = guard.pid().expect("the command runs");
     let waited = tokio::spawn(wait_for_output_within(guard, Duration::from_millis(300)));
     let failed = tokio::time::timeout(Duration::from_secs(10), waited)
         .await
         .expect("the failed wait returns inside its bound");
+    let reason = match failed {
+        Err(error) if error.is_panic() => {
+            let payload = error.into_panic();
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+                .unwrap_or_default()
+        }
+        Ok(output) => panic!("the wait fails, but it ended with {}", output.code),
+        Err(error) => panic!("the wait fails with a panic: {error}"),
+    };
     assert!(
-        failed.is_err_and(|error| error.is_panic()),
-        "the wait fails"
+        reason.starts_with("the command must end inside the bound"),
+        "the wait fails on its bound, after the reap: {reason}"
     );
     assert!(
-        !common::holders::alive(pid),
-        "the command ended before the wait failed"
+        common::holders::absent(pid),
+        "the command is gone and reaped before the wait fails"
     );
 }
 
