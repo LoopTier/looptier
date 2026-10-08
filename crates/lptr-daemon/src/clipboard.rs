@@ -747,3 +747,82 @@ async fn read_set_answer(handle: &mut StreamHandle) -> ServerMsg {
 fn len_u64(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{STREAM_CONTROL_DEPTH, STREAM_INBOUND_DEPTH, STREAM_OUTBOUND_DEPTH};
+    use crate::{StreamReceiver, StreamSender};
+    use std::time::Duration;
+
+    /// One clipboard stream of the Target and the bodies that it puts on
+    /// the Session.
+    ///
+    /// The answer also holds the control and event ends, so the stream
+    /// stays open.
+    fn clip_stream() -> (
+        ClipHandle,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<crate::StreamControl>,
+        tokio::sync::mpsc::Sender<StreamEvent>,
+    ) {
+        let (data, bodies) = tokio::sync::mpsc::channel(STREAM_OUTBOUND_DEPTH);
+        let (control, controls) = tokio::sync::mpsc::channel(STREAM_CONTROL_DEPTH);
+        let (events, rx) = tokio::sync::mpsc::channel(STREAM_INBOUND_DEPTH);
+        let handle = StreamHandle {
+            id: 1,
+            sender: StreamSender { data, control },
+            receiver: StreamReceiver { rx },
+        };
+        (ClipHandle(handle), bodies, controls, events)
+    }
+
+    /// A revoke that comes while the hand-over of a body waits for room
+    /// in the stream stops that body. The send began with the state not
+    /// set. Only the check in the hand-over sees the revoke, after the
+    /// wait for room.
+    ///
+    /// Falsification: let `send_unless_ended` of `ClipHandle` put the
+    /// body in the stream without the hand-over. The late body then
+    /// reaches the Session, and the case goes RED.
+    #[tokio::test]
+    async fn a_revoke_during_the_wait_for_room_stops_the_body() {
+        const LATE: &[u8] = b"late";
+        let (mut clip, mut bodies, _controls, _events) = clip_stream();
+        for n in 0..STREAM_OUTBOUND_DEPTH {
+            let filler = vec![u8::try_from(n).unwrap_or(u8::MAX)];
+            clip.send(filler)
+                .await
+                .expect("the stream takes the filler");
+        }
+        let end = Arc::new(EndState::unset_for_test());
+        let state = Arc::clone(&end);
+        let sending =
+            tokio::spawn(async move { clip.send_unless_ended(LATE.to_vec(), &state).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!sending.is_finished(), "the send waits for room");
+        end.set_for_test();
+        bodies.recv().await.expect("the first filler");
+        let sent = tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .expect("the send ends")
+            .expect("the send task ends");
+        assert_eq!(sent, Ok(false), "the hand-over refuses the body");
+        let rest: Vec<Vec<u8>> = std::iter::from_fn(|| bodies.try_recv().ok()).collect();
+        assert_eq!(rest.len(), STREAM_OUTBOUND_DEPTH - 1, "the fillers alone");
+        assert!(
+            !rest.iter().any(|body| body == LATE),
+            "the late body never reaches the Session"
+        );
+    }
+
+    /// A body whose end state is not set passes the hand-over.
+    #[tokio::test]
+    async fn an_open_stream_hands_the_body_over() {
+        let (mut clip, mut bodies, _controls, _events) = clip_stream();
+        let end = EndState::unset_for_test();
+        let sent = clip.send_unless_ended(b"body".to_vec(), &end).await;
+        assert_eq!(sent, Ok(true));
+        assert_eq!(bodies.try_recv().ok().as_deref(), Some(&b"body"[..]));
+    }
+}
