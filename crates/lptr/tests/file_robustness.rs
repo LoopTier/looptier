@@ -555,3 +555,202 @@ async fn ends_children() {
         "the command ended before the wait failed"
     );
 }
+
+// -- Over a headscale tailnet ------------------------------------------------
+
+/// The bytes of each transfer over the tailnet: one gibibyte and one
+/// byte.
+#[cfg(feature = "net-tailscale")]
+const ONE_GIB_AND_ONE: u64 = 1_073_741_825;
+
+/// The bound of one transfer of one gibibyte over the tailnet.
+#[cfg(feature = "net-tailscale")]
+const ONE_GIB_BOUND: Duration = Duration::from_secs(1800);
+
+/// The bound of a command that dials the Target over the tailnet.
+#[cfg(feature = "net-tailscale")]
+const OVERLAY_BOUND: Duration = Duration::from_secs(90);
+
+/// The record of one key refresh in the log of a Service.
+#[cfg(feature = "net-tailscale")]
+const KEY_UPDATE_LINE: &str = "key update sent";
+
+/// Wait until `network show` reports the joined state of a profile, and
+/// return its tailnet address.
+#[cfg(feature = "net-tailscale")]
+fn joined_address(dir: &Path, name: &str) -> String {
+    let mut last = String::new();
+    for _ in 0..60 {
+        let show = common::lptr_cmd(dir)
+            .env("LC_ALL", "C")
+            .args(["network", "show", name])
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("show must run");
+        last = String::from_utf8_lossy(&show.stdout).into_owned();
+        if common::detail_field(&last, "State").as_deref() == Some("joined") {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let ips = common::detail_field(&last, "IPs")
+        .unwrap_or_else(|| panic!("show must carry the address line: {last}"));
+    ips.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .find(|value| value.starts_with("100.64."))
+        .unwrap_or_else(|| panic!("the profile must hold a tailnet address: {last}"))
+        .to_string()
+}
+
+/// Run one `file` command of the Controller over the tailnet, and give
+/// its output and its time.
+#[cfg(feature = "net-tailscale")]
+fn timed_file(controller: &Path, local: &Path, arguments: &[&str]) -> (Output, Duration) {
+    let started = Instant::now();
+    let output = common::lptr_cmd(controller)
+        .env("LC_ALL", "C")
+        .env_remove("LPTR_POINT")
+        .current_dir(local)
+        .arg("file")
+        .args(arguments)
+        .timeout(ONE_GIB_BOUND)
+        .output()
+        .expect("the command line must run");
+    let output = Output {
+        code: output.status.code().unwrap_or(-1),
+        stdout: output.stdout,
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    };
+    (output, started.elapsed())
+}
+
+/// The rate of one transfer in MiB per second.
+#[cfg(feature = "net-tailscale")]
+fn rate(bytes: u64, took: Duration) -> f64 {
+    bytes as f64 / MIB as f64 / took.as_secs_f64().max(0.001)
+}
+
+/// One gibibyte and one byte goes both ways over a headscale tailnet,
+/// and the hash matches on both ends. The Session refreshes its keys
+/// inside the run, and the case prints the rate of each direction.
+///
+/// Two Services join one tailnet and reach no discovery daemon. The
+/// Target runs with a temporary `HOME` and writes its debug records. The
+/// Controller gets the file from the Target and puts it back under a new
+/// name.
+///
+/// Falsification: let the Target drop one chunk after the first
+/// mebibyte of a read. The get then fails with `hash_mismatch`, and the
+/// case goes RED.
+#[cfg(feature = "net-tailscale")]
+#[test]
+fn lan_gigabyte_over_overlay() {
+    let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let local = tempfile::TempDir::new().expect("the local folder must exist");
+    let _holder = common::holders::HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
+    let tailnet = common::headscale::HeadscaleFixture::start();
+    let _controller_service = common::ServiceProcess::builder(controller_dir.path())
+        .without_local_discovery()
+        .start();
+    let target_service = common::ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .env("RUST_LOG", "debug")
+        .env("HOME", &home.path().display().to_string())
+        .start();
+    common::headscale::join_one(
+        controller_dir.path(),
+        "ts-a",
+        "node-a",
+        &tailnet.url,
+        &tailnet.key1,
+    );
+    common::headscale::join_one(
+        target_dir.path(),
+        "ts-b",
+        "node-b",
+        &tailnet.url,
+        &tailnet.key2,
+    );
+    let controller_address = joined_address(controller_dir.path(), "ts-a");
+    let target_address = joined_address(target_dir.path(), "ts-b");
+    assert!(
+        common::wait_for_overlay_peer(target_dir.path(), "ts-b", &controller_address),
+        "the Controller must reach the peer list of the Target"
+    );
+    assert!(
+        common::wait_for_overlay_peer(controller_dir.path(), "ts-a", &target_address),
+        "the Target must reach the peer list of the Controller"
+    );
+    let run = common::link::drive_grant_add_network(
+        target_dir.path(),
+        controller_dir.path(),
+        &controller_address,
+        "ts-b",
+        common::link::Pick::True,
+    );
+    assert!(
+        run.request.success(),
+        "the offer must complete: {} {}",
+        run.request.stdout_text(),
+        run.request.stderr_text()
+    );
+    let target = lptr_identity::DeviceId::parse(&common::link::self_device_id(target_dir.path()))
+        .expect("the Device ID must parse")
+        .short();
+
+    let source = home.path().join("big.bin");
+    sparse(&source, ONE_GIB_AND_ONE);
+    let expected = sha_of(&source);
+    let ready = common::lptr_cmd(controller_dir.path())
+        .env("LC_ALL", "C")
+        .args(["file", "stat", &format!("{target}:big.bin")])
+        .timeout(OVERLAY_BOUND)
+        .output()
+        .expect("the stat must run");
+    assert!(
+        ready.status.success(),
+        "the first dial reaches the Target: {}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
+
+    let remote = format!("{target}:big.bin");
+    let (got, got_took) = timed_file(
+        controller_dir.path(),
+        local.path(),
+        &["get", &remote, "big.bin"],
+    );
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    assert_eq!(
+        sha_of(&local.path().join("big.bin")),
+        expected,
+        "the get hash"
+    );
+    let back = format!("{target}:back.bin");
+    let (put, put_took) = timed_file(
+        controller_dir.path(),
+        local.path(),
+        &["put", "big.bin", &back],
+    );
+    assert_eq!(put.code, 0, "{}", put.stderr);
+    assert_eq!(
+        sha_of(&home.path().join("back.bin")),
+        expected,
+        "the put hash"
+    );
+    eprintln!(
+        "rate: get {:.1} MiB/s in {got_took:?}, put {:.1} MiB/s in {put_took:?}",
+        rate(ONE_GIB_AND_ONE, got_took),
+        rate(ONE_GIB_AND_ONE, put_took)
+    );
+    assert!(
+        target_service
+            .wait_for_log_line(KEY_UPDATE_LINE, Duration::from_secs(10))
+            .is_some(),
+        "the Session refreshes its keys inside the run"
+    );
+    drop(target_service);
+}
