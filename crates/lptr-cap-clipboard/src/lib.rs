@@ -584,8 +584,8 @@ impl EndState {
     /// nothing when the state was set.
     ///
     /// `hand_over` runs under the lock of the state, and a revoke waits
-    /// for it. It must end soon. It must not wait for a stream task, and
-    /// it must take no lock that the removal of a revoke takes. The
+    /// for it. It must end soon. It must not wait for a stream task. It
+    /// must take no lock that the removal of a revoke takes. The
     /// stream adapter only puts a message in a reserved place. The actor
     /// only makes one platform write.
     pub fn hand_over<R>(&self, hand_over: impl FnOnce() -> R) -> Option<R> {
@@ -1023,7 +1023,7 @@ impl ClipboardService {
     /// waits for the close of the Controller.
     ///
     /// Lock order: the stream list lock, then the lock of each end state
-    /// in list order, then the locks of `remove`. No holder of an end
+    /// in list order. The locks of `remove` come last. No holder of an end
     /// state lock takes another lock of this order. Only this call holds
     /// more than one end state lock. The caller holds no lock that a
     /// hand-over or a grant check waits for.

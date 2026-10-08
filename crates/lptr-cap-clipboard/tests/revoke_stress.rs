@@ -311,8 +311,8 @@ async fn one_stream(
         .is_ok()
 }
 
-/// No hand-over and no platform write of a Controller comes after the
-/// removal of its grant, under one minute of load.
+/// Under one minute of load, no hand-over and no platform write of a
+/// Controller follows the removal of its grant.
 ///
 /// Falsification: in `end_streams_with_removal`, run the removal before
 /// the locks of the end states. Let the actor write with no hand-over of

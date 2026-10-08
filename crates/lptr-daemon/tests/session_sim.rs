@@ -9080,8 +9080,8 @@ async fn the_removal_waits_for_a_hand_over_under_its_lock() {
     );
 }
 
-/// A revoke that meets a running platform write waits for it with no
-/// lock of the trust store or the link manager. The write of a set takes
+/// A revoke that meets a running platform write waits for it. The wait
+/// holds no lock of the trust store or the link manager. The write of a set takes
 /// two seconds. The revoke runs on a worker thread, as the IPC server
 /// runs it. During its wait a trust read and a lock of the link manager
 /// end at once, and the grant stays. The write lands before the removal.

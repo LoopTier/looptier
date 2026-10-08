@@ -1600,9 +1600,9 @@ impl Daemon {
     /// The call first resolves the prefix under a short trust lock, and
     /// it releases that lock. It then takes the clipboard stream list and
     /// each end state of the peer. This waits for a running hand-over of
-    /// such a stream, such as a platform write, with no lock of the link
-    /// manager or the trust store. The call then takes the link manager
-    /// and the trust store. It resolves the prefix again. When the
+    /// such a stream, such as a platform write. The wait holds no lock of
+    /// the link manager or the trust store. The call then takes the link
+    /// manager and the trust store. It resolves the prefix again. When the
     /// prefix no longer names the same peer, the call changes nothing and
     /// returns `None`. Else it removes the grant and sets each end state
     /// under all of these locks.
