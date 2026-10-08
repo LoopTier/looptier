@@ -582,6 +582,12 @@ impl EndState {
     /// revoke removes the grant under the same lock. The call thus also
     /// comes fully before or fully after the removal. The answer is
     /// nothing when the state was set.
+    ///
+    /// `hand_over` runs under the lock of the state, and a revoke waits
+    /// for it. It must end soon. It must not wait for a stream task, and
+    /// it must take no lock that the removal of a revoke takes. The
+    /// stream adapter only puts a message in a reserved place. The actor
+    /// only makes one platform write.
     pub fn hand_over<R>(&self, hand_over: impl FnOnce() -> R) -> Option<R> {
         #[cfg(any(test, feature = "test-util"))]
         let stop = self.next_stop_for_test();
@@ -1141,6 +1147,11 @@ impl ClipboardService {
     /// the end state of every registered stream. A registration waits for
     /// the list. The revoke thus ends the stream, or the check finds no
     /// grant.
+    ///
+    /// Run the future to its end. A drop of the future removes the stream
+    /// from the list. The write of a set that waits in the queue of the
+    /// actor then stays in the queue. A later revoke does not find that
+    /// write, so it can land after the removal.
     pub async fn serve<S: ClipStream>(&self, mut stream: S, peer: Peer) {
         let Some(first) = stream.recv().await else {
             return;

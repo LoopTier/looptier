@@ -977,9 +977,9 @@ fn line_until(watch: &Watch, wanted: &str, bound: Duration) -> bool {
 ///
 /// Falsification: drop `biased;` in `send_part`
 /// (`lptr-cap-clipboard/src/lib.rs`) or the end arm there. The held
-/// watch then sends the rest of its item and the next copy. End only
-/// the first stream in `end_streams_of`. The second watch then reads
-/// on. Take the end code only at a header in `relay`
+/// watch then sends the rest of its item and the next copy. In
+/// `end_streams_with_removal`, set the end state of the first stream
+/// only. The second watch then reads on. Take the end code only at a header in `relay`
 /// (`lptr-daemon/src/clipboard.rs`). The held watch then ends with the
 /// reason of its Session. Each goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
