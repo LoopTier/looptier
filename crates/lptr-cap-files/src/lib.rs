@@ -1781,8 +1781,8 @@ mod tests {
         async fn report_violation(&mut self) {}
     }
 
-    /// The last `skipped` report of a removal reaches the Controller
-    /// when it still waits in the queue at the end of the walk.
+    /// The last `skipped` report of a removal reaches the Controller.
+    /// The report still waits in the queue at the end of the walk.
     ///
     /// The runtime has one thread, and the second read of the stream
     /// blocks it. The walk on the blocking pool then skips the folder

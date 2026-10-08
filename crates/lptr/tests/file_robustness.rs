@@ -387,7 +387,7 @@ async fn lan_put_across_a_restart() {
 /// then waits until the Target holds one Session for each Controller.
 ///
 /// Falsification: let the Target serve one `files` stream at a time per
-/// Service. The second get then waits for the first, the two temporary
+/// Service. The second get then waits for the first. The two temporary
 /// files never grow at one time, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_controllers() {

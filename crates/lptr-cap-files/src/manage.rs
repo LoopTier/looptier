@@ -699,8 +699,8 @@ mod tests {
     }
 
     /// A path over the bound keeps its start up to the bound. The cut
-    /// moves back to the first byte of a split character, and at most
-    /// three bytes for a path of other bytes.
+    /// moves back to the first byte of a split character. For a path of
+    /// other bytes it moves back three bytes at most.
     ///
     /// Falsification: let the cut take the bound alone. The split
     /// character then stays half, and the test goes RED.

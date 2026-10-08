@@ -536,8 +536,8 @@ async fn listener_inner() {
     drop(service);
 }
 
-/// A `note` line carries the common keys of the test process, then the
-/// name and the value that the case measured.
+/// A `note` line carries the common keys of the test process. It then
+/// carries the name and the value that the case measured.
 ///
 /// Falsification: let `note_line` leave out the value. The key list and
 /// the value assertion then go RED.
