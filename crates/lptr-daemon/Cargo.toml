@@ -63,6 +63,8 @@ aws-lc-rs = { workspace = true }
 data-encoding = "2.11.1"
 lptr-daemon = { path = ".", default-features = false, features = ["test-util"] }
 lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
+# A clipboard test builds the hash of the item that it sets.
+sha2 = "0.11.0"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-rustls = { workspace = true }

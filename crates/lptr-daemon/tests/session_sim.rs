@@ -8860,6 +8860,355 @@ async fn a_watch_admitted_before_a_revoke_ends_at_its_registration() {
     assert_eq!(fake.read_calls(), reads, "the watch reads nothing");
 }
 
+/// Put a fake clipboard behind the clipboard capability of a Target.
+fn fake_clipboard_of(
+    target: &Arc<Daemon>,
+) -> Arc<lptr_cap_clipboard::platform::fake::MemoryPlatform> {
+    let fake = Arc::new(lptr_cap_clipboard::platform::fake::MemoryPlatform::new());
+    target
+        .clipboard()
+        .use_platform_for_test(Box::new(Arc::clone(&fake)))
+        .unwrap();
+    fake
+}
+
+/// A clipboard item of one text.
+fn text_snapshot(text: &[u8]) -> lptr_cap_clipboard::platform::Snapshot {
+    lptr_cap_clipboard::platform::Snapshot {
+        text: Some(text.to_vec()),
+        ..lptr_cap_clipboard::platform::Snapshot::default()
+    }
+}
+
+/// Open one clipboard stream and read its admission. The stream sends
+/// no request yet.
+async fn open_clipboard(request: &SessionRequest) -> lptr_daemon::StreamHandle {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    request
+        .try_send(SessionCmd::OpenStream {
+            purpose: "clipboard".to_string(),
+            reply,
+        })
+        .expect("the Session must take the open");
+    let mut handle = tokio::time::timeout(DRAIN_STEP, answer)
+        .await
+        .expect("the open must answer in time")
+        .expect("the Session must answer")
+        .expect("the stream must open");
+    read_admission(&mut handle).await;
+    handle
+}
+
+/// Send one clipboard message on a stream.
+async fn send_clip(
+    handle: &lptr_daemon::StreamHandle,
+    msg: &lptr_cap_clipboard::clip_msg::ClipMsg,
+) {
+    let body = lptr_cap_clipboard::clip_msg::encode(msg).unwrap();
+    handle.send(body).await.unwrap();
+}
+
+/// The `clip_get` of any type.
+fn get_request() -> lptr_cap_clipboard::clip_msg::ClipMsg {
+    lptr_cap_clipboard::clip_msg::ClipMsg::ClipGet {
+        want: lptr_cap_clipboard::clip_msg::Want::Any,
+    }
+}
+
+/// The messages of a `clip_set` of one text, with its hash.
+fn set_upload(data: &[u8]) -> Vec<lptr_cap_clipboard::clip_msg::ClipMsg> {
+    use lptr_cap_clipboard::clip_msg::{ClipMsg, ItemType};
+    use sha2::Digest;
+    vec![
+        ClipMsg::ClipSet {
+            kind: ItemType::Text,
+            size: data.len() as u64,
+        },
+        ClipMsg::Chunk {
+            data: data.to_vec(),
+        },
+        ClipMsg::ClipEnd {
+            kind: None,
+            size: None,
+            sha256: sha2::Sha256::digest(data).to_vec(),
+        },
+    ]
+}
+
+/// Start the revoke of the grant of a peer on a Target.
+///
+/// The revoke runs on a blocking thread. A held removal then blocks no
+/// worker thread. A stream task that the revoke wakes thus never waits
+/// behind the hold on the worker of the revoke.
+fn start_revoke(
+    target: &Arc<Daemon>,
+    peer: &DeviceId,
+) -> tokio::task::JoinHandle<(lptr_ipc::ServerMsg, Duration)> {
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer.full(),
+        network: None,
+    })
+    .unwrap();
+    let daemon = Arc::clone(target);
+    let runtime = tokio::runtime::Handle::current();
+    let started = std::time::Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let reply = runtime.block_on(lptr_daemon::router::route(
+            &daemon,
+            lptr_ipc::CMD_GRANT_REVOKE,
+            &params,
+        ));
+        (reply, started.elapsed())
+    })
+}
+
+/// Wait on the test thread until a step hold is reached.
+///
+/// A held removal blocks a worker thread, so the wait sleeps on the
+/// test thread.
+fn wait_reached(reached: impl Fn() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + DRAIN_STEP;
+    while !reached() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(reached(), "{what}");
+}
+
+/// Return true when the peer still holds its grant on the Target.
+fn holds_grant(target: &Arc<Daemon>, peer: &DeviceId) -> bool {
+    target
+        .trust_store()
+        .lock()
+        .unwrap()
+        .grant_for(peer)
+        .is_some()
+}
+
+/// A watch that sends an item while the revoke removes the grant stops
+/// that item. The Controller holds its credit inside a 3 MiB item. A
+/// hold stops the revoke after the removal, before its wait and before
+/// the Session closes the streams. The Controller then reads all that
+/// the Target sends during the hold: the end code, and no end of the
+/// held item. A copy made during the hold never reaches it.
+///
+/// Falsification: drop the call of `end_streams_of` under the trust lock
+/// in `revoke_grant_by_prefix` (`lptr-daemon/src/session_lifecycle.rs`).
+/// The watch then sends the rest of its item during the hold, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_active_watch_stops_its_item_at_the_removal() {
+    use lptr_cap_clipboard::clip_msg::ClipMsg;
+    const AFTER: &[u8] = b"copied-after-the-removal";
+    let services = DrainServices::start();
+    let fake = fake_clipboard_of(&services.winner);
+    fake.put(text_snapshot(b"kept"));
+    let link = DrainServices::link(&services.loser, &services.winner).await;
+    let mut stream = open_watch(&link.dialer).await;
+    assert_eq!(watch_item(&mut stream).await, b"kept");
+    // The item fills the credit of the watch, which reads no more.
+    fake.put(text_snapshot(&vec![b'a'; 3 << 20]));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let loser = services.loser.identity().device_id().clone();
+    let removal = services.winner.hold_next_removal_for_test().unwrap();
+    let revoke = start_revoke(&services.winner, &loser);
+    wait_reached(|| removal.is_reached(), "the revoke removed the grant");
+    assert!(!holds_grant(&services.winner, &loser), "the grant is gone");
+    fake.put(text_snapshot(AFTER));
+    let (seen, closed) = watch_messages(&mut stream, Duration::from_secs(3)).await;
+    removal.release();
+    let (reply, _) = tokio::time::timeout(DRAIN_STEP, revoke)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke passes: {reply:?}"
+    );
+    assert!(
+        closed && ends_with_the_revoke(&seen),
+        "the end code comes during the hold: {:?}",
+        seen.last()
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|msg| matches!(msg, ClipMsg::ClipEnd { .. })),
+        "the held item stops at the removal"
+    );
+    assert!(!carries(&seen, AFTER), "no copy after the removal");
+}
+
+/// A get request on a stream that the gate admitted before the revoke
+/// comes after the removal of the grant. The get ends with the end code
+/// alone. It reads nothing. A hold stops the revoke after the removal,
+/// so the Session still carries the stream.
+///
+/// Falsification: drop the grant check in `serve_get`
+/// (`lptr-cap-clipboard/src/lib.rs`). The get then sends the whole item,
+/// and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_after_the_removal_reads_nothing() {
+    let services = DrainServices::start();
+    let fake = fake_clipboard_of(&services.winner);
+    fake.put(text_snapshot(&vec![b'g'; 600 * 1024]));
+    let link = DrainServices::link(&services.loser, &services.winner).await;
+    let mut stream = open_clipboard(&link.dialer).await;
+    let loser = services.loser.identity().device_id().clone();
+    let removal = services.winner.hold_next_removal_for_test().unwrap();
+    let revoke = start_revoke(&services.winner, &loser);
+    wait_reached(|| removal.is_reached(), "the revoke removed the grant");
+    let reads = fake.read_calls();
+    send_clip(&stream, &get_request()).await;
+    let (seen, closed) = watch_messages(&mut stream, Duration::from_secs(3)).await;
+    removal.release();
+    let (reply, _) = tokio::time::timeout(DRAIN_STEP, revoke)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke passes: {reply:?}"
+    );
+    assert!(closed, "the get ends: {seen:?}");
+    assert_eq!(
+        seen,
+        [lptr_cap_clipboard::clip_msg::ClipMsg::Error {
+            code: lptr_cap_clipboard::clip_msg::END_GRANT_REVOKED.to_string()
+        }],
+        "the end code alone"
+    );
+    assert_eq!(fake.read_calls(), reads, "the get reads nothing");
+}
+
+/// The gate admits a get before a revoke, and the get request comes
+/// before the revoke too. A hold stops the get before its registration.
+/// A second hold stops the revoke after the removal. The get then
+/// registers, ends with the end code alone, and reads nothing.
+///
+/// Falsification: drop the grant check in `serve_get`
+/// (`lptr-cap-clipboard/src/lib.rs`). The get then sends the item, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_admitted_before_a_revoke_ends_at_its_registration() {
+    let services = DrainServices::start();
+    let fake = fake_clipboard_of(&services.winner);
+    fake.put(text_snapshot(b"kept"));
+    let link = DrainServices::link(&services.loser, &services.winner).await;
+    let registration = services
+        .winner
+        .clipboard()
+        .hold_next_registration_for_test();
+    let mut stream = open_clipboard(&link.dialer).await;
+    send_clip(&stream, &get_request()).await;
+    let deadline = std::time::Instant::now() + DRAIN_STEP;
+    while !registration.is_reached() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(registration.is_reached(), "the get reaches its hold");
+    let reads = fake.read_calls();
+    let loser = services.loser.identity().device_id().clone();
+    let removal = services.winner.hold_next_removal_for_test().unwrap();
+    let revoke = start_revoke(&services.winner, &loser);
+    wait_reached(|| removal.is_reached(), "the revoke removed the grant");
+    registration.release();
+    let (seen, closed) = watch_messages(&mut stream, Duration::from_secs(3)).await;
+    removal.release();
+    let (reply, _) = tokio::time::timeout(DRAIN_STEP, revoke)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke passes: {reply:?}"
+    );
+    assert!(closed, "the get ends: {seen:?}");
+    assert_eq!(
+        seen,
+        [lptr_cap_clipboard::clip_msg::ClipMsg::Error {
+            code: lptr_cap_clipboard::clip_msg::END_GRANT_REVOKED.to_string()
+        }],
+        "the end code alone"
+    );
+    assert_eq!(fake.read_calls(), reads, "the get reads nothing");
+}
+
+/// A revoked Controller holds its credit on a watch, so the revoke waits
+/// for the end of that watch. In that wait the Controller uses two
+/// streams that it opened before the revoke: a get and a set. The get
+/// gets the end code and no copy made after the removal. The set gets
+/// the end code and no `clip_done`, and the Target clipboard stays as it
+/// was.
+///
+/// Falsification: drop the grant check in `serve_get` or in `serve_set`
+/// (`lptr-cap-clipboard/src/lib.rs`). The get then reads the copy, or
+/// the set writes the clipboard, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_and_a_set_in_the_revoke_wait_reach_nothing() {
+    use lptr_cap_clipboard::clip_msg::ClipMsg;
+    const AFTER: &[u8] = b"copied-after-the-removal";
+    const PLANTED: &[u8] = b"planted-by-the-revoked-controller";
+    let services = DrainServices::start();
+    let fake = fake_clipboard_of(&services.winner);
+    fake.put(text_snapshot(b"kept"));
+    let link = DrainServices::link(&services.loser, &services.winner).await;
+    let mut held = open_watch(&link.dialer).await;
+    assert_eq!(watch_item(&mut held).await, b"kept");
+    // The item fills the credit of the held watch, which reads no more.
+    fake.put(text_snapshot(&vec![b'a'; 3 << 20]));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut get = open_clipboard(&link.dialer).await;
+    let mut set = open_clipboard(&link.dialer).await;
+    let loser = services.loser.identity().device_id().clone();
+    let revoke = start_revoke(&services.winner, &loser);
+    let deadline = std::time::Instant::now() + DRAIN_STEP;
+    while holds_grant(&services.winner, &loser) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(!holds_grant(&services.winner, &loser), "the grant is gone");
+    fake.put(text_snapshot(AFTER));
+    let writes = fake.write_calls();
+    send_clip(&get, &get_request()).await;
+    let (got, get_closed) = watch_messages(&mut get, Duration::from_millis(600)).await;
+    for msg in set_upload(PLANTED) {
+        send_clip(&set, &msg).await;
+    }
+    let (answer, set_closed) = watch_messages(&mut set, Duration::from_millis(600)).await;
+    assert!(
+        !revoke.is_finished(),
+        "the revoke still waits for the held watch"
+    );
+    let (reply, took) = tokio::time::timeout(DRAIN_STEP, revoke)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke passes: {reply:?}"
+    );
+    assert!(
+        took <= Duration::from_millis(1500),
+        "the revoke took {took:?}"
+    );
+    assert!(get_closed && ends_with_the_revoke(&got), "{got:?}");
+    assert!(
+        !carries(&got, AFTER),
+        "the get reads no copy after the removal"
+    );
+    assert!(set_closed && ends_with_the_revoke(&answer), "{answer:?}");
+    assert!(
+        !answer
+            .iter()
+            .any(|msg| matches!(msg, ClipMsg::ClipDone { .. })),
+        "the set is not done"
+    );
+    assert_eq!(fake.write_calls(), writes, "the set writes nothing");
+    assert_eq!(
+        fake.item().text.as_deref(),
+        Some(AFTER),
+        "the clipboard stays"
+    );
+}
+
 /// A revoke during a drain closes one direction on both Sessions.
 ///
 /// Each Session carries a stream of each direction. The winner revokes
