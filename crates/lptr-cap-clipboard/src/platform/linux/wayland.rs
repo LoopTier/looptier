@@ -923,7 +923,9 @@ mod tests {
     /// The time runs from the write of the event. The first pass after
     /// the event must count the change. A busy host can wake the test
     /// thread late from its sleep. That delay is not a delay of the
-    /// client, so the check takes it out.
+    /// client, so the 250 ms check takes it out. The wall time, with the
+    /// late wake, must stay within the one second of a change to the
+    /// Controller.
     ///
     /// Falsification: count no change in `State::select`. The count
     /// assertion goes RED.
@@ -978,8 +980,13 @@ mod tests {
             changes += client.pump().expect("a pass");
             passes += 1;
         }
-        let took = written.elapsed().saturating_sub(late);
+        let wall = written.elapsed();
+        let took = wall.saturating_sub(late);
         assert_eq!(changes, 1, "one change after {took:?}");
+        assert!(
+            wall <= Duration::from_secs(1),
+            "{wall:?} of wall time after the event"
+        );
         assert_eq!(passes, 1, "the first pass after the event counts it");
         assert!(
             took <= Duration::from_millis(250),

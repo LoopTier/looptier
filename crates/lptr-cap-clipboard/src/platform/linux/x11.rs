@@ -1232,6 +1232,46 @@ mod tests {
         assert_eq!(pumped.changes, 0, "a clear is no change of another owner");
     }
 
+    /// An XFixes notify of CLIPBOARD with another owner counts one change.
+    /// A notify of this window as the owner counts none: the provider
+    /// wrote that item. A notify of another selection counts none.
+    ///
+    /// Falsification: drop the owner condition of the XFixes arm of
+    /// `note_selection`. The own write then counts as a change, and the
+    /// case goes RED. Drop the XFixes arm. No change counts, and the
+    /// case goes RED.
+    #[test]
+    fn an_xfixes_notify_counts_the_change_of_another_owner() {
+        use x11rb::protocol::xfixes;
+        const WINDOW: Window = 500;
+        const OTHER: Window = 600;
+        let notify = |selection: Atom, owner: Window| {
+            Event::XfixesSelectionNotify(xfixes::SelectionNotifyEvent {
+                response_type: 0,
+                subtype: xfixes::SelectionEvent::SET_SELECTION_OWNER,
+                sequence: 0,
+                window: WINDOW,
+                owner,
+                selection,
+                timestamp: 0,
+                selection_timestamp: 0,
+            })
+        };
+        let mut pumped = Pumped::default();
+        note_selection(
+            &notify(ATOMS.clipboard, WINDOW),
+            &ATOMS,
+            WINDOW,
+            &mut pumped,
+        );
+        assert_eq!(pumped.changes, 0, "the own write is no change");
+        note_selection(&notify(1, OTHER), &ATOMS, WINDOW, &mut pumped);
+        assert_eq!(pumped.changes, 0, "PRIMARY is never watched");
+        note_selection(&notify(ATOMS.clipboard, OTHER), &ATOMS, WINDOW, &mut pumped);
+        assert_eq!(pumped.changes, 1, "another owner changed CLIPBOARD");
+        assert!(!pumped.lost, "a notify is no clear");
+    }
+
     /// One authority entry in the file format.
     fn entry(family: u16, address: &[u8], number: &[u8], name: &[u8], data: &[u8]) -> Vec<u8> {
         let mut bytes = family.to_be_bytes().to_vec();
