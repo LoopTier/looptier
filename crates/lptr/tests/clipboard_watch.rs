@@ -1085,6 +1085,63 @@ async fn held_past_the_wait() {
     );
 }
 
+/// A set whose stream the gate admitted before a revoke ends with
+/// `no_grant` and exit 1. The Target clipboard stays as it was.
+///
+/// A hold stops the set on the Target before its registration. A held
+/// watch keeps the revoke in its wait, so the Session still carries the
+/// set. The hold then ends, and the set meets the grant check.
+///
+/// Falsification: drop the grant check in `serve_set`
+/// (`lptr-cap-clipboard/src/lib.rs`). The write then lands, and the case
+/// goes RED. Map the end code to the internal error in `read_set_answer`
+/// (`lptr-daemon/src/clipboard.rs`). The `no_grant` assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_during_a_revoke() {
+    const PLANTED: &str = "planted-by-the-revoked-controller";
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("zero"));
+    let mut held = Watch::start(&fixture, 0, &["--json"], true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fill_held(&fake).await;
+    let kept = fake.item();
+    let writes = fake.write_calls();
+    let registration = fixture
+        .target
+        .daemon()
+        .clipboard()
+        .hold_next_registration_for_test();
+    let set = clipboard(&fixture, 0, &["set", PLANTED]);
+    let prefix = prefix_of(&fixture.controllers[0]);
+    let args = ["grant", "revoke", prefix.as_str()];
+    let revoke_after_the_hold = async {
+        let deadline = Instant::now() + FIRST_BOUND;
+        while !registration.is_reached() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(registration.is_reached(), "the set reaches its hold");
+        let revoke = fixture.target_run(&args);
+        let release = async {
+            grant_gone(&fixture, 0).await;
+            registration.release();
+        };
+        let (revoked, ()) = tokio::join!(revoke, release);
+        revoked
+    };
+    let (set, revoked) = tokio::join!(set, revoke_after_the_hold);
+    held.release();
+    assert_eq!(revoked.code, 0, "{}", revoked.stderr);
+    assert_eq!(set.code, 1, "the set fails: {}", set.stdout_text());
+    assert!(
+        squash(&set.stderr).contains(&squash(&english().get("error-no-grant"))),
+        "{}",
+        set.stderr
+    );
+    assert_eq!(fake.write_calls(), writes, "the set writes nothing");
+    assert_eq!(fake.item().text, kept.text, "the clipboard stays");
+}
+
 /// A skip with an unknown code breaks the protocol. The watch ends with
 /// exit 1 and the reason of its Session, and the Session closes.
 ///
