@@ -799,8 +799,8 @@ impl ClipboardService {
     /// The first `passed` hand-overs of that stream go on. The next one
     /// stops at `step` until the release of the hold, or until
     /// [`HOLD_BOUND`] passes. The stop blocks the thread of the
-    /// hand-over: a worker thread of a stream task, or the actor thread
-    /// at the write of a set.
+    /// hand-over. That is a worker thread of a stream task, or the actor
+    /// thread at a write.
     #[cfg(any(test, feature = "test-util"))]
     pub fn hold_hand_over_for_test(&self, passed: usize, step: HandOverStop) -> WatchHold {
         let point = Arc::new(HoldPoint::default());
@@ -3087,8 +3087,8 @@ mod tests {
         assert_eq!(rest, [Event::Closed], "no `clip_done` after the end code");
     }
 
-    /// A revoke that comes while the platform write of a set holds the
-    /// lock of its end state waits for that write. The write lands
+    /// The platform write of a set holds the lock of its end state. A
+    /// revoke that comes then waits for that write. The write lands
     /// before the removal of the grant. A hold stops the write under the
     /// lock. The removal runs on another thread, and it runs only after
     /// the release.
@@ -3158,8 +3158,9 @@ mod tests {
             .expect("the task ends cleanly");
     }
 
-    /// A poisoned stream list still registers each stream, the revoke
-    /// still ends it, and the wait of the revoke still counts its close.
+    /// A poisoned stream list still registers each stream, and the
+    /// revoke still ends it. The wait of the revoke still counts its
+    /// close.
     ///
     /// Falsification: give up at a poisoned lock in `end_streams_of`. The
     /// revoke then ends no stream, and the case goes RED. Give up at a
