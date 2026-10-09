@@ -1883,6 +1883,8 @@ mod tests {
         credit: Arc<tokio::sync::Semaphore>,
         /// The number of sends that started.
         sends: Arc<AtomicU64>,
+        /// The number of sends that ended.
+        ended: Arc<AtomicU64>,
         /// The bodies that the service sent.
         sent: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     }
@@ -1892,6 +1894,7 @@ mod tests {
             self.sends.fetch_add(1, Ordering::SeqCst);
             let unit = self.credit.acquire().await.map_err(|_| StreamGone)?;
             unit.forget();
+            self.ended.fetch_add(1, Ordering::SeqCst);
             self.sent.send(body).map_err(|_| StreamGone)
         }
 
@@ -1919,17 +1922,20 @@ mod tests {
     /// key every 50 ms during the block. Each echo comes within 500 ms,
     /// and the head of the read comes only after the block.
     ///
-    /// The stream then holds no credit. The provider reads ahead and
-    /// stops with one chunk at the reader. It also holds one chunk in
-    /// the queue and one at the send. The test then cuts the file to
-    /// zero bytes and gives credit. At most three of the 16 chunks
-    /// arrive. The size of the file thus does not move the memory of
-    /// the stream.
+    /// The stream then holds no credit. One chunk is in flight: its
+    /// send started and waits for credit, and no other send starts. The
+    /// reader reads exactly three chunks and stops: one waits at the
+    /// send, one in the queue, and one at the reader. The test then
+    /// cuts the file to zero bytes and gives credit. Exactly three of
+    /// the 16 chunks arrive. The size of the file thus does not move
+    /// the memory of the stream.
     ///
     /// Falsification: run `read_file` in a task of the runtime and not
     /// on the blocking pool. The block then stops the echo for 2 s, and
-    /// the test goes RED. Let the queue of a read hold 64 chunks. All
-    /// 16 chunks then arrive, and the test goes RED.
+    /// the test goes RED. Let the queue of a read hold two chunks. The
+    /// reader then reads four chunks, and the test goes RED. Let the
+    /// stream task give up a send after 50 ms. A second send then
+    /// starts, and the test goes RED.
     #[tokio::test(flavor = "current_thread")]
     async fn file_work_runs_on_the_blocking_pool() {
         use std::time::{Duration, Instant};
@@ -1958,6 +1964,7 @@ mod tests {
 
         let credit = Arc::new(tokio::sync::Semaphore::new(1));
         let sends = Arc::new(AtomicU64::new(0));
+        let ended = Arc::new(AtomicU64::new(0));
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
         let request = files_msg::encode(&FilesMsg::Read {
             controller: None,
@@ -1969,6 +1976,7 @@ mod tests {
             request: Some(request),
             credit: Arc::clone(&credit),
             sends: Arc::clone(&sends),
+            ended: Arc::clone(&ended),
             sent: sent_tx,
         });
 
@@ -2012,16 +2020,27 @@ mod tests {
         assert!(started.elapsed() >= BLOCK, "the head waits for the block");
 
         // The first chunk now waits for credit at the send. The reader
-        // fills what the queue holds.
+        // fills the queue and then holds one chunk of its own.
+        let read = &service.read_hooks.chunks_read;
         let deadline = Instant::now() + BOUND;
-        while sends.load(Ordering::SeqCst) < 2 {
-            assert!(
-                Instant::now() < deadline,
-                "the first chunk must reach the send"
-            );
+        while sends.load(Ordering::SeqCst) < 2 || read.load(Ordering::Relaxed) < 3 {
+            assert!(Instant::now() < deadline, "the pipeline must fill");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // The pipeline keeps that depth while the credit is out.
         tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            read.load(Ordering::Relaxed),
+            3,
+            "the reader stops after three chunks: one at the send, one in \
+             the queue, and one at the reader"
+        );
+        assert_eq!(
+            (sends.load(Ordering::SeqCst), ended.load(Ordering::SeqCst)),
+            (2, 1),
+            "one chunk is in flight: the head went out, and only the first \
+             chunk waits at the send"
+        );
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
@@ -2044,8 +2063,8 @@ mod tests {
                 other => panic!("a chunk or the end: {other:?}"),
             }
         }
-        assert!(
-            (1..=3).contains(&chunks),
+        assert_eq!(
+            chunks, 3,
             "the provider holds one chunk at the reader, one in the queue, \
              and one at the send: {chunks} of {CHUNKS} chunks were read ahead"
         );

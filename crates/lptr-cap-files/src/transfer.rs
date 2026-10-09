@@ -32,8 +32,8 @@ use crate::{FilesStream, StreamGone};
 
 /// The number of read items that wait for the stream at one time.
 ///
-/// One chunk in the queue and one on the way bound the memory of a
-/// read.
+/// A read thus holds at most three chunks: one at the reader, one in
+/// the queue, and one in flight at the send.
 const CHUNK_QUEUE: usize = 1;
 
 /// How long a held reader sleeps before it looks at the hold again.
@@ -64,6 +64,8 @@ pub(crate) struct ReadHooks {
     /// How long the open of a read waits, in milliseconds, as on a slow
     /// disk. Zero does not wait.
     pub(crate) open_delay_ms: AtomicU64,
+    /// The number of chunks that the reads took from their files.
+    pub(crate) chunks_read: AtomicU64,
 }
 
 impl Default for ReadHooks {
@@ -76,6 +78,7 @@ impl Default for ReadHooks {
             max_in_flight: AtomicU64::new(0),
             unsafe_tree_names: AtomicBool::new(false),
             open_delay_ms: AtomicU64::new(0),
+            chunks_read: AtomicU64::new(0),
         }
     }
 }
@@ -292,6 +295,7 @@ fn read_file(
             break;
         }
         chunk.truncate(read);
+        hooks.chunks_read.fetch_add(1, Ordering::Relaxed);
         hasher.update(&chunk);
         total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
         index += 1;
