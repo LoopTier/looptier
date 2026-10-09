@@ -1028,7 +1028,7 @@ async fn rm_skips_a_folder_deeper_than_the_bound() {
 ///
 /// Falsification: let the Target send the whole path. The report then
 /// does not encode, the skipped line never prints, and the test goes
-/// RED. Let the Target remove the skipped folder: the walk down the
+/// RED. Let the Target remove the skipped folder. The walk down the
 /// chain then misses its last level, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rm_skips_a_folder_with_a_long_path() {
@@ -1077,8 +1077,8 @@ async fn rm_skips_a_folder_with_a_long_path() {
 /// gives its plan. `more` counts the long path, and every other path of
 /// the tree is listed once. Nothing changes.
 ///
-/// The walk of a removal opens each folder below its parent, so the
-/// long path exists for it on every host.
+/// The walk of a removal opens each folder below its parent. The long
+/// path thus exists for it on every host.
 ///
 /// Falsification: let the plan list the long path. The plan then does
 /// not encode, the dry run ends with the lost connection, and the test

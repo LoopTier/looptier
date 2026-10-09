@@ -39,8 +39,8 @@ impl Folder {
         let name = c_name(name);
         let flags: libc::c_int =
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: the descriptor is open for the life of `self`, and the
-        // name is a NUL-terminated text that lives for the whole call.
+        // SAFETY: the descriptor is open for the life of `self`. The name
+        // is a NUL-terminated text that lives for the whole call.
         let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -53,8 +53,8 @@ impl Folder {
     pub fn make(&self, name: &str) -> Self {
         let text = c_name(name);
         let mode: libc::mode_t = 0o755;
-        // SAFETY: the descriptor is open for the life of `self`, and the
-        // name is a NUL-terminated text that lives for the whole call.
+        // SAFETY: the descriptor is open for the life of `self`. The name
+        // is a NUL-terminated text that lives for the whole call.
         let answer = unsafe { libc::mkdirat(self.0.as_raw_fd(), text.as_ptr(), mode) };
         assert_eq!(answer, 0, "mkdir {name}: {}", io::Error::last_os_error());
         self.child(name).expect("the new folder must open")
@@ -77,8 +77,8 @@ impl Folder {
     fn open_file(&self, name: &str, flags: libc::c_int, mode: libc::c_uint) -> io::Result<File> {
         let name = c_name(name);
         let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: the descriptor is open for the life of `self`, and the
-        // name is a NUL-terminated text that lives for the whole call.
+        // SAFETY: the descriptor is open for the life of `self`. The name
+        // is a NUL-terminated text that lives for the whole call.
         // The mode passes as `c_uint`, the promoted type of a variadic
         // argument.
         let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags, mode) };

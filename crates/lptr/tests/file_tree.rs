@@ -518,14 +518,14 @@ async fn special_files_skipped() {
 }
 
 /// A tree entry whose path below the root passes 4096 bytes gives one
-/// skipped line with the start of its path and `name_invalid`. The walk
-/// goes on: the sibling after it arrives, and the end of the tree comes
-/// with its counts. The get exits 1.
+/// skipped line. The line holds the start of the path and
+/// `name_invalid`. The walk goes on: the sibling after it arrives, and
+/// the end of the tree comes with its counts. The get exits 1.
 ///
 /// The tree is made through descriptors. On Linux the last folder of the
-/// chain opens by its path, so the skipped entry is the long file. On a
-/// host with a shorter `PATH_MAX` an earlier folder of the chain is the
-/// skipped entry, and the same lines hold.
+/// chain opens by its path, so the skipped entry is the long file. A host
+/// with a shorter `PATH_MAX` skips an earlier folder of the chain. The
+/// same lines hold there.
 ///
 /// Falsification: let the walk queue the long path whole. The skipped
 /// report then does not encode, the get ends with the lost connection,

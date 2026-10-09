@@ -952,8 +952,8 @@ pub(crate) fn walk_tree(
         };
         let path = folder.join(&name);
         let mut child = join_rel(rel, name.as_bytes());
-        // An entry and the end of a file carry `rel` whole, so a `rel`
-        // over the bound cannot travel in them. The start of the path
+        // An entry and the end of a file carry `rel` whole. A `rel` over
+        // the bound thus cannot travel in them. The start of the path
         // travels in one skipped report, and the walk goes on. Each
         // message of the walk thus encodes.
         if child.len() > MAX_PATH_BYTES {
