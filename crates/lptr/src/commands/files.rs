@@ -821,6 +821,9 @@ struct Progress<'a, W: Write> {
     total: u64,
     /// The bytes so far.
     done: u64,
+    /// The path of the file in a tree transfer, relative to the root
+    /// of the tree. A single-file transfer has none.
+    rel: Option<Vec<u8>>,
 }
 
 impl<'a> Progress<'a, std::io::Stderr> {
@@ -846,6 +849,7 @@ impl<'a, W: Write> Progress<'a, W> {
             drawn: None,
             total: 0,
             done: 0,
+            rel: None,
         }
     }
 
@@ -870,16 +874,20 @@ impl<'a, W: Write> Progress<'a, W> {
     }
 
     /// The JSON progress event: the bytes, the total, the rate, and the
-    /// seconds since the start.
+    /// seconds since the start. In a tree transfer the event names its
+    /// file in `rel`, in the form of the entry line.
     fn event(&self, now: Instant) -> serde_json::Value {
         let (secs, rate) = self.rate(now);
-        serde_json::json!({
-            "type": "progress",
-            "bytes": self.done,
-            "total": self.total,
-            "rate": rate,
-            "secs": secs,
-        })
+        let mut object = serde_json::Map::new();
+        object.insert("type".into(), "progress".into());
+        if let Some(rel) = self.rel.as_deref() {
+            put_bytes(&mut object, "rel", rel);
+        }
+        object.insert("bytes".into(), self.done.into());
+        object.insert("total".into(), self.total.into());
+        object.insert("rate".into(), rate.into());
+        object.insert("secs".into(), secs.into());
+        serde_json::Value::Object(object)
     }
 
     /// The text of the line.
@@ -978,8 +986,8 @@ struct TreeProgress<'a> {
     cat: &'a Catalog,
     /// Whether each draw prints a JSON progress event.
     json: bool,
-    /// The path of the current file and its progress.
-    current: Option<(Vec<u8>, Progress<'a, std::io::Stderr>)>,
+    /// The progress of the current file. It names the file.
+    current: Option<Progress<'a, std::io::Stderr>>,
 }
 
 impl<'a> TreeProgress<'a> {
@@ -998,15 +1006,16 @@ impl<'a> TreeProgress<'a> {
             PutStep::File { rel, size } => {
                 let mut line = Progress::new(self.cat, self.json);
                 line.total = size;
-                self.current = Some((rel, line));
+                line.rel = Some(rel);
+                self.current = Some(line);
             }
             PutStep::Bytes(len) => {
-                if let Some((_, line)) = self.current.as_mut() {
+                if let Some(line) = self.current.as_mut() {
                     line.add(len);
                 }
             }
             PutStep::End => {
-                if let Some((_, mut line)) = self.current.take() {
+                if let Some(mut line) = self.current.take() {
                     line.finish();
                 }
             }
@@ -1022,8 +1031,8 @@ impl<'a> TreeProgress<'a> {
         let refused = self
             .current
             .as_ref()
-            .is_some_and(|(current, _)| current == rel);
-        if let Some((_, line)) = self.current.as_mut() {
+            .is_some_and(|line| line.rel.as_deref() == Some(rel));
+        if let Some(line) = self.current.as_mut() {
             line.clear();
         }
         if refused {
@@ -1898,6 +1907,7 @@ async fn run_get_tree(
                 if tree.in_file() {
                     let mut line = Progress::new(cat, args.json);
                     line.total = size;
+                    line.rel = Some(rel);
                     progress = Some(line);
                 }
                 if let Some(result) = result
@@ -2120,9 +2130,20 @@ async fn run_put_tree(
     let (skips_tx, mut skips_rx) = tokio::sync::mpsc::channel(16);
     let mut walker =
         tokio::task::spawn_blocking(move || walk_put_inputs(&local, &inputs_tx, &skips_tx));
+    // A test build can hold the steps until the first answer. The queue
+    // then has room for the whole tree, so the sender never waits.
+    #[cfg(feature = "test-util")]
+    let mut hold_steps = std::env::var_os(client::PUT_TREE_HOLD_STEPS_VAR).is_some();
+    #[cfg(not(feature = "test-util"))]
+    let mut hold_steps = false;
+    let step_queue = if hold_steps {
+        STEP_QUEUE * 256
+    } else {
+        STEP_QUEUE
+    };
     // The sender passes its steps to this task, which draws the
     // progress of each file.
-    let (steps_tx, mut steps_rx) = tokio::sync::mpsc::channel(STEP_QUEUE);
+    let (steps_tx, mut steps_rx) = tokio::sync::mpsc::channel(step_queue);
     let sender = tokio::spawn(async move {
         while let Some(input) = inputs_rx.recv().await {
             if let Some(step) = PutStep::before(&input) {
@@ -2151,7 +2172,7 @@ async fn run_put_tree(
     let ended = loop {
         let message = tokio::select! {
             Ok(()) = &mut stop => break None,
-            step = steps_rx.recv(), if steps_open => {
+            step = steps_rx.recv(), if steps_open && !hold_steps => {
                 match step {
                     Some(step) => progress.step(step),
                     None => steps_open = false,
@@ -2199,6 +2220,7 @@ async fn run_put_tree(
                     reason,
                 } = update
                 {
+                    hold_steps = false;
                     // The steps of the entry are in the queue now, so
                     // its progress comes before its answer.
                     while let Ok(step) = steps_rx.try_recv() {

@@ -65,6 +65,7 @@ pub(crate) struct ReadHooks {
     /// disk. Zero does not wait.
     pub(crate) open_delay_ms: AtomicU64,
     /// The number of chunks that the reads took from their files.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) chunks_read: AtomicU64,
 }
 
@@ -78,6 +79,7 @@ impl Default for ReadHooks {
             max_in_flight: AtomicU64::new(0),
             unsafe_tree_names: AtomicBool::new(false),
             open_delay_ms: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
             chunks_read: AtomicU64::new(0),
         }
     }
@@ -295,6 +297,7 @@ fn read_file(
             break;
         }
         chunk.truncate(read);
+        #[cfg(any(test, feature = "test-hooks"))]
         hooks.chunks_read.fetch_add(1, Ordering::Relaxed);
         hasher.update(&chunk);
         total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
@@ -473,18 +476,25 @@ fn write_chunks(
             .map_err(|error| FileError::from_io(&error, final_path))?;
         hasher.update(&chunk);
         size = next;
-        if size >= hooks.hold_at.load(Ordering::Relaxed) && !hooks.held.swap(true, Ordering::AcqRel)
-        {
-            while !hooks.released.load(Ordering::Acquire) && !chunks.is_closed() {
-                std::thread::sleep(HOLD_POLL);
-            }
-        }
+        hold_write(hooks, size, chunks);
     }
     Ok(Written {
         file,
         size,
         sha256: hasher.finalize().to_vec(),
     })
+}
+
+/// Hold the writer at the offset of the test hook, once.
+///
+/// The hold ends at the release of the hook. It also ends when the
+/// queue of the writer closes: the stream is gone.
+fn hold_write<T>(hooks: &WriteHooks, size: u64, queue: &tokio::sync::mpsc::Receiver<T>) {
+    if size >= hooks.hold_at.load(Ordering::Relaxed) && !hooks.held.swap(true, Ordering::AcqRel) {
+        while !hooks.released.load(Ordering::Acquire) && !queue.is_closed() {
+            std::thread::sleep(HOLD_POLL);
+        }
+    }
 }
 
 /// Give the written file its mode, its time, and its final name.
@@ -1108,6 +1118,8 @@ fn receive_tree(
     let mut counts = TreeCounts::default();
     let mut writer = crate::tree::TreeWriter::new(root.to_path_buf(), overwrite);
     writer.corrupt_chunk(hooks.corrupt_chunk.load(Ordering::Relaxed));
+    // The bytes of every file of the tree, for the hold of the hook.
+    let mut received = 0u64;
     while let Some(message) = messages.blocking_recv() {
         let result = match message {
             FilesMsg::TreeEntry {
@@ -1125,7 +1137,9 @@ fn receive_tree(
                 target.as_ref().map(WireBytes::as_bytes),
             )?,
             FilesMsg::Chunk { data } => {
+                received = received.saturating_add(data.len() as u64);
                 writer.chunk(data)?;
+                hold_write(hooks, received, messages);
                 None
             }
             FilesMsg::FileEnd { rel, sha256 } => writer.file_end(&rel.0, &sha256)?,

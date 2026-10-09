@@ -667,6 +667,13 @@ pub struct Daemon {
     /// end of the write without a long wait.
     #[cfg(any(test, feature = "test-util"))]
     files_write_end_bound: Mutex<Option<Duration>>,
+    /// The wait of a `file put` relay after each input of its client.
+    /// Test use only.
+    ///
+    /// A case widens the window between the read of an input and its
+    /// send. The error of the Target then surely comes in that window.
+    #[cfg(any(test, feature = "test-util"))]
+    files_input_delay: Mutex<Option<Duration>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1958,6 +1965,8 @@ impl Daemon {
             session_write_stall: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             files_write_end_bound: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            files_input_delay: Mutex::new(None),
         })
     }
 
@@ -2115,6 +2124,31 @@ impl Daemon {
             return bound;
         }
         ipc_server::FILES_WRITE_END_BOUND
+    }
+
+    /// Set the wait of every later `file put` relay after each input of
+    /// its client. Test use only.
+    ///
+    /// A case then reads an error of the Target that comes while the
+    /// relay still holds an input to send.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_files_input_delay_for_test(&self, delay: Duration) {
+        if let Ok(mut held) = self.files_input_delay.lock() {
+            *held = Some(delay);
+        }
+    }
+
+    /// The wait of a `file put` relay after each input of its client.
+    ///
+    /// Production never waits.
+    pub(crate) fn files_input_delay(&self) -> Duration {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(delay) = self.files_input_delay.lock()
+            && let Some(delay) = *delay
+        {
+            return delay;
+        }
+        Duration::ZERO
     }
 
     /// The write bound of a new Session of this Service.
