@@ -742,7 +742,7 @@ fn rate(bytes: u64, took: Duration) -> f64 {
 ///
 /// The log can hold the lines of other processes, so the check takes the
 /// last `rate` note of this process. A rate can lose its last bit in the
-/// JSON text, so the check compares each rate with a small tolerance.
+/// JSON text. The check thus compares each rate with a small tolerance.
 #[cfg(feature = "net-tailscale")]
 fn assert_rate_note(path: &Path, note: &serde_json::Value) {
     let text = std::fs::read_to_string(path)
