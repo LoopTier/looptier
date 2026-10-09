@@ -470,7 +470,12 @@ async fn get_cancel_cleans_up() {
         })
     };
     wait_until(STATE_BOUND, "the transfer reaches 30 %", reached).await;
-    assert!(transfer.files().read_held(), "the Target holds at 30 %");
+    // The hold is two chunks past the offset of the check: the reader
+    // sets it a moment after the local file reaches 30 %.
+    wait_until(STATE_BOUND, "the Target holds", || {
+        transfer.files().read_held()
+    })
+    .await;
 
     let pid = guard.pid().expect("the command runs").to_string();
     let status = std::process::Command::new("kill")

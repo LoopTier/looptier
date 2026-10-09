@@ -65,6 +65,7 @@ pub(crate) struct ReadHooks {
     /// disk. Zero does not wait.
     pub(crate) open_delay_ms: AtomicU64,
     /// The number of chunks that the reads took from their files.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) chunks_read: AtomicU64,
 }
 
@@ -78,6 +79,7 @@ impl Default for ReadHooks {
             max_in_flight: AtomicU64::new(0),
             unsafe_tree_names: AtomicBool::new(false),
             open_delay_ms: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
             chunks_read: AtomicU64::new(0),
         }
     }
@@ -295,6 +297,7 @@ fn read_file(
             break;
         }
         chunk.truncate(read);
+        #[cfg(any(test, feature = "test-hooks"))]
         hooks.chunks_read.fetch_add(1, Ordering::Relaxed);
         hasher.update(&chunk);
         total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
