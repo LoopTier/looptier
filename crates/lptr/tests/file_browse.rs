@@ -595,6 +595,10 @@ async fn protected_documents(browse: &Browse) {
     let documents = dirs::home_dir()
         .expect("the user has a home")
         .join("Documents");
+    // A temporary home of a test host has no Documents folder. The
+    // Service answers "does not exist" before the protection check, so
+    // the test makes the folder. A real account already has it.
+    std::fs::create_dir_all(&documents).expect("the Documents folder must exist");
     let output = browse
         .file(&["ls", &browse.remote(&text(&documents))])
         .await;
