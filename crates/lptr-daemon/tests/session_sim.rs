@@ -9084,7 +9084,7 @@ async fn the_removal_waits_for_a_hand_over_under_its_lock() {
 /// holds no lock of the trust store or the link manager. The write of a set takes
 /// two seconds. The revoke runs on a worker thread, as the IPC server
 /// runs it. During its wait a trust read and a lock of the link manager
-/// end at once, and the grant stays. The write lands before the removal.
+/// end at once (under 100 ms), and the grant stays. The write lands before the removal.
 /// The set then ends, and the grant goes.
 ///
 /// Falsification: in `revoke_grant_by_prefix`, take the link manager and
@@ -9132,7 +9132,7 @@ async fn a_revoke_waits_for_a_slow_write_with_no_trust_lock() {
     let granted = holds_grant(&services.winner, &loser);
     let read_took = read_started.elapsed();
     assert!(
-        read_took < Duration::from_millis(500),
+        read_took < Duration::from_millis(100),
         "a trust read ends during the wait: {read_took:?}"
     );
     assert!(granted, "the grant stays during the wait");
@@ -9258,6 +9258,150 @@ async fn a_revoke_acts_only_on_the_peer_that_its_prefix_still_names() {
         matches!(seen.last(), Some(ClipMsg::ClipEnd { .. })),
         "the get ends its item: {seen:?}"
     );
+}
+
+/// How the store changes while a revoke waits after its resolve step.
+#[derive(Debug, Clone, Copy)]
+enum PrefixChange {
+    /// A second grant whose Device ID shares the prefix comes.
+    SecondGrant,
+    /// The grant of the peer goes, and a grant of another peer with the
+    /// same prefix comes.
+    OtherPeer,
+}
+
+/// A busy write of a set during a revoke that removes nothing. Each try
+/// takes one second, and the platform answers busy twice. The revoke
+/// resolves its 20-character prefix during the first try. A hold stops
+/// it there, and the store changes by `change`. After the release the
+/// revoke marks the set and waits for the running try. The second
+/// resolve then finds no single grant of the peer, so the revoke answers
+/// `no_grant`. The write still makes its second and third try, and the
+/// third lands. The set reads `clip_done`, and every grant of the store
+/// stays as `change` left it.
+async fn a_busy_write_outlives_a_revoke_that_removes_nothing(change: PrefixChange) {
+    use lptr_cap_clipboard::clip_msg::ClipMsg;
+    const PLANTED: &[u8] = b"planted-after-a-revoke-that-removed-nothing";
+    const TRY: Duration = Duration::from_secs(1);
+    let services = DrainServices::start();
+    let fake = fake_clipboard_of(&services.winner);
+    fake.put(text_snapshot(b"kept"));
+    let link = DrainServices::link(&services.loser, &services.winner).await;
+    let loser = services.loser.identity().device_id().clone();
+    let full = loser.full();
+    let prefix = full[..20].to_string();
+    let other_char = if full.as_bytes()[20] == b'a' {
+        "b"
+    } else {
+        "a"
+    };
+    let other = DeviceId::parse(&format!("{}{other_char}{}", &full[..20], &full[21..]))
+        .expect("a Device ID that shares the prefix");
+    let key = services
+        .winner
+        .trust_store()
+        .lock()
+        .unwrap()
+        .get(&loser)
+        .expect("the record of the peer")
+        .public_key_spki
+        .clone();
+    let mut set = open_clipboard(&link.dialer).await;
+    fake.delay_writes(TRY);
+    fake.busy_times(2);
+    let writes = fake.write_calls();
+    for msg in &set_upload(PLANTED) {
+        send_clip(&set, msg).await;
+    }
+    let deadline = std::time::Instant::now() + DRAIN_STEP;
+    while fake.write_calls() == writes && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fake.write_calls(), writes + 1, "the first try runs");
+    let resolved = services
+        .winner
+        .hold_next_resolved_revoke_for_test()
+        .unwrap();
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: prefix,
+        network: None,
+    })
+    .unwrap();
+    let daemon = Arc::clone(&services.winner);
+    let revoke = tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
+    });
+    wait_reached(|| resolved.is_reached(), "the revoke resolved the peer");
+    {
+        let mut trust = services.winner.trust_store().lock().unwrap();
+        if matches!(change, PrefixChange::OtherPeer) {
+            assert!(
+                trust.remove_grant(&loser).expect("the removal"),
+                "the grant of the peer goes"
+            );
+        }
+        trust
+            .add_grant(&other, &key, "other", 0)
+            .expect("the second grant");
+    }
+    resolved.release();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        fake.write_calls(),
+        writes + 1,
+        "the revoke comes during the first try"
+    );
+    assert!(!revoke.is_finished(), "the revoke waits for the first try");
+    let (answer, _) = watch_messages(&mut set, Duration::from_secs(10)).await;
+    let reply = tokio::time::timeout(DRAIN_STEP, revoke)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            &reply,
+            lptr_ipc::ServerMsg::Final { ok: false, error: Some(error), .. }
+                if error.code == "no_grant"
+        ),
+        "the revoke removes nothing: {reply:?}"
+    );
+    assert!(
+        matches!(answer.first(), Some(ClipMsg::ClipDone { .. })),
+        "the set ends with `clip_done`: {answer:?}"
+    );
+    assert_eq!(fake.write_calls(), writes + 3, "three tries");
+    assert_eq!(fake.writes(), 1, "the third try lands");
+    assert_eq!(fake.item().text.as_deref(), Some(PLANTED));
+    assert!(
+        holds_grant(&services.winner, &other),
+        "the other grant stays"
+    );
+    assert_eq!(
+        holds_grant(&services.winner, &loser),
+        matches!(change, PrefixChange::SecondGrant),
+        "the grant of the peer stays as the change left it"
+    );
+}
+
+/// A busy write outlives a revoke whose prefix names two grants after
+/// its wait.
+///
+/// Falsification: in `run_actor` (`lptr-cap-clipboard/src/lib.rs`), run
+/// all tries of the write in one hand-over, and stop them at the mark of
+/// a revoke, as the earlier code did. The set then reads `clipboard_busy`
+/// after one try, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_write_outlives_a_revoke_whose_prefix_turns_ambiguous() {
+    a_busy_write_outlives_a_revoke_that_removes_nothing(PrefixChange::SecondGrant).await;
+}
+
+/// A busy write outlives a revoke whose prefix names another peer after
+/// its wait.
+///
+/// Falsification: as for the case of the ambiguous prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_write_outlives_a_revoke_whose_prefix_names_another_peer() {
+    a_busy_write_outlives_a_revoke_that_removes_nothing(PrefixChange::OtherPeer).await;
 }
 
 /// A set whose write waits in the queue of the actor behind a slow read
