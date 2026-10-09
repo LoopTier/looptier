@@ -1872,8 +1872,10 @@ mod tests {
         assert_eq!(path, None, "an empty path is left out");
     }
 
-    /// A stream with the credit rule of a Session: each send takes one
-    /// unit of credit, and waits while the stream holds none.
+    /// A stream with the credit rule of a Session.
+    ///
+    /// Each send takes one unit of credit. A send waits while the
+    /// stream holds no credit.
     struct CreditStream {
         /// The request, until the stream task takes it.
         request: Option<Vec<u8>>,
@@ -1917,12 +1919,12 @@ mod tests {
     /// key every 50 ms during the block. Each echo comes within 500 ms,
     /// and the head of the read comes only after the block.
     ///
-    /// The stream then holds no credit. The provider reads ahead until
-    /// it holds one chunk at the reader, one in the queue, and one at
-    /// the send. The test then cuts the file to zero bytes and gives
-    /// credit. At most three of the 16 chunks arrive, so the memory of
-    /// the stream stays within a bound that the file size does not
-    /// move.
+    /// The stream then holds no credit. The provider reads ahead and
+    /// stops with one chunk at the reader. It also holds one chunk in
+    /// the queue and one at the send. The test then cuts the file to
+    /// zero bytes and gives credit. At most three of the 16 chunks
+    /// arrive. The size of the file thus does not move the memory of
+    /// the stream.
     ///
     /// Falsification: run `read_file` in a task of the runtime and not
     /// on the blocking pool. The block then stops the echo for 2 s, and

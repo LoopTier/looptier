@@ -1289,8 +1289,10 @@ const FILE_KEYS: &[&str] = &[
     "msg-file-rm-stopped-no-count",
 ];
 
-/// The keys of one block of a catalog: the keys after its header line,
-/// up to the next header line or the end.
+/// The keys of one block of a catalog.
+///
+/// The block starts after its header line. It ends at the next header
+/// line or at the end of the catalog.
 fn block_keys(content: &str, header: &str) -> std::collections::BTreeSet<String> {
     let (_, block) = content
         .split_once(&format!("{header}\n"))
@@ -1310,7 +1312,7 @@ fn block_keys(content: &str, header: &str) -> std::collections::BTreeSet<String>
 /// other key. Each of the 15 other launch locales holds each of them.
 /// `file ls` of a fixture home under `fi_FI.UTF-8` prints the English
 /// header and kind words. Under `de_DE.UTF-8` the same listing prints
-/// the German header, so the English text is the fallback and not a
+/// the German header. The English text is thus the fallback, not a
 /// fixed text.
 ///
 /// Falsification: remove `msg-file-progress` from the German catalog.
