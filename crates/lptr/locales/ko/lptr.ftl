@@ -318,7 +318,6 @@ label-attached = 연결 수
 label-creator = 생성자
 label-client = 클라이언트
 kind-interactive = 대화형
-kind-control = control
 
 # -- The process table --
 header-id = ID
@@ -409,3 +408,24 @@ usage-file-mv-empty-path = file mv에는 양쪽에 경로가 필요합니다. �
 usage-file-recursive-stdin = - (stdin)는 --recursive와 함께 사용할 수 없습니다. 로컬 폴더를 지정하세요.
 usage-file-recursive-stdout = - (stdout)는 --recursive와 함께 사용할 수 없습니다. 로컬 폴더를 지정하세요.
 usage-file-rm-empty-path = file rm에는 경로가 필요합니다. 빈 경로는 파일을 가리키지 않습니다. 홈 폴더를 가리키려면 ~를 쓰세요.
+
+# Clipboard
+error-clipboard-busy = 포인트의 클립보드가 사용 중입니다. 명령을 다시 실행하세요
+error-clipboard-empty = 포인트의 클립보드가 비어 있습니다
+error-clipboard-empty-text = 텍스트가 비어 있습니다. 클립보드를 비우는 것은 명령이 아닙니다
+error-clipboard-hash-mismatch = 클립보드 항목이 전송 중에 바뀌어 해시가 일치하지 않습니다. 명령을 다시 실행하세요
+error-clipboard-image-only = 포인트의 클립보드에 이미지가 있고 텍스트는 없습니다. 이미지를 저장하려면 --image <path>를 사용하세요
+error-clipboard-image-stdout-json = --json과 --image -는 둘 다 표준 출력에 씁니다. --image에는 파일 경로를 지정하세요
+error-clipboard-no-data-control = 포인트의 디스플레이 세션이 서비스에 클립보드 접근을 허용하지 않습니다. GNOME 세션은 data-control 프로토콜을 제공하지 않습니다
+error-clipboard-no-display = 포인트에 디스플레이 세션이 없어 클립보드도 없습니다. 포인트의 데스크톱 세션에 로그인하세요
+error-clipboard-no-text = 텍스트, --stdin 또는 --file <path>를 지정하세요
+error-clipboard-not-png = 이미지가 PNG 파일이 아닙니다. 클립보드는 PNG 이미지만 받습니다
+error-clipboard-not-text = 텍스트가 올바른 UTF-8이 아닙니다. 클립보드는 UTF-8 텍스트만 받습니다
+error-clipboard-pasteboard-denied = macOS가 붙여넣기 보드 읽기를 거부했습니다. "다른 App에서 붙여넣기" 설정에서 서비스를 허용하세요
+error-clipboard-text-and-input = --stdin 또는 --file을 사용할 때는 포인트만 지정하세요
+error-clipboard-watch-image-folder = --watch를 사용할 때 --image에는 폴더를 지정합니다. -는 사용할 수 없습니다
+msg-clipboard-progress = { $bytes } 바이트, { $rate } 바이트/초, { $secs } 초
+msg-clipboard-watch-busy = 변경 1건을 건너뛰었습니다: 포인트의 클립보드가 계속 사용 중이었습니다
+msg-clipboard-watch-item = seq { $seq }, 보낸 곳 { $origin }: { $type }, { $size } 바이트
+msg-clipboard-watch-mixed = seq { $seq }, 보낸 곳 { $origin }: 텍스트 { $text } 바이트와 이미지 { $image } 바이트
+msg-clipboard-watch-skipped = seq { $seq }, 보낸 곳 { $origin }: 숨김 또는 일시적 항목을 건너뛰었습니다. --include-concealed로 표시합니다

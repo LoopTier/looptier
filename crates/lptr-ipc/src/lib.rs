@@ -434,6 +434,65 @@ pub const KEY_NO_PATH_ON_NETWORK: &str = "error-no-path-on-network";
 pub const ERR_SESSION_ON_OTHER_NETWORK: &str = "session_on_other_network";
 /// The message key of [`ERR_SESSION_ON_OTHER_NETWORK`].
 pub const KEY_SESSION_ON_OTHER_NETWORK: &str = "error-session-on-other-network";
+/// Error code: the clipboard of the Point holds no item.
+pub const ERR_CLIPBOARD_EMPTY: &str = "empty";
+/// Error code: the item holds an image and no text, and the client
+/// asked for text.
+pub const ERR_IMAGE_ONLY: &str = "image_only";
+/// Error code: the text is not valid UTF-8.
+pub const ERR_NOT_TEXT: &str = "not_text";
+/// Error code: the image is not a PNG.
+pub const ERR_NOT_PNG: &str = "not_png";
+/// Error code: the hash of the received bytes differs from the sent hash.
+///
+/// The clipboard and the files capability share this code. Each maps
+/// it to its own catalog key.
+pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
+/// Error code: the Point has no display session.
+pub const ERR_NO_DISPLAY: &str = "no_display";
+/// Error code: the display of the Point offers no data-control protocol,
+/// and the X11 fallback failed too.
+pub const ERR_NO_DATA_CONTROL: &str = "no_data_control";
+/// Error code: the system refused the pasteboard read.
+pub const ERR_PASTEBOARD_DENIED: &str = "pasteboard_denied";
+/// Error code: the platform refused the clipboard for each of its tries.
+pub const ERR_CLIPBOARD_BUSY: &str = "clipboard_busy";
+
+/// Every error code of the clipboard capability.
+///
+/// Each code crosses the wire and the IPC surface unchanged. The client
+/// prints the catalog line of the code and exits with
+/// [`EXIT_CODE_ERROR`].
+pub const CLIPBOARD_ERROR_CODES: &[&str] = &[
+    ERR_CLIPBOARD_EMPTY,
+    ERR_IMAGE_ONLY,
+    ERR_NOT_TEXT,
+    ERR_NOT_PNG,
+    ERR_HASH_MISMATCH,
+    ERR_NO_DISPLAY,
+    ERR_NO_DATA_CONTROL,
+    ERR_PASTEBOARD_DENIED,
+    ERR_CLIPBOARD_BUSY,
+];
+
+/// The message key of one clipboard error code.
+///
+/// A code outside [`CLIPBOARD_ERROR_CODES`] gives nothing.
+pub fn clipboard_error_key(code: &str) -> Option<&'static str> {
+    let key = match code {
+        ERR_CLIPBOARD_EMPTY => "error-clipboard-empty",
+        ERR_IMAGE_ONLY => "error-clipboard-image-only",
+        ERR_NOT_TEXT => "error-clipboard-not-text",
+        ERR_NOT_PNG => "error-clipboard-not-png",
+        ERR_HASH_MISMATCH => "error-clipboard-hash-mismatch",
+        ERR_NO_DISPLAY => "error-clipboard-no-display",
+        ERR_NO_DATA_CONTROL => "error-clipboard-no-data-control",
+        ERR_PASTEBOARD_DENIED => "error-clipboard-pasteboard-denied",
+        ERR_CLIPBOARD_BUSY => "error-clipboard-busy",
+        _ => return None,
+    };
+    Some(key)
+}
 
 /// Error code of the files capability: the path does not exist.
 pub const ERR_NOT_FOUND: &str = "not_found";
@@ -458,9 +517,6 @@ pub const ERR_NO_SPACE: &str = "no_space";
 /// Error code of the files capability: the name is not valid on the
 /// Target.
 pub const ERR_NAME_INVALID: &str = "name_invalid";
-/// Error code of the files capability: the SHA-256 of the two ends
-/// differs.
-pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
 /// Error code of the files capability: another error of the system.
 ///
 /// The `errno` argument holds the error number.
@@ -591,6 +647,26 @@ pub const CMD_PROCESS_LIST: &str = "process_list";
 pub const CMD_PROCESS_SHOW: &str = "process_show";
 /// Command name: stop one process that the Service runs.
 pub const CMD_PROCESS_STOP: &str = "process_stop";
+/// Command name: read the clipboard item of a Point.
+///
+/// The reply is a stream: one `item` update, `chunk` updates, one `end`
+/// update, and one empty final.
+pub const CMD_CLIPBOARD_GET: &str = "clipboard_get";
+/// Command name: write a clipboard item on a Point.
+///
+/// The client sends `chunk` inputs and one `end` input after the
+/// request. The final carries the change sequence of the Target.
+pub const CMD_CLIPBOARD_SET: &str = "clipboard_set";
+/// Command name: watch the clipboard of a Point.
+///
+/// The reply is a stream. `ready` comes first, then one `item` update
+/// for each item. Each type of the item then gets its `chunk` updates
+/// and one `end` update. An item that the Target does not show sends its `item` update
+/// alone: a concealed or transient item without `include_concealed`. A
+/// change that the Target passed over sends one `skip` update. The watch
+/// runs until the client closes the connection. A final comes only when
+/// the Target or the Session ends the watch, and it carries the error.
+pub const CMD_CLIPBOARD_WATCH: &str = "clipboard_watch";
 /// Command name: list one folder of a Point.
 ///
 /// The reply streams one update per part of the listing, then a final.
@@ -674,6 +750,9 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
     CMD_PROCESS_STOP,
+    CMD_CLIPBOARD_GET,
+    CMD_CLIPBOARD_SET,
+    CMD_CLIPBOARD_WATCH,
     CMD_FILE_LS,
     CMD_FILE_STAT,
     CMD_FILE_CAT,
@@ -2313,6 +2392,173 @@ pub struct StopInput {
 }
 
 // ---------------------------------------------------------------------------
+// Clipboard types
+// ---------------------------------------------------------------------------
+
+/// The largest data of one clipboard chunk, in bytes.
+///
+/// The bound is the chunk bound of the `clipboard` stream. One update
+/// and one input carry at most this many bytes.
+pub const CLIPBOARD_CHUNK_LIMIT: usize = 65_000;
+
+/// Parameters for the `clipboard_get` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardGetParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The type that the client wants: `text`, `image`, or `any`.
+    pub want: String,
+}
+
+/// Parameters for the `clipboard_set` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardSetParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The type of the item, `text` or `image`, under the key
+    /// `item_type`.
+    #[serde(rename = "item_type")]
+    pub kind: String,
+    /// The size of the item, in bytes.
+    pub size: u64,
+}
+
+/// Parameters for the `clipboard_watch` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardWatchParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Send the data of a concealed or transient item too.
+    #[serde(default)]
+    pub include_concealed: bool,
+}
+
+/// Who wrote a clipboard item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardOrigin {
+    /// `target` or `controller`.
+    pub kind: String,
+    /// The Device ID of the Controller. Absent for the Target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The short Device ID of the Controller. Absent for the Target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_id: Option<String>,
+}
+
+/// One type of a clipboard item with its size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardType {
+    /// `text` or `image`, under the key `item_type`.
+    #[serde(rename = "item_type")]
+    pub kind: String,
+    /// The size of the data of this type, in bytes.
+    pub size: u64,
+}
+
+/// An update of the `clipboard_get`, `clipboard_set`, and
+/// `clipboard_watch` reply streams.
+///
+/// The Service sends `ready` when the Target admitted the clipboard
+/// stream. A get then gets one `item` update, one `chunk` update per
+/// chunk of the Target, and one `end` update. A watch item gets one run
+/// of `chunk` updates and one `end` for each of its types, the text
+/// first. A watch also gets `skip` for a change that the Target passed
+/// over. No update carries localized text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClipboardUpdate {
+    /// The Target admitted the clipboard stream.
+    ///
+    /// The update ends the wait for the first reply. Later messages have
+    /// no first-reply deadline.
+    #[serde(rename = "ready")]
+    Ready,
+    /// The header of the item.
+    #[serde(rename = "item")]
+    Item {
+        /// The change sequence of the Target Service.
+        seq: u64,
+        /// Who wrote the item.
+        origin: ClipboardOrigin,
+        /// The types of the item with their sizes.
+        types: Vec<ClipboardType>,
+        /// A password manager marked the item as concealed.
+        concealed: bool,
+        /// A program marked the item as transient.
+        transient: bool,
+    },
+    /// One part of the data, at most [`CLIPBOARD_CHUNK_LIMIT`] bytes.
+    #[serde(rename = "chunk")]
+    Chunk {
+        /// The bytes, unchanged.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// The end of the data.
+    #[serde(rename = "end")]
+    End {
+        /// The type of the data: `text` or `image`. The tag of the update
+        /// holds the key `type`, so this field takes the key `item_type`.
+        #[serde(rename = "item_type")]
+        kind: String,
+        /// The size of the data, in bytes.
+        size: u64,
+        /// The SHA-256 hash of the data. The client checks it.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+    /// The Target passed over one change of a watch. The watch goes on.
+    #[serde(rename = "skip")]
+    Skip {
+        /// Why the Target passed over the change: `clipboard_busy`.
+        code: String,
+    },
+}
+
+/// An input of the `clipboard_set` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClipboardInput {
+    /// One part of the data, at most [`CLIPBOARD_CHUNK_LIMIT`] bytes.
+    #[serde(rename = "chunk")]
+    Chunk {
+        /// The bytes, unchanged.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// The end of the data with its SHA-256 hash.
+    #[serde(rename = "end")]
+    End {
+        /// The SHA-256 hash of the data.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+}
+
+/// The final reply of the `clipboard_set` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardSetResult {
+    /// The change sequence of the Target after the write.
+    pub seq: u64,
+}
+
+// ---------------------------------------------------------------------------
 // Process registry types
 // ---------------------------------------------------------------------------
 
@@ -2484,6 +2730,34 @@ mod vec_serde_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The skip update of a watch keeps its wire words: `skip` and
+    /// `code`. A hand-written body decodes to the update, and the update
+    /// encodes to the same bytes.
+    ///
+    /// Falsification: rename `skip` in `ClipboardUpdate`. The case goes
+    /// RED.
+    #[test]
+    fn the_skip_update_keeps_its_word() {
+        let map = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("type".to_string()),
+                ciborium::Value::Text("skip".to_string()),
+            ),
+            (
+                ciborium::Value::Text("code".to_string()),
+                ciborium::Value::Text("clipboard_busy".to_string()),
+            ),
+        ]);
+        let mut raw = Vec::new();
+        ciborium::into_writer(&map, &mut raw).expect("raw encode");
+        let update: ClipboardUpdate = decode_body(&raw).expect("the skip decodes");
+        assert!(
+            matches!(&update, ClipboardUpdate::Skip { code } if code == "clipboard_busy"),
+            "{update:?}"
+        );
+        assert_eq!(encode_body(&update).expect("the skip encodes"), raw);
+    }
 
     /// The request kinds and the error codes carry the link words.
     ///
@@ -3462,5 +3736,57 @@ mod tests {
         let back: ControlledPointInfo = decode_body(&body).expect("the old row must decode");
         assert_eq!(back.id, "", "an old row has no full ID");
         assert_eq!(back.short_id, "abcdefghijkl");
+    }
+
+    /// A type entry of a clipboard item names its type under
+    /// `item_type`, and the `ready` update carries its tag alone. The
+    /// parameters of `clipboard_set` use the same key.
+    ///
+    /// Falsification: rename the `ClipboardType` key to `type`, or the
+    /// key of `ClipboardSetParams`. A key assertion goes RED.
+    #[test]
+    fn clipboard_entries_use_the_item_type_key() {
+        let body = encode_body(&ClipboardUpdate::Item {
+            seq: 1,
+            origin: ClipboardOrigin {
+                kind: "target".to_string(),
+                id: None,
+                short_id: None,
+            },
+            types: vec![ClipboardType {
+                kind: "text".to_string(),
+                size: 3,
+            }],
+            concealed: false,
+            transient: false,
+        })
+        .expect("encode");
+        let value: ciborium::Value = ciborium::de::from_reader(&body[..]).expect("cbor");
+        let text = format!("{value:?}");
+        assert!(text.contains("\"item_type\""), "{text}");
+        let ready = encode_body(&ClipboardUpdate::Ready).expect("encode");
+        assert!(matches!(
+            decode_body::<ClipboardUpdate>(&ready),
+            Ok(ClipboardUpdate::Ready)
+        ));
+
+        let params = ClipboardSetParams {
+            point: "abcd".to_string(),
+            network: None,
+            kind: "text".to_string(),
+            size: 5,
+        };
+        let body = encode_body(&params).expect("encode");
+        let value: ciborium::Value = ciborium::de::from_reader(&body[..]).expect("cbor");
+        let keys: Vec<String> = value
+            .as_map()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, _)| key.as_text().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(keys, ["point", "item_type", "size"], "{value:?}");
+        assert_eq!(decode_body::<ClipboardSetParams>(&body).ok(), Some(params));
     }
 }

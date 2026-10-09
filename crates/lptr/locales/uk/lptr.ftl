@@ -319,7 +319,6 @@ label-attached = Приєднано
 label-creator = Творець
 label-client = Клієнт
 kind-interactive = інтерактивний
-kind-control = control
 
 # -- The process table --
 header-id = ID
@@ -410,3 +409,24 @@ usage-file-mv-empty-path = file mv потребує шлях з обох бок�
 usage-file-recursive-stdin = - (stdin) не працює з --recursive. Вкажіть локальну теку.
 usage-file-recursive-stdout = - (stdout) не працює з --recursive. Вкажіть локальну теку.
 usage-file-rm-empty-path = file rm потребує шлях. Порожній шлях не вказує на файл. Щоб указати домашню теку, напишіть ~.
+
+# Clipboard
+error-clipboard-busy = буфер обміну точки зайнятий; виконайте команду знову
+error-clipboard-empty = буфер обміну точки порожній
+error-clipboard-empty-text = текст порожній; очищення буфера обміну не є командою
+error-clipboard-hash-mismatch = елемент буфера обміну змінився дорогою, його хеш не збігається; виконайте команду знову
+error-clipboard-image-only = у буфері обміну точки є зображення й немає тексту; збережіть зображення за допомогою --image <path>
+error-clipboard-image-stdout-json = --json і --image - обидва пишуть у стандартний вивід; укажіть для --image шлях до файлу
+error-clipboard-no-data-control = графічний сеанс точки не дає службі доступу до буфера обміну; сеанс GNOME не пропонує протокол data-control
+error-clipboard-no-display = у точки немає графічного сеансу, тому немає буфера обміну; увійдіть у сеанс робочого столу на точці
+error-clipboard-no-text = укажіть текст, --stdin або --file <path>
+error-clipboard-not-png = зображення не є файлом PNG; буфер обміну приймає лише зображення PNG
+error-clipboard-not-text = текст не є дійсним UTF-8; буфер обміну приймає лише текст UTF-8
+error-clipboard-pasteboard-denied = macOS відмовила в читанні pasteboard; дозвольте службу в параметрі «Вставлення з інших програм»
+error-clipboard-text-and-input = при --stdin або --file укажіть лише точку
+error-clipboard-watch-image-folder = при --watch опція --image приймає теку, а не -
+msg-clipboard-progress = { $bytes } байт, { $rate } байт/с, { $secs } с
+msg-clipboard-watch-busy = зміну пропущено: буфер обміну точки лишався зайнятим
+msg-clipboard-watch-item = seq { $seq } від { $origin }: { $type }, { $size } байт
+msg-clipboard-watch-mixed = seq { $seq } від { $origin }: текст, { $text } байт, і зображення, { $image } байт
+msg-clipboard-watch-skipped = seq { $seq } від { $origin }: прихований або тимчасовий елемент пропущено; --include-concealed показує його

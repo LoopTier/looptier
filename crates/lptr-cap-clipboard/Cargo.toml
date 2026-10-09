@@ -1,0 +1,57 @@
+[package]
+name = "lptr-cap-clipboard"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LoopTier clipboard capability: the clipboard messages, the platform clipboards, and the stream task."
+
+[features]
+# The fake clipboard of the tests and the platform swap of a Service.
+# A shipped build holds neither. A held hand-over gives its worker
+# thread to another thread, which needs the multi-thread runtime.
+test-util = ["tokio/rt-multi-thread"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# The clipboard messages ride one CBOR body per DATA frame.
+ciborium = "0.2.2"
+# The error codes of the clipboard cross the IPC surface unchanged.
+lptr-ipc = { path = "../lptr-ipc" }
+# The frame bound of the protocol crate is the bound of one body.
+lptr-proto = { path = "../lptr-proto" }
+serde = { workspace = true }
+# One chunk crosses the wire as a CBOR byte string.
+serde_bytes = "0.11"
+# The hash of an item. The identity crate already brings it into the
+# tree.
+sha2 = "0.11.0"
+thiserror = { workspace = true }
+# The platform names the display path that it connected. No line holds
+# clipboard content.
+tracing = "0.1"
+# The stream task runs on the runtime of the Service. The platform
+# thread answers it through a one-shot channel.
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+lptr-cap-clipboard = { path = ".", features = ["test-util"] }
+# The display lookup reads a fake process table in a temporary folder.
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The Wayland data-control client: the ext protocol, then the wlr one.
+# These are the crates of the `wl-clipboard-rs` 0.9.4 tree. That crate
+# connects through the environment of the process only. The Service
+# finds the display of a session in `/proc`.
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+# The X11 client: the CLIPBOARD selection, also through XWayland.
+x11rb = { version = "=0.14.0", features = ["xfixes"] }
+# Two connected sockets carry one answer of a Wayland selection owner.
+# A poll bounds each round trip with the display.
+rustix = { version = "1.1.4", features = ["event", "net"] }

@@ -317,7 +317,6 @@ label-attached = Verbunden
 label-creator = Ersteller
 label-client = Client
 kind-interactive = interaktiv
-kind-control = control
 
 # -- The process table --
 header-id = ID
@@ -408,3 +407,24 @@ usage-file-mv-empty-path = file mv braucht auf beiden Seiten einen Pfad. Ein lee
 usage-file-recursive-stdin = - (stdin) funktioniert nicht mit --recursive. Gib einen lokalen Ordner an.
 usage-file-recursive-stdout = - (stdout) funktioniert nicht mit --recursive. Gib einen lokalen Ordner an.
 usage-file-rm-empty-path = file rm braucht einen Pfad. Ein leerer Pfad nennt keine Datei. Für den Home-Ordner schreibe ~.
+
+# Clipboard
+error-clipboard-busy = der Punkt hat die Zwischenablage gerade in Benutzung; führe den Befehl erneut aus
+error-clipboard-empty = die Zwischenablage des Punkts ist leer
+error-clipboard-empty-text = der Text ist leer; das Leeren der Zwischenablage ist kein Befehl
+error-clipboard-hash-mismatch = das Element der Zwischenablage hat sich unterwegs geändert und sein Hash stimmt nicht überein; führe den Befehl erneut aus
+error-clipboard-image-only = die Zwischenablage des Punkts enthält ein Bild und keinen Text; speichere das Bild mit --image <path>
+error-clipboard-image-stdout-json = --json und --image - schreiben beide in die Standardausgabe; gib bei --image einen Dateipfad an
+error-clipboard-no-data-control = die grafische Sitzung des Punkts gibt dem Dienst keinen Zugriff auf die Zwischenablage; eine GNOME-Sitzung bietet kein Data-Control-Protokoll
+error-clipboard-no-display = der Punkt hat keine grafische Sitzung und daher keine Zwischenablage; melde dich auf dem Punkt an einer Desktop-Sitzung an
+error-clipboard-no-text = gib den Text, --stdin oder --file <path> an
+error-clipboard-not-png = das Bild ist keine PNG-Datei; die Zwischenablage nimmt nur PNG-Bilder an
+error-clipboard-not-text = der Text ist kein gültiges UTF-8; die Zwischenablage nimmt nur UTF-8-Text an
+error-clipboard-pasteboard-denied = macOS hat das Lesen des Pasteboards verweigert; erlaube den Dienst in der Einstellung „Einfügen aus anderen Apps“
+error-clipboard-text-and-input = gib bei --stdin oder --file nur den Punkt an
+error-clipboard-watch-image-folder = bei --watch erwartet --image einen Ordner, nicht -
+msg-clipboard-progress = { $bytes } Bytes, { $rate } Bytes/s, { $secs } s
+msg-clipboard-watch-busy = eine Änderung übersprungen: die Zwischenablage des Punkts blieb in Benutzung
+msg-clipboard-watch-item = seq { $seq } von { $origin }: { $type }, { $size } Bytes
+msg-clipboard-watch-mixed = seq { $seq } von { $origin }: Text, { $text } Bytes, und Bild, { $image } Bytes
+msg-clipboard-watch-skipped = seq { $seq } von { $origin }: ein verborgenes oder flüchtiges Element übersprungen; --include-concealed zeigt es an

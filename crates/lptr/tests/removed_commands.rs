@@ -208,9 +208,10 @@ fn help_shows_control_and_grant_groups() {
             "process".to_string(),
             "status".to_string(),
             "terminal".to_string(),
+            "clipboard".to_string(),
             "file".to_string(),
         ],
-        "the help must list the nine current groups only: {top}"
+        "the help must list the ten current groups only: {top}"
     );
 
     let (point_code, point_help, _) = run(&["point", "--help"]);

@@ -318,7 +318,6 @@ label-attached = Attached
 label-creator = Creator
 label-client = Client
 kind-interactive = interactive
-kind-control = control
 
 # -- The process table --
 header-id = ID
@@ -406,3 +405,24 @@ usage-file-mv-cross-point = file mv works on one point. The source and the targe
 usage-file-mv-empty-path = file mv needs a path on both sides. An empty path names no file. To name the home folder, write ~.
 msg-file-rm-stopped = stopped the removal of { $path }: { $count } path(s) removed, the rest stays
 msg-file-rm-stopped-no-count = stopped the removal. The target point sent no count within 5 seconds.
+
+# -- The clipboard command --
+error-clipboard-empty = the clipboard of the point is empty
+error-clipboard-image-only = the clipboard of the point holds an image and no text; use --image <path> to save the image
+error-clipboard-not-text = the text is not valid UTF-8; the clipboard takes UTF-8 text only
+error-clipboard-not-png = the image is not a PNG file; the clipboard takes PNG images only
+error-clipboard-hash-mismatch = the clipboard item changed on the way and its hash does not match; run the command again
+error-clipboard-no-display = the point has no display session, so it has no clipboard; log in to a desktop session on the point
+error-clipboard-no-data-control = the display session of the point gives the service no clipboard access; a GNOME session offers no data-control protocol
+error-clipboard-pasteboard-denied = macOS refused the pasteboard read; allow the service in the "Paste from Other Apps" setting
+error-clipboard-busy = the clipboard of the point is busy; run the command again
+error-clipboard-empty-text = the text is empty; clearing the clipboard is not a command
+error-clipboard-no-text = give the text, --stdin, or --file <path>
+error-clipboard-text-and-input = with --stdin or --file, give the point alone
+error-clipboard-image-stdout-json = --json and --image - both write to the standard output; give --image a file path
+msg-clipboard-progress = { $bytes } bytes, { $rate } bytes/s, { $secs } s
+msg-clipboard-watch-item = seq { $seq } from { $origin }: { $type }, { $size } bytes
+msg-clipboard-watch-skipped = seq { $seq } from { $origin }: skipped a concealed or transient item; --include-concealed shows it
+msg-clipboard-watch-mixed = seq { $seq } from { $origin }: text, { $text } bytes, and image, { $image } bytes
+msg-clipboard-watch-busy = skipped a change: the clipboard of the point stayed busy
+error-clipboard-watch-image-folder = with --watch, --image takes a folder, not -

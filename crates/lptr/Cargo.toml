@@ -28,7 +28,14 @@ close-test-hooks = [
 #
 # The feature also adds the list padding of the session holder. A test
 # then reaches a list answer larger than one frame body.
-test-util = ["lptr-trust/test-util", "lptr-cap-terminal/test-util"]
+#
+# The feature also adds the file clipboard of the clipboard crate. A
+# Service of a test then reads and writes a folder, with no display.
+test-util = [
+    "lptr-trust/test-util",
+    "lptr-cap-terminal/test-util",
+    "lptr-cap-clipboard/test-util",
+]
 
 [lints]
 workspace = true
@@ -48,6 +55,8 @@ getrandom = "0.4"
 fluent-bundle = "0.16.0"
 i18n-embed = { version = "0.16", features = ["fluent-system"] }
 libc = "0.2"
+# The clipboard command reads the PNG signature of the clipboard crate.
+lptr-cap-clipboard = { path = "../lptr-cap-clipboard" }
 # The time rule and the path text of the files capability.
 lptr-cap-files = { path = "../lptr-cap-files" }
 # The hidden `holder` command runs the session holder of this crate.
@@ -64,6 +73,7 @@ lptr-trust = { path = "../lptr-trust" }
 rust-embed = "8"
 serde_json = "1"
 # `file get` hashes the received bytes and compares with the Target.
+# The clipboard command checks the hash of each item.
 sha2 = "0.11.0"
 thiserror = { workspace = true }
 unic-langid = "0.9"

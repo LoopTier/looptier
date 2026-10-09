@@ -4,6 +4,7 @@
 //! local TCP listener, registers the DNS-SD advertisement, and handles IPC
 //! requests over a Unix domain socket.
 
+mod clipboard;
 /// The files capability: the provider and the stream adapter.
 pub mod files;
 pub mod ipc_server;
@@ -614,6 +615,10 @@ pub struct Daemon {
     /// The provider registry holds it under the terminal capability.
     /// The session task gives every admitted terminal stream to it.
     terminal: Arc<TerminalService>,
+    /// The clipboard capability of the Service.
+    ///
+    /// The provider registry holds it under the clipboard capability.
+    clipboard: Arc<lptr_cap_clipboard::ClipboardService>,
     /// The files capability of the Service.
     ///
     /// The provider registry holds it under the files capability. The
@@ -1113,6 +1118,8 @@ pub struct StreamGate {
     /// Test use only.
     #[cfg(any(test, feature = "test-util"))]
     echo: Arc<std::sync::atomic::AtomicBool>,
+    /// The clipboard capability of the Service, when it serves one.
+    clipboard: Option<Arc<lptr_cap_clipboard::ClipboardService>>,
 }
 
 impl StreamGate {
@@ -1130,7 +1137,19 @@ impl StreamGate {
             files,
             #[cfg(any(test, feature = "test-util"))]
             echo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            clipboard: None,
         }
+    }
+
+    /// Give the gate the clipboard capability of the Service.
+    ///
+    /// A gate without it closes every admitted clipboard stream.
+    pub fn with_clipboard(
+        mut self,
+        clipboard: Option<Arc<lptr_cap_clipboard::ClipboardService>>,
+    ) -> Self {
+        self.clipboard = clipboard;
+        self
     }
 
     /// Give one admitted stream to the provider of its capability.
@@ -1170,6 +1189,16 @@ impl StreamGate {
                 }
                 self.terminal.serve(handle, peer.clone(), name);
                 drop(store);
+                true
+            }
+            Capability::Clipboard => {
+                let Some(clipboard) = &self.clipboard else {
+                    return false;
+                };
+                if !has_grant(&self.trust_store, peer) {
+                    return false;
+                }
+                clipboard::serve(clipboard, handle, peer);
                 true
             }
             Capability::Files => {
@@ -1496,6 +1525,20 @@ impl StreamSender {
             .map_err(|_| StreamError::SessionEnded)
     }
 
+    /// Wait for room for one message body, and keep that room.
+    ///
+    /// The caller then sends the body through the permit with no
+    /// further wait. The call returns an error when the Session ended.
+    /// The call is cancel safe: a dropped call keeps no room.
+    pub(crate) async fn reserve(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Permit<'_, Vec<u8>>, StreamError> {
+        self.data
+            .reserve()
+            .await
+            .map_err(|_| StreamError::SessionEnded)
+    }
+
     /// Report the inbound bytes of one message that the consumer took.
     ///
     /// The session gives the bytes back to the peer as credit, so the
@@ -1621,6 +1664,15 @@ impl StreamHandle {
     /// See [`StreamSender::send`].
     pub async fn send(&self, body: Vec<u8>) -> Result<(), StreamError> {
         self.sender.send(body).await
+    }
+
+    /// Wait for room for one message body, and keep that room.
+    ///
+    /// See [`StreamSender::reserve`].
+    pub(crate) async fn reserve(
+        &self,
+    ) -> Result<tokio::sync::mpsc::Permit<'_, Vec<u8>>, StreamError> {
+        self.sender.reserve().await
     }
 
     /// Report the inbound bytes of one message that the consumer took.
@@ -1829,12 +1881,25 @@ impl Daemon {
         // admits a terminal stream of a peer that holds a grant.
         let processes = Arc::new(ProcessRegistry::new());
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
+        // The clipboard capability starts its platform actor here. The
+        // trusted Point records resolve the short ID of an origin mark.
+        // Each clipboard stream reads the grant from the same store and
+        // lock as the revoke.
+        let clipboard =
+            lptr_cap_clipboard::ClipboardService::system(clipboard::resolver(&trust_store))
+                .map_err(|source| DaemonError::Io {
+                    context: "start the clipboard thread".to_string(),
+                    source,
+                })?
+                .with_grant_check(clipboard::grant_check(&trust_store));
+        let clipboard = Arc::new(clipboard);
         let providers = Arc::new(Mutex::new(ProviderRegistry::new()));
         // The files capability serves from the start too.
         let files = Arc::new(FilesService::new());
         match providers.lock() {
             Ok(mut registry) => {
                 registry.register(Arc::clone(&terminal) as Arc<dyn Provider>);
+                registry.register(Arc::clone(&clipboard) as Arc<dyn Provider>);
                 registry.register(Arc::clone(&files) as Arc<dyn Provider>);
             }
             Err(_) => {
@@ -1877,6 +1942,7 @@ impl Daemon {
             providers,
             processes,
             terminal,
+            clipboard,
             files,
             files_put_ahead: std::sync::atomic::AtomicU64::new(0),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
@@ -1985,7 +2051,8 @@ impl Daemon {
             Arc::clone(&self.providers),
             Arc::clone(&self.terminal),
             Arc::clone(&self.files),
-        );
+        )
+        .with_clipboard(Some(Arc::clone(&self.clipboard)));
         #[cfg(any(test, feature = "test-util"))]
         {
             gate.echo = Arc::clone(&self.echo_streams);
@@ -2099,6 +2166,11 @@ impl Daemon {
     /// Return the terminal capability of this Service.
     pub fn terminal(&self) -> &Arc<TerminalService> {
         &self.terminal
+    }
+
+    /// Return the clipboard capability of this Service.
+    pub fn clipboard(&self) -> &Arc<lptr_cap_clipboard::ClipboardService> {
+        &self.clipboard
     }
 
     /// Return the files capability of this Service.
@@ -7372,6 +7444,13 @@ mod tests {
                 Some(Capability::Terminal),
                 "the provider serves the capability that it names"
             );
+            assert_eq!(
+                registry
+                    .get(Capability::Clipboard)
+                    .map(|provider| provider.capability()),
+                Some(Capability::Clipboard),
+                "the Service serves the clipboard capability too"
+            );
             assert!(
                 registry.has(Capability::Files),
                 "the Service must serve the files capability"
@@ -7383,7 +7462,7 @@ mod tests {
                 Some(Capability::Files),
                 "the files provider serves the capability that it names"
             );
-            assert_eq!(registry.len(), 2, "the Service registers two providers");
+            assert_eq!(registry.len(), 3, "the Service registers three providers");
         }
 
         let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);

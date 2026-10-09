@@ -149,6 +149,15 @@ impl Catalog {
         strip_bidi(&self.loader.get_args_concrete(key, args))
     }
 
+    /// Look up a message with four string arguments.
+    pub fn get4(&self, key: &str, args: [(&str, &str); 4]) -> String {
+        let mut values: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        for (name, value) in args {
+            values.insert(name, FluentValue::String(value.into()));
+        }
+        strip_bidi(&self.loader.get_args_concrete(key, values))
+    }
+
     /// Look up a message with one numeric argument.
     pub fn getn1(&self, key: &str, n1: &str, v1: i64) -> String {
         let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();

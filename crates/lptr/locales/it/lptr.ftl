@@ -317,7 +317,6 @@ label-attached = Connessi
 label-creator = Creatore
 label-client = Client
 kind-interactive = interattivo
-kind-control = control
 
 # -- The process table --
 header-id = ID
@@ -408,3 +407,24 @@ usage-file-mv-empty-path = file mv richiede un percorso su entrambi i lati. Un p
 usage-file-recursive-stdin = - (stdin) non funziona con --recursive. Indicare una cartella locale.
 usage-file-recursive-stdout = - (stdout) non funziona con --recursive. Indicare una cartella locale.
 usage-file-rm-empty-path = file rm richiede un percorso. Un percorso vuoto non indica alcun file. Per indicare la cartella home, scrivere ~.
+
+# Clipboard
+error-clipboard-busy = gli appunti del punto sono occupati; eseguire di nuovo il comando
+error-clipboard-empty = gli appunti del punto sono vuoti
+error-clipboard-empty-text = il testo è vuoto; svuotare gli appunti non è un comando
+error-clipboard-hash-mismatch = l'elemento degli appunti è cambiato durante il trasferimento e il suo hash non corrisponde; eseguire di nuovo il comando
+error-clipboard-image-only = gli appunti del punto contengono un'immagine e nessun testo; usare --image <path> per salvare l'immagine
+error-clipboard-image-stdout-json = --json e --image - scrivono entrambi sull'output standard; indicare a --image un percorso di file
+error-clipboard-no-data-control = la sessione grafica del punto non dà al servizio alcun accesso agli appunti; una sessione GNOME non offre il protocollo data-control
+error-clipboard-no-display = il punto non ha una sessione grafica, quindi non ha appunti; accedere a una sessione desktop sul punto
+error-clipboard-no-text = indicare il testo, --stdin oppure --file <path>
+error-clipboard-not-png = l'immagine non è un file PNG; gli appunti accettano solo immagini PNG
+error-clipboard-not-text = il testo non è UTF-8 valido; gli appunti accettano solo testo UTF-8
+error-clipboard-pasteboard-denied = macOS ha rifiutato la lettura del pasteboard; consentire il servizio nell'impostazione «Incolla da altre app»
+error-clipboard-text-and-input = con --stdin o --file, indicare solo il punto
+error-clipboard-watch-image-folder = con --watch, --image accetta una cartella, non -
+msg-clipboard-progress = { $bytes } byte, { $rate } byte/s, { $secs } s
+msg-clipboard-watch-busy = una modifica è stata saltata: gli appunti del punto sono rimasti occupati
+msg-clipboard-watch-item = seq { $seq } da { $origin }: { $type }, { $size } byte
+msg-clipboard-watch-mixed = seq { $seq } da { $origin }: testo, { $text } byte, e immagine, { $image } byte
+msg-clipboard-watch-skipped = seq { $seq } da { $origin }: un elemento nascosto o transitorio è stato saltato; --include-concealed lo mostra

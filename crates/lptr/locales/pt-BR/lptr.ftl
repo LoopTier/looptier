@@ -317,7 +317,6 @@ label-attached = Conectados
 label-creator = Criador
 label-client = Cliente
 kind-interactive = interativo
-kind-control = control
 
 # -- The process table --
 header-id = ID
@@ -408,3 +407,24 @@ usage-file-mv-empty-path = file mv precisa de um caminho nos dois lados. Um cami
 usage-file-recursive-stdin = - (stdin) não funciona com --recursive. Informe uma pasta local.
 usage-file-recursive-stdout = - (stdout) não funciona com --recursive. Informe uma pasta local.
 usage-file-rm-empty-path = file rm precisa de um caminho. Um caminho vazio não indica nenhum arquivo. Para indicar a pasta pessoal, escreva ~.
+
+# Clipboard
+error-clipboard-busy = a área de transferência do ponto está ocupada; execute o comando de novo
+error-clipboard-empty = a área de transferência do ponto está vazia
+error-clipboard-empty-text = o texto está vazio; limpar a área de transferência não é um comando
+error-clipboard-hash-mismatch = o item da área de transferência mudou no caminho e seu hash não confere; execute o comando de novo
+error-clipboard-image-only = a área de transferência do ponto contém uma imagem e nenhum texto; use --image <path> para salvar a imagem
+error-clipboard-image-stdout-json = --json e --image - gravam ambos na saída padrão; informe um caminho de arquivo para --image
+error-clipboard-no-data-control = a sessão gráfica do ponto não dá ao serviço acesso à área de transferência; uma sessão GNOME não oferece o protocolo data-control
+error-clipboard-no-display = o ponto não tem sessão gráfica, então não tem área de transferência; entre em uma sessão de desktop no ponto
+error-clipboard-no-text = informe o texto, --stdin ou --file <path>
+error-clipboard-not-png = a imagem não é um arquivo PNG; a área de transferência aceita apenas imagens PNG
+error-clipboard-not-text = o texto não é UTF-8 válido; a área de transferência aceita apenas texto UTF-8
+error-clipboard-pasteboard-denied = o macOS recusou a leitura do pasteboard; permita o serviço no ajuste "Colar de Outros Apps"
+error-clipboard-text-and-input = com --stdin ou --file, informe apenas o ponto
+error-clipboard-watch-image-folder = com --watch, --image aceita uma pasta, não -
+msg-clipboard-progress = { $bytes } bytes, { $rate } bytes/s, { $secs } s
+msg-clipboard-watch-busy = uma alteração foi ignorada: a área de transferência do ponto continuou ocupada
+msg-clipboard-watch-item = seq { $seq } de { $origin }: { $type }, { $size } bytes
+msg-clipboard-watch-mixed = seq { $seq } de { $origin }: texto, { $text } bytes, e imagem, { $image } bytes
+msg-clipboard-watch-skipped = seq { $seq } de { $origin }: um item oculto ou transitório foi ignorado; --include-concealed o mostra

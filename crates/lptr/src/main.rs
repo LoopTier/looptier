@@ -73,6 +73,13 @@ enum Command {
         #[command(subcommand)]
         action: TerminalAction,
     },
+    /// Read and write the clipboard of a Point.
+    ///
+    /// Example: `lptr clipboard set <point> hello`.
+    Clipboard {
+        #[command(subcommand)]
+        action: ClipboardAction,
+    },
     /// Browse the files of a Point.
     ///
     /// A remote argument is `[<point>:]<path>`. The text before the first
@@ -194,6 +201,78 @@ struct NetworkArg {
     /// network profile. The choice applies to this command alone.
     #[arg(long, value_name = "name")]
     network: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ClipboardAction {
+    /// Print the clipboard text of a Point, or save its image.
+    ///
+    /// The text goes to the standard output unchanged, with no added
+    /// newline. With `--image`, the PNG image of the Point goes to a file
+    /// or to the standard output. With `--watch`, the command prints the
+    /// current item and then each change until you stop it. Each item
+    /// gets one header line on stderr and its text on stdout. Without
+    /// `<point>`, the command uses `LPTR_POINT` or the default Point of
+    /// `lptr point use`.
+    ///
+    /// Example: `lptr clipboard get <point> --image shot.png`.
+    #[command(
+        override_usage = "lptr clipboard get [<point>] [--watch] [--include-concealed] [--image <path>|-] [--network <name>] [--json]"
+    )]
+    Get {
+        /// The Point (prefix or full Device ID). Omit it to use the default
+        /// Point.
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        /// Print the current item, then each change of the clipboard,
+        /// until you stop the command.
+        #[arg(long)]
+        watch: bool,
+        /// With `--watch`, show the content of a concealed or transient
+        /// item too.
+        #[arg(long, requires = "watch")]
+        include_concealed: bool,
+        /// Save the PNG image to this file, or write it to the standard
+        /// output with `-`. With `--watch`, save each image to this
+        /// folder as `<seq>.png`.
+        #[arg(long, value_name = "path")]
+        image: Option<PathBuf>,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print one JSON object with the sequence, the origin, the types,
+        /// the marks, and the text or the image path.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set the clipboard of a Point to a text.
+    ///
+    /// With `--stdin` or `--file`, the one value is the Point. Else the
+    /// last value is the text, and a value before it is the Point.
+    /// Without a Point, the command uses `LPTR_POINT` or the default
+    /// Point of `lptr point use`. The text must be valid UTF-8 and not
+    /// empty.
+    ///
+    /// Example: `lptr clipboard set <point> hello`.
+    #[command(
+        override_usage = "lptr clipboard set [<point>] [<text>|--stdin|--file <path>] [--network <name>] [--json]"
+    )]
+    Set {
+        /// `[<point>] [<text>]`, split by the count of the values.
+        #[arg(value_names = ["point", "text"], num_args = 0..=2, hide = true)]
+        args: Vec<String>,
+        /// Read the text from the standard input.
+        #[arg(long, conflicts_with = "file")]
+        stdin: bool,
+        /// Read the text from a file. A PNG file sets an image. A file
+        /// that is neither a PNG nor UTF-8 text is refused.
+        #[arg(long, value_name = "path")]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print the change sequence of the Point as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -920,6 +999,107 @@ fn main() {
                 )
             }
             NetworkAction::Add { kind } => cmd_network_add(&cat, &data_dir, kind),
+        },
+        Command::Clipboard { action } => match action {
+            ClipboardAction::Get {
+                point,
+                watch: true,
+                include_concealed,
+                image,
+                network,
+                json,
+            } => {
+                if image.as_ref().is_some_and(|path| path.as_os_str() == "-") {
+                    clipboard_usage("get", cat.get("error-clipboard-watch-image-folder"));
+                }
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
+                let options = commands::clipboard::WatchOptions {
+                    include_concealed,
+                    image_dir: image,
+                    json,
+                };
+                process::exit(run_async_code(
+                    &cat,
+                    commands::clipboard::run_watch(
+                        &cat,
+                        &data_dir,
+                        &point,
+                        network.network,
+                        options,
+                    ),
+                ));
+            }
+            ClipboardAction::Get {
+                point,
+                watch: false,
+                include_concealed: _,
+                image,
+                network,
+                json,
+            } => {
+                let image = image.map(commands::clipboard::ImageOut::from_arg);
+                if json && image == Some(commands::clipboard::ImageOut::Stdout) {
+                    clipboard_usage("get", cat.get("error-clipboard-image-stdout-json"));
+                }
+                let (point, _) = defaults::split_point(point, 0);
+                let point = connect_point(&cat, point);
+                process::exit(run_async_code(
+                    &cat,
+                    commands::clipboard::run_get(
+                        &cat,
+                        &data_dir,
+                        &point,
+                        network.network,
+                        image,
+                        json,
+                    ),
+                ));
+            }
+            ClipboardAction::Set {
+                args,
+                stdin,
+                file,
+                network,
+                json,
+            } => {
+                let (point, source) = clipboard_set_source(&cat, args, stdin, file);
+                let point = connect_point(&cat, point);
+                let item = match commands::clipboard::read_item(&source) {
+                    Ok(item) => item,
+                    Err(commands::clipboard::InputError::Empty) => {
+                        clipboard_usage("set", cat.get("error-clipboard-empty-text"))
+                    }
+                    Err(commands::clipboard::InputError::NotText) => {
+                        process::exit(commands::clipboard::report(
+                            &cat,
+                            &point,
+                            &commands::clipboard::not_text_error(),
+                        ))
+                    }
+                    Err(commands::clipboard::InputError::NotPng) => {
+                        process::exit(commands::clipboard::report(
+                            &cat,
+                            &point,
+                            &commands::clipboard::not_png_error(),
+                        ))
+                    }
+                    Err(commands::clipboard::InputError::Io(error)) => process::exit(
+                        commands::clipboard::report(&cat, &point, &ClientError::Io(error)),
+                    ),
+                };
+                process::exit(run_async_code(
+                    &cat,
+                    commands::clipboard::run_set(
+                        &cat,
+                        &data_dir,
+                        &point,
+                        network.network,
+                        item,
+                        json,
+                    ),
+                ));
+            }
         },
         Command::Terminal { action } => match action {
             TerminalAction::Exec {
@@ -1801,6 +1981,69 @@ fn with_point_note(
     }
 }
 
+/// Split the values of `clipboard set` into the Point and the source.
+///
+/// With `--stdin` or `--file`, the one value is the Point. Else the last
+/// value is the text, and a value before it is the Point. A missing text
+/// and a second value beside an input flag are usage errors.
+fn clipboard_set_source(
+    cat: &Catalog,
+    args: Vec<String>,
+    stdin: bool,
+    file: Option<PathBuf>,
+) -> (Option<String>, commands::clipboard::SetSource) {
+    use commands::clipboard::SetSource;
+    if stdin || file.is_some() {
+        if args.len() > 1 {
+            clipboard_usage("set", cat.get("error-clipboard-text-and-input"));
+        }
+        let source = match file {
+            Some(path) => SetSource::File(path),
+            None => SetSource::Stdin,
+        };
+        return (args.into_iter().next(), source);
+    }
+    let (point, rest) = defaults::split_point(args, 1);
+    match rest.into_iter().next() {
+        Some(text) => (point, SetSource::Text(text)),
+        None => clipboard_usage("set", cat.get("error-clipboard-no-text")),
+    }
+}
+
+/// Stop one `clipboard` action with a usage error in the clap format,
+/// code 2.
+fn clipboard_usage(action: &str, message: String) -> ! {
+    use clap::CommandFactory;
+    let mut root = Cli::command();
+    root.build();
+    match root
+        .find_subcommand_mut("clipboard")
+        .and_then(|group| group.find_subcommand_mut(action))
+    {
+        Some(command) => command
+            .error(clap::error::ErrorKind::InvalidValue, message)
+            .exit(),
+        None => root
+            .error(clap::error::ErrorKind::InvalidValue, message)
+            .exit(),
+    }
+}
+
+/// Run one async command on a new runtime and return its exit code.
+fn run_async_code(cat: &Catalog, command: impl std::future::Future<Output = i32>) -> i32 {
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(command),
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Io(error))
+            );
+            lptr_ipc::EXIT_CODE_ERROR
+        }
+    }
+}
+
 /// Take the one fixed argument that the count rule left.
 ///
 /// Clap bounds the count, so one value is left. `check` validates the
@@ -2453,6 +2696,16 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 
         // 3. Shut down overlay stacks and join accept tasks.
         daemon.shutdown_overlays().await;
+
+        // 3a. Stop the clipboard actor. It gives up an owned selection.
+        //     The stop waits `ACTOR_STOP_WAIT` at most for its thread.
+        //     The timeout bounds this step as its neighbors are bounded.
+        let clipboard = Arc::clone(daemon.clipboard());
+        let _ = tokio::time::timeout(
+            lptr_cap_clipboard::ACTOR_STOP_WAIT + tokio::time::Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || clipboard.stop()),
+        )
+        .await;
 
         // 4. Join the discovery teardown. Both drops carry their own
         //    bound, so this join is bounded as well.

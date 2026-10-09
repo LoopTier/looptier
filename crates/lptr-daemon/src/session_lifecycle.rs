@@ -72,6 +72,14 @@ const ADMISSION_PLACES_PER_PEER: usize = 1;
 /// The log code of a candidate that found no admission place.
 const NO_ADMISSION_PLACE_CODE: &str = "no_admission_place";
 
+/// The longest wait of a revoke for the end of the clipboard streams of
+/// the peer.
+///
+/// The end code needs the credit of the Controller. A Controller that
+/// gives none within this wait meets the close of its streams instead.
+/// The wait lies inside the deadline of the revoke.
+pub(crate) const WATCH_END_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// One reserved place in the admission of a Point.
 ///
 /// The guard stands from the reservation to the end of the admission.
@@ -317,6 +325,21 @@ fn cancel_link_request(manager: &mut LinkManager, peer: &DeviceId) {
     if manager.cancel_inbound_from(peer).is_some() {
         tracing::debug!(peer = %peer.short(), "link request of the peer cancelled");
     }
+}
+
+/// Resolve a prefix against the records of a store that hold a grant.
+///
+/// The answer is the Device ID and the display name of the one record
+/// that the prefix names. A prefix that names no such record, or more
+/// than one, gives nothing.
+fn resolve_grant_in(trust: &TrustStore, prefix: &str) -> Option<(DeviceId, String)> {
+    let granted: Vec<(DeviceId, String)> = trust
+        .grants()
+        .map(|record| (record.device_id.clone(), record.display_name.clone()))
+        .collect();
+    let ids: Vec<DeviceId> = granted.iter().map(|(id, _)| id.clone()).collect();
+    let index = DeviceId::resolve_prefix(prefix, &ids).ok()?;
+    granted.into_iter().nth(index)
 }
 
 /// Wait until a cancel signal turns true.
@@ -722,6 +745,9 @@ pub(crate) struct StepPauses {
     /// The pause of the next replacement in admission, after the lock
     /// scope that read the streams of the old Session.
     replacement: Mutex<Option<Arc<StepPause>>>,
+    /// The pause of the next grant revocation, after it resolved the
+    /// peer and released the trust lock.
+    resolved_revoke: Mutex<Option<Arc<StepPause>>>,
 }
 
 /// A hold on one step of a Service. Test use only.
@@ -861,6 +887,17 @@ impl Daemon {
         StepHold::arm(&self.step_pauses.removal)
     }
 
+    /// Stop the next grant revocation after it resolved the peer. Test
+    /// use only.
+    ///
+    /// The revocation resolves the peer under a short trust lock. The
+    /// stop comes after that lock goes, before the revocation takes any
+    /// other lock. The stop yields the thread.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_next_resolved_revoke_for_test(&self) -> Result<StepHold, AdmissionError> {
+        StepHold::arm(&self.step_pauses.resolved_revoke)
+    }
+
     /// Stop the next verified link-only flow before its commit. Test use
     /// only.
     ///
@@ -890,6 +927,21 @@ impl Daemon {
         let pause = self
             .step_pauses
             .replacement
+            .lock()
+            .ok()
+            .and_then(|mut armed| armed.take());
+        if let Some(pause) = pause {
+            pause.reach_and_yield().await;
+        }
+    }
+
+    /// Wait at the armed pause of a resolved grant revocation. Test use
+    /// only.
+    #[cfg(any(test, feature = "test-util"))]
+    async fn pause_resolved_revoke_for_test(&self) {
+        let pause = self
+            .step_pauses
+            .resolved_revoke
             .lock()
             .ok()
             .and_then(|mut armed| armed.take());
@@ -1501,6 +1553,19 @@ impl Daemon {
         Ok(Some(removed))
     }
 
+    /// Resolve a prefix to the peer of one grant, under a short trust
+    /// lock.
+    ///
+    /// The answer is nothing when the prefix names no record with a
+    /// grant, or more than one.
+    fn resolve_grant(&self, prefix: &str) -> Result<Option<DeviceId>, PeerRemovalError> {
+        let trust = self
+            .trust_store
+            .lock()
+            .map_err(|_| PeerRemovalError::LockPoisoned)?;
+        Ok(resolve_grant_in(&trust, prefix).map(|(peer, _)| peer))
+    }
+
     /// Revoke the grant of one peer and close the streams that it opened.
     ///
     /// The prefix resolves against the records that hold a grant. A
@@ -1528,8 +1593,24 @@ impl Daemon {
     /// after its last stream. A waiting candidate and a link-only flow
     /// end at the cancel signal.
     ///
-    /// Lock order: the link manager, the trust store, the terminal flow
-    /// table, then the registry mirror.
+    /// Each clipboard stream of the peer ends in the same step as the
+    /// removal. The call then waits a short time for the end codes of
+    /// those streams.
+    ///
+    /// The call first resolves the prefix under a short trust lock, and
+    /// it releases that lock. It then takes the clipboard stream list and
+    /// each end state of the peer. This waits for a running hand-over of
+    /// such a stream, such as one try of a platform write. The wait holds no lock of
+    /// the link manager or the trust store. The call then takes the link
+    /// manager and the trust store. It resolves the prefix again. When the
+    /// prefix no longer names the same peer, the call changes nothing and
+    /// returns `None`. Else it removes the grant and sets each end state
+    /// under all of these locks.
+    ///
+    /// Lock order: the clipboard stream list, each end state of the peer,
+    /// the link manager, then the trust store. The call releases the
+    /// clipboard locks first. The terminal flow table and the registry
+    /// mirror then follow under the link manager and the trust store.
     ///
     /// The call waits for the ends of the connections together under
     /// one deadline. It counts a Session as closed only after its
@@ -1551,35 +1632,69 @@ impl Daemon {
         // and the ends of the connections. A peer that holds its credit
         // therefore never adds the bounds of two stages.
         let deadline = tokio::time::Instant::now() + PROCESS_END_DEADLINE;
+        // The peer resolves under a short trust lock. The wait for the
+        // clipboard streams below then holds no trust lock.
+        let Some(peer) = self.resolve_grant(prefix)? else {
+            return Ok(None);
+        };
+        #[cfg(any(test, feature = "test-util"))]
+        self.pause_resolved_revoke_for_test().await;
         let (peer, name, connections, row, processes_ended) = {
             // A test can stop the revoke at the end of this scope. The
             // guard drops after both lock guards below.
             #[cfg(any(test, feature = "test-util"))]
             let _scope_end = self.removal_scope_end_pause();
-            let mut manager = self
-                .link_manager
-                .lock()
-                .map_err(|_| PeerRemovalError::LockPoisoned)?;
-            let mut trust = self
-                .trust_store
-                .lock()
-                .map_err(|_| PeerRemovalError::LockPoisoned)?;
-            let granted: Vec<(DeviceId, String)> = trust
-                .grants()
-                .map(|record| (record.device_id.clone(), record.display_name.clone()))
-                .collect();
-            let ids: Vec<DeviceId> = granted.iter().map(|(id, _)| id.clone()).collect();
-            let Ok(index) = DeviceId::resolve_prefix(prefix, &ids) else {
+            let mut locked = None;
+            // The removal and the end of every clipboard stream of the
+            // peer are one step. The call holds the stream list and each
+            // end state of the peer while it removes the grant. A message
+            // or a write of such a stream thus comes fully before the
+            // removal, or it never comes. A failed removal ends no
+            // stream.
+            //
+            // The clipboard takes its locks first. The wait for a running
+            // platform write thus holds no lock of the link manager or
+            // the trust store. Both come next, in their usual order.
+            let removed = self.clipboard.end_streams_with_removal(
+                &peer.full(),
+                || -> Result<bool, PeerRemovalError> {
+                    let manager = self
+                        .link_manager
+                        .lock()
+                        .map_err(|_| PeerRemovalError::LockPoisoned)?;
+                    let mut trust = self
+                        .trust_store
+                        .lock()
+                        .map_err(|_| PeerRemovalError::LockPoisoned)?;
+                    // The store can change during the wait. The prefix must
+                    // still name the same peer, and the peer must still hold
+                    // its grant.
+                    let Some((current, name)) = resolve_grant_in(&trust, prefix) else {
+                        return Ok(false);
+                    };
+                    // `remove_grant` below answers false for a peer with no
+                    // grant, so this check changes no result today. It
+                    // stays as a guard. The capture and the removal must
+                    // act only on the peer of the held clipboard locks.
+                    if current != peer {
+                        return Ok(false);
+                    }
+                    let connections = self.capture_connections(&peer)?;
+                    let row = self.capture_row(&peer)?;
+                    if !trust.remove_grant(&peer)? {
+                        return Ok(false);
+                    }
+                    locked = Some((manager, trust, name, connections, row));
+                    Ok(true)
+                },
+            )?;
+            let Some((mut manager, _trust, name, connections, row)) = locked.filter(|_| removed)
+            else {
                 return Ok(None);
             };
-            let (peer, name) = granted[index].clone();
-            let connections = self.capture_connections(&peer)?;
-            let row = self.capture_row(&peer)?;
-            if !trust.remove_grant(&peer)? {
-                return Ok(None);
-            }
-            // Both locks still stand, and the grant is gone. A failed
-            // removal above therefore cancels nothing.
+            // The link manager and the trust store still stand, and the
+            // grant is gone. A failed removal above therefore cancels
+            // nothing.
             //
             // Every terminal flow of the peer closes at once: each
             // attachment, and each streamed exec in a terminal session.
@@ -1599,6 +1714,16 @@ impl Daemon {
             (peer, name, connections, row, processes_ended)
         };
 
+        // Each ended clipboard stream of the peer sends the end code of
+        // the revoke on its own stream. It then closes that stream. The
+        // Controller thus reads the revoke before the Session closes.
+        // The wait is short, so the later stages keep their time.
+        let watch_bound = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(WATCH_END_WAIT);
+        self.clipboard
+            .wait_for_stream_ends(&peer.full(), watch_bound)
+            .await;
         // The gate of every Session already refuses the peer, so the
         // wait opens no new capability. A streamed exec of the peer
         // carries the end of its child to the Controller before the

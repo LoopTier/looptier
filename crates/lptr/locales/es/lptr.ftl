@@ -317,7 +317,6 @@ label-attached = Conectados
 label-creator = Creador
 label-client = Cliente
 kind-interactive = interactivo
-kind-control = control
 
 # -- The process table --
 header-id = ID
@@ -408,3 +407,24 @@ usage-file-mv-empty-path = file mv necesita una ruta en ambos lados. Una ruta va
 usage-file-recursive-stdin = - (stdin) no funciona con --recursive. Indica una carpeta local.
 usage-file-recursive-stdout = - (stdout) no funciona con --recursive. Indica una carpeta local.
 usage-file-rm-empty-path = file rm necesita una ruta. Una ruta vacía no nombra ningún archivo. Para nombrar la carpeta personal, escribe ~.
+
+# Clipboard
+error-clipboard-busy = el portapapeles del punto está ocupado; ejecuta el comando de nuevo
+error-clipboard-empty = el portapapeles del punto está vacío
+error-clipboard-empty-text = el texto está vacío; vaciar el portapapeles no es un comando
+error-clipboard-hash-mismatch = el elemento del portapapeles cambió en el camino y su hash no coincide; ejecuta el comando de nuevo
+error-clipboard-image-only = el portapapeles del punto contiene una imagen y no texto; usa --image <path> para guardar la imagen
+error-clipboard-image-stdout-json = --json y --image - escriben ambos en la salida estándar; indica una ruta de archivo en --image
+error-clipboard-no-data-control = la sesión gráfica del punto no da al servicio acceso al portapapeles; una sesión GNOME no ofrece el protocolo data-control
+error-clipboard-no-display = el punto no tiene sesión gráfica, así que no tiene portapapeles; inicia una sesión de escritorio en el punto
+error-clipboard-no-text = indica el texto, --stdin o --file <path>
+error-clipboard-not-png = la imagen no es un archivo PNG; el portapapeles solo admite imágenes PNG
+error-clipboard-not-text = el texto no es UTF-8 válido; el portapapeles solo admite texto UTF-8
+error-clipboard-pasteboard-denied = macOS rechazó la lectura del pasteboard; permite el servicio en el ajuste «Pegar desde otras apps»
+error-clipboard-text-and-input = con --stdin o --file, indica solo el punto
+error-clipboard-watch-image-folder = con --watch, --image toma una carpeta, no -
+msg-clipboard-progress = { $bytes } bytes, { $rate } bytes/s, { $secs } s
+msg-clipboard-watch-busy = se omitió un cambio: el portapapeles del punto siguió ocupado
+msg-clipboard-watch-item = seq { $seq } de { $origin }: { $type }, { $size } bytes
+msg-clipboard-watch-mixed = seq { $seq } de { $origin }: texto, { $text } bytes, e imagen, { $image } bytes
+msg-clipboard-watch-skipped = seq { $seq } de { $origin }: se omitió un elemento oculto o transitorio; --include-concealed lo muestra

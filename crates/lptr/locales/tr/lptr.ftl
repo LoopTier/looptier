@@ -310,7 +310,6 @@ label-attached = Bağlı
 label-creator = Oluşturan
 label-client = İstemci
 kind-interactive = etkileşimli
-kind-control = control
 
 # -- The process table --
 header-id = KİMLİK
@@ -401,3 +400,24 @@ usage-file-mv-empty-path = file mv her iki tarafta da yol ister. Boş yol hiçbi
 usage-file-recursive-stdin = - (stdin) --recursive ile çalışmaz. Yerel bir klasör belirtin.
 usage-file-recursive-stdout = - (stdout) --recursive ile çalışmaz. Yerel bir klasör belirtin.
 usage-file-rm-empty-path = file rm bir yol ister. Boş yol hiçbir dosyayı belirtmez. Ana klasörü belirtmek için ~ yazın.
+
+# Clipboard
+error-clipboard-busy = noktanın panosu meşgul; komutu yeniden çalıştırın
+error-clipboard-empty = noktanın panosu boş
+error-clipboard-empty-text = metin boş; panoyu boşaltmak bir komut değildir
+error-clipboard-hash-mismatch = pano öğesi yolda değişti ve karması eşleşmiyor; komutu yeniden çalıştırın
+error-clipboard-image-only = noktanın panosunda bir görsel var, metin yok; görseli kaydetmek için --image <path> kullanın
+error-clipboard-image-stdout-json = --json ve --image - ikisi de standart çıktıya yazar; --image için bir dosya yolu verin
+error-clipboard-no-data-control = noktanın ekran oturumu hizmete panoya erişim vermiyor; GNOME oturumu data-control protokolünü sunmaz
+error-clipboard-no-display = noktanın ekran oturumu yok, bu yüzden panosu yok; noktada bir masaüstü oturumu açın
+error-clipboard-no-text = metni, --stdin ya da --file <path> verin
+error-clipboard-not-png = görsel bir PNG dosyası değil; pano yalnızca PNG görsellerini kabul eder
+error-clipboard-not-text = metin geçerli UTF-8 değil; pano yalnızca UTF-8 metnini kabul eder
+error-clipboard-pasteboard-denied = macOS pasteboard okumasını reddetti; hizmete "Diğer Uygulamalardan Yapıştır" ayarında izin verin
+error-clipboard-text-and-input = --stdin veya --file ile yalnızca noktayı verin
+error-clipboard-watch-image-folder = --watch ile --image bir klasör alır, - almaz
+msg-clipboard-progress = { $bytes } bayt, { $rate } bayt/sn, { $secs } sn
+msg-clipboard-watch-busy = bir değişiklik atlandı: noktanın panosu meşgul kaldı
+msg-clipboard-watch-item = seq { $seq } kaynak { $origin }: { $type }, { $size } bayt
+msg-clipboard-watch-mixed = seq { $seq } kaynak { $origin }: metin, { $text } bayt, ve görsel, { $image } bayt
+msg-clipboard-watch-skipped = seq { $seq } kaynak { $origin }: gizli veya geçici bir öğe atlandı; --include-concealed onu gösterir

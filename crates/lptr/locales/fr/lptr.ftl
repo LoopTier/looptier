@@ -317,7 +317,6 @@ label-attached = Connectés
 label-creator = Créateur
 label-client = Client
 kind-interactive = interactif
-kind-control = control
 
 # -- The process table --
 header-id = ID
@@ -408,3 +407,24 @@ usage-file-mv-empty-path = file mv exige un chemin des deux côtés. Un chemin v
 usage-file-recursive-stdin = - (stdin) ne fonctionne pas avec --recursive. Indiquez un dossier local.
 usage-file-recursive-stdout = - (stdout) ne fonctionne pas avec --recursive. Indiquez un dossier local.
 usage-file-rm-empty-path = file rm exige un chemin. Un chemin vide ne désigne aucun fichier. Pour désigner le dossier personnel, écrivez ~.
+
+# Clipboard
+error-clipboard-busy = le presse-papiers du point est occupé ; exécutez la commande de nouveau
+error-clipboard-empty = le presse-papiers du point est vide
+error-clipboard-empty-text = le texte est vide ; vider le presse-papiers n'est pas une commande
+error-clipboard-hash-mismatch = l'élément du presse-papiers a changé en route et son hash ne correspond pas ; exécutez la commande de nouveau
+error-clipboard-image-only = le presse-papiers du point contient une image et pas de texte ; utilisez --image <path> pour enregistrer l'image
+error-clipboard-image-stdout-json = --json et --image - écrivent tous deux sur la sortie standard ; donnez à --image un chemin de fichier
+error-clipboard-no-data-control = la session graphique du point ne donne au service aucun accès au presse-papiers ; une session GNOME n'offre pas le protocole data-control
+error-clipboard-no-display = le point n'a pas de session graphique, donc pas de presse-papiers ; ouvrez une session de bureau sur le point
+error-clipboard-no-text = donnez le texte, --stdin ou --file <path>
+error-clipboard-not-png = l'image n'est pas un fichier PNG ; le presse-papiers accepte uniquement les images PNG
+error-clipboard-not-text = le texte n'est pas de l'UTF-8 valide ; le presse-papiers accepte uniquement le texte UTF-8
+error-clipboard-pasteboard-denied = macOS a refusé la lecture du pasteboard ; autorisez le service dans le réglage « Coller depuis d'autres apps »
+error-clipboard-text-and-input = avec --stdin ou --file, donnez le point seul
+error-clipboard-watch-image-folder = avec --watch, --image prend un dossier, pas -
+msg-clipboard-progress = { $bytes } octets, { $rate } octets/s, { $secs } s
+msg-clipboard-watch-busy = changement ignoré : le presse-papiers du point est resté occupé
+msg-clipboard-watch-item = seq { $seq } de { $origin } : { $type }, { $size } octets
+msg-clipboard-watch-mixed = seq { $seq } de { $origin } : texte, { $text } octets, et image, { $image } octets
+msg-clipboard-watch-skipped = seq { $seq } de { $origin } : élément masqué ou transitoire ignoré ; --include-concealed l'affiche
