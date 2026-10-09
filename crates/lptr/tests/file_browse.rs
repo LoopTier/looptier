@@ -664,3 +664,147 @@ async fn gate_errors() {
         output.stderr
     );
 }
+
+/// A name that is not valid UTF-8 travels as bytes.
+///
+/// The folder `raw` of the home holds the file `bad<0xff>name`. `file
+/// ls` prints the name with the escape `\xff`. `file ls --json` keeps
+/// that escaped text under `name` and adds the bytes under
+/// `name_bytes`. `file get -r` of the folder writes a local file whose
+/// name holds the same bytes, with the same content. The command line
+/// takes no name that is not UTF-8, so the get names the folder.
+///
+/// Falsification: print the name with a lossy conversion in
+/// `visible_bytes`. The byte 0xff then prints as U+FFFD, and the test
+/// goes RED. Leave out the bytes in `put_bytes`. The JSON then has no
+/// `name_bytes`, and the test goes RED. Give the tree writer of `file
+/// get` a lossy name. The local name then differs, and the test goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the file system of macOS refuses a name that is not UTF-8"
+)]
+async fn non_utf8_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let browse = Browse::start().await;
+    let name: &[u8] = b"bad\xffname";
+    let folder = browse.home().join("raw");
+    std::fs::create_dir(&folder).expect("mkdir");
+    write_file(
+        &folder.join(std::ffi::OsStr::from_bytes(name)),
+        b"raw bytes",
+        FIXED_TIME,
+    );
+
+    let output = browse.file(&["ls", &browse.remote("raw")]).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(
+        names(&output),
+        vec![r"bad\xffname".to_string()],
+        "the text output shows the escape"
+    );
+
+    let output = browse.file(&["ls", &browse.remote("raw"), "--json"]).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let entry = &json(&output)["entries"][0];
+    assert_eq!(entry["name"], r"bad\xffname", "the escaped text: {entry}");
+    assert_eq!(
+        entry["name_bytes"],
+        serde_json::json!(name),
+        "the JSON carries the bytes: {entry}"
+    );
+
+    let local = tempfile::TempDir::new().expect("the local folder must exist");
+    let copy = local.path().join("copy");
+    let output = browse
+        .file(&[
+            "get",
+            &browse.remote("raw"),
+            copy.to_str().expect("UTF-8"),
+            "-r",
+        ])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let got: Vec<Vec<u8>> = std::fs::read_dir(&copy)
+        .expect("the copy must exist")
+        .map(|entry| entry.expect("an entry").file_name().as_bytes().to_vec())
+        .collect();
+    assert_eq!(
+        got,
+        vec![name.to_vec()],
+        "the local name holds the same bytes"
+    );
+    assert_eq!(
+        std::fs::read(copy.join(std::ffi::OsStr::from_bytes(name))).expect("read"),
+        b"raw bytes"
+    );
+}
+
+/// A remote path whose first part looks like a Point prefix follows the
+/// scp rule.
+///
+/// The Controller has a stored default Point. The home of that Point
+/// holds a folder `abcd:x` and a folder `abcd`. `file ls abcd:x` reads
+/// `abcd` as a Point prefix. No linked Point matches it, so the command
+/// fails with the line of a missing link and lists nothing. `file ls ./abcd:x` lists the folder `abcd:x` of
+/// the default Point. `file ls abcd` lists the folder `abcd` of the
+/// default Point.
+///
+/// Falsification: take the text before any colon as the Point in
+/// `split_remote`. `./abcd:x` then names the Point `./abcd`, and the
+/// test goes RED. Make a prefix need five characters. `abcd:x` then
+/// lists the folder of the default Point, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefix_like_segment() {
+    use common::default_point::Points;
+    let points = Points::start(&["office"]).await;
+    let root = tempfile::TempDir::new().expect("the fixture root must exist");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join("abcd:x")).expect("mkdir");
+    std::fs::create_dir_all(home.join("abcd")).expect("mkdir");
+    write_file(&home.join("abcd:x").join("in-colon.txt"), b"c", FIXED_TIME);
+    write_file(&home.join("abcd").join("in-plain.txt"), b"p", FIXED_TIME);
+    points.targets[0].daemon().files().set_home(home);
+    let output = points.run(&["point", "use", &points.prefix(0, 8)]).await;
+    assert_eq!(output.code, 0, "point use must pass: {}", output.stderr);
+
+    let output = points.run(&["file", "ls", "abcd:x"]).await;
+    assert_eq!(output.code, 1, "abcd names a Point: {}", output.stderr);
+    assert!(output.stdout.is_empty(), "nothing is listed");
+    if points.full_id(0).to_ascii_lowercase().starts_with("abcd") {
+        // The Device ID of the Target starts with the prefix. The path
+        // `x` then does not exist on that Point.
+        assert!(
+            output.stderr.contains("does not exist"),
+            "{}",
+            output.stderr
+        );
+    } else {
+        // The Service resolves the prefix, and no linked Point matches
+        // it.
+        assert!(
+            output
+                .stderr
+                .contains("no link with the target point exists"),
+            "the prefix matches no Point: {}",
+            output.stderr
+        );
+    }
+
+    let output = points.run(&["file", "ls", "./abcd:x"]).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(
+        names(&output),
+        vec!["in-colon.txt".to_string()],
+        "./abcd:x is the folder of the default Point"
+    );
+
+    let output = points.run(&["file", "ls", "abcd"]).await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(
+        names(&output),
+        vec!["in-plain.txt".to_string()],
+        "abcd is the folder of the default Point"
+    );
+}
