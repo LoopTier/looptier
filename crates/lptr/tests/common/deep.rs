@@ -148,7 +148,7 @@ impl LongTree {
     ///
     /// The chain is chosen so that byte 4096 of the long path is inside
     /// a character. A cut of the path at 4096 bytes thus splits that
-    /// character, and a cut at a character boundary keeps 4095 bytes.
+    /// character. A cut at a character boundary keeps 4095 bytes.
     pub fn make_wide(tree: &Path) -> Self {
         // The long name starts at byte `start` of the path. Its
         // continuation bytes stand at odd offsets in the name.
@@ -158,8 +158,8 @@ impl LongTree {
     }
 
     /// Make the tree with the file name `long`. The chain fills the
-    /// absolute path, and `fits` accepts the start of the long name
-    /// in the path below the root.
+    /// absolute path. `fits` accepts the start of the long name in the
+    /// path below the root.
     fn make_with(tree: &Path, long: String, fits: impl Fn(usize) -> bool) -> Self {
         std::fs::create_dir(tree).expect("mkdir tree");
         let root = tree.as_os_str().len();
