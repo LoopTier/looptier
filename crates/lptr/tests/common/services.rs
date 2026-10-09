@@ -463,7 +463,9 @@ impl Output {
     /// The end event of a transfer with `--json`.
     ///
     /// Every line before the last is a progress event, and its byte
-    /// count never falls. The last line is the end event.
+    /// count never falls. The last line is the end event. A file above
+    /// one chunk has at least one progress event. The last progress
+    /// event holds the full size, as [`check_last_progress`] reads it.
     pub fn transfer_end(&self) -> serde_json::Value {
         let events = self.json_lines();
         let (end, progress) = events
@@ -477,8 +479,97 @@ impl Output {
             bytes = now;
         }
         assert_eq!(end["type"], "end", "{events:?}");
+        let size = end["size"].as_u64().expect("the end must hold the size");
+        if size > ONE_CHUNK {
+            assert!(
+                !progress.is_empty(),
+                "a file above one chunk has progress events: {events:?}"
+            );
+        }
+        if let Some(last) = progress.last() {
+            check_last_progress(last, size);
+        }
         end.clone()
     }
+}
+
+/// The most data bytes of one chunk.
+#[allow(dead_code)]
+pub const ONE_CHUNK: u64 = lptr_cap_files::files_msg::MAX_CHUNK_BYTES as u64;
+
+/// Check the last progress event of one file.
+///
+/// The event holds the full size. Its time is above zero, and so is its
+/// rate when the file has bytes.
+#[allow(dead_code)]
+pub fn check_last_progress(event: &serde_json::Value, size: u64) {
+    assert_eq!(event["type"], "progress", "{event}");
+    assert_eq!(
+        event["bytes"], size,
+        "the last event has the full count: {event}"
+    );
+    let rate = event["rate"].as_u64().expect("the rate must be a number");
+    let secs = event["secs"].as_f64().expect("the time must be a number");
+    assert!(secs > 0.0, "the time is above zero: {event}");
+    if size > 0 {
+        assert!(rate > 0, "the rate is above zero: {event}");
+    }
+}
+
+/// The draws of a progress line in the raw bytes of a pty.
+///
+/// Each draw starts with a carriage return and a digit, and ends with
+/// the erase of the line tail.
+#[allow(dead_code)]
+pub fn progress_draws(raw: &str) -> Vec<String> {
+    raw.split('\r')
+        .filter(|part| part.starts_with(|first: char| first.is_ascii_digit()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The parts of a progress line: `<bytes>/<total> bytes, <rate>
+/// bytes/s, <seconds> s`.
+///
+/// The answer is the bytes, the total, the rate, and the seconds, or
+/// nothing for another text.
+#[allow(dead_code)]
+pub fn progress_parts(text: &str) -> Option<(u64, u64, u64, f64)> {
+    let (bytes, rest) = text.split_once('/')?;
+    let (total, rest) = rest.split_once(" bytes, ")?;
+    let (rate, rest) = rest.split_once(" bytes/s, ")?;
+    let secs = rest.strip_suffix(" s")?;
+    Some((
+        bytes.parse().ok()?,
+        total.parse().ok()?,
+        rate.parse().ok()?,
+        secs.parse().ok()?,
+    ))
+}
+
+/// Whether a text has the form of the progress line of a total, with
+/// no more bytes than the total.
+#[allow(dead_code)]
+pub fn is_progress_line(text: &str, total: u64) -> bool {
+    progress_parts(text).is_some_and(|(bytes, of, _, _)| of == total && bytes <= total)
+}
+
+/// Check the full row of one file on a screen.
+///
+/// The row shows the full count of the file and a rate above zero. The
+/// answer is the time of the row. The row shows it with one decimal, so
+/// a short transfer shows zero.
+#[allow(dead_code)]
+pub fn check_full_row(row: &str, size: u64) -> f64 {
+    let (bytes, total, rate, secs) =
+        progress_parts(row.trim_end()).unwrap_or_else(|| panic!("a progress row: {row:?}"));
+    assert_eq!(
+        (bytes, total),
+        (size, size),
+        "the row has the full count: {row:?}"
+    );
+    assert!(rate > 0, "the row has a rate above zero: {row:?}");
+    secs
 }
 
 /// A command process that ends when the guard drops.

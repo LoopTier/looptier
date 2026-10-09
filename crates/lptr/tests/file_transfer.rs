@@ -18,7 +18,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::services::{Fixture, Guard, Output, wait_for_output};
+use common::services::{
+    Fixture, Guard, Output, check_full_row, check_last_progress, is_progress_line, progress_draws,
+    wait_for_output,
+};
 use sha2::{Digest, Sha256};
 
 /// The bound of a cleanup after a cancel, as the case states it.
@@ -1633,53 +1636,28 @@ async fn put_checks_the_answer_of_the_target() {
     );
 }
 
-/// The draws of a progress line in the raw bytes of a pty.
-///
-/// Each draw starts with a carriage return and a digit, and ends with
-/// the erase of the line tail.
-fn progress_draws(raw: &str) -> Vec<String> {
-    raw.split('\r')
-        .filter(|part| part.starts_with(|first: char| first.is_ascii_digit()))
-        .map(str::to_string)
-        .collect()
-}
-
-/// Whether a text has the form of the progress line: `<bytes>/<total>
-/// bytes, <rate> bytes/s, <seconds> s`.
-fn is_progress_line(text: &str, total: u64) -> bool {
-    let Some((bytes, rest)) = text.split_once('/') else {
-        return false;
-    };
-    let Some((total_text, rest)) = rest.split_once(" bytes, ") else {
-        return false;
-    };
-    let Some((rate, rest)) = rest.split_once(" bytes/s, ") else {
-        return false;
-    };
-    let Some(secs) = rest.strip_suffix(" s") else {
-        return false;
-    };
-    bytes.parse::<u64>().is_ok_and(|bytes| bytes <= total)
-        && total_text.parse::<u64>() == Ok(total)
-        && rate.parse::<u64>().is_ok()
-        && secs.parse::<f64>().is_ok()
-}
-
-/// `file get` of a 64 MiB file shows its progress by where stderr goes.
+/// `file get` and `file put` of a 64 MiB file show their progress by
+/// where stderr goes.
 ///
 /// With stderr on a pty, the pty shows one line with the bytes, the
 /// total, the rate, and the time. Each draw rewrites that line in place
 /// after a carriage return, and the line ends once. The screen then
-/// holds one progress row with the full count. With stderr on a pipe,
-/// stderr stays empty. With `--json`, stdout holds progress events and
-/// then the end event. Each copy has the hash of the source.
+/// holds one progress row with the full count, a rate, and a time above
+/// zero. With stderr on a pipe, stderr stays empty. With `--json`,
+/// stdout holds progress events and then the end event, for a get and
+/// for a put. The last event has the full count, a rate, and a time
+/// above zero. With `--json` and stderr alone on a pty, the pty gets
+/// nothing. Each copy has the hash of the source.
 ///
 /// Falsification: let `Progress::new` show the line when stderr is no
 /// terminal. The pipe then gets the line, and the test goes RED. Draw
 /// each state on a new line. The screen then shows more than one
 /// progress row, and the test goes RED. Print no event in
 /// `Progress::draw`. The JSON stdout then holds the end event alone,
-/// and the test goes RED.
+/// and the test goes RED. Let `Progress::new` show the line on a
+/// terminal also with `--json`. The pty of stderr then gets the line,
+/// and the test goes RED. Give `run_put` a hidden progress. The put
+/// then prints the end event alone, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn progress_tty_and_pipe() {
     use common::pty::PtyClient;
@@ -1747,11 +1725,8 @@ async fn progress_tty_and_pipe() {
         1,
         "the screen holds one progress row: {screen:?}"
     );
-    assert!(
-        is_progress_line(rows[0].trim_end(), size)
-            && rows[0].starts_with(&format!("{size}/{size} bytes")),
-        "the row shows the full count: {screen:?}"
-    );
+    let secs = check_full_row(rows[0], size);
+    assert!(secs > 0.0, "the row has a time above zero: {screen:?}");
 
     // Step 2: stderr on a pipe, then `--json`.
     let output = transfer.file(&["get", &remote, "pipe.bin"]).await;
@@ -1785,12 +1760,81 @@ async fn progress_tty_and_pipe() {
             "each event has the rate and the time: {event}"
         );
     }
-    assert_eq!(
-        progress.last().map(|event| event["bytes"].clone()),
-        Some(serde_json::Value::from(size)),
-        "the last progress event has the full count"
-    );
+    check_last_progress(&progress[progress.len() - 1], size);
     assert_eq!(end["size"], size);
     assert_eq!(end["sha256"], expected);
     assert_eq!(sha_of(&transfer.local().join("json.bin")), expected);
+
+    // Step 3: `--json` with stderr alone on a pty.
+    let pty_copy = transfer.local().join("pty-json.bin");
+    let arguments = [
+        "file".to_string(),
+        "get".to_string(),
+        remote.clone(),
+        pty_copy.to_str().expect("UTF-8").to_string(),
+        "--json".to_string(),
+    ];
+    let dir = transfer.fixture.controllers[0].dir().to_path_buf();
+    let (status, raw, stdout) = tokio::task::spawn_blocking(move || {
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let mut client = PtyClient::spawn_error_only(&dir, &arguments, &[], 120, 24);
+        let mut pipe = client.take_stdout().expect("the output goes to a pipe");
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        });
+        let status = client.wait_exit(STATE_BOUND);
+        let raw = client.raw_text();
+        // The drop ends a command that outlived the bound, so the pipe
+        // closes and the reader ends.
+        drop(client);
+        let stdout = reader.join().expect("the reader must not panic");
+        (status, raw, stdout)
+    })
+    .await
+    .expect("the pty task must end");
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the get with stderr on a pty exits 0: {status:?} {raw:?}"
+    );
+    assert!(raw.is_empty(), "--json draws nothing on the pty: {raw:?}");
+    let output = Output {
+        code: 0,
+        stdout,
+        stderr: String::new(),
+    };
+    let end = output.transfer_end();
+    assert!(
+        output.json_lines().len() >= 3,
+        "stdout holds progress events: {}",
+        output.stdout_text()
+    );
+    assert_eq!(end["sha256"], expected);
+    assert_eq!(sha_of(&pty_copy), expected);
+
+    // Step 4: `file put --json`.
+    let output = transfer
+        .file(&["put", "json.bin", &transfer.remote("put.bin"), "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert!(
+        output.stderr.is_empty(),
+        "--json draws no line on stderr: {:?}",
+        output.stderr
+    );
+    let end = output.transfer_end();
+    let events = output.json_lines();
+    let progress = &events[..events.len() - 1];
+    assert!(
+        progress.len() >= 2,
+        "the put prints progress events: {events:?}"
+    );
+    for event in progress {
+        assert_eq!(event["total"], size, "{event}");
+    }
+    check_last_progress(&progress[progress.len() - 1], size);
+    assert_eq!(end["size"], size);
+    assert_eq!(end["sha256"], expected);
+    assert_eq!(sha_of(&transfer.home().join("put.bin")), expected);
 }

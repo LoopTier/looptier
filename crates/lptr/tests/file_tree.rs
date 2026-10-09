@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::services::{Fixture, Guard, Output, wait_for_output_within};
+use common::services::{
+    Fixture, Guard, Output, check_full_row, check_last_progress, progress_draws, progress_parts,
+    wait_for_output_within,
+};
 use sha2::{Digest, Sha256};
 
 /// One MiB.
@@ -1415,4 +1418,266 @@ async fn large_file_above_4_gib() {
     assert_eq!(sha_of(&copy), expected, "the hash matches");
     let document = output.transfer_end();
     assert_eq!(document["size"], 5 * 1024 * MIB);
+}
+
+/// The files of the progress test: the name and the size, in the order
+/// of the walk.
+const PROGRESS_FILES: [(&str, u64); 2] = [("a.bin", 24 * MIB), ("b.bin", 8 * MIB)];
+
+/// The bound of one tree command on a pty.
+const PTY_COMMAND_BOUND: Duration = Duration::from_secs(120);
+
+/// Run one `lptr file` command with the three streams on a pty.
+///
+/// The answer is the exit status, the raw output, and the screen.
+async fn file_on_pty(
+    tree: &Tree,
+    arguments: Vec<String>,
+) -> (Option<std::process::ExitStatus>, String, String) {
+    let dir = tree.fixture.controllers[0].dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut all = vec!["file"];
+        all.extend(arguments.iter().map(String::as_str));
+        let mut client = common::pty::PtyClient::spawn(&dir, &all, &[], 120, 40);
+        let status = client.wait_exit(PTY_COMMAND_BOUND);
+        (status, client.raw_text(), client.screen_text())
+    })
+    .await
+    .expect("the pty task must end")
+}
+
+/// Check the progress lines of a tree transfer on a pty.
+///
+/// Each draw shows the bytes, the total, the rate, and the time of one
+/// file. The draws of a file come together, in the order of the walk.
+/// The count starts again for each file and never passes its total.
+/// The line of each file ends once. The screen then holds one row per
+/// file with its full count and a rate.
+fn check_tree_rows(raw: &str, screen: &str) {
+    let draws = progress_draws(raw);
+    let mut file = 0;
+    let mut bytes = 0;
+    for draw in &draws {
+        let text = draw
+            .strip_suffix("\x1b[K")
+            .or_else(|| draw.strip_suffix("\x1b[K\n"))
+            .unwrap_or_else(|| panic!("each draw erases the tail of the line: {draw:?}"));
+        let (now, total, _, _) =
+            progress_parts(text).unwrap_or_else(|| panic!("a progress line: {text:?}"));
+        if PROGRESS_FILES
+            .get(file)
+            .is_some_and(|(_, size)| *size != total)
+        {
+            file += 1;
+            bytes = 0;
+        }
+        assert!(
+            PROGRESS_FILES
+                .get(file)
+                .is_some_and(|(_, size)| *size == total),
+            "the draws of each file come in the order of the walk: {draws:?}"
+        );
+        assert!(
+            now >= bytes && now <= total,
+            "the count of a file starts again and stays within its total: {draws:?}"
+        );
+        bytes = now;
+    }
+    assert_eq!(
+        file,
+        PROGRESS_FILES.len() - 1,
+        "each file has draws: {draws:?}"
+    );
+    assert_eq!(
+        raw.matches('\n').count(),
+        PROGRESS_FILES.len(),
+        "the line of each file ends once: {raw:?}"
+    );
+    let rows: Vec<&str> = screen
+        .lines()
+        .filter(|row| row.contains(" bytes/s, "))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        PROGRESS_FILES.len(),
+        "the screen holds one progress row per file: {screen:?}"
+    );
+    for (row, (_, size)) in rows.iter().zip(PROGRESS_FILES) {
+        check_full_row(row, size);
+    }
+}
+
+/// Check the JSON lines of a tree transfer.
+///
+/// The progress events of each file come before the entry line of that
+/// file. Their count starts again for each file and never falls. The
+/// last event of a file has its full count, a rate, and a time. The
+/// clock starts again for each file. The end line comes last.
+fn check_tree_events(output: &Output) {
+    let events = output.json_lines();
+    let (end, lines) = events.split_last().expect("the output must hold the end");
+    assert_eq!(end["type"], "end", "the end comes last: {events:?}");
+    assert_eq!(end["files"], PROGRESS_FILES.len(), "{end}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| line["type"] == "progress" || line["type"] == "entry"),
+        "only progress and entry lines come before the end: {events:?}"
+    );
+    let mut last_secs = Vec::new();
+    for (name, size) in PROGRESS_FILES {
+        let entry = lines
+            .iter()
+            .position(|line| line["type"] == "entry" && line["rel"] == name)
+            .unwrap_or_else(|| panic!("{name} has an entry line: {events:?}"));
+        assert_eq!(lines[entry]["status"], "written", "{events:?}");
+        let progress: Vec<(usize, &serde_json::Value)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line["type"] == "progress" && line["total"] == size)
+            .collect();
+        assert!(
+            progress.len() >= 2,
+            "{name} has progress events: {events:?}"
+        );
+        let mut bytes = 0;
+        for (index, event) in &progress {
+            assert!(
+                *index < entry,
+                "the progress of {name} comes before its entry: {events:?}"
+            );
+            let now = event["bytes"].as_u64().expect("the bytes must be a number");
+            assert!(
+                now >= bytes && now <= size,
+                "the count of {name} starts again and never falls: {events:?}"
+            );
+            bytes = now;
+        }
+        let first = progress[0].1["secs"].as_f64().expect("the time");
+        let last = progress[progress.len() - 1].1;
+        check_last_progress(last, size);
+        last_secs.push((first, last["secs"].as_f64().expect("the time")));
+    }
+    for pair in last_secs.windows(2) {
+        assert!(
+            pair[1].0 < pair[0].1,
+            "the clock starts again for each file: {last_secs:?}"
+        );
+    }
+}
+
+/// A tree transfer shows the progress of each file, for a put and for a
+/// get.
+///
+/// The tree holds two files of 24 MiB and 8 MiB. With the streams on a
+/// pty, each file has one line that is rewritten in place. The count
+/// starts again for each file, and each line ends once. The screen
+/// then holds one row per file with the full count. A second put meets
+/// two existing files. Each skip line then starts a row of its own, and
+/// no progress row holds it. With `--json`, the progress events of each
+/// file come before its entry line, and the end line comes last.
+///
+/// Falsification: give the files of a tree put a hidden progress. The
+/// pty then shows no row, and the test goes RED. Let the files of a
+/// tree put share one progress. The count of the second file then
+/// passes its total, and the test goes RED. Do the same for a tree get,
+/// and the test goes RED. Let a skip line leave the progress row on
+/// the terminal. A skip line then joins a progress row, and the test
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progress_of_each_file() {
+    let tree = Tree::start().await;
+    let source = tree.local().join("tree");
+    std::fs::create_dir(&source).expect("mkdir");
+    for (fill, (name, size)) in (b'a'..).zip(PROGRESS_FILES) {
+        let len = usize::try_from(size).expect("the size fits");
+        std::fs::write(source.join(name), vec![fill; len]).expect("write");
+    }
+    let source_text = source.to_str().expect("UTF-8").to_string();
+
+    // Step 1: a tree put on a pty.
+    let (status, raw, screen) = file_on_pty(
+        &tree,
+        vec![
+            "put".into(),
+            "-r".into(),
+            source_text.clone(),
+            tree.remote("~"),
+        ],
+    )
+    .await;
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the put on a pty exits 0: {status:?} {raw:?}"
+    );
+    check_tree_rows(&raw, &screen);
+    for (name, _) in PROGRESS_FILES {
+        assert_eq!(
+            sha_of(&tree.home().join("tree").join(name)),
+            sha_of(&source.join(name)),
+            "{name} arrives"
+        );
+    }
+
+    // Step 2: the same put meets the two files.
+    let (status, raw, screen) = file_on_pty(
+        &tree,
+        vec!["put".into(), "-r".into(), source_text, tree.remote("~")],
+    )
+    .await;
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(1),
+        "a conflict exits 1: {raw:?}"
+    );
+    for (name, _) in PROGRESS_FILES {
+        let skip = format!("skipped {name}: exists");
+        let rows: Vec<&str> = screen.lines().filter(|row| row.contains(&skip)).collect();
+        assert_eq!(rows.len(), 1, "{name} is listed once: {screen:?}");
+        assert!(
+            rows[0].starts_with(&skip),
+            "the skip line starts a row of its own: {screen:?}"
+        );
+    }
+
+    // Step 3: a tree put with `--json`.
+    std::fs::create_dir(tree.home().join("json")).expect("mkdir");
+    let output = tree
+        .file(&["put", "-r", "tree", &tree.remote("json"), "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    check_tree_events(&output);
+
+    // Step 4: a tree get on a pty.
+    let back = tree.local().join("back");
+    std::fs::create_dir(&back).expect("mkdir");
+    let (status, raw, screen) = file_on_pty(
+        &tree,
+        vec![
+            "get".into(),
+            "-r".into(),
+            tree.remote("tree"),
+            back.to_str().expect("UTF-8").to_string(),
+        ],
+    )
+    .await;
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the get on a pty exits 0: {status:?} {raw:?}"
+    );
+    check_tree_rows(&raw, &screen);
+
+    // Step 5: a tree get with `--json`.
+    let output = tree
+        .file(&["get", "-r", &tree.remote("tree"), "copy", "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    check_tree_events(&output);
+    for (name, _) in PROGRESS_FILES {
+        let expected = sha_of(&source.join(name));
+        assert_eq!(sha_of(&back.join("tree").join(name)), expected);
+        assert_eq!(sha_of(&tree.local().join("copy").join(name)), expected);
+    }
 }
