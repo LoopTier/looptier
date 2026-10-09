@@ -208,12 +208,20 @@ fn lines_carry_every_field() {
     let pid = i32::try_from(other.id()).expect("the process ID must fit");
     // The start of a command returns before the kernel shows its new
     // arguments. Until then the child shows the command line of the
-    // test. The case thus waits for the arguments of `sleep` with a bound.
+    // test. The program and the arguments come from two reads, so an
+    // exec can fall between them. The case thus waits with a bound until
+    // both reads name `sleep`. An exec happens once, so both then stay.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let names_sleep = |line: &Value| {
+        line["args"] == json!(["30"])
+            && line["exe"]
+                .as_str()
+                .is_some_and(|exe| exe.ends_with("sleep"))
+    };
     let (found, found_line) = loop {
         let found = Tracked::found(pid);
         let line = found.start_line(&settings);
-        if line["args"] == json!(["30"]) || std::time::Instant::now() > deadline {
+        if names_sleep(&line) || std::time::Instant::now() > deadline {
             break (found, line);
         }
         std::thread::sleep(Duration::from_millis(10));

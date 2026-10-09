@@ -701,16 +701,19 @@ fn timed_file(controller: &Path, local: &Path, arguments: &[&str]) -> (Output, D
 
 /// The distance between two marks of the file of the tailnet case.
 ///
-/// The step is shorter than one chunk of the wire, so each chunk holds
-/// at least one mark.
+/// The step is shorter than one chunk of the wire, so each full chunk
+/// holds at least one mark. The last chunk of the tailnet file takes
+/// 6825 bytes and holds no mark. The mark at 1 GiB needs eight bytes,
+/// and one byte is left. That chunk differs from the others by its length.
 #[cfg(feature = "net-tailscale")]
 const MARK_STEP: u64 = 32 * 1024;
 
 /// Make a sparse file of `len` bytes that holds its own offset every
 /// [`MARK_STEP`] bytes.
 ///
-/// Each chunk of a transfer holds a mark of its own. A chunk that moves,
-/// repeats, or goes thus changes the hash. Only one page per mark takes
+/// Each full chunk of a transfer holds a mark of its own. A full chunk
+/// that moves, repeats, or goes thus changes the hash. A mark that does
+/// not fit before `len` stays out. Only one page per mark takes
 /// space on the disk.
 #[cfg(feature = "net-tailscale")]
 fn marked(path: &Path, len: u64) {
@@ -737,8 +740,8 @@ fn rate(bytes: u64, took: Duration) -> f64 {
 /// One gibibyte and one byte goes both ways over a headscale tailnet,
 /// and the hash matches on both ends. The Session refreshes its keys
 /// inside the run. The case prints the rate of each direction and
-/// writes it to the fixture log. The file holds a mark in each chunk, so
-/// a chunk out of order changes the hash.
+/// writes it to the fixture log. The file holds a mark in each full
+/// chunk, so a full chunk out of order changes the hash.
 ///
 /// Two Services join one tailnet and reach no discovery daemon. The
 /// Target runs with a temporary `HOME` and writes its debug records. The
