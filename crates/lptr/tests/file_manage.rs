@@ -1022,26 +1022,24 @@ async fn rm_skips_a_folder_deeper_than_the_bound() {
 ///
 /// The chain has 129 levels of 40-byte names, so its path below the
 /// root takes 5288 bytes. No call of the system takes a path that long.
-/// The test therefore makes two chains below the bound and moves one
-/// into the other. Each name holds two-byte characters, so the cut at
-/// 4096 bytes falls inside a character.
+/// The test therefore makes and reads the chain through descriptors,
+/// one name per call. Each name holds two-byte characters, so the cut
+/// at 4096 bytes falls inside a character.
 ///
 /// Falsification: let the Target send the whole path. The report then
 /// does not encode, the skipped line never prints, and the test goes
-/// RED.
+/// RED. Let the Target remove the skipped folder: the walk down the
+/// chain then misses its last level, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rm_skips_a_folder_with_a_long_path() {
+    use common::deep::Folder;
     let manage = Manage::start().await;
     let tree = manage.home().join("tree");
     let name = "\u{e9}".repeat(20);
-    let upper: PathBuf = std::iter::repeat_n(name.as_str(), 64).collect();
-    let lower: PathBuf = std::iter::repeat_n(name.as_str(), 65).collect();
-    std::fs::create_dir_all(tree.join(&upper)).expect("mkdir");
-    let staging = manage.home().join("staging");
-    std::fs::create_dir_all(staging.join(&lower)).expect("mkdir");
-    std::fs::write(staging.join(&lower).join("leaf"), b"L").expect("write");
-    std::fs::rename(staging.join(&name), tree.join(&upper).join(&name)).expect("move");
-    std::fs::remove_dir(&staging).expect("rmdir");
+    std::fs::create_dir(&tree).expect("mkdir");
+    Folder::open(&tree)
+        .make_chain(std::iter::repeat_n(name.as_str(), 129))
+        .write("leaf", b"L");
     for index in 0..5 {
         std::fs::write(tree.join(format!("top{index}")), b"T").expect("write");
     }
@@ -1064,7 +1062,15 @@ async fn rm_skips_a_folder_with_a_long_path() {
         "the five files at the root"
     );
     assert!((0..5).all(|index| !tree.join(format!("top{index}")).exists()));
-    assert!(tree.join(&upper).is_dir(), "the chain stays");
+    // The chain stays: each of its 129 folders opens below its parent,
+    // and the last one still holds the leaf.
+    let mut folder = Folder::open(&tree);
+    for level in 1..=129 {
+        folder = folder
+            .child(&name)
+            .unwrap_or_else(|error| panic!("level {level} of the chain stays: {error}"));
+    }
+    assert_eq!(folder.read("leaf").expect("the leaf stays"), b"L");
 }
 
 /// A dry run of a tree whose one file has a path over 4096 bytes still
