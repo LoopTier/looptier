@@ -1652,9 +1652,10 @@ fn check_tree_rows(raw: &str, screen: &str) {
 /// Each progress event names its file in `rel`. The events of each
 /// file come before the entry line of that file. Their count starts
 /// again for each file and never falls. The last event of a file has
-/// its full count, a rate, and a time. The clock starts again for each
-/// file. The end line comes last.
-fn check_tree_events(output: &Output, files: &[(&str, u64)]) {
+/// its full count, a rate, and a time. The end line comes last. The
+/// answer is the first and the last time of each file, for
+/// [`check_clock_restarts`].
+fn check_tree_events(output: &Output, files: &[(&str, u64)]) -> Vec<(f64, f64)> {
     let events = output.json_lines();
     let (end, lines) = events.split_last().expect("the output must hold the end");
     assert_eq!(end["type"], "end", "the end comes last: {events:?}");
@@ -1710,10 +1711,18 @@ fn check_tree_events(output: &Output, files: &[(&str, u64)]) {
         check_last_progress(last, size);
         last_secs.push((first, last["secs"].as_f64().expect("the time")));
     }
-    for times in last_secs.windows(2) {
+    last_secs
+}
+
+/// Check that the clock of the events starts again for each file.
+///
+/// The first time of a file is below the last time of the file before
+/// it. A shared clock would read above it.
+fn check_clock_restarts(times: &[(f64, f64)]) {
+    for pair in times.windows(2) {
         assert!(
-            times[1].0 < times[0].1,
-            "the clock starts again for each file: {last_secs:?}"
+            pair[1].0 < pair[0].1,
+            "the clock starts again for each file: {times:?}"
         );
     }
 }
@@ -1914,12 +1923,14 @@ async fn progress_of_each_file() {
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
     assert!(output.stderr.is_empty(), "{}", output.stderr);
-    check_tree_events(&output, &PROGRESS_FILES);
+    check_clock_restarts(&check_tree_events(&output, &PROGRESS_FILES));
 
     // Step 4b: the same put with the steps held until the first
     // answer. The answer loop then meets every step of the first file
     // at its answer. Only the read of the queued steps keeps the events
-    // before the entry line.
+    // before the entry line. The loop applies those steps in one burst,
+    // so the clock of the first file reads near zero. The clock thus has
+    // no observation here.
     std::fs::create_dir(tree.home().join("held-steps")).expect("mkdir");
     let output = tree
         .file_env(
@@ -1956,7 +1967,7 @@ async fn progress_of_each_file() {
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
     assert!(output.stderr.is_empty(), "{}", output.stderr);
-    check_tree_events(&output, &PROGRESS_FILES);
+    check_clock_restarts(&check_tree_events(&output, &PROGRESS_FILES));
     for (name, _) in PROGRESS_FILES {
         let expected = sha_of(&source.join(name));
         assert_eq!(sha_of(&back.join("tree").join(name)), expected);
@@ -1970,12 +1981,12 @@ async fn progress_of_each_file() {
         .file(&["put", "-r", "twins", &tree.remote("~"), "--json"])
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
-    check_tree_events(&output, &TWIN_FILES);
+    check_clock_restarts(&check_tree_events(&output, &TWIN_FILES));
     let output = tree
         .file(&["get", "-r", &tree.remote("twins"), "twins-back", "--json"])
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
-    check_tree_events(&output, &TWIN_FILES);
+    check_clock_restarts(&check_tree_events(&output, &TWIN_FILES));
     for (name, _) in TWIN_FILES {
         assert_eq!(
             sha_of(&tree.local().join("twins-back").join(name)),
