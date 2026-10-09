@@ -1197,12 +1197,7 @@ impl IpcClient {
 ///
 /// The call returns after the pick reaches the Service of the dialer.
 async fn run_the_ceremony(peer: &Service, dialer: &mut IpcClient, pick: Pick) {
-    let request_id = wait_for_inbound(peer).await;
-    let mut handles = peer
-        .daemon
-        .decision_registry()
-        .resolve_allow(&request_id)
-        .expect("the request must take the allow");
+    let mut handles = allow_inbound(peer).await;
     let view = tokio::time::timeout(STEP, handles.view_rx.recv())
         .await
         .expect("the view of the peer must arrive")
@@ -1375,12 +1370,7 @@ async fn a_client_that_ends_at_the_card_prompt_counts_a_failure() {
 
     // The person at the peer allows the offer. The dialer shows its
     // cards, and the prompt of the pick opens.
-    let request_id = wait_for_inbound(&peer).await;
-    let mut handles = peer
-        .daemon
-        .decision_registry()
-        .resolve_allow(&request_id)
-        .expect("the request must take the allow");
+    let mut handles = allow_inbound(&peer).await;
     let view = tokio::time::timeout(STEP, handles.view_rx.recv())
         .await
         .expect("the view of the peer must arrive")
@@ -1811,8 +1801,7 @@ async fn send_overlay_offer(dialer: &Service) -> IpcClient {
 async fn offer_over_overlay(dialer: &Service, peer: &Service, answer: Option<Pick>) -> ServerMsg {
     let mut client = send_overlay_offer(dialer).await;
     let Some(answer) = answer else {
-        let request_id = wait_for_inbound(peer).await;
-        peer.daemon.decision_registry().resolve_deny(&request_id);
+        deny_inbound(peer).await;
         return client.read(STEP).await;
     };
     run_the_ceremony(peer, &mut client, answer).await;
@@ -2343,12 +2332,7 @@ async fn route_before_the_answer(dialer: &Service, peer: &Service) -> Option<boo
 
     // The person at the peer allows the offer. That end shows the
     // symbols and takes no pick.
-    let request_id = wait_for_inbound(peer).await;
-    let mut handles = peer
-        .daemon
-        .decision_registry()
-        .resolve_allow(&request_id)
-        .expect("the request must take the allow");
+    let mut handles = allow_inbound(peer).await;
     let view = tokio::time::timeout(STEP, handles.view_rx.recv())
         .await
         .expect("the view of the peer must arrive")
@@ -2975,4 +2959,58 @@ async fn wait_for_inbound(service: &Service) -> String {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the offer must reach the peer");
+}
+
+/// Allow the inbound request of a Service, as the person at that end.
+///
+/// The link manager shows a request a moment before the flow registers
+/// its decision entry. The allow can therefore miss the entry at first.
+/// The call retries that miss inside the bound of one step.
+async fn allow_inbound(service: &Service) -> lptr_daemon::AllowHandles {
+    let request_id = wait_for_inbound(service).await;
+    let deadline = std::time::Instant::now() + STEP;
+    loop {
+        match service
+            .daemon
+            .decision_registry()
+            .resolve_allow(&request_id)
+        {
+            Ok(handles) => return handles,
+            Err(lptr_daemon::RegistryError::NotFound { .. })
+                if std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("the request must take the allow: {error:?}"),
+        }
+    }
+}
+
+/// Deny the inbound request of a Service, as the person at that end.
+///
+/// A deny before the flow registers its decision entry finds no entry
+/// and does nothing. The call therefore repeats the deny until the
+/// request leaves the pending list, inside the bound of one step.
+async fn deny_inbound(service: &Service) {
+    let request_id = wait_for_inbound(service).await;
+    let deadline = std::time::Instant::now() + STEP;
+    loop {
+        service.daemon.decision_registry().resolve_deny(&request_id);
+        let pending = service
+            .daemon
+            .link_manager()
+            .lock()
+            .expect("the manager lock must hold")
+            .inbound_requests()
+            .iter()
+            .any(|request| request.id_hex() == request_id);
+        if !pending {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request must take the deny"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

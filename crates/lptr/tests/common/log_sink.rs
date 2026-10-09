@@ -18,8 +18,8 @@ impl LogSink {
         Self::install_with("info")
     }
 
-    /// Capture the log of every thread of this test process, with the
-    /// level directives of `filter`.
+    /// Capture the log of every thread with one filter, such as
+    /// `info,lptr_daemon=debug`.
     pub fn install_with(filter: &str) -> Self {
         use tracing_subscriber::util::SubscriberInitExt;
         let sink = Self(Arc::new(Mutex::new(Vec::new())));

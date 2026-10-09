@@ -495,12 +495,14 @@ async fn holder_start_failure() {
 /// The holder keeps its process ID and the shell keeps counting. After
 /// the new start of the Service, a list shows the session again within 5
 /// seconds. A new attach within 5 seconds shows the counter with no gap.
+/// The Service tries the default port first, so the case carries the
+/// `lan_` prefix and runs in the serial group.
 ///
 /// Falsification: set `kill_on_drop(true)` on the holder start in
 /// `client::start`. The stop of the Service then drops the child handle
 /// and kills the holder with its shell. The count assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn session_survives_service_restart() {
+async fn lan_session_survives_service_restart() {
     let mut controller = Service::start();
     controller.serve_ipc();
     let target_dir = tempfile::TempDir::new().expect("the data directory must exist");

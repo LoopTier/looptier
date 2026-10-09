@@ -1,0 +1,48 @@
+[package]
+name = "lptr-cap-files"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LoopTier files capability: the files stream protocol, the file system work, and the stream task."
+
+[lints]
+workspace = true
+
+[features]
+# Test hooks of a transfer. They corrupt one chunk, hold a read or a
+# write at an offset, and fail a write. Only the tests of the workspace
+# turn this on.
+test-hooks = []
+
+[dependencies]
+# Every message of the files stream is one CBOR body in one DATA frame.
+ciborium = "0.2.2"
+# The home of the Service user is the base of a relative path.
+dirs = "6.0.0"
+# The temporary name of a transfer takes four random bytes.
+getrandom = "0.4"
+# The error mapping reads the raw error numbers of the system.
+libc = "0.2"
+# The error codes of the protocol cross the IPC unchanged. The IPC
+# crate holds them.
+lptr-ipc = { path = "../lptr-ipc" }
+# The frame bound of the protocol crate is the bound of one body.
+lptr-proto = { path = "../lptr-proto" }
+# A tree receiver opens each folder from its parent folder and never
+# follows a link on the way. The crate is already in the lock file.
+rustix = { version = "1.1", features = ["fs"] }
+serde = { workspace = true }
+# The data of a chunk and the hash travel as CBOR byte strings.
+serde_bytes = "0.11"
+# Both ends hash each file with SHA-256.
+sha2 = "0.11.0"
+thiserror = { workspace = true }
+# The stream task runs the file work on the blocking pool.
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+# The provider logs each request and the end of each write.
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

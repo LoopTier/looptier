@@ -185,7 +185,7 @@ fn command_rows(help: &str) -> Vec<String> {
 /// point group holds no `list` row.
 ///
 /// Falsification: drop the hide flag from one retired group. The row
-/// list then holds a ninth name and the case goes RED.
+/// list then holds a tenth name and the case goes RED.
 #[test]
 fn help_shows_control_and_grant_groups() {
     let (code, top, _) = run(&["--help"]);
@@ -209,8 +209,9 @@ fn help_shows_control_and_grant_groups() {
             "status".to_string(),
             "terminal".to_string(),
             "clipboard".to_string(),
+            "file".to_string(),
         ],
-        "the help must list the nine current groups only: {top}"
+        "the help must list the ten current groups only: {top}"
     );
 
     let (point_code, point_help, _) = run(&["point", "--help"]);

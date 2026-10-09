@@ -733,11 +733,82 @@ async fn granted_terminal_stream_passes_grant_check() {
     );
 }
 
+/// A files request names the Controller by the authenticated peer.
+///
+/// The granted peer opens a `files` stream and sends a `stat` with the
+/// `controller` field of another Point. The files provider sees the
+/// Device ID of the handshake and the name of the trust record. The
+/// home of the provider is a temporary folder, never the home of the
+/// host.
+///
+/// Falsification: let the stream gate give the adapter the forged value
+/// or no value. The provider then sees another Controller, and the test
+/// goes RED.
+#[tokio::test]
+async fn a_files_request_names_the_authenticated_controller() {
+    use lptr_cap_files::files_msg::{ControllerInfo, FilesMsg, decode, encode};
+    let fixture = Fixture::start(Relation::Grant);
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    fixture.daemon.files().set_home(home.path().to_path_buf());
+    let mut controller = fixture.linked_controller().await;
+    let stream_id = controller.open("files").await;
+    assert!(controller.answer(stream_id).await.admits());
+
+    let other = Party::new();
+    let forged = ControllerInfo {
+        id: other.device_id().full(),
+        short_id: other.device_id().short(),
+        name: "forged".to_string(),
+    };
+    let request = FilesMsg::Stat {
+        path: String::new(),
+        controller: Some(forged),
+    };
+    let frame = controller
+        .session
+        .mux_mut()
+        .build_data_frame(stream_id, &encode(&request).expect("the request encodes"))
+        .expect("the data frame must build");
+    write_frame(&mut controller.stream, &frame)
+        .await
+        .expect("the request must reach the Target");
+    let answer = loop {
+        let frame = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut controller.stream))
+            .await
+            .expect("the Target must answer inside the deadline")
+            .expect("the frame must arrive");
+        match controller.session.mux_mut().process_frame(&frame) {
+            Ok(Some(MuxEvent::Data {
+                stream_id: id,
+                data,
+            })) if id == stream_id => {
+                break decode(&data).expect("the answer decodes");
+            }
+            // A credit of the Target is no answer.
+            _ => {}
+        }
+    };
+    assert!(
+        matches!(answer, FilesMsg::StatInfo { .. }),
+        "the stat answers: {answer:?}"
+    );
+    let peer = fixture.peer.device_id();
+    assert_eq!(
+        fixture.daemon.files().last_controller(),
+        Some(ControllerInfo {
+            id: peer.full(),
+            short_id: peer.short(),
+            name: "controller".to_string(),
+        }),
+        "the provider sees the authenticated peer"
+    );
+}
+
 /// Every capability without a provider names that capability.
 ///
 /// The peer holds a grant. The Service serves the terminal and the
-/// clipboard capability. Every other purpose gets the provider refusal.
-/// The line of the CLI names that capability.
+/// files and the clipboard capability. Every other purpose gets the
+/// provider refusal. The line of the CLI names that capability.
 ///
 /// Falsification: answer every purpose with the terminal capability.
 /// The name of the refusal then stays `terminal` and the test goes RED.
@@ -747,9 +818,12 @@ async fn terminal_stream_with_grant_gets_no_provider() {
     let mut controller = fixture.linked_controller().await;
 
     for purpose in CAPABILITY_PURPOSES {
-        if purpose == Capability::Terminal.as_wire() || purpose == Capability::Clipboard.as_wire() {
-            // The Service serves this capability. Its own case covers
-            // the admission of that stream.
+        if purpose == Capability::Terminal.as_wire()
+            || purpose == Capability::Files.as_wire()
+            || purpose == Capability::Clipboard.as_wire()
+        {
+            // The Service serves these capabilities. The cases of each
+            // provider cover the admission of its stream.
             continue;
         }
         let stream_id = controller.open(purpose).await;

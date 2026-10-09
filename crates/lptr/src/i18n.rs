@@ -413,7 +413,13 @@ impl Catalog {
                         result.push(c);
                     }
                 }
-                return result.trim().to_string();
+                // A line whose last value is missing ends with its
+                // separator. The line then stops before that separator.
+                return result
+                    .trim()
+                    .trim_end_matches([':', '\u{FF1A}'])
+                    .trim_end()
+                    .to_string();
             }
             return format!("{key}: {detail}");
         }
@@ -1729,6 +1735,73 @@ demo-multi =
             name, "Name",
             "a broken locale folder must fall back to English for missing/broken keys"
         );
+    }
+
+    /// The `protected_folder` code of the files capability renders with
+    /// the folder path and the System Settings path.
+    ///
+    /// The code reaches this Point as an IPC error with the path argument.
+    /// The line runs on every platform, so each host checks its text.
+    ///
+    /// Falsification: map `protected_folder` to the key of
+    /// `permission_denied` in `lptr_ipc::file_error_key`. The line then
+    /// names no System Settings path, and the test goes RED.
+    #[test]
+    fn protected_folder_names_the_folder_and_the_settings() {
+        let cat = Catalog::english();
+        let key =
+            lptr_ipc::file_error_key(lptr_ipc::ERR_PROTECTED_FOLDER).expect("the code has a key");
+        let mut args = std::collections::BTreeMap::new();
+        args.insert(
+            lptr_ipc::FILE_ARG_PATH.to_string(),
+            "/Users/kimi/Documents".to_string(),
+        );
+        let error = lptr_ipc::IpcError::with_args(lptr_ipc::ERR_PROTECTED_FOLDER, key, args);
+        let line = cat.render_ipc_error(&error);
+        assert!(line.contains("/Users/kimi/Documents"), "{line}");
+        assert!(
+            line.contains("System Settings > Privacy & Security > Files and Folders"),
+            "{line}"
+        );
+    }
+
+    /// A files error without a path ends without a bare separator.
+    ///
+    /// The Target leaves out a path over the bound of the protocol. The
+    /// line of each locale then stops before the separator of the path.
+    ///
+    /// Falsification: keep the separator at the end of the line. The
+    /// English line then ends with a colon, and the test goes RED.
+    #[test]
+    fn a_files_error_without_a_path_ends_without_a_separator() {
+        let codes = [lptr_ipc::ERR_PERMISSION_DENIED, lptr_ipc::ERR_NAME_INVALID];
+        let english = Catalog::english();
+        let line = |cat: &Catalog, code: &'static str| {
+            let key = lptr_ipc::file_error_key(code).expect("the code has a key");
+            cat.render_ipc_error(&lptr_ipc::IpcError::simple(code, key))
+        };
+        assert_eq!(
+            line(&english, lptr_ipc::ERR_PERMISSION_DENIED),
+            "permission denied"
+        );
+        assert_eq!(
+            line(&english, lptr_ipc::ERR_NAME_INVALID),
+            "the name is not valid on the target point"
+        );
+        for locale in TRANSLATED_LOCALES {
+            let cat = Catalog::load(&[locale.parse().expect("a valid language tag")]);
+            for code in codes {
+                let text = line(&cat, code);
+                assert!(
+                    !text.is_empty() && !text.contains('{'),
+                    "{locale} {code}: {text}"
+                );
+                assert!(
+                    !text.ends_with([':', '\u{FF1A}']),
+                    "{locale} {code} ends with a separator: {text}"
+                );
+            }
+        }
     }
 
     /// The placeholder guard in `render_ipc_error` must never emit a

@@ -8,7 +8,7 @@
 //! the test go into the master end. A test can also give the keys a
 //! second pty of their own, and hang that pty up. A test can also give
 //! the command one pty that is not its controlling terminal, and hang that
-//! pty up.
+//! pty up. Last, a test can give the pty to the error output alone.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -45,6 +45,9 @@ enum Layout {
     /// One pty for the three streams. The command has no controlling
     /// terminal.
     NoControl,
+    /// The pty for the error output alone. It is the controlling
+    /// terminal. The input is empty, and the output goes to a pipe.
+    ErrorOnly,
 }
 
 /// One `lptr` command on a pty.
@@ -150,6 +153,30 @@ impl PtyClient {
         Self::spawn_inner(data_dir, args, env, (cols, rows), Layout::NoControl)
     }
 
+    /// Start `lptr` as [`PtyClient::spawn`] does, with the pty for the
+    /// error output alone.
+    ///
+    /// The standard input is empty. The standard output goes to a pipe,
+    /// which [`PtyClient::take_stdout`] gives to the test. The pty of
+    /// the error output is the controlling terminal.
+    pub fn spawn_error_only(
+        data_dir: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        Self::spawn_inner(data_dir, args, env, (cols, rows), Layout::ErrorOnly)
+    }
+
+    /// Take the pipe of the standard output, when the command has one.
+    ///
+    /// The test must read the pipe while the command runs. A full pipe
+    /// otherwise stops the command.
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.as_mut().and_then(|child| child.stdout.take())
+    }
+
     /// Start `lptr` on a new pty in one layout.
     fn spawn_inner(
         data_dir: &Path,
@@ -162,14 +189,20 @@ impl PtyClient {
         let input = (layout == Layout::OwnInput).then(|| open_pty(None));
         let control = layout != Layout::NoControl;
         let stdio = || Stdio::from(slave.try_clone().expect("the slave end must copy"));
+        let error_only = layout == Layout::ErrorOnly;
         let stdin = match &input {
             Some((_, input_slave)) => Stdio::from(
                 input_slave
                     .try_clone()
                     .expect("the slave end of the key pty must copy"),
             ),
+            None if error_only => Stdio::null(),
             None => stdio(),
         };
+        let stdout = if error_only { Stdio::piped() } else { stdio() };
+        // The descriptor of the pty that becomes the controlling
+        // terminal.
+        let terminal_fd: libc::c_int = if error_only { 2 } else { 1 };
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
         command
             .args(args)
@@ -179,22 +212,22 @@ impl PtyClient {
             .env("TERM", "xterm-256color")
             .env_remove("LPTR_DETACH_KEYS")
             .stdin(stdin)
-            .stdout(stdio())
+            .stdout(stdout)
             .stderr(stdio());
         for (key, value) in env {
             command.env(key, value);
         }
         // SAFETY: the hook runs in the child between the fork and the
         // exec. `setsid` and `ioctl` are async-signal-safe, and the hook
-        // allocates nothing. The standard output is the pty of the
-        // screen, so that pty becomes the controlling terminal. Without
-        // the control, the new session has no controlling terminal.
+        // allocates nothing. `terminal_fd` is the pty of the screen, so
+        // that pty becomes the controlling terminal. Without the
+        // control, the new session has no controlling terminal.
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if control && libc::ioctl(1, libc::TIOCSCTTY as _, 0) == -1 {
+                if control && libc::ioctl(terminal_fd, libc::TIOCSCTTY as _, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())

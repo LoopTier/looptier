@@ -1,5 +1,5 @@
 //! The opt-in fixture log: one JSON line per start and stop of a test
-//! process.
+//! process, and one per value that a case measured.
 //!
 //! Other work on the same host watches the processes and the listeners
 //! that come and go. When the variable [`LOG_VAR`] names a file, the
@@ -9,7 +9,7 @@
 //! log. Without the variable the log is off. A failed write prints one
 //! warning line on stderr and never fails a test.
 //!
-//! Every line carries these keys:
+//! Every `start` and `stop` line carries these keys:
 //!
 //! - `event`: `start` or `stop`.
 //! - `round`: the value of [`ROUND_VAR`], or null.
@@ -27,10 +27,18 @@
 //!
 //! A `stop` line adds two keys. `end` is the observed end: `{"code": n}`,
 //! `{"signal": n}`, `"not_a_child"` when the fixture cannot wait for the
-//! process, or null when no end came inside the bound of the fixture.
+//! process, `"in_process"` for a loopback listener of the test process
+//! itself, or null when no end came inside the bound of the fixture.
 //! `still_alive` tells whether the same process ID with the same start
 //! time still runs right after the stop. A `stop` line alone records an
 //! attempt; `still_alive: false` is the proof that the process is gone.
+//!
+//! A `note` line records a value that a case measured, such as the rate
+//! of a transfer. It names no fixture process. It carries `event`,
+//! `round`, `host`, `time`, `test`, and the `pid` of the test process,
+//! then `name` and `value`. A case that reads its own notes writes them
+//! through [`note_settings`]. With the log off, those notes go to a file
+//! of the case.
 //!
 //! The tests of other crates take this file through a `path` attribute,
 //! so it uses only the standard library, `libc`, and `serde_json`.
@@ -118,6 +126,37 @@ impl Settings {
     }
 }
 
+/// Build one `note` line: a value that a case measured.
+pub fn note_line(settings: &Settings, name: &str, value: Value) -> Value {
+    let mut line = serde_json::Map::new();
+    line.insert("event".into(), "note".into());
+    line.insert("round".into(), settings.round.clone().into());
+    line.insert("host".into(), host_name().into());
+    line.insert("time".into(), now_rfc3339().into());
+    line.insert("test".into(), test_name().into());
+    line.insert("pid".into(), std::process::id().into());
+    line.insert("name".into(), name.into());
+    line.insert("value".into(), value);
+    Value::Object(line)
+}
+
+/// The settings of a case that must keep its notes.
+///
+/// The log of [`LOG_VAR`] comes first. When that log is off, the notes go
+/// to `fallback`, a file of the case. The case can then read its notes in
+/// every run.
+pub fn note_settings(fallback: &Path) -> Settings {
+    Settings::from_env().unwrap_or_else(|| Settings {
+        path: fallback.to_path_buf(),
+        round: None,
+    })
+}
+
+/// Write one `note` line to the log of `settings`.
+pub fn log_note(settings: &Settings, name: &str, value: Value) {
+    settings.append(&note_line(settings, name, value));
+}
+
 /// How a fixture saw a process end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
@@ -130,6 +169,9 @@ pub enum End {
     NotAChild,
     /// The fixture waited, and no end came inside its bound.
     Unobserved,
+    /// The record names a listener of the test process itself. The
+    /// listener closed, and the process runs on.
+    InProcess,
 }
 
 impl End {
@@ -153,6 +195,7 @@ impl End {
             Self::Code(code) => json!({ "code": code }),
             Self::Signal(signal) => json!({ "signal": signal }),
             Self::NotAChild => json!("not_a_child"),
+            Self::InProcess => json!("in_process"),
             Self::Unobserved => Value::Null,
         }
     }

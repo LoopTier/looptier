@@ -3188,12 +3188,14 @@ dependencies = [
  "data-encoding",
  "dirs 6.0.0",
  "fluent-bundle",
+ "getrandom 0.4.3",
  "hostname",
  "i18n-embed",
  "libc",
  "libproc",
  "lptr",
  "lptr-cap-clipboard",
+ "lptr-cap-files",
  "lptr-cap-terminal",
  "lptr-daemon",
  "lptr-grid",
@@ -3243,6 +3245,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "lptr-cap-files"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "dirs 6.0.0",
+ "getrandom 0.4.3",
+ "libc",
+ "lptr-ipc",
+ "lptr-proto",
+ "rustix 1.1.4",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "lptr-cap-terminal"
 version = "0.1.0"
 dependencies = [
@@ -3271,6 +3293,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "lptr-cap-clipboard",
+ "lptr-cap-files",
  "lptr-cap-terminal",
  "lptr-daemon",
  "lptr-identity",

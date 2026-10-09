@@ -80,6 +80,20 @@ enum Command {
         #[command(subcommand)]
         action: ClipboardAction,
     },
+    /// Browse the files of a Point.
+    ///
+    /// A remote argument is `[<point>:]<path>`. The text before the first
+    /// `:` names the Point when it is a Device ID prefix. Such a prefix has
+    /// 4 or more base32 characters. Else the whole argument is a path on the default
+    /// Point. Write `./` or `/` before a path whose first part looks like
+    /// a prefix. A relative path and `~/` start at the home of the Point
+    /// user. An empty path is that home.
+    ///
+    /// Example: `lptr file ls <point>:~ --sort size --reverse`.
+    File {
+        #[command(subcommand)]
+        action: FileAction,
+    },
     /// Run the session holder of this Point.
     ///
     /// The Service starts the holder at the first request that needs
@@ -459,6 +473,247 @@ enum TerminalAction {
 }
 
 #[derive(Subcommand)]
+enum FileAction {
+    /// List one folder of a Point.
+    ///
+    /// The folders come first in every order. Names that start with `.`
+    /// are hidden without `--all`. `--json` holds every entry with its
+    /// hidden flag.
+    ///
+    /// Example: `lptr file ls <point>:~/docs --sort modified --reverse`.
+    #[command(
+        override_usage = "lptr file ls [<point>:]<path> [--sort name|modified|size|kind] [--reverse] [--all] [--network <name>] [--json]"
+    )]
+    Ls {
+        /// `[<point>:]<path>`: the folder on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// The sort key inside each group.
+        #[arg(long, value_enum, default_value_t = commands::files::SortKey::Name)]
+        sort: commands::files::SortKey,
+        /// Reverse the order inside each group.
+        #[arg(long)]
+        reverse: bool,
+        /// Show the names that start with `.`.
+        #[arg(long)]
+        all: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the bytes of one file of a Point to stdout, unchanged.
+    ///
+    /// A reader that closes the pipe early ends the command quietly.
+    ///
+    /// Example: `lptr file cat <point>:~/notes.txt | head`.
+    #[command(override_usage = "lptr file cat [<point>:]<path> [--network <name>]")]
+    Cat {
+        /// `[<point>:]<path>`: the file on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
+    /// Copy one file of a Point to this Point.
+    ///
+    /// Without `<local>` the file lands in the current folder under its
+    /// base name. An existing folder takes the file inside it. `-` writes
+    /// to stdout. The bytes go to a hidden temporary name first. The file
+    /// takes its name after the SHA-256 of both ends matches. An existing
+    /// name stays unless `--overwrite` is given.
+    ///
+    /// Example: `lptr file get <point>:~/big.bin ./copy.bin --json`.
+    #[command(
+        override_usage = "lptr file get [<point>:]<remote> [<local>|-] [-r | --recursive] [--overwrite] [--network <name>] [--json]"
+    )]
+    Get {
+        /// `[<point>:]<remote>`: the file on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        /// The local file or folder, or `-` for stdout.
+        #[arg(value_name = "local")]
+        local: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Copy a folder tree. `-` takes no tree.
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// Replace an existing local file.
+        #[arg(long)]
+        overwrite: bool,
+        /// Print the end of the transfer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy one local file, or stdin, to a Point.
+    ///
+    /// An existing folder on the Point takes the file inside it under the
+    /// base name. The Target writes a hidden temporary name first. The
+    /// file takes its name after the SHA-256 of both ends matches. An
+    /// existing name stays unless `--overwrite` is given.
+    ///
+    /// Example: `printf 'hi\n' | lptr file put - <point>:~/notes.txt`.
+    #[command(
+        override_usage = "lptr file put <local>|- [<point>:]<remote> [-r | --recursive] [--overwrite] [--network <name>] [--json]"
+    )]
+    Put {
+        /// The local file, or `-` for stdin.
+        #[arg(value_name = "local")]
+        local: String,
+        /// `[<point>:]<remote>`: the file or the folder on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Copy a folder tree. `-` takes no tree.
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// Replace an existing file on the Point.
+        #[arg(long)]
+        overwrite: bool,
+        /// Print the end of the transfer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the kind, size, mode, time, and absolute path of one path.
+    ///
+    /// A folder adds the number of its direct children. A link shows its
+    /// target and is never followed.
+    ///
+    /// Example: `lptr file stat <point>:~/notes.txt --json`.
+    #[command(override_usage = "lptr file stat [<point>:]<path> [--network <name>] [--json]")]
+    Stat {
+        /// `[<point>:]<path>`: the path on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make one folder on a Point.
+    ///
+    /// An existing name fails, and no parent folder is made. The output
+    /// is the absolute path.
+    ///
+    /// Example: `lptr file mkdir <point>:~/new`.
+    #[command(override_usage = "lptr file mkdir [<point>:]<path> [--network <name>] [--json]")]
+    Mkdir {
+        /// `[<point>:]<path>`: the new folder on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an empty file on a Point, or set the time of a file to now.
+    ///
+    /// The output is the absolute path.
+    ///
+    /// Example: `lptr file touch <point>:~/notes.txt`.
+    #[command(override_usage = "lptr file touch [<point>:]<path> [--network <name>] [--json]")]
+    Touch {
+        /// `[<point>:]<path>`: the file on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename or move one path on a Point.
+    ///
+    /// Both paths name the same Point. An existing target stays unless
+    /// `--overwrite` is given. `--dry-run` prints the plan and changes
+    /// nothing.
+    ///
+    /// Example: `lptr file mv <point>:~/a.txt <point>:~/b.txt`.
+    #[command(
+        override_usage = "lptr file mv [<point>:]<source> [<point>:]<target> [--overwrite] [--dry-run] [--network <name>] [--json]"
+    )]
+    Mv {
+        /// `[<point>:]<source>`: the path that moves.
+        #[arg(value_name = "source")]
+        source: String,
+        /// `[<point>:]<target>`: the new path, on the same Point.
+        #[arg(value_name = "target")]
+        target: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Replace an existing target.
+        #[arg(long)]
+        overwrite: bool,
+        /// Print the paths that would change, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one path on a Point.
+    ///
+    /// A folder with content needs `--recursive`. A link is removed, not
+    /// followed. The path after the colon must not be empty: write `~` to
+    /// name the home folder. `--dry-run` prints the plan and changes
+    /// nothing.
+    ///
+    /// The first Ctrl-C stops the removal before its next path. The
+    /// command prints the count of the removed paths and exits 1. The
+    /// second Ctrl-C ends the command at once with exit 130.
+    ///
+    /// Example: `lptr file rm <point>:~/old -r --dry-run`.
+    #[command(
+        override_usage = "lptr file rm [<point>:]<path> [-r | --recursive] [--dry-run] [--network <name>] [--json]"
+    )]
+    Rm {
+        /// `[<point>:]<path>`: the path on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// Remove a folder with its content.
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// Print the paths that would go, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a terminal session in one folder of a Point.
+    ///
+    /// The command checks the folder first. A missing path or a file
+    /// fails before any session exists. The session then starts as with
+    /// `terminal new`, in the absolute path of the folder.
+    ///
+    /// Example: `lptr file terminal <point>:~/project --name build -d`.
+    #[command(
+        override_usage = "lptr file terminal [<point>:]<directory> [--name <name>] [-d | --detached] [--network <name>]"
+    )]
+    Terminal {
+        /// `[<point>:]<directory>`: the folder on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// The session name: 1 to 64 characters, no `:`, no `.`, no
+        /// control character, and no leading `-` or `$`.
+        #[arg(long, value_parser = commands::terminal::parse_session_name)]
+        name: Option<String>,
+        /// Create the session and return at once, without an attach.
+        #[arg(short = 'd', long = "detached")]
+        detached: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum NetworkAction {
     /// List all network profiles.
     List,
@@ -764,7 +1019,7 @@ fn main() {
                     image_dir: image,
                     json,
                 };
-                process::exit(run_async(
+                process::exit(run_async_code(
                     &cat,
                     commands::clipboard::run_watch(
                         &cat,
@@ -789,7 +1044,7 @@ fn main() {
                 }
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
-                process::exit(run_async(
+                process::exit(run_async_code(
                     &cat,
                     commands::clipboard::run_get(
                         &cat,
@@ -833,7 +1088,7 @@ fn main() {
                         commands::clipboard::report(&cat, &point, &ClientError::Io(error)),
                     ),
                 };
-                process::exit(run_async(
+                process::exit(run_async_code(
                     &cat,
                     commands::clipboard::run_set(
                         &cat,
@@ -967,29 +1222,8 @@ fn main() {
             } => {
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
-                let params = encode_body(&TerminalNewParams {
-                    point: point.value.clone(),
-                    name,
-                    cwd,
-                    shell,
-                    cols: commands::terminal::DEFAULT_COLS,
-                    rows: commands::terminal::DEFAULT_ROWS,
-                    attach: false,
-                    network: network.network,
-                })
-                .ok();
-                let result = cmd_ipc_with_params(
-                    &cat,
-                    &data_dir,
-                    CMD_TERMINAL_NEW,
-                    params.as_deref().unwrap_or(&[]),
-                    |body| {
-                        let result: TerminalNewResult = decode_body(body)?;
-                        commands::terminal::print_started(&result);
-                        Ok(())
-                    },
-                );
-                with_point_note(&cat, &point, result)
+                let session = NewSession { name, cwd, shell };
+                cmd_terminal_new_detached(&cat, &data_dir, &point, network.network, session)
             }
             TerminalAction::List {
                 point,
@@ -1377,6 +1611,281 @@ fn main() {
                 )
             }
         },
+        Command::File { action } => match action {
+            FileAction::Ls {
+                remote,
+                network,
+                sort,
+                reverse,
+                all,
+                json,
+            } => {
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let args = commands::files::LsArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    path,
+                    sort,
+                    reverse,
+                    all,
+                    json,
+                };
+                let result = run_async(commands::files::run_ls(&cat, &data_dir, args));
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Stat {
+                remote,
+                network,
+                json,
+            } => {
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let result = run_async(commands::files::run_stat(
+                    &cat,
+                    &data_dir,
+                    point.value.clone(),
+                    network.network,
+                    path,
+                    json,
+                ));
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Mkdir {
+                remote,
+                network,
+                json,
+            } => cmd_file_mkdir_touch(&cat, &data_dir, false, &remote, network.network, json),
+            FileAction::Touch {
+                remote,
+                network,
+                json,
+            } => cmd_file_mkdir_touch(&cat, &data_dir, true, &remote, network.network, json),
+            FileAction::Mv {
+                source,
+                target,
+                network,
+                overwrite,
+                dry_run,
+                json,
+            } => {
+                let (from_point, from) = defaults::split_remote(&source);
+                let (to_point, to) = defaults::split_remote(&target);
+                // An unset variable of a shell must never move the home.
+                // `~` and `.` still name it.
+                if from.is_empty() || to.is_empty() {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-mv-empty-path")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                let point = connect_point(&cat, one_point(&cat, from_point, to_point));
+                let args = commands::files::MvArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    from,
+                    to,
+                    overwrite,
+                    dry_run,
+                    json,
+                };
+                let result = run_async(commands::files::run_mv(&cat, &data_dir, args));
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Rm {
+                remote,
+                network,
+                recursive,
+                dry_run,
+                json,
+            } => {
+                let (point, path) = defaults::split_remote(&remote);
+                // An unset variable of a shell must never name the home.
+                // `~` and `.` still name it.
+                if path.is_empty() {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-rm-empty-path")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                let point = connect_point(&cat, point);
+                let args = commands::files::RmArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    path,
+                    recursive,
+                    dry_run,
+                    json,
+                };
+                let mut ended = commands::files::RmEnd::Done;
+                let result = run_async(async {
+                    ended = commands::files::run_rm(&cat, &data_dir, args).await?;
+                    Ok(())
+                });
+                // A stopped removal printed its count, and a partial one
+                // its skipped entries. The code is the code of an error.
+                if ended != commands::files::RmEnd::Done {
+                    process::exit(lptr_ipc::EXIT_CODE_ERROR);
+                }
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Terminal {
+                remote,
+                network,
+                name,
+                detached,
+            } => {
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                // The folder first: no session starts for a missing path
+                // or a file.
+                let mut cwd = String::new();
+                let checked = run_async(async {
+                    cwd = commands::files::terminal_folder(
+                        &data_dir,
+                        point.value.clone(),
+                        network.network.clone(),
+                        path,
+                    )
+                    .await?;
+                    Ok(())
+                });
+                let session = NewSession {
+                    name,
+                    cwd: Some(cwd),
+                    shell: None,
+                };
+                match with_point_note(&cat, &point, checked) {
+                    Err(error) => Err(error),
+                    Ok(()) if detached => {
+                        cmd_terminal_new_detached(&cat, &data_dir, &point, network.network, session)
+                    }
+                    Ok(()) => {
+                        let target = lptr::attach::Target::New {
+                            name: session.name,
+                            cwd: session.cwd,
+                            shell: session.shell,
+                        };
+                        process::exit(cmd_terminal_attach(
+                            &cat,
+                            &data_dir,
+                            &point,
+                            network.network,
+                            target,
+                            None,
+                        ));
+                    }
+                }
+            }
+            FileAction::Cat { remote, network } => {
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let result = run_async(commands::files::run_cat(
+                    &data_dir,
+                    point.value.clone(),
+                    network.network,
+                    path,
+                ));
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Get {
+                remote,
+                local,
+                network,
+                recursive,
+                overwrite,
+                json,
+            } => {
+                if recursive && local.as_deref() == Some("-") {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-recursive-stdout")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                if json && local.as_deref() == Some("-") {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-json-stdout")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let args = commands::files::GetArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    remote: path,
+                    local,
+                    overwrite,
+                    recursive,
+                    json,
+                };
+                let mut ended = commands::files::GetEnd::Done;
+                let result = run_async(async {
+                    ended = commands::files::run_get(&cat, &data_dir, args).await?;
+                    Ok(())
+                });
+                match ended {
+                    // Ctrl-C: the temporary file is gone, and the code
+                    // is the code of an interrupt.
+                    commands::files::GetEnd::Interrupted => process::exit(130),
+                    // The skipped list is printed. The code is the code
+                    // of an error.
+                    commands::files::GetEnd::Partial => process::exit(lptr_ipc::EXIT_CODE_ERROR),
+                    commands::files::GetEnd::Done => {}
+                }
+                with_point_note(&cat, &point, result)
+            }
+            FileAction::Put {
+                local,
+                remote,
+                network,
+                recursive,
+                overwrite,
+                json,
+            } => {
+                if recursive && local == "-" {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("usage-file-recursive-stdin")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                let args = commands::files::PutArgs {
+                    point: point.value.clone(),
+                    network: network.network,
+                    local,
+                    remote: path,
+                    overwrite,
+                    recursive,
+                    json,
+                };
+                let mut ended = commands::files::GetEnd::Done;
+                let result = run_async(async {
+                    ended = commands::files::run_put(&cat, &data_dir, args).await?;
+                    Ok(())
+                });
+                match ended {
+                    // Ctrl-C: the Target deletes its temporary file.
+                    commands::files::GetEnd::Interrupted => process::exit(130),
+                    // The skipped list is printed. The code is the code
+                    // of an error.
+                    commands::files::GetEnd::Partial => process::exit(lptr_ipc::EXIT_CODE_ERROR),
+                    commands::files::GetEnd::Done => {}
+                }
+                with_point_note(&cat, &point, result)
+            }
+        },
         // The two removed groups print the catalog hint that names the
         // new group. The exit code is the usage code.
         Command::RetiredControlGroup { .. } => {
@@ -1406,6 +1915,19 @@ fn main() {
         }
         process::exit(lptr_ipc::EXIT_CODE_ERROR);
     }
+}
+
+/// Run one client call on a runtime of its own.
+fn run_async(
+    call: impl std::future::Future<Output = Result<(), ClientError>>,
+) -> Result<(), CliError> {
+    let runtime =
+        tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
+    let result = runtime.block_on(call);
+    // A blocking read of stdin can wait for input that never comes. The
+    // command does not wait for it at the end.
+    runtime.shutdown_background();
+    result.map_err(CliError::Client)
 }
 
 /// Helper: decode a body or return an error string.
@@ -1508,7 +2030,7 @@ fn clipboard_usage(action: &str, message: String) -> ! {
 }
 
 /// Run one async command on a new runtime and return its exit code.
-fn run_async(cat: &Catalog, command: impl std::future::Future<Output = i32>) -> i32 {
+fn run_async_code(cat: &Catalog, command: impl std::future::Future<Output = i32>) -> i32 {
     match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime.block_on(command),
         Err(error) => {
@@ -1662,6 +2184,108 @@ fn cmd_terminal_attach(
         target,
         detach_keys,
     ))
+}
+
+/// The options of one new terminal session.
+struct NewSession {
+    /// The session name, when the person named one.
+    name: Option<String>,
+    /// The start directory on the Point.
+    cwd: Option<String>,
+    /// The shell on the Point.
+    shell: Option<String>,
+}
+
+/// Create one terminal session without an attach, and print its name.
+///
+/// `terminal new -d` and `file terminal -d` share this call.
+fn cmd_terminal_new_detached(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: &defaults::ResolvedPoint,
+    network: Option<String>,
+    session: NewSession,
+) -> Result<(), CliError> {
+    let params = encode_body(&TerminalNewParams {
+        point: point.value.clone(),
+        name: session.name,
+        cwd: session.cwd,
+        shell: session.shell,
+        cols: commands::terminal::DEFAULT_COLS,
+        rows: commands::terminal::DEFAULT_ROWS,
+        attach: false,
+        network,
+    })
+    .ok();
+    let result = cmd_ipc_with_params(
+        cat,
+        data_dir,
+        CMD_TERMINAL_NEW,
+        params.as_deref().unwrap_or(&[]),
+        |body| {
+            let result: TerminalNewResult = decode_body(body)?;
+            commands::terminal::print_started(&result);
+            Ok(())
+        },
+    );
+    with_point_note(cat, point, result)
+}
+
+/// `file mkdir` and `file touch`: one request, one absolute path.
+fn cmd_file_mkdir_touch(
+    cat: &Catalog,
+    data_dir: &Path,
+    touch: bool,
+    remote: &str,
+    network: Option<String>,
+    json: bool,
+) -> Result<(), CliError> {
+    let (point, path) = defaults::split_remote(remote);
+    let point = connect_point(cat, point);
+    let result = run_async(commands::files::run_mkdir_touch(
+        cat,
+        data_dir,
+        touch,
+        point.value.clone(),
+        network,
+        path,
+        json,
+    ));
+    with_point_note(cat, &point, result)
+}
+
+/// The one Point of the two paths of `file mv`.
+///
+/// Two prefixes name one Point only when one starts with the other.
+/// A path without a prefix takes the default Point, so its value must
+/// match the same way. Two Points are a usage error before any stream.
+fn one_point(cat: &Catalog, from: Option<String>, to: Option<String>) -> Option<String> {
+    let named = match (from, to) {
+        (None, None) => return None,
+        (Some(one), None) | (None, Some(one)) => {
+            let default = match defaults::resolve_point_here(None) {
+                Ok(default) => default.value,
+                Err(error) => process::exit(error.report(cat)),
+            };
+            (one, default)
+        }
+        (Some(from), Some(to)) => (from, to),
+    };
+    let (first, second) = (named.0.to_ascii_lowercase(), named.1.to_ascii_lowercase());
+    if first.starts_with(&second) || second.starts_with(&first) {
+        // The longer value names the Point more exactly.
+        return Some(if named.0.len() >= named.1.len() {
+            named.0
+        } else {
+            named.1
+        });
+    }
+    eprintln!(
+        "{}: {}",
+        cat.error_prefix(),
+        cat.get("usage-file-mv-cross-point")
+    );
+    process::exit(lptr_ipc::EXIT_CODE_USAGE);
 }
 
 /// `terminal attach --control`: run one control client.
