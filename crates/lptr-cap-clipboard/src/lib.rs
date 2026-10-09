@@ -176,7 +176,8 @@ enum Command {
         /// The end state of the stream that asks for the write.
         end: Arc<EndState>,
         /// The answer: the sequence after the write. The answer is
-        /// nothing when the end state was set: the write never ran.
+        /// nothing when the end state stopped the write. No try of the
+        /// write then landed. A busy try can come before the stop.
         answer: oneshot::Sender<WriteAnswer>,
     },
     /// Replace the platform (test hook).
@@ -541,7 +542,7 @@ impl Drop for WatchHold {
 /// [`ClipboardService::end_streams_with_removal`]). It sets the state
 /// after the removal and before it releases the lock. Each outbound
 /// message of the stream goes through [`EndState::hand_over`]. So does
-/// the platform write of a set. The check of the state and the
+/// each try of the platform write of a set. The check of the state and the
 /// hand-over take the same lock. A message or a write thus comes fully
 /// before the removal, or it never comes.
 #[derive(Debug)]
@@ -1098,10 +1099,10 @@ impl ClipboardService {
     ///
     /// Before the wait, the call marks the retry gate of each end state of
     /// the Controller. A platform write under such a state starts no
-    /// further try, so the wait covers one try at most. The mark goes
-    /// after the removal, also at a panic. A write that stopped at the
-    /// mark then goes on with its remaining tries, unless the removal set
-    /// its state.
+    /// further try, so the wait covers one try at most. The call clears
+    /// the mark after the removal and the release of the end state locks,
+    /// also at a panic. A write that stopped at the mark then goes on
+    /// with its remaining tries, unless the removal set its state.
     ///
     /// After a removal that gives true, the call sets each end state and
     /// wakes its stream task. It then releases the locks. A removal that
@@ -1115,7 +1116,10 @@ impl ClipboardService {
     /// in list order. The locks of `remove` come last. No holder of an end
     /// state lock takes another lock of this order. Only this call holds
     /// more than one end state lock. The caller holds no lock that a
-    /// hand-over or a grant check waits for.
+    /// hand-over or a grant check waits for. The gate lock of each end
+    /// state is a leaf: no holder takes another lock under it. A
+    /// hand-over takes it under the end state lock. This call takes it
+    /// under the stream list lock.
     ///
     /// A stream that registers after this call asks the grant check. It
     /// finds no grant and ends itself.
