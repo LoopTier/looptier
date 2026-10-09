@@ -917,6 +917,119 @@ impl<'a, W: Write> Progress<'a, W> {
             let _ = writeln!(out);
         }
     }
+
+    /// Take the line off the terminal for a moment.
+    ///
+    /// Another text then starts on a row of its own. The next draw
+    /// shows the line again. A hidden line and the JSON events do not
+    /// change.
+    fn clear(&mut self) {
+        if let Some(out) = self.out.as_mut()
+            && self.drawn.take().is_some()
+        {
+            let _ = write!(out, "\r\x1b[K");
+            let _ = out.flush();
+        }
+    }
+}
+
+/// One step of a tree put that the sender passes to the progress.
+///
+/// A file step and an end step go before their input, and a bytes step
+/// after its input. Each step thus comes before the answer of the
+/// Target to its entry.
+#[derive(Debug)]
+enum PutStep {
+    /// A file entry: its path and its size at the walk.
+    File {
+        /// The path of the file, relative to the root of the tree.
+        rel: Vec<u8>,
+        /// The size of the file at the walk.
+        size: u64,
+    },
+    /// Bytes of the current file went out.
+    Bytes(usize),
+    /// The bytes of the current file end.
+    End,
+}
+
+impl PutStep {
+    /// The step of one input before it goes out, if it has one.
+    fn before(input: &FilePutInput) -> Option<Self> {
+        match input {
+            FilePutInput::Entry {
+                rel, kind, size, ..
+            } if entry_kind(kind) == EntryKind::File => Some(Self::File {
+                rel: rel.clone(),
+                size: *size,
+            }),
+            FilePutInput::EntryEnd { .. } => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+
+/// The progress of the files of a tree put.
+///
+/// Each file gets a progress of its own, so the count and the clock
+/// start again for each file.
+struct TreeProgress<'a> {
+    /// The catalog of the lines.
+    cat: &'a Catalog,
+    /// Whether each draw prints a JSON progress event.
+    json: bool,
+    /// The path of the current file and its progress.
+    current: Option<(Vec<u8>, Progress<'a, std::io::Stderr>)>,
+}
+
+impl<'a> TreeProgress<'a> {
+    /// The progress of a new tree put.
+    fn new(cat: &'a Catalog, json: bool) -> Self {
+        Self {
+            cat,
+            json,
+            current: None,
+        }
+    }
+
+    /// Apply one step of the sender.
+    fn step(&mut self, step: PutStep) {
+        match step {
+            PutStep::File { rel, size } => {
+                let mut line = Progress::new(self.cat, self.json);
+                line.total = size;
+                self.current = Some((rel, line));
+            }
+            PutStep::Bytes(len) => {
+                if let Some((_, line)) = self.current.as_mut() {
+                    line.add(len);
+                }
+            }
+            PutStep::End => {
+                if let Some((_, mut line)) = self.current.take() {
+                    line.finish();
+                }
+            }
+        }
+    }
+
+    /// Make a row for the line of one refused or skipped entry.
+    ///
+    /// The line of the current file leaves the terminal, and its next
+    /// draw shows it again. A refused current file ends its progress
+    /// without a last draw: the Target drops its bytes.
+    fn make_room(&mut self, rel: &[u8]) {
+        let refused = self
+            .current
+            .as_ref()
+            .is_some_and(|(current, _)| current == rel);
+        if let Some((_, line)) = self.current.as_mut() {
+            line.clear();
+        }
+        if refused {
+            self.current = None;
+        }
+    }
 }
 
 impl<W: Write> Drop for Progress<'_, W> {
@@ -1878,6 +1991,10 @@ fn walk_input(message: FilesMsg) -> Option<FilePutInput> {
     }
 }
 
+/// The number of progress steps that wait for the answer loop of a tree
+/// put. A full queue holds the sender.
+const STEP_QUEUE: usize = 16;
+
 /// One local skipped entry of a tree put: the path and the reason.
 type LocalSkip = (Vec<u8>, String);
 
@@ -2003,22 +2120,44 @@ async fn run_put_tree(
     let (skips_tx, mut skips_rx) = tokio::sync::mpsc::channel(16);
     let mut walker =
         tokio::task::spawn_blocking(move || walk_put_inputs(&local, &inputs_tx, &skips_tx));
+    // The sender passes its steps to this task, which draws the
+    // progress of each file.
+    let (steps_tx, mut steps_rx) = tokio::sync::mpsc::channel(STEP_QUEUE);
     let sender = tokio::spawn(async move {
         while let Some(input) = inputs_rx.recv().await {
+            if let Some(step) = PutStep::before(&input) {
+                // A closed queue means that the answer loop ended.
+                let _ = steps_tx.send(step).await;
+            }
+            let sent = match &input {
+                FilePutInput::Chunk { data } => data.len(),
+                _ => 0,
+            };
             let body = lptr_ipc::encode_body(&input)
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
             client::send_input(&mut writer, body).await?;
+            if sent > 0 {
+                let _ = steps_tx.send(PutStep::Bytes(sent)).await;
+            }
         }
         Ok::<_, ClientError>(writer)
     });
     let mut out = TreeOutput::new(cat, args.json);
+    let mut progress = TreeProgress::new(cat, args.json);
     // The entries that the Target did not write, as they arrived. The
     // final counts of the Target must match them.
     let mut refused = 0u64;
-    let (mut walked, mut skips_open) = (false, true);
+    let (mut walked, mut skips_open, mut steps_open) = (false, true, true);
     let ended = loop {
         let message = tokio::select! {
             Ok(()) = &mut stop => break None,
+            step = steps_rx.recv(), if steps_open => {
+                match step {
+                    Some(step) => progress.step(step),
+                    None => steps_open = false,
+                }
+                continue;
+            }
             walk = &mut walker, if !walked => {
                 walked = true;
                 match walk {
@@ -2041,6 +2180,7 @@ async fn run_put_tree(
             skip = skips_rx.recv(), if skips_open => {
                 match skip {
                     Some((rel, reason)) => {
+                        progress.make_room(&rel);
                         out.line(&rel, EntryKind::Other, STATUS_SKIPPED, Some(&reason));
                     }
                     None => skips_open = false,
@@ -2059,8 +2199,14 @@ async fn run_put_tree(
                     reason,
                 } = update
                 {
+                    // The steps of the entry are in the queue now, so
+                    // its progress comes before its answer.
+                    while let Ok(step) = steps_rx.try_recv() {
+                        progress.step(step);
+                    }
                     if status != STATUS_WRITTEN {
                         refused += 1;
+                        progress.make_room(&rel);
                     }
                     // The Target names no kind. A written entry counts
                     // as a file only in the final of the Target.
@@ -2072,6 +2218,11 @@ async fn run_put_tree(
     };
     interrupt.abort();
     sender.abort();
+    while let Ok(step) = steps_rx.try_recv() {
+        progress.step(step);
+    }
+    // A line that an error or a stop cut short ends here.
+    drop(progress);
     let Some(final_message) = ended else {
         return Ok(GetEnd::Interrupted);
     };
