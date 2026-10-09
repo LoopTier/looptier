@@ -1583,7 +1583,7 @@ fn check_tree_events(output: &Output) {
 /// tree put share one progress. The count of the second file then
 /// passes its total, and the test goes RED. Do the same for a tree get,
 /// and the test goes RED. Let a skip line leave the progress row on
-/// the terminal. The next draw then writes over the skip line, and the
+/// the terminal. The skip line then joins the progress row, and the
 /// test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn progress_of_each_file() {
