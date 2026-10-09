@@ -911,7 +911,8 @@ fn sorted_names(folder: &Path, fail: bool) -> io::Result<std::vec::IntoIter<std:
 /// A link sends its target text and is never followed. The walk skips
 /// a FIFO, a device node, a socket, and a path that does not open. Each
 /// skipped path gives one message when the walk meets it. A folder whose
-/// listing fails is one skipped path. A failed read inside a file ends
+/// listing fails is one skipped path. A path below the root over 4096
+/// bytes is one skipped path too, with the start of the path. A failed read inside a file ends
 /// the whole walk with its error. A closed queue stops the walk: the
 /// stream is gone.
 ///

@@ -96,7 +96,8 @@ pub trait FilesStream: Send + 'static {
 /// Walk one local folder tree, as the Target walks a tree read.
 ///
 /// The messages are the root entry, the entries, the chunks, and the
-/// file ends. Each skipped entry gives one `skipped` message. One
+/// file ends. Each skipped entry gives one `skipped` message. An entry
+/// whose path below the root passes 4096 bytes is a skipped entry. One
 /// `tree_end` with the counts comes last. A put of a tree sends the
 /// same order. A closed queue stops the walk.
 ///
@@ -1838,5 +1839,36 @@ mod tests {
             let expected = format!("{}/deep", vec!["c"; 128].join("/"));
             assert_eq!(rel.0, expected.as_bytes(), "round {round}");
         }
+    }
+
+    /// The error message keeps a path up to the bound of the protocol.
+    /// A longer path and an empty path leave the message without a path,
+    /// so the message still encodes.
+    ///
+    /// Falsification: let `error_msg` keep every path that is not empty.
+    /// The overlong path then stays, and the test goes RED.
+    #[test]
+    fn an_error_message_drops_an_overlong_path() {
+        let message = |path: Vec<u8>| {
+            let path = PathBuf::from(String::from_utf8(path).expect("an ASCII path"));
+            error_msg(&FileError::new(lptr_ipc::ERR_PERMISSION_DENIED, &path))
+        };
+        let at_bound = vec![b'a'; files_msg::MAX_PATH_BYTES];
+        let FilesMsg::Error { path, .. } = message(at_bound.clone()) else {
+            panic!("an error message");
+        };
+        assert_eq!(path, Some(WireBytes(at_bound)), "a path at the bound stays");
+        let over = vec![b'a'; files_msg::MAX_PATH_BYTES + 1];
+        let dropped = message(over);
+        let FilesMsg::Error { code, path, .. } = &dropped else {
+            panic!("an error message");
+        };
+        assert_eq!(code, lptr_ipc::ERR_PERMISSION_DENIED);
+        assert_eq!(*path, None, "an overlong path is left out");
+        assert!(files_msg::encode(&dropped).is_ok(), "the message encodes");
+        let FilesMsg::Error { path, .. } = message(Vec::new()) else {
+            panic!("an error message");
+        };
+        assert_eq!(path, None, "an empty path is left out");
     }
 }
