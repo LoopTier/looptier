@@ -24,6 +24,27 @@ pub const MAX_BODY_BYTES: usize = MAX_FRAME_PAYLOAD;
 /// The bound is the `PATH_MAX` of Linux and macOS.
 pub const MAX_PATH_BYTES: usize = 4_096;
 
+/// The length of the start of `path` that fits [`MAX_PATH_BYTES`].
+///
+/// A longer path loses its end. The cut never splits a UTF-8 character:
+/// it moves back over the continuation bytes at the cut. A report of a
+/// path that passes the bound thus keeps its start and still encodes.
+pub(crate) fn path_cut(path: &[u8]) -> usize {
+    if path.len() <= MAX_PATH_BYTES {
+        return path.len();
+    }
+    let mut cut = MAX_PATH_BYTES;
+    // A UTF-8 character takes at most four bytes, so three steps reach
+    // its first byte. A path of other bytes moves back three bytes at most.
+    for _ in 0..3 {
+        if path[cut] & 0xC0 != 0x80 {
+            break;
+        }
+        cut -= 1;
+    }
+    cut
+}
+
 /// The largest name of one entry, in bytes.
 ///
 /// Linux allows 255 bytes. macOS allows 255 UTF-16 units, which take at

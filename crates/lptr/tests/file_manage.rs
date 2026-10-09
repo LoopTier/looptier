@@ -1066,3 +1066,47 @@ async fn rm_skips_a_folder_with_a_long_path() {
     assert!((0..5).all(|index| !tree.join(format!("top{index}")).exists()));
     assert!(tree.join(&upper).is_dir(), "the chain stays");
 }
+
+/// A dry run of a tree whose one file has a path over 4096 bytes still
+/// gives its plan. `more` counts the long path, and every other path of
+/// the tree is listed once. Nothing changes.
+///
+/// The walk of a removal opens each folder below its parent, so the
+/// long path exists for it on every host.
+///
+/// Falsification: let the plan list the long path. The plan then does
+/// not encode, the dry run ends with the lost connection, and the test
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dry_run_counts_a_long_path_in_more() {
+    use common::deep::LongTree;
+    let manage = Manage::start().await;
+    let tree = manage.home().join("tree");
+    let long = LongTree::make(&tree);
+    assert!(text(&tree.join(long.long_rel())).len() > 4096);
+
+    let output = manage
+        .file(&["rm", &manage.remote("tree"), "-r", "--dry-run"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    let mut lines = output.lines();
+    lines.sort();
+    let mut expected: Vec<String> = ["", "/a_top", "/zz_after"]
+        .iter()
+        .map(|rest| format!("would remove {}{rest}", text(&tree)))
+        .collect();
+    expected.extend(
+        (1..=long.levels)
+            .map(|count| format!("would remove {}", text(&tree.join(long.chain(count))))),
+    );
+    expected.push("and 1 more path(s)".to_string());
+    expected.sort();
+    assert_eq!(
+        lines, expected,
+        "each short path once, and the long one in more"
+    );
+    let last = long.descend(&tree, long.levels).expect("the chain stays");
+    assert_eq!(last.read(&long.long).expect("the long file stays"), b"LONG");
+    assert!(tree.join("a_top").exists() && tree.join("zz_after").exists());
+}

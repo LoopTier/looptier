@@ -21,11 +21,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use lptr_ipc::{
-    ERR_EXISTS, ERR_HASH_MISMATCH, ERR_IO_ERROR, ERR_NOT_A_FILE, ERR_NOT_A_FOLDER, ERR_SPECIAL_FILE,
+    ERR_EXISTS, ERR_HASH_MISMATCH, ERR_IO_ERROR, ERR_NAME_INVALID, ERR_NOT_A_FILE,
+    ERR_NOT_A_FOLDER, ERR_SPECIAL_FILE,
 };
 use sha2::{Digest, Sha256};
 
-use crate::files_msg::{FilesMsg, MAX_CHUNK_BYTES, WireBytes};
+use crate::files_msg::{FilesMsg, MAX_CHUNK_BYTES, MAX_PATH_BYTES, WireBytes, path_cut};
 use crate::fs::{FileError, format_time, parse_time, system_time};
 use crate::{FilesStream, StreamGone};
 
@@ -950,7 +951,18 @@ pub(crate) fn walk_tree(
             continue;
         };
         let path = folder.join(&name);
-        let child = join_rel(rel, name.as_bytes());
+        let mut child = join_rel(rel, name.as_bytes());
+        // An entry and the end of a file carry `rel` whole, so a `rel`
+        // over the bound cannot travel in them. The start of the path
+        // travels in one skipped report, and the walk goes on. Each
+        // message of the walk thus encodes.
+        if child.len() > MAX_PATH_BYTES {
+            child.truncate(path_cut(&child));
+            if !skip(child, ERR_NAME_INVALID, &mut skipped) {
+                return Ok(());
+            }
+            continue;
+        }
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(error) => {

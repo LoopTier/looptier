@@ -517,6 +517,88 @@ async fn special_files_skipped() {
     );
 }
 
+/// A tree entry whose path below the root passes 4096 bytes gives one
+/// skipped line with the start of its path and `name_invalid`. The walk
+/// goes on: the sibling after it arrives, and the end of the tree comes
+/// with its counts. The get exits 1.
+///
+/// The tree is made through descriptors. On Linux the last folder of the
+/// chain opens by its path, so the skipped entry is the long file. On a
+/// host with a shorter `PATH_MAX` an earlier folder of the chain is the
+/// skipped entry, and the same lines hold.
+///
+/// Falsification: let the walk queue the long path whole. The skipped
+/// report then does not encode, the get ends with the lost connection,
+/// and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_skips_an_entry_with_a_long_path() {
+    use common::deep::{LongTree, PROTOCOL_PATH_BYTES};
+    let tree = Tree::start().await;
+    let source = tree.home().join("tree");
+    let long = LongTree::make(&source);
+    let long_rel = long.long_rel();
+    // The whole chain opens by its path on Linux.
+    let whole = std::fs::metadata(source.join(long.chain(long.levels))).is_ok();
+
+    let output = tree.file(&["get", &tree.remote("tree"), "out", "-r"]).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    let lines: Vec<&str> = output.stderr.lines().collect();
+    let [line] = lines.as_slice() else {
+        panic!("one skipped line: {}", output.stderr);
+    };
+    let rel = line
+        .strip_prefix("skipped ")
+        .and_then(|rest| rest.strip_suffix(": name_invalid"))
+        .unwrap_or_else(|| panic!("a skipped line with name_invalid: {line}"));
+    assert!(rel.len() <= PROTOCOL_PATH_BYTES, "{} bytes", rel.len());
+    assert!(long_rel.starts_with(rel), "the start of the chain: {rel}");
+    if whole {
+        assert_eq!(rel, &long_rel[..PROTOCOL_PATH_BYTES], "the cut long file");
+    }
+    let out = tree.local().join("out");
+    assert_eq!(std::fs::read(out.join("a_top")).expect("read"), b"TOP");
+    assert_eq!(
+        std::fs::read(out.join("zz_after")).expect("the sibling after it arrives"),
+        b"AFTER"
+    );
+    // The copy holds each folder above the skipped entry, and nothing
+    // below them.
+    let levels = rel.split('/').count() - 1;
+    let last = long
+        .descend(&out, levels)
+        .expect("each folder above the skipped entry arrives");
+    assert!(last.child(&long.level).is_err() && last.read(&long.long).is_err());
+
+    let output = tree
+        .file(&["get", &tree.remote("tree"), "json", "-r", "--json"])
+        .await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    let documents: Vec<serde_json::Value> = output
+        .lines()
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("one JSON line"))
+        .collect();
+    let skipped = serde_json::json!({
+        "type": "entry",
+        "rel": rel,
+        "status": "skipped",
+        "reason": "name_invalid"
+    });
+    assert_eq!(
+        documents
+            .iter()
+            .filter(|document| **document == skipped)
+            .count(),
+        1,
+        "{documents:?}"
+    );
+    assert_eq!(
+        documents.last(),
+        Some(&serde_json::json!({"type": "end", "files": 2, "skipped": 1})),
+        "the end of the tree with its counts"
+    );
+}
+
 /// Entries with unsafe names are rejected and listed with
 /// `name_invalid`. The hook sends a link to the parent of the root, then
 /// a file below that link. The link stays a link, and the file is

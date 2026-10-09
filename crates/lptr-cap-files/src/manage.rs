@@ -24,7 +24,7 @@ use lptr_ipc::{
     ERR_EXISTS, ERR_NAME_INVALID, ERR_NOT_A_FILE, ERR_NOT_EMPTY, ERR_SPECIAL_FILE, ERR_TOO_DEEP,
 };
 
-use crate::files_msg::{FilesMsg, MAX_BODY_BYTES, MAX_PATH_BYTES, WireBytes};
+use crate::files_msg::{FilesMsg, MAX_BODY_BYTES, MAX_PATH_BYTES, WireBytes, path_cut};
 use crate::fs::FileError;
 
 /// The bytes of a `plan` body that its paths may take. The rest of the
@@ -101,6 +101,9 @@ struct Plan {
     limit: usize,
     /// The paths that did not fit.
     more: u64,
+    /// Whether one path passed the byte budget. Each later path then
+    /// goes to `more` too, so the list stays the start of the plan.
+    full: bool,
 }
 
 impl Plan {
@@ -111,17 +114,27 @@ impl Plan {
             used: 0,
             limit,
             more: 0,
+            full: false,
         }
     }
 
     /// Add one path.
+    ///
+    /// A path over [`MAX_PATH_BYTES`] cannot travel in the plan, so
+    /// `more` counts it. The walk uses descriptors, so such a path can
+    /// exist. The paths after it still go in the list.
     fn add(&mut self, path: &Path) {
         let path = wire(path);
+        if path.len() > MAX_PATH_BYTES {
+            self.more += 1;
+            return;
+        }
         let cost = path.len() + PLAN_PATH_OVERHEAD;
-        if self.more == 0 && self.used + cost <= self.limit {
+        if !self.full && self.used + cost <= self.limit {
             self.used += cost;
             self.entries.push(path);
         } else {
+            self.full = true;
             self.more += 1;
         }
     }
@@ -198,27 +211,6 @@ impl Controls {
             });
         }
     }
-}
-
-/// The length of the start of `path` that fits the path bound of the
-/// protocol.
-///
-/// A longer path loses its end. The cut never splits a UTF-8 character:
-/// it moves back over the continuation bytes at the cut.
-fn path_cut(path: &[u8]) -> usize {
-    if path.len() <= MAX_PATH_BYTES {
-        return path.len();
-    }
-    let mut cut = MAX_PATH_BYTES;
-    // A UTF-8 character takes at most four bytes, so three steps reach
-    // its first byte. A path of other bytes moves back three bytes at most.
-    for _ in 0..3 {
-        if path[cut] & 0xC0 != 0x80 {
-            break;
-        }
-        cut -= 1;
-    }
-    cut
 }
 
 /// The end of a removal walk.
