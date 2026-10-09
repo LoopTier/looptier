@@ -1552,6 +1552,18 @@ async fn large_file_above_4_gib() {
 /// of the walk.
 const PROGRESS_FILES: [(&str, u64); 2] = [("a.bin", 24 * MIB), ("b.bin", 8 * MIB)];
 
+/// Two files of one size, for the grouping of the events by `rel`.
+const TWIN_FILES: [(&str, u64); 2] = [("x.bin", 8 * MIB), ("y.bin", 8 * MIB)];
+
+/// Write the files of a tree into a new folder.
+fn make_tree(folder: &Path, files: &[(&str, u64)]) {
+    std::fs::create_dir(folder).expect("mkdir");
+    for (fill, (name, size)) in (b'a'..).zip(files) {
+        let len = usize::try_from(*size).expect("the size fits");
+        std::fs::write(folder.join(name), vec![fill; len]).expect("write");
+    }
+}
+
 /// The bound of one tree command on a pty.
 const PTY_COMMAND_BOUND: Duration = Duration::from_secs(120);
 
@@ -1637,23 +1649,31 @@ fn check_tree_rows(raw: &str, screen: &str) {
 
 /// Check the JSON lines of a tree transfer.
 ///
-/// The progress events of each file come before the entry line of that
-/// file. Their count starts again for each file and never falls. The
-/// last event of a file has its full count, a rate, and a time. The
-/// clock starts again for each file. The end line comes last.
-fn check_tree_events(output: &Output) {
+/// Each progress event names its file in `rel`. The events of each
+/// file come before the entry line of that file. Their count starts
+/// again for each file and never falls. The last event of a file has
+/// its full count, a rate, and a time. The clock starts again for each
+/// file. The end line comes last.
+fn check_tree_events(output: &Output, files: &[(&str, u64)]) {
     let events = output.json_lines();
     let (end, lines) = events.split_last().expect("the output must hold the end");
     assert_eq!(end["type"], "end", "the end comes last: {events:?}");
-    assert_eq!(end["files"], PROGRESS_FILES.len(), "{end}");
+    assert_eq!(end["files"], files.len(), "{end}");
     assert!(
         lines
             .iter()
             .all(|line| line["type"] == "progress" || line["type"] == "entry"),
         "only progress and entry lines come before the end: {events:?}"
     );
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line["type"] == "progress")
+            .all(|line| line["rel"].is_string()),
+        "each progress event names its file: {events:?}"
+    );
     let mut last_secs = Vec::new();
-    for (name, size) in PROGRESS_FILES {
+    for (name, size) in files.iter().copied() {
         let entry = lines
             .iter()
             .position(|line| line["type"] == "entry" && line["rel"] == name)
@@ -1662,11 +1682,15 @@ fn check_tree_events(output: &Output) {
         let progress: Vec<(usize, &serde_json::Value)> = lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| line["type"] == "progress" && line["total"] == size)
+            .filter(|(_, line)| line["type"] == "progress" && line["rel"] == name)
             .collect();
         assert!(
             progress.len() >= 2,
             "{name} has progress events: {events:?}"
+        );
+        assert!(
+            progress.iter().all(|(_, event)| event["total"] == size),
+            "the events of {name} carry its size: {events:?}"
         );
         let mut bytes = 0;
         for (index, event) in &progress {
@@ -1702,9 +1726,15 @@ fn check_tree_events(output: &Output) {
 /// starts again for each file, and each line ends once. The screen
 /// then holds one row per file with the full count. A second put meets
 /// two existing files. Each skip line then starts a row of its own, and
-/// no cut progress row stays. A third put meets a FIFO after a file.
-/// Its skip line also starts a row of its own beside the full row. With `--json`, the progress events of each
-/// file come before its entry line, and the end line comes last.
+/// no cut progress row stays. In a further put only the second file
+/// exists, and the Target holds the first file. The row of the second
+/// file is then on the screen before the refusal. The refusal takes
+/// that row off, and the skip line starts a row of its own. A third
+/// put meets a FIFO after a file. Its skip line also starts a row of
+/// its own beside the full row. With `--json`, each progress event
+/// names its file. The events of each file come before its entry line,
+/// and the end line comes last. Two files of one size group by their
+/// names.
 ///
 /// Falsification: give the files of a tree put a hidden progress. The
 /// pty then shows no row, and the test goes RED. Let the files of a
@@ -1712,16 +1742,16 @@ fn check_tree_events(output: &Output) {
 /// passes its total, and the test goes RED. Do the same for a tree get,
 /// and the test goes RED. Let a skip line leave the progress row on
 /// the terminal. The skip line then joins the progress row, and the
-/// test goes RED.
+/// test goes RED. Leave the row of a refused file: the skip line joins
+/// it, and the test goes RED. Drop `rel` from the event, and the test
+/// goes RED. Drop the read of the queued steps before an answer. With
+/// the steps held, an entry line then comes before the events of its
+/// file, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn progress_of_each_file() {
     let tree = Tree::start().await;
     let source = tree.local().join("tree");
-    std::fs::create_dir(&source).expect("mkdir");
-    for (fill, (name, size)) in (b'a'..).zip(PROGRESS_FILES) {
-        let len = usize::try_from(size).expect("the size fits");
-        std::fs::write(source.join(name), vec![fill; len]).expect("write");
-    }
+    make_tree(&source, &PROGRESS_FILES);
     let source_text = source.to_str().expect("UTF-8").to_string();
 
     // Step 1: a tree put on a pty.
@@ -1751,7 +1781,12 @@ async fn progress_of_each_file() {
     // Step 2: the same put meets the two files.
     let (status, raw, screen) = file_on_pty(
         &tree,
-        vec!["put".into(), "-r".into(), source_text, tree.remote("~")],
+        vec![
+            "put".into(),
+            "-r".into(),
+            source_text.clone(),
+            tree.remote("~"),
+        ],
     )
     .await;
     assert_eq!(
@@ -1775,6 +1810,64 @@ async fn progress_of_each_file() {
             progress_parts(row.trim_end()).unwrap_or_else(|| panic!("a progress row: {screen:?}"));
         assert_eq!(bytes, total, "no cut progress row stays: {screen:?}");
     }
+
+    // Step 2b: only the second file exists. The Target holds the first
+    // file at its last byte. The chunks of the second file thus go out
+    // before the Target refuses it, and its row shows.
+    let (second, second_size) = PROGRESS_FILES[1];
+    std::fs::create_dir_all(tree.home().join("held/tree")).expect("mkdir");
+    std::fs::write(tree.home().join("held/tree").join(second), b"old").expect("write");
+    tree.files().hold_write_at(PROGRESS_FILES[0].1);
+    let files = Arc::clone(tree.files());
+    let dir = tree.fixture.controllers[0].dir().to_path_buf();
+    let destination = tree.remote("held");
+    let (status, raw, screen) = tokio::task::spawn_blocking(move || {
+        let all = [
+            "file",
+            "put",
+            "-r",
+            source_text.as_str(),
+            destination.as_str(),
+        ];
+        let mut client = common::pty::PtyClient::spawn(&dir, &all, &[], 120, 40);
+        let row = format!("/{second_size} bytes");
+        assert!(
+            client.wait_text(&row, PTY_COMMAND_BOUND),
+            "the row of the second file shows while the Target holds: {:?}",
+            client.raw_text()
+        );
+        assert!(
+            common::holders::wait_until(PTY_COMMAND_BOUND, || files.write_held()),
+            "the Target holds the first file"
+        );
+        files.release_write();
+        let status = client.wait_exit(PTY_COMMAND_BOUND);
+        (status, client.raw_text(), client.screen_text())
+    })
+    .await
+    .expect("the pty task must end");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(1),
+        "a conflict exits 1: {raw:?}"
+    );
+    let skip = format!("skipped {second}: exists");
+    let rows: Vec<&str> = screen.lines().filter(|row| row.contains(&skip)).collect();
+    assert_eq!(rows.len(), 1, "{second} is listed once: {screen:?}");
+    assert!(
+        rows[0].starts_with(&skip),
+        "the skip line starts a row of its own: {screen:?}"
+    );
+    let rows: Vec<&str> = screen
+        .lines()
+        .filter(|row| row.contains(" bytes/s, "))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the row of the refused file leaves the screen: {screen:?}"
+    );
+    check_full_row(rows[0], PROGRESS_FILES[0].1);
 
     // Step 3: a tree whose second entry is a FIFO. The walk meets it
     // while the last bytes of the file are on the way.
@@ -1821,7 +1914,22 @@ async fn progress_of_each_file() {
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
     assert!(output.stderr.is_empty(), "{}", output.stderr);
-    check_tree_events(&output);
+    check_tree_events(&output, &PROGRESS_FILES);
+
+    // Step 4b: the same put with the steps held until the first
+    // answer. The answer loop then meets every step of the first file
+    // at its answer. Only the read of the queued steps keeps the events
+    // before the entry line.
+    std::fs::create_dir(tree.home().join("held-steps")).expect("mkdir");
+    let output = tree
+        .file_env(
+            &[(lptr::client::PUT_TREE_HOLD_STEPS_VAR, "1")],
+            &["put", "-r", "tree", &tree.remote("held-steps"), "--json"],
+        )
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    check_tree_events(&output, &PROGRESS_FILES);
 
     // Step 5: a tree get on a pty.
     let back = tree.local().join("back");
@@ -1848,10 +1956,31 @@ async fn progress_of_each_file() {
         .await;
     assert_eq!(output.code, 0, "{}", output.stderr);
     assert!(output.stderr.is_empty(), "{}", output.stderr);
-    check_tree_events(&output);
+    check_tree_events(&output, &PROGRESS_FILES);
     for (name, _) in PROGRESS_FILES {
         let expected = sha_of(&source.join(name));
         assert_eq!(sha_of(&back.join("tree").join(name)), expected);
         assert_eq!(sha_of(&tree.local().join("copy").join(name)), expected);
+    }
+
+    // Step 7: two files of one size, with `--json`. The events group by
+    // their names, for a put and for a get.
+    make_tree(&tree.local().join("twins"), &TWIN_FILES);
+    let output = tree
+        .file(&["put", "-r", "twins", &tree.remote("~"), "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    check_tree_events(&output, &TWIN_FILES);
+    let output = tree
+        .file(&["get", "-r", &tree.remote("twins"), "twins-back", "--json"])
+        .await;
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    check_tree_events(&output, &TWIN_FILES);
+    for (name, _) in TWIN_FILES {
+        assert_eq!(
+            sha_of(&tree.local().join("twins-back").join(name)),
+            sha_of(&tree.local().join("twins").join(name)),
+            "{name} comes back"
+        );
     }
 }

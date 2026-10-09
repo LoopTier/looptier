@@ -91,6 +91,17 @@ pub const TERMINAL_FIRST_READ_TIMEOUT_SECS: u64 = 150;
 /// That is 150 seconds. The remainder is the margin.
 pub const FILES_FIRST_READ_TIMEOUT_SECS: u64 = 180;
 
+/// The variable of a test build that holds the steps of a tree put.
+///
+/// With the variable set, the answer loop of `file put -r` takes no
+/// progress step before the first answer of the Target. The queue of
+/// the steps then has room for the whole tree. The steps of the first
+/// file thus wait in the queue when its answer comes. The read of the
+/// queued steps before the answer then keeps the events of the file
+/// before its entry line. A release build never reads the variable.
+#[cfg(feature = "test-util")]
+pub const PUT_TREE_HOLD_STEPS_VAR: &str = "LPTR_TEST_PUT_TREE_HOLD_STEPS";
+
 /// Read deadline for one later message of the link stream, in
 /// seconds.
 ///
