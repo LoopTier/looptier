@@ -323,13 +323,16 @@ fn a_wrapped_child_logs_the_wrapped_program() {
     let _ = plain.wait();
     // On Linux the kernel shows the program of the process. The script
     // replaces itself a moment after the start, so the case waits for the
-    // kernel with a bound.
+    // kernel with a bound. The program and the arguments come from two
+    // reads, so an exec can fall between them. The wait therefore ends
+    // only when both reads show the wrapped program.
     let running = cfg!(target_os = "linux").then(|| {
         let pid = i32::try_from(child.id()).unwrap_or(-1);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             let running = Tracked::found(pid).start_line(&settings);
-            if running["exe"] == line["exe"] || std::time::Instant::now() > deadline {
+            let wrapped = running["exe"] == line["exe"] && running["args"] == json!(["30"]);
+            if wrapped || std::time::Instant::now() > deadline {
                 break running;
             }
             std::thread::sleep(Duration::from_millis(10));
