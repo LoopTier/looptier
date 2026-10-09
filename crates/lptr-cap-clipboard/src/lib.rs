@@ -3692,20 +3692,23 @@ mod tests {
     /// A mark of a revoke between a busy try and the next try stops that
     /// try. A watch of the Controller registers first, and a hold stops
     /// its first hand-over under its lock. A set then writes, and the
-    /// platform answers busy once. A hold stops the second hand-over of
+    /// platform answers busy twice. A hold stops the second hand-over of
     /// the set before its lock. That stop comes after the retry decision.
     /// It comes before the read of the retry gate and the platform call.
     /// A revoke then marks both streams and waits for the lock of the
     /// watch. After the release of the set no second try starts. After
     /// the release of the watch the removal runs. For a removal that gives
-    /// false, the second try then lands. For a removal that gives true,
+    /// false, the set makes two more tries, and the third try lands. The
+    /// skipped try thus does not count. For a removal that gives true,
     /// the set reads the end code and nothing lands.
     ///
     /// Falsification: in `EndState::write_in_tries`, start each try with
     /// no read of the retry gate. Or read the gate before the hand-over
     /// takes the lock. The second try then starts during the mark, and
     /// the case goes RED. Answer busy when a try finds the mark. The set
-    /// then reads `clipboard_busy`, and the case goes RED.
+    /// then reads `clipboard_busy`, and the case goes RED. Count the
+    /// skipped try as a try. The third try then never runs, and the case
+    /// goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mark_before_a_busy_retry_stops_that_try() {
         for answer in [Ok::<bool, ()>(false), Ok(true)] {
@@ -3726,7 +3729,7 @@ mod tests {
             );
             // The first hand-over of the set is its first try.
             let retry_hold = service.hold_hand_over_for_test(1, HandOverStop::BeforeTheCheck);
-            fake.busy_times(1);
+            fake.busy_times(2);
             let (set, mut set_far) = stream();
             for body in set_bodies(b"after the mark") {
                 set_far.to_task.send(body).expect("send");
@@ -3784,7 +3787,11 @@ mod tests {
                     matches!(events.first(), Some(Event::Sent(ClipMsg::ClipDone { .. }))),
                     "the set writes after the clear: {events:?}"
                 );
-                assert_eq!(fake.write_calls(), 2, "the second try runs after the clear");
+                assert_eq!(
+                    fake.write_calls(),
+                    3,
+                    "the skipped try does not count: two more tries run after the clear"
+                );
                 assert_eq!(fake.item().text.as_deref(), Some(&b"after the mark"[..]));
             }
             drop(set_far.to_task);
