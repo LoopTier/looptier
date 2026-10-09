@@ -15,11 +15,17 @@ impl LogSink {
     /// The runner gives each test its own process, so the global
     /// subscriber reaches this case alone.
     pub fn install() -> Self {
+        Self::install_with("info")
+    }
+
+    /// Capture the log of every thread with one filter, such as
+    /// `info,lptr_daemon=debug`.
+    pub fn install_with(filter: &str) -> Self {
         use tracing_subscriber::util::SubscriberInitExt;
         let sink = Self(Arc::new(Mutex::new(Vec::new())));
         let writer = sink.clone();
         tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish()

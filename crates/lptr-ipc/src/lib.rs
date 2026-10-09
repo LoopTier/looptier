@@ -435,6 +435,76 @@ pub const ERR_SESSION_ON_OTHER_NETWORK: &str = "session_on_other_network";
 /// The message key of [`ERR_SESSION_ON_OTHER_NETWORK`].
 pub const KEY_SESSION_ON_OTHER_NETWORK: &str = "error-session-on-other-network";
 
+/// Error code of the files capability: the path does not exist.
+pub const ERR_NOT_FOUND: &str = "not_found";
+/// Error code of the files capability: the name exists.
+pub const ERR_EXISTS: &str = "exists";
+/// Error code of the files capability: the path is no file.
+pub const ERR_NOT_A_FILE: &str = "not_a_file";
+/// Error code of the files capability: the path is no folder.
+pub const ERR_NOT_A_FOLDER: &str = "not_a_folder";
+/// Error code of the files capability: the folder is not empty.
+pub const ERR_NOT_EMPTY: &str = "not_empty";
+/// Error code of the files capability: a FIFO, a device node, or a socket.
+pub const ERR_SPECIAL_FILE: &str = "special_file";
+/// Error code of the files capability: the system refused the access
+/// with `EACCES`.
+pub const ERR_PERMISSION_DENIED: &str = "permission_denied";
+/// Error code of the files capability: macOS refused the access to a
+/// protected location with `EPERM`.
+pub const ERR_PROTECTED_FOLDER: &str = "protected_folder";
+/// Error code of the files capability: the disk is full.
+pub const ERR_NO_SPACE: &str = "no_space";
+/// Error code of the files capability: the name is not valid on the
+/// Target.
+pub const ERR_NAME_INVALID: &str = "name_invalid";
+/// Error code of the files capability: the SHA-256 of the two ends
+/// differs.
+pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
+/// Error code of the files capability: another error of the system.
+///
+/// The `errno` argument holds the error number.
+pub const ERR_IO_ERROR: &str = "io_error";
+/// Reason of a skipped entry of a removal: the folder lies deeper than
+/// the walk opens. The folder and the folders above it stay.
+pub const ERR_TOO_DEEP: &str = "too_deep";
+
+/// Error code of the files capability: the Target sent nothing inside
+/// the bound of one wait.
+///
+/// The Service ends the command and closes its stream. The Session
+/// stays.
+pub const ERR_TARGET_SILENT: &str = "target_silent";
+/// The message key of [`ERR_TARGET_SILENT`].
+pub const KEY_TARGET_SILENT: &str = "error-file-target-silent";
+
+/// The argument of a files error that names the path.
+pub const FILE_ARG_PATH: &str = "path";
+/// The argument of an `io_error` that holds the error number.
+pub const FILE_ARG_ERRNO: &str = "errno";
+
+/// The message key of one error code of the files capability.
+///
+/// A code outside the files capability gives nothing.
+pub fn file_error_key(code: &str) -> Option<&'static str> {
+    Some(match code {
+        ERR_NOT_FOUND => "error-file-not-found",
+        ERR_EXISTS => "error-file-exists",
+        ERR_NOT_A_FILE => "error-file-not-a-file",
+        ERR_NOT_A_FOLDER => "error-file-not-a-folder",
+        ERR_NOT_EMPTY => "error-file-not-empty",
+        ERR_SPECIAL_FILE => "error-file-special",
+        ERR_PERMISSION_DENIED => "error-file-permission-denied",
+        ERR_PROTECTED_FOLDER => "error-file-protected-folder",
+        ERR_NO_SPACE => "error-file-no-space",
+        ERR_NAME_INVALID => "error-file-name-invalid",
+        ERR_HASH_MISMATCH => "error-file-hash-mismatch",
+        ERR_IO_ERROR => "error-file-io",
+        ERR_TARGET_SILENT => KEY_TARGET_SILENT,
+        _ => return None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Well-known command names
 // ---------------------------------------------------------------------------
@@ -521,6 +591,48 @@ pub const CMD_PROCESS_LIST: &str = "process_list";
 pub const CMD_PROCESS_SHOW: &str = "process_show";
 /// Command name: stop one process that the Service runs.
 pub const CMD_PROCESS_STOP: &str = "process_stop";
+/// Command name: list one folder of a Point.
+///
+/// The reply streams one update per part of the listing, then a final.
+pub const CMD_FILE_LS: &str = "file_ls";
+/// Command name: describe one path of a Point.
+pub const CMD_FILE_STAT: &str = "file_stat";
+/// Command name: read one file of a Point to the standard output.
+///
+/// The reply streams the updates of [`FileReadUpdate`], then a final
+/// with [`FileReadResult`].
+pub const CMD_FILE_CAT: &str = "file_cat";
+/// Command name: read one file of a Point into a local file.
+///
+/// The reply is the reply of [`CMD_FILE_CAT`]. The command line writes
+/// the local file.
+pub const CMD_FILE_GET: &str = "file_get";
+/// Command name: write one local file, or stdin, to a file of a Point.
+///
+/// The reply streams one [`FilePutUpdate`]. The client then sends the
+/// bytes as [`FilePutInput`] messages. The final carries
+/// [`FilePutResult`].
+pub const CMD_FILE_PUT: &str = "file_put";
+/// Command name: make one folder on a Point.
+///
+/// The reply is one final with [`FileManageResult::Done`].
+pub const CMD_FILE_MKDIR: &str = "file_mkdir";
+/// Command name: create an empty file on a Point, or set its time to now.
+///
+/// The reply is one final with [`FileManageResult::Done`].
+pub const CMD_FILE_TOUCH: &str = "file_touch";
+/// Command name: rename or move one path on a Point.
+///
+/// The reply is one final with [`FileManageResult::Done`], or with
+/// [`FileManageResult::Plan`] for a dry run.
+pub const CMD_FILE_MV: &str = "file_mv";
+/// Command name: remove one path on a Point.
+///
+/// A removal sends one [`FileRmUpdate::Removing`] update, then one final
+/// with [`FileManageResult::Removed`]. A dry run sends one final with
+/// [`FileManageResult::Plan`]. The client may send one [`StopInput`]: the
+/// Target then stops before its next entry.
+pub const CMD_FILE_RM: &str = "file_rm";
 
 /// Every request kind of the IPC surface.
 ///
@@ -562,6 +674,15 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
     CMD_PROCESS_STOP,
+    CMD_FILE_LS,
+    CMD_FILE_STAT,
+    CMD_FILE_CAT,
+    CMD_FILE_GET,
+    CMD_FILE_PUT,
+    CMD_FILE_MKDIR,
+    CMD_FILE_TOUCH,
+    CMD_FILE_MV,
+    CMD_FILE_RM,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1457,6 +1578,472 @@ pub struct TerminalResultParams {
     pub network: Option<String>,
 }
 
+/// Parameters for the `file_ls` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileLsParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path of the folder on the Point, as the person wrote it.
+    pub path: String,
+    /// Whether the person asked for the hidden entries.
+    #[serde(default)]
+    pub all: bool,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// Parameters for the `file_stat` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileStatParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path on the Point, as the person wrote it.
+    pub path: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// Parameters for the `file_mkdir` and `file_touch` commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilePathParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path on the Point, as the person wrote it.
+    pub path: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// Parameters for the `file_mv` command.
+///
+/// Both paths name places on the one Point of `point`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileMvParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path that moves, as the person wrote it.
+    pub from: String,
+    /// The new path, as the person wrote it.
+    pub to: String,
+    /// Whether an existing `to` is replaced.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Whether the reply is the plan only. A dry run changes nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// Parameters for the `file_rm` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRmParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path to remove, as the person wrote it. It is never empty.
+    pub path: String,
+    /// Whether a folder goes with its content.
+    #[serde(default)]
+    pub recursive: bool,
+    /// Whether the reply is the plan only. A dry run changes nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// The result of `file_mkdir`, `file_touch`, `file_mv`, and `file_rm`.
+///
+/// Every path is the absolute path on the Point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileManageResult {
+    /// The folder or the file exists now, or the path moved.
+    Done {
+        /// The path of `file_mkdir` and `file_touch`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_serde_bytes"
+        )]
+        path: Option<Vec<u8>>,
+        /// The old path of `file_mv`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_serde_bytes"
+        )]
+        from: Option<Vec<u8>>,
+        /// The new path of `file_mv`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_serde_bytes"
+        )]
+        to: Option<Vec<u8>>,
+    },
+    /// The path is gone, or the removal stopped.
+    Removed {
+        /// The removed path.
+        #[serde(with = "serde_bytes")]
+        path: Vec<u8>,
+        /// The number of removed paths: the path and its content.
+        count: u64,
+        /// Whether the removal stopped before its end. The rest of the
+        /// tree then stays, and `count` names the paths that went.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
+    },
+    /// The paths that the request would change. Nothing changed.
+    Plan {
+        /// The listed paths.
+        #[serde(with = "vec_serde_bytes")]
+        entries: Vec<Vec<u8>>,
+        /// The number of paths that the list leaves out.
+        more: u64,
+    },
+}
+
+/// One update of the `file_rm` reply stream.
+///
+/// A removal that is no dry run sends `removing` once, when the Target
+/// starts the removal. The client then waits with no fixed limit for the
+/// final. A `skipped` update names each entry that the walk left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileRmUpdate {
+    /// The Target removes the path now.
+    Removing {},
+    /// The walk left one entry and the folders above it.
+    Skipped {
+        /// The path of the entry, relative to the removed path.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The error code that names the reason.
+        reason: String,
+    },
+}
+
+/// Parameters for the `file_cat` and `file_get` commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileReadParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path of the file on the Point, as the person wrote it.
+    pub path: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Whether `path` names a folder tree to read.
+    ///
+    /// A tree read sends `entry`, `chunk`, and `entry_end` updates, and
+    /// its final carries a [`FileTreeResult`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
+}
+
+/// The final result of a tree read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTreeResult {
+    /// The number of files that the Target sent.
+    pub files: u64,
+    /// The number of entries that the Target skipped. Each one came as
+    /// a `skipped` update.
+    pub skipped: u64,
+}
+
+/// One update of the `file_cat` and `file_get` reply streams.
+///
+/// The Service sends one `begin`, then one `chunk` per chunk of the
+/// Target. The credit of a chunk returns to the Target after the update
+/// reaches the client. A slow client thus holds the Target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileReadUpdate {
+    /// The file as the Target opened it.
+    Begin {
+        /// The size at the open, in bytes. The final gives the size of
+        /// the bytes sent.
+        size: u64,
+        /// The modification time: RFC 3339, UTC, nanoseconds when known.
+        mtime: String,
+        /// The Unix mode bits.
+        mode: u32,
+    },
+    /// One chunk of the bytes of the file.
+    Chunk {
+        /// The bytes.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// One entry of a tree read. The chunks of a file follow it.
+    Entry {
+        /// The path of the entry, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The kind: `folder`, `file`, or `link`.
+        kind: String,
+        /// The size in bytes at the walk.
+        size: u64,
+        /// The Unix mode bits.
+        mode: u32,
+        /// The modification time: RFC 3339, UTC, nanoseconds when known.
+        mtime: String,
+        /// The target text of a link.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+        target: Option<Vec<u8>>,
+    },
+    /// One entry that the walk of the Target skipped, with the reason.
+    Skipped {
+        /// The path of the entry, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The error code that names the reason.
+        reason: String,
+    },
+    /// The end of the bytes of one file of a tree read.
+    EntryEnd {
+        /// The path of the file, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The SHA-256 of the bytes that the Target read.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+}
+
+/// The final result of the `file_cat` and `file_get` commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadResult {
+    /// The number of bytes that the Target sent.
+    pub size: u64,
+    /// The SHA-256 of the bytes that the Target read.
+    #[serde(with = "serde_bytes")]
+    pub sha256: Vec<u8>,
+}
+
+/// The largest data of one [`FilePutInput`] chunk, in bytes.
+///
+/// One input message holds the data and its frame. The bound leaves
+/// room for that frame inside [`MAX_MESSAGE_SIZE`].
+pub const MAX_PUT_INPUT_DATA: usize = MAX_MESSAGE_SIZE as usize - 1024;
+
+/// Parameters for the `file_put` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilePutParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The path on the Point, as the person wrote it.
+    ///
+    /// An existing folder takes the file under `name`.
+    pub path: String,
+    /// The base name of the source, for a folder destination.
+    pub name: String,
+    /// Whether an existing file on the Point is replaced.
+    pub overwrite: bool,
+    /// The size of the source, when the client knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// The Unix mode bits of the source.
+    pub mode: u32,
+    /// The modification time of the source: RFC 3339, UTC.
+    pub mtime: String,
+    /// The network of the Session: `local` or a network profile name.
+    ///
+    /// A missing value lets the Service pick the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Whether the source is a folder tree.
+    ///
+    /// A tree put sends `entry`, `chunk`, `entry_end`, and `done`
+    /// inputs. The Service answers `entry_result` updates, and the
+    /// final carries a [`FileTreeWritten`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
+}
+
+/// The final result of a tree put.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTreeWritten {
+    /// The number of written files.
+    pub files: u64,
+    /// The number of skipped entries.
+    pub skipped: u64,
+    /// The number of rejected entries.
+    pub rejected: u64,
+}
+
+/// One update of the `file_put` reply stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FilePutUpdate {
+    /// The Target holds its temporary file and waits for the bytes.
+    Ready {},
+    /// The answer of the Target to one entry of a tree put.
+    EntryResult {
+        /// The path of the entry, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// `written`, `skipped`, or `rejected`.
+        status: String,
+        /// The error code of a skipped or rejected entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// One input of the `file_put` client.
+///
+/// The client sends the chunks after the ready update, then one end.
+/// The Service sends each chunk on inside the credit of the stream. A
+/// client that writes faster than the Target takes the bytes waits on
+/// its socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FilePutInput {
+    /// One part of the bytes, at most [`MAX_PUT_INPUT_DATA`].
+    Chunk {
+        /// The bytes.
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// The end of the bytes, with their SHA-256.
+    End {
+        /// The SHA-256 of every byte that the client sent.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+    /// One entry of a tree put. The chunks of a file follow it.
+    Entry {
+        /// The path of the entry, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The kind: `folder`, `file`, or `link`.
+        kind: String,
+        /// The size in bytes at the walk.
+        size: u64,
+        /// The Unix mode bits.
+        mode: u32,
+        /// The modification time: RFC 3339, UTC.
+        mtime: String,
+        /// The target text of a link.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+        target: Option<Vec<u8>>,
+    },
+    /// The end of the bytes of one file of a tree put.
+    EntryEnd {
+        /// The path of the file, relative to the root of the tree.
+        #[serde(with = "serde_bytes")]
+        rel: Vec<u8>,
+        /// The SHA-256 of the bytes of the file.
+        #[serde(with = "serde_bytes")]
+        sha256: Vec<u8>,
+    },
+    /// The end of the entries of a tree put.
+    Done {},
+}
+
+/// The final result of the `file_put` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePutResult {
+    /// The absolute path of the file on the Point.
+    #[serde(with = "serde_bytes")]
+    pub path: Vec<u8>,
+    /// The number of bytes that the Target wrote.
+    pub size: u64,
+    /// The SHA-256 of the bytes that the Target wrote.
+    #[serde(with = "serde_bytes")]
+    pub sha256: Vec<u8>,
+}
+
+/// One entry of a folder of a Point.
+///
+/// A name or a link text is a byte string, because a file system name
+/// need not be UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// The name of the entry in its folder.
+    #[serde(with = "serde_bytes")]
+    pub name: Vec<u8>,
+    /// The kind: `folder`, `file`, `link`, or `other`.
+    pub kind: String,
+    /// The size in bytes.
+    pub size: u64,
+    /// The modification time: RFC 3339, UTC, nanoseconds when known.
+    pub mtime: String,
+    /// The Unix mode bits.
+    pub mode: u32,
+    /// Whether the name starts with `.`.
+    pub hidden: bool,
+    /// The target text of a link.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_serde_bytes"
+    )]
+    pub target: Option<Vec<u8>>,
+}
+
+/// One update of the `file_ls` reply stream: one part of the listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLsUpdate {
+    /// The entries of this part.
+    pub entries: Vec<FileEntry>,
+}
+
+/// The final result of the `file_ls` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLsResult {
+    /// The absolute path of the folder on the Point.
+    #[serde(with = "serde_bytes")]
+    pub path: Vec<u8>,
+}
+
+/// The result of the `file_stat` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStatResult {
+    /// The absolute path on the Point.
+    #[serde(with = "serde_bytes")]
+    pub path: Vec<u8>,
+    /// The kind: `folder`, `file`, `link`, or `other`.
+    pub kind: String,
+    /// The size in bytes.
+    pub size: u64,
+    /// The modification time: RFC 3339, UTC, nanoseconds when known.
+    pub mtime: String,
+    /// The Unix mode bits.
+    pub mode: u32,
+    /// Whether the last name of the path starts with `.`.
+    pub hidden: bool,
+    /// The target text of a link.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_serde_bytes"
+    )]
+    pub target: Option<Vec<u8>>,
+    /// The number of direct children of a folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<u64>,
+}
+
 /// An update of the `terminal_exec` reply stream.
 ///
 /// The Service sends one `started` update, then one `output` update per
@@ -1860,6 +2447,33 @@ mod option_serde_bytes {
     ) -> Result<Option<Vec<u8>>, D::Error> {
         Option::<serde_bytes::ByteBuf>::deserialize(deserializer)
             .map(|opt| opt.map(|bb| bb.into_vec()))
+    }
+}
+
+/// Serde helper module for `Vec<Vec<u8>>` that encodes each item as one
+/// CBOR byte string.
+mod vec_serde_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Serialize a list of byte vectors, each as a byte string.
+    pub fn serialize<S: Serializer>(value: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
+        let items: Vec<&serde_bytes::Bytes> = value
+            .iter()
+            .map(|bytes| serde_bytes::Bytes::new(bytes))
+            .collect();
+        items.serialize(serializer)
+    }
+
+    /// Deserialize a list of byte strings.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Vec<u8>>, D::Error> {
+        Vec::<serde_bytes::ByteBuf>::deserialize(deserializer).map(|items| {
+            items
+                .into_iter()
+                .map(serde_bytes::ByteBuf::into_vec)
+                .collect()
+        })
     }
 }
 
@@ -2586,6 +3200,34 @@ mod tests {
         assert_eq!(ERR_CWD_UNREADABLE, "cwd_unreadable");
         assert_eq!(ERR_SPAWN_FAILED, "spawn_failed");
         assert_eq!(ERR_SESSION_LOST, "session_lost");
+    }
+
+    /// The removal bodies round-trip. A stopped removal carries its
+    /// flag, and a whole one leaves the flag out of the body.
+    #[test]
+    fn removal_bodies_round_trip() {
+        let update = encode_body(&FileRmUpdate::Removing {}).expect("the update must encode");
+        let back: FileRmUpdate = decode_body(&update).expect("the update must decode");
+        assert_eq!(back, FileRmUpdate::Removing {});
+        let skipped = FileRmUpdate::Skipped {
+            rel: b"a/\xffb".to_vec(),
+            reason: ERR_TOO_DEEP.to_string(),
+        };
+        let update = encode_body(&skipped).expect("the update must encode");
+        let back: FileRmUpdate = decode_body(&update).expect("the update must decode");
+        assert_eq!(back, skipped);
+        for stopped in [false, true] {
+            let result = FileManageResult::Removed {
+                path: b"/x".to_vec(),
+                count: 7,
+                stopped,
+            };
+            let body = encode_body(&result).expect("the result must encode");
+            let back: FileManageResult = decode_body(&body).expect("the result must decode");
+            assert_eq!(back, result);
+            let named = body.windows(7).any(|window| window == b"stopped");
+            assert_eq!(named, stopped, "the flag travels only when set");
+        }
     }
 
     /// The registry bodies round-trip through the embedded CBOR codec.

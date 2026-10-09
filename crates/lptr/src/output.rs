@@ -27,6 +27,32 @@ pub fn try_print_line(line: impl Display) -> io::Result<()> {
     write_line_checked(&mut io::stdout().lock(), line)
 }
 
+/// Write lines to the standard output, one at a time.
+///
+/// The first failed write ends the output, and the failure is ignored.
+/// A long table thus ends quietly when its reader leaves.
+pub fn print_lines<I>(lines: I)
+where
+    I: IntoIterator,
+    I::Item: Display,
+{
+    let _ = write_lines(&mut io::stdout().lock(), lines);
+}
+
+/// Write lines to a writer, each with a line break, then flush.
+///
+/// The answer is the first failure. No line follows that failure.
+pub fn write_lines<I>(writer: &mut impl Write, lines: I) -> io::Result<()>
+where
+    I: IntoIterator,
+    I::Item: Display,
+{
+    for line in lines {
+        writeln!(writer, "{line}")?;
+    }
+    writer.flush()
+}
+
 /// Write one line and a line break to a writer, then flush the writer.
 ///
 /// A failed write or flush is ignored.

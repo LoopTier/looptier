@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::ServiceProcess;
-use common::fixture_log::{End, LOG_VAR, ROUND_VAR, Settings, Tracked, rfc3339, running_program};
+use common::fixture_log::{
+    End, LOG_VAR, ROUND_VAR, Settings, Tracked, note_line, rfc3339, running_program,
+};
 use serde_json::{Map, Value, json};
 
 /// The variable that lets the inner case run.
@@ -205,12 +207,21 @@ fn lines_carry_every_field() {
     let (_, mut other) = start_sleep();
     let pid = i32::try_from(other.id()).expect("the process ID must fit");
     // The start of a command returns before the kernel shows its new
-    // arguments. The case thus waits for them with a bound.
+    // arguments. Until then the child shows the command line of the
+    // test. The program and the arguments come from two reads, so an
+    // exec can fall between them. The case thus waits with a bound until
+    // both reads name `sleep`. An exec happens once, so both then stay.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let names_sleep = |line: &Value| {
+        line["args"] == json!(["30"])
+            && line["exe"]
+                .as_str()
+                .is_some_and(|exe| exe.ends_with("sleep"))
+    };
     let (found, found_line) = loop {
         let found = Tracked::found(pid);
         let line = found.start_line(&settings);
-        if line["args"] != json!([]) || std::time::Instant::now() > deadline {
+        if names_sleep(&line) || std::time::Instant::now() > deadline {
             break (found, line);
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -312,13 +323,16 @@ fn a_wrapped_child_logs_the_wrapped_program() {
     let _ = plain.wait();
     // On Linux the kernel shows the program of the process. The script
     // replaces itself a moment after the start, so the case waits for the
-    // kernel with a bound.
+    // kernel with a bound. The program and the arguments come from two
+    // reads, so an exec can fall between them. The wait therefore ends
+    // only when both reads show the wrapped program.
     let running = cfg!(target_os = "linux").then(|| {
         let pid = i32::try_from(child.id()).unwrap_or(-1);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             let running = Tracked::found(pid).start_line(&settings);
-            if running["exe"] == line["exe"] || std::time::Instant::now() > deadline {
+            let wrapped = running["exe"] == line["exe"] && running["args"] == json!(["30"]);
+            if wrapped || std::time::Instant::now() > deadline {
                 break running;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -450,4 +464,121 @@ fn service_process_inner() {
         .start();
     assert!(service.port > 0);
     drop(service);
+}
+
+/// The name of the inner case of the in-process listener.
+const LISTENER_CASE: &str = "listener_inner";
+
+/// The listener of an in-process Service writes one start line and one
+/// stop line.
+///
+/// The inner case starts one Service inside the test process, opens its
+/// loopback listener, and drops the Service. The start line names the
+/// test process and `127.0.0.1` with the port. The stop line names the
+/// same process and the end `in_process`.
+///
+/// Falsification: let `Service::listen` skip its start line. The log
+/// then holds the stop line alone, and the count assertion goes RED.
+#[test]
+fn records_loopback_listeners() {
+    let dir = tempfile::tempdir().expect("the directory must open");
+    let log = dir.path().join("fixture.jsonl");
+    let exe = std::env::current_exe().expect("the test binary must have a path");
+    let output = assert_cmd::Command::new(&exe)
+        .args([
+            "--exact",
+            LISTENER_CASE,
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(INNER_VAR, "1")
+        .env(LOG_VAR, &log)
+        .env(ROUND_VAR, "round-selftest")
+        .env("NEXTEST_TEST_NAME", LISTENER_CASE)
+        .timeout(INNER_BOUND)
+        .output()
+        .expect("the inner case must run");
+    assert!(
+        output.status.success(),
+        "the inner case must pass: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = read_lines(&log);
+    assert_eq!(lines.len(), 2, "one start and one stop: {lines:?}");
+    let (start, stop) = (&lines[0], &lines[1]);
+    assert_eq!(start["event"], "start");
+    assert_eq!(stop["event"], "stop");
+    for line in [start, stop] {
+        assert_eq!(line["test"], LISTENER_CASE);
+        assert_eq!(line["round"], "round-selftest");
+        assert_eq!(
+            line["exe"]
+                .as_str()
+                .and_then(|path| Path::new(path).file_name()),
+            exe.file_name(),
+            "the test process: {line:?}"
+        );
+    }
+    assert_eq!(stop["pid"], start["pid"]);
+    let listen = start["listen"].as_array().expect("the listeners");
+    assert_eq!(listen.len(), 1, "{start:?}");
+    let port: u16 = listen[0]
+        .as_str()
+        .and_then(|address| address.strip_prefix("127.0.0.1:"))
+        .and_then(|port| port.parse().ok())
+        .expect("the listener is 127.0.0.1 and the port");
+    assert!(port > 0);
+    assert_eq!(stop["listen"], start["listen"]);
+    assert_eq!(stop["end"], "in_process");
+}
+
+/// The inner case of [`records_loopback_listeners`].
+///
+/// It starts one in-process Service, opens its listener, and drops it.
+/// Without the inner variable it does nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_inner() {
+    if std::env::var_os(INNER_VAR).is_none() {
+        return;
+    }
+    let mut service = common::services::Service::start();
+    service.listen().await;
+    assert!(service.port() > 0);
+    drop(service);
+}
+
+/// A `note` line carries the common keys of the test process. It then
+/// carries the name and the value that the case measured.
+///
+/// Falsification: let `note_line` leave out the value. The key list and
+/// the value assertion then go RED.
+#[test]
+fn a_note_line_carries_the_value() {
+    let dir = tempfile::tempdir().expect("the directory must open");
+    let settings = Settings::from_values(
+        Some(dir.path().join("log.jsonl").into()),
+        Some("round-7".to_string()),
+    )
+    .expect("a path turns the log on");
+    let value = json!({"get_mib_s": 42.5, "get_ms": 24_000});
+    assert!(settings.append(&note_line(&settings, "rate", value.clone())));
+
+    let lines = read_lines(&settings.path);
+    assert_eq!(lines.len(), 1, "one line per append");
+    let line = &lines[0];
+    let mut keys: Vec<&str> = line.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "event", "host", "name", "pid", "round", "test", "time", "value"
+        ]
+    );
+    assert_eq!(line["event"], "note");
+    assert_eq!(line["round"], "round-7");
+    assert_eq!(line["pid"], json!(std::process::id()));
+    assert!(line["time"].as_str().is_some_and(is_rfc3339), "{line:?}");
+    assert_eq!(line["name"], "rate");
+    assert_eq!(line["value"], value);
 }

@@ -4,6 +4,8 @@
 //! local TCP listener, registers the DNS-SD advertisement, and handles IPC
 //! requests over a Unix domain socket.
 
+/// The files capability: the provider and the stream adapter.
+pub mod files;
 pub mod ipc_server;
 pub mod network;
 /// The registry of the processes on this Point, and the terminal capability.
@@ -12,6 +14,7 @@ pub mod router;
 /// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
 
+pub use lptr_cap_files::FilesService;
 pub use process::{
     HolderEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow, ProcessState,
     ProcessStopError, TerminalService,
@@ -611,6 +614,14 @@ pub struct Daemon {
     /// The provider registry holds it under the terminal capability.
     /// The session task gives every admitted terminal stream to it.
     terminal: Arc<TerminalService>,
+    /// The files capability of the Service.
+    ///
+    /// The provider registry holds it under the files capability. The
+    /// session task gives every admitted files stream to it.
+    files: Arc<FilesService>,
+    /// The most `file put` input bytes that one relay held ahead of the
+    /// Target credit.
+    files_put_ahead: std::sync::atomic::AtomicU64,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
     /// The dial gate of each peer.
@@ -645,6 +656,12 @@ pub struct Daemon {
     /// [`SESSION_WRITE_STALL_SECS`].
     #[cfg(any(test, feature = "test-util"))]
     session_write_stall: Mutex<Option<Duration>>,
+    /// The end bound of a `file put`. Test use only.
+    ///
+    /// A case with a silent client lowers the bound. It then reads the
+    /// end of the write without a long wait.
+    #[cfg(any(test, feature = "test-util"))]
+    files_write_end_bound: Mutex<Option<Duration>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -844,8 +861,8 @@ impl std::fmt::Display for Capability {
 
 /// The Service component that serves one capability.
 ///
-/// This feature registers no provider. A later feature registers the
-/// terminal provider.
+/// The Service registers the terminal provider and the files provider
+/// at its start.
 pub trait Provider: Send + Sync {
     /// The capability that this provider serves.
     fn capability(&self) -> Capability;
@@ -882,6 +899,15 @@ impl ProviderRegistry {
     /// Return the provider of a capability, or nothing.
     pub fn get(&self, capability: Capability) -> Option<&Arc<dyn Provider>> {
         self.providers.get(&capability)
+    }
+
+    /// Take the provider of a capability out of the registry.
+    ///
+    /// The gate then refuses a stream of that capability with
+    /// `no_provider`. A host that runs a Service without one capability
+    /// calls this after the start.
+    pub fn remove(&mut self, capability: Capability) -> Option<Arc<dyn Provider>> {
+        self.providers.remove(&capability)
     }
 
     /// Return true when a provider serves the capability.
@@ -1081,6 +1107,8 @@ pub struct StreamGate {
     providers: Arc<Mutex<ProviderRegistry>>,
     /// The terminal capability of the Service.
     terminal: Arc<TerminalService>,
+    /// The files capability of the Service.
+    files: Arc<FilesService>,
     /// Whether a terminal stream gets an echo in place of the relay.
     /// Test use only.
     #[cfg(any(test, feature = "test-util"))]
@@ -1093,11 +1121,13 @@ impl StreamGate {
         trust_store: Arc<Mutex<TrustStore>>,
         providers: Arc<Mutex<ProviderRegistry>>,
         terminal: Arc<TerminalService>,
+        files: Arc<FilesService>,
     ) -> Self {
         Self {
             trust_store,
             providers,
             terminal,
+            files,
             #[cfg(any(test, feature = "test-util"))]
             echo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -1139,6 +1169,31 @@ impl StreamGate {
                     return true;
                 }
                 self.terminal.serve(handle, peer.clone(), name);
+                drop(store);
+                true
+            }
+            Capability::Files => {
+                // The hand-over runs under the trust lock too. A revoke
+                // that takes the lock first leaves no grant to find here.
+                let Ok(store) = self.trust_store.lock() else {
+                    return false;
+                };
+                // The stream names the Controller by the record of this
+                // Service. The peer itself never names it.
+                let Some(record) = store
+                    .get(peer)
+                    .filter(|record| record.control_grant.is_some())
+                else {
+                    return false;
+                };
+                let controller = process::terminal::controller_of(peer, &record.display_name);
+                let controller = lptr_cap_files::files_msg::ControllerInfo {
+                    id: controller.id,
+                    short_id: controller.short_id,
+                    name: controller.name,
+                };
+                self.files
+                    .serve(files::FilesStreamHandle::new(handle, controller));
                 drop(store);
                 true
             }
@@ -1469,6 +1524,31 @@ impl StreamSender {
         self.close_with(permit).await;
     }
 
+    /// Close the stream as [`StreamSender::close`] does, with the test
+    /// hold between the reserve and the send.
+    ///
+    /// The hold waits until the Session drops the slot of the stream, or
+    /// until its bound passes. The close then meets a dropped slot.
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn close_held(&self) {
+        files::close_hold::note_held();
+        let Ok(permit) = self.control.reserve().await else {
+            // The Session dropped the slot before the reserve.
+            files::close_hold::note_raced();
+            files::close_hold::note_returned();
+            return;
+        };
+        let bound = files::close_hold::HOLD_BOUND;
+        if tokio::time::timeout(bound, self.control.closed())
+            .await
+            .is_ok()
+        {
+            files::close_hold::note_raced();
+        }
+        self.close_with(permit).await;
+        files::close_hold::note_returned();
+    }
+
     /// Send the close on a reserved place, and wait for its answer.
     ///
     /// The Session can drop the slot of the stream after the reserve.
@@ -1555,6 +1635,15 @@ impl StreamHandle {
     /// See [`StreamSender::close`].
     pub async fn close(&self) {
         self.sender.close().await;
+    }
+
+    /// Close the stream with the test hold between the reserve and the
+    /// send.
+    ///
+    /// See [`StreamSender::close_held`].
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn close_held(&self) {
+        self.sender.close_held().await;
     }
 
     /// Report that the peer broke the protocol of this stream.
@@ -1741,11 +1830,16 @@ impl Daemon {
         let processes = Arc::new(ProcessRegistry::new());
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
         let providers = Arc::new(Mutex::new(ProviderRegistry::new()));
+        // The files capability serves from the start too.
+        let files = Arc::new(FilesService::new());
         match providers.lock() {
-            Ok(mut registry) => registry.register(Arc::clone(&terminal) as Arc<dyn Provider>),
+            Ok(mut registry) => {
+                registry.register(Arc::clone(&terminal) as Arc<dyn Provider>);
+                registry.register(Arc::clone(&files) as Arc<dyn Provider>);
+            }
             Err(_) => {
                 return Err(DaemonError::Io {
-                    context: "register the terminal provider".to_string(),
+                    context: "register the providers".to_string(),
                     source: std::io::Error::other("the provider registry lock is poisoned"),
                 });
             }
@@ -1783,6 +1877,8 @@ impl Daemon {
             providers,
             processes,
             terminal,
+            files,
+            files_put_ahead: std::sync::atomic::AtomicU64::new(0),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
             dial_gates: Mutex::new(HashMap::new()),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
@@ -1794,6 +1890,8 @@ impl Daemon {
             echo_streams: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-util"))]
             session_write_stall: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            files_write_end_bound: Mutex::new(None),
         })
     }
 
@@ -1886,6 +1984,7 @@ impl Daemon {
             Arc::clone(&self.trust_store),
             Arc::clone(&self.providers),
             Arc::clone(&self.terminal),
+            Arc::clone(&self.files),
         );
         #[cfg(any(test, feature = "test-util"))]
         {
@@ -1924,6 +2023,31 @@ impl Daemon {
         if let Ok(mut bound) = self.session_write_stall.lock() {
             *bound = Some(stall);
         }
+    }
+
+    /// Set the end bound of every later `file put`. Test use only.
+    ///
+    /// A case with a client that stops its input then reads the end of
+    /// the write without a long wait.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_files_write_end_bound_for_test(&self, bound: Duration) {
+        if let Ok(mut held) = self.files_write_end_bound.lock() {
+            *held = Some(bound);
+        }
+    }
+
+    /// The end bound of a `file put` of this Service.
+    ///
+    /// A put waits this long for the next input of its client, and for
+    /// the final answer of the Target.
+    pub(crate) fn files_write_end_bound(&self) -> Duration {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(bound) = self.files_write_end_bound.lock()
+            && let Some(bound) = *bound
+        {
+            return bound;
+        }
+        ipc_server::FILES_WRITE_END_BOUND
     }
 
     /// The write bound of a new Session of this Service.
@@ -1975,6 +2099,20 @@ impl Daemon {
     /// Return the terminal capability of this Service.
     pub fn terminal(&self) -> &Arc<TerminalService> {
         &self.terminal
+    }
+
+    /// Return the files capability of this Service.
+    pub fn files(&self) -> &Arc<FilesService> {
+        &self.files
+    }
+
+    /// Return the most `file put` input bytes that one relay held ahead
+    /// of the Target credit.
+    ///
+    /// The relay reads the next input only after the Target took every
+    /// sent byte. The value thus stays at most one window.
+    pub fn files_put_ahead(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.files_put_ahead
     }
 
     /// Return the shared process registry.
@@ -6425,7 +6563,8 @@ mod tests {
         }
     }
 
-    /// The gate hands a terminal stream over only while the grant stands.
+    /// The gate hands a terminal stream or a files stream over only while
+    /// the grant stands.
     ///
     /// The check of a stream and its hand-over are two steps, and a revoke
     /// can come between them. Three peers get no flow. The first has no
@@ -6433,10 +6572,11 @@ mod tests {
     /// grant of the third went. The hand-over fails, and a close of the
     /// peer finds nothing.
     /// With the grant the flow starts, and a close of the peer finds it.
+    /// The files arm answers the same way for each of the four peers.
     ///
-    /// Falsification: drop the grant check of `StreamGate::serve`. The
-    /// hand-over to the peer without a grant then passes, and its
-    /// assertion goes RED.
+    /// Falsification: drop the grant check of the files arm of
+    /// `StreamGate::serve`. The hand-over of a files stream to the peer
+    /// without a grant then passes, and its assertion goes RED.
     #[tokio::test]
     async fn the_gate_hands_over_no_stream_without_a_grant() {
         let tmp = tempfile::TempDir::new().expect("the data directory must exist");
@@ -6452,6 +6592,11 @@ mod tests {
             "a peer without a record gets no flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+        let handle = hand_out_stream(&mut open, 2);
+        assert!(
+            !gate.serve(Capability::Files, handle, &peer),
+            "a peer without a record gets no files stream"
+        );
 
         // The record keeps this marker when its grant goes.
         daemon
@@ -6466,6 +6611,11 @@ mod tests {
             "a peer without a grant gets no flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+        let handle = hand_out_stream(&mut open, 8);
+        assert!(
+            !gate.serve(Capability::Files, handle, &peer),
+            "a peer without a grant gets no files stream"
+        );
 
         daemon
             .trust_store()
@@ -6479,6 +6629,11 @@ mod tests {
             "a peer with a grant gets its flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 1);
+        let handle = hand_out_stream(&mut open, 4);
+        assert!(
+            gate.serve(Capability::Files, handle, &peer),
+            "a peer with a grant gets its files stream"
+        );
 
         daemon
             .trust_store()
@@ -6492,6 +6647,11 @@ mod tests {
             "a peer whose grant went gets no flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+        let handle = hand_out_stream(&mut open, 6);
+        assert!(
+            !gate.serve(Capability::Files, handle, &peer),
+            "a peer whose grant went gets no files stream"
+        );
     }
 
     /// A close that meets the drop of its slot returns.
@@ -7184,15 +7344,16 @@ mod tests {
         fixture.stop().await;
     }
 
-    /// The Service registers the terminal provider at its start.
+    /// The Service registers the terminal and the files providers at
+    /// its start.
     ///
-    /// Every Service serves the terminal capability. A peer with a
-    /// grant therefore never meets the provider refusal for that
-    /// capability.
+    /// Every Service serves the two capabilities. A peer with a grant
+    /// therefore never meets the provider refusal for them.
     ///
     /// Falsification: drop the `register` call of the terminal
-    /// capability in `Daemon::with_identity`. The registry then holds
-    /// no provider and every assertion goes RED.
+    /// capability in `Daemon::with_identity`. The terminal assertions
+    /// then go RED. Drop the call of the files capability, and the
+    /// files assertions go RED.
     #[test]
     fn terminal_provider_registered_at_start() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -7211,7 +7372,18 @@ mod tests {
                 Some(Capability::Terminal),
                 "the provider serves the capability that it names"
             );
-            assert_eq!(registry.len(), 1, "this feature registers one provider");
+            assert!(
+                registry.has(Capability::Files),
+                "the Service must serve the files capability"
+            );
+            assert_eq!(
+                registry
+                    .get(Capability::Files)
+                    .map(|provider| provider.capability()),
+                Some(Capability::Files),
+                "the files provider serves the capability that it names"
+            );
+            assert_eq!(registry.len(), 2, "the Service registers two providers");
         }
 
         let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);

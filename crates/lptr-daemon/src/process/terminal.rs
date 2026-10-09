@@ -1158,7 +1158,7 @@ fn error_msg(code: &str) -> SessionMsg {
 ///
 /// The display name comes from the trust store of this Service. A name
 /// over the bound of the protocol keeps its first characters.
-fn controller_of(peer: &DeviceId, name: &str) -> ControllerInfo {
+pub(crate) fn controller_of(peer: &DeviceId, name: &str) -> ControllerInfo {
     let mut bounded = String::new();
     for character in name.chars() {
         if bounded.len() + character.len_utf8() > MAX_NAME_BYTES {

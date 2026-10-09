@@ -75,6 +75,22 @@ pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// That is 140 seconds. The remainder is the margin.
 pub const TERMINAL_FIRST_READ_TIMEOUT_SECS: u64 = 150;
 
+/// Read deadline for the first reply of a files command, in seconds.
+///
+/// A files command opens its stream as a terminal command does. Its
+/// first reply also waits for the first message of the Target. The
+/// bounds of that phase are these:
+///
+/// - The settle of the Session: 120 seconds
+///   (`TERMINAL_SETTLE_DEADLINE` in `lptr-daemon`).
+/// - The reply of the Session to the stream open: 10 seconds
+///   (`EXEC_ACK_BOUND`).
+/// - The answer of the gate of the Target: 10 seconds, the same bound.
+/// - The first message of the Target: 10 seconds, the same bound.
+///
+/// That is 150 seconds. The remainder is the margin.
+pub const FILES_FIRST_READ_TIMEOUT_SECS: u64 = 180;
+
 /// Read deadline for one later message of the link stream, in
 /// seconds.
 ///
@@ -218,8 +234,10 @@ pub async fn call_simple(data_dir: &Path, cmd: &str) -> Result<Option<Vec<u8>>, 
 
 /// The deadline for the first reply of a command, in seconds.
 ///
-/// A terminal command gets [`TERMINAL_FIRST_READ_TIMEOUT_SECS`]. Every
-/// other command gets [`CLIENT_REPLY_TIMEOUT_SECS`]. `terminal result`
+/// A terminal command gets [`TERMINAL_FIRST_READ_TIMEOUT_SECS`]. A
+/// files command gets [`FILES_FIRST_READ_TIMEOUT_SECS`]. Every other
+/// command gets
+/// [`CLIENT_REPLY_TIMEOUT_SECS`]. `terminal result`
 /// gets no deadline, because a result read waits for the end of a
 /// remote command. It reads its stream through [`call_stream_unbounded`].
 pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
@@ -227,6 +245,10 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         CMD_TERMINAL_RESULT => None,
         CMD_TERMINAL_EXEC | CMD_TERMINAL_NEW | CMD_TERMINAL_ATTACH | CMD_TERMINAL_LIST
         | CMD_TERMINAL_SHOW | CMD_TERMINAL_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
+        CMD_FILE_LS | CMD_FILE_STAT | CMD_FILE_CAT | CMD_FILE_GET | CMD_FILE_PUT
+        | CMD_FILE_MKDIR | CMD_FILE_TOUCH | CMD_FILE_MV | CMD_FILE_RM => {
+            Some(FILES_FIRST_READ_TIMEOUT_SECS)
+        }
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
 }
@@ -327,6 +349,18 @@ pub enum StreamEnd {
     Stopped,
 }
 
+/// How a stoppable reply stream ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppableEnd {
+    /// How the stream ended.
+    pub end: StreamEnd,
+    /// Whether the client sent the stop input before that end.
+    ///
+    /// The remote work can finish before the stop reaches it. Its final
+    /// then carries no stop. The caller still reports a stopped command.
+    pub stop_sent: bool,
+}
+
 /// Send a command and read its stream of updates and its final.
 ///
 /// A long command answers with zero or more updates and one final
@@ -356,7 +390,42 @@ where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
     let first_bound = first_reply_deadline(cmd);
-    stream_with(data_dir, cmd, params, on_update, stop, first_bound).await
+    stream_with(data_dir, cmd, params, on_update, stop, first_bound, None)
+        .await
+        .map(|ended| ended.end)
+}
+
+/// Send a command and read its stream; a stop asks the Service and reads
+/// on.
+///
+/// The call is [`call_stream`] with one change. After the stop the
+/// call sends the stop input and reads on for at most `after_stop`. A
+/// final in that time ends the call as usual: the remote work tells
+/// what it did before it stopped. No final in that time gives
+/// [`StreamEnd::Stopped`]. The answer tells whether the call sent the
+/// stop input, so a final after the stop still counts as stopped.
+pub async fn call_stream_stoppable<F>(
+    data_dir: &Path,
+    cmd: &str,
+    params: &[u8],
+    on_update: F,
+    stop: tokio::sync::oneshot::Receiver<()>,
+    after_stop: Duration,
+) -> Result<StoppableEnd, ClientError>
+where
+    F: FnMut(&[u8]) -> Result<(), ClientError>,
+{
+    let first_bound = first_reply_deadline(cmd);
+    stream_with(
+        data_dir,
+        cmd,
+        params,
+        on_update,
+        Some(stop),
+        first_bound,
+        Some(after_stop),
+    )
+    .await
 }
 
 /// Send a command and read its stream with no deadline at all.
@@ -375,13 +444,17 @@ pub async fn call_stream_unbounded<F>(
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
-    stream_with(data_dir, cmd, params, on_update, stop, None).await
+    stream_with(data_dir, cmd, params, on_update, stop, None, None)
+        .await
+        .map(|ended| ended.end)
 }
 
 /// Send a command and read its stream of updates and its final.
 ///
 /// With `first_bound`, the first server message carries that deadline in
-/// seconds.
+/// seconds. Without `after_stop` a stop ends the read at once. With it
+/// the read goes on for that time after the stop input. The answer
+/// tells whether the call sent the stop input.
 async fn stream_with<F>(
     data_dir: &Path,
     cmd: &str,
@@ -389,7 +462,8 @@ async fn stream_with<F>(
     mut on_update: F,
     mut stop: Option<tokio::sync::oneshot::Receiver<()>>,
     first_bound: Option<u64>,
-) -> Result<StreamEnd, ClientError>
+    after_stop: Option<Duration>,
+) -> Result<StoppableEnd, ClientError>
 where
     F: FnMut(&[u8]) -> Result<(), ClientError>,
 {
@@ -398,26 +472,53 @@ where
     send_request(&mut writer, cmd, params).await?;
 
     let mut bound = first_bound;
+    let mut stop_deadline = None;
+    let mut stop_sent = false;
     loop {
-        let message = match stop.as_mut() {
-            Some(asked) => {
+        let message = match (stop.as_mut(), stop_deadline) {
+            (Some(asked), _) => {
                 tokio::select! {
                     biased;
                     _ = &mut *asked => {
                         send_stop_input(&mut writer).await?;
-                        return Ok(StreamEnd::Stopped);
+                        stop_sent = true;
+                        let Some(after_stop) = after_stop else {
+                            return Ok(StoppableEnd {
+                                end: StreamEnd::Stopped,
+                                stop_sent,
+                            });
+                        };
+                        stop = None;
+                        stop_deadline = Some(tokio::time::Instant::now() + after_stop);
+                        continue;
                     }
                     message = read_reply(&mut reader, bound) => message?,
                 }
             }
-            None => read_reply(&mut reader, bound).await?,
+            (None, Some(deadline)) => {
+                match tokio::time::timeout_at(deadline, read_reply(&mut reader, bound)).await {
+                    Ok(message) => message?,
+                    Err(_) => {
+                        return Ok(StoppableEnd {
+                            end: StreamEnd::Stopped,
+                            stop_sent,
+                        });
+                    }
+                }
+            }
+            (None, None) => read_reply(&mut reader, bound).await?,
         };
         bound = None;
         match message {
             ServerMsg::Update { body } => on_update(&body)?,
             ServerMsg::Final {
                 ok: true, result, ..
-            } => return Ok(StreamEnd::Final(result)),
+            } => {
+                return Ok(StoppableEnd {
+                    end: StreamEnd::Final(result),
+                    stop_sent,
+                });
+            }
             ServerMsg::Final {
                 error: Some(error), ..
             } => return Err(ClientError::IpcError(error)),
@@ -1025,6 +1126,28 @@ mod tests {
         );
     }
 
+    /// The first-reply deadline of a files command stays above the open
+    /// phase and the first message of the Target.
+    ///
+    /// Falsification: set `FILES_FIRST_READ_TIMEOUT_SECS` to 150. The
+    /// sum of the four bounds then reaches the deadline, and the test
+    /// goes RED.
+    #[test]
+    fn files_first_read_deadline_covers_the_open_phase() {
+        let settle = lptr_daemon::TERMINAL_SETTLE_DEADLINE.as_secs();
+        let stream_open = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let gate_answer = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let first_message = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let open = settle + stream_open + gate_answer + first_message;
+        assert_eq!(open, 150, "120 + 10 + 10 + 10");
+        assert!(
+            FILES_FIRST_READ_TIMEOUT_SECS > open,
+            "the first-reply deadline of a files command \
+             ({FILES_FIRST_READ_TIMEOUT_SECS} s) must stay above the open phase \
+             and the first message of the Target ({open} s)"
+        );
+    }
+
     /// Every terminal command reads its first reply under the terminal
     /// deadline. Another command keeps the deadline of a simple call.
     ///
@@ -1085,6 +1208,41 @@ mod tests {
             assert_eq!(first_reply_deadline(cmd), deadline, "the deadline of {cmd}");
         }
         assert_eq!(first_reply_deadline(CMD_PING), Some(90), "ping keeps 90 s");
+    }
+
+    /// Each files command of the IPC surface has its listed deadline.
+    ///
+    /// A files command opens its stream on the open path of a terminal
+    /// command. Its first reply therefore waits 150 seconds. A files
+    /// command that the surface adds must enter this list.
+    ///
+    /// Falsification: drop `CMD_FILE_STAT` from the files arm of
+    /// `first_reply_deadline`. The assertion then goes RED.
+    #[test]
+    fn every_files_command_has_its_listed_deadline() {
+        let listed = [
+            (CMD_FILE_LS, Some(180)),
+            (CMD_FILE_STAT, Some(180)),
+            (CMD_FILE_CAT, Some(180)),
+            (CMD_FILE_GET, Some(180)),
+            (CMD_FILE_PUT, Some(180)),
+            (CMD_FILE_MKDIR, Some(180)),
+            (CMD_FILE_TOUCH, Some(180)),
+            (CMD_FILE_MV, Some(180)),
+            (CMD_FILE_RM, Some(180)),
+        ];
+        let mut surface: Vec<&str> = REQUEST_KINDS
+            .iter()
+            .copied()
+            .filter(|kind| kind.starts_with("file_"))
+            .collect();
+        let mut names: Vec<&str> = listed.iter().map(|(cmd, _)| *cmd).collect();
+        surface.sort_unstable();
+        names.sort_unstable();
+        assert_eq!(surface, names, "the list names each files command");
+        for (cmd, deadline) in listed {
+            assert_eq!(first_reply_deadline(cmd), deadline, "the deadline of {cmd}");
+        }
     }
 
     /// One service that reads the request and then stays silent.
