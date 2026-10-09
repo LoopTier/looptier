@@ -61,6 +61,9 @@ pub(crate) struct ReadHooks {
     pub(crate) max_in_flight: AtomicU64,
     /// Whether a tree read adds files with unsafe names at its end.
     pub(crate) unsafe_tree_names: AtomicBool,
+    /// How long the open of a read waits, in milliseconds, as on a slow
+    /// disk. Zero does not wait.
+    pub(crate) open_delay_ms: AtomicU64,
 }
 
 impl Default for ReadHooks {
@@ -72,6 +75,7 @@ impl Default for ReadHooks {
             released: AtomicBool::new(false),
             max_in_flight: AtomicU64::new(0),
             unsafe_tree_names: AtomicBool::new(false),
+            open_delay_ms: AtomicU64::new(0),
         }
     }
 }
@@ -261,6 +265,10 @@ fn read_file(
     items: &tokio::sync::mpsc::Sender<ReadItem>,
     hooks: &ReadHooks,
 ) -> Result<(), FileError> {
+    let delay = hooks.open_delay_ms.load(Ordering::Relaxed);
+    if delay > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
     let mut file = open_file(path)?;
     let meta = file
         .metadata()

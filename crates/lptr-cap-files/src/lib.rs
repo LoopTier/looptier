@@ -1871,4 +1871,181 @@ mod tests {
         };
         assert_eq!(path, None, "an empty path is left out");
     }
+
+    /// A stream with the credit rule of a Session: each send takes one
+    /// unit of credit, and waits while the stream holds none.
+    struct CreditStream {
+        /// The request, until the stream task takes it.
+        request: Option<Vec<u8>>,
+        /// The credit of the stream. The test adds to it.
+        credit: Arc<tokio::sync::Semaphore>,
+        /// The number of sends that started.
+        sends: Arc<AtomicU64>,
+        /// The bodies that the service sent.
+        sent: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    }
+
+    impl FilesStream for CreditStream {
+        async fn send(&mut self, body: Vec<u8>) -> Result<(), StreamGone> {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            let unit = self.credit.acquire().await.map_err(|_| StreamGone)?;
+            unit.forget();
+            self.sent.send(body).map_err(|_| StreamGone)
+        }
+
+        async fn recv(&mut self) -> Option<Vec<u8>> {
+            match self.request.take() {
+                Some(body) => Some(body),
+                // The Controller sends nothing more and keeps the stream
+                // open.
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn close(&mut self) {}
+
+        async fn report_violation(&mut self) {}
+    }
+
+    /// The file work of a read runs on the blocking pool, never on the
+    /// Session task.
+    ///
+    /// The runtime has one thread, as one Session task has. A test hook
+    /// makes the open of the read wait 2 s, as a slow disk does. A
+    /// second task on the same thread stands in for the `terminal`
+    /// stream: it echoes each key. A thread outside the runtime types a
+    /// key every 50 ms during the block. Each echo comes within 500 ms,
+    /// and the head of the read comes only after the block.
+    ///
+    /// The stream then holds no credit. The provider reads ahead until
+    /// it holds one chunk at the reader, one in the queue, and one at
+    /// the send. The test then cuts the file to zero bytes and gives
+    /// credit. At most three of the 16 chunks arrive, so the memory of
+    /// the stream stays within a bound that the file size does not
+    /// move.
+    ///
+    /// Falsification: run `read_file` in a task of the runtime and not
+    /// on the blocking pool. The block then stops the echo for 2 s, and
+    /// the test goes RED. Let the queue of a read hold 64 chunks. All
+    /// 16 chunks then arrive, and the test goes RED.
+    #[tokio::test(flavor = "current_thread")]
+    async fn file_work_runs_on_the_blocking_pool() {
+        use std::time::{Duration, Instant};
+        const BLOCK: Duration = Duration::from_secs(2);
+        const CHUNKS: usize = 16;
+        const BOUND: Duration = Duration::from_secs(10);
+
+        let (dir, service) = managed();
+        let path = dir.path().join("big.bin");
+        std::fs::write(&path, vec![0x5a; files_msg::MAX_CHUNK_BYTES * CHUNKS]).expect("write");
+        service
+            .read_hooks
+            .open_delay_ms
+            .store(2000, Ordering::Relaxed);
+
+        // The stand-in of the terminal stream: one task that echoes keys.
+        let (keys_tx, mut keys_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let (echo_tx, echo_rx) = std::sync::mpsc::channel::<u32>();
+        tokio::spawn(async move {
+            while let Some(key) = keys_rx.recv().await {
+                if echo_tx.send(key).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let credit = Arc::new(tokio::sync::Semaphore::new(1));
+        let sends = Arc::new(AtomicU64::new(0));
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let request = files_msg::encode(&FilesMsg::Read {
+            controller: None,
+            path: "big.bin".to_string(),
+        })
+        .expect("the request encodes");
+        let started = Instant::now();
+        service.serve(CreditStream {
+            request: Some(request),
+            credit: Arc::clone(&credit),
+            sends: Arc::clone(&sends),
+            sent: sent_tx,
+        });
+
+        // The person types during the block. The thread measures each
+        // echo with the clock of the host, not of the runtime.
+        let typist = std::thread::spawn(move || {
+            let mut slowest = Duration::ZERO;
+            let mut keys = 0u32;
+            while started.elapsed() < BLOCK {
+                let typed = Instant::now();
+                if keys_tx.send(keys).is_err() {
+                    return (Duration::MAX, keys);
+                }
+                match echo_rx.recv_timeout(BOUND) {
+                    Ok(echo) if echo == keys => slowest = slowest.max(typed.elapsed()),
+                    _ => return (Duration::MAX, keys),
+                }
+                keys += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (slowest, keys)
+        });
+        let (slowest, keys) = tokio::task::spawn_blocking(move || typist.join())
+            .await
+            .expect("the join task must end")
+            .expect("the typist must not panic");
+        assert!(
+            slowest < Duration::from_millis(500),
+            "the terminal stream answers during the block: slowest echo {slowest:?}"
+        );
+        assert!(keys >= 10, "the keys fell inside the block: {keys}");
+
+        let head = tokio::time::timeout(BOUND, sent_rx.recv())
+            .await
+            .expect("the head must come")
+            .expect("the stream task must send");
+        assert!(
+            matches!(files_msg::decode(&head), Ok(FilesMsg::ReadBegin { .. })),
+            "the head comes first"
+        );
+        assert!(started.elapsed() >= BLOCK, "the head waits for the block");
+
+        // The first chunk now waits for credit at the send. The reader
+        // fills what the queue holds.
+        let deadline = Instant::now() + BOUND;
+        while sends.load(Ordering::SeqCst) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the first chunk must reach the send"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_len(0))
+            .expect("the file must shrink");
+        credit.add_permits(CHUNKS + 2);
+
+        let mut chunks = 0usize;
+        loop {
+            let body = tokio::time::timeout(BOUND, sent_rx.recv())
+                .await
+                .expect("each message must come")
+                .expect("the stream task must send the end");
+            match files_msg::decode(&body).expect("each message decodes") {
+                FilesMsg::Chunk { .. } => chunks += 1,
+                FilesMsg::ReadEnd { size, .. } => {
+                    assert_eq!(size, (chunks * files_msg::MAX_CHUNK_BYTES) as u64);
+                    break;
+                }
+                other => panic!("a chunk or the end: {other:?}"),
+            }
+        }
+        assert!(
+            (1..=3).contains(&chunks),
+            "the provider holds one chunk at the reader, one in the queue, \
+             and one at the send: {chunks} of {CHUNKS} chunks were read ahead"
+        );
+    }
 }
