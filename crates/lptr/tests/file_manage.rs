@@ -1097,6 +1097,11 @@ async fn dry_run_counts_a_long_path_in_more() {
     assert_eq!(output.code, 0, "{}", output.stderr);
     assert!(output.stderr.is_empty(), "{}", output.stderr);
     let mut lines = output.lines();
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("and 1 more path(s)"),
+        "the plan ends with the count of the long path"
+    );
     lines.sort();
     let mut expected: Vec<String> = ["", "/a_top", "/zz_after"]
         .iter()

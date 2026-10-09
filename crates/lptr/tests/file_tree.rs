@@ -555,6 +555,11 @@ async fn get_skips_an_entry_with_a_long_path() {
     if whole {
         assert_eq!(rel, &long_rel[..PROTOCOL_PATH_BYTES], "the cut long file");
     }
+    // The skipped entry is the first path of the chain that does not open
+    // by its path. Its folder still opens.
+    let (parent, _) = rel.rsplit_once('/').expect("the entry is in the chain");
+    assert!(std::fs::symlink_metadata(source.join(parent)).is_ok());
+    assert!(std::fs::symlink_metadata(source.join(rel)).is_err());
     let out = tree.local().join("out");
     assert_eq!(std::fs::read(out.join("a_top")).expect("read"), b"TOP");
     assert_eq!(
