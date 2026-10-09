@@ -1009,8 +1009,7 @@ async fn sparse_and_large() {
     let copy = tree.local().join("copy.bin");
     assert_eq!(std::fs::metadata(&copy).expect("stat").len(), 1024 * MIB);
     assert_eq!(sha_of(&copy), expected, "the hash matches");
-    let document: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("one JSON line");
+    let document = output.transfer_end();
     assert_eq!(document["size"], 1024 * MIB);
 }
 
@@ -1414,7 +1413,6 @@ async fn large_file_above_4_gib() {
         5 * 1024 * MIB
     );
     assert_eq!(sha_of(&copy), expected, "the hash matches");
-    let document: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("one JSON line");
+    let document = output.transfer_end();
     assert_eq!(document["size"], 5 * 1024 * MIB);
 }

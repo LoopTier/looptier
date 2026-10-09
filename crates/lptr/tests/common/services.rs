@@ -451,6 +451,34 @@ impl Output {
             .map(|line| line.to_string())
             .collect()
     }
+
+    /// The JSON lines of the standard output, one document per line.
+    pub fn json_lines(&self) -> Vec<serde_json::Value> {
+        self.lines()
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("each line must be one JSON document"))
+            .collect()
+    }
+
+    /// The end event of a transfer with `--json`.
+    ///
+    /// Every line before the last is a progress event, and its byte
+    /// count never falls. The last line is the end event.
+    pub fn transfer_end(&self) -> serde_json::Value {
+        let events = self.json_lines();
+        let (end, progress) = events
+            .split_last()
+            .expect("the output must hold the end event");
+        let mut bytes = 0;
+        for event in progress {
+            assert_eq!(event["type"], "progress", "{events:?}");
+            let now = event["bytes"].as_u64().expect("the bytes must be a number");
+            assert!(now >= bytes, "the byte count never falls: {events:?}");
+            bytes = now;
+        }
+        assert_eq!(end["type"], "end", "{events:?}");
+        end.clone()
+    }
 }
 
 /// A command process that ends when the guard drops.

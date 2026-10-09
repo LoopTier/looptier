@@ -797,17 +797,22 @@ impl Drop for TempFile {
     }
 }
 
-/// The progress line of one transfer.
+/// The progress of one transfer.
 ///
 /// The line shows the bytes, the total, the rate, and the time. It is
 /// rewritten in place, and only when stderr is a terminal. The line
 /// always ends. [`Progress::finish`] draws the last state, also of an
 /// empty file. A drop ends a line that an error cut short.
+///
+/// With `--json` each draw prints one progress event as a JSON line on
+/// stdout, and stderr shows no line.
 struct Progress<'a, W: Write> {
     /// The catalog of the line.
     cat: &'a Catalog,
     /// Where the line goes, when it shows.
     out: Option<W>,
+    /// Whether each draw prints a JSON progress event on stdout.
+    json: bool,
     /// The start of the transfer.
     start: Instant,
     /// The last draw.
@@ -819,11 +824,14 @@ struct Progress<'a, W: Write> {
 }
 
 impl<'a> Progress<'a, std::io::Stderr> {
-    /// A progress line on stderr that shows only on a terminal.
-    fn new(cat: &'a Catalog) -> Self {
+    /// The progress of a command: JSON events with `--json`, else a
+    /// line on stderr that shows only on a terminal.
+    fn new(cat: &'a Catalog, json: bool) -> Self {
         let stderr = std::io::stderr();
-        let out = stderr.is_terminal().then_some(stderr);
-        Self::to(cat, out)
+        let out = (!json && stderr.is_terminal()).then_some(stderr);
+        let mut progress = Self::to(cat, out);
+        progress.json = json;
+        progress
     }
 }
 
@@ -833,6 +841,7 @@ impl<'a, W: Write> Progress<'a, W> {
         Self {
             cat,
             out,
+            json: false,
             start: Instant::now(),
             drawn: None,
             total: 0,
@@ -849,14 +858,33 @@ impl<'a, W: Write> Progress<'a, W> {
         }
     }
 
-    /// The text of the line.
-    fn line(&self, now: Instant) -> String {
+    /// The seconds since the start, and the rate in bytes per second.
+    fn rate(&self, now: Instant) -> (f64, u64) {
         let secs = (now - self.start).as_secs_f64();
         let rate = if secs > 0.0 {
             (self.done as f64 / secs) as u64
         } else {
             0
         };
+        (secs, rate)
+    }
+
+    /// The JSON progress event: the bytes, the total, the rate, and the
+    /// seconds since the start.
+    fn event(&self, now: Instant) -> serde_json::Value {
+        let (secs, rate) = self.rate(now);
+        serde_json::json!({
+            "type": "progress",
+            "bytes": self.done,
+            "total": self.total,
+            "rate": rate,
+            "secs": secs,
+        })
+    }
+
+    /// The text of the line.
+    fn line(&self, now: Instant) -> String {
+        let (secs, rate) = self.rate(now);
         self.cat.get3(
             "msg-file-progress",
             "bytes",
@@ -872,6 +900,9 @@ impl<'a, W: Write> Progress<'a, W> {
     /// line.
     fn draw(&mut self, now: Instant) {
         self.drawn = Some(now);
+        if self.json {
+            print_line(self.event(now));
+        }
         let line = self.line(now);
         if let Some(out) = self.out.as_mut() {
             let _ = write!(out, "\r{line}\x1b[K");
@@ -955,7 +986,7 @@ pub async fn run_get(cat: &Catalog, data_dir: &Path, args: GetArgs) -> Result<Ge
     }
     let mut temp = TempFile::create(&final_path)?;
     let mut hasher = Sha256::new();
-    let mut progress = Progress::new(cat);
+    let mut progress = Progress::new(cat, args.json);
     let mut received = 0u64;
     let mut head = None;
 
@@ -1170,7 +1201,7 @@ pub async fn run_put(cat: &Catalog, data_dir: &Path, args: PutArgs) -> Result<Ge
         &mut writer,
         &mut stop,
         source.reader,
-        Progress::new(cat),
+        Progress::new(cat, args.json),
         source.size,
     )
     .await;
@@ -1752,7 +1783,7 @@ async fn run_get_tree(
                     .entry(&rel, kind, mode, &mtime, target.as_deref())
                     .map_err(|error| file_error(&error))?;
                 if tree.in_file() {
-                    let mut line = Progress::new(cat);
+                    let mut line = Progress::new(cat, args.json);
                     line.total = size;
                     progress = Some(line);
                 }
