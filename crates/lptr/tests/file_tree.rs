@@ -1214,9 +1214,12 @@ async fn a_silent_put_client_ends_at_the_bound() {
 /// connection.
 ///
 /// The Target holds its writer at the bytes of the file. The Service
-/// waits one second after each input. The release of the writer then
-/// comes while the Service holds the next entry. The error and the
-/// close of the Target thus reach the Service before that send.
+/// waits one second after each input. The file end thus reaches the
+/// Target one second after the hold. The Service then holds the last
+/// entry for one second more. The release of the writer comes in the
+/// middle of that second. The error and the close of the Target thus
+/// reach the Service before that send. Half a second of margin stands
+/// on each side.
 ///
 /// Falsification: answer the lost Session at once after a failed send
 /// in `relay_tree_write`. The final then carries `session_lost`, and
@@ -1301,10 +1304,11 @@ async fn the_error_of_the_target_outlives_its_stream() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // The Service read the last entry after the grant of the file end.
-    // It sends that entry one second later. The release now puts the
-    // error and the close of the Target in that second.
-    tokio::time::sleep(delay / 2).await;
+    // The file end reaches the Target one delay after the hold. The
+    // Service then reads the last entry and sends it one delay later.
+    // The release in the middle of that delay puts the error and the
+    // close of the Target inside it.
+    tokio::time::sleep(delay + delay / 2).await;
     files.release_write();
     let final_message = loop {
         let message = tokio::time::timeout(
@@ -1333,6 +1337,159 @@ async fn the_error_of_the_target_outlives_its_stream() {
         "the error of the Target, not the lost connection: {error:?}"
     );
     tree.files().corrupt_received_chunk(0);
+    drop(writer);
+}
+
+/// A Target that writes a good file and then finds a message out of
+/// order sends one burst. The burst is the result, the error, and the
+/// close. A Service that still holds an input then fails its send.
+/// The client still reads the result as an update and the error as
+/// the final.
+///
+/// The Target holds its writer at the bytes of the good file. The
+/// Service waits one second after each input. Two file ends reach the
+/// Target while the writer holds. One is the good end. The other names
+/// a file that is not open. The Service then holds the last entry for
+/// one second. The release of the writer comes in the middle of that
+/// second.
+///
+/// Falsification: answer the lost Session for an entry result in
+/// `relay_tree_write_early`. The update then goes missing, the final
+/// carries `session_lost`, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_result_of_the_target_outlives_its_stream() {
+    let tree = Tree::start().await;
+    let delay = Duration::from_secs(1);
+    tree.fixture.controllers[0]
+        .daemon()
+        .set_files_input_delay_for_test(delay);
+    tree.files().hold_write_at(3);
+    std::fs::create_dir(tree.home().join("in")).expect("mkdir");
+    let params = lptr_ipc::encode_body(&lptr_ipc::FilePutParams {
+        point: tree.fixture.target_prefix(),
+        path: "in/dest".to_string(),
+        name: "dest".to_string(),
+        overwrite: false,
+        size: None,
+        mode: 0o755,
+        mtime: String::new(),
+        network: None,
+        recursive: true,
+    })
+    .expect("the params encode");
+    let (mut reader, mut writer) = lptr::client::open_connection(tree.fixture.controllers[0].dir())
+        .await
+        .expect("the IPC socket must open");
+    lptr::client::send_request(&mut writer, lptr_ipc::CMD_FILE_PUT, &params)
+        .await
+        .expect("the request goes out");
+    let time = "2026-01-02T03:04:05Z".to_string();
+    // The root, one file of three bytes with its right end, and one
+    // more folder. Between them stands the end of a file that is not
+    // open. The Target writes the file and then finds that end out of
+    // order.
+    let inputs = [
+        lptr_ipc::FilePutInput::Entry {
+            rel: Vec::new(),
+            kind: "folder".to_string(),
+            size: 0,
+            mode: 0o755,
+            mtime: time.clone(),
+            target: None,
+        },
+        lptr_ipc::FilePutInput::Entry {
+            rel: b"ok.txt".to_vec(),
+            kind: "file".to_string(),
+            size: 3,
+            mode: 0o644,
+            mtime: time.clone(),
+            target: None,
+        },
+        lptr_ipc::FilePutInput::Chunk {
+            data: b"abc".to_vec(),
+        },
+        lptr_ipc::FilePutInput::EntryEnd {
+            rel: b"ok.txt".to_vec(),
+            sha256: Sha256::digest(b"abc").to_vec(),
+        },
+        lptr_ipc::FilePutInput::EntryEnd {
+            rel: b"ghost.txt".to_vec(),
+            sha256: Sha256::digest(b"").to_vec(),
+        },
+        lptr_ipc::FilePutInput::Entry {
+            rel: b"more".to_vec(),
+            kind: "folder".to_string(),
+            size: 0,
+            mode: 0o755,
+            mtime: time,
+            target: None,
+        },
+    ];
+    for input in inputs {
+        let body = lptr_ipc::encode_body(&input).expect("the input encodes");
+        lptr::client::send_input(&mut writer, body)
+            .await
+            .expect("the input goes out");
+    }
+    let files = Arc::clone(tree.files());
+    let held = std::time::Instant::now();
+    while !files.write_held() {
+        assert!(
+            held.elapsed() < Duration::from_secs(30),
+            "the Target holds its writer at the chunk"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The two file ends reach the Target one and two delays after the
+    // hold. The Service then reads the last entry and sends it one
+    // delay later. The release in the middle of that delay puts the
+    // burst of the Target inside it. The burst is the result, the
+    // error, and the close.
+    tokio::time::sleep(delay * 2 + delay / 2).await;
+    files.release_write();
+    let mut results = Vec::new();
+    let final_message = loop {
+        let message = tokio::time::timeout(
+            Duration::from_secs(30),
+            lptr_ipc::read_msg::<lptr_ipc::ServerMsg>(&mut reader),
+        )
+        .await
+        .expect("the Service must end the write inside 30 s")
+        .expect("the Service answers before it closes");
+        match message {
+            lptr_ipc::ServerMsg::Update { body } => {
+                let update: lptr_ipc::FilePutUpdate =
+                    lptr_ipc::decode_body(&body).expect("the update decodes");
+                if let lptr_ipc::FilePutUpdate::EntryResult { rel, status, .. } = update {
+                    results.push((rel, status));
+                }
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(
+        results,
+        vec![(b"ok.txt".to_vec(), "written".to_string())],
+        "the result of the good file comes as an update before the final"
+    );
+    let lptr_ipc::ServerMsg::Final {
+        ok: false,
+        error: Some(error),
+        ..
+    } = final_message
+    else {
+        panic!("the write ends with an error: {final_message:?}");
+    };
+    assert_eq!(
+        error.code,
+        lptr_ipc::ERR_IO_ERROR,
+        "the error of the Target, not the lost connection: {error:?}"
+    );
+    assert_eq!(
+        std::fs::read(tree.home().join("in/dest/ok.txt")).expect("the good file exists"),
+        b"abc",
+        "the good file keeps its bytes"
+    );
     drop(writer);
 }
 
