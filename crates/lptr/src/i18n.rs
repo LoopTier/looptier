@@ -972,49 +972,7 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
-    "header-size",
-    "header-modified",
-    "kind-folder",
-    "kind-file",
-    "kind-link",
-    "kind-other",
-    "label-path",
-    "label-kind",
-    "label-size",
-    "label-mode",
-    "label-modified",
-    "label-target",
-    "label-children",
-    "error-file-not-found",
-    "error-file-exists",
-    "error-file-not-a-file",
-    "error-file-not-a-folder",
-    "error-file-not-empty",
-    "error-file-special",
-    "error-file-permission-denied",
-    "error-file-protected-folder",
-    "error-file-no-space",
-    "error-file-name-invalid",
-    "error-file-hash-mismatch",
-    "error-file-io",
-    "msg-file-progress",
-    "error-file-target-silent",
-    "usage-file-json-stdout",
-    "usage-file-recursive-stdin",
-    "usage-file-recursive-stdout",
-    "msg-file-tree-skipped",
-    "msg-file-moved",
-    "msg-file-removed",
-    "msg-file-plan-move",
-    "msg-file-plan-remove",
-    "msg-file-plan-more",
-    "usage-file-rm-empty-path",
-    "usage-file-mv-cross-point",
-    "usage-file-mv-empty-path",
-    "msg-file-rm-stopped",
-    "msg-file-rm-stopped-no-count",
-];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
 
 /// Collect the message keys of one Fluent catalog.
 ///
