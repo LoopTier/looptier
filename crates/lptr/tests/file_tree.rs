@@ -1574,7 +1574,7 @@ fn check_tree_events(output: &Output) {
 /// starts again for each file, and each line ends once. The screen
 /// then holds one row per file with the full count. A second put meets
 /// two existing files. Each skip line then starts a row of its own, and
-/// no progress row holds it. With `--json`, the progress events of each
+/// no cut progress row stays. With `--json`, the progress events of each
 /// file come before its entry line, and the end line comes last.
 ///
 /// Falsification: give the files of a tree put a hidden progress. The
@@ -1638,6 +1638,13 @@ async fn progress_of_each_file() {
             rows[0].starts_with(&skip),
             "the skip line starts a row of its own: {screen:?}"
         );
+    }
+    // The row of a refused file leaves the terminal. A row that stays
+    // belongs to a file that went out in full before its answer.
+    for row in screen.lines().filter(|row| row.contains(" bytes/s, ")) {
+        let (bytes, total, _, _) =
+            progress_parts(row.trim_end()).unwrap_or_else(|| panic!("a progress row: {screen:?}"));
+        assert_eq!(bytes, total, "no cut progress row stays: {screen:?}");
     }
 
     // Step 3: a tree put with `--json`.
