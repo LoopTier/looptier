@@ -1719,9 +1719,9 @@ fn check_tree_events(output: &Output, files: &[(&str, u64)]) -> Vec<(f64, f64)> 
 /// The first time of a file is below the last time of the file before
 /// it. A shared clock would read above it.
 fn check_clock_restarts(times: &[(f64, f64)]) {
-    for pair in times.windows(2) {
+    for two in times.windows(2) {
         assert!(
-            pair[1].0 < pair[0].1,
+            two[1].0 < two[0].1,
             "the clock starts again for each file: {times:?}"
         );
     }
