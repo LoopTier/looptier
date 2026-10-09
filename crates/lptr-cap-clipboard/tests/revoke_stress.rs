@@ -11,6 +11,15 @@
 //! answers, and slow writes run as well. After the run, the test counts
 //! each hand-over and each platform write of a Controller between the
 //! removal of its grant and its next grant. Every count must be zero.
+//!
+//! The run takes about one minute, so a default test run skips it. The
+//! evidence run executes it with `--run-ignored`. Its three gate
+//! mutations also turn the unit cases of the crate RED.
+//!
+//! The printed `harness_lock_wait_max_us` is the longest wait of the
+//! stream gate of this test for the mutex over the set of grants. It is
+//! not a latency of the trust store of the Service: it has no store
+//! file, no serialization, and no link manager. No assertion reads it.
 
 use lptr_cap_clipboard::clip_msg::{self, ClipMsg, ItemType, Want};
 use lptr_cap_clipboard::platform::fake::MemoryPlatform;
@@ -190,7 +199,7 @@ struct Counters {
     lost_races: AtomicU64,
     adds: AtomicU64,
     holds: AtomicU64,
-    trust_wait_max_us: AtomicU64,
+    harness_lock_wait_max_us: AtomicU64,
     leaked: AtomicU64,
 }
 
@@ -306,9 +315,11 @@ async fn one_stream(
     let drain = async { while from_task.recv().await.is_some() {} };
     let _ = tokio::time::timeout(Duration::from_millis(50), drain).await;
     drop(from_task);
-    tokio::time::timeout(Duration::from_secs(8), server)
-        .await
-        .is_ok()
+    // A panic of the task is a failure too.
+    matches!(
+        tokio::time::timeout(Duration::from_secs(8), server).await,
+        Ok(Ok(()))
+    )
 }
 
 /// Under one minute of load, no hand-over and no platform write of a
@@ -319,6 +330,7 @@ async fn one_stream(
 /// the end state. Let `EndState::hand_over` ignore the state. Each makes
 /// a count above zero, and the case goes RED.
 #[test]
+#[ignore = "the evidence run executes the one-minute stress of the clipboard revoke"]
 fn no_hand_over_or_write_follows_a_removal() {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -515,7 +527,7 @@ fn no_hand_over_or_write_follows_a_removal() {
                 let admitted = grants.lock().expect("the grants").contains(&peer(who).id);
                 let waited = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
                 counters
-                    .trust_wait_max_us
+                    .harness_lock_wait_max_us
                     .fetch_max(waited, Ordering::SeqCst);
                 if !admitted {
                     counters.refused.fetch_add(1, Ordering::SeqCst);
@@ -568,7 +580,7 @@ fn no_hand_over_or_write_follows_a_removal() {
     let (found, removals) = leaks(&marks, &stamps);
     println!(
         "revokes={} lost_races={} removals={removals} adds={} admitted={} refused={} \
-         hand_overs={} writes={} holds={} trust_wait_max_us={} leaked={} live={} {found:?}",
+         hand_overs={} writes={} holds={} harness_lock_wait_max_us={} leaked={} live={} {found:?}",
         counters.revokes.load(Ordering::SeqCst),
         counters.lost_races.load(Ordering::SeqCst),
         counters.adds.load(Ordering::SeqCst),
@@ -577,7 +589,7 @@ fn no_hand_over_or_write_follows_a_removal() {
         stamps.handovers.lock().expect("the stamps").len(),
         stamps.writes.lock().expect("the stamps").len(),
         counters.holds.load(Ordering::SeqCst),
-        counters.trust_wait_max_us.load(Ordering::SeqCst),
+        counters.harness_lock_wait_max_us.load(Ordering::SeqCst),
         counters.leaked.load(Ordering::SeqCst),
         live.load(Ordering::SeqCst),
     );
