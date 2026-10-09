@@ -364,6 +364,7 @@ error-point-unknown = no Point that this Point controls matches "{ $prefix }". R
 error-point-ambiguous = "{ $prefix }" matches more than one Point: { $matches }. Give more characters of the Device ID.
 error-no-path-on-network = no path to the Point on the network { $network }. Networks with a path: { $available }
 error-session-on-other-network = the Session to the Point runs over the network { $network } and has an open stream. End that stream first, or leave out --network.
+# -- The file commands --
 header-size = SIZE
 header-modified = MODIFIED
 kind-folder = folder

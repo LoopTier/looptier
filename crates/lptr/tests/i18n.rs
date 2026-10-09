@@ -1239,3 +1239,149 @@ fn terminal_lines_in_every_locale() {
         run.raw
     );
 }
+
+/// The header of the block of the file commands in the English catalog.
+const FILE_KEYS_HEADER: &str = "# -- The file commands --";
+
+/// The catalog keys of the file commands, in the order of the English
+/// block.
+const FILE_KEYS: &[&str] = &[
+    "header-size",
+    "header-modified",
+    "kind-folder",
+    "kind-file",
+    "kind-link",
+    "kind-other",
+    "label-path",
+    "label-kind",
+    "label-size",
+    "label-mode",
+    "label-modified",
+    "label-target",
+    "label-children",
+    "error-file-not-found",
+    "error-file-exists",
+    "error-file-not-a-file",
+    "error-file-not-a-folder",
+    "error-file-not-empty",
+    "error-file-special",
+    "error-file-permission-denied",
+    "error-file-protected-folder",
+    "error-file-no-space",
+    "error-file-name-invalid",
+    "error-file-hash-mismatch",
+    "error-file-io",
+    "error-file-target-silent",
+    "msg-file-progress",
+    "usage-file-recursive-stdin",
+    "usage-file-recursive-stdout",
+    "msg-file-tree-skipped",
+    "usage-file-json-stdout",
+    "msg-file-moved",
+    "msg-file-removed",
+    "msg-file-plan-move",
+    "msg-file-plan-remove",
+    "msg-file-plan-more",
+    "usage-file-rm-empty-path",
+    "usage-file-mv-cross-point",
+    "usage-file-mv-empty-path",
+    "msg-file-rm-stopped",
+    "msg-file-rm-stopped-no-count",
+];
+
+/// The keys of one block of a catalog: the keys after its header line,
+/// up to the next header line or the end.
+fn block_keys(content: &str, header: &str) -> std::collections::BTreeSet<String> {
+    let (_, block) = content
+        .split_once(&format!("{header}\n"))
+        .unwrap_or_else(|| panic!("the catalog must hold the header {header}"));
+    let block: String = block
+        .lines()
+        .take_while(|line| !line.starts_with("# --"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    lptr::i18n::catalog_keys(&block)
+}
+
+/// The keys of the file commands exist in the 16 locales, and `file ls`
+/// under an unsupported locale shows English.
+///
+/// The English block of the file commands holds the listed keys and no
+/// other key. Each of the 15 other launch locales holds each of them.
+/// `file ls` of a fixture home under `fi_FI.UTF-8` prints the English
+/// header and kind words. Under `de_DE.UTF-8` the same listing prints
+/// the German header, so the English text is the fallback and not a
+/// fixed text.
+///
+/// Falsification: remove `msg-file-progress` from the German catalog.
+/// The locale loop goes RED. Let `resolve_locale` give German for a
+/// language without a catalog. The `fi_FI` listing then prints German,
+/// and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_keys_in_every_locale() {
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let english = std::fs::read_to_string(locales_dir.join("en").join("lptr.ftl"))
+        .expect("read the English catalog");
+    let listed: std::collections::BTreeSet<String> =
+        FILE_KEYS.iter().map(|key| key.to_string()).collect();
+    assert_eq!(
+        block_keys(&english, FILE_KEYS_HEADER),
+        listed,
+        "the English block of the file commands holds the listed keys"
+    );
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in FILE_KEYS {
+            assert!(keys.contains(*key), "{locale} misses {key}");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+
+    let fixture = common::services::Fixture::start(1).await;
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    std::fs::create_dir(home.path().join("docs")).expect("mkdir");
+    std::fs::write(home.path().join("a.txt"), b"a").expect("write");
+    fixture
+        .target
+        .daemon()
+        .files()
+        .set_home(home.path().to_path_buf());
+    let remote = format!("{}:", fixture.target_prefix());
+    let list = |locale: &'static str| {
+        let mut command = common::services::Fixture::command(fixture.controllers[0].dir(), locale);
+        command.env("TZ", "UTC").args(["file", "ls", &remote]);
+        common::services::wait_for_output(common::services::Guard::new(
+            command.spawn().expect("the lptr binary must start"),
+        ))
+    };
+    let english = list("fi_FI.UTF-8").await;
+    assert_eq!(english.code, 0, "{}", english.stderr);
+    let lines = english.lines();
+    assert!(
+        lines[0].contains("SIZE") && lines[0].contains("MODIFIED"),
+        "the unsupported locale shows the English header: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("docs") && line.contains(" folder "))
+            && lines
+                .iter()
+                .any(|line| line.starts_with("a.txt") && line.contains(" file ")),
+        "the unsupported locale shows the English kind words: {lines:?}"
+    );
+    let german = list("de_DE.UTF-8").await;
+    assert_eq!(german.code, 0, "{}", german.stderr);
+    assert!(
+        german.lines()[0].contains("GRÖSSE"),
+        "a launch locale shows its own header: {:?}",
+        german.lines()
+    );
+}
