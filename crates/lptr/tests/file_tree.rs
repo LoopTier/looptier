@@ -604,6 +604,51 @@ async fn get_skips_an_entry_with_a_long_path() {
     );
 }
 
+/// A long path whose byte 4096 is inside a character loses the whole
+/// character in its skipped line. The line holds the first 4095 bytes,
+/// and the walk goes on to the sibling after it.
+///
+/// On a host with a shorter `PATH_MAX`, an earlier folder of the chain
+/// is the skipped entry. Its name is ASCII, so the line holds a start of
+/// the long path there.
+///
+/// Falsification: cut the path in the walk at 4096 bytes alone. The
+/// skipped line then holds half a character, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_cuts_a_long_path_at_a_character() {
+    use common::deep::{LongTree, PROTOCOL_PATH_BYTES};
+    let tree = Tree::start().await;
+    let source = tree.home().join("tree");
+    let long = LongTree::make_wide(&source);
+    let long_rel = long.long_rel();
+    assert!(!long_rel.is_char_boundary(PROTOCOL_PATH_BYTES));
+    let whole = std::fs::metadata(source.join(long.chain(long.levels))).is_ok();
+
+    let output = tree.file(&["get", &tree.remote("tree"), "out", "-r"]).await;
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    let lines: Vec<&str> = output.stderr.lines().collect();
+    let [line] = lines.as_slice() else {
+        panic!("one skipped line: {}", output.stderr);
+    };
+    let rel = line
+        .strip_prefix("skipped ")
+        .and_then(|rest| rest.strip_suffix(": name_invalid"))
+        .unwrap_or_else(|| panic!("a skipped line with name_invalid: {line}"));
+    assert!(long_rel.starts_with(rel), "the start of the path: {rel}");
+    if whole {
+        assert_eq!(
+            rel,
+            &long_rel[..PROTOCOL_PATH_BYTES - 1],
+            "the cut before the split character"
+        );
+    }
+    let out = tree.local().join("out");
+    assert_eq!(
+        std::fs::read(out.join("zz_after")).expect("the sibling after it arrives"),
+        b"AFTER"
+    );
+}
+
 /// Entries with unsafe names are rejected and listed with
 /// `name_invalid`. The hook sends a link to the parent of the root, then
 /// a file below that link. The link stays a link, and the file is

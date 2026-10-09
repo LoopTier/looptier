@@ -141,13 +141,33 @@ impl LongTree {
     /// 149 bytes or more, so the chain has at most 27 folders. The paths
     /// of a removal plan of the tree thus fit one plan body.
     pub fn make(tree: &Path) -> Self {
+        Self::make_with(tree, "z".repeat(250), |_| true)
+    }
+
+    /// Make the tree with a long name of 125 two-byte characters.
+    ///
+    /// The chain is chosen so that byte 4096 of the long path is inside
+    /// a character. A cut of the path at 4096 bytes thus splits that
+    /// character, and a cut at a character boundary keeps 4095 bytes.
+    pub fn make_wide(tree: &Path) -> Self {
+        // The long name starts at byte `start` of the path. Its
+        // continuation bytes stand at odd offsets in the name.
+        Self::make_with(tree, "\u{e9}".repeat(125), |start| {
+            (PROTOCOL_PATH_BYTES - start) % 2 == 1
+        })
+    }
+
+    /// Make the tree with the file name `long`. The chain fills the
+    /// absolute path, and `fits` accepts the start of the long name
+    /// in the path below the root.
+    fn make_with(tree: &Path, long: String, fits: impl Fn(usize) -> bool) -> Self {
         std::fs::create_dir(tree).expect("mkdir tree");
-        let long = "z".repeat(250);
         let root = tree.as_os_str().len();
         // A folder of the chain takes its name and one slash.
         let stride = (150..=255)
             .find(|stride| {
-                (LINUX_OPEN_BYTES - root) / stride * stride + long.len() > PROTOCOL_PATH_BYTES
+                let start = (LINUX_OPEN_BYTES - root) / stride * stride;
+                start + long.len() > PROTOCOL_PATH_BYTES && fits(start)
             })
             .unwrap_or_else(|| panic!("the root {} is too long", tree.display()));
         let made = Self {
