@@ -1143,6 +1143,67 @@ async fn set_during_a_revoke() {
     assert_eq!(fake.item().text, kept.text, "the clipboard stays");
 }
 
+/// The length of one try of a platform write in the busy set case.
+const SLOW_TRY: Duration = Duration::from_millis(800);
+
+/// A set that the Target answers busy twice meets a revoke during its
+/// first try. The set exits 1 with `no_grant`, never with the busy text.
+/// The revoke waits for the first try only. No further try starts, and
+/// the Target clipboard stays.
+///
+/// Each try of the platform write takes 800 ms. The revoke starts when
+/// the first try runs. The removal waits for that try under its lock.
+/// The removal then sets the end state, so the next hand-over stops the
+/// write.
+///
+/// Falsification: run all tries of a write in one hand-over in
+/// `run_actor` (`lptr-cap-clipboard/src/lib.rs`). The revoke then waits
+/// for the three tries, the third try lands, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_set_cut_by_a_revoke() {
+    const PLANTED: &str = "planted-during-busy-tries";
+    let fixture = Fixture::start(1).await;
+    let fake = fake_clipboard(&fixture.target);
+    fake.put(text_item("zero"));
+    let kept = fake.item();
+    fake.delay_writes(SLOW_TRY);
+    fake.busy_times(2);
+    let writes = fake.write_calls();
+    let set = clipboard(&fixture, 0, &["set", PLANTED]);
+    let prefix = prefix_of(&fixture.controllers[0]);
+    let args = ["grant", "revoke", prefix.as_str()];
+    let revoke_during_the_first_try = async {
+        let deadline = Instant::now() + FIRST_BOUND;
+        while fake.write_calls() == writes && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fake.write_calls(), writes + 1, "the first try runs");
+        let started = Instant::now();
+        let revoked = fixture.target_run(&args).await;
+        (revoked, started.elapsed())
+    };
+    let (set, (revoked, took)) = tokio::join!(set, revoke_during_the_first_try);
+    assert_eq!(revoked.code, 0, "{}", revoked.stderr);
+    assert!(
+        took <= SLOW_TRY + HELD_REVOKE_BOUND,
+        "the revoke waits for one try at most: {took:?}"
+    );
+    assert_eq!(set.code, 1, "the set fails: {}", set.stdout_text());
+    assert!(
+        squash(&set.stderr).contains(&squash(&english().get("error-no-grant"))),
+        "the set reads no_grant: {}",
+        set.stderr
+    );
+    assert!(
+        !squash(&set.stderr).contains(&squash(&english().get("error-clipboard-busy"))),
+        "never the busy text: {}",
+        set.stderr
+    );
+    assert_eq!(fake.write_calls(), writes + 1, "no further try starts");
+    assert_eq!(fake.writes(), 0, "nothing lands");
+    assert_eq!(fake.item().text, kept.text, "the clipboard stays");
+}
+
 /// The debug line of the Service at a protocol violation of a stream.
 const VIOLATION_LINE: &str = "reported a protocol violation";
 
