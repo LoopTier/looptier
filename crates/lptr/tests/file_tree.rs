@@ -1558,9 +1558,9 @@ fn check_tree_events(output: &Output) {
         check_last_progress(last, size);
         last_secs.push((first, last["secs"].as_f64().expect("the time")));
     }
-    for pair in last_secs.windows(2) {
+    for times in last_secs.windows(2) {
         assert!(
-            pair[1].0 < pair[0].1,
+            times[1].0 < times[0].1,
             "the clock starts again for each file: {last_secs:?}"
         );
     }
