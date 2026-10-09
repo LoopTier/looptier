@@ -248,7 +248,8 @@ impl FilesService {
     /// Hold the next write once it has written `offset` bytes.
     ///
     /// The writer waits until [`FilesService::release_write`] or until
-    /// its stream is gone. One write holds, once.
+    /// its stream is gone. One write holds, once. A tree write counts
+    /// the bytes of all its files.
     #[cfg(feature = "test-hooks")]
     pub fn hold_write_at(&self, offset: u64) {
         self.write_hooks.held.store(false, Ordering::Release);

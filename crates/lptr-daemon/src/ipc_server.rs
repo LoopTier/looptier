@@ -1343,6 +1343,7 @@ async fn handle_files_flow(
         credit: lptr_proto::INITIAL_STREAM_CREDIT.saturating_sub(charge),
         put_ahead: daemon.files_put_ahead(),
         end_bound: daemon.files_write_end_bound(),
+        input_delay: daemon.files_input_delay(),
     };
     let result = match cmd {
         CMD_FILE_LS => relay_listing(&mut target, writer).await,
@@ -1485,6 +1486,9 @@ struct FilesTarget<'a> {
     /// The longest wait of a write for the next input of its client. The
     /// final answer of the Target has the same bound.
     end_bound: tokio::time::Duration,
+    /// The wait of a write after each input of its client. Production
+    /// never waits; a test widens the window before the send.
+    input_delay: tokio::time::Duration,
 }
 
 /// What one wait for the credit of the Target gave.
@@ -1585,9 +1589,27 @@ impl FilesTarget<'_> {
             () = self.client_closed.closed() => return CreditWait::ClientGone,
         };
         if sent.is_err() {
-            return CreditWait::Early(self.handle.recv().await);
+            return CreditWait::Early(self.next_event_within_end_bound().await);
         }
         CreditWait::Ready
+    }
+
+    /// Wait for the next event of the stream, inside the end bound.
+    ///
+    /// A Target that closed its stream left its last messages in the
+    /// queue, so the wait ends at once. A bound that passes is the end
+    /// of the stream.
+    async fn next_event_within_end_bound(&mut self) -> Option<StreamEvent> {
+        tokio::time::timeout(self.end_bound, self.handle.recv())
+            .await
+            .unwrap_or(None)
+    }
+
+    /// Wait after one input of the client, when a test set a wait.
+    async fn delay_input(&self) {
+        if !self.input_delay.is_zero() {
+            tokio::time::sleep(self.input_delay).await;
+        }
     }
 
     /// Give the credit of one message back to the Target.
@@ -2039,8 +2061,10 @@ async fn relay_tree_write(
                 sent = target.handle.send(body) => sent,
                 () = target.client_closed.closed() => return Ok(()),
             };
+            // The Target closed the stream. Its last messages wait in
+            // the queue, so the final comes from them.
             if sent.is_err() {
-                return timed_write_msg(writer, &exec_session_lost()).await;
+                return relay_tree_write_early(target, writer).await;
             }
         }
         if !asked
@@ -2084,6 +2108,7 @@ async fn relay_tree_write(
                     // the write.
                     Some(FilesClient::Gone | FilesClient::Stop) | None => return Ok(()),
                 };
+                target.delay_input().await;
                 for message in messages {
                     let Ok(body) = encode(&message) else {
                         let reply = ServerMsg::err(IpcError::simple(
@@ -2147,6 +2172,50 @@ async fn relay_tree_write(
     }
 }
 
+/// Write the final of a tree write whose send to the Target failed.
+///
+/// The Target closed the stream. Its last messages wait in the queue of
+/// the stream: the entry results that it still answered, and its
+/// error. Each entry result becomes its update. The error becomes the
+/// final error. A queue without an error, and a queue that gives
+/// nothing inside the end bound, are the lost Session.
+async fn relay_tree_write_early(
+    target: &mut FilesTarget<'_>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    use lptr_cap_files::files_msg::{FilesMsg, decode};
+    loop {
+        let body = match target.next_event_within_end_bound().await {
+            Some(StreamEvent::Credit(_)) => continue,
+            Some(StreamEvent::Data(body)) => body,
+            Some(StreamEvent::Closed) | None => {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let reply = match decode(&body) {
+            Ok(FilesMsg::EntryResult {
+                rel,
+                status,
+                reason,
+            }) => {
+                let update = FilePutUpdate::EntryResult {
+                    rel: rel.0,
+                    status,
+                    reason,
+                };
+                let body = encode_body(&update)?;
+                write_msg(writer, &ServerMsg::Update { body }).await?;
+                continue;
+            }
+            Ok(FilesMsg::Error { code, path, errno }) => {
+                ServerMsg::err(file_error(&code, path.map(|path| path.0), errno))
+            }
+            _ => exec_session_lost(),
+        };
+        return timed_write_msg(writer, &reply).await;
+    }
+}
+
 /// Relay a write of one file from the client to the Target.
 ///
 /// The Target answers `write_ready`, and the client gets the ready
@@ -2196,6 +2265,7 @@ async fn relay_write(
                 () = target.client_closed.closed() => return Ok(()),
             }
         };
+        target.delay_input().await;
         let sha256 = match input {
             Some(FilesClient::Chunk(data)) => {
                 let spent = lptr_proto::INITIAL_STREAM_CREDIT.saturating_sub(target.credit);

@@ -1208,6 +1208,134 @@ async fn a_silent_put_client_ends_at_the_bound() {
     drop(writer);
 }
 
+/// A Target that finds a wrong hash answers its error and closes the
+/// stream. A Service that still holds an input then fails its send.
+/// The client still reads the error of the Target, not a lost
+/// connection.
+///
+/// The Target holds its writer at the bytes of the file. The Service
+/// waits one second after each input. The release of the writer then
+/// comes while the Service holds the next entry. The error and the
+/// close of the Target thus reach the Service before that send.
+///
+/// Falsification: answer the lost Session at once after a failed send
+/// in `relay_tree_write`. The final then carries `session_lost`, and
+/// the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_error_of_the_target_outlives_its_stream() {
+    let tree = Tree::start().await;
+    let delay = Duration::from_secs(1);
+    tree.fixture.controllers[0]
+        .daemon()
+        .set_files_input_delay_for_test(delay);
+    tree.files().corrupt_received_chunk(1);
+    tree.files().hold_write_at(3);
+    std::fs::create_dir(tree.home().join("in")).expect("mkdir");
+    let params = lptr_ipc::encode_body(&lptr_ipc::FilePutParams {
+        point: tree.fixture.target_prefix(),
+        path: "in/dest".to_string(),
+        name: "dest".to_string(),
+        overwrite: false,
+        size: None,
+        mode: 0o755,
+        mtime: String::new(),
+        network: None,
+        recursive: true,
+    })
+    .expect("the params encode");
+    let (mut reader, mut writer) = lptr::client::open_connection(tree.fixture.controllers[0].dir())
+        .await
+        .expect("the IPC socket must open");
+    lptr::client::send_request(&mut writer, lptr_ipc::CMD_FILE_PUT, &params)
+        .await
+        .expect("the request goes out");
+    let time = "2026-01-02T03:04:05Z".to_string();
+    // The root, one file of three bytes, its end with the right hash,
+    // and one more folder. The Target flips the first byte of the
+    // chunk, so the end finds a wrong hash.
+    let inputs = [
+        lptr_ipc::FilePutInput::Entry {
+            rel: Vec::new(),
+            kind: "folder".to_string(),
+            size: 0,
+            mode: 0o755,
+            mtime: time.clone(),
+            target: None,
+        },
+        lptr_ipc::FilePutInput::Entry {
+            rel: b"bad.txt".to_vec(),
+            kind: "file".to_string(),
+            size: 3,
+            mode: 0o644,
+            mtime: time.clone(),
+            target: None,
+        },
+        lptr_ipc::FilePutInput::Chunk {
+            data: b"abc".to_vec(),
+        },
+        lptr_ipc::FilePutInput::EntryEnd {
+            rel: b"bad.txt".to_vec(),
+            sha256: Sha256::digest(b"abc").to_vec(),
+        },
+        lptr_ipc::FilePutInput::Entry {
+            rel: b"more".to_vec(),
+            kind: "folder".to_string(),
+            size: 0,
+            mode: 0o755,
+            mtime: time,
+            target: None,
+        },
+    ];
+    for input in inputs {
+        let body = lptr_ipc::encode_body(&input).expect("the input encodes");
+        lptr::client::send_input(&mut writer, body)
+            .await
+            .expect("the input goes out");
+    }
+    let files = Arc::clone(tree.files());
+    let held = std::time::Instant::now();
+    while !files.write_held() {
+        assert!(
+            held.elapsed() < Duration::from_secs(30),
+            "the Target holds its writer at the chunk"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The Service read the last entry after the grant of the file end.
+    // It sends that entry one second later. The release now puts the
+    // error and the close of the Target in that second.
+    tokio::time::sleep(delay / 2).await;
+    files.release_write();
+    let final_message = loop {
+        let message = tokio::time::timeout(
+            Duration::from_secs(30),
+            lptr_ipc::read_msg::<lptr_ipc::ServerMsg>(&mut reader),
+        )
+        .await
+        .expect("the Service must end the write inside 30 s")
+        .expect("the Service answers before it closes");
+        match message {
+            lptr_ipc::ServerMsg::Update { .. } => continue,
+            other => break other,
+        }
+    };
+    let lptr_ipc::ServerMsg::Final {
+        ok: false,
+        error: Some(error),
+        ..
+    } = final_message
+    else {
+        panic!("the write ends with an error: {final_message:?}");
+    };
+    assert_eq!(
+        error.code,
+        lptr_ipc::ERR_HASH_MISMATCH,
+        "the error of the Target, not the lost connection: {error:?}"
+    );
+    tree.files().corrupt_received_chunk(0);
+    drop(writer);
+}
+
 /// More skipped entries than one frame body holds are each listed, by a
 /// get and by a put. The JSON end line counts all of them and the one
 /// written file. The final counts of the Target match the records.
