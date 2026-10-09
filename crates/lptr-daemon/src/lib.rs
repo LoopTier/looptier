@@ -873,7 +873,7 @@ impl std::fmt::Display for Capability {
 
 /// The Service component that serves one capability.
 ///
-/// The Service registers the terminal provider and the files provider
+/// The Service registers the terminal, files, and clipboard providers
 /// at its start.
 pub trait Provider: Send + Sync {
     /// The capability that this provider serves.
@@ -7450,10 +7450,10 @@ mod tests {
         fixture.stop().await;
     }
 
-    /// The Service registers the terminal and the files providers at
-    /// its start.
+    /// The Service registers the terminal, files, and clipboard
+    /// providers at its start.
     ///
-    /// Every Service serves the two capabilities. A peer with a grant
+    /// Every Service serves the three capabilities. A peer with a grant
     /// therefore never meets the provider refusal for them.
     ///
     /// Falsification: drop the `register` call of the terminal
