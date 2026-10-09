@@ -36,7 +36,9 @@
 //! A `note` line records a value that a case measured, such as the rate
 //! of a transfer. It names no fixture process. It carries `event`,
 //! `round`, `host`, `time`, `test`, and the `pid` of the test process,
-//! then `name` and `value`.
+//! then `name` and `value`. A case that reads its own notes writes them
+//! through [`note_settings`]. With the log off, those notes go to a file
+//! of the case.
 //!
 //! The tests of other crates take this file through a `path` attribute,
 //! so it uses only the standard library, `libc`, and `serde_json`.
@@ -138,11 +140,21 @@ pub fn note_line(settings: &Settings, name: &str, value: Value) -> Value {
     Value::Object(line)
 }
 
-/// Write one `note` line, when the log is on.
-pub fn log_note(name: &str, value: Value) {
-    if let Some(settings) = Settings::from_env() {
-        settings.append(&note_line(&settings, name, value));
-    }
+/// The settings of a case that must keep its notes.
+///
+/// The log of [`LOG_VAR`] comes first. When that log is off, the notes go
+/// to `fallback`, a file of the case. The case can then read its notes in
+/// every run.
+pub fn note_settings(fallback: &Path) -> Settings {
+    Settings::from_env().unwrap_or_else(|| Settings {
+        path: fallback.to_path_buf(),
+        round: None,
+    })
+}
+
+/// Write one `note` line to the log of `settings`.
+pub fn log_note(settings: &Settings, name: &str, value: Value) {
+    settings.append(&note_line(settings, name, value));
 }
 
 /// How a fixture saw a process end.

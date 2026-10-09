@@ -737,11 +737,52 @@ fn rate(bytes: u64, took: Duration) -> f64 {
     bytes as f64 / MIB as f64 / took.as_secs_f64().max(0.001)
 }
 
+/// Check that the fixture log at `path` holds the rate note of this
+/// process with the values of `note`.
+///
+/// The log can hold the lines of other processes, so the check takes the
+/// last `rate` note of this process. A rate can lose its last bit in the
+/// JSON text, so the check compares each rate with a small tolerance.
+#[cfg(feature = "net-tailscale")]
+fn assert_rate_note(path: &Path, note: &serde_json::Value) {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("read the fixture log {}: {e}", path.display()));
+    let line = text
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|line| {
+            line["event"] == "note"
+                && line["name"] == "rate"
+                && line["pid"] == serde_json::json!(std::process::id())
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "the fixture log {} holds no rate note of this case",
+                path.display()
+            )
+        });
+    let value = &line["value"];
+    for key in ["bytes", "get_ms", "put_ms"] {
+        assert_eq!(value[key], note[key], "the rate note: {key} in {line}");
+    }
+    for key in ["get_mib_s", "put_mib_s"] {
+        let (logged, measured) = (value[key].as_f64(), note[key].as_f64());
+        assert!(
+            logged
+                .zip(measured)
+                .is_some_and(|(a, b)| (a - b).abs() <= 1e-9 * b.abs()),
+            "the rate note: {key} in {line}, measured {measured:?}"
+        );
+    }
+}
+
 /// One gibibyte and one byte goes both ways over a headscale tailnet,
 /// and the hash matches on both ends. The Session refreshes its keys
 /// inside the run. The case prints the rate of each direction and
-/// writes it to the fixture log. The file holds a mark in each full
-/// chunk, so a full chunk out of order changes the hash.
+/// writes it to the fixture log. It then reads the rate note back from
+/// that log. The file holds a mark in each full chunk, so a full chunk
+/// out of order changes the hash.
 ///
 /// Two Services join one tailnet and reach no discovery daemon. The
 /// Target runs with a temporary `HOME` and writes its debug records. The
@@ -750,7 +791,8 @@ fn rate(bytes: u64, took: Duration) -> f64 {
 ///
 /// Falsification: let the Target send chunk 20 of a read after chunk 21.
 /// The get then fails with `hash_mismatch`, and the case goes RED. A file
-/// of zeros alone would hide the swap.
+/// of zeros alone would hide the swap. Remove the `log_note` call, and
+/// the check of the rate note goes RED.
 #[cfg(feature = "net-tailscale")]
 #[test]
 fn lan_gigabyte_over_overlay() {
@@ -858,17 +900,18 @@ fn lan_gigabyte_over_overlay() {
         "rate: get {get_rate:.1} MiB/s in {got_took:?}, put {put_rate:.1} MiB/s in {put_took:?}"
     );
     // A passing case keeps no output in the junit report. The fixture
-    // log keeps the rate.
-    common::fixture_log::log_note(
-        "rate",
-        serde_json::json!({
-            "bytes": ONE_GIB_AND_ONE,
-            "get_mib_s": get_rate,
-            "get_ms": got_took.as_millis(),
-            "put_mib_s": put_rate,
-            "put_ms": put_took.as_millis(),
-        }),
-    );
+    // log keeps the rate. With the log off, a file of the case keeps it.
+    let notes = tempfile::TempDir::new().expect("the notes folder must exist");
+    let log = common::fixture_log::note_settings(&notes.path().join("notes.jsonl"));
+    let note = serde_json::json!({
+        "bytes": ONE_GIB_AND_ONE,
+        "get_mib_s": get_rate,
+        "get_ms": got_took.as_millis(),
+        "put_mib_s": put_rate,
+        "put_ms": put_took.as_millis(),
+    });
+    common::fixture_log::log_note(&log, "rate", note.clone());
+    assert_rate_note(&log.path, &note);
     assert!(
         target_service
             .wait_for_log_line(KEY_UPDATE_LINE, Duration::from_secs(10))
