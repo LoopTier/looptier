@@ -382,13 +382,17 @@ async fn lan_put_across_a_restart() {
 /// transfer runs on a Session of its own, and each file arrives with its
 /// own hash.
 ///
-/// The case waits until both temporary files hold more than 4 MiB at one
-/// time. Only two transfers that run side by side pass that point. It
-/// then waits until the Target holds one Session for each Controller.
+/// The Target holds the first read that reaches 16 MiB until the case
+/// lets it go. While it holds, the case waits until both temporary files
+/// hold more than 4 MiB. The held transfer is open the whole time. Only
+/// a second transfer that runs beside it can thus pass 4 MiB. The case
+/// reads the first file again after the second, as the held file must
+/// stay. It then waits until the Target holds one Session for each
+/// Controller.
 ///
 /// Falsification: let the Target serve one `files` stream at a time per
-/// Service. The second get then waits for the first. The two temporary
-/// files never grow at one time, and the test goes RED.
+/// Service. The second get then waits for the held one. Its temporary
+/// file never grows, and the test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_controllers() {
     let robust = Robust::start(2).await;
@@ -399,12 +403,18 @@ async fn two_controllers() {
         expected.push(sha_of(&source));
     }
     assert_ne!(expected[0], expected[1], "two files");
+    robust.files().hold_read_at(16 * MIB);
     let guards: Vec<Guard> = (0..2)
         .map(|index| {
             let name = format!("f{index}.bin");
             robust.spawn(index, &["get", &robust.remote(&name), &name])
         })
         .collect();
+    let files = Arc::clone(robust.files());
+    wait_until(STATE_BOUND, "one read holds at 16 MiB", || {
+        files.read_held()
+    })
+    .await;
     let locals: Vec<PathBuf> = (0..2)
         .map(|index| robust.local(index).to_path_buf())
         .collect();
@@ -419,9 +429,10 @@ async fn two_controllers() {
     wait_until(
         STATE_BOUND,
         "both temporary files hold more than 4 MiB at one time",
-        || grown(0) > 4 * MIB && grown(1) > 4 * MIB,
+        || grown(0) > 4 * MIB && grown(1) > 4 * MIB && grown(0) > 4 * MIB,
     )
     .await;
+    files.release_read();
     let controllers: BTreeSet<String> = robust
         .fixture
         .controllers
