@@ -1674,9 +1674,8 @@ impl Daemon {
                     };
                     // `remove_grant` below answers false for a peer with no
                     // grant, so this check changes no result today. It
-                    // stays as a guard: the capture and the removal must
-                    // act only on the peer whose streams the clipboard
-                    // locks hold.
+                    // stays as a guard. The capture and the removal must
+                    // act only on the peer of the held clipboard locks.
                     if current != peer {
                         return Ok(false);
                     }

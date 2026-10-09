@@ -9084,7 +9084,7 @@ async fn the_removal_waits_for_a_hand_over_under_its_lock() {
 /// holds no lock of the trust store or the link manager. The write of a set takes
 /// two seconds. The revoke runs on a worker thread, as the IPC server
 /// runs it. During its wait a trust read and a lock of the link manager
-/// end at once (under 100 ms), and the grant stays. The write lands before the removal.
+/// end at once, under 100 ms. The grant stays. The write lands before the removal.
 /// The set then ends, and the grant goes.
 ///
 /// Falsification: in `revoke_grant_by_prefix`, take the link manager and
@@ -9387,8 +9387,8 @@ async fn a_busy_write_outlives_a_revoke_that_removes_nothing(change: PrefixChang
 /// its wait.
 ///
 /// Falsification: in `run_actor` (`lptr-cap-clipboard/src/lib.rs`), run
-/// all tries of the write in one hand-over, and stop them at the mark of
-/// a revoke, as the earlier code did. The set then reads `clipboard_busy`
+/// all tries of the write in one hand-over. Stop them at the mark of a
+/// revoke, as the earlier code did. The set then reads `clipboard_busy`
 /// after one try, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_busy_write_outlives_a_revoke_whose_prefix_turns_ambiguous() {

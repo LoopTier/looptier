@@ -3636,9 +3636,9 @@ mod tests {
     /// reads `clip_done`.
     ///
     /// Falsification: in `run_actor`, run all tries of the write in one
-    /// hand-over, and stop them at the mark of a revoke, as the earlier
-    /// code did. The set then reads `clipboard_busy` after one try, and
-    /// the case goes RED.
+    /// hand-over. Stop them at the mark of a revoke, as the earlier code
+    /// did. The set then reads `clipboard_busy` after one try, and the
+    /// case goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_busy_write_makes_its_tries_after_a_failed_removal() {
         const TRY: Duration = Duration::from_millis(500);
@@ -3691,16 +3691,16 @@ mod tests {
     /// try. A watch of the Controller registers first, and a hold stops
     /// its first hand-over under its lock. A set then writes, and the
     /// platform answers busy once. A hold stops the second hand-over of
-    /// the set before its lock: after the retry decision, before the
-    /// read of the retry gate and the platform call. A revoke then marks
-    /// both streams and waits for the lock of the watch. After the
-    /// release of the set no second try starts. After the release of the
-    /// watch the removal runs. For a removal that gives false, the second
-    /// try then lands. For a removal that gives true, the set reads the
-    /// end code and nothing lands.
+    /// the set before its lock. That stop comes after the retry decision.
+    /// It comes before the read of the retry gate and the platform call.
+    /// A revoke then marks both streams and waits for the lock of the
+    /// watch. After the release of the set no second try starts. After
+    /// the release of the watch the removal runs. For a removal that gives
+    /// false, the second try then lands. For a removal that gives true,
+    /// the set reads the end code and nothing lands.
     ///
     /// Falsification: in `EndState::write_in_tries`, start each try with
-    /// no read of the retry gate, or read the gate before the hand-over
+    /// no read of the retry gate. Or read the gate before the hand-over
     /// takes the lock. The second try then starts during the mark, and
     /// the case goes RED. Answer busy when a try finds the mark. The set
     /// then reads `clipboard_busy`, and the case goes RED.
