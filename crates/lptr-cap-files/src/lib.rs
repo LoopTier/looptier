@@ -1924,8 +1924,8 @@ mod tests {
     ///
     /// The stream then holds no credit. One chunk is in flight: its
     /// send started and waits for credit, and no other send starts. The
-    /// reader reads exactly three chunks and stops: one waits at the
-    /// send, one in the queue, and one at the reader. The test then
+    /// reader reads exactly three chunks and stops. One chunk waits at
+    /// the send, one in the queue, and one at the reader. The test then
     /// cuts the file to zero bytes and gives credit. Exactly three of
     /// the 16 chunks arrive. The size of the file thus does not move
     /// the memory of the stream.
@@ -2030,16 +2030,16 @@ mod tests {
         // The pipeline keeps that depth while the credit is out.
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
-            read.load(Ordering::Relaxed),
-            3,
-            "the reader stops after three chunks: one at the send, one in \
-             the queue, and one at the reader"
-        );
-        assert_eq!(
             (sends.load(Ordering::SeqCst), ended.load(Ordering::SeqCst)),
             (2, 1),
             "one chunk is in flight: the head went out, and only the first \
              chunk waits at the send"
+        );
+        assert_eq!(
+            read.load(Ordering::Relaxed),
+            3,
+            "the reader stops after three chunks: one at the send, one in \
+             the queue, and one at the reader"
         );
         std::fs::OpenOptions::new()
             .write(true)

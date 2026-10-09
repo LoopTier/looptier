@@ -32,7 +32,7 @@ use crate::{FilesStream, StreamGone};
 
 /// The number of read items that wait for the stream at one time.
 ///
-/// A read thus holds at most three chunks: one at the reader, one in
+/// A read thus holds at most three chunks. One is at the reader, one in
 /// the queue, and one in flight at the send.
 const CHUNK_QUEUE: usize = 1;
 

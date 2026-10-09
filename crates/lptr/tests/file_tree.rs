@@ -1574,7 +1574,8 @@ fn check_tree_events(output: &Output) {
 /// starts again for each file, and each line ends once. The screen
 /// then holds one row per file with the full count. A second put meets
 /// two existing files. Each skip line then starts a row of its own, and
-/// no cut progress row stays. With `--json`, the progress events of each
+/// no cut progress row stays. A third put meets a FIFO after a file.
+/// Its skip line also starts a row of its own beside the full row. With `--json`, the progress events of each
 /// file come before its entry line, and the end line comes last.
 ///
 /// Falsification: give the files of a tree put a hidden progress. The
@@ -1582,8 +1583,8 @@ fn check_tree_events(output: &Output) {
 /// tree put share one progress. The count of the second file then
 /// passes its total, and the test goes RED. Do the same for a tree get,
 /// and the test goes RED. Let a skip line leave the progress row on
-/// the terminal. A skip line then joins a progress row, and the test
-/// goes RED.
+/// the terminal. The next draw then writes over the skip line, and the
+/// test goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn progress_of_each_file() {
     let tree = Tree::start().await;
@@ -1647,7 +1648,45 @@ async fn progress_of_each_file() {
         assert_eq!(bytes, total, "no cut progress row stays: {screen:?}");
     }
 
-    // Step 3: a tree put with `--json`.
+    // Step 3: a tree whose second entry is a FIFO. The walk meets it
+    // while the last bytes of the file are on the way.
+    let mixed = tree.local().join("mixed");
+    std::fs::create_dir(&mixed).expect("mkdir");
+    let (name, size) = PROGRESS_FILES[0];
+    let len = usize::try_from(size).expect("the size fits");
+    std::fs::write(mixed.join(name), vec![b'm'; len]).expect("write");
+    let fifo = std::ffi::CString::new(mixed.join("b.pipe").into_os_string().into_encoded_bytes())
+        .expect("no NUL");
+    // SAFETY: the pointer names a NUL-terminated path that lives for the
+    // whole call.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    let (status, raw, screen) = file_on_pty(
+        &tree,
+        vec![
+            "put".into(),
+            "-r".into(),
+            mixed.to_str().expect("UTF-8").to_string(),
+            tree.remote("~"),
+        ],
+    )
+    .await;
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "a skipped FIFO exits 0: {status:?} {raw:?}"
+    );
+    let skip = "skipped b.pipe: special_file";
+    assert!(
+        screen.lines().any(|row| row.starts_with(skip)),
+        "the skip line starts a row of its own: {screen:?}"
+    );
+    let rows: Vec<&str> = screen
+        .lines()
+        .filter(|row| row.contains(" bytes/s, "))
+        .collect();
+    assert_eq!(rows.len(), 1, "one progress row: {screen:?}");
+    check_full_row(rows[0], size);
+
+    // Step 4: a tree put with `--json`.
     std::fs::create_dir(tree.home().join("json")).expect("mkdir");
     let output = tree
         .file(&["put", "-r", "tree", &tree.remote("json"), "--json"])
@@ -1656,7 +1695,7 @@ async fn progress_of_each_file() {
     assert!(output.stderr.is_empty(), "{}", output.stderr);
     check_tree_events(&output);
 
-    // Step 4: a tree get on a pty.
+    // Step 5: a tree get on a pty.
     let back = tree.local().join("back");
     std::fs::create_dir(&back).expect("mkdir");
     let (status, raw, screen) = file_on_pty(
@@ -1675,7 +1714,7 @@ async fn progress_of_each_file() {
     );
     check_tree_rows(&raw, &screen);
 
-    // Step 5: a tree get with `--json`.
+    // Step 6: a tree get with `--json`.
     let output = tree
         .file(&["get", "-r", &tree.remote("tree"), "copy", "--json"])
         .await;
