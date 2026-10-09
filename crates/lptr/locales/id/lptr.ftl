@@ -356,3 +356,24 @@ msg-default-point-show = titik default: { $name } ({ $short }), sumber: { $sourc
 msg-default-point-show-env = titik default: { $value }, sumber: { $source }
 msg-point-from-config = Titik: { $name } ({ $short })
 msg-point-from-env = Titik: { $value } (LPTR_POINT)
+
+# Clipboard
+error-clipboard-busy = papan klip titik sedang sibuk; jalankan perintah lagi
+error-clipboard-empty = papan klip titik kosong
+error-clipboard-empty-text = teks kosong; mengosongkan papan klip bukan sebuah perintah
+error-clipboard-hash-mismatch = item papan klip berubah di tengah jalan dan hash-nya tidak cocok; jalankan perintah lagi
+error-clipboard-image-only = papan klip titik berisi gambar dan tidak ada teks; gunakan --image <path> untuk menyimpan gambar
+error-clipboard-image-stdout-json = --json dan --image - sama-sama menulis ke output standar; beri --image jalur file
+error-clipboard-no-data-control = sesi tampilan titik tidak memberi layanan akses ke papan klip; sesi GNOME tidak menyediakan protokol data-control
+error-clipboard-no-display = titik tidak punya sesi tampilan, jadi tidak punya papan klip; masuk ke sesi desktop di titik
+error-clipboard-no-text = berikan teks, --stdin, atau --file <path>
+error-clipboard-not-png = gambar bukan file PNG; papan klip hanya menerima gambar PNG
+error-clipboard-not-text = teks bukan UTF-8 yang valid; papan klip hanya menerima teks UTF-8
+error-clipboard-pasteboard-denied = macOS menolak pembacaan pasteboard; izinkan layanan di pengaturan "Tempel dari App Lain"
+error-clipboard-text-and-input = dengan --stdin atau --file, berikan titik saja
+error-clipboard-watch-image-folder = dengan --watch, --image menerima folder, bukan -
+msg-clipboard-progress = { $bytes } byte, { $rate } byte/dtk, { $secs } dtk
+msg-clipboard-watch-busy = satu perubahan dilewati: papan klip titik tetap sibuk
+msg-clipboard-watch-item = seq { $seq } dari { $origin }: { $type }, { $size } byte
+msg-clipboard-watch-mixed = seq { $seq } dari { $origin }: teks, { $text } byte, dan gambar, { $image } byte
+msg-clipboard-watch-skipped = seq { $seq } dari { $origin }: satu item tersembunyi atau sementara dilewati; --include-concealed menampilkannya

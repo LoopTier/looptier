@@ -367,3 +367,24 @@ msg-default-point-show = точка по умолчанию: { $name } ({ $short
 msg-default-point-show-env = точка по умолчанию: { $value }, источник: { $source }
 msg-point-from-config = точка: { $name } ({ $short })
 msg-point-from-env = точка: { $value } (LPTR_POINT)
+
+# Clipboard
+error-clipboard-busy = буфер обмена точки занят; выполните команду снова
+error-clipboard-empty = буфер обмена точки пуст
+error-clipboard-empty-text = текст пуст; очистка буфера обмена не является командой
+error-clipboard-hash-mismatch = элемент буфера обмена изменился в пути, его хеш не совпадает; выполните команду снова
+error-clipboard-image-only = в буфере обмена точки есть изображение и нет текста; сохраните изображение с помощью --image <path>
+error-clipboard-image-stdout-json = --json и --image - оба пишут в стандартный вывод; укажите для --image путь к файлу
+error-clipboard-no-data-control = графический сеанс точки не даёт службе доступ к буферу обмена; сеанс GNOME не предлагает протокол data-control
+error-clipboard-no-display = у точки нет графического сеанса, поэтому нет буфера обмена; войдите в сеанс рабочего стола на точке
+error-clipboard-no-text = укажите текст, --stdin или --file <path>
+error-clipboard-not-png = изображение не является файлом PNG; буфер обмена принимает только изображения PNG
+error-clipboard-not-text = текст не является допустимым UTF-8; буфер обмена принимает только текст UTF-8
+error-clipboard-pasteboard-denied = macOS отказала в чтении pasteboard; разрешите службу в настройке «Вставка из других приложений»
+error-clipboard-text-and-input = при --stdin или --file укажите только точку
+error-clipboard-watch-image-folder = при --watch опция --image принимает папку, а не -
+msg-clipboard-progress = { $bytes } байт, { $rate } байт/с, { $secs } с
+msg-clipboard-watch-busy = изменение пропущено: буфер обмена точки оставался занят
+msg-clipboard-watch-item = seq { $seq } от { $origin }: { $type }, { $size } байт
+msg-clipboard-watch-mixed = seq { $seq } от { $origin }: текст, { $text } байт, и изображение, { $image } байт
+msg-clipboard-watch-skipped = seq { $seq } от { $origin }: скрытый или временный элемент пропущен; --include-concealed показывает его

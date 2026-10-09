@@ -981,27 +981,7 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
-    "error-clipboard-empty",
-    "error-clipboard-image-only",
-    "error-clipboard-not-text",
-    "error-clipboard-not-png",
-    "error-clipboard-hash-mismatch",
-    "error-clipboard-no-display",
-    "error-clipboard-no-data-control",
-    "error-clipboard-pasteboard-denied",
-    "error-clipboard-busy",
-    "error-clipboard-empty-text",
-    "error-clipboard-no-text",
-    "error-clipboard-text-and-input",
-    "error-clipboard-image-stdout-json",
-    "msg-clipboard-progress",
-    "msg-clipboard-watch-item",
-    "msg-clipboard-watch-skipped",
-    "msg-clipboard-watch-mixed",
-    "msg-clipboard-watch-busy",
-    "error-clipboard-watch-image-folder",
-];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
 
 /// Collect the message keys of one Fluent catalog.
 ///

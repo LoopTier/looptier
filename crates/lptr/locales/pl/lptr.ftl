@@ -364,3 +364,24 @@ msg-default-point-show = punkt domyślny: { $name } ({ $short }), źródło: { $
 msg-default-point-show-env = punkt domyślny: { $value }, źródło: { $source }
 msg-point-from-config = punkt: { $name } ({ $short })
 msg-point-from-env = punkt: { $value } (LPTR_POINT)
+
+# Clipboard
+error-clipboard-busy = schowek punktu jest zajęty; uruchom polecenie ponownie
+error-clipboard-empty = schowek punktu jest pusty
+error-clipboard-empty-text = tekst jest pusty; czyszczenie schowka nie jest poleceniem
+error-clipboard-hash-mismatch = element schowka zmienił się w drodze, a jego hash nie pasuje; uruchom polecenie ponownie
+error-clipboard-image-only = schowek punktu zawiera obraz i nie zawiera tekstu; zapisz obraz za pomocą --image <path>
+error-clipboard-image-stdout-json = --json i --image - zapisują oba do standardowego wyjścia; podaj dla --image ścieżkę pliku
+error-clipboard-no-data-control = sesja graficzna punktu nie daje usłudze dostępu do schowka; sesja GNOME nie oferuje protokołu data-control
+error-clipboard-no-display = punkt nie ma sesji graficznej, więc nie ma schowka; zaloguj się do sesji pulpitu na punkcie
+error-clipboard-no-text = podaj tekst, --stdin lub --file <path>
+error-clipboard-not-png = obraz nie jest plikiem PNG; schowek przyjmuje tylko obrazy PNG
+error-clipboard-not-text = tekst nie jest poprawnym UTF-8; schowek przyjmuje tylko tekst UTF-8
+error-clipboard-pasteboard-denied = macOS odmówił odczytu pasteboard; zezwól usłudze w ustawieniu „Wklejanie z innych aplikacji”
+error-clipboard-text-and-input = przy --stdin lub --file podaj sam punkt
+error-clipboard-watch-image-folder = przy --watch opcja --image przyjmuje folder, nie -
+msg-clipboard-progress = { $bytes } B, { $rate } B/s, { $secs } s
+msg-clipboard-watch-busy = pominięto zmianę: schowek punktu pozostał zajęty
+msg-clipboard-watch-item = seq { $seq } z { $origin }: { $type }, { $size } B
+msg-clipboard-watch-mixed = seq { $seq } z { $origin }: tekst, { $text } B, i obraz, { $image } B
+msg-clipboard-watch-skipped = seq { $seq } z { $origin }: pominięto ukryty lub przejściowy element; --include-concealed go pokazuje

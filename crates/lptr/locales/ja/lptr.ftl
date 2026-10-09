@@ -357,3 +357,24 @@ msg-default-point-show = 既定のポイント: { $name } ({ $short })、取得�
 msg-default-point-show-env = 既定のポイント: { $value }、取得元: { $source }
 msg-point-from-config = ポイント: { $name } ({ $short })
 msg-point-from-env = ポイント: { $value } (LPTR_POINT)
+
+# Clipboard
+error-clipboard-busy = ポイントのクリップボードは使用中です。コマンドをもう一度実行してください
+error-clipboard-empty = ポイントのクリップボードは空です
+error-clipboard-empty-text = テキストが空です。クリップボードを空にするコマンドはありません
+error-clipboard-hash-mismatch = クリップボードの項目が転送中に変わり、ハッシュが一致しません。コマンドをもう一度実行してください
+error-clipboard-image-only = ポイントのクリップボードには画像があり、テキストはありません。画像を保存するには --image <path> を使用してください
+error-clipboard-image-stdout-json = --json と --image - はどちらも標準出力に書き込みます。--image にはファイルパスを指定してください
+error-clipboard-no-data-control = ポイントの表示セッションはサービスにクリップボードへのアクセスを許可しません。GNOME セッションは data-control プロトコルを提供しません
+error-clipboard-no-display = ポイントには表示セッションがないため、クリップボードもありません。ポイントのデスクトップセッションにログインしてください
+error-clipboard-no-text = テキスト、--stdin、または --file <path> を指定してください
+error-clipboard-not-png = 画像が PNG ファイルではありません。クリップボードは PNG 画像のみ受け付けます
+error-clipboard-not-text = テキストが有効な UTF-8 ではありません。クリップボードは UTF-8 テキストのみ受け付けます
+error-clipboard-pasteboard-denied = macOS がペーストボードの読み取りを拒否しました。「他のAppからペースト」の設定でサービスを許可してください
+error-clipboard-text-and-input = --stdin または --file を使うときは、ポイントだけを指定してください
+error-clipboard-watch-image-folder = --watch を使うとき、--image にはフォルダを指定します。- は使えません
+msg-clipboard-progress = { $bytes } バイト、{ $rate } バイト/秒、{ $secs } 秒
+msg-clipboard-watch-busy = 変更を 1 件スキップしました: ポイントのクリップボードが使用中のままでした
+msg-clipboard-watch-item = seq { $seq }、送信元 { $origin }: { $type }、{ $size } バイト
+msg-clipboard-watch-mixed = seq { $seq }、送信元 { $origin }: テキスト { $text } バイトと画像 { $image } バイト
+msg-clipboard-watch-skipped = seq { $seq }、送信元 { $origin }: 非表示または一時的な項目をスキップしました。--include-concealed で表示します

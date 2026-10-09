@@ -364,3 +364,24 @@ msg-default-point-show = điểm mặc định: { $name } ({ $short }), nguồn:
 msg-default-point-show-env = điểm mặc định: { $value }, nguồn: { $source }
 msg-point-from-config = Điểm: { $name } ({ $short })
 msg-point-from-env = Điểm: { $value } (LPTR_POINT)
+
+# Clipboard
+error-clipboard-busy = bảng nhớ tạm của điểm đang bận; hãy chạy lại lệnh
+error-clipboard-empty = bảng nhớ tạm của điểm trống
+error-clipboard-empty-text = văn bản trống; xóa bảng nhớ tạm không phải là một lệnh
+error-clipboard-hash-mismatch = mục trong bảng nhớ tạm đã đổi trên đường truyền và hash của nó không khớp; hãy chạy lại lệnh
+error-clipboard-image-only = bảng nhớ tạm của điểm có một hình ảnh và không có văn bản; dùng --image <path> để lưu hình ảnh
+error-clipboard-image-stdout-json = --json và --image - đều ghi ra đầu ra chuẩn; hãy đưa cho --image một đường dẫn tệp
+error-clipboard-no-data-control = phiên hiển thị của điểm không cho dịch vụ truy cập bảng nhớ tạm; phiên GNOME không có giao thức data-control
+error-clipboard-no-display = điểm không có phiên hiển thị nên không có bảng nhớ tạm; hãy đăng nhập vào một phiên máy tính để bàn trên điểm
+error-clipboard-no-text = hãy đưa văn bản, --stdin hoặc --file <path>
+error-clipboard-not-png = hình ảnh không phải tệp PNG; bảng nhớ tạm chỉ nhận hình ảnh PNG
+error-clipboard-not-text = văn bản không phải UTF-8 hợp lệ; bảng nhớ tạm chỉ nhận văn bản UTF-8
+error-clipboard-pasteboard-denied = macOS đã từ chối việc đọc pasteboard; hãy cho phép dịch vụ trong cài đặt "Dán từ ứng dụng khác"
+error-clipboard-text-and-input = với --stdin hoặc --file, chỉ đưa điểm
+error-clipboard-watch-image-folder = với --watch, --image nhận một thư mục, không nhận -
+msg-clipboard-progress = { $bytes } byte, { $rate } byte/giây, { $secs } giây
+msg-clipboard-watch-busy = đã bỏ qua một thay đổi: bảng nhớ tạm của điểm vẫn bận
+msg-clipboard-watch-item = seq { $seq } từ { $origin }: { $type }, { $size } byte
+msg-clipboard-watch-mixed = seq { $seq } từ { $origin }: văn bản, { $text } byte, và hình ảnh, { $image } byte
+msg-clipboard-watch-skipped = seq { $seq } từ { $origin }: đã bỏ qua một mục ẩn hoặc tạm thời; --include-concealed sẽ hiển thị mục đó

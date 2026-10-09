@@ -356,3 +356,24 @@ msg-default-point-show = 預設裝置：{ $name }（{ $short }），來源：{ $
 msg-default-point-show-env = 預設裝置：{ $value }，來源：{ $source }
 msg-point-from-config = 節點：{ $name }（{ $short }）
 msg-point-from-env = 節點：{ $value }（LPTR_POINT）
+
+# Clipboard
+error-clipboard-busy = 節點的剪貼簿正忙；請再次執行命令
+error-clipboard-empty = 節點的剪貼簿是空的
+error-clipboard-empty-text = 文字是空的；清空剪貼簿不是命令
+error-clipboard-hash-mismatch = 剪貼簿項目在傳輸途中發生變化，其雜湊不符；請再次執行命令
+error-clipboard-image-only = 節點的剪貼簿中有圖像而沒有文字；請使用 --image <path> 儲存圖像
+error-clipboard-image-stdout-json = --json 和 --image - 都寫入標準輸出；請為 --image 指定檔案路徑
+error-clipboard-no-data-control = 節點的顯示工作階段不允許服務存取剪貼簿；GNOME 工作階段不提供 data-control 協定
+error-clipboard-no-display = 節點沒有顯示工作階段，因此沒有剪貼簿；請登入節點上的桌面工作階段
+error-clipboard-no-text = 請提供文字、--stdin 或 --file <path>
+error-clipboard-not-png = 圖像不是 PNG 檔案；剪貼簿只接受 PNG 圖像
+error-clipboard-not-text = 文字不是有效的 UTF-8；剪貼簿只接受 UTF-8 文字
+error-clipboard-pasteboard-denied = macOS 拒絕讀取 pasteboard；請在「從其他 App 貼上」設定中允許該服務
+error-clipboard-text-and-input = 使用 --stdin 或 --file 時，只指定節點
+error-clipboard-watch-image-folder = 使用 --watch 時，--image 接受資料夾，不接受 -
+msg-clipboard-progress = { $bytes } 位元組，{ $rate } 位元組/秒，{ $secs } 秒
+msg-clipboard-watch-busy = 已略過一次變更：節點的剪貼簿一直處於忙碌狀態
+msg-clipboard-watch-item = seq { $seq }，來自 { $origin }：{ $type }，{ $size } 位元組
+msg-clipboard-watch-mixed = seq { $seq }，來自 { $origin }：文字 { $text } 位元組，以及圖像 { $image } 位元組
+msg-clipboard-watch-skipped = seq { $seq }，來自 { $origin }：已略過隱藏或暫時項目；--include-concealed 會顯示它
