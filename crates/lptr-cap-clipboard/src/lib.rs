@@ -3379,9 +3379,12 @@ mod tests {
 
     /// A removal that fails, and one that gives false, end no stream. A
     /// watch and a set of the Controller stand during both. The watch
-    /// then still sends a new copy. The set then still writes, and its
-    /// busy try still runs again. A later removal that gives true still
-    /// ends the watch.
+    /// then still sends a new copy. The set then still writes. A later
+    /// removal that gives true still ends the watch.
+    ///
+    /// The case gives the platform no busy answer. The watch can read a
+    /// second time for one change, and that read could take it. The
+    /// busy tries after a failed removal have their own cases.
     ///
     /// Falsification: in `end_streams_with_removal`, set the end states
     /// before the answer of the removal is checked. The watch and the
@@ -3438,8 +3441,7 @@ mod tests {
             matches!(next.first(), Some(Event::Sent(ClipMsg::ClipItem { .. }))),
             "the watch sends the new copy: {next:?}"
         );
-        // A later write of the set still lands, after one busy answer.
-        fake.busy_times(1);
+        // A later write of the set still lands.
         let writes = fake.write_calls();
         set_far.to_task.send(set_end).expect("send");
         let done = next_sent(&mut set_far.from_task, Duration::from_secs(5)).await;
@@ -3447,7 +3449,7 @@ mod tests {
             matches!(done, Some(Event::Sent(ClipMsg::ClipDone { .. }))),
             "the set writes: {done:?}"
         );
-        assert_eq!(fake.write_calls(), writes + 2, "the busy try runs again");
+        assert_eq!(fake.write_calls(), writes + 1, "one try lands");
         assert_eq!(
             fake.item().text.as_deref(),
             Some(&b"after a failed removal"[..])
