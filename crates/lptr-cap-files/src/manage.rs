@@ -690,26 +690,25 @@ mod tests {
         );
     }
 
-    /// A path over the bound keeps its start up to the bound. The cut
-    /// moves back to the first byte of a split character. For a path of
-    /// other bytes it moves back three bytes at most.
+    /// After the first path over the byte budget, every later path goes
+    /// to `more`. A shorter path that would still fit thus stays out, and
+    /// the list stays the start of the plan.
     ///
-    /// Falsification: let the cut take the bound alone. The split
-    /// character then stays half, and the test goes RED.
+    /// Falsification: never set `full`. The short path then enters the
+    /// list after the long one, and the test goes RED.
     #[test]
-    fn a_long_skip_path_keeps_its_start() {
-        let short = vec![b'a'; MAX_PATH_BYTES];
-        assert_eq!(path_cut(&short), MAX_PATH_BYTES);
-        let ascii = vec![b'a'; MAX_PATH_BYTES + 9];
-        assert_eq!(path_cut(&ascii), MAX_PATH_BYTES);
-        // A character of four bytes stands across the bound.
-        let mut wide = vec![b'a'; MAX_PATH_BYTES - 2];
-        wide.extend_from_slice("\u{1F600}".as_bytes());
-        wide.extend_from_slice(b"tail");
-        let cut = path_cut(&wide);
-        assert_eq!(cut, MAX_PATH_BYTES - 2);
-        assert!(std::str::from_utf8(&wide[..cut]).is_ok());
-        let other = vec![0x80; MAX_PATH_BYTES + 9];
-        assert_eq!(path_cut(&other), MAX_PATH_BYTES - 3);
+    fn the_list_stays_the_start_of_the_plan() {
+        let first = Path::new("/t/a");
+        let long = Path::new("/t/a-much-longer-name");
+        let short = Path::new("/t/b");
+        let mut plan = Plan::new(2 * (first.as_os_str().len() + PLAN_PATH_OVERHEAD));
+        plan.add(first);
+        plan.add(long);
+        plan.add(short);
+        let FilesMsg::Plan { entries, more } = plan.message() else {
+            panic!("a plan answer");
+        };
+        assert_eq!(entries, [wire(first)], "only the first path is listed");
+        assert_eq!(more, 2, "the long path and the short path after it");
     }
 }

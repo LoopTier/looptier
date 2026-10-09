@@ -1182,4 +1182,27 @@ mod tests {
         assert!(!answer.set_controller(Some(controller)));
         assert_eq!(answer, FilesMsg::TreeDone {});
     }
+
+    /// A path over the bound keeps its start up to the bound. The cut
+    /// moves back to the first byte of a split character. For a path of
+    /// other bytes it moves back three bytes at most.
+    ///
+    /// Falsification: let the cut take the bound alone. The split
+    /// character then stays half, and the test goes RED.
+    #[test]
+    fn a_long_skip_path_keeps_its_start() {
+        let short = vec![b'a'; MAX_PATH_BYTES];
+        assert_eq!(path_cut(&short), MAX_PATH_BYTES);
+        let ascii = vec![b'a'; MAX_PATH_BYTES + 9];
+        assert_eq!(path_cut(&ascii), MAX_PATH_BYTES);
+        // A character of four bytes stands across the bound.
+        let mut wide = vec![b'a'; MAX_PATH_BYTES - 2];
+        wide.extend_from_slice("\u{1F600}".as_bytes());
+        wide.extend_from_slice(b"tail");
+        let cut = path_cut(&wide);
+        assert_eq!(cut, MAX_PATH_BYTES - 2);
+        assert!(std::str::from_utf8(&wide[..cut]).is_ok());
+        let other = vec![0x80; MAX_PATH_BYTES + 9];
+        assert_eq!(path_cut(&other), MAX_PATH_BYTES - 3);
+    }
 }
