@@ -195,8 +195,9 @@ fn linger_refusal_warns_and_installs() {
 /// Without a user manager the install refuses and names the host
 /// condition. It prints the unit text on stdout and writes no file.
 ///
-/// Falsification: accept `offline` in `MANAGER_STATES`. The first exit
-/// code assertion goes RED.
+/// Falsification: accept `offline` in `MANAGER_STATES`. The install
+/// then runs and ends on the start wait; the host condition assertion
+/// goes RED.
 #[test]
 fn no_user_manager_prints_the_unit() {
     let case = Case::new();
