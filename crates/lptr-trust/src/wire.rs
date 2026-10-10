@@ -1011,7 +1011,7 @@ impl ResponderResult {
 /// channels in the per-request rendezvous registry. A list of the
 /// requests of the manager therefore never shows a request before its
 /// entry exists. The callback must not lock the link manager, and it
-/// must not panic: a panic under the lock poisons it for every other
+/// must not panic. A panic under the lock poisons it for every other
 /// holder. This form takes a callback that cannot fail. A caller whose
 /// registration can fail uses [`run_responder_with_verify_hook`].
 ///
@@ -1147,7 +1147,7 @@ where
 ///
 /// A panic under the lock poisons it. The state of the manager stays
 /// readable: every transition writes whole values. The responder flow
-/// therefore takes the state as it is, so one panic never stops every
+/// therefore takes the state as it is. One panic thus never stops every
 /// later ceremony of the Service.
 fn lock_manager(manager: &Mutex<LinkManager>) -> std::sync::MutexGuard<'_, LinkManager> {
     manager

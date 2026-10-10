@@ -415,7 +415,7 @@ impl Holder {
     /// The name check runs under a short table lock. The directory
     /// check then reads the file system with no lock, so a hung file
     /// system holds this start alone. The start then reserves the name
-    /// and the ID under the lock again; a name taken in between gives
+    /// and the ID under the lock again. A name taken in between gives
     /// `name_in_use` there. The shell starts with no lock, so a slow
     /// fork or exec holds no other request of the holder. The entry
     /// registers under the lock again, and the reservation ends in that
@@ -695,8 +695,8 @@ impl Holder {
     /// system thus holds that one start alone. The third step runs under
     /// the lock again. It finds the session again and takes the handle
     /// number. It registers the child and ends the reservation. The
-    /// start of a pane shell reserves and registers in the same way, and
-    /// its directory check runs with no lock before the reservation.
+    /// start of a pane shell reserves and registers in the same way.
+    /// Its directory check runs with no lock before the reservation.
     ///
     /// The reservations of the first step hold the bounds for the second
     /// step. Two starts of new names at the bound of the handle counters
