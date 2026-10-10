@@ -454,6 +454,10 @@ where
 /// seconds. Without `after_stop` a stop ends the read at once. With it
 /// the read goes on for that time after the stop input. The answer
 /// tells whether the call sent the stop input.
+///
+/// The read of one message is one future for the whole message. A stop
+/// that lands between the length and the payload of a frame therefore
+/// never cuts the frame. The same read goes on after the stop input.
 async fn stream_with<F>(
     data_dir: &Path,
     cmd: &str,
@@ -474,38 +478,43 @@ where
     let mut stop_deadline = None;
     let mut stop_sent = false;
     loop {
-        let message = match (stop.as_mut(), stop_deadline) {
-            (Some(asked), _) => {
-                tokio::select! {
-                    biased;
-                    _ = &mut *asked => {
-                        send_stop_input(&mut writer).await?;
-                        stop_sent = true;
-                        let Some(after_stop) = after_stop else {
+        // One read per message. The stop below keeps this read, so a
+        // frame that the stop cut in half reads on.
+        let read = read_reply(&mut reader, bound);
+        tokio::pin!(read);
+        let message = loop {
+            match (stop.as_mut(), stop_deadline) {
+                (Some(asked), _) => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut *asked => {
+                            send_stop_input(&mut writer).await?;
+                            stop_sent = true;
+                            let Some(after_stop) = after_stop else {
+                                return Ok(StoppableEnd {
+                                    end: StreamEnd::Stopped,
+                                    stop_sent,
+                                });
+                            };
+                            stop = None;
+                            stop_deadline = Some(tokio::time::Instant::now() + after_stop);
+                        }
+                        message = &mut read => break message?,
+                    }
+                }
+                (None, Some(deadline)) => {
+                    match tokio::time::timeout_at(deadline, &mut read).await {
+                        Ok(message) => break message?,
+                        Err(_) => {
                             return Ok(StoppableEnd {
                                 end: StreamEnd::Stopped,
                                 stop_sent,
                             });
-                        };
-                        stop = None;
-                        stop_deadline = Some(tokio::time::Instant::now() + after_stop);
-                        continue;
-                    }
-                    message = read_reply(&mut reader, bound) => message?,
-                }
-            }
-            (None, Some(deadline)) => {
-                match tokio::time::timeout_at(deadline, read_reply(&mut reader, bound)).await {
-                    Ok(message) => message?,
-                    Err(_) => {
-                        return Ok(StoppableEnd {
-                            end: StreamEnd::Stopped,
-                            stop_sent,
-                        });
+                        }
                     }
                 }
+                (None, None) => break read.as_mut().await?,
             }
-            (None, None) => read_reply(&mut reader, bound).await?,
         };
         bound = None;
         match message {
@@ -1424,6 +1433,64 @@ mod tests {
             "the client must wait for the final after the first update: {end:?}"
         );
         service.await.expect("the service task must finish");
+    }
+
+    /// A stop between the length and the payload of a frame keeps the
+    /// frame.
+    ///
+    /// The service writes the first two bytes of the final, waits, and
+    /// writes the rest. The stop lands in that wait. The client sends the
+    /// stop input and reads on. The final arrives whole, so the end is
+    /// the final with the stop sent. The clock of the test is paused, so
+    /// the test takes no real time.
+    ///
+    /// Falsification: in `stream_with`, create a new read after the stop
+    /// input, as before. The new read then takes the payload bytes as a
+    /// length, the final never decodes, and the assertion goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_between_the_parts_of_a_frame_keeps_the_frame() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let service = serve_stream(dir.path(), move |mut stream| async move {
+            let frame = encode_frame(&ServerMsg::ok_empty()).expect("the final must encode");
+            stream
+                .write_all(&frame[..2])
+                .await
+                .expect("the first part must go out");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            stream
+                .write_all(&frame[2..])
+                .await
+                .expect("the second part must go out");
+            // The service keeps the connection open past the end of the
+            // read. The end of the connection thus never ends the call.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = stop_tx.send(());
+        });
+        let end = call_stream_stoppable(
+            dir.path(),
+            CMD_FILE_RM,
+            &[],
+            |_| Ok(()),
+            stop_rx,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            matches!(
+                end,
+                Ok(StoppableEnd {
+                    end: StreamEnd::Final(None),
+                    stop_sent: true,
+                })
+            ),
+            "the final reads whole after the stop: {end:?}"
+        );
+        service.abort();
     }
 
     /// A result read has no deadline, also for its first reply.
