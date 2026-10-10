@@ -7480,7 +7480,7 @@ mod tests {
         );
         assert_eq!(
             started.elapsed(),
-            crate::PING_DIAL_GATE_WAIT,
+            crate::DIAL_GATE_WAIT,
             "the command waits the bound of its gate wait"
         );
         assert!(

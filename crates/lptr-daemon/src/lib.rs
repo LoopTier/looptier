@@ -3439,14 +3439,14 @@ impl Daemon {
 /// the constant is public.
 pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 
-/// How long a ping waits at the dial gate of its Point.
+/// How long a simple command waits at the dial gate of its Point.
 ///
-/// Another command of the Point can dial at the same time. The ping
-/// waits for the end of that dial, so the two dials never overlap. A
-/// path list and the reverse path of `grant add` wait the same time.
-/// The client reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr`
-/// crate) covers this wait, so the constant is public.
-pub const PING_DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
+/// Another command of the Point can dial at the same time. A ping, a
+/// path list, and the reverse path of `grant add` wait this long for
+/// the end of that dial, so the two dials never overlap. The client
+/// reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr` crate)
+/// covers this wait, so the constant is public.
+pub const DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
 
 /// The bound of one write of a session, in seconds.
 ///
@@ -6048,7 +6048,7 @@ async fn open_grant_stream(
     // The grant stream has no local open reply, so only that answer
     // proves the stream. A command that waits at the gate then reads it.
     let Some((opened, hold)) =
-        router::dial_under_gate(daemon, peer, None, PING_DIAL_GATE_WAIT).await
+        router::dial_under_gate(daemon, peer, None, DIAL_GATE_WAIT).await
     else {
         return Err(ReverseGrantError::Dial(DialError::GateBusy));
     };

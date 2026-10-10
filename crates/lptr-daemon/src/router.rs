@@ -307,7 +307,7 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         daemon,
         &peer_id,
         network.as_ref(),
-        crate::PING_DIAL_GATE_WAIT,
+        crate::DIAL_GATE_WAIT,
     )
     .await;
     drop(hold);
@@ -448,7 +448,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     // Get or create a session behind the dial gate. The path list takes
     // no network: it shows the paths of every network. The probe opens
     // no stream, so the gate opens before it.
-    let (opened, hold) = gated_session(daemon, &peer_id, None, crate::PING_DIAL_GATE_WAIT).await;
+    let (opened, hold) = gated_session(daemon, &peer_id, None, crate::DIAL_GATE_WAIT).await;
     drop(hold);
     let cmd_tx = match opened {
         Ok(streams) => streams,
@@ -3755,7 +3755,7 @@ mod tests {
             "the detail names the gate"
         );
         assert!(
-            started.elapsed() >= crate::PING_DIAL_GATE_WAIT,
+            started.elapsed() >= crate::DIAL_GATE_WAIT,
             "the ping waits the whole bound"
         );
         assert_eq!(
@@ -3787,7 +3787,7 @@ mod tests {
         let overlay = PathNetwork::Profile("et-x".to_string());
         let gate = daemon.dial_gate(&peer);
         let _held = gate.lock().await;
-        let wait = crate::PING_DIAL_GATE_WAIT;
+        let wait = crate::DIAL_GATE_WAIT;
 
         let (none, hold) = gated_session(&daemon, &peer, None, wait).await;
         assert!(hold.is_none(), "the command holds no gate");

@@ -16,7 +16,7 @@ use tokio::time::Duration;
 /// bound, because it dials and then measures. Its bounds are these:
 ///
 /// - The wait at the dial gate of the Point: 10 seconds
-///   (`PING_DIAL_GATE_WAIT` in `lptr-daemon`).
+///   (`DIAL_GATE_WAIT` in `lptr-daemon`).
 /// - The dial: 55 seconds (`NAMED_DIAL_DEADLINE` in `lptr-daemon`).
 ///   That is the dial walk budget plus the handshake that follows the
 ///   walk. A dial for a named network can dial twice. Both dials share
@@ -1164,14 +1164,14 @@ mod tests {
             dial >= lptr_daemon::DIAL_WALK_DEADLINE.as_secs() + lptr_secure::HANDSHAKE_TIMEOUT_SECS,
             "the dial bound ({dial} s) must cover one walk and one handshake"
         );
-        let ping = lptr_daemon::PING_DIAL_GATE_WAIT.as_secs() + dial + probes + intervals;
+        let ping = lptr_daemon::DIAL_GATE_WAIT.as_secs() + dial + probes + intervals;
         assert!(
             CLIENT_REPLY_TIMEOUT_SECS > ping,
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
              the complete ping path: the gate wait, the dial bound, \
              the probe timeouts, and the probe intervals ({ping} s)"
         );
-        let grant = lptr_daemon::PING_DIAL_GATE_WAIT.as_secs()
+        let grant = lptr_daemon::DIAL_GATE_WAIT.as_secs()
             + dial
             + lptr_daemon::GRANT_STREAM_ANSWER_SECS;
         assert!(
