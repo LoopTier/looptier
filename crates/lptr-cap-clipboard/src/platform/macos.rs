@@ -1,0 +1,572 @@
+//! The macOS clipboard.
+//!
+//! The Service reads and writes the general pasteboard from its own
+//! process, as the Aqua LaunchAgent of the user. Every call runs on the
+//! actor thread of the Service. The platform holds no pasteboard
+//! object: each call takes the general pasteboard of the moment.
+//!
+//! A watch learns of a change from a poll of `changeCount` every
+//! [`CHANGE_COUNT_POLL`]. The actor gives the platform an event pass at
+//! least that often while a watch listens.
+//!
+//! The pasteboard calls sit behind [`Pasteboard`]. The tests then use a
+//! fake pasteboard and need no logged-in session.
+
+use super::{
+    IMAGE_TYPE_MACOS, ORIGIN_TYPE_MACOS, Payload, Platform, PlatformError, Snapshot,
+    TEXT_TYPE_MACOS, detect_marks, origin_from_mark,
+};
+use crate::clip_msg::ItemType;
+use objc2::runtime::NSObjectProtocol;
+use objc2::sel;
+use objc2_app_kit::{NSPasteboard, NSPasteboardAccessBehavior, NSPasteboardContentsOptions};
+use objc2_foundation::{NSData, NSString};
+use std::time::{Duration, Instant};
+
+/// The pause between two reads of `changeCount` while a watch listens.
+pub const CHANGE_COUNT_POLL: Duration = Duration::from_millis(250);
+
+/// The calls of the general pasteboard that the platform makes.
+///
+/// [`GeneralPasteboard`] makes them on the real pasteboard. The tests
+/// make them on a fake.
+pub trait Pasteboard: Send {
+    /// The change count of the pasteboard.
+    ///
+    /// The count rises at each new content of any program.
+    fn change_count(&self) -> isize;
+
+    /// Return true when the system denies every read of this process.
+    fn denies_access(&self) -> bool;
+
+    /// The types of every item on the pasteboard.
+    ///
+    /// `None` when the pasteboard gave no type list.
+    fn types(&self) -> Option<Vec<String>>;
+
+    /// The data of one type, from the first item that holds it.
+    fn data_for_type(&self, kind: &str) -> Option<Vec<u8>>;
+
+    /// Start a new content: one pasteboard change, with no option.
+    ///
+    /// The call returns the new change count.
+    fn prepare_for_new_contents(&self) -> isize;
+
+    /// Set the data of one type on the new content.
+    ///
+    /// Return false when the pasteboard refused the data.
+    fn set_data(&self, data: &[u8], kind: &str) -> bool;
+}
+
+/// The general pasteboard of the login session of this process.
+#[derive(Debug, Default)]
+pub struct GeneralPasteboard;
+
+impl GeneralPasteboard {
+    /// The general pasteboard, taken fresh for one call.
+    fn board() -> objc2::rc::Retained<NSPasteboard> {
+        NSPasteboard::generalPasteboard()
+    }
+}
+
+impl Pasteboard for GeneralPasteboard {
+    fn change_count(&self) -> isize {
+        Self::board().changeCount()
+    }
+
+    fn denies_access(&self) -> bool {
+        let board = Self::board();
+        // `accessBehavior` exists from macOS 15.4. An older system has
+        // no such selector and denies no read.
+        board.respondsToSelector(sel!(accessBehavior))
+            && board.accessBehavior() == NSPasteboardAccessBehavior::AlwaysDeny
+    }
+
+    fn types(&self) -> Option<Vec<String>> {
+        let board = Self::board();
+        let mut types: Vec<String> = board.types()?.iter().map(|kind| kind.to_string()).collect();
+        // The marks of a password manager can sit on any item.
+        if let Some(items) = board.pasteboardItems() {
+            for item in items.iter() {
+                for kind in item.types().iter() {
+                    let kind = kind.to_string();
+                    if !types.contains(&kind) {
+                        types.push(kind);
+                    }
+                }
+            }
+        }
+        Some(types)
+    }
+
+    fn data_for_type(&self, kind: &str) -> Option<Vec<u8>> {
+        Self::board()
+            .dataForType(&NSString::from_str(kind))
+            .map(|data| data.to_vec())
+    }
+
+    fn prepare_for_new_contents(&self) -> isize {
+        // No option: the item behaves as a local copy.
+        Self::board().prepareForNewContentsWithOptions(NSPasteboardContentsOptions::empty())
+    }
+
+    fn set_data(&self, data: &[u8], kind: &str) -> bool {
+        Self::board().setData_forType(Some(&NSData::with_bytes(data)), &NSString::from_str(kind))
+    }
+}
+
+/// The clipboard of a macOS host.
+///
+/// The selection generation rises by the change count of the pasteboard
+/// since the last observed count. A poll, a read, and a write each
+/// observe the count.
+pub struct MacPlatform {
+    /// The pasteboard calls.
+    board: Box<dyn Pasteboard>,
+    /// The change count of the last observation, when one happened.
+    count: Option<isize>,
+    /// The time of the last poll.
+    polled: Option<Instant>,
+    /// The selection generation. It rises at each observed change.
+    generation: u64,
+}
+
+impl std::fmt::Debug for MacPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacPlatform")
+            .field("count", &self.count)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MacPlatform {
+    /// The general pasteboard of this host.
+    pub fn new() -> Self {
+        Self::with(Box::new(GeneralPasteboard))
+    }
+
+    /// A platform over the given pasteboard calls.
+    pub fn with(board: Box<dyn Pasteboard>) -> Self {
+        Self {
+            board,
+            count: None,
+            polled: None,
+            generation: 0,
+        }
+    }
+
+    /// Note the change count now, and count the changes since the last
+    /// note.
+    ///
+    /// The first note counts no change. A count that went down is one
+    /// change: the pasteboard server started again.
+    fn note(&mut self, count: isize) {
+        let changes = match self.count {
+            Some(last) if count >= last => u64::try_from(count - last).unwrap_or(1),
+            Some(_) => 1,
+            None => 0,
+        };
+        self.count = Some(count);
+        self.generation = self.generation.saturating_add(changes);
+    }
+
+    /// Read the change count now and note it.
+    fn poll(&mut self) {
+        self.polled = Some(Instant::now());
+        let count = self.board.change_count();
+        self.note(count);
+    }
+
+    /// The data of one type, when the type list holds it.
+    ///
+    /// A listed type with no data is a refusal of the moment. The
+    /// content changed between the two calls, or the system gave none.
+    fn data_of(&self, types: &[String], kind: &str) -> Result<Option<Vec<u8>>, PlatformError> {
+        if !types.iter().any(|listed| listed == kind) {
+            return Ok(None);
+        }
+        self.board
+            .data_for_type(kind)
+            .map(Some)
+            .ok_or(PlatformError::Busy)
+    }
+}
+
+impl Default for MacPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Platform for MacPlatform {
+    fn read(&mut self) -> Result<Snapshot, PlatformError> {
+        if self.board.denies_access() {
+            return Err(PlatformError::Denied);
+        }
+        self.poll();
+        let types = self.board.types().ok_or(PlatformError::Busy)?;
+        let marks = detect_marks(types.iter().map(String::as_str), || None);
+        let text = self.data_of(&types, TEXT_TYPE_MACOS)?;
+        let image = self.data_of(&types, IMAGE_TYPE_MACOS)?;
+        let origin = self
+            .data_of(&types, ORIGIN_TYPE_MACOS)?
+            .and_then(|mark| origin_from_mark(&mark));
+        Ok(Snapshot {
+            generation: self.generation,
+            text,
+            image,
+            origin,
+            concealed: marks.concealed,
+            transient: marks.transient,
+        })
+    }
+
+    fn write(&mut self, item: &Payload, origin: &str) -> Result<u64, PlatformError> {
+        let kind = match item.kind {
+            ItemType::Text => TEXT_TYPE_MACOS,
+            ItemType::Image => IMAGE_TYPE_MACOS,
+        };
+        // One pasteboard change: the new content, then the item and the
+        // origin mark on it.
+        let count = self.board.prepare_for_new_contents();
+        if self.count.is_none() {
+            // The first observation is a write: it is one change.
+            self.count = Some(count.saturating_sub(1));
+        }
+        self.polled = Some(Instant::now());
+        self.note(count);
+        if !self.board.set_data(&item.data, kind) {
+            return Err(PlatformError::Failed(
+                "the pasteboard refused the item".to_string(),
+            ));
+        }
+        if !self.board.set_data(origin.as_bytes(), ORIGIN_TYPE_MACOS) {
+            return Err(PlatformError::Failed(
+                "the pasteboard refused the origin mark".to_string(),
+            ));
+        }
+        Ok(self.generation)
+    }
+
+    fn pump(&mut self) {
+        let due = self
+            .polled
+            .is_none_or(|at| at.elapsed() >= CHANGE_COUNT_POLL);
+        if due {
+            self.poll();
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{CONCEALED_TYPE_MACOS, PUMP_TICK, TRANSIENT_TYPE_MACOS, retry_busy};
+    use std::sync::{Arc, Mutex};
+
+    /// The state of the fake pasteboard, shared with the test.
+    #[derive(Debug, Default)]
+    struct State {
+        /// The change count.
+        count: isize,
+        /// The reads of the change count.
+        count_reads: u64,
+        /// The data of each type of the current content.
+        data: Vec<(String, Vec<u8>)>,
+        /// True when the system denies every read.
+        denied: bool,
+        /// True when the pasteboard gives no type list.
+        no_types: bool,
+        /// The calls of `prepare_for_new_contents`.
+        prepares: u64,
+    }
+
+    /// A pasteboard in memory.
+    #[derive(Debug, Default)]
+    struct FakePasteboard(Arc<Mutex<State>>);
+
+    impl FakePasteboard {
+        fn new() -> (Self, Arc<Mutex<State>>) {
+            let state = Arc::new(Mutex::new(State::default()));
+            (Self(Arc::clone(&state)), state)
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.0.lock().expect("the fake state")
+        }
+    }
+
+    /// Replace the content, as another program does: one change.
+    fn put(state: &Mutex<State>, data: &[(&str, &[u8])]) {
+        let mut state = state.lock().expect("the fake state");
+        state.count += 1;
+        state.data = data
+            .iter()
+            .map(|(kind, bytes)| (kind.to_string(), bytes.to_vec()))
+            .collect();
+    }
+
+    impl Pasteboard for FakePasteboard {
+        fn change_count(&self) -> isize {
+            let mut state = self.state();
+            state.count_reads += 1;
+            state.count
+        }
+
+        fn denies_access(&self) -> bool {
+            self.state().denied
+        }
+
+        fn types(&self) -> Option<Vec<String>> {
+            let state = self.state();
+            if state.no_types {
+                return None;
+            }
+            Some(state.data.iter().map(|(kind, _)| kind.clone()).collect())
+        }
+
+        fn data_for_type(&self, kind: &str) -> Option<Vec<u8>> {
+            self.state()
+                .data
+                .iter()
+                .find(|(listed, _)| listed == kind)
+                .map(|(_, bytes)| bytes.clone())
+        }
+
+        fn prepare_for_new_contents(&self) -> isize {
+            let mut state = self.state();
+            state.prepares += 1;
+            state.count += 1;
+            state.data.clear();
+            state.count
+        }
+
+        fn set_data(&self, data: &[u8], kind: &str) -> bool {
+            self.state().data.push((kind.to_string(), data.to_vec()));
+            true
+        }
+    }
+
+    fn count_reads(state: &Mutex<State>) -> u64 {
+        state.lock().expect("the fake state").count_reads
+    }
+
+    /// The platform reads `changeCount` every 250 ms, not more often. A
+    /// change of another program raises one generation within 250 ms of
+    /// the change. The Service tells a watch within the same time plus
+    /// three event ticks.
+    ///
+    /// Falsification: make `pump` poll on every pass, and the interval
+    /// assertion goes RED. Make `pump` never poll, and the change is
+    /// never seen.
+    #[test]
+    fn change_count_poll() {
+        assert_eq!(CHANGE_COUNT_POLL, Duration::from_millis(250));
+        let (fake, state) = FakePasteboard::new();
+        put(&state, &[(TEXT_TYPE_MACOS, b"one")]);
+        let mut platform = MacPlatform::with(Box::new(fake));
+        let start = Instant::now();
+        platform.pump();
+        assert_eq!(count_reads(&state), 1, "the first pass polls");
+        assert_eq!(platform.generation(), 0, "the first poll counts no change");
+        // The passes inside the interval read no count.
+        while start.elapsed() < CHANGE_COUNT_POLL / 2 {
+            platform.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(count_reads(&state), 1, "no read inside the interval");
+        // The next poll comes at the interval. A change right after it
+        // is the worst case: the poll after that sees it.
+        while count_reads(&state) < 2 {
+            platform.pump();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let interval = start.elapsed();
+        assert!(
+            interval >= CHANGE_COUNT_POLL
+                && interval < CHANGE_COUNT_POLL + Duration::from_millis(50),
+            "the second poll after {interval:?}"
+        );
+        put(&state, &[(TEXT_TYPE_MACOS, b"two")]);
+        let changed = Instant::now();
+        while platform.generation() == 0 {
+            assert!(
+                changed.elapsed() < Duration::from_secs(2),
+                "the change is never seen"
+            );
+            platform.pump();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let seen = changed.elapsed();
+        assert!(
+            seen <= CHANGE_COUNT_POLL + Duration::from_millis(20),
+            "the change seen after {seen:?}"
+        );
+        assert_eq!(platform.generation(), 1, "one change, one generation");
+        assert_eq!(count_reads(&state), 3, "one poll per interval");
+
+        // The Service: the actor polls through its event passes. A watch
+        // learns of the change within the interval plus three ticks.
+        let (fake, state) = FakePasteboard::new();
+        put(&state, &[(TEXT_TYPE_MACOS, b"one")]);
+        let service = crate::ClipboardService::new(
+            Box::new(MacPlatform::with(Box::new(fake))),
+            Arc::new(|_| None),
+        )
+        .expect("a service");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let mut changes = service.changes.subscribe();
+        let read = runtime.block_on(service.read()).expect("a read");
+        assert_eq!(read.snapshot.text.as_deref(), Some(&b"one"[..]));
+        changes.borrow_and_update();
+        put(&state, &[(TEXT_TYPE_MACOS, b"two")]);
+        let changed = Instant::now();
+        let told = runtime.block_on(async {
+            tokio::time::timeout(CHANGE_COUNT_POLL + PUMP_TICK * 3, changes.changed()).await
+        });
+        assert!(
+            matches!(told, Ok(Ok(()))),
+            "the watch told after {:?}",
+            changed.elapsed()
+        );
+        assert_eq!(*changes.borrow(), 1);
+    }
+
+    /// A write is one pasteboard change: one `prepareForNewContents`
+    /// with the item and the origin mark set on it. The change count
+    /// rises by one, and so does the generation. A read of the written
+    /// content gives the origin and no other mark.
+    ///
+    /// Falsification: call `prepare_for_new_contents` once per type in
+    /// `write`, and the prepare assertion goes RED.
+    #[test]
+    fn a_write_is_one_pasteboard_change() {
+        let (fake, state) = FakePasteboard::new();
+        put(
+            &state,
+            &[(TEXT_TYPE_MACOS, b"old"), (CONCEALED_TYPE_MACOS, b"")],
+        );
+        let mut platform = MacPlatform::with(Box::new(fake));
+        let before = platform.read().expect("a read");
+        assert!(before.concealed);
+        let count = state.lock().expect("the fake state").count;
+        let item = Payload {
+            kind: ItemType::Text,
+            data: b"hello".to_vec(),
+        };
+        let generation = platform.write(&item, "abcdefghijkl").expect("a write");
+        {
+            let state = state.lock().expect("the fake state");
+            assert_eq!(state.prepares, 1, "one new content");
+            assert_eq!(state.count, count + 1, "one pasteboard change");
+            assert_eq!(
+                state.data,
+                vec![
+                    (TEXT_TYPE_MACOS.to_string(), b"hello".to_vec()),
+                    (ORIGIN_TYPE_MACOS.to_string(), b"abcdefghijkl".to_vec()),
+                ]
+            );
+        }
+        assert_eq!(generation, before.generation + 1);
+        assert_eq!(platform.generation(), generation);
+        let after = platform.read().expect("a read");
+        assert_eq!(after.text.as_deref(), Some(&b"hello"[..]));
+        assert_eq!(after.origin.as_deref(), Some("abcdefghijkl"));
+        assert!(!after.concealed && !after.transient && after.image.is_none());
+        assert_eq!(
+            after.generation, generation,
+            "the read saw no further change"
+        );
+
+        let image = Payload {
+            kind: ItemType::Image,
+            data: b"\x89PNG\r\n\x1a\nxyz".to_vec(),
+        };
+        let generation = platform.write(&image, "abcdefghijkl").expect("a write");
+        assert_eq!(generation, after.generation + 1);
+        let state = state.lock().expect("the fake state");
+        assert_eq!(state.prepares, 2);
+        assert_eq!(state.data[0].0, IMAGE_TYPE_MACOS);
+    }
+
+    /// A pasteboard that the system denies gives `pasteboard_denied`. A
+    /// pasteboard that gives no type list is busy: three tries, then
+    /// `clipboard_busy`.
+    ///
+    /// Falsification: map `denies_access` to `Busy` in `read`, and the
+    /// first assertion goes RED.
+    #[test]
+    fn a_refused_pasteboard_names_its_error() {
+        let (fake, state) = FakePasteboard::new();
+        put(&state, &[(TEXT_TYPE_MACOS, b"secret")]);
+        state.lock().expect("the fake state").denied = true;
+        let mut platform = MacPlatform::with(Box::new(fake));
+        let denied = platform.read();
+        assert_eq!(denied, Err(PlatformError::Denied));
+        assert_eq!(denied.unwrap_err().code(), "pasteboard_denied");
+
+        {
+            let mut state = state.lock().expect("the fake state");
+            state.denied = false;
+            state.no_types = true;
+        }
+        let tries = std::cell::Cell::new(0);
+        let busy = retry_busy(|| {
+            tries.set(tries.get() + 1);
+            platform.read()
+        });
+        assert_eq!(busy, Err(PlatformError::Busy));
+        assert_eq!(tries.get(), 3, "three tries");
+        assert_eq!(PlatformError::Busy.code(), "clipboard_busy");
+        assert_eq!(
+            count_reads(&state),
+            3,
+            "each try observed the count before the refusal"
+        );
+    }
+
+    /// The marks and the origin come from the type list. A text with an
+    /// image gives both. An item of another program has no origin.
+    #[test]
+    fn marks_and_origin_come_from_the_types() {
+        let (fake, state) = FakePasteboard::new();
+        put(
+            &state,
+            &[
+                (TEXT_TYPE_MACOS, b"pw"),
+                (IMAGE_TYPE_MACOS, b"\x89PNG"),
+                (CONCEALED_TYPE_MACOS, b""),
+                (TRANSIENT_TYPE_MACOS, b""),
+                (ORIGIN_TYPE_MACOS, b"abcdefghijkl"),
+            ],
+        );
+        let mut platform = MacPlatform::with(Box::new(fake));
+        let read = platform.read().expect("a read");
+        assert!(read.concealed && read.transient);
+        assert_eq!(read.text.as_deref(), Some(&b"pw"[..]));
+        assert_eq!(read.image.as_deref(), Some(&b"\x89PNG"[..]));
+        assert_eq!(read.origin.as_deref(), Some("abcdefghijkl"));
+
+        put(
+            &state,
+            &[(TEXT_TYPE_MACOS, b"plain"), ("public.rtf", b"{}")],
+        );
+        let read = platform.read().expect("a read");
+        assert!(!read.concealed && !read.transient);
+        assert_eq!(read.origin, None);
+        assert_eq!(read.image, None);
+        assert_eq!(read.generation, 1, "the put was one change");
+
+        put(&state, &[]);
+        let read = platform.read().expect("a read");
+        assert!(read.is_empty());
+    }
+}
