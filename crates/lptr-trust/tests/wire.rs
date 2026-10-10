@@ -734,6 +734,68 @@ async fn a_listed_request_has_its_decision_entry() {
     assert!(found, "the listed request {listed} has its decision entry");
 }
 
+/// A request whose decision entry fails leaves the manager at once.
+///
+/// The responder creates the inbound request. The registration of its
+/// decision entry fails. The flow then cancels the request under the
+/// same lock of the link manager, and it ends with the error. The
+/// manager lists no inbound request after the flow. No `grant allow`
+/// thus meets a listed request that has no entry.
+///
+/// Falsification: in `respond`, keep the request when
+/// `on_request_created` fails. The list then holds the request, and the
+/// count assertion goes RED.
+#[tokio::test]
+async fn a_failed_decision_entry_cancels_the_request() {
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let (local_io, peer_io) = duplex(DUPLEX_SIZE);
+    let target = local.id.clone();
+    let script = tokio::spawn(async move {
+        let mut script = Script::dial(peer_io, &target, LinkKind::Control).await?;
+        script.expect(is_info).await?;
+        Some(script)
+    });
+    let manager = Arc::clone(&stores.manager);
+    let outcome = outcome_with(&peer, Some(MATERIAL));
+    let mut io = local_io;
+    let flow = wire::run_responder_with_verify_hook(
+        &mut io,
+        outcome,
+        "Local",
+        &manager,
+        std::future::pending::<ResponderDecision>(),
+        |_id, _cards, _true_index| async move { None },
+        |_id: &str| {
+            Err(lptr_trust::TrustError::Io {
+                context: "register the decision entry".to_string(),
+                source: std::io::Error::other("poisoned"),
+            })
+        },
+        |_id, _triple| {},
+        || async {},
+        || async { Ok(()) },
+    )
+    .await;
+    script.abort();
+    let _ = script.await;
+    let error = flow
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        error.contains("register the decision entry"),
+        "the flow ends with the error of the registration: {error:?}"
+    );
+    let listed = manager
+        .lock()
+        .expect("the manager lock must hold")
+        .inbound_requests()
+        .len();
+    assert_eq!(listed, 0, "the cancelled request leaves the list");
+}
+
 /// Start a control initiator whose target goes silent.
 ///
 /// With `target_allows` the target starts the verification and then

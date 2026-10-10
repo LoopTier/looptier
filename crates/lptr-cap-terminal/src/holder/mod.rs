@@ -236,9 +236,11 @@ enum Place {
 /// The start reserves its IDs and its name under the table lock. It
 /// starts the child with no lock, and registers the entry under the
 /// lock again. The guard keeps the IDs and the name from every other
-/// start in between. A drop of the guard before the registration gives
-/// the place back. That drop takes the table lock, so a start never
-/// drops the guard while it holds the lock.
+/// start in between. An asynchronous child also holds the place of its
+/// session name in the table of the handle counters. A drop of the
+/// guard before the registration gives every place back. That drop
+/// takes the table lock, so a start never drops the guard while it
+/// holds the lock.
 struct Reserved<'a> {
     /// The holder whose table holds the reservation.
     holder: &'a Holder,
@@ -246,6 +248,8 @@ struct Reserved<'a> {
     ids: Vec<String>,
     /// The reserved name.
     name: Option<String>,
+    /// The session name whose handle place the start holds.
+    handle: Option<String>,
     /// Whether the entry registered. The drop then gives nothing back.
     registered: bool,
 }
@@ -257,13 +261,22 @@ impl<'a> Reserved<'a> {
             holder,
             ids,
             name,
+            handle: None,
             registered: false,
+        }
+    }
+
+    /// Give every reserved place back.
+    fn give_back(&self, table: &mut SessionTable) {
+        table.release(&self.ids, self.name.as_deref());
+        if let Some(name) = &self.handle {
+            table.release_handle_room(name);
         }
     }
 
     /// End the reservation under the lock that registered the entry.
     fn registered(mut self, table: &mut SessionTable) {
-        table.release(&self.ids, self.name.as_deref());
+        self.give_back(table);
         self.registered = true;
     }
 }
@@ -271,7 +284,7 @@ impl<'a> Reserved<'a> {
 impl Drop for Reserved<'_> {
     fn drop(&mut self) {
         if !self.registered {
-            self.holder.table().release(&self.ids, self.name.as_deref());
+            self.give_back(&mut self.holder.table());
         }
     }
 }
@@ -666,15 +679,23 @@ impl Holder {
     ///
     /// The admission takes three steps. The first step runs under one
     /// lock of the table. It checks the bound of the end records again
-    /// and finds the session again. It checks the bound of the handle
-    /// names and reserves the IDs of the child. The second step starts
-    /// the child with no lock. The spawn of the standard library reads
-    /// the exec result through a close-on-exec pipe. A shell or a
-    /// directory on a hung file system thus holds that one start alone.
-    /// The third step runs under the lock again. It finds the session
-    /// again and takes the handle number. It registers the child and
-    /// ends the reservation. The start of a pane shell takes the same
-    /// three steps.
+    /// and finds the session again. It reserves the place of the session
+    /// name among the handle counters, the ID of the child, and the ID
+    /// of the session. The second step starts the child with no lock.
+    /// The spawn of the standard library reads the exec result through
+    /// a close-on-exec pipe. A shell or a directory on a hung file
+    /// system thus holds that one start alone. The third step runs under
+    /// the lock again. It finds the session again and takes the handle
+    /// number. It registers the child and ends the reservation. The
+    /// start of a pane shell takes the same three steps.
+    ///
+    /// The reservations of the first step hold the bounds for the second
+    /// step. Two starts of new names at the bound of the handle counters
+    /// thus never both start a process: the second one gets
+    /// `resource_exhausted` at the first step. A session that ends during
+    /// the second step keeps its ID out of the draws of a new session,
+    /// so the third step never finds a new session under the selected
+    /// ID.
     ///
     /// An end record can come between the first step and the third. The
     /// bound of the end records holds at the first step, as it holds for
@@ -695,7 +716,7 @@ impl Holder {
         } = prepared;
         // The first step: the checks, then the reservation, under one
         // lock. A failed check leaves nothing to give back.
-        let (ids, session, shell, name, ephemeral) = {
+        let (reserved, session, shell, name, ephemeral) = {
             let mut table = self.table();
             // An end can fill the bound after the first check. At the
             // bound no child starts, and no end record goes.
@@ -710,22 +731,41 @@ impl Holder {
                         .ok_or(ERR_SESSION_NOT_FOUND)?;
                     // A new name needs a place in the table of the handle
                     // counters. At its bound no child starts, and every
-                    // counter stays.
-                    if run_async && !table.handle_room(&name) {
-                        return Err(ERR_RESOURCE_EXHAUSTED);
-                    }
-                    let ids = table.reserve_ids(1)?;
-                    (ids, session, shell, Some(name), false)
+                    // counter stays. The place stays reserved until the
+                    // child registers.
+                    let handle = if run_async {
+                        if !table.reserve_handle_room(&name) {
+                            return Err(ERR_RESOURCE_EXHAUSTED);
+                        }
+                        Some(name.clone())
+                    } else {
+                        None
+                    };
+                    let mut ids = match table.reserve_ids(1) {
+                        Ok(ids) => ids,
+                        Err(code) => {
+                            if let Some(name) = &handle {
+                                table.release_handle_room(name);
+                            }
+                            return Err(code);
+                        }
+                    };
+                    // The child ID, then the ID of the selected session.
+                    table.hold_id(&session);
+                    ids.push(session.clone());
+                    let mut reserved = Reserved::hold(self, ids, None);
+                    reserved.handle = handle;
+                    (reserved, session, shell, Some(name), false)
                 }
                 Place::Ephemeral => {
                     // The child ID, then the session ID.
                     let ids = table.reserve_ids(2)?;
                     let session = ids[1].clone();
-                    (ids, session, self.user.shell.clone(), None, true)
+                    let reserved = Reserved::hold(self, ids, None);
+                    (reserved, session, self.user.shell.clone(), None, true)
                 }
             }
         };
-        let reserved = Reserved::hold(self, ids, None);
         let id = reserved.ids[0].clone();
         // A test holds the start here, with no lock of the table.
         #[cfg(test)]
@@ -1953,6 +1993,127 @@ mod tests {
             "the child exits with 0: {answers:?}"
         );
         *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Two starts of new names at the bound of the handle counters never
+    /// both start a process.
+    ///
+    /// The table holds all but one of its handle counters. A start of a
+    /// new name reserves the last place and waits before its child
+    /// starts. A start of another new name then gets `resource_exhausted`
+    /// at once and forks no process. The held start passes after its
+    /// release with the first handle of its name, and the table is full.
+    ///
+    /// Falsification: in `admit`, check `handle_room` without a
+    /// reservation, as before. The second start then passes the check
+    /// and queues its child, and the assertion on its answer goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_start_keeps_the_last_handle_place() {
+        const HELD: &str = "true";
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        start(&holder, "first");
+        start(&holder, "second");
+        for index in 1..table::HANDLE_NAME_LIMIT {
+            let number = holder.table().next_handle(&format!("gone-{index}"));
+            assert_eq!(number, Some(1), "the ended name {index} takes a counter");
+        }
+        let (waiting, open) = arm_start_pause(HELD);
+        let held = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec(&holder, "first", true, HELD).await }
+        });
+        wait_for_a_held_start(&waiting).await;
+        let marker = dir.path().join("second-ran");
+        let refused = format!("touch {}", marker.display());
+        assert_eq!(
+            exec(&holder, "second", true, &refused).await,
+            vec![error(ERR_RESOURCE_EXHAUSTED)],
+            "the second new name is refused while the held start keeps the last place"
+        );
+        assert_eq!(
+            job::tests::start_count(&refused),
+            0,
+            "the refused start forks no process"
+        );
+        open.send_replace(true);
+        let answers = held.await.expect("the exec must run");
+        match answers.first() {
+            Some(SessionMsg::ExecQueued { handle, .. }) => {
+                assert_eq!(handle, "first:1", "the held start takes the last place");
+            }
+            other => panic!("the held child must queue: {other:?}"),
+        }
+        assert_eq!(
+            holder.table().handle_name_count(),
+            table::HANDLE_NAME_LIMIT,
+            "the table is full"
+        );
+        assert!(!marker.exists(), "the refused command never runs");
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        holder.close_all().await;
+    }
+
+    /// A session that ends during a child start keeps its ID.
+    ///
+    /// A child start selects its session and waits before its child
+    /// starts. The session ends in that time. A new session then draws
+    /// its ID, and the table offers it the ID of the ended session first.
+    /// The new session gets another ID, because the held start keeps the
+    /// selected one. The held start passes after its release and gets
+    /// `session_not_found`. No child enters the new session.
+    ///
+    /// Falsification: in `admit`, drop the `hold_id` of the selected
+    /// session. The new session then takes the ID, and the assertion on
+    /// its ID goes RED. The child would enter the wrong session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_start_keeps_the_id_of_its_ended_session() {
+        const HELD: &str = "echo held";
+        let holder = Holder::for_tests();
+        let gone = start(&holder, "gone");
+        let (waiting, open) = arm_start_pause(HELD);
+        let held = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec(&holder, "gone", false, HELD).await }
+        });
+        wait_for_a_held_start(&waiting).await;
+        holder
+            .stop_session("gone")
+            .await
+            .expect("the session must stop");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while holder.table().find_mut("gone").is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the ended session must leave the table"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        holder.table().set_id_hint(&gone);
+        let again = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("again")))
+        })
+        .await
+        .expect("the session start must run")
+        .expect("the new session must start");
+        assert_ne!(
+            again.session, gone,
+            "a new session never takes the ID of an ended session while a start holds it"
+        );
+        open.send_replace(true);
+        let answers = held.await.expect("the exec must run");
+        assert_eq!(
+            answers,
+            vec![error(ERR_SESSION_NOT_FOUND)],
+            "the held start finds its session gone"
+        );
+        assert!(
+            children_of(&holder, "again").await.is_empty(),
+            "no child enters the new session"
+        );
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        holder.close_all().await;
     }
 
     /// The number of attached clients of one session in the list.

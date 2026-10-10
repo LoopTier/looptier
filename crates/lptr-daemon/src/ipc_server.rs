@@ -5471,7 +5471,9 @@ mod tests {
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
 
         // Register the entry.
-        registry.register("aabb1122", decision_tx, cards_rx, pick_tx, result_rx);
+        registry
+            .register("aabb1122", decision_tx, cards_rx, pick_tx, result_rx)
+            .expect("the entry must register");
 
         // Simulate the IPC handler: resolve Allow.
         let handles = registry
@@ -5565,7 +5567,9 @@ mod tests {
         let (_ctx2, crx2) = tokio::sync::mpsc::channel::<crate::AllowView>(1);
         let (ptx2, _prx2) = tokio::sync::oneshot::channel::<usize>();
         let (_rtx2, rrx2) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
-        registry.register("ccdd3344", dtx2, crx2, ptx2, rrx2);
+        registry
+            .register("ccdd3344", dtx2, crx2, ptx2, rrx2)
+            .expect("the entry must register");
         let first = registry.resolve_allow("ccdd3344");
         assert!(first.is_ok(), "first resolve must succeed");
         let second = registry.resolve_allow("ccdd3344");
@@ -5588,7 +5592,9 @@ mod tests {
         let (pick_tx, _) = tokio::sync::oneshot::channel::<usize>();
         let (_, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
 
-        registry.register("deny0001", decision_tx, cards_rx, pick_tx, result_rx);
+        registry
+            .register("deny0001", decision_tx, cards_rx, pick_tx, result_rx)
+            .expect("the entry must register");
         registry.resolve_deny("deny0001");
 
         let decision = tokio::time::timeout(tokio::time::Duration::from_secs(2), decision_rx)
@@ -5675,7 +5681,9 @@ mod tests {
         let (pick_tx, pick_rx) = tokio::sync::oneshot::channel::<usize>();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
 
-        registry.register("cancel01", decision_tx, cards_rx, pick_tx, result_rx);
+        registry
+            .register("cancel01", decision_tx, cards_rx, pick_tx, result_rx)
+            .expect("the entry must register");
 
         let handles = registry
             .resolve_allow("cancel01")

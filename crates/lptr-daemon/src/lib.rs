@@ -390,6 +390,10 @@ impl InboundDecisionRegistry {
     /// under the lock of the link manager that created the request. The
     /// lock of the registry therefore nests inside the lock of the link
     /// manager. No call of the registry takes the link manager.
+    ///
+    /// A poisoned registry gives [`RegistryError::Poisoned`]. The wire
+    /// task then cancels the request, because no `grant allow` could
+    /// reach it.
     pub fn register(
         &self,
         request_id: &str,
@@ -397,18 +401,18 @@ impl InboundDecisionRegistry {
         view_rx: tokio::sync::mpsc::Receiver<AllowView>,
         pick_tx: tokio::sync::oneshot::Sender<usize>,
         result_rx: tokio::sync::oneshot::Receiver<ResponderOutcome>,
-    ) {
-        if let Ok(mut map) = self.entries.lock() {
-            map.insert(
-                request_id.to_string(),
-                RendezvousEntry {
-                    decision_tx: Some(decision_tx),
-                    view_rx: Some(view_rx),
-                    pick_tx: Some(pick_tx),
-                    result_rx: Some(result_rx),
-                },
-            );
-        }
+    ) -> Result<(), RegistryError> {
+        let mut map = self.entries.lock().map_err(|_| RegistryError::Poisoned)?;
+        map.insert(
+            request_id.to_string(),
+            RendezvousEntry {
+                decision_tx: Some(decision_tx),
+                view_rx: Some(view_rx),
+                pick_tx: Some(pick_tx),
+                result_rx: Some(result_rx),
+            },
+        );
+        Ok(())
     }
 
     /// Send `Allow` to the wire responder and return the card/pick/result
@@ -2534,7 +2538,12 @@ impl Daemon {
             if let Ok(mut holder) = holder_for_callback.lock() {
                 *holder = Some(request_id.to_string());
             }
-            registry_for_callback.register(request_id, decision_tx, view_rx, pick_tx, result_rx);
+            registry_for_callback
+                .register(request_id, decision_tx, view_rx, pick_tx, result_rx)
+                .map_err(|error| lptr_trust::TrustError::Io {
+                    context: "register the decision entry".to_string(),
+                    source: std::io::Error::other(error.to_string()),
+                })
         };
 
         let decision_fut = async move {

@@ -989,7 +989,8 @@ impl ResponderResult {
 /// 5. Calls `on_request_created` with the request ID so the caller can
 ///    register the rendezvous channels in the decision registry. The
 ///    call runs under the lock of the link manager that created the
-///    request.
+///    request. A failed registration cancels the request under that
+///    lock, and the flow ends with the error.
 /// 6. Awaits the `decision` future for the allow/deny signal, bounded by
 ///    the remaining pending window. No decision within the window sends
 ///    `LinkDeny` and cleans the slot.
@@ -1009,7 +1010,9 @@ impl ResponderResult {
 /// `create_inbound`. The daemon uses it to register the decision and card/pick
 /// channels in the per-request rendezvous registry. A list of the
 /// requests of the manager therefore never shows a request before its
-/// entry exists. The callback must not lock the link manager.
+/// entry exists. The callback must not lock the link manager. This form
+/// takes a callback that cannot fail. A caller whose registration can
+/// fail uses [`run_responder_with_verify_hook`].
 ///
 /// This form runs no action at the verified pick, and it shows no
 /// symbols. A flow of the grant kind shows the three symbols at this
@@ -1036,7 +1039,10 @@ where
         manager,
         decision,
         decide,
-        on_request_created,
+        |request_id: &str| {
+            on_request_created(request_id);
+            Ok(())
+        },
         |_id, _triple| {},
         || async {},
         || async { Ok(()) },
@@ -1073,6 +1079,12 @@ where
 /// Both hooks are async. The caller can therefore write a file or take
 /// a lock with no block of a tokio worker.
 ///
+/// `on_request_created` answers whether the caller registered the
+/// decision entry of the request. A failed registration leaves a
+/// request that no `grant allow` can reach. The flow then cancels the
+/// request under the same lock of the link manager, so no list shows
+/// it, and the flow ends with the error of the callback.
+///
 /// Every end of the flow writes one log line that names the end. A
 /// caller that drops the flow before its end gets the line with the
 /// failed end. Every early return ends the request at once and frees
@@ -1085,7 +1097,7 @@ pub async fn run_responder_with_verify_hook<S, Dec, Fut, Hook, HookFut, Answer, 
     manager: &Arc<Mutex<LinkManager>>,
     decision: Dec,
     decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
-    on_request_created: impl FnOnce(&str),
+    on_request_created: impl FnOnce(&str) -> Result<(), TrustError>,
     on_symbols: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
     on_verified: Hook,
     on_answer: Answer,
@@ -1110,7 +1122,7 @@ where
         decide,
         |request_id: &str| {
             log.request_id = Some(request_id.to_string());
-            on_request_created(request_id);
+            on_request_created(request_id)
         },
         on_symbols,
         on_verified,
@@ -1141,7 +1153,7 @@ async fn respond<S, Dec, Fut, Hook, HookFut, Answer, AnswerFut>(
     manager: &Arc<Mutex<LinkManager>>,
     decision: Dec,
     decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
-    on_request_created: impl FnOnce(&str),
+    on_request_created: impl FnOnce(&str) -> Result<(), TrustError>,
     on_symbols: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
     on_verified: Hook,
     on_answer: Answer,
@@ -1204,14 +1216,24 @@ where
     // The caller registers its decision entry under the same lock. A
     // list of the requests of the manager therefore never shows a
     // request before its entry exists. An allow that follows the list
-    // at once finds the entry.
+    // at once finds the entry. A request whose entry failed leaves the
+    // manager under the same lock, so no list shows it.
     let created = {
         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
             context: "lock link manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
         mgr.create_inbound(&peer_id, outcome.clone(), &peer_name, kind)
-            .inspect(|request_id| on_request_created(request_id.as_str()))
+            .and_then(|request_id| match on_request_created(request_id.as_str()) {
+                Ok(()) => Ok(request_id),
+                Err(error) => {
+                    // The request stands in the manager alone. The
+                    // cancel archives it; its failure means that the
+                    // request left already.
+                    let _ = mgr.cancel(&request_id);
+                    Err(error)
+                }
+            })
     };
     let request_id = match created {
         Ok(id) => id,
