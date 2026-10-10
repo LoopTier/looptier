@@ -18,11 +18,13 @@ use super::{
     TEXT_TYPE_MACOS, detect_marks, origin_from_mark,
 };
 use crate::clip_msg::ItemType;
+use objc2::exception::catch;
 use objc2::rc::autoreleasepool;
 use objc2::runtime::NSObjectProtocol;
 use objc2::sel;
 use objc2_app_kit::{NSPasteboard, NSPasteboardAccessBehavior, NSPasteboardContentsOptions};
 use objc2_foundation::{NSData, NSString};
+use std::panic::UnwindSafe;
 use std::time::{Duration, Instant};
 
 /// The pause between two reads of `changeCount` while a watch listens.
@@ -66,34 +68,54 @@ pub trait Pasteboard: Send {
 pub struct GeneralPasteboard;
 
 impl GeneralPasteboard {
-    /// Run one call sequence on the general pasteboard of the moment.
+    /// Run one Cocoa sequence in its own autorelease pool, and catch
+    /// its Objective-C exception.
     ///
-    /// The sequence runs in its own autorelease pool. The actor thread
-    /// of the Service is a secondary thread and has no pool of its own.
-    /// The pool ends with the sequence, so the sequence returns owned
-    /// Rust values or scalars only. No autoreleased object crosses the
-    /// pool.
-    fn call<T>(sequence: impl FnOnce(&NSPasteboard) -> T) -> T {
-        autoreleasepool(|_| sequence(&NSPasteboard::generalPasteboard()))
+    /// The actor thread of the Service is a secondary thread and has no
+    /// pool of its own. The pool ends with the sequence, so the sequence
+    /// returns owned Rust values or scalars only. No autoreleased object
+    /// crosses the pool.
+    ///
+    /// An Objective-C exception ends the sequence as
+    /// [`PlatformError::Busy`], the code `clipboard_busy`. AppKit raises
+    /// one for a communication error with the pasteboard server, in
+    /// `dataForType`, `types`, `setData_forType`, and the other calls.
+    /// The busy rule fits: the person tries again. The Service goes on.
+    fn guarded<T>(sequence: impl FnOnce() -> T + UnwindSafe) -> Result<T, PlatformError> {
+        autoreleasepool(|_| {
+            catch(sequence).map_err(|exception| {
+                let reason = exception
+                    .as_deref()
+                    .map_or_else(|| "nil".to_string(), ToString::to_string);
+                tracing::warn!(%reason, "the pasteboard raised an exception");
+                PlatformError::Busy
+            })
+        })
+    }
+
+    /// Run one call sequence on the general pasteboard of the moment,
+    /// under [`Self::guarded`].
+    fn call<T>(sequence: impl FnOnce(&NSPasteboard) -> T + UnwindSafe) -> Result<T, PlatformError> {
+        Self::guarded(|| sequence(&NSPasteboard::generalPasteboard()))
     }
 }
 
 impl Pasteboard for GeneralPasteboard {
     fn change_count(&self) -> Result<isize, PlatformError> {
-        Ok(Self::call(|board| board.changeCount()))
+        Self::call(|board| board.changeCount())
     }
 
     fn denies_access(&self) -> Result<bool, PlatformError> {
-        Ok(Self::call(|board| {
+        Self::call(|board| {
             // `accessBehavior` exists from macOS 15.4. An older system
             // has no such selector and denies no read.
             board.respondsToSelector(sel!(accessBehavior))
                 && board.accessBehavior() == NSPasteboardAccessBehavior::AlwaysDeny
-        }))
+        })
     }
 
     fn types(&self) -> Result<Option<Vec<String>>, PlatformError> {
-        Ok(Self::call(|board| {
+        Self::call(|board| {
             let mut types: Vec<String> =
                 board.types()?.iter().map(|kind| kind.to_string()).collect();
             // The marks of a password manager can sit on any item.
@@ -108,28 +130,28 @@ impl Pasteboard for GeneralPasteboard {
                 }
             }
             Some(types)
-        }))
+        })
     }
 
     fn data_for_type(&self, kind: &str) -> Result<Option<Vec<u8>>, PlatformError> {
-        Ok(Self::call(|board| {
+        Self::call(|board| {
             board
                 .dataForType(&NSString::from_str(kind))
                 .map(|data| data.to_vec())
-        }))
+        })
     }
 
     fn prepare_for_new_contents(&self) -> Result<isize, PlatformError> {
-        Ok(Self::call(|board| {
+        Self::call(|board| {
             // No option: the item behaves as a local copy.
             board.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::empty())
-        }))
+        })
     }
 
     fn set_data(&self, data: &[u8], kind: &str) -> Result<bool, PlatformError> {
-        Ok(Self::call(|board| {
+        Self::call(|board| {
             board.setData_forType(Some(&NSData::with_bytes(data)), &NSString::from_str(kind))
-        }))
+        })
     }
 }
 
@@ -636,6 +658,38 @@ mod tests {
         );
         assert_eq!(again.generation, 1, "no change happened");
         assert_eq!(state.lock().expect("the fake state").prepares, 0);
+    }
+
+    /// An Objective-C exception raised inside a guarded sequence ends
+    /// the call as `clipboard_busy`. The process goes on. A sequence
+    /// without an exception gives its value.
+    ///
+    /// The test raises the exception, as AppKit raises one for a
+    /// communication error of the pasteboard. The fake pasteboard cannot
+    /// raise one through the seam: the guard sits below the seam, in
+    /// `GeneralPasteboard`.
+    ///
+    /// Falsification: map the caught exception to `Failed` in `guarded`,
+    /// and the first assertion goes RED.
+    #[test]
+    fn a_raised_exception_is_busy() {
+        use objc2_foundation::{NSException, NSString};
+        let raised = GeneralPasteboard::guarded(|| -> u8 {
+            let exception = NSException::new(
+                &NSString::from_str("NSPasteboardCommunicationException"),
+                Some(&NSString::from_str("the pasteboard server gave no answer")),
+                None,
+            )
+            .expect("an exception object");
+            exception.raise()
+        });
+        assert_eq!(raised, Err(PlatformError::Busy));
+        assert_eq!(raised.unwrap_err().code(), "clipboard_busy");
+        assert_eq!(
+            GeneralPasteboard::guarded(|| 7u8),
+            Ok(7),
+            "a sequence without an exception gives its value"
+        );
     }
 
     /// The marks and the origin come from the type list. A text with an
