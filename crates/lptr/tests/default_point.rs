@@ -6,8 +6,14 @@
 
 mod common;
 
-use common::default_point::{POINT_VAR, Points, config_text, first_err_line, run_in};
-use common::services::Output;
+use std::io::Write;
+use std::sync::Arc;
+
+use common::default_point::{
+    CONFIG_DIR_VAR, POINT_VAR, Points, config_text, first_err_line, run_in,
+};
+use common::services::{Fixture, Guard, Output, wait_for_output};
+use lptr_cap_clipboard::platform::fake::MemoryPlatform;
 
 /// The display name of the controlled Point of the one-Point cases.
 const OFFICE: &str = "office";
@@ -385,4 +391,139 @@ async fn config_invalid() {
         .map(|entry| entry.expect("an entry").file_name())
         .collect();
     assert_eq!(names.len(), 1, "no other file: {names:?}");
+}
+
+/// Run one command of the Controller with the main config and text on
+/// the standard input.
+async fn run_with_input(points: &Points, arguments: &[&str], input: &[u8]) -> Output {
+    let mut command = Fixture::command(points.controller.dir(), "C");
+    command
+        .env(CONFIG_DIR_VAR, points.config())
+        .env_remove(POINT_VAR)
+        .stdin(std::process::Stdio::piped())
+        .args(arguments);
+    let mut child = command.spawn().expect("the lptr binary must start");
+    let mut stdin = child.stdin.take().expect("the input must be piped");
+    stdin
+        .write_all(input)
+        .expect("the input must reach the command");
+    drop(stdin);
+    wait_for_output(Guard::new(child)).await
+}
+
+/// Give one Target a clipboard in memory.
+fn fake_clipboard(points: &Points, target: usize) -> Arc<MemoryPlatform> {
+    let fake = Arc::new(MemoryPlatform::new());
+    points.targets[target]
+        .daemon()
+        .clipboard()
+        .use_platform_for_test(Box::new(Arc::clone(&fake)))
+        .expect("the fake clipboard must start");
+    fake
+}
+
+/// `clipboard set` reads its values by their count, not by their look.
+///
+/// The default is Point B. One value that equals a prefix of Point A is
+/// the text, and it lands on B. With `--stdin` the one value is the
+/// Point, so the stdin text lands on A.
+///
+/// Falsification: make the one value the Point when it looks like a
+/// prefix in the `clipboard set` arm of `main.rs`. The first write then
+/// goes to A, and the write count of B goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clipboard_set_count_rule() {
+    let points = Points::start(&["alpha", "beta"]).await;
+    let alpha = fake_clipboard(&points, 0);
+    let beta = fake_clipboard(&points, 1);
+    let prefix = points.prefix(0, 4);
+    use_point(&points, 1).await;
+    let line = config_line("beta", &points.short_id(1));
+
+    let as_text = points.run(&["clipboard", "set", &prefix]).await;
+    assert_eq!(as_text.code, 0, "the set of the text: {}", as_text.stderr);
+    assert_eq!(
+        first_err_line(&as_text),
+        line,
+        "the line: {}",
+        as_text.stderr
+    );
+    assert_eq!(beta.writes(), 1, "the text lands on B");
+    assert_eq!(
+        beta.item().text.as_deref(),
+        Some(prefix.as_bytes()),
+        "the text is the prefix itself"
+    );
+    assert_eq!(alpha.writes(), 0, "Point A gets no write");
+
+    let as_point = run_with_input(
+        &points,
+        &["clipboard", "set", "--stdin", &prefix],
+        b"from stdin",
+    )
+    .await;
+    assert_eq!(as_point.code, 0, "the set on A: {}", as_point.stderr);
+    assert!(
+        !has_point_line(&as_point),
+        "a positional Point prints no line: {}",
+        as_point.stderr
+    );
+    assert_eq!(alpha.writes(), 1, "the stdin text lands on A");
+    assert_eq!(
+        alpha.item().text.as_deref(),
+        Some(&b"from stdin"[..]),
+        "the text comes from stdin"
+    );
+    assert_eq!(beta.writes(), 1, "Point B keeps its one write");
+}
+
+/// `file ls` reads the Point from the `<point>:` prefix alone.
+///
+/// The default is Point B, whose home holds a folder named like a
+/// prefix of Point A. `abcd:` lists the home of A. `abcd` is the folder
+/// of B.
+///
+/// Falsification: make `split_remote` take a bare prefix as the Point.
+/// The second listing then shows the home of A, and the assertion of
+/// the folder content goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_ls_prefix_rule() {
+    let points = Points::start(&["alpha", "beta"]).await;
+    let prefix = points.prefix(0, 4);
+    let homes = tempfile::TempDir::new().expect("the homes must exist");
+    let home_a = homes.path().join("alpha");
+    let home_b = homes.path().join("beta");
+    std::fs::create_dir_all(home_a.join("docs")).expect("the home of A");
+    std::fs::create_dir_all(home_b.join(&prefix)).expect("the folder of B");
+    std::fs::write(home_a.join("on-alpha.txt"), b"a").expect("a file of A");
+    std::fs::write(home_b.join(&prefix).join("inside.txt"), b"b").expect("a file of B");
+    points.targets[0].daemon().files().set_home(home_a);
+    points.targets[1].daemon().files().set_home(home_b);
+    use_point(&points, 1).await;
+    let line = config_line("beta", &points.short_id(1));
+
+    let with_colon = points.run(&["file", "ls", &format!("{prefix}:")]).await;
+    assert_eq!(with_colon.code, 0, "the home of A: {}", with_colon.stderr);
+    let listed = with_colon.stdout_text();
+    assert!(listed.contains("on-alpha.txt"), "the home of A: {listed}");
+    assert!(listed.contains("docs"), "the home of A: {listed}");
+    assert!(
+        !listed.contains("inside.txt"),
+        "not the folder of B: {listed}"
+    );
+    assert!(
+        !has_point_line(&with_colon),
+        "a prefix in the argument prints no line: {}",
+        with_colon.stderr
+    );
+
+    let bare = points.run(&["file", "ls", &prefix]).await;
+    assert_eq!(bare.code, 0, "the folder of B: {}", bare.stderr);
+    let listed = bare.stdout_text();
+    assert!(listed.contains("inside.txt"), "the folder of B: {listed}");
+    assert!(
+        !listed.contains("on-alpha.txt"),
+        "not the home of A: {listed}"
+    );
+    assert_eq!(first_err_line(&bare), line, "the line: {}", bare.stderr);
 }
