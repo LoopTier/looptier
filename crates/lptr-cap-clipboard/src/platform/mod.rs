@@ -10,10 +10,16 @@
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 #[cfg(target_os = "linux")]
 use linux::LinuxPlatform as SystemPlatform;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+use macos::MacPlatform as SystemPlatform;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use NoClipboard as SystemPlatform;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -283,8 +289,8 @@ impl Platform for NoClipboard {
 /// A system without a platform module gets [`NoClipboard`]: the Service
 /// then reports that it finds no display session.
 pub fn system() -> Box<dyn Platform> {
-    // `SystemPlatform` is a struct on Linux and a unit struct elsewhere;
-    // the boxed form reads clean on both.
+    // `SystemPlatform` is a struct on Linux and macOS and a unit struct
+    // elsewhere; the boxed form reads clean on all.
     Box::<SystemPlatform>::default()
 }
 

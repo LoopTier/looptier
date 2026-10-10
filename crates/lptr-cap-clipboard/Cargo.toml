@@ -55,3 +55,23 @@ x11rb = { version = "=0.14.0", features = ["xfixes"] }
 # Two connected sockets carry one answer of a Wayland selection owner.
 # A poll bounds each round trip with the display.
 rustix = { version = "1.1.4", features = ["event", "net"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The general pasteboard of AppKit. The platform reads the change count,
+# the type list, and the data of a type, and writes one change. Only the
+# pasteboard bindings are on; the rest of AppKit stays out of the build.
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+# The strings, the byte data, and the arrays of the pasteboard calls.
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSObject", "NSString"] }
+# The Objective-C runtime of the two binding crates. The exception
+# feature catches an Objective-C exception of the pasteboard.
+objc2 = { version = "=0.6.5", default-features = false, features = ["std", "exception"] }
+# The type encodings of the runtime. The pin holds the version that the
+# three crates above resolved against.
+objc2-encode = { version = "=4.1.0", default-features = false }
+# The catch of an Objective-C exception: a small C helper of objc2.
+objc2-exception-helper = { version = "=0.1.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The exception test raises an `NSException` under the guard.
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSException", "NSObjCRuntime", "NSDictionary"] }

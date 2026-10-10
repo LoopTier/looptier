@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -649,4 +649,239 @@ async fn gate_errors() {
     );
     let answer = raw_get(fixture.controllers[0].dir(), &fixture.target_prefix()).await;
     assert_eq!(refused_code(answer), "no_provider");
+}
+
+/// The save and the restore of the general pasteboard around the live
+/// case, through the pasteboard seam of the platform.
+#[cfg(target_os = "macos")]
+mod pasteboard {
+    use lptr_cap_clipboard::platform::macos::{GeneralPasteboard, Pasteboard};
+
+    /// The types of the pasteboard content, each with its data.
+    pub type Items = Vec<(String, Vec<u8>)>;
+
+    /// Read every type with its data, from the first item that holds it.
+    pub fn save() -> Result<Items, String> {
+        let board = GeneralPasteboard;
+        let types = board
+            .types()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        for kind in types {
+            if let Some(data) = board
+                .data_for_type(&kind)
+                .map_err(|error| error.to_string())?
+            {
+                items.push((kind, data));
+            }
+        }
+        Ok(items)
+    }
+
+    /// Put the saved content back, as one new content of the pasteboard.
+    pub fn restore(items: &Items) -> Result<(), String> {
+        let board = GeneralPasteboard;
+        board
+            .prepare_for_new_contents()
+            .map_err(|error| error.to_string())?;
+        let mut refused = Vec::new();
+        for (kind, data) in items {
+            if !board
+                .set_data(data, kind)
+                .map_err(|error| error.to_string())?
+            {
+                refused.push(kind.as_str());
+            }
+        }
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("the pasteboard refused {}", refused.join(", ")))
+        }
+    }
+}
+
+/// The platform has no general pasteboard. The live case returns before
+/// it calls this module.
+#[cfg(not(target_os = "macos"))]
+mod pasteboard {
+    /// The types of the pasteboard content, each with its data.
+    pub type Items = Vec<(String, Vec<u8>)>;
+
+    /// No general pasteboard exists on this platform.
+    pub fn save() -> Result<Items, String> {
+        Err("no general pasteboard on this platform".to_string())
+    }
+
+    /// No general pasteboard exists on this platform.
+    pub fn restore(_items: &Items) -> Result<(), String> {
+        Err("no general pasteboard on this platform".to_string())
+    }
+}
+
+/// Put the saved pasteboard content back at the end of the live case.
+///
+/// The drop runs on every exit path of the case, also on the unwind of
+/// a failed assertion. It prints its result and never panics.
+struct RestorePasteboard(pasteboard::Items);
+
+impl Drop for RestorePasteboard {
+    fn drop(&mut self) {
+        match pasteboard::restore(&self.0) {
+            Ok(()) => eprintln!(
+                "macos_paths: the pasteboard content is restored ({} types)",
+                self.0.len()
+            ),
+            Err(error) => eprintln!("macos_paths: the restore of the pasteboard failed: {error}"),
+        }
+    }
+}
+
+/// The longest wait for one pasteboard tool.
+const TOOL_BOUND: Duration = Duration::from_secs(10);
+
+/// Run one pasteboard tool of macOS with optional input, and read its
+/// output as text.
+///
+/// A tool that still runs at [`TOOL_BOUND`] is killed and reaped, and
+/// the call gives `None`. A reader thread drains the output, so a long
+/// output never blocks the tool.
+fn pasteboard_tool(tool: &str, input: Option<&str>) -> Option<String> {
+    let mut child = std::process::Command::new(tool)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout.read_to_end(&mut output);
+        output
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        let written = input.map_or(Ok(()), |text| stdin.write_all(text.as_bytes()));
+        drop(stdin);
+        if written.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+    let deadline = Instant::now() + TOOL_BOUND;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => break None,
+        }
+    };
+    if status.is_none() {
+        eprintln!("macos_paths: {tool} ran past {TOOL_BOUND:?}: killed");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let output = reader.join().ok()?;
+    status?
+        .success()
+        .then(|| String::from_utf8_lossy(&output).into_owned())
+}
+
+/// The live write and read paths of the general pasteboard on macOS.
+///
+/// The Target Service runs in this process. The process is a child of
+/// the shell or of the ssh session that started the test, not the
+/// LaunchAgent. A set writes the pasteboard through the real platform,
+/// and `pbpaste` shows the text. A local copy with `pbcopy` reaches a
+/// get as an item of the Target. A refused read names the "Paste from
+/// Other Apps" setting. The case passes on both outcomes and prints
+/// which one it saw. The case saves the pasteboard content before its
+/// first write and puts it back at its end, on every exit path. On
+/// another platform the case returns at once.
+///
+/// Falsification: drop the origin mark from the write in
+/// `platform/macos.rs`. The origin assertion of the first get goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs in a Mac window only; it writes the general pasteboard of the login session"]
+async fn macos_paths() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("macos_paths: no general pasteboard on this platform; nothing to observe");
+        return;
+    }
+    let saved = pasteboard::save().expect("the pasteboard content before the case");
+    eprintln!("macos_paths: saved {} types of the pasteboard", saved.len());
+    let _restore = RestorePasteboard(saved);
+    let fixture = Fixture::start(1).await;
+    let controller = &fixture.controllers[0];
+    let denied = english().get("error-clipboard-pasteboard-denied");
+    let probe = format!("looptier probe {}", std::process::id());
+
+    let set = clipboard(&fixture, 0, &["set", &probe]).await;
+    eprintln!(
+        "macos_paths: set exit {} stderr {:?}",
+        set.code,
+        set.stderr.trim()
+    );
+    let pasted = pasteboard_tool("pbpaste", None);
+    eprintln!("macos_paths: pbpaste after the set {pasted:?}");
+    if set.code == 0 {
+        assert_eq!(
+            pasted.as_deref(),
+            Some(probe.as_str()),
+            "the local paste shows the set text"
+        );
+        let get = clipboard(&fixture, 0, &["get", "--json"]).await;
+        eprintln!(
+            "macos_paths: get after the set exit {} stdout {} stderr {:?}",
+            get.code,
+            String::from_utf8_lossy(&get.stdout).trim(),
+            get.stderr.trim()
+        );
+        if get.code == 0 {
+            let json = json_of(&get);
+            assert_eq!(json["text"], probe, "{json}");
+            assert_eq!(json["origin"]["kind"], "controller", "{json}");
+            assert_eq!(json["origin"]["short_id"], controller.short_id(), "{json}");
+            assert_eq!(json["concealed"], false, "{json}");
+        } else {
+            assert_eq!(get.code, 1, "{}", get.stderr);
+            assert!(
+                get.stderr.contains(&denied),
+                "a refused read names the setting: {}",
+                get.stderr
+            );
+        }
+    } else {
+        assert_eq!(set.code, 1, "{}", set.stderr);
+        assert!(
+            set.stderr.contains(&denied),
+            "a refused write names the setting: {}",
+            set.stderr
+        );
+    }
+
+    let copied = pasteboard_tool("pbcopy", Some("world"));
+    assert_eq!(copied.as_deref(), Some(""), "the local copy passes");
+    let get = clipboard(&fixture, 0, &["get", "--json"]).await;
+    eprintln!(
+        "macos_paths: get after the local copy exit {} stdout {} stderr {:?}",
+        get.code,
+        String::from_utf8_lossy(&get.stdout).trim(),
+        get.stderr.trim()
+    );
+    if get.code == 0 {
+        let json = json_of(&get);
+        assert_eq!(json["text"], "world", "{json}");
+        assert_eq!(json["origin"], serde_json::json!({ "kind": "target" }));
+    } else {
+        assert_eq!(get.code, 1, "{}", get.stderr);
+        assert!(
+            get.stderr.contains(&denied),
+            "a refused read names the setting: {}",
+            get.stderr
+        );
+    }
 }
