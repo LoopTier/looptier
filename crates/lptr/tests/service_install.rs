@@ -332,8 +332,8 @@ fn manager_failed_names_the_tool_and_the_code() {
 /// variable. The unit stays.
 ///
 /// Falsification: drop the `check_manager` call of `require_installed`.
-/// The missing-tool assertion goes RED, because the error names the
-/// tool exit instead.
+/// The runtime-directory exit code assertion goes RED, because the fake
+/// tools answer and the command passes.
 #[test]
 fn control_commands_run_the_manager_check() {
     let case = Case::new();
