@@ -149,8 +149,8 @@ pub const NAMED_DIAL_DEADLINE: Duration =
 ///
 /// The client reads the first reply of a terminal command with its own
 /// deadline (`TERMINAL_FIRST_READ_TIMEOUT_SECS` in the `lptr` crate).
-/// That deadline covers this bound and two [`EXEC_ACK_BOUND`] waits, so
-/// the constant is public.
+/// That deadline covers this bound and three [`EXEC_ACK_BOUND`] waits,
+/// so the constant is public.
 pub const TERMINAL_SETTLE_DEADLINE: Duration = Duration::from_secs(120);
 
 /// How long the Service waits for one answer of a terminal stream open.
@@ -159,8 +159,11 @@ pub const TERMINAL_SETTLE_DEADLINE: Duration = Duration::from_secs(120);
 /// the stream open. It then waits this long again for the answer of the
 /// gate of the Target. The gate answers from its own state, so the
 /// answer comes at once. The bound covers a Target that stops under the
-/// request. The client deadline of a terminal command covers both
-/// waits, so the constant is public.
+/// request. An exec then waits this long again for the first answer of
+/// the Target: `exec_started`, `exec_queued`, or an error. A files
+/// command waits this long for each message of the Target. The client
+/// deadline of such a command covers these waits, so the constant is
+/// public.
 pub const EXEC_ACK_BOUND: Duration = Duration::from_secs(10);
 
 /// Close the node of a Tailscale join that the service gave up.

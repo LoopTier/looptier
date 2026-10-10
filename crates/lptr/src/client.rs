@@ -64,8 +64,8 @@ pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// `clipboard get`, `clipboard set`, and `clipboard watch` open their
 /// stream on the same path, so they take the same deadline.
 /// `terminal result` has no deadline for its first reply. The Service
-/// writes the first reply only after it opens the terminal stream. The
-/// bounds of that open phase are these:
+/// writes the first reply of an exec only after the Target answered.
+/// The bounds of that phase are these:
 ///
 /// - The settle of the Session: 120 seconds
 ///   (`TERMINAL_SETTLE_DEADLINE` in `lptr-daemon`). The gate waits, the
@@ -73,9 +73,11 @@ pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// - The reply of the Session to the stream open: 10 seconds
 ///   (`EXEC_ACK_BOUND` in `lptr-daemon`).
 /// - The answer of the gate of the Target: 10 seconds, the same bound.
+/// - The first answer of the Target to an exec: 10 seconds, the same
+///   bound. A slow disk of the Target spends that bound, not this one.
 ///
-/// That is 140 seconds. The remainder is the margin.
-pub const TERMINAL_FIRST_READ_TIMEOUT_SECS: u64 = 150;
+/// That is 150 seconds. The remainder is the margin.
+pub const TERMINAL_FIRST_READ_TIMEOUT_SECS: u64 = 180;
 
 /// Read deadline for the first reply of a files command, in seconds.
 ///
@@ -1185,20 +1187,22 @@ mod tests {
     /// bounds add up. Without the settle bound, the waits and dials of
     /// the Service chain to more than the deadline.
     ///
-    /// Falsification: set `TERMINAL_FIRST_READ_TIMEOUT_SECS` to 90 ->
-    /// RED. Raise `lptr_daemon::TERMINAL_SETTLE_DEADLINE` to 140 s, so
-    /// the open phase sums to 160 -> RED.
+    /// Falsification: set `TERMINAL_FIRST_READ_TIMEOUT_SECS` to 150 ->
+    /// RED. Raise `lptr_daemon::TERMINAL_SETTLE_DEADLINE` to 150 s, so
+    /// the phase sums to 180 -> RED.
     #[test]
     fn terminal_first_read_deadline_covers_the_open_phase() {
         let settle = lptr_daemon::TERMINAL_SETTLE_DEADLINE.as_secs();
         let stream_open = lptr_daemon::EXEC_ACK_BOUND.as_secs();
         let gate_answer = lptr_daemon::EXEC_ACK_BOUND.as_secs();
-        let open = settle + stream_open + gate_answer;
+        let first_answer = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let open = settle + stream_open + gate_answer + first_answer;
+        assert_eq!(open, 150, "120 + 10 + 10 + 10");
         assert!(
             TERMINAL_FIRST_READ_TIMEOUT_SECS > open,
             "the first-reply deadline of a terminal command \
-             ({TERMINAL_FIRST_READ_TIMEOUT_SECS} s) must stay above the open phase: \
-             the settle bound, the stream open, and the gate answer ({open} s)"
+             ({TERMINAL_FIRST_READ_TIMEOUT_SECS} s) must stay above the open phase \
+             and the first answer of the Target ({open} s)"
         );
     }
 
@@ -1254,7 +1258,7 @@ mod tests {
 
     /// Each terminal command of the IPC surface has its listed deadline.
     ///
-    /// Six terminal commands wait 150 seconds for their first reply.
+    /// Six terminal commands wait 180 seconds for their first reply.
     /// `terminal result` has no deadline. `ping` keeps 90 seconds. A
     /// terminal command that the surface adds must enter this list.
     ///
@@ -1263,12 +1267,12 @@ mod tests {
     #[test]
     fn every_terminal_command_has_its_listed_deadline() {
         let listed = [
-            (CMD_TERMINAL_EXEC, Some(150)),
-            (CMD_TERMINAL_NEW, Some(150)),
-            (CMD_TERMINAL_ATTACH, Some(150)),
-            (CMD_TERMINAL_LIST, Some(150)),
-            (CMD_TERMINAL_SHOW, Some(150)),
-            (CMD_TERMINAL_STOP, Some(150)),
+            (CMD_TERMINAL_EXEC, Some(180)),
+            (CMD_TERMINAL_NEW, Some(180)),
+            (CMD_TERMINAL_ATTACH, Some(180)),
+            (CMD_TERMINAL_LIST, Some(180)),
+            (CMD_TERMINAL_SHOW, Some(180)),
+            (CMD_TERMINAL_STOP, Some(180)),
             (CMD_TERMINAL_RESULT, None),
         ];
         let mut surface: Vec<&str> = REQUEST_KINDS
@@ -1291,6 +1295,8 @@ mod tests {
     ///
     /// Falsification: drop the clipboard arm of `first_reply_deadline`.
     /// The assertion goes RED with 90 s.
+    ///
+    /// The clipboard commands wait 180 seconds, as the terminal commands do.
     #[test]
     fn every_clipboard_command_has_the_terminal_deadline() {
         let mut surface: Vec<&str> = REQUEST_KINDS
@@ -1306,7 +1312,7 @@ mod tests {
         for cmd in surface {
             assert_eq!(
                 first_reply_deadline(cmd),
-                Some(150),
+                Some(180),
                 "the deadline of {cmd}"
             );
         }
