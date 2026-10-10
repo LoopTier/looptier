@@ -258,6 +258,11 @@ pub async fn call_simple(data_dir: &Path, cmd: &str) -> Result<Option<Vec<u8>>, 
 /// gets no deadline, because a result read waits for the end of a
 /// remote command. [`call_stream`] then applies no deadline to its
 /// first message.
+///
+/// The list is closed: a kind that no arm names gets the deadline of a
+/// simple call. The test `every_request_kind_has_its_listed_deadline`
+/// holds one row per kind of `REQUEST_KINDS`. A new kind therefore
+/// enters this list and that test together.
 pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
     match cmd {
         CMD_TERMINAL_RESULT => None,
@@ -1254,6 +1259,82 @@ mod tests {
             Some(CLIENT_REPLY_TIMEOUT_SECS),
             "a simple call keeps its deadline"
         );
+    }
+
+    /// Every request kind of the IPC surface has its listed deadline.
+    ///
+    /// The table names each kind of `REQUEST_KINDS` with its deadline.
+    /// A kind that joins the surface must enter the table. A stream
+    /// command thus never keeps the deadline of a simple call by an
+    /// omission.
+    ///
+    /// Falsification: move `CMD_FILE_LS` to the simple arm of
+    /// `first_reply_deadline`. Its row goes RED. Add a kind to
+    /// `REQUEST_KINDS` without a row here: the name check goes RED.
+    #[test]
+    fn every_request_kind_has_its_listed_deadline() {
+        const SIMPLE: Option<u64> = Some(CLIENT_REPLY_TIMEOUT_SECS);
+        const TERMINAL: Option<u64> = Some(TERMINAL_FIRST_READ_TIMEOUT_SECS);
+        const FILES: Option<u64> = Some(FILES_FIRST_READ_TIMEOUT_SECS);
+        let listed: &[(&str, Option<u64>)] = &[
+            (CMD_STATUS, SIMPLE),
+            (CMD_SERVICE_INFO, SIMPLE),
+            (CMD_SELF, SIMPLE),
+            (CMD_DISCOVER, SIMPLE),
+            (CMD_PING, SIMPLE),
+            (CMD_PATHS, SIMPLE),
+            (CMD_CONTROL_REQUEST, SIMPLE),
+            (CMD_CONTROL_STATUS, SIMPLE),
+            (CMD_CONTROL_CANCEL, SIMPLE),
+            (CMD_CONTROL_LIST, SIMPLE),
+            (CMD_GRANT_REQUESTS, SIMPLE),
+            (CMD_GRANT_ALLOW, SIMPLE),
+            (CMD_GRANT_DENY, SIMPLE),
+            (CMD_GRANT_LIST, SIMPLE),
+            (CMD_GRANT_SHOW, SIMPLE),
+            (CMD_GRANT_ADD, SIMPLE),
+            (CMD_GRANT_REVOKE, SIMPLE),
+            (CMD_POINT_REMOVE, SIMPLE),
+            (CMD_NETWORK_LIST, SIMPLE),
+            (CMD_NETWORK_LOCAL, SIMPLE),
+            (CMD_NETWORK_SHOW, SIMPLE),
+            (CMD_NETWORK_PEERS, SIMPLE),
+            (CMD_NETWORK_ADD, SIMPLE),
+            (CMD_TERMINAL_EXEC, TERMINAL),
+            (CMD_TERMINAL_NEW, TERMINAL),
+            (CMD_TERMINAL_ATTACH, TERMINAL),
+            (CMD_TERMINAL_LIST, TERMINAL),
+            (CMD_TERMINAL_SHOW, TERMINAL),
+            (CMD_TERMINAL_STOP, TERMINAL),
+            (CMD_TERMINAL_RESULT, None),
+            (CMD_PROCESS_LIST, SIMPLE),
+            (CMD_PROCESS_SHOW, SIMPLE),
+            (CMD_PROCESS_STOP, SIMPLE),
+            (CMD_CLIPBOARD_GET, TERMINAL),
+            (CMD_CLIPBOARD_SET, TERMINAL),
+            (CMD_CLIPBOARD_WATCH, TERMINAL),
+            (CMD_FILE_LS, FILES),
+            (CMD_FILE_STAT, FILES),
+            (CMD_FILE_CAT, FILES),
+            (CMD_FILE_GET, FILES),
+            (CMD_FILE_PUT, FILES),
+            (CMD_FILE_MKDIR, FILES),
+            (CMD_FILE_TOUCH, FILES),
+            (CMD_FILE_MV, FILES),
+            (CMD_FILE_RM, FILES),
+        ];
+        let mut surface: Vec<&str> = REQUEST_KINDS.to_vec();
+        let mut names: Vec<&str> = listed.iter().map(|(cmd, _)| *cmd).collect();
+        surface.sort_unstable();
+        names.sort_unstable();
+        assert_eq!(surface, names, "the table names each request kind once");
+        for (cmd, deadline) in listed {
+            assert_eq!(
+                first_reply_deadline(cmd),
+                *deadline,
+                "the deadline of {cmd}"
+            );
+        }
     }
 
     /// Each terminal command of the IPC surface has its listed deadline.
