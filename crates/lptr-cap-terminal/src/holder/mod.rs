@@ -1929,13 +1929,16 @@ mod tests {
     /// The start of a session reserves its name and its ID under the
     /// table lock. It starts the shell with no lock. It then registers
     /// the session under the lock again. The case holds the first start at
-    /// its shell start. A second `terminal new` passes in that time. The
-    /// first start passes after its release with its own name, and the
-    /// holder lists both sessions.
+    /// its shell start. A second `terminal new` passes in that time. A
+    /// third start with the held name gets `name_in_use`, because the
+    /// reservation holds the name. The first start passes after its
+    /// release with its own name, and the holder lists both sessions.
     ///
     /// Falsification: in `start_session`, take the table lock before the
     /// hold and keep it over `Pane::start`. The second start then waits
     /// for the hold, the bound of the case passes, and the case goes RED.
+    /// Let `name_in_use` read the sessions alone, not the reserved
+    /// names. The third start then passes, and its assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_slow_shell_start_holds_no_other_session_start() {
         let holder = Holder::for_tests();
@@ -1958,6 +1961,17 @@ mod tests {
         assert!(
             holder.table().find_mut("slow").is_none(),
             "the held start has no entry before its shell started"
+        );
+        let taken = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("slow")))
+        })
+        .await
+        .expect("the third start must run");
+        assert_eq!(
+            taken.err(),
+            Some(crate::session_msg::ERR_NAME_IN_USE),
+            "a reserved name refuses a third start"
         );
         open.send_replace(true);
         let slow = slow
