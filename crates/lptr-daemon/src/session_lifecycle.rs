@@ -1430,6 +1430,8 @@ impl Daemon {
             // A simulation lowers this bound, so a case reads a peer
             // that stops reading without a long wait.
             write_stall: self.session_write_stall(),
+            #[cfg(any(test, feature = "test-util"))]
+            credit_hold: self.dialer_credit_hold(),
         };
         // The Session of a simulation can carry its own triggers.
         let policy = self.key_update_policy();

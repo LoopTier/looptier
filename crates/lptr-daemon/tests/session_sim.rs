@@ -7438,6 +7438,11 @@ struct ExecService {
     /// The inbound gate. A write hold of the case keeps each inbound
     /// connection before its admission.
     inbound: Arc<tokio::sync::RwLock<()>>,
+    /// The accept gate. A write hold of the case keeps each inbound
+    /// connection before its handshake.
+    pre_accept: Arc<tokio::sync::RwLock<()>>,
+    /// The number of inbound connections that reached the accept gate.
+    arrivals: Arc<AtomicUsize>,
     /// The tasks of the listener and of the IPC socket.
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// The stop of the session holder.
@@ -7533,6 +7538,8 @@ impl ExecPoints {
             daemon,
             socket,
             inbound: Arc::new(tokio::sync::RwLock::new(())),
+            pre_accept: Arc::new(tokio::sync::RwLock::new(())),
+            arrivals: Arc::new(AtomicUsize::new(0)),
             tasks: vec![ipc],
             _holder: holder,
             _dir: dir,
@@ -7548,6 +7555,8 @@ impl ExecPoints {
         let port = listener.local_addr().unwrap().port();
         let daemon = Arc::clone(&service.daemon);
         let inbound = Arc::clone(&service.inbound);
+        let pre_accept = Arc::clone(&service.pre_accept);
+        let arrivals = Arc::clone(&service.arrivals);
         let configs = Arc::new(
             lptr_secure::ServerConfigs::new(
                 daemon.identity().signer(),
@@ -7566,7 +7575,11 @@ impl ExecPoints {
                 let daemon = Arc::clone(&daemon);
                 let configs = Arc::clone(&configs);
                 let inbound = Arc::clone(&inbound);
+                let pre_accept = Arc::clone(&pre_accept);
+                let arrivals = Arc::clone(&arrivals);
                 tokio::spawn(async move {
+                    arrivals.fetch_add(1, Ordering::SeqCst);
+                    drop(pre_accept.read().await);
                     let Ok((stream, outcome)) = lptr_secure::accept(stream, configs.as_ref()).await
                     else {
                         return;
@@ -7729,6 +7742,112 @@ async fn simultaneous_commands_from_fresh_sessions_both_pass() {
             "trial {trial}: the command of the winner passes; log: {lines:#?}"
         );
     }
+}
+
+/// The lines of the log that report a drained close of a Session.
+fn drained_close_lines(capture: &Capture, from: usize) -> Vec<String> {
+    capture
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(from)
+        .filter(|line| {
+            line.contains("linked session closed") && line.contains("reason=\"drained\"")
+        })
+        .cloned()
+        .collect()
+}
+
+/// A drained Session keeps the last frames of its stream readable.
+///
+/// The listener of the loser holds the dial of the winner before its
+/// handshake. The command of the loser starts after that dial reached
+/// the hold, so the winner dials for certain. The command of the loser
+/// runs on the winner over the Session that the loser dialed. The hold
+/// then ends, and the tie-break
+/// makes that Session the loser at both ends. It carries the stream of
+/// the command, so both ends drain. The dialer of that Session holds its
+/// credit write. The Target end therefore ends the stream and its drain
+/// before that write. The command of the loser still reads its exit, and
+/// both ends log the drained close.
+///
+/// Falsification: drop the socket of a drained Session at once. Skip the
+/// shutdown and the read of the frames of the peer. The reset of the
+/// Target end then fails the credit write of the Controller end. The
+/// exit of the command stays unread. The command of the loser goes RED
+/// with `session_lost`, and the log holds one drained close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drained_session_keeps_the_last_frames_of_its_stream() {
+    let capture = capture_across_threads();
+    let from = capture.lock().unwrap().len();
+    let points = ExecPoints::start().await;
+    let (winner, loser) = (points.winner.id(), points.loser.id());
+    points
+        .loser
+        .daemon
+        .set_dialer_credit_hold_for_test(Duration::from_millis(500));
+    let hold = points.loser.pre_accept.write().await;
+    let loser_command = async {
+        wait_until("the dial of the winner reaches the hold", || {
+            points.loser.arrivals.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        points
+            .loser
+            .exec(&winner, &["sh", "-c", "sleep 0.3; echo from-loser"])
+            .await
+    };
+    let release = async {
+        wait_until(
+            "the winner admits the stream of the command of the loser",
+            || {
+                points.loser.active_streams(&winner) == 1
+                    && points.winner.active_streams(&loser) == 1
+            },
+        )
+        .await;
+        drop(hold);
+    };
+    let (from_winner, from_loser, ()) = tokio::join!(
+        points.winner.exec(&loser, &["echo", "from-winner"]),
+        loser_command,
+        release,
+    );
+    let lines: Vec<String> = capture
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(from)
+        .filter(|line| line.contains("session") || line.contains("stream"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        from_loser,
+        Ok((0, "from-loser\n".to_string())),
+        "the command of the loser reads its exit over the drained Session; log: {lines:#?}"
+    );
+    assert_eq!(
+        from_winner,
+        Ok((0, "from-winner\n".to_string())),
+        "the command of the winner passes; log: {lines:#?}"
+    );
+    let deadline = tokio::time::Instant::now() + DRAIN_STEP;
+    while drained_close_lines(&capture, from).len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let closes: Vec<String> = capture
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(from)
+        .filter(|line| line.contains("linked session closed"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        drained_close_lines(&capture, from).len(),
+        2,
+        "both ends log the drained close; closes: {closes:#?}; log: {lines:#?}"
+    );
 }
 
 /// A dial of each end reaches the tie-break, even in one admission.

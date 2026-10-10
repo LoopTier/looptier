@@ -676,6 +676,13 @@ pub struct Daemon {
     /// the close of the stream then surely come before that send.
     #[cfg(any(test, feature = "test-util"))]
     files_input_hold: Mutex<Option<Arc<FilesInputHold>>>,
+    /// The hold of the dialer before each credit frame. Test use only.
+    ///
+    /// A case holds the credit write of the Controller end. The last
+    /// frames of a drained Session then surely reach the socket of the
+    /// Controller before that write.
+    #[cfg(any(test, feature = "test-util"))]
+    dialer_credit_hold: Mutex<Option<Duration>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1984,6 +1991,8 @@ impl Daemon {
             #[cfg(any(test, feature = "test-util"))]
             session_write_stall: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
+            dialer_credit_hold: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
             files_write_end_bound: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             files_input_hold: Mutex::new(None),
@@ -2119,6 +2128,25 @@ impl Daemon {
         if let Ok(mut bound) = self.session_write_stall.lock() {
             *bound = Some(stall);
         }
+    }
+
+    /// Hold the dialer of every new Session before each credit frame.
+    /// Test use only.
+    ///
+    /// A case with a drained peer then reads the last frames of that
+    /// peer before the credit write. Without the half-close it reads the
+    /// reset of the peer there.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_dialer_credit_hold_for_test(&self, hold: Duration) {
+        if let Ok(mut held) = self.dialer_credit_hold.lock() {
+            *held = Some(hold);
+        }
+    }
+
+    /// The hold of the dialer before each credit frame. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn dialer_credit_hold(&self) -> Option<Duration> {
+        self.dialer_credit_hold.lock().ok().and_then(|held| *held)
     }
 
     /// Set the end bound of every later `file put`. Test use only.
@@ -3422,6 +3450,15 @@ pub const PING_DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
 /// that session reads the close.
 const SESSION_WRITE_STALL_SECS: u64 = 30;
 
+/// The wait of a drained Session for the close of its peer.
+///
+/// A loser that carried a stream of its own end drains. It closes on
+/// the wire when the second end closes it. The loop therefore ends its
+/// write half first and reads the last frames of the peer until the
+/// peer closes. A peer that holds the connection open longer than this
+/// bound gets the drop of the socket.
+const DRAIN_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
 /// The silence after which a linked Session probes its peer.
 ///
 /// A Session that received no frame for this long sends a PING. The
@@ -3954,6 +3991,9 @@ struct SessionTaskContext {
     /// simulation lowers the bound, so a case reads a stalled peer
     /// without a long wait.
     write_stall: Duration,
+    /// The hold of the dialer before each credit frame. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    credit_hold: Option<Duration>,
 }
 
 impl SessionTaskContext {
@@ -3998,6 +4038,8 @@ impl SessionTaskContext {
             cancel: None,
             peer_close: None,
             write_stall: Duration::from_secs(SESSION_WRITE_STALL_SECS),
+            #[cfg(any(test, feature = "test-util"))]
+            credit_hold: None,
         }
     }
 }
@@ -4340,6 +4382,37 @@ where
         Err(_) => return Err(SessionCloseReason::WriteStalled),
     }
     refresh_traffic_keys_by(key_update, stream, deadline).await
+}
+
+/// End a drained Session on the wire.
+///
+/// A loser that carries a stream of its own end drains. It closes on
+/// the wire when the second end closes it. At the end of the drain the
+/// last frames of this end are in the socket. The peer can still write
+/// a credit frame for them. A drop of the socket at that point resets
+/// the connection. The peer then loses the frames it did not read.
+///
+/// The call ends the write half, with the close alert of the
+/// transport. It then reads the frames of the peer until the peer
+/// closes. The wait ends at [`DRAIN_CLOSE_WAIT`]. A peer that holds the
+/// connection open longer gets the drop.
+async fn half_close_drained<S>(stream: &mut S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let close = async {
+        if stream.shutdown().await.is_err() {
+            return;
+        }
+        let mut sink = [0u8; 4096];
+        while let Ok(read) = stream.read(&mut sink).await {
+            if read == 0 {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_CLOSE_WAIT, close).await;
 }
 
 /// Refresh the traffic keys of one session inside a deadline.
@@ -4788,6 +4861,8 @@ where
         cancel,
         peer_close,
         write_stall,
+        #[cfg(any(test, feature = "test-util"))]
+        credit_hold,
     } = context;
     // A revocation reaches the end arm of the loop first. That arm
     // ends a Session with no stream of this end at once, so a held
@@ -5562,6 +5637,12 @@ where
                                     // The peer may send that frame
                                     // again, with the charge of a frame.
                                     let granted = lptr_secure::mux::data_charge(bytes as usize);
+                                    // A case holds the credit write of
+                                    // the dialer here.
+                                    #[cfg(any(test, feature = "test-util"))]
+                                    if is_dialer && let Some(hold) = credit_hold {
+                                        tokio::time::sleep(hold).await;
+                                    }
                                     let built = match with_mux(&live, |mux| {
                                         mux.build_credit(stream_id, granted)
                                     }) {
@@ -5709,6 +5790,9 @@ where
         false
     };
     drop(reader);
+    if matches!(reason, SessionCloseReason::Drained) {
+        half_close_drained(&mut stream).await;
+    }
     drop(stream);
     if let Some(terminal) = &terminal {
         terminal.finish(dial_failure.clone());
