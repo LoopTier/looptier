@@ -1322,6 +1322,10 @@ fn tree_input(input: FilePutInput) -> Option<FilesClient> {
 /// writes faster than the Target reads thus waits on its socket. A stop, a
 /// request, a message that does not decode, and the end of the
 /// connection end the client.
+///
+/// Each input decodes as a put input first and as a stop second. A put
+/// chunk, the common input of the hot path, thus decodes once. A stop
+/// input has no `type` field, so it never decodes as a put input.
 async fn read_files_client(
     mut reader: tokio::net::unix::OwnedReadHalf,
     inputs: tokio::sync::mpsc::Sender<FilesClient>,
@@ -1334,13 +1338,13 @@ async fn read_files_client(
         permit.forget();
         let message: Result<ClientMsg, CodecError> = read_msg(&mut reader).await;
         let input = match message {
-            Ok(ClientMsg::Input { body }) => match decode_body::<StopInput>(&body) {
-                Ok(StopInput { stop: true }) => FilesClient::Stop,
-                _ => decode_body::<FilePutInput>(&body)
-                    .ok()
-                    .and_then(tree_input)
+            Ok(ClientMsg::Input { body }) => match decode_body::<FilePutInput>(&body) {
+                Ok(input) => tree_input(input).unwrap_or(FilesClient::Gone),
+                Err(_) => match decode_body::<StopInput>(&body) {
+                    Ok(StopInput { stop: true }) => FilesClient::Stop,
                     // Every other body ends the client.
-                    .unwrap_or(FilesClient::Gone),
+                    _ => FilesClient::Gone,
+                },
             },
             Ok(ClientMsg::Request { .. }) | Err(_) => FilesClient::Gone,
         };
