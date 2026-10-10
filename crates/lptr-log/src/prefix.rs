@@ -210,7 +210,7 @@ mod tests {
     /// match the variable. A missing, malformed, or different value is
     /// no journal.
     #[test]
-    fn journal_stream_compare_needs_the_same_pair() {
+    fn journal_stream_compare_needs_the_same_ids() {
         let stderr = Some((23, 4567));
         assert!(is_journal_stream(Some("23:4567"), stderr));
         assert!(is_journal_stream(Some(" 23:4567\n"), stderr));
