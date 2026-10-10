@@ -328,10 +328,10 @@ impl ClientCertVerifier for PeerVerifier {
         }
         // The wire alert stays uniform. The listener names the reason in
         // its own log, with the short Device ID only.
-        tracing::warn!(
-            "inbound connection closed: {} (peer {})",
-            reason.as_str(),
-            device_id.short()
+        lptr_log::emit!(
+            lptr_log::catalog::INBOUND_CONNECTION_CLOSED_PEER,
+            reason = reason.as_str(),
+            peer = lptr_log::ShortId::new(device_id.short())
         );
         Err(refusal())
     }

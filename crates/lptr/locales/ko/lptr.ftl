@@ -32,8 +32,6 @@ error-identity-signer-unavailable = ID 파일 { $path }에 서명자 "{ $signer 
 # -- Informational messages --
 error-no-data-dir = 데이터 디렉터리를 확인할 수 없습니다
 error-unexpected-reply = 예상치 못한 응답
-error-accept = 연결 수락 중 오류가 발생했습니다: { $detail }
-warn-discovery-unavailable = { $detail }. 이번 실행에서는 검색 기능을 사용할 수 없습니다. 서비스는 검색 기능 없이 계속 실행됩니다
 
 # -- Discovery output --
 header-point = 포인트
@@ -100,8 +98,6 @@ msg-pick-prompt = 1, 2, 3 중에서 선택하세요:
 msg-link-denied-or-failed = 대상이 요청을 거부했거나 검증에 실패했습니다
 msg-link-cancelled = 링크 요청이 취소되었습니다
 msg-link-cancelled-by-requester = 요청자가 링크 요청을 취소했습니다
-msg-handshake-rejections-one = 지난 1초 동안 핸드셰이크 1건이 거부되었습니다
-msg-handshake-rejections = 지난 1초 동안 핸드셰이크 { $count }건이 거부되었습니다
 error-ping-connection-failed = 상대방에 대한 연결이 실패했습니다
 
 # -- Internal error codes --

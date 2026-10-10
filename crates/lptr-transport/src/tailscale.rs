@@ -3330,7 +3330,7 @@ impl NetworkStack for TailscaleNode {
                 // it leaks by design. A second close from the drop of
                 // the node would block the thread of that drop. It
                 // could also run beside the first close.
-                tracing::warn!(target: "tsnet", "the close of the node stopped: {e}");
+                lptr_log::emit!(target: "tsnet", lptr_log::catalog::NODE_CLOSE_STOPPED, error = e);
             }
         })
     }

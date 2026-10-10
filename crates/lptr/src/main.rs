@@ -8,6 +8,7 @@ use lptr::defaults;
 use lptr::i18n::Catalog;
 use lptr_daemon::{Daemon, DaemonError};
 use lptr_ipc::*;
+use lptr_log::{LogLevel, ShortId, catalog as log_lines, emit};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -813,8 +814,13 @@ enum ServiceAction {
     },
     /// Start the service in the foreground.
     ///
-    /// Example: `lptr service run`.
-    Run,
+    /// Example: `lptr service run --log-level debug`.
+    Run {
+        /// The log level of this run: info, debug, or trace. RUST_LOG
+        /// overrides it; the log_level key of service.toml is the default.
+        #[arg(long, value_parser = parse_log_level)]
+        log_level: Option<LogLevel>,
+    },
     /// Show the service state, the manager state, and the binary.
     ///
     /// Example: `lptr service status --json`.
@@ -823,6 +829,11 @@ enum ServiceAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// The `--log-level` value: one of the three level names.
+fn parse_log_level(value: &str) -> Result<LogLevel, String> {
+    value.parse::<LogLevel>().map_err(|error| error.to_string())
 }
 
 #[derive(Subcommand)]
@@ -1000,7 +1011,7 @@ fn main() {
 
     let result = match cli.command {
         Command::Service { action } => match action {
-            ServiceAction::Run => cmd_service_run(&cat, &data_dir),
+            ServiceAction::Run { log_level } => cmd_service_run(&data_dir, log_level),
             ServiceAction::Install { force } => {
                 process::exit(commands::service::run_install(&cat, &data_dir, force))
             }
@@ -2456,19 +2467,41 @@ fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `lptr service run`: start the daemon and keep it running.
-fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
+/// `lptr service run [--log-level <level>]`: start the daemon and keep it
+/// running.
+///
+/// The one log subscriber of the process goes in first. Every line of
+/// the Service then reaches stderr through it. Under the journal stream
+/// each line carries the `<N>` priority prefix. The level comes from
+/// `RUST_LOG`, then `log_level`, then the `log_level` key of
+/// `service.toml`, then `info`.
+fn cmd_service_run(data_dir: &Path, log_level: Option<LogLevel>) -> Result<(), CliError> {
     use lptr_daemon::ipc_server;
 
-    // Install a tracing subscriber so connection errors from spawned
-    // tasks reach stdout as plain log lines.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_ansi(false)
-        .init();
+    let config_level = lptr_log::read_config_level(data_dir);
+    let env_filter = std::env::var(lptr_log::level::ENV_FILTER_VARIABLE).ok();
+    let selection = lptr_log::select(env_filter.as_deref(), log_level, &config_level);
+    let installed = lptr_log::install(&selection)
+        .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+    for warning in &selection.warnings {
+        match warning {
+            lptr_log::LevelWarning::UnknownConfigValue(value) => {
+                emit!(log_lines::LOG_LEVEL_UNKNOWN, value = value);
+            }
+            lptr_log::LevelWarning::ConfigUnreadable(reason) => {
+                emit!(log_lines::LOG_CONFIG_UNREADABLE, reason = reason);
+            }
+            lptr_log::LevelWarning::EnvFilterInvalid { value, error } => {
+                emit!(log_lines::ENV_FILTER_INVALID, value = value, error = error);
+            }
+        }
+    }
+    emit!(
+        log_lines::LOG_SINK_INSTALLED,
+        level = selection.filter,
+        source = selection.source,
+        journal = installed.journal
+    );
 
     ipc_server::ensure_dir_permissions(data_dir).map_err(CliError::Daemon)?;
 
@@ -2477,7 +2510,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     let daemon = Daemon::start(data_dir.to_path_buf()).map_err(CliError::Daemon)?;
 
     let device_id = daemon.identity().device_id().clone();
-    let short_id = device_id.short();
+    let short_id = ShortId::new(device_id.short());
     let display_name = daemon.identity().display_name().to_string();
 
     // The listener policy: the trust store answers for a linked peer, and
@@ -2495,9 +2528,11 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?,
     );
 
-    // Service log lines are English operator diagnostics, not catalog
-    // output. Use plain format strings.
-    eprintln!("service started: {short_id} ({display_name})");
+    // Service log lines are English operator diagnostics from the line
+    // catalog, not message catalog output. The display name is a
+    // `debug` line: an `info` line names the Point by its short ID only.
+    emit!(log_lines::SERVICE_STARTED, short_id = short_id);
+    emit!(log_lines::SERVICE_DISPLAY_NAME, name = display_name);
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
@@ -2524,7 +2559,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
-        println!("service ready: {short_id} port {port}");
+        emit!(log_lines::SERVICE_READY, short_id = short_id, port = port);
 
         // Rejoin saved profiles in the background so the IPC
         // accept loop starts immediately. Retain the handle so
@@ -2534,7 +2569,8 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             rejoin_daemon.rejoin_saved_profiles().await;
         });
 
-        // The catalog for service log lines is English (operator diagnostics).
+        // The detail texts of the transport errors are English: the
+        // Service log never follows the locale of a person.
         let svc_cat = Catalog::english();
 
         let _registration = match lptr_transport::dnssd::register(&device_id, port, true) {
@@ -2544,15 +2580,15 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             }
             Ok((handle, Some(err))) => {
                 let info = lptr_daemon::transport_error_to_info(&err);
-                let rendered = svc_cat.render_transport_error_info(&info);
-                eprintln!("{rendered}; the service will retry in the background");
+                let detail = svc_cat.render_transport_error_info(&info);
+                emit!(log_lines::DISCOVERY_REGISTER_RETRY, detail = detail);
                 daemon.set_advertising(true);
                 Some(handle)
             }
             Err(err) => {
                 let info = lptr_daemon::transport_error_to_info(&err);
-                let rendered = svc_cat.render_transport_error_info(&info);
-                eprintln!("{rendered}; discovery is unavailable for this run");
+                let detail = svc_cat.render_transport_error_info(&info);
+                emit!(log_lines::DISCOVERY_UNAVAILABLE, detail = detail);
                 None
             }
         };
@@ -2566,10 +2602,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         ) {
             Ok(handle) => Some(handle),
             Err(e) => {
-                eprintln!(
-                    "{}",
-                    cat.get1("warn-discovery-unavailable", "detail", &e.to_string())
-                );
+                emit!(log_lines::DISCOVERY_BROWSE_UNAVAILABLE, detail = e);
                 None
             }
         };
@@ -2586,7 +2619,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                             ipc_server.handle_connection(stream).await;
                         }
                         Err(e) => {
-                            eprintln!("{}", svc_cat.error_accept(&e));
+                            emit!(log_lines::ACCEPT_ERROR, detail = e);
                         }
                     }
                 }
@@ -2631,10 +2664,10 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                             lptr_daemon::LinkOnlyEnd::Done(_)
                                             | lptr_daemon::LinkOnlyEnd::Closed => {}
                                             lptr_daemon::LinkOnlyEnd::Failed(e) => {
-                                                eprintln!("link responder: {e}");
+                                                emit!(log_lines::LINK_RESPONDER_FAILED, error = e);
                                             }
                                             lptr_daemon::LinkOnlyEnd::TimedOut => {
-                                                eprintln!("link responder: timed out");
+                                                emit!(log_lines::LINK_RESPONDER_TIMED_OUT);
                                             }
                                         }
                                     }
@@ -2661,14 +2694,14 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                             });
                         }
                         Err(e) => {
-                            eprintln!("{}", svc_cat.error_accept(&e));
+                            emit!(log_lines::ACCEPT_ERROR, detail = e);
                         }
                     }
                 }
                 _ = reject_interval.tick() => {
                     let n = reject_count.swap(0, Ordering::Relaxed);
                     if n > 0 {
-                        eprintln!("{}", svc_cat.msg_handshake_rejections(n));
+                        emit!(log_lines::HANDSHAKE_REJECTIONS, count = n);
                     }
                 }
                 _ = &mut ctrl_c => break,

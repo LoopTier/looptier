@@ -32,8 +32,6 @@ error-identity-signer-unavailable = le fichier d'identité { $path } désigne le
 # -- Informational messages --
 error-no-data-dir = impossible de déterminer le répertoire de données
 error-unexpected-reply = réponse inattendue
-error-accept = erreur d'acceptation : { $detail }
-warn-discovery-unavailable = { $detail } ; la découverte est indisponible pour cette exécution, le service continue sans elle
 
 # -- Discovery output --
 header-point = POINT
@@ -98,8 +96,6 @@ msg-point-removed = point supprimé
 msg-point-removed-hint = pour rétablir le lien avec le point, exécutez `lptr control request <point>` ou `lptr grant add <point>`
 msg-pick-prompt = Choisissez 1, 2 ou 3 :
 msg-link-denied-or-failed = la cible a refusé, ou la vérification a échoué
-msg-handshake-rejections-one = 1 négociation rejetée au cours de la dernière seconde
-msg-handshake-rejections = { $count } négociations rejetées au cours de la dernière seconde
 error-ping-connection-failed = la connexion au pair a échoué
 
 # -- Internal error codes --

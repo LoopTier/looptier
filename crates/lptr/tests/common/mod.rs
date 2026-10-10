@@ -513,6 +513,24 @@ fn abandon_start(child: &mut Child, tracked: &fixture_log::Tracked) {
     tracked.log_stop(end);
 }
 
+/// The `JOURNAL_STREAM` value of one pipe end: `<device>:<inode>`.
+///
+/// The read goes through a duplicate of the descriptor, as the service
+/// reads its own fd 2.
+#[cfg(unix)]
+fn journal_stream_of(writer: &std::io::PipeWriter) -> String {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    let owned = writer
+        .as_fd()
+        .try_clone_to_owned()
+        .expect("duplicate the pipe end");
+    let metadata = std::fs::File::from(owned)
+        .metadata()
+        .expect("the metadata of the pipe end");
+    format!("{}:{}", metadata.dev(), metadata.ino())
+}
+
 /// Every raw byte that one service wrote before it stopped.
 ///
 /// [`ServiceProcess::stop_and_collect`] is the only source of this value.
@@ -605,6 +623,20 @@ pub struct ServiceProcessBuilder {
     data_dir: std::path::PathBuf,
     env_vars: Vec<(String, String)>,
     discovery: LocalDiscovery,
+    args: Vec<String>,
+    stderr: StderrMode,
+    wait_for_ready: bool,
+}
+
+/// How the harness connects the stderr of the service.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StderrMode {
+    /// A pipe that `spawn` creates.
+    Piped,
+    /// A pipe of the harness, named in `JOURNAL_STREAM` as the device
+    /// and inode of its write end. The service then takes stderr for
+    /// the journal stream and prefixes each line.
+    JournalStream,
 }
 
 #[allow(dead_code)]
@@ -626,9 +658,34 @@ impl ServiceProcessBuilder {
         self
     }
 
+    /// Add one argument after `service run`, such as `--log-level`.
+    pub fn arg(mut self, arg: &str) -> Self {
+        self.args.push(arg.to_string());
+        self
+    }
+
+    /// Present the stderr pipe as the journal stream.
+    ///
+    /// The harness creates the pipe and names its write end in
+    /// `JOURNAL_STREAM`, as the systemd user manager does. The service
+    /// then prefixes each line with the `<N>` priority.
+    pub fn stderr_as_journal_stream(mut self) -> Self {
+        self.stderr = StderrMode::JournalStream;
+        self
+    }
+
+    /// Return right after the spawn, without the wait for the ready
+    /// line. A case whose level hides the `info` lines uses this. Such a
+    /// case waits for the service on its own, for example with `lptr
+    /// status`. The port of the process is then 0.
+    pub fn without_ready_wait(mut self) -> Self {
+        self.wait_for_ready = false;
+        self
+    }
+
     /// Spawn the service and wait for the ready line.
     pub fn start(self) -> ServiceProcess {
-        ServiceProcess::start_inner(&self.data_dir, &self.env_vars, self.discovery)
+        ServiceProcess::start_inner(&self)
     }
 }
 
@@ -640,70 +697,91 @@ impl ServiceProcess {
             data_dir: data_dir.to_path_buf(),
             env_vars: Vec::new(),
             discovery: LocalDiscovery::Platform,
+            args: Vec::new(),
+            stderr: StderrMode::Piped,
+            wait_for_ready: true,
         }
     }
 
-    /// Spawn `lptr service run` and wait for the ready line on stdout.
+    /// Spawn `lptr service run` and wait for the ready line on stderr.
     ///
     /// Returns the running process with the bound port. Panics when the
     /// service does not print the ready line within 15 seconds. Both stdout
     /// and stderr are captured in background threads and available via
-    /// `captured_stdout` and `captured_stderr`.
+    /// `captured_stdout` and `captured_stderr`. The service writes every
+    /// log line on stderr; stdout stays empty.
     #[allow(dead_code)]
     pub fn start(data_dir: &std::path::Path) -> Self {
-        Self::start_inner(data_dir, &[], LocalDiscovery::Platform)
+        Self::builder(data_dir).start()
     }
 
-    /// Internal constructor shared by `start` and the builder.
-    fn start_inner(
-        data_dir: &std::path::Path,
-        extra_env: &[(String, String)],
-        discovery: LocalDiscovery,
-    ) -> Self {
+    /// Internal constructor of the builder.
+    fn start_inner(builder: &ServiceProcessBuilder) -> Self {
+        let discovery = builder.discovery;
         let mut cmd = service_command(discovery);
         with_test_history(&mut cmd);
-        cmd.env("LPTR_DATA_DIR", data_dir)
+        cmd.env("LPTR_DATA_DIR", &builder.data_dir)
             .args(["service", "run"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .args(&builder.args)
+            .stdout(Stdio::piped());
+        // The stderr pipe. In the journal form the harness creates the
+        // pipe. The device and inode of its write end are then known
+        // before the spawn, and they go into `JOURNAL_STREAM`.
+        let mut journal_reader = None;
+        match builder.stderr {
+            StderrMode::Piped => {
+                cmd.stderr(Stdio::piped());
+            }
+            StderrMode::JournalStream => {
+                let (reader, writer) = std::io::pipe().expect("a pipe for stderr");
+                cmd.env("JOURNAL_STREAM", journal_stream_of(&writer));
+                cmd.stderr(writer);
+                journal_reader = Some(reader);
+            }
+        }
         if discovery == LocalDiscovery::Blocked {
             // An invalid address stops the contact with the system bus.
             // The Avahi client of the Service then reaches no daemon.
             let bus = format!("unix:path=/nonexistent-{}", std::process::id());
             cmd.env("DBUS_SYSTEM_BUS_ADDRESS", bus);
         }
-        for (key, value) in extra_env {
+        for (key, value) in &builder.env_vars {
             cmd.env(key, value);
         }
         let mut child = cmd.spawn().expect("spawn must succeed");
         let tracked = fixture_log::Tracked::child(&cmd, &child);
 
         let stdout = child.stdout.take().expect("stdout must be piped");
-        let stderr = child.stderr.take().expect("stderr must be piped");
+        let stderr: Box<dyn Read + Send> = match journal_reader {
+            Some(reader) => Box::new(reader),
+            None => Box::new(child.stderr.take().expect("stderr must be piped")),
+        };
 
-        // Buffer stderr in the background, as bytes and as lines.
+        // Buffer stderr in the background, as bytes and as lines. The
+        // channel lets the constructor wait for the ready line. The line
+        // carries the time and the level of the log sink. Under the
+        // journal stream it also carries the `<N>` priority prefix.
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stderr_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr_read_error = Arc::new(Mutex::new(None));
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
         let stderr_reader = capture_stream_with_error(
             stderr,
             Arc::clone(&stderr_bytes),
             Arc::clone(&stderr_lines),
-            None,
+            Some(tx),
             Some(Arc::clone(&stderr_read_error)),
         );
 
-        // Buffer stdout the same way. The channel lets the constructor
-        // wait for the ready line.
+        // Buffer stdout the same way.
         let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stdout_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stdout_read_error = Arc::new(Mutex::new(None));
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
         let stdout_reader = capture_stream_with_error(
             stdout,
             Arc::clone(&stdout_bytes),
             Arc::clone(&stdout_lines),
-            Some(tx),
+            None,
             Some(Arc::clone(&stdout_read_error)),
         );
 
@@ -711,36 +789,42 @@ impl ServiceProcess {
         let deadline = std::time::Instant::now() + timeout;
         let mut port = 0u16;
 
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                abandon_start(&mut child, &tracked);
-                panic!("service did not print ready line within {timeout:?}");
-            }
-            match rx.recv_timeout(remaining) {
-                Ok(line) if line.contains("service ready:") => {
-                    if let Some(port_str) = line.rsplit("port ").next() {
-                        port = port_str
-                            .trim()
-                            .parse()
-                            .expect("port in ready line must be a number");
-                    }
-                    break;
-                }
-                Ok(_) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+        if builder.wait_for_ready {
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
                     abandon_start(&mut child, &tracked);
                     panic!("service did not print ready line within {timeout:?}");
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    abandon_start(&mut child, &tracked);
-                    panic!("service stdout closed before ready line");
+                match rx.recv_timeout(remaining) {
+                    Ok(line) if line.contains("service ready:") => {
+                        if let Some(port_str) = line.rsplit("port ").next() {
+                            port = port_str
+                                .trim()
+                                .parse()
+                                .expect("port in ready line must be a number");
+                        }
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        abandon_start(&mut child, &tracked);
+                        panic!("service did not print ready line within {timeout:?}");
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        abandon_start(&mut child, &tracked);
+                        panic!("service stderr closed before ready line");
+                    }
                 }
             }
         }
         // The listener binds every IPv4 address on the port of the ready
         // line.
-        let tracked = tracked.listen(format!("0.0.0.0:{port}"));
+        let tracked = if port == 0 {
+            tracked
+        } else {
+            tracked.listen(format!("0.0.0.0:{port}"))
+        };
         tracked.log_start();
 
         ServiceProcess {
@@ -899,9 +983,8 @@ impl ServiceProcess {
 
     /// Wait for one line of the service log.
     ///
-    /// The check reads both streams. The service prints its operator
-    /// diagnostics on stderr, and the tracing subscriber writes its
-    /// records on stdout.
+    /// The check reads both streams. The log sink of the service writes
+    /// every line on stderr; stdout stays empty.
     ///
     /// Returns the first line that holds the text, or `None` at the
     /// bound. The reader threads buffer the lines, and they can lag

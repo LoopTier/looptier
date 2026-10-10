@@ -195,15 +195,20 @@ async fn abandon_tailscale_join(log: Arc<lptr_transport::tailscale::NodeLog>, pr
     let closer = tokio::task::spawn_blocking(move || log.abandon_join());
     match tokio::time::timeout(NETWORK_ABANDON_DEADLINE, closer).await {
         Ok(Ok(true)) => {}
-        Ok(Ok(false)) => tracing::warn!(
-            "the abandoned join of profile {profile_id} found no node to close; \
-             the join call closes it"
+        Ok(Ok(false)) => lptr_log::emit!(
+            lptr_log::catalog::ABANDONED_JOIN_NO_NODE,
+            profile = profile_id
         ),
         Ok(Err(e)) => {
-            tracing::warn!("the close of the abandoned join of profile {profile_id} stopped: {e}");
+            lptr_log::emit!(
+                lptr_log::catalog::ABANDONED_JOIN_CLOSE_STOPPED,
+                profile = profile_id,
+                error = e
+            );
         }
-        Err(_) => tracing::warn!(
-            "the abandoned join of profile {profile_id} did not close within the deadline"
+        Err(_) => lptr_log::emit!(
+            lptr_log::catalog::ABANDONED_JOIN_PAST_DEADLINE,
+            profile = profile_id
         ),
     }
 }
@@ -1319,7 +1324,11 @@ impl StreamGate {
         match store.add_link(peer, &key, &name, lptr_trust::store::now_unix()) {
             Ok(()) => GateAnswer::GrantWritten,
             Err(error) => {
-                tracing::warn!(peer = %peer.short(), "the reverse link write failed: {error}");
+                lptr_log::emit!(
+                    lptr_log::catalog::REVERSE_LINK_WRITE_FAILED,
+                    error = error,
+                    peer = lptr_log::ShortId::new(peer.short())
+                );
                 GateAnswer::StoreFailed
             }
         }
@@ -2734,10 +2743,11 @@ impl Daemon {
                         // of Tailscale retires a listener at a record
                         // of another shape. The next listen then builds
                         // a new one.
-                        tracing::warn!(
-                            "overlay accept error on profile {overlay_profile_id}: {e}; \
-                             the next listen follows in {} s",
-                            retry.as_secs()
+                        lptr_log::emit!(
+                            lptr_log::catalog::OVERLAY_ACCEPT_ERROR,
+                            profile = overlay_profile_id,
+                            error = e,
+                            seconds = retry.as_secs()
                         );
                         tokio::time::sleep(retry).await;
                         retry = (retry * 2).min(OVERLAY_LISTEN_RETRY_MAX);
@@ -2880,9 +2890,10 @@ impl Daemon {
                 if let Ok(mut reg) = self.network_registry().lock() {
                     reg.set_state(&profile.id, network::NetworkState::Error, None);
                 }
-                eprintln!(
-                    "profile {} skipped: {} support is not compiled in",
-                    profile.display_name, profile.network_type
+                lptr_log::emit!(
+                    lptr_log::catalog::PROFILE_SKIPPED_NOT_COMPILED,
+                    profile = profile.display_name,
+                    network_type = profile.network_type
                 );
                 continue;
             }
@@ -2918,7 +2929,11 @@ impl Daemon {
                             if let Ok(mut reg) = self.network_registry().lock() {
                                 reg.set_state(&profile.id, network::NetworkState::Error, None);
                             }
-                            eprintln!("profile {} secret read failed: {e}", profile.display_name);
+                            lptr_log::emit!(
+                                lptr_log::catalog::PROFILE_SECRET_READ_FAILED,
+                                profile = profile.display_name,
+                                error = e
+                            );
                             continue;
                         }
                     }
@@ -3075,13 +3090,20 @@ impl Daemon {
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Joining, None);
                     }
-                    eprintln!("rejoined profile: {}", profile.display_name);
+                    lptr_log::emit!(
+                        lptr_log::catalog::PROFILE_REJOINED,
+                        profile = profile.display_name
+                    );
                 }
                 Err(e) => {
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Error, None);
                     }
-                    eprintln!("profile {} failed to rejoin: {e}", profile.display_name);
+                    lptr_log::emit!(
+                        lptr_log::catalog::PROFILE_REJOIN_FAILED,
+                        profile = profile.display_name,
+                        error = e
+                    );
                 }
             }
         }
@@ -3129,10 +3151,13 @@ impl Daemon {
         while let Some(closed) = closes.join_next().await {
             match closed {
                 Ok((_, true)) => {}
-                Ok((profile_id, false)) => tracing::warn!(
-                    "the overlay stack of profile {profile_id} did not close within the deadline"
+                Ok((profile_id, false)) => lptr_log::emit!(
+                    lptr_log::catalog::OVERLAY_STACK_PAST_DEADLINE,
+                    profile = profile_id
                 ),
-                Err(e) => tracing::warn!("the close of an overlay stack stopped: {e}"),
+                Err(e) => {
+                    lptr_log::emit!(lptr_log::catalog::OVERLAY_STACK_CLOSE_STOPPED, error = e)
+                }
             }
         }
         let mut joins = tokio::task::JoinSet::new();
@@ -3642,7 +3667,7 @@ where
     S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
     if let Err(error) = policy.update_if_due(stream).await {
-        tracing::warn!("key update failed: {error}");
+        lptr_log::emit!(lptr_log::catalog::KEY_UPDATE_FAILED, error = error);
         return Err(error);
     }
     Ok(())
@@ -3654,7 +3679,10 @@ where
 pub fn log_handshake_refusal(error: &lptr_secure::SecureError) {
     match error {
         lptr_secure::SecureError::PeerRefused { reason } => {
-            tracing::warn!("inbound connection closed: {}", reason.as_str());
+            lptr_log::emit!(
+                lptr_log::catalog::INBOUND_CONNECTION_CLOSED,
+                reason = reason.as_str()
+            );
         }
         other => tracing::debug!("inbound handshake failed: {other}"),
     }
@@ -3669,9 +3697,9 @@ pub fn log_link_refusal(error: &lptr_trust::TrustError) {
         lptr_trust::TrustError::AlreadyPending
         | lptr_trust::TrustError::LinkExists
         | lptr_trust::TrustError::CooldownActive { .. } => {
-            tracing::warn!(
-                "inbound link closed: {}",
-                lptr_secure::RefusalReason::GateClosed.as_str()
+            lptr_log::emit!(
+                lptr_log::catalog::INBOUND_LINK_CLOSED,
+                reason = lptr_secure::RefusalReason::GateClosed.as_str()
             );
         }
         other => tracing::debug!("inbound link failed: {other}"),
@@ -3734,12 +3762,12 @@ impl std::fmt::Debug for LinkOnlyEnd {
 /// leaves the request in the link manager, so the call logs it.
 fn cancel_closed_flow_request(manager: &Mutex<LinkManager>, request_id: &str) {
     let Ok(mut manager) = manager.lock() else {
-        tracing::warn!("the link manager lock is poisoned; a closed flow keeps its request");
+        lptr_log::emit!(lptr_log::catalog::LINK_MANAGER_LOCK_POISONED);
         return;
     };
     match manager.cancel(request_id) {
         Ok(_) | Err(lptr_trust::TrustError::RequestNotFound { .. }) => {}
-        Err(error) => tracing::warn!("the cancel of a closed link flow failed: {error}"),
+        Err(error) => lptr_log::emit!(lptr_log::catalog::LINK_FLOW_CANCEL_FAILED, error = error),
     }
 }
 
@@ -4656,10 +4684,11 @@ where
             Ok(SendOutcome::Waiting)
         }
         Err(error) => {
-            tracing::warn!(
-                peer = %live.peer_id.short(),
-                stream = stream_id,
-                "the stream carries a body that no frame holds: {error}"
+            lptr_log::emit!(
+                lptr_log::catalog::STREAM_BODY_WITHOUT_FRAME,
+                error = error,
+                peer = lptr_log::ShortId::new(live.peer_id.short()),
+                stream = stream_id
             );
             Ok(SendOutcome::Closed)
         }
@@ -6316,7 +6345,7 @@ pub async fn dial_session_on(
             .record_overlay_peer(profile, peer_id, addr, dial_port)
             .await
     {
-        tracing::warn!("overlay hint save: {error}");
+        lptr_log::emit!(lptr_log::catalog::OVERLAY_HINT_SAVE_FAILED, error = error);
     }
 
     let admitted = daemon
@@ -6325,10 +6354,10 @@ pub async fn dial_session_on(
         .map_err(admission_error_to_dial)?;
     // The log names the network of the new Session and no address.
     let path = PathNetwork::from_profile(connected_profile.as_deref());
-    tracing::info!(
-        peer = %peer_id.short(),
-        network = %daemon.network_name(&path),
-        "session dialed"
+    lptr_log::emit!(
+        lptr_log::catalog::SESSION_DIALED,
+        peer = lptr_log::ShortId::new(peer_id.short()),
+        network = daemon.network_name(&path)
     );
     Ok(admitted)
 }

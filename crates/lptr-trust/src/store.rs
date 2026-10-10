@@ -704,7 +704,7 @@ impl FailureCounter {
                 };
             }
             _ => {
-                tracing::warn!("no readable link state entry, failing closed");
+                lptr_log::emit!(lptr_log::catalog::LINK_STATE_UNREADABLE);
                 return Self::in_max_cooldown(data_dir);
             }
         };
@@ -715,7 +715,7 @@ impl FailureCounter {
                 // A corrupt cooldown file must not clear the cooldown.
                 // Set consecutive to the threshold and cooldown to the
                 // cap, then replace the file.
-                tracing::warn!("corrupt link state file, failing closed: {e}");
+                lptr_log::emit!(lptr_log::catalog::LINK_STATE_CORRUPT, error = e);
                 return Self::in_max_cooldown(data_dir);
             }
         };
@@ -754,7 +754,7 @@ impl FailureCounter {
             data_dir,
         };
         if let Err(e) = recovered.save() {
-            tracing::warn!("failed to write the link state file: {e}");
+            lptr_log::emit!(lptr_log::catalog::LINK_STATE_WRITE_FAILED, error = e);
         }
         recovered
     }
@@ -855,11 +855,11 @@ fn move_retired_state_file(data_dir: &Path) {
         return;
     }
     if let Err(e) = fs::hard_link(&retired, &current) {
-        tracing::warn!("failed to move the retired state file: {e}");
+        lptr_log::emit!(lptr_log::catalog::RETIRED_STATE_MOVE_FAILED, error = e);
         return;
     }
     if let Err(e) = fs::remove_file(&retired) {
-        tracing::warn!("failed to remove the retired state file: {e}");
+        lptr_log::emit!(lptr_log::catalog::RETIRED_STATE_REMOVE_FAILED, error = e);
     }
 }
 
@@ -886,14 +886,22 @@ fn classify_state_file(path: &Path) -> StateEntry {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StateEntry::Absent,
         Err(e) => {
-            tracing::warn!("failed to read the metadata of {}: {e}", path.display());
+            lptr_log::emit!(
+                lptr_log::catalog::STATE_METADATA_READ_FAILED,
+                rel_path = lptr_log::RelPath::file_name(path),
+                error = e
+            );
             return StateEntry::Unreadable;
         }
     }
     match fs::read_to_string(path) {
         Ok(content) => StateEntry::Readable(content),
         Err(e) => {
-            tracing::warn!("failed to read {}: {e}", path.display());
+            lptr_log::emit!(
+                lptr_log::catalog::STATE_READ_FAILED,
+                rel_path = lptr_log::RelPath::file_name(path),
+                error = e
+            );
             StateEntry::Unreadable
         }
     }

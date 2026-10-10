@@ -480,10 +480,6 @@ impl Catalog {
     pub fn error_unexpected_reply(&self) -> String {
         self.get("error-unexpected-reply")
     }
-    /// Error text when the accept loop encounters an error.
-    pub fn error_accept(&self, err: &dyn std::fmt::Display) -> String {
-        self.get1("error-accept", "detail", &err.to_string())
-    }
 
     // -- Discovery output --
 
@@ -902,14 +898,6 @@ impl Catalog {
     /// Detail text when the link failed.
     pub fn msg_link_denied_or_failed(&self) -> String {
         self.get("msg-link-denied-or-failed")
-    }
-    /// Summary line when handshakes were rejected.
-    pub fn msg_handshake_rejections(&self, count: u64) -> String {
-        if count == 1 {
-            self.get("msg-handshake-rejections-one")
-        } else {
-            self.getn1("msg-handshake-rejections", "count", count as i64)
-        }
     }
 
     // -- Status screen --

@@ -388,7 +388,11 @@ impl FilesService {
         let peer = request
             .controller()
             .map_or("", |controller| controller.short_id.as_str());
-        tracing::info!(request = request.kind(), peer, "files request");
+        lptr_log::emit!(
+            lptr_log::catalog::FILES_REQUEST,
+            request = request.kind(),
+            peer = lptr_log::ShortId::new(peer)
+        );
         let Some(home) = self.home() else {
             let _ = send_error(
                 &mut stream,

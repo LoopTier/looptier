@@ -41,6 +41,8 @@ lptr-cap-files = { path = "../lptr-cap-files" }
 lptr-cap-terminal = { path = "../lptr-cap-terminal" }
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
+# The line catalog and the emit macro of the service log.
+lptr-log = { path = "../lptr-log" }
 # The relay of a terminal stream charges each holder message with the
 # credit unit of the wire.
 lptr-proto = { path = "../lptr-proto" }

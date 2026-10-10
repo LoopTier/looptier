@@ -793,11 +793,11 @@ fn report_failed(end: FlowEnd) -> impl FnOnce(TrustError) -> FlowError {
 ///
 /// The line names the role of this end, the request, and the end.
 fn log_flow_end(role: &str, request_id: Option<&str>, end: FlowEnd) {
-    tracing::info!(
-        role,
+    lptr_log::emit!(
+        lptr_log::catalog::LINK_FLOW_ENDED,
+        role = role,
         request = request_id.unwrap_or("none"),
-        end = %end,
-        "link flow ended"
+        end = end
     );
 }
 

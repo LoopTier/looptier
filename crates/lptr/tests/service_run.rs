@@ -401,7 +401,7 @@ fn rejects_version_three_preamble_and_logs_the_word() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut log = String::new();
     while std::time::Instant::now() < deadline {
-        log = svc.captured_stdout().join("\n");
+        log = svc.captured_stderr().join("\n");
         if log.contains(wanted) {
             break;
         }

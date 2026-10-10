@@ -147,7 +147,11 @@ impl BrowseErrorLog {
         if !self.reported.insert(short_id.to_string()) {
             return false;
         }
-        eprintln!("background browse: [{short_id}] {detail}");
+        lptr_log::emit!(
+            lptr_log::catalog::BROWSE_REPORT,
+            short_id = lptr_log::ShortId::new(short_id),
+            detail = detail
+        );
         true
     }
 }

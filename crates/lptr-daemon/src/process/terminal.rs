@@ -984,7 +984,7 @@ async fn answer_without_holder(sender: &StreamSender, request: &SessionMsg, erro
         (SessionMsg::ExecResult { .. }, Some(_)) => error_msg(ERR_RESULT_NOT_FOUND),
         (_, Some(_)) => error_msg(ERR_SESSION_NOT_FOUND),
         (_, None) => {
-            tracing::warn!("session holder unavailable: {error}");
+            lptr_log::emit!(lptr_log::catalog::HOLDER_UNAVAILABLE, error = error);
             error_msg(ERR_HOLDER_UNAVAILABLE)
         }
     };

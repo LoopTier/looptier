@@ -33,8 +33,6 @@ error-identity-signer-unavailable = il file di identità { $path } specifica il 
 # -- Informational messages --
 error-no-data-dir = impossibile determinare la directory dei dati
 error-unexpected-reply = risposta imprevista
-error-accept = errore di accettazione: { $detail }
-warn-discovery-unavailable = { $detail }; il rilevamento non è disponibile per questa esecuzione, il servizio continua senza di esso
 
 # -- Discovery output --
 header-point = PUNTO
@@ -110,8 +108,6 @@ msg-pick-prompt = Scegliere 1, 2 o 3:
 msg-link-denied-or-failed = la destinazione ha rifiutato o la verifica non è riuscita
 msg-link-cancelled = la richiesta di collegamento è stata annullata
 msg-link-cancelled-by-requester = il richiedente ha annullato la richiesta di collegamento
-msg-handshake-rejections-one = 1 handshake rifiutato nell'ultimo secondo
-msg-handshake-rejections = { $count } handshake rifiutati nell'ultimo secondo
 error-ping-connection-failed = connessione al peer non riuscita
 
 # -- Client connector errors --

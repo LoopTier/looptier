@@ -1729,9 +1729,9 @@ impl Daemon {
         // carries the end of its child to the Controller before the
         // Session closes.
         if !self.terminal.wait_flows_closed(&peer, deadline).await {
-            tracing::warn!(
-                peer = %peer.short(),
-                "a terminal flow of the peer stayed past the end bound of the revoke"
+            lptr_log::emit!(
+                lptr_log::catalog::TERMINAL_FLOW_PAST_REVOKE_BOUND,
+                peer = lptr_log::ShortId::new(peer.short())
             );
         }
         // The revoke closes the streams that the peer opened. Each

@@ -1,0 +1,21 @@
+[package]
+name = "lptr-log"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LoopTier service log: one tracing sink, the level sources, and the line catalog."
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+# The `log_level` key of `service.toml`. The CLI crate already brings
+# this parser into the tree.
+toml = "1.1.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
