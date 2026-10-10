@@ -1505,6 +1505,12 @@ const SERVICE_KEYS: &[&str] = &[
     "error-service-manager-unsupported",
     "error-service-start-silent",
     "error-service-sessions-open",
+    "error-service-no-home",
+    "error-service-io-run-tool",
+    "error-service-io-binary-path",
+    "error-service-io-create-folder",
+    "error-service-io-write-file",
+    "error-service-io-remove-file",
 ];
 
 /// Every service manager key exists in English and in each other

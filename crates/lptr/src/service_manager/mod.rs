@@ -8,6 +8,7 @@
 //! user manager ([`systemd`]). The macOS manager comes in a later phase.
 
 use lptr_ipc::{ProcessListParams, ProcessListResult, ServiceInfoResult};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -25,6 +26,9 @@ pub const START_WAIT: Duration = Duration::from_secs(15);
 
 /// The bound for one `service_info` probe of a Service that may run.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The pause between two probes of the start wait.
+const PROBE_PAUSE: Duration = Duration::from_millis(250);
 
 /// A failure of the manager work.
 #[derive(Debug, Error)]
@@ -60,15 +64,46 @@ pub enum ManagerError {
     /// The platform has no manager implementation yet.
     #[error("the service manager of this platform is not supported")]
     Unsupported,
-    /// A file or process error with its context.
-    #[error("{context}: {source}")]
+    /// `HOME` is not set, so the unit folder is unknown.
+    #[error("HOME is not set")]
+    NoHome,
+    /// A file or process error with the operation that failed.
+    #[error("{operation}: {source}")]
     Io {
         /// What the call did.
-        context: String,
+        operation: IoOperation,
         /// The error of the operating system.
         #[source]
         source: std::io::Error,
     },
+}
+
+/// The operation of an IO failure. The message names it with the error
+/// of the operating system as the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IoOperation {
+    /// Run the tool of this name.
+    RunTool(String),
+    /// Read the path of the running binary.
+    BinaryPath,
+    /// Create this folder.
+    CreateFolder(PathBuf),
+    /// Write this file.
+    WriteFile(PathBuf),
+    /// Remove this file.
+    RemoveFile(PathBuf),
+}
+
+impl std::fmt::Display for IoOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IoOperation::RunTool(tool) => write!(f, "run {tool}"),
+            IoOperation::BinaryPath => f.write_str("read the path of the running binary"),
+            IoOperation::CreateFolder(path) => write!(f, "create {}", path.display()),
+            IoOperation::WriteFile(path) => write!(f, "write {}", path.display()),
+            IoOperation::RemoveFile(path) => write!(f, "remove {}", path.display()),
+        }
+    }
 }
 
 /// The host condition that a `no_user_manager` refusal names.
@@ -92,6 +127,7 @@ impl ManagerError {
             ManagerError::SessionsOpen { .. } => "sessions_open",
             ManagerError::ManagerFailed { .. } => "manager_failed",
             ManagerError::Unsupported => "unsupported",
+            ManagerError::NoHome => "no_home",
             ManagerError::Io { .. } => "io",
         }
     }
@@ -146,7 +182,7 @@ impl ToolRunner {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(ManagerError::Io {
-                    context: format!("run {tool}"),
+                    operation: IoOperation::RunTool(tool.to_string()),
                     source: error,
                 });
             }
@@ -294,7 +330,7 @@ pub fn platform_manager(
 /// The absolute path of the running binary.
 pub fn current_binary() -> Result<PathBuf, ManagerError> {
     std::env::current_exe().map_err(|source| ManagerError::Io {
-        context: "read the path of the running binary".to_string(),
+        operation: IoOperation::BinaryPath,
         source,
     })
 }
@@ -324,14 +360,21 @@ pub fn probe_service(data_dir: &Path) -> Option<ServiceInfoResult> {
         .build()
         .ok()?;
     let answer = runtime.block_on(async {
-        let call = crate::client::call_simple(data_dir, lptr_ipc::CMD_SERVICE_INFO);
-        match tokio::time::timeout(PROBE_TIMEOUT, call).await {
-            Ok(Ok(Some(body))) => lptr_ipc::decode_body::<ServiceInfoResult>(&body).ok(),
-            _ => None,
-        }
+        tokio::time::timeout(PROBE_TIMEOUT, probe_once(data_dir))
+            .await
+            .ok()
+            .flatten()
     });
     runtime.shutdown_background();
     answer
+}
+
+/// One `service_info` read with no bound of its own. The caller bounds it.
+async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
+    match crate::client::call_simple(data_dir, lptr_ipc::CMD_SERVICE_INFO).await {
+        Ok(Some(body)) => lptr_ipc::decode_body::<ServiceInfoResult>(&body).ok(),
+        _ => None,
+    }
 }
 
 /// The number of open terminal sessions of the Point of `data_dir`.
@@ -374,17 +417,44 @@ pub fn terminal_session_count(data_dir: &Path) -> usize {
 
 /// Wait for the first `service_info` answer after a managed start.
 ///
-/// The probes repeat until an answer arrives or `bound` passes.
+/// The probes repeat on one runtime until an answer arrives or `bound`
+/// passes. No probe and no pause runs past the bound.
 pub fn wait_for_service(data_dir: &Path, bound: Duration) -> Option<ServiceInfoResult> {
-    let deadline = std::time::Instant::now() + bound;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let answer = runtime.block_on(wait_for_answer(bound, || probe_once(data_dir)));
+    runtime.shutdown_background();
+    answer
+}
+
+/// The probe loop of [`wait_for_service`] on the current runtime.
+///
+/// `probe` starts one read. Each probe gets [`PROBE_TIMEOUT`] at most,
+/// and never more than the remaining time. Each pause is [`PROBE_PAUSE`]
+/// at most, and never more than the remaining time. The loop therefore
+/// ends at `bound` at the latest.
+async fn wait_for_answer<F, Fut, T>(bound: Duration, mut probe: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + bound;
     loop {
-        if let Some(info) = probe_service(data_dir) {
-            return Some(info);
-        }
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if let Ok(Some(answer)) = tokio::time::timeout(remaining.min(PROBE_TIMEOUT), probe()).await
+        {
+            return Some(answer);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::time::sleep(remaining.min(PROBE_PAUSE)).await;
     }
 }
 
@@ -401,4 +471,65 @@ pub fn default_data_dir() -> Option<PathBuf> {
         dirs::data_dir()?
     };
     Some(base.join(crate::defaults::product_dir_name()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A paused-time runtime for the probe loop.
+    fn paused_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a paused runtime")
+    }
+
+    /// A probe that never answers ends the wait at the bound exactly.
+    /// The last probe and the last pause are cut to the remaining time.
+    /// A probe that answers ends the wait at once.
+    ///
+    /// Falsification: give each probe the full `PROBE_TIMEOUT`. The
+    /// elapsed time passes the bound and the first assertion goes RED.
+    #[test]
+    fn the_start_wait_ends_at_the_bound() {
+        let runtime = paused_runtime();
+        let bound = Duration::from_secs(15);
+        let probes = AtomicUsize::new(0);
+        let (answer, elapsed) = runtime.block_on(async {
+            let start = tokio::time::Instant::now();
+            let answer = wait_for_answer(bound, || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<Option<()>>()
+            })
+            .await;
+            (answer, start.elapsed())
+        });
+        assert_eq!(answer, None);
+        assert_eq!(elapsed, bound, "the wait ends at the bound exactly");
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            7,
+            "seven probes fit in the bound"
+        );
+
+        let probes = AtomicUsize::new(0);
+        let (answer, elapsed) = runtime.block_on(async {
+            let start = tokio::time::Instant::now();
+            let answer = wait_for_answer(bound, || {
+                let count = probes.fetch_add(1, Ordering::SeqCst);
+                async move { (count == 2).then_some(7) }
+            })
+            .await;
+            (answer, start.elapsed())
+        });
+        assert_eq!(answer, Some(7));
+        assert_eq!(
+            elapsed,
+            PROBE_PAUSE * 2,
+            "two pauses before the third probe"
+        );
+    }
 }

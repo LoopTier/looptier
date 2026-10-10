@@ -8,7 +8,7 @@
 use lptr::client::{self, ClientError};
 use lptr::i18n::Catalog;
 use lptr::service_manager::{
-    self, HostCondition, LastExit, LingerState, Manager, ManagerError, ManagerStatus,
+    self, HostCondition, IoOperation, LastExit, LingerState, Manager, ManagerError, ManagerStatus,
 };
 use lptr_ipc::{
     CLIENT_CONNECT_TIMEOUT_SECS, CMD_SERVICE_INFO, EXIT_CODE_ERROR, EXIT_CODE_STOPPED,
@@ -56,12 +56,29 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
             0
         }
         None => {
+            // A failed install: the unit stays installed and enabled.
+            // The message names the wait and the unit state of the
+            // manager, so the user sees what the manager did.
+            let state = manager
+                .status()
+                .ok()
+                .map(|status| active_state_text(cat, &status))
+                .unwrap_or_else(|| cat.service_value_unknown());
             eprint_error(
                 cat,
-                &cat.error_service_start_silent(service_manager::START_WAIT.as_secs()),
+                &cat.error_service_start_silent(service_manager::START_WAIT.as_secs(), &state),
             );
             EXIT_CODE_ERROR
         }
+    }
+}
+
+/// The active state of the manager as `active (running)`, or `unknown`.
+fn active_state_text(cat: &Catalog, status: &ManagerStatus) -> String {
+    match (&status.active_state, &status.sub_state) {
+        (Some(active), Some(sub)) => format!("{active} ({sub})"),
+        (Some(active), None) => active.clone(),
+        _ => cat.service_value_unknown(),
     }
 }
 
@@ -247,10 +264,8 @@ fn manager_fields(cat: &Catalog, status: &ManagerStatus) -> String {
         Some(false) => fields.push(cat.service_manager_disabled()),
         None => {}
     }
-    match (&status.active_state, &status.sub_state) {
-        (Some(active), Some(sub)) => fields.push(format!("{active} ({sub})")),
-        (Some(active), None) => fields.push(active.clone()),
-        _ => {}
+    if status.active_state.is_some() {
+        fields.push(active_state_text(cat, status));
     }
     if let Some(pid) = status.pid {
         fields.push(cat.service_manager_pid(pid));
@@ -310,7 +325,9 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
                 None => serde_json::json!({ "path": null, "version_on_disk": null }),
             },
         ),
-        Err(error) => (
+        // The key set stays the same on the failure path: every field
+        // is `null`. The text form carries the reason.
+        Err(_) => (
             serde_json::json!({
                 "kind": null,
                 "name": null,
@@ -321,7 +338,6 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
                 "pid": null,
                 "restarts": null,
                 "last_exit": null,
-                "error": error.code(),
             }),
             serde_json::json!({ "path": null, "version_on_disk": null }),
         ),
@@ -396,7 +412,23 @@ fn error_text(cat: &Catalog, error: &ManagerError) -> String {
             None => cat.error_service_manager_failed(tool, *code),
         },
         ManagerError::Unsupported => cat.error_service_manager_unsupported(),
-        ManagerError::Io { .. } => error.to_string(),
+        ManagerError::NoHome => cat.error_service_no_home(),
+        ManagerError::Io { operation, source } => {
+            let error = source.to_string();
+            match operation {
+                IoOperation::RunTool(tool) => cat.error_service_io_run_tool(tool, &error),
+                IoOperation::BinaryPath => cat.error_service_io_binary_path(&error),
+                IoOperation::CreateFolder(path) => {
+                    cat.error_service_io_create_folder(&path.to_string_lossy(), &error)
+                }
+                IoOperation::WriteFile(path) => {
+                    cat.error_service_io_write_file(&path.to_string_lossy(), &error)
+                }
+                IoOperation::RemoveFile(path) => {
+                    cat.error_service_io_remove_file(&path.to_string_lossy(), &error)
+                }
+            }
+        }
     }
 }
 

@@ -199,6 +199,131 @@ fn install_with_xdg_data_home_names_the_data_dir() {
     );
 }
 
+/// A Service that accepts the socket and never answers. The install
+/// prints one message after the 15 s wait and exits 1. The message
+/// names the wait and the unit state of the manager. The unit stays
+/// installed and enabled.
+///
+/// Falsification: return 0 from `run_install` when the wait gives no
+/// answer. The exit code assertion goes RED.
+#[test]
+fn install_without_an_answer_fails_after_the_wait() {
+    let case = Case::new();
+    let _silent = SilentService::listen(case.data_dir());
+    let tools = FakeTools::builder().write();
+
+    let start = std::time::Instant::now();
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: the service did not answer within 15 seconds of the start; \
+         the manager reports active (running); read: lptr service status\n"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(15),
+        "the install waits the bound: {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "the install ends near the bound: {elapsed:?}"
+    );
+    assert!(case.unit_path().is_file(), "the unit stays installed");
+    let records = tools.records();
+    assert!(
+        records
+            .iter()
+            .any(|line| line == "systemctl --user enable --now lptr.service"),
+        "the unit is enabled: {records:?}"
+    );
+    assert!(
+        !records.iter().any(|line| line.contains("disable")),
+        "the unit stays enabled: {records:?}"
+    );
+}
+
+/// A socket at the place of the Service that accepts each connection
+/// and never answers.
+struct SilentService {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    path: PathBuf,
+}
+
+impl SilentService {
+    fn listen(data_dir: &Path) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let path = data_dir.join("lptr.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+            path,
+        }
+    }
+}
+
+impl Drop for SilentService {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// An IO failure names the operation and the error of the operating
+/// system. The sample is an uninstall whose unit folder refuses the removal.
+///
+/// Falsification: print the IO error through `to_string()` in
+/// `error_text`. The stderr assertion goes RED.
+#[test]
+fn an_io_failure_names_the_operation_and_the_error() {
+    if uid() == 0 {
+        eprintln!("skipped: root ignores the folder mode");
+        return;
+    }
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let folder = case.unit_path().parent().unwrap().to_path_buf();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "uninstall"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "error: cannot remove {}: Permission denied (os error 13)\n",
+            case.unit_path().display()
+        )
+    );
+}
+
 /// A refused linger: the unit is written and enabled. stderr holds one
 /// warning line with the manual command and the last-logout fact. The
 /// exit code is 0.
@@ -417,6 +542,43 @@ fn runtime_dir_unset_names_the_variable() {
         "the manager line is unknown with the variable: {stdout}"
     );
     assert!(tools.records().is_empty(), "no tool was called");
+
+    // The JSON key set is the same on the failure path; every manager
+    // field is null.
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manager = json["manager"].as_object().expect("an object");
+    let mut keys: Vec<&str> = manager.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "active_state",
+            "enabled",
+            "installed",
+            "kind",
+            "last_exit",
+            "name",
+            "pid",
+            "restarts",
+            "sub_state",
+        ],
+        "the manager keys of the failure path"
+    );
+    assert!(
+        manager.values().all(serde_json::Value::is_null),
+        "every manager field is null: {manager:?}"
+    );
+    assert_eq!(
+        json["binary"],
+        serde_json::json!({ "path": null, "version_on_disk": null })
+    );
 }
 
 /// A Service outside the manager blocks `install` and `start`. Both

@@ -457,9 +457,16 @@ error-service-not-installed = the service is not installed; run: lptr service in
 error-service-manager-failed = { $tool } exited with code { $code }
 error-service-manager-failed-detail = { $tool } exited with code { $code }: { $detail }
 error-service-manager-unsupported = the service manager of this platform is not supported yet; run: lptr service run
-error-service-start-silent = the service did not answer within { $secs } seconds of the start; read: lptr service status
+error-service-start-silent = the service did not answer within { $secs } seconds of the start; the manager reports { $state }; read: lptr service status
 error-service-sessions-open =
     { $count ->
         [one] one terminal session is open on this point and this command ends it; run it again with --force
        *[other] { $count } terminal sessions are open on this point and this command ends them; run it again with --force
     }
+
+error-service-no-home = HOME is not set; the unit folder is unknown
+error-service-io-run-tool = cannot run { $tool }: { $error }
+error-service-io-binary-path = cannot read the path of the running binary: { $error }
+error-service-io-create-folder = cannot create { $path }: { $error }
+error-service-io-write-file = cannot write { $path }: { $error }
+error-service-io-remove-file = cannot remove { $path }: { $error }

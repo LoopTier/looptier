@@ -1112,8 +1112,46 @@ impl Catalog {
         self.get("error-service-manager-unsupported")
     }
     /// The failure when the started Service does not answer in time.
-    pub fn error_service_start_silent(&self, secs: u64) -> String {
-        self.getn1("error-service-start-silent", "secs", secs as i64)
+    /// `state` is the active state of the manager.
+    pub fn error_service_start_silent(&self, secs: u64, state: &str) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("secs", FluentValue::from(secs as i64));
+        args.insert("state", FluentValue::String(state.into()));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("error-service-start-silent", args),
+        )
+    }
+    /// The failure when `HOME` is not set.
+    pub fn error_service_no_home(&self) -> String {
+        self.get("error-service-no-home")
+    }
+    /// The failure when a tool cannot start.
+    pub fn error_service_io_run_tool(&self, tool: &str, error: &str) -> String {
+        self.get2("error-service-io-run-tool", "tool", tool, "error", error)
+    }
+    /// The failure when the path of the running binary cannot be read.
+    pub fn error_service_io_binary_path(&self, error: &str) -> String {
+        self.get1("error-service-io-binary-path", "error", error)
+    }
+    /// The failure when a folder cannot be created.
+    pub fn error_service_io_create_folder(&self, path: &str, error: &str) -> String {
+        self.get2(
+            "error-service-io-create-folder",
+            "path",
+            path,
+            "error",
+            error,
+        )
+    }
+    /// The failure when a file cannot be written.
+    pub fn error_service_io_write_file(&self, path: &str, error: &str) -> String {
+        self.get2("error-service-io-write-file", "path", path, "error", error)
+    }
+    /// The failure when a file cannot be removed.
+    pub fn error_service_io_remove_file(&self, path: &str, error: &str) -> String {
+        self.get2("error-service-io-remove-file", "path", path, "error", error)
     }
     /// The refusal of a command that would end open terminal sessions.
     pub fn error_service_sessions_open(&self, count: usize) -> String {
@@ -1180,6 +1218,12 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-manager-unsupported",
     "error-service-start-silent",
     "error-service-sessions-open",
+    "error-service-no-home",
+    "error-service-io-run-tool",
+    "error-service-io-binary-path",
+    "error-service-io-create-folder",
+    "error-service-io-write-file",
+    "error-service-io-remove-file",
 ];
 
 /// Collect the message keys of one Fluent catalog.

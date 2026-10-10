@@ -3,8 +3,8 @@
 
 use super::files::{UnitFile, unit_dir};
 use super::{
-    BinaryInfo, HostCondition, InstallReport, LastExit, LingerState, Manager, ManagerError,
-    ManagerStatus, ToolRunner, UNIT_NAME,
+    BinaryInfo, HostCondition, InstallReport, IoOperation, LastExit, LingerState, Manager,
+    ManagerError, ManagerStatus, ToolRunner, UNIT_NAME,
 };
 use std::fs;
 use std::io::Write;
@@ -51,10 +51,7 @@ impl Systemd {
 
     /// The path of the unit file.
     fn unit_path(&self) -> Result<PathBuf, ManagerError> {
-        let dir = unit_dir().ok_or_else(|| ManagerError::Io {
-            context: "find the user unit folder".to_string(),
-            source: std::io::Error::other("HOME is not set"),
-        })?;
+        let dir = unit_dir().ok_or(ManagerError::NoHome)?;
         Ok(dir.join(UNIT_NAME))
     }
 
@@ -181,7 +178,7 @@ impl Manager for Systemd {
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "disable", "--now", UNIT_NAME])?;
         fs::remove_file(&path).map_err(|source| ManagerError::Io {
-            context: format!("remove {}", path.display()),
+            operation: IoOperation::RemoveFile(path.clone()),
             source,
         })?;
         self.runner
@@ -299,17 +296,17 @@ fn exec_start_path(value: &str) -> Option<PathBuf> {
 /// step. The manager never reads a half-written unit.
 fn write_unit(path: &Path, text: &str) -> Result<(), ManagerError> {
     let dir = path.parent().ok_or_else(|| ManagerError::Io {
-        context: format!("find the folder of {}", path.display()),
+        operation: IoOperation::WriteFile(path.to_path_buf()),
         source: std::io::Error::other("the unit path has no folder"),
     })?;
     fs::create_dir_all(dir).map_err(|source| ManagerError::Io {
-        context: format!("create {}", dir.display()),
+        operation: IoOperation::CreateFolder(dir.to_path_buf()),
         source,
     })?;
     let temp = dir.join(format!(".{UNIT_NAME}.{}.tmp", std::process::id()));
     let result = write_temp_unit(&temp, text).and_then(|()| {
         fs::rename(&temp, path).map_err(|source| ManagerError::Io {
-            context: format!("write {}", path.display()),
+            operation: IoOperation::WriteFile(path.to_path_buf()),
             source,
         })
     });
@@ -322,7 +319,7 @@ fn write_unit(path: &Path, text: &str) -> Result<(), ManagerError> {
 /// Write the text of the unit to the temporary file and set mode 0644.
 fn write_temp_unit(temp: &Path, text: &str) -> Result<(), ManagerError> {
     let io_error = |source| ManagerError::Io {
-        context: format!("write {}", temp.display()),
+        operation: IoOperation::WriteFile(temp.to_path_buf()),
         source,
     };
     let mut file = fs::OpenOptions::new()
