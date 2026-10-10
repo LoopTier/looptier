@@ -652,6 +652,88 @@ fn start_silent_responder(owner_allows: bool) -> BoundCase {
     }
 }
 
+/// A listed request has its decision entry.
+///
+/// The responder creates the inbound request and registers its
+/// decision entry in one lock of the link manager. A lister that reads
+/// the requests of the manager therefore never sees a request before
+/// its entry. The case holds the registration for a moment. A lister
+/// reads the requests the whole time, as `grant requests` does. It then
+/// looks the first listed request up in the entries, as `grant allow`
+/// does. The listed request has its entry.
+///
+/// Falsification: in `respond`, call `on_request_created` after the
+/// lock of the link manager ended. The lister then sees the request
+/// during the hold, with no entry, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listed_request_has_its_decision_entry() {
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let (local_io, peer_io) = duplex(DUPLEX_SIZE);
+    let target = local.id.clone();
+    let script = tokio::spawn(async move {
+        let mut script = Script::dial(peer_io, &target, LinkKind::Control).await?;
+        script.expect(is_info).await?;
+        Some(script)
+    });
+    // The decision entries, as the registry of a Service holds them.
+    let entries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let registered = Arc::clone(&entries);
+    let manager = Arc::clone(&stores.manager);
+    let outcome = outcome_with(&peer, Some(MATERIAL));
+    let flow = tokio::spawn(async move {
+        let mut io = local_io;
+        let _ = wire::run_responder(
+            &mut io,
+            outcome,
+            "Local",
+            &manager,
+            std::future::pending::<ResponderDecision>(),
+            |_id, _cards, _true_index| async move { None },
+            move |id: &str| {
+                // The hold widens the window between the request and
+                // its entry.
+                std::thread::sleep(Duration::from_millis(200));
+                registered
+                    .lock()
+                    .expect("the entries lock must hold")
+                    .push(id.to_string());
+            },
+        )
+        .await;
+    });
+    let manager = Arc::clone(&stores.manager);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (listed, found) = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the request must appear in the list"
+        );
+        // A held lock is a list that waits; the lister tries again.
+        let listed = match manager.try_lock() {
+            Ok(mgr) => mgr
+                .inbound_requests()
+                .first()
+                .map(|request| request.id_hex()),
+            Err(_) => None,
+        };
+        if let Some(id) = listed {
+            let found = entries
+                .lock()
+                .expect("the entries lock must hold")
+                .contains(&id);
+            break (id, found);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    flow.abort();
+    script.abort();
+    let _ = flow.await;
+    let _ = script.await;
+    assert!(found, "the listed request {listed} has its decision entry");
+}
+
 /// Start a control initiator whose target goes silent.
 ///
 /// With `target_allows` the target starts the verification and then

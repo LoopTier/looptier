@@ -987,7 +987,9 @@ impl ResponderResult {
 /// 3. Sends its own link_info.
 /// 4. Creates the inbound pending request in the LinkManager.
 /// 5. Calls `on_request_created` with the request ID so the caller can
-///    register the rendezvous channels in the decision registry.
+///    register the rendezvous channels in the decision registry. The
+///    call runs under the lock of the link manager that created the
+///    request.
 /// 6. Awaits the `decision` future for the allow/deny signal, bounded by
 ///    the remaining pending window. No decision within the window sends
 ///    `LinkDeny` and cleans the slot.
@@ -1002,10 +1004,12 @@ impl ResponderResult {
 /// The callback is async so the daemon can wait for a human pick over a
 /// cross-process channel without blocking a tokio worker.
 ///
-/// The `on_request_created` callback fires once, right after
-/// `create_inbound`, with the request ID as the argument. The daemon uses
-/// it to register the decision and card/pick channels in the per-request
-/// rendezvous registry.
+/// The `on_request_created` callback fires once, with the request ID as
+/// the argument. It runs inside the lock of the link manager that ran
+/// `create_inbound`. The daemon uses it to register the decision and card/pick
+/// channels in the per-request rendezvous registry. A list of the
+/// requests of the manager therefore never shows a request before its
+/// entry exists. The callback must not lock the link manager.
 ///
 /// This form runs no action at the verified pick, and it shows no
 /// symbols. A flow of the grant kind shows the three symbols at this
@@ -1196,12 +1200,18 @@ where
     // Create the inbound pending request. A record that already holds
     // the marker of this flow denies the request with that reason. The
     // deny writes nothing and creates no request.
+    //
+    // The caller registers its decision entry under the same lock. A
+    // list of the requests of the manager therefore never shows a
+    // request before its entry exists. An allow that follows the list
+    // at once finds the entry.
     let created = {
         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
             context: "lock link manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
         mgr.create_inbound(&peer_id, outcome.clone(), &peer_name, kind)
+            .inspect(|request_id| on_request_created(request_id.as_str()))
     };
     let request_id = match created {
         Ok(id) => id,
@@ -1223,9 +1233,6 @@ where
 
     // The guard ends the request on every early return below.
     let mut guard = RequestGuard::arm(manager, &request_id);
-
-    // Notify the caller so it can register the rendezvous channels.
-    on_request_created(&request_id);
 
     // Compute the remaining pending window. The request deadline was set
     // by create_inbound; use whatever time is left.

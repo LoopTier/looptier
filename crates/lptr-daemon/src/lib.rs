@@ -386,8 +386,10 @@ impl InboundDecisionRegistry {
 
     /// Register a new rendezvous entry for the given request ID.
     ///
-    /// The wire task calls this from the `on_request_created` callback
-    /// right after `create_inbound` in the link manager.
+    /// The wire task calls this from the `on_request_created` callback,
+    /// under the lock of the link manager that created the request. The
+    /// lock of the registry therefore nests inside the lock of the link
+    /// manager. No call of the registry takes the link manager.
     pub fn register(
         &self,
         request_id: &str,
