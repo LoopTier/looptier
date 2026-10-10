@@ -710,19 +710,23 @@ mod pasteboard_guard {
     }
 }
 
+/// One item of a board in memory: each type with its data. A type that
+/// the board cannot give holds no data.
+type StoredItem = Vec<(String, Option<Vec<u8>>)>;
+
+/// One item of a board in memory, as a case writes it.
+type GivenItem<'a> = Vec<(&'a str, Option<&'a [u8]>)>;
+
 /// A pasteboard in memory, for the cases of the guard on every platform.
-///
-/// Each item holds its types with the data, or with no data for a type
-/// that the board cannot give.
 #[derive(Default)]
 struct MemoryBoard {
     /// The items, in their order.
-    items: std::sync::Mutex<Vec<Vec<(String, Option<Vec<u8>>)>>>,
+    items: std::sync::Mutex<Vec<StoredItem>>,
 }
 
 impl MemoryBoard {
     /// A board with these items.
-    fn with(items: Vec<Vec<(&str, Option<&[u8]>)>>) -> Self {
+    fn with(items: Vec<GivenItem<'_>>) -> Self {
         let items = items
             .into_iter()
             .map(|item| {
@@ -737,7 +741,7 @@ impl MemoryBoard {
     }
 
     /// The items of the board now.
-    fn items(&self) -> Vec<Vec<(String, Option<Vec<u8>>)>> {
+    fn items(&self) -> Vec<StoredItem> {
         self.items.lock().expect("the board lock must hold").clone()
     }
 }
