@@ -180,14 +180,13 @@ fn read_go_version(go_mod: &std::path::Path) -> Option<String> {
 
 #[cfg(feature = "net-tailscale")]
 fn which_go() -> Option<String> {
-    for candidate in &["go"] {
-        if std::process::Command::new(candidate)
-            .arg("version")
-            .output()
-            .is_ok()
-        {
-            return Some(candidate.to_string());
-        }
+    let candidate = "go";
+    if std::process::Command::new(candidate)
+        .arg("version")
+        .output()
+        .is_ok()
+    {
+        return Some(candidate.to_string());
     }
     None
 }
