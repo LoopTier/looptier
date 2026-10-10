@@ -775,8 +775,8 @@ fn reinstall_rewrites_and_restarts() {
 
 /// The version on disk comes from `<path> --version` of the binary that
 /// the unit names, not from the running Service. A fake executable at
-/// the unit path prints a distinct version, and `service status` shows
-/// it beside the running version in the text and in the JSON.
+/// the unit path prints a distinct version. `service status` shows it
+/// beside the running version in the text and in the JSON.
 ///
 /// Falsification: fill `version_on_disk` with the compiled version in
 /// `Systemd::status`. The binary line assertion goes RED.
