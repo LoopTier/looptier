@@ -1767,14 +1767,12 @@ impl FilesTarget<'_> {
     }
 
     /// Count one input of the client of a tree write. Hold before its
-    /// send when a test set a hold at it.
+    /// send when a test set a hold at it. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
     async fn hold_input(&mut self) {
-        #[cfg(any(test, feature = "test-util"))]
-        {
-            self.inputs += 1;
-            if let Some(hold) = self.input_hold.as_ref() {
-                hold.hold(self).await;
-            }
+        self.inputs += 1;
+        if let Some(hold) = self.input_hold.as_ref() {
+            hold.hold(self).await;
         }
     }
 
@@ -2274,6 +2272,7 @@ async fn relay_tree_write(
                     // the write.
                     Some(FilesClient::Gone | FilesClient::Stop) | None => return Ok(()),
                 };
+                #[cfg(any(test, feature = "test-util"))]
                 target.hold_input().await;
                 for message in messages {
                     let Ok(body) = encode(&message) else {
