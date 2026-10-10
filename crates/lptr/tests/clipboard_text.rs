@@ -650,3 +650,113 @@ async fn gate_errors() {
     let answer = raw_get(fixture.controllers[0].dir(), &fixture.target_prefix()).await;
     assert_eq!(refused_code(answer), "no_provider");
 }
+
+/// Run one pasteboard tool of macOS with optional input, and read its
+/// output as text.
+#[cfg(target_os = "macos")]
+fn pasteboard_tool(tool: &str, input: Option<&str>) -> Option<String> {
+    let mut child = std::process::Command::new(tool)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(text) = input {
+            stdin.write_all(text.as_bytes()).ok()?;
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The live write and read paths of the general pasteboard on macOS.
+///
+/// The Target Service runs in this process. The process is a child of
+/// the shell or of the ssh session that started the test, not the
+/// LaunchAgent. A set writes the pasteboard through the real platform,
+/// and `pbpaste` shows the text. A local copy with `pbcopy` reaches a
+/// get as an item of the Target. A refused read names the "Paste from
+/// Other Apps" setting. The case passes on both outcomes and prints
+/// which one it saw.
+///
+/// Falsification: drop the origin mark from the write in
+/// `platform/macos.rs`. The origin assertion of the first get goes RED.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs in a Mac window only; it replaces the general pasteboard with one test string"]
+async fn macos_paths() {
+    let fixture = Fixture::start(1).await;
+    let controller = &fixture.controllers[0];
+    let denied = english().get("error-clipboard-pasteboard-denied");
+    let probe = format!("looptier probe {}", std::process::id());
+
+    let set = clipboard(&fixture, 0, &["set", &probe]).await;
+    eprintln!(
+        "macos_paths: set exit {} stderr {:?}",
+        set.code,
+        set.stderr.trim()
+    );
+    let pasted = pasteboard_tool("pbpaste", None);
+    eprintln!("macos_paths: pbpaste after the set {pasted:?}");
+    if set.code == 0 {
+        assert_eq!(
+            pasted.as_deref(),
+            Some(probe.as_str()),
+            "the local paste shows the set text"
+        );
+        let get = clipboard(&fixture, 0, &["get", "--json"]).await;
+        eprintln!(
+            "macos_paths: get after the set exit {} stdout {} stderr {:?}",
+            get.code,
+            String::from_utf8_lossy(&get.stdout).trim(),
+            get.stderr.trim()
+        );
+        if get.code == 0 {
+            let json = json_of(&get);
+            assert_eq!(json["text"], probe, "{json}");
+            assert_eq!(json["origin"]["kind"], "controller", "{json}");
+            assert_eq!(json["origin"]["short_id"], controller.short_id(), "{json}");
+            assert_eq!(json["concealed"], false, "{json}");
+        } else {
+            assert_eq!(get.code, 1, "{}", get.stderr);
+            assert!(
+                get.stderr.contains(&denied),
+                "a refused read names the setting: {}",
+                get.stderr
+            );
+        }
+    } else {
+        assert_eq!(set.code, 1, "{}", set.stderr);
+        assert!(
+            set.stderr.contains(&denied),
+            "a refused write names the setting: {}",
+            set.stderr
+        );
+    }
+
+    let copied = pasteboard_tool("pbcopy", Some("world"));
+    assert_eq!(copied.as_deref(), Some(""), "the local copy passes");
+    let get = clipboard(&fixture, 0, &["get", "--json"]).await;
+    eprintln!(
+        "macos_paths: get after the local copy exit {} stdout {} stderr {:?}",
+        get.code,
+        String::from_utf8_lossy(&get.stdout).trim(),
+        get.stderr.trim()
+    );
+    if get.code == 0 {
+        let json = json_of(&get);
+        assert_eq!(json["text"], "world", "{json}");
+        assert_eq!(json["origin"], serde_json::json!({ "kind": "target" }));
+    } else {
+        assert_eq!(get.code, 1, "{}", get.stderr);
+        assert!(
+            get.stderr.contains(&denied),
+            "a refused read names the setting: {}",
+            get.stderr
+        );
+    }
+}
