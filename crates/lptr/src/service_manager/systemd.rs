@@ -137,6 +137,16 @@ impl Manager for Systemd {
         self.unit.text()
     }
 
+    fn is_installed(&self) -> bool {
+        self.unit_path().is_ok_and(|path| path.is_file())
+    }
+
+    fn ends_terminal_sessions(&self) -> bool {
+        // The unit sets no `KillMode=`. The default `control-group`
+        // kills every process of the unit at a stop, the holder too.
+        true
+    }
+
     fn install(&self) -> Result<InstallReport, ManagerError> {
         self.check_manager()?;
         self.refuse_foreground_service()?;

@@ -102,6 +102,21 @@ pub const NETWORK_CLOSE_DEADLINE: Duration = Duration::from_secs(8);
 /// time, so the bound covers all of them.
 const OVERLAY_TASK_DEADLINE: Duration = Duration::from_secs(2);
 
+/// The time bound for the rejoin task at shutdown.
+///
+/// The rejoin of the saved profiles runs on a task of its own. The stop
+/// sets the shutdown flag, and the task then ends at its next check.
+/// A blocking join has no cancel point, so the wait carries this bound.
+pub const REJOIN_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// The time bound for the stop of the clipboard actor at shutdown.
+///
+/// The actor waits [`lptr_cap_clipboard::ACTOR_STOP_WAIT`] for its own
+/// thread. This value adds one second, so the step stays bounded when
+/// the blocking task itself is late.
+pub const CLIPBOARD_STOP_WAIT: Duration =
+    Duration::from_secs(lptr_cap_clipboard::ACTOR_STOP_WAIT.as_secs() + 1);
+
 /// The first wait of an overlay accept loop after a failed listen.
 ///
 /// A failed listen of an open stack can succeed on a later call. The
@@ -3248,6 +3263,37 @@ impl Daemon {
         if let Ok(mut sessions) = self.sessions.lock() {
             *sessions = lptr_secure::session::SessionTable::new(self.identity.device_id().clone());
         }
+    }
+
+    /// Run the stop of this Service, in order.
+    ///
+    /// The steps are the first stop step of `service run`:
+    ///
+    /// 1. End every Session ([`Daemon::stop_sessions`]): the shutdown
+    ///    flag blocks the pending admissions, the command channels drop,
+    ///    and the Session table clears.
+    /// 2. Wait for the rejoin task under [`REJOIN_STOP_WAIT`]. The flag
+    ///    of step 1 stops its inserts; this wait lets it end.
+    /// 3. Close every overlay stack ([`Daemon::shutdown_overlays`]).
+    /// 4. Stop the clipboard actor under [`CLIPBOARD_STOP_WAIT`]. The
+    ///    actor gives up an owned selection and joins its thread.
+    ///
+    /// `rejoin` is the task of [`Daemon::rejoin_saved_profiles`], when
+    /// the caller started one. `service run` calls this method, and a
+    /// simulation calls the same code. The discovery teardown and the
+    /// socket removal stay with the caller: they hold no daemon state.
+    pub async fn shutdown(&self, rejoin: Option<tokio::task::JoinHandle<()>>) {
+        self.stop_sessions();
+        if let Some(rejoin) = rejoin {
+            let _ = tokio::time::timeout(REJOIN_STOP_WAIT, rejoin).await;
+        }
+        self.shutdown_overlays().await;
+        let clipboard = Arc::clone(&self.clipboard);
+        let _ = tokio::time::timeout(
+            CLIPBOARD_STOP_WAIT,
+            tokio::task::spawn_blocking(move || clipboard.stop()),
+        )
+        .await;
     }
 
     /// Return the link direction of every record that holds a marker.

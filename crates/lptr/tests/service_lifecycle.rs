@@ -68,7 +68,8 @@ fn stale_socket_replaced() {
     // The service must be ready (the ready line was already parsed by start).
 }
 
-/// Signal shutdown removes the socket file and exits 0.
+/// Signal shutdown removes the socket file and exits 0 within the
+/// bound of the stop.
 #[test]
 fn signal_shutdown() {
     let tmp = TempDir::new().unwrap();
@@ -88,7 +89,38 @@ fn signal_shutdown() {
         status.is_some(),
         "service must exit within 5 seconds of SIGTERM"
     );
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(0),
+        "the service exits 0 on SIGTERM"
+    );
 
     // The socket file must be removed.
     assert!(!sock_path.exists(), "socket must be removed after shutdown");
+}
+
+/// The stop of `service run` is the one daemon method, not an inline
+/// copy of its steps. The source of the binary calls `shutdown` and
+/// holds no call of the steps that it covers.
+///
+/// Falsification: call `stop_sessions` before `shutdown` in the stop
+/// sequence of `main.rs`. The inline-copy assertion goes RED.
+#[test]
+fn service_run_calls_the_daemon_shutdown() {
+    let source = include_str!("../src/main.rs");
+    assert!(
+        source.contains("daemon.shutdown(Some(_rejoin_handle)).await"),
+        "service run calls the daemon stop method"
+    );
+    for step in [
+        ".stop_sessions()",
+        ".shutdown_overlays()",
+        ".signal_shutdown()",
+        "clipboard.stop()",
+    ] {
+        assert!(
+            !source.contains(step),
+            "main.rs holds no inline copy of the step {step}"
+        );
+    }
 }

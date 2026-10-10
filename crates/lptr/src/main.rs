@@ -778,11 +778,19 @@ enum ServiceAction {
     /// Register the service with the service manager and start it.
     ///
     /// Example: `lptr service install`.
-    Install,
+    Install {
+        /// End the open terminal sessions of this Point on a reinstall (Linux).
+        #[arg(long)]
+        force: bool,
+    },
     /// Stop the managed service and remove its registration. The data stays.
     ///
     /// Example: `lptr service uninstall`.
-    Uninstall,
+    Uninstall {
+        /// End the open terminal sessions of this Point (Linux).
+        #[arg(long)]
+        force: bool,
+    },
     /// Start the managed service and enable its start at boot.
     ///
     /// Example: `lptr service start`.
@@ -790,12 +798,16 @@ enum ServiceAction {
     /// Stop the managed service. It stays down through a reboot.
     ///
     /// Example: `lptr service stop`.
-    Stop,
+    Stop {
+        /// End the open terminal sessions of this Point (Linux).
+        #[arg(long)]
+        force: bool,
+    },
     /// Restart the managed service.
     ///
     /// Example: `lptr service restart --force`.
     Restart {
-        /// End the open terminal sessions of this Point.
+        /// End the open terminal sessions of this Point (Linux).
         #[arg(long)]
         force: bool,
     },
@@ -989,19 +1001,18 @@ fn main() {
     let result = match cli.command {
         Command::Service { action } => match action {
             ServiceAction::Run => cmd_service_run(&cat, &data_dir),
-            ServiceAction::Install => {
-                process::exit(commands::service::run_install(&cat, &data_dir))
+            ServiceAction::Install { force } => {
+                process::exit(commands::service::run_install(&cat, &data_dir, force))
             }
-            ServiceAction::Uninstall => {
-                process::exit(commands::service::run_uninstall(&cat, &data_dir))
+            ServiceAction::Uninstall { force } => {
+                process::exit(commands::service::run_uninstall(&cat, &data_dir, force))
             }
             ServiceAction::Start => process::exit(commands::service::run_start(&cat, &data_dir)),
-            ServiceAction::Stop => process::exit(commands::service::run_stop(&cat, &data_dir)),
-            // The terminal session check of a restart comes with the
-            // restart policy. `--force` is accepted now, so scripts keep
-            // their form.
-            ServiceAction::Restart { force: _ } => {
-                process::exit(commands::service::run_restart(&cat, &data_dir))
+            ServiceAction::Stop { force } => {
+                process::exit(commands::service::run_stop(&cat, &data_dir, force))
+            }
+            ServiceAction::Restart { force } => {
+                process::exit(commands::service::run_restart(&cat, &data_dir, force))
             }
             ServiceAction::Status { json } => {
                 process::exit(commands::service::run_status(&cat, &data_dir, json))
@@ -2671,28 +2682,18 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         // process of the session holder. The close of a session ends the
         // relay of each streamed exec, and the holder then ends its child.
 
-        // 1. Block pending admissions, drop the command channels, and
-        //    close every open Session.
-        daemon.stop_sessions();
-
-        // 1b. Signal the cooperative shutdown flag so the rejoin task
-        //     stops inserting stacks, then wait for it with a bounded
-        //     timeout. JoinHandle::abort has no effect on a running
-        //     spawn_blocking task, so cooperative cancellation is used.
-        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(10), _rejoin_handle).await;
-
-        // 2. Stop the background browse and drop the discovery
+        // 1. Stop the background browse and drop the discovery
         //    registration (unregister the DNS-SD advertisement). Each
         //    handle is an Option. The drop of a handle stops its
         //    thread. It joins that thread under a bound of two
         //    seconds.
         //
-        //    The two drops run beside the close of the overlay stacks
-        //    below. They block their thread, and they need nothing
-        //    from the overlay, so a thread of their own carries them.
-        //    A close that runs to its deadline would otherwise add
-        //    its time to theirs. A spawn that fails drops the closure
-        //    at once, and the two drops then run on this thread.
+        //    The two drops run beside the daemon stop below. They
+        //    block their thread, and they need nothing from the
+        //    daemon, so a thread of their own carries them. A close
+        //    that runs to its deadline would otherwise add its time
+        //    to theirs. A spawn that fails drops the closure at once,
+        //    and the two drops then run on this thread.
         let discovery_stop = std::thread::Builder::new()
             .name("lptr-stop-discovery".to_string())
             .spawn(move || {
@@ -2700,29 +2701,23 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                 drop(_registration);
             });
 
-        // 3. Shut down overlay stacks and join accept tasks.
-        daemon.shutdown_overlays().await;
+        // 2. The daemon stop. It blocks pending admissions, drops the
+        //    command channels, and closes every open Session. It waits
+        //    for the rejoin task under its bound. It closes the overlay
+        //    stacks and joins their accept tasks. It stops the
+        //    clipboard actor. Each step carries its own bound.
+        daemon.shutdown(Some(_rejoin_handle)).await;
 
-        // 3a. Stop the clipboard actor. It gives up an owned selection.
-        //     The stop waits `ACTOR_STOP_WAIT` at most for its thread.
-        //     The timeout bounds this step as its neighbors are bounded.
-        let clipboard = Arc::clone(daemon.clipboard());
-        let _ = tokio::time::timeout(
-            lptr_cap_clipboard::ACTOR_STOP_WAIT + tokio::time::Duration::from_secs(1),
-            tokio::task::spawn_blocking(move || clipboard.stop()),
-        )
-        .await;
-
-        // 4. Join the discovery teardown. Both drops carry their own
+        // 3. Join the discovery teardown. Both drops carry their own
         //    bound, so this join is bounded as well.
         if let Ok(handle) = discovery_stop {
             let _ = handle.join();
         }
 
-        // 5. Drop the TCP listener.
+        // 4. Drop the TCP listener.
         drop(listener);
 
-        // 6. Remove the socket file.
+        // 5. Remove the socket file.
         ipc_server::remove_socket(data_dir);
 
         Ok::<(), CliError>(())

@@ -1096,6 +1096,14 @@ impl Catalog {
     pub fn error_service_start_silent(&self, secs: u64) -> String {
         self.getn1("error-service-start-silent", "secs", secs as i64)
     }
+    /// The refusal of a command that would end open terminal sessions.
+    pub fn error_service_sessions_open(&self, count: usize) -> String {
+        self.getn1(
+            "error-service-sessions-open",
+            "count",
+            i64::try_from(count).unwrap_or(i64::MAX),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1151,6 +1159,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-manager-failed",
     "error-service-manager-unsupported",
     "error-service-start-silent",
+    "error-service-sessions-open",
 ];
 
 /// Collect the message keys of one Fluent catalog.

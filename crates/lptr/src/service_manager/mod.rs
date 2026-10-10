@@ -7,7 +7,7 @@
 //! `PATH` and reads what they record. On Linux the manager is the systemd
 //! user manager ([`systemd`]). The macOS manager comes in a later phase.
 
-use lptr_ipc::ServiceInfoResult;
+use lptr_ipc::{ProcessListParams, ProcessListResult, ServiceInfoResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -41,6 +41,12 @@ pub enum ManagerError {
     /// No unit file or plist exists.
     #[error("the service is not installed")]
     NotInstalled,
+    /// Terminal sessions are open and the command would end them.
+    #[error("{count} terminal sessions are open")]
+    SessionsOpen {
+        /// The number of open terminal sessions of this Point.
+        count: usize,
+    },
     /// A manager tool exited with an error.
     #[error("{tool} exited with code {code}")]
     ManagerFailed {
@@ -81,6 +87,7 @@ impl ManagerError {
             ManagerError::NoUserManager(_) => "no_user_manager",
             ManagerError::ForegroundService => "foreground_service",
             ManagerError::NotInstalled => "not_installed",
+            ManagerError::SessionsOpen { .. } => "sessions_open",
             ManagerError::ManagerFailed { .. } => "manager_failed",
             ManagerError::Unsupported => "unsupported",
             ManagerError::Io { .. } => "io",
@@ -225,6 +232,14 @@ pub struct InstallReport {
 pub trait Manager {
     /// The text of the unit file or the plist for this host.
     fn file_text(&self) -> String;
+    /// True when the unit file or the plist exists.
+    fn is_installed(&self) -> bool;
+    /// True when a stop, a restart, or an uninstall under this manager
+    /// ends the session holder and its terminal sessions.
+    ///
+    /// The systemd unit kills its whole control group at a stop. A
+    /// LaunchAgent with `AbandonProcessGroup` leaves the holder alive.
+    fn ends_terminal_sessions(&self) -> bool;
     /// Write the file, register it, enable the start at boot, and start.
     fn install(&self) -> Result<InstallReport, ManagerError>;
     /// Stop, disable, and remove the file. The data stays.
@@ -302,6 +317,44 @@ pub fn probe_service(data_dir: &Path) -> Option<ServiceInfoResult> {
     });
     runtime.shutdown_background();
     answer
+}
+
+/// The number of open terminal sessions of the Point of `data_dir`.
+///
+/// The count comes from the holder mirror of the Service, read with
+/// `process_list` for the kind `terminal`. A named session is one row
+/// without a `session` field. The hidden session of an ephemeral exec
+/// child is such a row as well. The count takes those rows. An exec
+/// child inside a named session carries that session and is left out. A Service that
+/// gives no answer within [`PROBE_TIMEOUT`] means no sessions.
+pub fn terminal_session_count(data_dir: &Path) -> usize {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => return 0,
+    };
+    let count = runtime.block_on(async {
+        let params = lptr_ipc::encode_body(&ProcessListParams {
+            kind: Some("terminal".to_string()),
+        })
+        .unwrap_or_default();
+        let call = crate::client::call_with_params(data_dir, lptr_ipc::CMD_PROCESS_LIST, &params);
+        match tokio::time::timeout(PROBE_TIMEOUT, call).await {
+            Ok(Ok(Some(body))) => lptr_ipc::decode_body::<ProcessListResult>(&body)
+                .map(|list| {
+                    list.processes
+                        .iter()
+                        .filter(|process| process.session.is_none())
+                        .count()
+                })
+                .unwrap_or(0),
+            _ => 0,
+        }
+    });
+    runtime.shutdown_background();
+    count
 }
 
 /// Wait for the first `service_info` answer after a managed start.

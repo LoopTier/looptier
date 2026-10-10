@@ -1503,6 +1503,7 @@ const SERVICE_KEYS: &[&str] = &[
     "error-service-manager-failed",
     "error-service-manager-unsupported",
     "error-service-start-silent",
+    "error-service-sessions-open",
 ];
 
 /// Every service manager key exists in English and in each other

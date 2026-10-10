@@ -9984,9 +9984,9 @@ async fn liveness_and_key_updates_run_on_a_draining_session() {
 ///    The loser end reads that close. The active Session and its stream
 ///    stay.
 /// 2. A second run stops the Service of the winner end. The stop calls
-///    `Daemon::stop_sessions`, the first stop step of `service run`. The
-///    draining Session ends with the active Session on both ends, and
-///    their streams close.
+///    `Daemon::shutdown`, the stop of `service run`. Its first step ends
+///    every Session. The draining Session ends with the active Session
+///    on both ends, and their streams close.
 #[tokio::test(start_paused = true)]
 async fn a_draining_session_ends_on_liveness_failure_and_service_stop() {
     let capture = capture_across_threads();
@@ -10067,7 +10067,7 @@ async fn a_draining_session_ends_on_liveness_failure_and_service_stop() {
         "the loser drains before the stop"
     );
     let stopped = &race.services.winner;
-    stopped.stop_sessions();
+    stopped.shutdown(None).await;
     for task in [
         &race.won.dialer,
         &race.lost.listener,

@@ -16,12 +16,19 @@ use lptr_ipc::{
 };
 use std::path::Path;
 
-/// `lptr service install`: write the unit, enable linger, and start.
-pub fn run_install(cat: &Catalog, data_dir: &Path) -> i32 {
+/// `lptr service install [--force]`: write the unit, enable linger, and
+/// start. A reinstall restarts the Service, so it follows the terminal
+/// session rule.
+pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
         Err(code) => return code,
     };
+    if manager.is_installed()
+        && let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force)
+    {
+        return code;
+    }
     let report = match manager.install() {
         Ok(report) => report,
         Err(ManagerError::NoUserManager(condition)) => {
@@ -59,12 +66,16 @@ pub fn run_install(cat: &Catalog, data_dir: &Path) -> i32 {
     }
 }
 
-/// `lptr service uninstall`: stop, disable, and remove the unit.
-pub fn run_uninstall(cat: &Catalog, data_dir: &Path) -> i32 {
+/// `lptr service uninstall [--force]`: stop, disable, and remove the
+/// unit.
+pub fn run_uninstall(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
         Err(code) => return code,
     };
+    if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
+        return code;
+    }
     match manager.uninstall() {
         Ok(()) => {
             let path = unit_path_text();
@@ -93,12 +104,15 @@ pub fn run_start(cat: &Catalog, data_dir: &Path) -> i32 {
     }
 }
 
-/// `lptr service stop`: stop and disable the managed Service.
-pub fn run_stop(cat: &Catalog, data_dir: &Path) -> i32 {
+/// `lptr service stop [--force]`: stop and disable the managed Service.
+pub fn run_stop(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
         Err(code) => return code,
     };
+    if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
+        return code;
+    }
     match manager.stop() {
         Ok(()) => {
             println!(
@@ -111,12 +125,16 @@ pub fn run_stop(cat: &Catalog, data_dir: &Path) -> i32 {
     }
 }
 
-/// `lptr service restart`: enable and restart the managed Service.
-pub fn run_restart(cat: &Catalog, data_dir: &Path) -> i32 {
+/// `lptr service restart [--force]`: enable and restart the managed
+/// Service.
+pub fn run_restart(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
         Err(code) => return code,
     };
+    if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
+        return code;
+    }
     match manager.restart() {
         Ok(()) => {
             println!(
@@ -320,6 +338,29 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
     );
 }
 
+/// The terminal session rule of a command that ends the holder.
+///
+/// Some managers end the holder at a stop. Under such a manager, open
+/// terminal sessions refuse the command with `sessions_open` and their count.
+/// `force` skips the refusal. A manager that keeps the holder alive
+/// never refuses. No Service answer means no sessions. The answer is the
+/// exit code of the refusal.
+fn refuse_open_sessions(
+    cat: &Catalog,
+    manager: &dyn Manager,
+    data_dir: &Path,
+    force: bool,
+) -> Result<(), i32> {
+    if force || !manager.ends_terminal_sessions() {
+        return Ok(());
+    }
+    let count = service_manager::terminal_session_count(data_dir);
+    if count == 0 {
+        return Ok(());
+    }
+    Err(report_error(cat, &ManagerError::SessionsOpen { count }))
+}
+
 /// The manager of this platform, or the exit code of the refusal.
 fn manager_for(cat: &Catalog, data_dir: &Path) -> Result<Box<dyn Manager>, i32> {
     service_manager::current_binary()
@@ -350,6 +391,7 @@ fn error_text(cat: &Catalog, error: &ManagerError) -> String {
         }
         ManagerError::ForegroundService => cat.error_service_foreground(),
         ManagerError::NotInstalled => cat.error_service_not_installed(),
+        ManagerError::SessionsOpen { count } => cat.error_service_sessions_open(*count),
         ManagerError::ManagerFailed { tool, code } => cat.error_service_manager_failed(tool, *code),
         ManagerError::Unsupported => cat.error_service_manager_unsupported(),
         ManagerError::Io { .. } => error.to_string(),
