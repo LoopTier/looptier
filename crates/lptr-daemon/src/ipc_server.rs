@@ -1401,7 +1401,10 @@ async fn handle_files_flow(
         credit: lptr_proto::INITIAL_STREAM_CREDIT.saturating_sub(charge),
         put_ahead: daemon.files_put_ahead(),
         end_bound: daemon.files_write_end_bound(),
-        input_delay: daemon.files_input_delay(),
+        #[cfg(any(test, feature = "test-util"))]
+        input_hold: daemon.files_input_hold(),
+        #[cfg(any(test, feature = "test-util"))]
+        inputs: 0,
     };
     let result = match cmd {
         CMD_FILE_LS => relay_listing(&mut target, writer).await,
@@ -1544,9 +1547,109 @@ struct FilesTarget<'a> {
     /// The longest wait of a write for the next input of its client. The
     /// final answer of the Target has the same bound.
     end_bound: tokio::time::Duration,
-    /// The wait of a write after each input of its client. Production
-    /// never waits; a test widens the window before the send.
-    input_delay: tokio::time::Duration,
+    /// The hold of a tree write before the send of one input. Test use
+    /// only.
+    #[cfg(any(test, feature = "test-util"))]
+    input_hold: Option<Arc<FilesInputHold>>,
+    /// The inputs of the client that a tree write read, counted from
+    /// one. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    inputs: u64,
+}
+
+/// What a held tree write reported so far.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FilesInputHoldState {
+    /// The relay did not reach the input.
+    Waiting,
+    /// The relay holds the input before its send.
+    Held,
+    /// The stream of the held relay is closed at this end. The send of
+    /// the input fails for certain.
+    Closed,
+}
+
+/// The hold of a tree `file put` relay before the send of one input.
+/// Test use only.
+///
+/// The relay counts the inputs of its client from one. At the set
+/// input it stops before the send and reports the hold. It then reports
+/// the close of its stream, when the Target ends the stream under the
+/// hold. The send follows the release, or the close of the client.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug)]
+pub struct FilesInputHold {
+    /// The number of the input that holds, counted from one.
+    input: u64,
+    /// What the relay reported.
+    state: tokio::sync::watch::Sender<FilesInputHoldState>,
+    /// Whether the test released the send.
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl FilesInputHold {
+    /// A hold before the send of the `input`-th input.
+    pub(crate) fn new(input: u64) -> Self {
+        let (state, _) = tokio::sync::watch::channel(FilesInputHoldState::Waiting);
+        let (release, _) = tokio::sync::watch::channel(false);
+        Self {
+            input,
+            state,
+            release,
+        }
+    }
+
+    /// Wait until the relay holds the input.
+    pub async fn held(&self) {
+        self.wait_for(FilesInputHoldState::Held).await;
+    }
+
+    /// Wait until the stream of the held relay is closed at this end.
+    ///
+    /// The Target ended the stream, and the session task dropped it.
+    /// The send of the held input now fails for certain.
+    pub async fn closed(&self) {
+        self.wait_for(FilesInputHoldState::Closed).await;
+    }
+
+    /// Let the held relay send its input.
+    pub fn release(&self) {
+        self.release.send_replace(true);
+    }
+
+    /// Wait until the relay reported `state` or a later one.
+    async fn wait_for(&self, state: FilesInputHoldState) {
+        let mut reports = self.state.subscribe();
+        let _ = reports.wait_for(|report| *report >= state).await;
+    }
+
+    /// Hold `target` before the send of its input, when the count of its
+    /// inputs is the set one.
+    ///
+    /// The hold ends at the release, or when the client of the relay
+    /// goes. The close of the stream under the hold goes to the test.
+    async fn hold(&self, target: &FilesTarget<'_>) {
+        if target.inputs != self.input {
+            return;
+        }
+        let mut released = self.release.subscribe();
+        self.state.send_replace(FilesInputHoldState::Held);
+        let send_closed = target.handle.send_closed();
+        tokio::pin!(send_closed);
+        let mut closed = false;
+        loop {
+            tokio::select! {
+                _ = released.wait_for(|release| *release) => return,
+                () = &mut send_closed, if !closed => {
+                    closed = true;
+                    self.state.send_replace(FilesInputHoldState::Closed);
+                }
+                () = target.client_closed.closed() => return,
+            }
+        }
+    }
 }
 
 /// What one wait for the credit of the Target gave.
@@ -1663,10 +1766,15 @@ impl FilesTarget<'_> {
             .unwrap_or(None)
     }
 
-    /// Wait after one input of the client, when a test set a wait.
-    async fn delay_input(&self) {
-        if !self.input_delay.is_zero() {
-            tokio::time::sleep(self.input_delay).await;
+    /// Count one input of the client of a tree write. Hold before its
+    /// send when a test set a hold at it.
+    async fn hold_input(&mut self) {
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            self.inputs += 1;
+            if let Some(hold) = self.input_hold.as_ref() {
+                hold.hold(self).await;
+            }
         }
     }
 
@@ -2166,7 +2274,7 @@ async fn relay_tree_write(
                     // the write.
                     Some(FilesClient::Gone | FilesClient::Stop) | None => return Ok(()),
                 };
-                target.delay_input().await;
+                target.hold_input().await;
                 for message in messages {
                     let Ok(body) = encode(&message) else {
                         let reply = ServerMsg::err(IpcError::simple(
@@ -2323,7 +2431,6 @@ async fn relay_write(
                 () = target.client_closed.closed() => return Ok(()),
             }
         };
-        target.delay_input().await;
         let sha256 = match input {
             Some(FilesClient::Chunk(data)) => {
                 let spent = lptr_proto::INITIAL_STREAM_CREDIT.saturating_sub(target.credit);

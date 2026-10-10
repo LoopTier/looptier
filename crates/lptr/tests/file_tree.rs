@@ -1208,18 +1208,50 @@ async fn a_silent_put_client_ends_at_the_bound() {
     drop(writer);
 }
 
+/// Wait until the Service holds its input and the Target holds its
+/// writer.
+///
+/// The Target grants the credit of a file end before its writer takes
+/// it. The two holds thus come in any order.
+async fn wait_for_the_relay_hold(
+    hold: &lptr_daemon::FilesInputHold,
+    files: &lptr_daemon::FilesService,
+) {
+    tokio::time::timeout(Duration::from_secs(30), hold.held())
+        .await
+        .expect("the Service holds the input inside 30 s");
+    let held = std::time::Instant::now();
+    while !files.write_held() {
+        assert!(
+            held.elapsed() < Duration::from_secs(30),
+            "the Target holds its writer at the chunk"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Release the held input once the Service dropped the stream.
+///
+/// The Target ended the stream, and the session task of the Service
+/// dropped it. The send of the held input now fails for certain.
+async fn release_after_the_stream_close(hold: &lptr_daemon::FilesInputHold) {
+    tokio::time::timeout(Duration::from_secs(30), hold.closed())
+        .await
+        .expect("the Service drops the stream of the Target inside 30 s");
+    hold.release();
+}
+
 /// A Target that finds a wrong hash answers its error and closes the
 /// stream. A Service that still holds an input then fails its send.
 /// The client still reads the error of the Target, not a lost
 /// connection.
 ///
 /// The Target holds its writer at the bytes of the file. The Service
-/// waits one second after each input. The file end thus reaches the
-/// Target one second after the hold. The Service then holds the last
-/// entry for one second more. The release of the writer comes in the
-/// middle of that second. The error and the close of the Target thus
-/// reach the Service before that send. Half a second of margin stands
-/// on each side.
+/// holds the last entry before its send. The test releases the writer
+/// under that hold. The Target then finds the wrong hash, answers its
+/// error, and closes the stream. The test waits until the Service
+/// dropped the stream, and only then releases the send. That send thus
+/// fails for certain, on every schedule.
 ///
 /// Falsification: answer the lost Session at once after a failed send
 /// in `relay_tree_write`. The final then carries `session_lost`, and
@@ -1227,10 +1259,10 @@ async fn a_silent_put_client_ends_at_the_bound() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_error_of_the_target_outlives_its_stream() {
     let tree = Tree::start().await;
-    let delay = Duration::from_secs(1);
-    tree.fixture.controllers[0]
+    // The fifth input is the entry after the file end.
+    let hold = tree.fixture.controllers[0]
         .daemon()
-        .set_files_input_delay_for_test(delay);
+        .hold_files_input_for_test(5);
     tree.files().corrupt_received_chunk(1);
     tree.files().hold_write_at(3);
     std::fs::create_dir(tree.home().join("in")).expect("mkdir");
@@ -1296,20 +1328,12 @@ async fn the_error_of_the_target_outlives_its_stream() {
             .expect("the input goes out");
     }
     let files = Arc::clone(tree.files());
-    let held = std::time::Instant::now();
-    while !files.write_held() {
-        assert!(
-            held.elapsed() < Duration::from_secs(30),
-            "the Target holds its writer at the chunk"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    // The file end reaches the Target one delay after the hold. The
-    // Service then reads the last entry and sends it one delay later.
-    // The release in the middle of that delay puts the error and the
-    // close of the Target inside it.
-    tokio::time::sleep(delay + delay / 2).await;
+    wait_for_the_relay_hold(&hold, &files).await;
+    // The Target writes the chunk, finds the wrong hash at the file
+    // end, answers its error, and closes the stream. The Service drops
+    // the stream before the held send goes.
     files.release_write();
+    release_after_the_stream_close(&hold).await;
     let final_message = loop {
         let message = tokio::time::timeout(
             Duration::from_secs(30),
@@ -1346,12 +1370,13 @@ async fn the_error_of_the_target_outlives_its_stream() {
 /// The client still reads the result as an update and the error as
 /// the final.
 ///
-/// The Target holds its writer at the bytes of the good file. The
-/// Service waits one second after each input. Two file ends reach the
-/// Target while the writer holds. One is the good end. The other names
-/// a file that is not open. The Service then holds the last entry for
-/// one second. The release of the writer comes in the middle of that
-/// second.
+/// The Target holds its writer at the bytes of the good file. Two file
+/// ends reach the Target while the writer holds. One is the good end.
+/// The other names a file that is not open. The Service holds the last
+/// entry before its send. The test releases the writer under that
+/// hold and waits until the Service dropped the stream. Only then it
+/// releases the send. That send thus fails for certain, on every
+/// schedule.
 ///
 /// Falsification: answer the lost Session for an entry result in
 /// `relay_tree_write_early`. The update then goes missing, the final
@@ -1359,10 +1384,10 @@ async fn the_error_of_the_target_outlives_its_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_result_of_the_target_outlives_its_stream() {
     let tree = Tree::start().await;
-    let delay = Duration::from_secs(1);
-    tree.fixture.controllers[0]
+    // The sixth input is the entry after the two file ends.
+    let hold = tree.fixture.controllers[0]
         .daemon()
-        .set_files_input_delay_for_test(delay);
+        .hold_files_input_for_test(6);
     tree.files().hold_write_at(3);
     std::fs::create_dir(tree.home().join("in")).expect("mkdir");
     let params = lptr_ipc::encode_body(&lptr_ipc::FilePutParams {
@@ -1432,21 +1457,12 @@ async fn the_result_of_the_target_outlives_its_stream() {
             .expect("the input goes out");
     }
     let files = Arc::clone(tree.files());
-    let held = std::time::Instant::now();
-    while !files.write_held() {
-        assert!(
-            held.elapsed() < Duration::from_secs(30),
-            "the Target holds its writer at the chunk"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    // The two file ends reach the Target one and two delays after the
-    // hold. The Service then reads the last entry and sends it one
-    // delay later. The release in the middle of that delay puts the
-    // burst of the Target inside it. The burst is the result, the
-    // error, and the close.
-    tokio::time::sleep(delay * 2 + delay / 2).await;
+    wait_for_the_relay_hold(&hold, &files).await;
+    // The Target writes the good file and finds the other end out of
+    // order. It then sends its burst: the result, the error, and the
+    // close. The Service drops the stream before the held send goes.
     files.release_write();
+    release_after_the_stream_close(&hold).await;
     let mut results = Vec::new();
     let final_message = loop {
         let message = tokio::time::timeout(
