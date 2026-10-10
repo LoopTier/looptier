@@ -684,9 +684,22 @@ fn modes_of(fd: libc::c_int) -> Modes {
     let answer = unsafe { libc::tcgetattr(fd, &mut settings) };
     assert_eq!(answer, 0, "the settings must read");
     Modes {
-        input: u64::from(settings.c_iflag),
-        output: u64::from(settings.c_oflag),
-        control: u64::from(settings.c_cflag),
-        local: u64::from(settings.c_lflag),
+        input: flag_bits(settings.c_iflag),
+        output: flag_bits(settings.c_oflag),
+        control: flag_bits(settings.c_cflag),
+        local: flag_bits(settings.c_lflag),
     }
+}
+
+/// Widen one flag word of the terminal settings to 64 bits.
+///
+/// `tcflag_t` is 32 bits wide on Linux and 64 bits wide on Apple
+/// targets. A cast covers both widths; `u64::from` is an identity on
+/// the wide form and clippy rejects it there.
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "the width of `tcflag_t` differs by target"
+)]
+fn flag_bits(flag: libc::tcflag_t) -> u64 {
+    flag as u64
 }

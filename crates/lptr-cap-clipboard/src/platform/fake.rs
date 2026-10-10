@@ -157,6 +157,9 @@ impl MemoryPlatform {
     /// The error of this call: a busy refusal first, then the error that
     /// a test set.
     fn failure(&self) -> Option<PlatformError> {
+        // Rust 1.99 renames the call to `try_update`. Rust 1.98 has no
+        // such method, so the old name stays until every host moved.
+        #[allow(deprecated)]
         let busy = self
             .busy
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {

@@ -15,6 +15,8 @@ pub mod router;
 /// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
 
+#[cfg(any(test, feature = "test-util"))]
+pub use ipc_server::FilesInputHold;
 pub use lptr_cap_files::FilesService;
 pub use process::{
     HolderEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow, ProcessState,
@@ -667,13 +669,13 @@ pub struct Daemon {
     /// end of the write without a long wait.
     #[cfg(any(test, feature = "test-util"))]
     files_write_end_bound: Mutex<Option<Duration>>,
-    /// The wait of a `file put` relay after each input of its client.
+    /// The hold of a tree `file put` relay before the send of one input.
     /// Test use only.
     ///
-    /// A case widens the window between the read of an input and its
-    /// send. The error of the Target then surely comes in that window.
+    /// A case holds the relay at one input. The error of the Target and
+    /// the close of the stream then surely come before that send.
     #[cfg(any(test, feature = "test-util"))]
-    files_input_delay: Mutex<Option<Duration>>,
+    files_input_hold: Mutex<Option<Arc<FilesInputHold>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -873,7 +875,7 @@ impl std::fmt::Display for Capability {
 
 /// The Service component that serves one capability.
 ///
-/// The Service registers the terminal provider and the files provider
+/// The Service registers the terminal, files, and clipboard providers
 /// at its start.
 pub trait Provider: Send + Sync {
     /// The capability that this provider serves.
@@ -1532,6 +1534,16 @@ impl StreamSender {
             .map_err(|_| StreamError::SessionEnded)
     }
 
+    /// Wait until every later send of this stream fails. Test use only.
+    ///
+    /// The session task drops the stream at the close of the peer, or at
+    /// its own end. A test holds a send until this point, so that send
+    /// fails for certain.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) async fn send_closed(&self) {
+        self.data.closed().await;
+    }
+
     /// Wait for room for one message body, and keep that room.
     ///
     /// The caller then sends the body through the permit with no
@@ -1671,6 +1683,14 @@ impl StreamHandle {
     /// See [`StreamSender::send`].
     pub async fn send(&self, body: Vec<u8>) -> Result<(), StreamError> {
         self.sender.send(body).await
+    }
+
+    /// Wait until every later send of this stream fails. Test use only.
+    ///
+    /// See [`StreamSender::send_closed`].
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) async fn send_closed(&self) {
+        self.sender.send_closed().await;
     }
 
     /// Wait for room for one message body, and keep that room.
@@ -1966,7 +1986,7 @@ impl Daemon {
             #[cfg(any(test, feature = "test-util"))]
             files_write_end_bound: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
-            files_input_delay: Mutex::new(None),
+            files_input_hold: Mutex::new(None),
         })
     }
 
@@ -2126,29 +2146,31 @@ impl Daemon {
         ipc_server::FILES_WRITE_END_BOUND
     }
 
-    /// Set the wait of every later `file put` relay after each input of
-    /// its client. Test use only.
+    /// Hold every later tree `file put` relay before the send of its
+    /// `input`-th input. Test use only.
     ///
-    /// A case then reads an error of the Target that comes while the
-    /// relay still holds an input to send.
+    /// The inputs of the client count from one. The relay reports the
+    /// hold and the close of its stream on the returned hold. A case
+    /// then lets the Target end the stream, and releases the send only
+    /// after that close. The send fails for certain, and the relay
+    /// reads the queued messages of the Target.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn set_files_input_delay_for_test(&self, delay: Duration) {
-        if let Ok(mut held) = self.files_input_delay.lock() {
-            *held = Some(delay);
+    pub fn hold_files_input_for_test(&self, input: u64) -> Arc<FilesInputHold> {
+        let hold = Arc::new(FilesInputHold::new(input));
+        if let Ok(mut held) = self.files_input_hold.lock() {
+            *held = Some(Arc::clone(&hold));
         }
+        hold
     }
 
-    /// The wait of a `file put` relay after each input of its client.
-    ///
-    /// Production never waits.
-    pub(crate) fn files_input_delay(&self) -> Duration {
-        #[cfg(any(test, feature = "test-util"))]
-        if let Ok(delay) = self.files_input_delay.lock()
-            && let Some(delay) = *delay
-        {
-            return delay;
-        }
-        Duration::ZERO
+    /// The hold of a tree `file put` relay before the send of one
+    /// input, when a test set one.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn files_input_hold(&self) -> Option<Arc<FilesInputHold>> {
+        self.files_input_hold
+            .lock()
+            .ok()
+            .and_then(|held| held.clone())
     }
 
     /// The write bound of a new Session of this Service.
@@ -7450,10 +7472,10 @@ mod tests {
         fixture.stop().await;
     }
 
-    /// The Service registers the terminal and the files providers at
-    /// its start.
+    /// The Service registers the terminal, files, and clipboard
+    /// providers at its start.
     ///
-    /// Every Service serves the two capabilities. A peer with a grant
+    /// Every Service serves the three capabilities. A peer with a grant
     /// therefore never meets the provider refusal for them.
     ///
     /// Falsification: drop the `register` call of the terminal

@@ -61,8 +61,8 @@ pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// Read deadline for the first reply of a terminal command, in seconds.
 ///
 /// The commands are `exec`, `new`, `attach`, `list`, `show`, and `stop`.
-/// `clipboard get` and `clipboard set` open their stream on the same
-/// path, so they take the same deadline.
+/// `clipboard get`, `clipboard set`, and `clipboard watch` open their
+/// stream on the same path, so they take the same deadline.
 /// `terminal result` has no deadline for its first reply. The Service
 /// writes the first reply only after it opens the terminal stream. The
 /// bounds of that open phase are these:
@@ -100,7 +100,9 @@ pub const FILES_FIRST_READ_TIMEOUT_SECS: u64 = 180;
 /// the steps then has room for the whole tree. The steps of the first
 /// file thus wait in the queue when its answer comes. The read of the
 /// queued steps before the answer then keeps the events of the file
-/// before its entry line. A release build never reads the variable.
+/// before its entry line. The queue holds 4096 steps. A tree with more
+/// steps before its first answer waits for the bound of the Service.
+/// A release build never reads the variable.
 #[cfg(feature = "test-util")]
 pub const PUT_TREE_HOLD_STEPS_VAR: &str = "LPTR_TEST_PUT_TREE_HOLD_STEPS";
 

@@ -283,7 +283,9 @@ impl Platform for NoClipboard {
 /// A system without a platform module gets [`NoClipboard`]: the Service
 /// then reports that it finds no display session.
 pub fn system() -> Box<dyn Platform> {
-    Box::new(SystemPlatform::default())
+    // `SystemPlatform` is a struct on Linux and a unit struct elsewhere;
+    // the boxed form reads clean on both.
+    Box::<SystemPlatform>::default()
 }
 
 /// Two refusals then a pass succeed; four refusals give `Busy`. The

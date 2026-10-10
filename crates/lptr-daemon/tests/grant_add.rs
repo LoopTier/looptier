@@ -1544,6 +1544,10 @@ impl NetworkStack for AcceptStack {
 
     fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
         Box::pin(async move {
+            // Rust 1.99 renames the call to `try_update`. Rust 1.98 has
+            // no such method, so the old name stays until every host
+            // moved.
+            #[allow(deprecated)]
             let failed = self
                 .failures_left
                 .fetch_update(
