@@ -466,3 +466,4 @@ error-service-io-binary-path = cannot read the path of the running binary: { $er
 error-service-io-create-folder = cannot create { $path }: { $error }
 error-service-io-write-file = cannot write { $path }: { $error }
 error-service-io-remove-file = cannot remove { $path }: { $error }
+error-service-tool-missing = { $tool } is not on PATH; the service log is read through that tool

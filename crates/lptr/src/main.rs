@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use lptr::client::{self, ClientError};
 use lptr::defaults;
 use lptr::i18n::Catalog;
+use lptr::service_manager::logs::{LogsArgs, Since};
 use lptr_daemon::{Daemon, DaemonError};
 use lptr_ipc::*;
 use lptr_log::{LogLevel, ShortId, catalog as log_lines, emit};
@@ -829,6 +830,24 @@ enum ServiceAction {
         #[arg(long)]
         json: bool,
     },
+    /// Read the service log of the system log.
+    ///
+    /// Example: `lptr service logs -n 50 --since 10m --json`.
+    Logs {
+        /// Show the last N lines (default 100).
+        #[arg(short = 'n', long = "lines")]
+        lines: Option<u32>,
+        /// Keep reading new lines.
+        #[arg(short, long)]
+        follow: bool,
+        /// Show lines after a duration (10m, 2h, 1d) or a timestamp
+        /// (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
+        #[arg(long, value_parser = lptr::service_manager::logs::parse_since)]
+        since: Option<Since>,
+        /// Print one JSON object per line.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// The `--log-level` value: one of the three level names.
@@ -1027,6 +1046,20 @@ fn main() {
             }
             ServiceAction::Status { json } => {
                 process::exit(commands::service::run_status(&cat, &data_dir, json))
+            }
+            ServiceAction::Logs {
+                lines,
+                follow,
+                since,
+                json,
+            } => {
+                let args = LogsArgs {
+                    lines,
+                    follow,
+                    since,
+                    json,
+                };
+                process::exit(commands::service::run_logs(&cat, &args))
             }
         },
         Command::Network { action } => match action {

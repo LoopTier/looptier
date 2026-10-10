@@ -1171,14 +1171,16 @@ pub fn holds_local_row(paths_out: &str) -> bool {
 // Fake manager tools
 // ---------------------------------------------------------------------------
 
-/// Fake `systemctl` and `loginctl` scripts on a folder for `PATH`.
+/// Fake `systemctl`, `loginctl`, and `journalctl` scripts on a folder
+/// for `PATH`.
 ///
 /// Each script appends its name and its arguments as one line to a
-/// record file. It then answers as the builder set it. A script matches
-/// each complete argument list of the manager table. An argument list
-/// outside the table fails with exit 2 and a stderr line, as the real
-/// tool would. A test puts the folder first on `PATH` and reads
-/// [`FakeTools::records`].
+/// record file. It then answers as the builder set it. A manager script
+/// matches each complete argument list of the manager table. An argument
+/// list outside the table fails with exit 2 and a stderr line, as the
+/// real tool would. The `journalctl` script prints two JSON lines and
+/// exits with the code of the builder. A test puts the folder first on
+/// `PATH` and reads [`FakeTools::records`].
 #[allow(dead_code)]
 pub struct FakeTools {
     dir: tempfile::TempDir,
@@ -1197,7 +1199,16 @@ pub struct FakeToolsBuilder {
     /// The `systemctl` argument lists that fail, with the exit code and
     /// the stderr line of each.
     failing: Vec<(String, i32, String)>,
+    /// The exit code of `journalctl`; `None` writes no `journalctl`.
+    journalctl_exit: Option<i32>,
 }
+
+/// The two lines that the fake `journalctl` prints, as `-o json` would.
+#[allow(dead_code)]
+pub const FAKE_JOURNAL_LINES: [&str; 2] = [
+    r#"{"PRIORITY":"6","MESSAGE":"service ready: abcdefghijkl port 11010"}"#,
+    r#"{"PRIORITY":"4","MESSAGE":"inbound connection closed: refused"}"#,
+];
 
 #[allow(dead_code)]
 impl FakeToolsBuilder {
@@ -1232,6 +1243,18 @@ impl FakeToolsBuilder {
     pub fn fail(mut self, args: &str, code: i32, stderr: &str) -> Self {
         self.failing
             .push((args.to_string(), code, stderr.to_string()));
+        self
+    }
+
+    /// The exit code of `journalctl`.
+    pub fn journalctl_exit(mut self, code: i32) -> Self {
+        self.journalctl_exit = Some(code);
+        self
+    }
+
+    /// Write no `journalctl` script.
+    pub fn without_journalctl(mut self) -> Self {
+        self.journalctl_exit = None;
         self
     }
 
@@ -1285,6 +1308,22 @@ impl FakeToolsBuilder {
                  esac\n"
             ),
         );
+        if let Some(code) = self.journalctl_exit {
+            let lines = FAKE_JOURNAL_LINES
+                .iter()
+                .map(|line| format!("'{line}'"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            write_script(
+                &dir.path().join("journalctl"),
+                &format!(
+                    "#!/bin/sh\n\
+                     echo \"journalctl $*\" >> '{record_text}'\n\
+                     printf '%s\\n' {lines}\n\
+                     exit {code}\n"
+                ),
+            );
+        }
         FakeTools { dir, record }
     }
 }
@@ -1308,6 +1347,7 @@ impl FakeTools {
                 .to_string(),
             linger: true,
             failing: Vec::new(),
+            journalctl_exit: Some(0),
         }
     }
 

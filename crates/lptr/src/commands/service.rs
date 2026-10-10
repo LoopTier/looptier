@@ -1,5 +1,5 @@
 //! Handlers for the `lptr service` group: `install`, `uninstall`,
-//! `start`, `stop`, `restart`, and `status`.
+//! `start`, `stop`, `restart`, `status`, and `logs`.
 //!
 //! The service run logic lives in main.rs because it owns the process
 //! lifecycle (signal handlers, runtime, TCP listener). This module holds
@@ -7,6 +7,7 @@
 
 use lptr::client::{self, ClientError};
 use lptr::i18n::Catalog;
+use lptr::service_manager::logs::{self, LogsArgs, LogsOutcome};
 use lptr::service_manager::{
     self, HostCondition, IoOperation, LastExit, LingerState, Manager, ManagerError, ManagerStatus,
 };
@@ -179,6 +180,27 @@ pub fn run_status(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
         ServiceProbe::Running(_) => 0,
         ServiceProbe::Stopped => EXIT_CODE_STOPPED,
         ServiceProbe::NotResponding => EXIT_CODE_ERROR,
+    }
+}
+
+/// `lptr service logs [-n <N>] [-f] [--since <when>] [--json]`: run the
+/// log tool of the platform with the argument map of the specification.
+/// The exit code is the code of the tool.
+pub fn run_logs(cat: &Catalog, args: &LogsArgs) -> i32 {
+    #[cfg(target_os = "linux")]
+    let outcome = logs::run_journalctl(args);
+    #[cfg(not(target_os = "linux"))]
+    let outcome = {
+        let _ = args;
+        Err(ManagerError::Unsupported)
+    };
+    match outcome {
+        Ok(LogsOutcome::Exited(code)) => code,
+        Ok(LogsOutcome::ToolMissing) => report_error(
+            cat,
+            &ManagerError::ToolMissing(logs::JOURNALCTL.to_string()),
+        ),
+        Err(error) => report_error(cat, &error),
     }
 }
 
@@ -413,6 +435,7 @@ fn error_text(cat: &Catalog, error: &ManagerError) -> String {
         },
         ManagerError::Unsupported => cat.error_service_manager_unsupported(),
         ManagerError::NoHome => cat.error_service_no_home(),
+        ManagerError::ToolMissing(tool) => cat.error_service_tool_missing(tool),
         ManagerError::Io { operation, source } => {
             let error = source.to_string();
             match operation {

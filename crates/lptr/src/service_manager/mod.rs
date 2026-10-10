@@ -15,6 +15,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub mod files;
+pub mod logs;
 #[cfg(target_os = "linux")]
 pub mod systemd;
 
@@ -67,6 +68,9 @@ pub enum ManagerError {
     /// `HOME` is not set, so the unit folder is unknown.
     #[error("HOME is not set")]
     NoHome,
+    /// The log tool of the platform is not on `PATH`. The value names it.
+    #[error("{0} is not on PATH")]
+    ToolMissing(String),
     /// A file or process error with the operation that failed.
     #[error("{operation}: {source}")]
     Io {
@@ -128,6 +132,7 @@ impl ManagerError {
             ManagerError::ManagerFailed { .. } => "manager_failed",
             ManagerError::Unsupported => "unsupported",
             ManagerError::NoHome => "no_home",
+            ManagerError::ToolMissing(_) => "tool_missing",
             ManagerError::Io { .. } => "io",
         }
     }

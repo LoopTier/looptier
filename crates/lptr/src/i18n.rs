@@ -1115,6 +1115,10 @@ impl Catalog {
     pub fn error_service_no_home(&self) -> String {
         self.get("error-service-no-home")
     }
+    /// The failure when the log tool of the platform is not on `PATH`.
+    pub fn error_service_tool_missing(&self, tool: &str) -> String {
+        self.get1("error-service-tool-missing", "tool", tool)
+    }
     /// The failure when a tool cannot start.
     pub fn error_service_io_run_tool(&self, tool: &str, error: &str) -> String {
         self.get2("error-service-io-run-tool", "tool", tool, "error", error)
@@ -1212,6 +1216,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-io-create-folder",
     "error-service-io-write-file",
     "error-service-io-remove-file",
+    "error-service-tool-missing",
 ];
 
 /// Collect the message keys of one Fluent catalog.
