@@ -1,6 +1,6 @@
 //! CLI tests of the log sink of `service run`: every line on stderr
-//! through one `tracing` subscriber, the retry lines at `debug`, and the
-//! `<N>` priority prefix on the journal stream.
+//! through one `tracing` subscriber, the `<N>` priority prefix on the
+//! journal stream, the three level sources, and the unknown key value.
 //!
 //! Each case starts a real Service through the harness with blocked
 //! discovery and reads its two streams after the stop.
@@ -8,7 +8,9 @@
 mod common;
 
 use common::ServiceProcess;
-use std::time::Duration;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The lines of one captured stream.
@@ -43,6 +45,38 @@ fn short_id_of(lines: &[String]) -> String {
         .expect("a ready line");
     let rest = &ready[ready.find("service ready: ").unwrap() + "service ready: ".len()..];
     rest.split(' ').next().unwrap().to_string()
+}
+
+/// Write `service.toml` with one `log_level` value.
+fn write_log_level(data_dir: &Path, value: &str) {
+    std::fs::create_dir_all(data_dir).unwrap();
+    std::fs::write(
+        data_dir.join("service.toml"),
+        format!("log_level = \"{value}\"\n"),
+    )
+    .unwrap();
+}
+
+/// Wait until the Service answers `status`, for a run that the harness
+/// did not wait for.
+fn wait_until_answering(data_dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let ok = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+            .env("LPTR_DATA_DIR", data_dir)
+            .arg("status")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if ok {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the service must answer status within 15 s"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Every line of a run goes through the one sink on stderr; stdout is
@@ -210,4 +244,142 @@ fn prefix_only_when_stderr_is_the_journal_stream() {
         assert!(!line.starts_with('<'), "no prefix: {line:?}");
         assert!(starts_with_time(line), "the plain line: {line:?}");
     }
+}
+
+/// The three level sources apply in order: the key, then the flag over
+/// the key, then `RUST_LOG` over both.
+///
+/// The key `debug` gives `debug` lines and no `trace` line. The flag
+/// `trace` gives `trace` lines. `RUST_LOG=warn` beside both gives no
+/// `info` line. At `debug` the display name appears in its own line and
+/// in no `info` line.
+///
+/// Falsification: let the key win over the flag in the selection. The
+/// second run then shows no `trace` line and goes RED.
+#[test]
+fn level_sources_in_order() {
+    let tmp = TempDir::new().unwrap();
+    write_log_level(tmp.path(), "debug");
+
+    // The key alone.
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let capture = svc.stop_and_collect();
+    let stderr = lines(&capture.stderr);
+    let debug_lines = at_level(&stderr, "DEBUG");
+    assert!(
+        !debug_lines.is_empty(),
+        "debug lines from the key: {stderr:?}"
+    );
+    assert!(
+        at_level(&stderr, "TRACE").is_empty(),
+        "no trace line at debug: {stderr:?}"
+    );
+    let name_line = debug_lines
+        .iter()
+        .find(|line| line.contains("display name: "))
+        .expect("the display name is a debug line");
+    let name = &name_line[name_line.find("display name: ").unwrap() + "display name: ".len()..];
+    assert!(!name.is_empty(), "a display name: {name_line}");
+    for line in at_level(&stderr, "INFO") {
+        assert!(
+            !line.contains(name),
+            "no info line carries the display name {name:?}: {line}"
+        );
+    }
+
+    // The flag over the key.
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .arg("--log-level")
+        .arg("trace")
+        .start();
+    let capture = svc.stop_and_collect();
+    let stderr = lines(&capture.stderr);
+    let trace_lines = at_level(&stderr, "TRACE");
+    assert!(
+        !trace_lines.is_empty(),
+        "trace lines from the flag: {stderr:?}"
+    );
+    assert!(
+        trace_lines
+            .iter()
+            .any(|line| line.contains("log sink installed: level trace from --log-level")),
+        "the sink names the flag as the source: {trace_lines:?}"
+    );
+
+    // RUST_LOG over both.
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .arg("--log-level")
+        .arg("trace")
+        .env("RUST_LOG", "warn")
+        .without_ready_wait()
+        .start();
+    wait_until_answering(tmp.path());
+    let capture = svc.stop_and_collect();
+    let stderr = lines(&capture.stderr);
+    assert!(
+        at_level(&stderr, "INFO").is_empty(),
+        "no info line under RUST_LOG=warn: {stderr:?}"
+    );
+    assert!(
+        at_level(&stderr, "DEBUG").is_empty() && at_level(&stderr, "TRACE").is_empty(),
+        "no debug or trace line under RUST_LOG=warn: {stderr:?}"
+    );
+    assert!(
+        at_level(&stderr, "WARN")
+            .iter()
+            .any(|line| line.contains("the service will retry in the background")),
+        "the discovery warning still shows: {stderr:?}"
+    );
+}
+
+/// An unknown `log_level` value starts the Service at `info` with one
+/// warning that names the key and the value. The same value on the flag
+/// is a usage error, exit 2.
+///
+/// Falsification: drop the warning of the unknown value. The warning
+/// assertion goes RED.
+#[test]
+fn unknown_level_falls_back_to_info() {
+    let tmp = TempDir::new().unwrap();
+    write_log_level(tmp.path(), "loud");
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let capture = svc.stop_and_collect();
+    let stderr = lines(&capture.stderr);
+    assert!(
+        at_level(&stderr, "DEBUG").is_empty(),
+        "the level is info: {stderr:?}"
+    );
+    let warnings: Vec<&String> = stderr
+        .iter()
+        .filter(|line| line.contains("log_level"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "one warning: {stderr:?}");
+    let warning = warnings[0];
+    assert!(warning.contains(" WARN "), "{warning}");
+    assert!(
+        warning.contains("service.toml") && warning.contains("\"loud\""),
+        "the key and the value: {warning}"
+    );
+    assert!(
+        stderr.iter().any(|line| line.contains("service ready: ")),
+        "the service started: {stderr:?}"
+    );
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", tmp.path())
+        .args(["service", "run", "--log-level", "loud"])
+        .output()
+        .expect("the lptr binary must start");
+    assert_eq!(output.status.code(), Some(2), "a usage error");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("loud") && stderr.contains("--log-level"),
+        "the usage error names the flag and the value: {stderr}"
+    );
 }
