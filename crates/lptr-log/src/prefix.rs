@@ -4,8 +4,8 @@
 //! A line that starts with `<N>` gets the priority `N` without the prefix
 //! (`systemd.exec(5)`, `SyslogLevelPrefix=`). The prefix applies only when
 //! stderr is that stream. The manager names the stream in
-//! `$JOURNAL_STREAM` as `<device>:<inode>`, and the check compares that
-//! pair with the device and inode of fd 2.
+//! `$JOURNAL_STREAM` as `<device>:<inode>`, and the check compares those
+//! two numbers with the device and inode of fd 2.
 
 use std::fmt;
 use tracing::{Event, Level, Subscriber};
@@ -206,8 +206,9 @@ mod tests {
         assert_eq!(lines[2].trim_start(), "INFO an info line");
     }
 
-    /// The journal stream compare: the pair of fd 2 must match the
-    /// variable. A missing, malformed, or different value is no journal.
+    /// The journal stream compare: the device and inode of fd 2 must
+    /// match the variable. A missing, malformed, or different value is
+    /// no journal.
     #[test]
     fn journal_stream_compare_needs_the_same_pair() {
         let stderr = Some((23, 4567));
