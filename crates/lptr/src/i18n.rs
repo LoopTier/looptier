@@ -962,6 +962,140 @@ impl Catalog {
     pub fn msg_request_ended(&self, id: &str, state: &str) -> String {
         self.get2("msg-request-ended", "id", id, "state", state)
     }
+
+    // -- Service manager --
+
+    /// The line after a first install: the unit file path.
+    pub fn service_unit_written(&self, path: &str) -> String {
+        self.get1("service-unit-written", "path", path)
+    }
+    /// The line after a reinstall: the unit file path and the restart.
+    pub fn service_unit_rewritten(&self, path: &str) -> String {
+        self.get1("service-unit-rewritten", "path", path)
+    }
+    /// The warning line when the host refused linger.
+    pub fn service_linger_refused(&self, user: &str) -> String {
+        self.get1("service-linger-refused", "user", user)
+    }
+    /// The line after an uninstall.
+    pub fn service_uninstalled(&self, path: &str) -> String {
+        self.get1("service-uninstalled", "path", path)
+    }
+    /// The line after a managed start.
+    pub fn service_manager_started(&self, name: &str) -> String {
+        self.get1("service-manager-started", "name", name)
+    }
+    /// The line after a managed stop.
+    pub fn service_manager_stopped(&self, name: &str) -> String {
+        self.get1("service-manager-stopped", "name", name)
+    }
+    /// The line after a managed restart.
+    pub fn service_manager_restarted(&self, name: &str) -> String {
+        self.get1("service-manager-restarted", "name", name)
+    }
+    /// The manager line of `service status`.
+    pub fn service_manager_line(&self, kind: &str, fields: &str) -> String {
+        self.get2("service-manager-line", "kind", kind, "fields", fields)
+    }
+    /// The manager line when the manager cannot be read.
+    pub fn service_manager_unknown(&self, reason: &str) -> String {
+        self.get1("service-manager-unknown", "reason", reason)
+    }
+    /// The field "not installed".
+    pub fn service_manager_not_installed(&self) -> String {
+        self.get("service-manager-not-installed")
+    }
+    /// The field "installed".
+    pub fn service_manager_installed(&self) -> String {
+        self.get("service-manager-installed")
+    }
+    /// The field "enabled".
+    pub fn service_manager_enabled(&self) -> String {
+        self.get("service-manager-enabled")
+    }
+    /// The field "disabled".
+    pub fn service_manager_disabled(&self) -> String {
+        self.get("service-manager-disabled")
+    }
+    /// The field with the main pid.
+    pub fn service_manager_pid(&self, pid: u32) -> String {
+        self.getn1("service-manager-pid", "pid", pid as i64)
+    }
+    /// The field with the restart count.
+    pub fn service_manager_restarts(&self, count: u64) -> String {
+        self.getn1("service-manager-restarts", "count", count as i64)
+    }
+    /// The field with the last exit code.
+    pub fn service_manager_last_exit(&self, code: i32) -> String {
+        self.getn1("service-manager-last-exit", "code", code as i64)
+    }
+    /// The field with the last exit signal.
+    pub fn service_manager_last_signal(&self, signal: i32) -> String {
+        self.getn1("service-manager-last-signal", "signal", signal as i64)
+    }
+    /// The binary line of `service status`.
+    pub fn service_binary_line(&self, path: &str, disk: &str, running: &str) -> String {
+        self.get3(
+            "service-binary-line",
+            "path",
+            path,
+            "disk",
+            disk,
+            "running",
+            running,
+        )
+    }
+    /// The word for a value that is not known.
+    pub fn service_value_unknown(&self) -> String {
+        self.get("service-value-unknown")
+    }
+    /// The line before the unit text of a refused install.
+    pub fn service_manual_setup(&self) -> String {
+        self.get("service-manual-setup")
+    }
+    /// The refusal when `XDG_RUNTIME_DIR` is not set.
+    pub fn error_service_no_runtime_dir(&self) -> String {
+        self.get("error-service-no-runtime-dir")
+    }
+    /// The refusal when the host has no user manager.
+    pub fn error_service_no_user_manager(&self, condition: &str) -> String {
+        self.get1("error-service-no-user-manager", "condition", condition)
+    }
+    /// The host condition: `systemctl` is not on `PATH`.
+    pub fn service_condition_no_systemctl(&self) -> String {
+        self.get("service-condition-no-systemctl")
+    }
+    /// The host condition: the manager state word.
+    pub fn service_condition_manager_state(&self, state: &str) -> String {
+        self.get1("service-condition-manager-state", "state", state)
+    }
+    /// The refusal when a Service runs outside the manager.
+    pub fn error_service_foreground(&self) -> String {
+        self.get("error-service-foreground")
+    }
+    /// The refusal when no unit file exists.
+    pub fn error_service_not_installed(&self) -> String {
+        self.get("error-service-not-installed")
+    }
+    /// The failure of a manager tool.
+    pub fn error_service_manager_failed(&self, tool: &str, code: i32) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("tool", FluentValue::String(tool.into()));
+        args.insert("code", FluentValue::from(code as i64));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("error-service-manager-failed", args),
+        )
+    }
+    /// The refusal on a platform without a manager implementation.
+    pub fn error_service_manager_unsupported(&self) -> String {
+        self.get("error-service-manager-unsupported")
+    }
+    /// The failure when the started Service does not answer in time.
+    pub fn error_service_start_silent(&self, secs: u64) -> String {
+        self.getn1("error-service-start-silent", "secs", secs as i64)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -987,7 +1121,37 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "service-unit-written",
+    "service-unit-rewritten",
+    "service-linger-refused",
+    "service-uninstalled",
+    "service-manager-started",
+    "service-manager-stopped",
+    "service-manager-restarted",
+    "service-manager-line",
+    "service-manager-unknown",
+    "service-manager-not-installed",
+    "service-manager-installed",
+    "service-manager-enabled",
+    "service-manager-disabled",
+    "service-manager-pid",
+    "service-manager-restarts",
+    "service-manager-last-exit",
+    "service-manager-last-signal",
+    "service-binary-line",
+    "service-value-unknown",
+    "service-manual-setup",
+    "error-service-no-runtime-dir",
+    "error-service-no-user-manager",
+    "service-condition-no-systemctl",
+    "service-condition-manager-state",
+    "error-service-foreground",
+    "error-service-not-installed",
+    "error-service-manager-failed",
+    "error-service-manager-unsupported",
+    "error-service-start-silent",
+];
 
 /// Collect the message keys of one Fluent catalog.
 ///

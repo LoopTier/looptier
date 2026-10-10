@@ -775,10 +775,42 @@ enum NetworkAddKind {
 
 #[derive(Subcommand)]
 enum ServiceAction {
+    /// Register the service with the service manager and start it.
+    ///
+    /// Example: `lptr service install`.
+    Install,
+    /// Stop the managed service and remove its registration. The data stays.
+    ///
+    /// Example: `lptr service uninstall`.
+    Uninstall,
+    /// Start the managed service and enable its start at boot.
+    ///
+    /// Example: `lptr service start`.
+    Start,
+    /// Stop the managed service. It stays down through a reboot.
+    ///
+    /// Example: `lptr service stop`.
+    Stop,
+    /// Restart the managed service.
+    ///
+    /// Example: `lptr service restart --force`.
+    Restart {
+        /// End the open terminal sessions of this Point.
+        #[arg(long)]
+        force: bool,
+    },
     /// Start the service in the foreground.
+    ///
+    /// Example: `lptr service run`.
     Run,
-    /// Show the service state.
-    Status,
+    /// Show the service state, the manager state, and the binary.
+    ///
+    /// Example: `lptr service status --json`.
+    Status {
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -957,7 +989,23 @@ fn main() {
     let result = match cli.command {
         Command::Service { action } => match action {
             ServiceAction::Run => cmd_service_run(&cat, &data_dir),
-            ServiceAction::Status => cmd_service_status(&cat, &data_dir),
+            ServiceAction::Install => {
+                process::exit(commands::service::run_install(&cat, &data_dir))
+            }
+            ServiceAction::Uninstall => {
+                process::exit(commands::service::run_uninstall(&cat, &data_dir))
+            }
+            ServiceAction::Start => process::exit(commands::service::run_start(&cat, &data_dir)),
+            ServiceAction::Stop => process::exit(commands::service::run_stop(&cat, &data_dir)),
+            // The terminal session check of a restart comes with the
+            // restart policy. `--force` is accepted now, so scripts keep
+            // their form.
+            ServiceAction::Restart { force: _ } => {
+                process::exit(commands::service::run_restart(&cat, &data_dir))
+            }
+            ServiceAction::Status { json } => {
+                process::exit(commands::service::run_status(&cat, &data_dir, json))
+            }
         },
         Command::Network { action } => match action {
             NetworkAction::List => cmd_ipc_simple(&cat, &data_dir, CMD_NETWORK_LIST, |body| {
@@ -2380,48 +2428,6 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
         }
         Ok(())
     })
-}
-
-/// `lptr service status`: report the service state with exit codes.
-fn cmd_service_status(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
-    let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
-
-    let exit_code = rt.block_on(async {
-        let timeout = tokio::time::Duration::from_secs(CLIENT_CONNECT_TIMEOUT_SECS);
-        match tokio::time::timeout(timeout, client::call_simple(data_dir, CMD_SERVICE_INFO)).await {
-            Ok(Ok(Some(body))) => match lptr_ipc::decode_body::<ServiceInfoResult>(&body) {
-                Ok(info) => {
-                    commands::status::print_service_info(cat, &info);
-                    0
-                }
-                Err(_) => {
-                    eprintln!("{}", cat.service_status_not_responding());
-                    EXIT_CODE_ERROR
-                }
-            },
-            Ok(Ok(None)) => {
-                eprintln!("{}", cat.service_status_not_responding());
-                EXIT_CODE_ERROR
-            }
-            Ok(Err(ClientError::NoService)) => {
-                println!("{}", cat.service_status_stopped());
-                EXIT_CODE_STOPPED
-            }
-            Ok(Err(_)) => {
-                eprintln!("{}", cat.service_status_not_responding());
-                EXIT_CODE_ERROR
-            }
-            Err(_) => {
-                eprintln!("{}", cat.service_status_not_responding());
-                EXIT_CODE_ERROR
-            }
-        }
-    });
-
-    if exit_code != 0 {
-        process::exit(exit_code);
-    }
-    Ok(())
 }
 
 /// `lptr holder`: run the session holder of the data directory.

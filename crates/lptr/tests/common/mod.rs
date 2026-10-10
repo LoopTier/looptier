@@ -1083,3 +1083,146 @@ pub fn holds_local_row(paths_out: &str) -> bool {
         .filter_map(|line| line.trim_start_matches('*').split_whitespace().next())
         .any(|network| network == LOCAL_NETWORK)
 }
+
+// ---------------------------------------------------------------------------
+// Fake manager tools
+// ---------------------------------------------------------------------------
+
+/// Fake `systemctl` and `loginctl` scripts on a folder for `PATH`.
+///
+/// Each script appends its name and its arguments as one line to a
+/// record file. It then answers as the builder set it. A test puts the
+/// folder first on `PATH` and reads [`FakeTools::records`].
+#[allow(dead_code)]
+pub struct FakeTools {
+    dir: tempfile::TempDir,
+    record: std::path::PathBuf,
+}
+
+/// The answers of the fake tools.
+#[allow(dead_code)]
+pub struct FakeToolsBuilder {
+    /// The word of `is-system-running`; `None` writes no `systemctl`.
+    state: Option<String>,
+    /// The output of `show`.
+    show: String,
+    /// The answer of `show-user -p Linger`.
+    linger: bool,
+}
+
+#[allow(dead_code)]
+impl FakeToolsBuilder {
+    /// The state word of `systemctl --user is-system-running`.
+    pub fn state(mut self, state: &str) -> Self {
+        self.state = Some(state.to_string());
+        self
+    }
+
+    /// Write no `systemctl` script.
+    pub fn without_systemctl(mut self) -> Self {
+        self.state = None;
+        self
+    }
+
+    /// The property lines of `systemctl --user show`.
+    pub fn show(mut self, properties: &str) -> Self {
+        self.show = properties.to_string();
+        self
+    }
+
+    /// The answer of `loginctl`: `enable-linger` fails and the readback
+    /// prints `Linger=no` when `linger` is false.
+    pub fn linger(mut self, linger: bool) -> Self {
+        self.linger = linger;
+        self
+    }
+
+    /// Write the scripts.
+    pub fn write(self) -> FakeTools {
+        let dir = tempfile::TempDir::new().expect("a folder for the fake tools");
+        let record = dir.path().join("records.log");
+        let record_text = record.display();
+        if let Some(state) = &self.state {
+            let state_exit = if state == "running" { 0 } else { 1 };
+            let show = self.show.replace('\'', "'\\''");
+            write_script(
+                &dir.path().join("systemctl"),
+                &format!(
+                    "#!/bin/sh\n\
+                     echo \"systemctl $*\" >> '{record_text}'\n\
+                     case \"$2\" in\n\
+                     is-system-running) echo '{state}'; exit {state_exit} ;;\n\
+                     show) printf '%s\\n' '{show}'; exit 0 ;;\n\
+                     esac\n\
+                     exit 0\n"
+                ),
+            );
+        }
+        let linger_exit = if self.linger { 0 } else { 1 };
+        let linger_word = if self.linger { "yes" } else { "no" };
+        write_script(
+            &dir.path().join("loginctl"),
+            &format!(
+                "#!/bin/sh\n\
+                 echo \"loginctl $*\" >> '{record_text}'\n\
+                 case \"$1\" in\n\
+                 enable-linger) exit {linger_exit} ;;\n\
+                 show-user) echo 'Linger={linger_word}'; exit 0 ;;\n\
+                 esac\n\
+                 exit 0\n"
+            ),
+        );
+        FakeTools { dir, record }
+    }
+}
+
+/// Write one executable script.
+fn write_script(path: &Path, text: &str) {
+    std::fs::write(path, text).expect("write the fake tool");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("mark the fake tool executable");
+}
+
+#[allow(dead_code)]
+impl FakeTools {
+    /// A builder with a running manager, an active unit, and linger on.
+    pub fn builder() -> FakeToolsBuilder {
+        FakeToolsBuilder {
+            state: Some("running".to_string()),
+            show: "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\n\
+                   SubState=running\nMainPID=4242\nNRestarts=0\nExecMainCode=0\n\
+                   ExecMainStatus=0\n"
+                .to_string(),
+            linger: true,
+        }
+    }
+
+    /// The folder of the scripts.
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// A `PATH` value with the script folder first.
+    ///
+    /// With `only` the value holds the script folder alone, so that no
+    /// real tool is found.
+    pub fn path_env(&self, only: bool) -> String {
+        let dir = self.dir.path().display();
+        if only {
+            return dir.to_string();
+        }
+        match std::env::var("PATH") {
+            Ok(path) if !path.is_empty() => format!("{dir}:{path}"),
+            _ => dir.to_string(),
+        }
+    }
+
+    /// The recorded calls, one line each: `<tool> <arguments>`.
+    pub fn records(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.record)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}

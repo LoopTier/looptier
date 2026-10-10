@@ -1,5 +1,370 @@
-//! Handlers for `lptr service run` and `lptr service status`.
+//! Handlers for the `lptr service` group: `install`, `uninstall`,
+//! `start`, `stop`, `restart`, and `status`.
+//!
+//! The service run logic lives in main.rs because it owns the process
+//! lifecycle (signal handlers, runtime, TCP listener). This module holds
+//! the manager commands and the output of `service status`.
 
-// The service run logic lives in main.rs because it owns the process
-// lifecycle (signal handlers, runtime, TCP listener). This module holds
-// only the formatting for `service status`.
+use lptr::client::{self, ClientError};
+use lptr::i18n::Catalog;
+use lptr::service_manager::{
+    self, HostCondition, LastExit, LingerState, Manager, ManagerError, ManagerStatus,
+};
+use lptr_ipc::{
+    CLIENT_CONNECT_TIMEOUT_SECS, CMD_SERVICE_INFO, EXIT_CODE_ERROR, EXIT_CODE_STOPPED,
+    ServiceInfoResult,
+};
+use std::path::Path;
+
+/// `lptr service install`: write the unit, enable linger, and start.
+pub fn run_install(cat: &Catalog, data_dir: &Path) -> i32 {
+    let manager = match manager_for(cat, data_dir) {
+        Ok(manager) => manager,
+        Err(code) => return code,
+    };
+    let report = match manager.install() {
+        Ok(report) => report,
+        Err(ManagerError::NoUserManager(condition)) => {
+            eprint_error(
+                cat,
+                &cat.error_service_no_user_manager(&condition_text(cat, &condition)),
+            );
+            eprintln!("{}", cat.service_manual_setup());
+            print!("{}", manager.file_text());
+            return EXIT_CODE_ERROR;
+        }
+        Err(error) => return report_error(cat, &error),
+    };
+    let path = report.path.to_string_lossy();
+    if report.reinstalled {
+        println!("{}", cat.service_unit_rewritten(&path));
+    } else {
+        println!("{}", cat.service_unit_written(&path));
+    }
+    if let Some(LingerState::Refused { user }) = &report.linger {
+        eprintln!("{}", cat.service_linger_refused(user));
+    }
+    match service_manager::wait_for_service(data_dir, service_manager::START_WAIT) {
+        Some(info) => {
+            super::status::print_service_info(cat, &info);
+            0
+        }
+        None => {
+            eprint_error(
+                cat,
+                &cat.error_service_start_silent(service_manager::START_WAIT.as_secs()),
+            );
+            EXIT_CODE_ERROR
+        }
+    }
+}
+
+/// `lptr service uninstall`: stop, disable, and remove the unit.
+pub fn run_uninstall(cat: &Catalog, data_dir: &Path) -> i32 {
+    let manager = match manager_for(cat, data_dir) {
+        Ok(manager) => manager,
+        Err(code) => return code,
+    };
+    match manager.uninstall() {
+        Ok(()) => {
+            let path = unit_path_text();
+            println!("{}", cat.service_uninstalled(&path));
+            0
+        }
+        Err(error) => report_error(cat, &error),
+    }
+}
+
+/// `lptr service start`: enable and start the managed Service.
+pub fn run_start(cat: &Catalog, data_dir: &Path) -> i32 {
+    let manager = match manager_for(cat, data_dir) {
+        Ok(manager) => manager,
+        Err(code) => return code,
+    };
+    match manager.start() {
+        Ok(()) => {
+            println!(
+                "{}",
+                cat.service_manager_started(service_manager::UNIT_NAME)
+            );
+            0
+        }
+        Err(error) => report_error(cat, &error),
+    }
+}
+
+/// `lptr service stop`: stop and disable the managed Service.
+pub fn run_stop(cat: &Catalog, data_dir: &Path) -> i32 {
+    let manager = match manager_for(cat, data_dir) {
+        Ok(manager) => manager,
+        Err(code) => return code,
+    };
+    match manager.stop() {
+        Ok(()) => {
+            println!(
+                "{}",
+                cat.service_manager_stopped(service_manager::UNIT_NAME)
+            );
+            0
+        }
+        Err(error) => report_error(cat, &error),
+    }
+}
+
+/// `lptr service restart`: enable and restart the managed Service.
+pub fn run_restart(cat: &Catalog, data_dir: &Path) -> i32 {
+    let manager = match manager_for(cat, data_dir) {
+        Ok(manager) => manager,
+        Err(code) => return code,
+    };
+    match manager.restart() {
+        Ok(()) => {
+            println!(
+                "{}",
+                cat.service_manager_restarted(service_manager::UNIT_NAME)
+            );
+            0
+        }
+        Err(error) => report_error(cat, &error),
+    }
+}
+
+/// `lptr service status [--json]`: the Service line, the manager line,
+/// and the binary line. The exit codes are 0, 3, and 1.
+pub fn run_status(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
+    let probe = probe_service(data_dir);
+    let manager = service_manager::current_binary()
+        .and_then(|binary| service_manager::platform_manager(binary, data_dir))
+        .and_then(|manager| manager.status());
+    if json {
+        print_status_json(&probe, &manager);
+    } else {
+        print_status(cat, &probe, &manager);
+    }
+    match probe {
+        ServiceProbe::Running(_) => 0,
+        ServiceProbe::Stopped => EXIT_CODE_STOPPED,
+        ServiceProbe::NotResponding => EXIT_CODE_ERROR,
+    }
+}
+
+/// The answer of one `service_info` read.
+enum ServiceProbe {
+    /// The Service answered.
+    Running(ServiceInfoResult),
+    /// No Service listens on the socket.
+    Stopped,
+    /// A Service listens and gave no valid answer in time.
+    NotResponding,
+}
+
+/// Read `service_info` with the connect bound of the client.
+fn probe_service(data_dir: &Path) -> ServiceProbe {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => return ServiceProbe::NotResponding,
+    };
+    let probe = runtime.block_on(async {
+        let bound = tokio::time::Duration::from_secs(CLIENT_CONNECT_TIMEOUT_SECS);
+        match tokio::time::timeout(bound, client::call_simple(data_dir, CMD_SERVICE_INFO)).await {
+            Ok(Ok(Some(body))) => match lptr_ipc::decode_body::<ServiceInfoResult>(&body) {
+                Ok(info) => ServiceProbe::Running(info),
+                Err(_) => ServiceProbe::NotResponding,
+            },
+            Ok(Err(ClientError::NoService)) => ServiceProbe::Stopped,
+            _ => ServiceProbe::NotResponding,
+        }
+    });
+    runtime.shutdown_background();
+    probe
+}
+
+/// Print the three lines of `service status`.
+fn print_status(
+    cat: &Catalog,
+    probe: &ServiceProbe,
+    manager: &Result<ManagerStatus, ManagerError>,
+) {
+    match probe {
+        ServiceProbe::Running(info) => super::status::print_service_info(cat, info),
+        ServiceProbe::Stopped => println!("{}", cat.service_status_stopped()),
+        ServiceProbe::NotResponding => eprintln!("{}", cat.service_status_not_responding()),
+    }
+    match manager {
+        Ok(status) => {
+            println!(
+                "{}",
+                cat.service_manager_line(status.kind, &manager_fields(cat, status))
+            );
+            if let Some(binary) = &status.binary {
+                let unknown = cat.service_value_unknown();
+                let running = match probe {
+                    ServiceProbe::Running(info) => info.version.as_str(),
+                    _ => unknown.as_str(),
+                };
+                println!(
+                    "{}",
+                    cat.service_binary_line(
+                        &binary.path.to_string_lossy(),
+                        binary.version_on_disk.as_deref().unwrap_or(&unknown),
+                        running,
+                    )
+                );
+            }
+        }
+        Err(error) => println!("{}", cat.service_manager_unknown(&error_text(cat, error))),
+    }
+}
+
+/// The comma-separated fields of the manager line.
+fn manager_fields(cat: &Catalog, status: &ManagerStatus) -> String {
+    if !status.installed {
+        return cat.service_manager_not_installed();
+    }
+    let mut fields = vec![cat.service_manager_installed()];
+    match status.enabled {
+        Some(true) => fields.push(cat.service_manager_enabled()),
+        Some(false) => fields.push(cat.service_manager_disabled()),
+        None => {}
+    }
+    match (&status.active_state, &status.sub_state) {
+        (Some(active), Some(sub)) => fields.push(format!("{active} ({sub})")),
+        (Some(active), None) => fields.push(active.clone()),
+        _ => {}
+    }
+    if let Some(pid) = status.pid {
+        fields.push(cat.service_manager_pid(pid));
+    }
+    if let Some(count) = status.restarts {
+        fields.push(cat.service_manager_restarts(count));
+    }
+    match status.last_exit {
+        Some(LastExit::Code(code)) => fields.push(cat.service_manager_last_exit(code)),
+        Some(LastExit::Signal(signal)) => fields.push(cat.service_manager_last_signal(signal)),
+        None => {}
+    }
+    fields.join(", ")
+}
+
+/// Print the status as one JSON object with stable keys.
+fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, ManagerError>) {
+    let service = match probe {
+        ServiceProbe::Running(info) => serde_json::json!({
+            "state": info.state,
+            "version": info.version,
+            "uptime_seconds": info.uptime_seconds,
+        }),
+        ServiceProbe::Stopped => serde_json::json!({
+            "state": "stopped",
+            "version": serde_json::Value::Null,
+            "uptime_seconds": serde_json::Value::Null,
+        }),
+        ServiceProbe::NotResponding => serde_json::json!({
+            "state": "not_responding",
+            "version": serde_json::Value::Null,
+            "uptime_seconds": serde_json::Value::Null,
+        }),
+    };
+    let (manager_json, binary) = match manager {
+        Ok(status) => (
+            serde_json::json!({
+                "kind": status.kind,
+                "name": status.name,
+                "installed": status.installed,
+                "enabled": status.enabled,
+                "active_state": status.active_state,
+                "sub_state": status.sub_state,
+                "pid": status.pid,
+                "restarts": status.restarts,
+                "last_exit": match status.last_exit {
+                    Some(LastExit::Code(code)) => serde_json::json!({ "code": code, "signal": null }),
+                    Some(LastExit::Signal(signal)) => serde_json::json!({ "code": null, "signal": signal }),
+                    None => serde_json::Value::Null,
+                },
+            }),
+            match &status.binary {
+                Some(binary) => serde_json::json!({
+                    "path": binary.path.to_string_lossy(),
+                    "version_on_disk": binary.version_on_disk,
+                }),
+                None => serde_json::json!({ "path": null, "version_on_disk": null }),
+            },
+        ),
+        Err(error) => (
+            serde_json::json!({
+                "kind": null,
+                "name": null,
+                "installed": null,
+                "enabled": null,
+                "active_state": null,
+                "sub_state": null,
+                "pid": null,
+                "restarts": null,
+                "last_exit": null,
+                "error": error.code(),
+            }),
+            serde_json::json!({ "path": null, "version_on_disk": null }),
+        ),
+    };
+    let json = serde_json::json!({
+        "service": service,
+        "manager": manager_json,
+        "binary": binary,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json).unwrap_or_default()
+    );
+}
+
+/// The manager of this platform, or the exit code of the refusal.
+fn manager_for(cat: &Catalog, data_dir: &Path) -> Result<Box<dyn Manager>, i32> {
+    service_manager::current_binary()
+        .and_then(|binary| service_manager::platform_manager(binary, data_dir))
+        .map_err(|error| report_error(cat, &error))
+}
+
+/// The unit file path for the uninstall line.
+fn unit_path_text() -> String {
+    service_manager::files::unit_dir()
+        .map(|dir| dir.join(service_manager::UNIT_NAME))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| service_manager::UNIT_NAME.to_string())
+}
+
+/// Print one error line and return the exit code 1.
+fn report_error(cat: &Catalog, error: &ManagerError) -> i32 {
+    eprint_error(cat, &error_text(cat, error));
+    EXIT_CODE_ERROR
+}
+
+/// The catalog text of one manager error.
+fn error_text(cat: &Catalog, error: &ManagerError) -> String {
+    match error {
+        ManagerError::NoRuntimeDir => cat.error_service_no_runtime_dir(),
+        ManagerError::NoUserManager(condition) => {
+            cat.error_service_no_user_manager(&condition_text(cat, condition))
+        }
+        ManagerError::ForegroundService => cat.error_service_foreground(),
+        ManagerError::NotInstalled => cat.error_service_not_installed(),
+        ManagerError::ManagerFailed { tool, code } => cat.error_service_manager_failed(tool, *code),
+        ManagerError::Unsupported => cat.error_service_manager_unsupported(),
+        ManagerError::Io { .. } => error.to_string(),
+    }
+}
+
+/// The catalog text of one host condition.
+fn condition_text(cat: &Catalog, condition: &HostCondition) -> String {
+    match condition {
+        HostCondition::NoSystemctl => cat.service_condition_no_systemctl(),
+        HostCondition::ManagerState(state) => cat.service_condition_manager_state(state),
+    }
+}
+
+/// Print `error: <text>` on stderr.
+fn eprint_error(cat: &Catalog, text: &str) {
+    eprintln!("{}: {text}", cat.error_prefix());
+}

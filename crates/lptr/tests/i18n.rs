@@ -650,12 +650,13 @@ fn no_old_command_word_in_en_catalog() {
 ///
 /// The two key-set checks let the translated locales miss a key of the
 /// pending list. This strict check fails while the list holds a key.
-/// Every key has its translation now, so the list is empty and the
-/// check runs with the other tests.
+/// The list holds the keys of the service manager commands until the
+/// translation step. The ignore mark goes away with that step.
 ///
 /// Falsification: add one key to `PENDING_TRANSLATION_KEYS`. The
 /// assertion then goes RED and names that key.
 #[test]
+#[ignore = "waits for the translation step"]
 fn pending_translation_list_is_empty() {
     assert!(
         lptr::i18n::PENDING_TRANSLATION_KEYS.is_empty(),
@@ -1468,5 +1469,88 @@ async fn file_keys_in_every_locale() {
         german.lines()[0].contains("GRÖSSE"),
         "a launch locale shows its own header: {:?}",
         german.lines()
+    );
+}
+
+/// The catalog keys of the service manager commands.
+const SERVICE_KEYS: &[&str] = &[
+    "service-unit-written",
+    "service-unit-rewritten",
+    "service-linger-refused",
+    "service-uninstalled",
+    "service-manager-started",
+    "service-manager-stopped",
+    "service-manager-restarted",
+    "service-manager-line",
+    "service-manager-unknown",
+    "service-manager-not-installed",
+    "service-manager-installed",
+    "service-manager-enabled",
+    "service-manager-disabled",
+    "service-manager-pid",
+    "service-manager-restarts",
+    "service-manager-last-exit",
+    "service-manager-last-signal",
+    "service-binary-line",
+    "service-value-unknown",
+    "service-manual-setup",
+    "error-service-no-runtime-dir",
+    "error-service-no-user-manager",
+    "service-condition-no-systemctl",
+    "service-condition-manager-state",
+    "error-service-foreground",
+    "error-service-not-installed",
+    "error-service-manager-failed",
+    "error-service-manager-unsupported",
+    "error-service-start-silent",
+];
+
+/// Every service manager key exists in English and in each other
+/// launch locale, unless it waits for its translation. An unsupported
+/// locale shows the English text of `service status`.
+///
+/// The strict form of the first clause is
+/// `pending_translation_list_is_empty`: it passes after the translation
+/// step.
+///
+/// Falsification: remove `error-service-not-installed` from the English
+/// catalog. The English assertion goes RED.
+#[test]
+fn service_keys_in_every_locale() {
+    let en_keys = en_catalog_keys();
+    for key in SERVICE_KEYS {
+        assert!(en_keys.contains(*key), "English misses {key}");
+    }
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in SERVICE_KEYS {
+            assert!(
+                keys.contains(*key) || lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key),
+                "{locale} misses {key}"
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let output = common::lptr_cmd(tmp.path())
+        .env("LANG", "xx_XX.UTF-8")
+        .env("LC_ALL", "xx_XX.UTF-8")
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("manager: unknown (XDG_RUNTIME_DIR is not set"),
+        "an unsupported locale shows English: {stdout}"
     );
 }

@@ -1,0 +1,474 @@
+//! CLI tests for `service install`, `uninstall`, `start`, `stop`, and
+//! `status` with fake `systemctl` and `loginctl` scripts on `PATH`.
+//!
+//! The fake tools record their calls and answer as each case sets them.
+//! A real Service of the harness answers `service_info` where a case
+//! needs one. Every case runs on Linux: the manager is systemd.
+
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use assert_cmd::Command;
+use common::{FakeTools, ServiceProcess, write_identity};
+use lptr::service_manager::files::UnitFile;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+/// The folders of one case: the data directory, the config home, and
+/// the runtime directory.
+struct Case {
+    data: TempDir,
+    config: TempDir,
+    runtime: TempDir,
+}
+
+impl Case {
+    fn new() -> Self {
+        Self {
+            data: TempDir::new().unwrap(),
+            config: TempDir::new().unwrap(),
+            runtime: TempDir::new().unwrap(),
+        }
+    }
+
+    fn data_dir(&self) -> &Path {
+        self.data.path()
+    }
+
+    fn unit_path(&self) -> PathBuf {
+        self.config
+            .path()
+            .join("systemd")
+            .join("user")
+            .join("lptr.service")
+    }
+
+    /// An `lptr` command with the fake tools first on `PATH`.
+    fn cmd(&self, tools: &FakeTools, binary: &Path) -> Command {
+        let mut cmd = Command::new(binary);
+        cmd.env_clear()
+            .env("LPTR_DATA_DIR", self.data_dir())
+            .env("XDG_CONFIG_HOME", self.config.path())
+            .env("XDG_RUNTIME_DIR", self.runtime.path())
+            .env("HOME", self.config.path())
+            .env("USER", "tester")
+            .env("PATH", tools.path_env(false))
+            .timeout(std::time::Duration::from_secs(30));
+        cmd
+    }
+
+    /// Write a unit file with the given binary path, as an earlier
+    /// install left it.
+    fn write_unit(&self, binary: &Path) {
+        let path = self.unit_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let unit = UnitFile {
+            binary: binary.to_path_buf(),
+            data_dir: Some(self.data_dir().to_path_buf()),
+        };
+        fs::write(&path, unit.text()).unwrap();
+    }
+}
+
+/// The path of the `lptr` binary under test, as the binary sees itself.
+fn lptr_bin() -> PathBuf {
+    let path = assert_cmd::cargo::cargo_bin("lptr");
+    fs::canonicalize(&path).unwrap_or(path)
+}
+
+/// The uid of the test process.
+fn uid() -> u32 {
+    // SAFETY: `getuid` reads one value of the process and never fails.
+    unsafe { libc::getuid() }
+}
+
+/// The position of the first record that starts with `prefix`.
+fn record_index(records: &[String], prefix: &str) -> Option<usize> {
+    records.iter().position(|line| line.starts_with(prefix))
+}
+
+/// The install writes the unit with mode 0644, reloads, enables, and
+/// starts. It then enables linger and reads it back, in this order.
+///
+/// Falsification: swap the `daemon-reload` and `enable --now` calls in
+/// `Systemd::install`. The order assertion goes RED.
+#[test]
+fn install_writes_enables_and_starts() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let unit_path = case.unit_path();
+    assert!(unit_path.is_file(), "the unit file must exist");
+    let mode = fs::metadata(&unit_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "the unit mode must be 0644, got {mode:o}");
+    let expected = UnitFile {
+        binary: lptr_bin(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    };
+    assert_eq!(fs::read_to_string(&unit_path).unwrap(), expected.text());
+
+    let records = tools.records();
+    let reload = record_index(&records, "systemctl --user daemon-reload").expect("daemon-reload");
+    let enable =
+        record_index(&records, "systemctl --user enable --now lptr.service").expect("enable --now");
+    let linger = record_index(&records, "loginctl enable-linger").expect("enable-linger");
+    let readback = record_index(&records, &format!("loginctl show-user {} -p Linger", uid()))
+        .expect("show-user");
+    assert!(
+        reload < enable && enable < linger && linger < readback,
+        "the calls must run in order: {records:?}"
+    );
+    assert!(
+        !records.iter().any(|line| line.contains("restart")),
+        "a first install must not restart: {records:?}"
+    );
+    assert!(
+        stdout.contains("unit file written") && stdout.contains("service: running"),
+        "stdout must name the unit and the running service: {stdout}"
+    );
+    assert!(
+        !stderr.contains("enable-linger"),
+        "no linger warning with Linger=yes: {stderr}"
+    );
+}
+
+/// A refused linger: the unit is written and enabled. stderr holds one
+/// warning line with the manual command and the last-logout fact. The
+/// exit code is 0.
+///
+/// Falsification: return an error from `Systemd::install` when the
+/// readback says `Linger=no`. The exit code assertion goes RED.
+#[test]
+fn linger_refusal_warns_and_installs() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder().linger(false).write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(case.unit_path().is_file(), "the unit must be written");
+    let records = tools.records();
+    assert!(
+        records
+            .iter()
+            .any(|line| line == "systemctl --user enable --now lptr.service"),
+        "the unit must be enabled: {records:?}"
+    );
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("loginctl enable-linger tester"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "one warning line: {stderr}");
+    assert!(
+        warnings[0].contains("last logout"),
+        "the warning names the last-logout fact: {}",
+        warnings[0]
+    );
+}
+
+/// Without a user manager the install refuses and names the host
+/// condition. It prints the unit text on stdout and writes no file.
+///
+/// Falsification: accept `offline` in `MANAGER_STATES`. The first exit
+/// code assertion goes RED.
+#[test]
+fn no_user_manager_prints_the_unit() {
+    let case = Case::new();
+    let expected = UnitFile {
+        binary: lptr_bin(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    }
+    .text();
+
+    let offline = FakeTools::builder().state("offline").write();
+    let output = case
+        .cmd(&offline, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("no systemd user manager") && stderr.contains("\"offline\""),
+        "the message names the host condition: {stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    assert!(!case.unit_path().exists(), "no file is written");
+    assert!(
+        !offline.records().iter().any(|line| line.contains("enable")),
+        "no enable call: {:?}",
+        offline.records()
+    );
+
+    let missing = FakeTools::builder().without_systemctl().write();
+    let mut cmd = case.cmd(&missing, &lptr_bin());
+    cmd.env("PATH", missing.path_env(true));
+    let output = cmd.args(["service", "install"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("systemctl is not on PATH"),
+        "the message names the missing tool: {stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    assert!(!case.unit_path().exists(), "no file is written");
+}
+
+/// Without `XDG_RUNTIME_DIR` the install refuses and names the
+/// variable before any tool call. `service status` prints the manager
+/// line as unknown with the same name.
+///
+/// Falsification: drop the `XDG_RUNTIME_DIR` check of `check_manager`.
+/// The records assertion goes RED, because the fake tools answer.
+#[test]
+fn runtime_dir_unset_names_the_variable() {
+    let case = Case::new();
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("XDG_RUNTIME_DIR"),
+        "the message names the variable: {stderr}"
+    );
+    assert!(tools.records().is_empty(), "no tool was called");
+    assert!(!case.unit_path().exists(), "no file is written");
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "no service runs: {stdout}");
+    assert!(
+        stdout.contains("manager: unknown (") && stdout.contains("XDG_RUNTIME_DIR"),
+        "the manager line is unknown with the variable: {stdout}"
+    );
+    assert!(tools.records().is_empty(), "no tool was called");
+}
+
+/// A Service outside the manager blocks `install` and `start`. Both
+/// refuse, say to stop that Service first, and record no `enable`.
+///
+/// Falsification: drop the `refuse_foreground_service` call of
+/// `Systemd::start`. The second exit code assertion goes RED.
+#[test]
+fn foreground_service_refuses_install_and_start() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .show("ActiveState=inactive\nSubState=dead\n")
+        .write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("outside the service manager")
+            && stderr.contains("stop that service first"),
+        "the message says to stop the service: {stderr}"
+    );
+    assert!(!case.unit_path().exists(), "the install writes nothing");
+
+    case.write_unit(&lptr_bin());
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "start"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("stop that service first"),
+        "the message says to stop the service: {stderr}"
+    );
+    let records = tools.records();
+    assert!(
+        !records.iter().any(|line| line.contains("enable")),
+        "no enable call: {records:?}"
+    );
+}
+
+/// `stop`, `start`, and `uninstall` change the unit state as named.
+/// The uninstall removes the unit and keeps the identity. A `start`
+/// without a unit fails with the install command named.
+///
+/// Falsification: make `Systemd::stop` run `stop` instead of `disable
+/// --now`. The first records assertion goes RED.
+#[test]
+fn stop_start_uninstall_change_the_unit_state() {
+    let case = Case::new();
+    write_identity(case.data_dir());
+    let identity =
+        lptr_identity::keystore::FileKeyStore::new(case.data_dir().to_path_buf()).identity_file();
+    assert!(identity.is_file(), "the identity file must exist");
+    case.write_unit(&lptr_bin());
+    let tools = FakeTools::builder().write();
+
+    let run = |args: [&str; 2]| {
+        let output = case.cmd(&tools, &lptr_bin()).args(args).output().unwrap();
+        let records = tools.records();
+        (output, records)
+    };
+
+    let (output, records) = run(["service", "stop"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        records.last().map(String::as_str),
+        Some("systemctl --user disable --now lptr.service"),
+        "the stop disables: {records:?}"
+    );
+
+    let (output, records) = run(["service", "start"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        records.last().map(String::as_str),
+        Some("systemctl --user enable --now lptr.service"),
+        "the start enables: {records:?}"
+    );
+
+    let (output, records) = run(["service", "uninstall"]);
+    assert_eq!(output.status.code(), Some(0));
+    let tail: Vec<&str> = records
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "systemctl --user disable --now lptr.service",
+            "systemctl --user daemon-reload",
+        ],
+        "the uninstall disables then reloads: {records:?}"
+    );
+    assert!(!case.unit_path().exists(), "the unit file is gone");
+    assert!(identity.is_file(), "the identity file stays");
+    assert!(
+        !records.iter().any(|line| line.contains("linger")),
+        "the uninstall leaves linger alone: {records:?}"
+    );
+
+    let (output, _) = run(["service", "start"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("not installed") && stderr.contains("lptr service install"),
+        "the message names the install command: {stderr}"
+    );
+}
+
+/// A second install from a new binary path rewrites the unit with that
+/// path, reloads, and restarts. `service status` then shows the version
+/// on disk of that path beside the running version.
+///
+/// Falsification: drop the `restart` call of the reinstall branch in
+/// `Systemd::install`. The restart record assertion goes RED.
+#[test]
+fn reinstall_rewrites_and_restarts() {
+    let case = Case::new();
+    let bin_dir = TempDir::new().unwrap();
+    let new_bin = bin_dir.path().join("lptr");
+    fs::copy(lptr_bin(), &new_bin).unwrap();
+    let new_bin = fs::canonicalize(&new_bin).unwrap();
+    case.write_unit(Path::new("/old/path/lptr"));
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let show = format!(
+        "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
+         MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
+         ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+        new_bin.display(),
+        new_bin.display()
+    );
+    let tools = FakeTools::builder().show(&show).write();
+
+    let output = case
+        .cmd(&tools, &new_bin)
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stdout.contains("unit file rewritten"),
+        "the output names the rewrite: {stdout}"
+    );
+    let unit = fs::read_to_string(case.unit_path()).unwrap();
+    assert!(
+        unit.contains(&format!("ExecStart={} service run", new_bin.display())),
+        "the unit names the new path: {unit}"
+    );
+    let records = tools.records();
+    let reload = record_index(&records, "systemctl --user daemon-reload").expect("daemon-reload");
+    let restart = record_index(&records, "systemctl --user restart lptr.service").expect("restart");
+    assert!(reload < restart, "reload before restart: {records:?}");
+
+    let output = case
+        .cmd(&tools, &new_bin)
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        stdout.contains(&format!("service: running (v{version}")),
+        "the service line: {stdout}"
+    );
+    assert!(
+        stdout.contains("manager: systemd, installed, enabled, active (running), pid 4242"),
+        "the manager line: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "binary: {}, version on disk {version}, running {version}",
+            new_bin.display()
+        )),
+        "the binary line: {stdout}"
+    );
+}
