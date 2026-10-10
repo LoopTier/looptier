@@ -6596,6 +6596,57 @@ fn platform_can_be_controlled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The half-close of a drained Session ends at its bound with a peer
+    /// that never closes.
+    ///
+    /// The peer keeps its end open and writes nothing. The call ends its
+    /// write half, reads nothing, and returns at `DRAIN_CLOSE_WAIT`. The
+    /// clock of the test is paused, so the test takes no real time.
+    ///
+    /// Falsification: drop the timeout of `half_close_drained`. The call
+    /// then never returns, the outer bound ends the wait, and the
+    /// assertion goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_half_close_ends_at_the_bound_with_a_silent_peer() {
+        let (mut ours, _theirs) = tokio::io::duplex(64);
+        let started = tokio::time::Instant::now();
+        let ended = tokio::time::timeout(DRAIN_CLOSE_WAIT * 3, half_close_drained(&mut ours)).await;
+        assert!(ended.is_ok(), "the half-close must end at its bound");
+        let waited = started.elapsed();
+        assert!(
+            waited >= DRAIN_CLOSE_WAIT && waited < DRAIN_CLOSE_WAIT + Duration::from_secs(1),
+            "the half-close waits the bound alone: {waited:?}"
+        );
+    }
+
+    /// The half-close of a drained Session ends at its bound with a peer
+    /// that floods it.
+    ///
+    /// The peer writes without an end. The reads of the call never give
+    /// zero, and the call returns at `DRAIN_CLOSE_WAIT` on the real
+    /// clock.
+    ///
+    /// Falsification: drop the timeout of `half_close_drained`. The call
+    /// then reads for ever, the outer bound ends the wait, and the
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_half_close_ends_at_the_bound_with_a_flooding_peer() {
+        use tokio::io::AsyncWriteExt;
+        let (mut ours, mut theirs) = tokio::io::duplex(64);
+        let flood =
+            tokio::spawn(async move { while theirs.write_all(&[7u8; 64]).await.is_ok() {} });
+        let started = std::time::Instant::now();
+        let ended = tokio::time::timeout(DRAIN_CLOSE_WAIT * 3, half_close_drained(&mut ours)).await;
+        assert!(ended.is_ok(), "the half-close must end at its bound");
+        let waited = started.elapsed();
+        assert!(
+            waited >= DRAIN_CLOSE_WAIT && waited < DRAIN_CLOSE_WAIT * 2,
+            "the half-close waits the bound alone: {waited:?}"
+        );
+        drop(ours);
+        flood.abort();
+    }
     use lptr_identity::DeviceId;
 
     /// A refused link dial reaches the client as the peer refusal.

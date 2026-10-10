@@ -412,28 +412,35 @@ impl Holder {
     /// attached client, in the same lock. The creator then holds the
     /// channels of the pane before any answer goes out.
     ///
-    /// The start reserves the name and the ID under the table lock. The
-    /// shell then starts with no lock, so a slow fork or exec holds no
-    /// other request of the holder. The entry registers under the lock
-    /// again, and the reservation ends in that same lock.
+    /// The name check runs under a short table lock. The directory
+    /// check then reads the file system with no lock, so a hung file
+    /// system holds this start alone. The start then reserves the name
+    /// and the ID under the lock again; a name taken in between gives
+    /// `name_in_use` there. The shell starts with no lock, so a slow
+    /// fork or exec holds no other request of the holder. The entry
+    /// registers under the lock again, and the reservation ends in that
+    /// same lock.
     fn start_session(
         self: &Arc<Self>,
         request: NewSession,
         attach: bool,
     ) -> Result<(Started, Option<Registration>), &'static str> {
         check_pane_size(request.cols, request.rows).map_err(|refused| refused.code())?;
-        let (name, ids, cwd, pane_id) = {
+        // The name check comes before the directory check. A taken name
+        // thus fails before any read of the file system.
+        self.table().pick_name(request.name.as_deref())?;
+        // A test holds the directory check here, with no lock of the
+        // table.
+        #[cfg(test)]
+        tests::pause_before_dir_check_blocking(request.cwd.as_deref());
+        let cwd = match &request.cwd {
+            Some(cwd) => check_cwd(cwd).map_err(|error| error.code())?,
+            None => check_cwd(&self.user.home.to_string_lossy()).map_err(|error| error.code())?,
+        };
+        let (name, ids, pane_id) = {
             let mut table = self.table();
-            // The name check comes before the directory check, and the
-            // reservation comes after both. A failed check thus leaves
-            // nothing to give back.
-            table.pick_name(request.name.as_deref())?;
-            let cwd = match &request.cwd {
-                Some(cwd) => check_cwd(cwd).map_err(|error| error.code())?,
-                None => {
-                    check_cwd(&self.user.home.to_string_lossy()).map_err(|error| error.code())?
-                }
-            };
+            // The reservation comes after both checks. A failed check
+            // thus leaves nothing to give back.
             let name = table.reserve_name(request.name.as_deref())?;
             let ids = match table.reserve_ids(1) {
                 Ok(ids) => ids,
@@ -443,7 +450,7 @@ impl Holder {
                 }
             };
             let pane_id = table.next_pane_id();
-            (name, ids, cwd, pane_id)
+            (name, ids, pane_id)
         };
         let reserved = Reserved::hold(self, ids, Some(name.clone()));
         let id = reserved.ids[0].clone();
@@ -688,7 +695,8 @@ impl Holder {
     /// system thus holds that one start alone. The third step runs under
     /// the lock again. It finds the session again and takes the handle
     /// number. It registers the child and ends the reservation. The
-    /// start of a pane shell takes the same three steps.
+    /// start of a pane shell reserves and registers in the same way, and
+    /// its directory check runs with no lock before the reservation.
     ///
     /// The reservations of the first step hold the bounds for the second
     /// step. Two starts of new names at the bound of the handle counters
@@ -1879,7 +1887,22 @@ mod tests {
     /// opens the hold. The wait blocks the thread, as a slow fork does,
     /// and it has a bound.
     pub(super) fn pause_before_start_blocking(name: &str) {
-        let Some(pause) = start_pause_of(name) else {
+        block_at_pause(name);
+    }
+
+    /// Hold one session start before its directory check, until the
+    /// test opens the hold. The key is the requested directory. The wait
+    /// blocks the thread, as a hung file system does, and it has a
+    /// bound.
+    pub(super) fn pause_before_dir_check_blocking(cwd: Option<&str>) {
+        if let Some(cwd) = cwd {
+            block_at_pause(cwd);
+        }
+    }
+
+    /// Block the thread at the armed hold of one key, with a bound.
+    fn block_at_pause(key: &str) {
+        let Some(pause) = start_pause_of(key) else {
             return;
         };
         pause.waiting.send_modify(|count| *count += 1);
@@ -1943,6 +1966,52 @@ mod tests {
             .expect("the first session must start");
         assert_eq!(slow.name, "slow");
         assert_ne!(slow.session, quick.session, "each session has its own ID");
+        assert_eq!(holder.session_count(), 2, "the holder lists both sessions");
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// A slow directory check of a session start holds no other start.
+    ///
+    /// The start of a session reads its directory with no table lock.
+    /// The case holds the first start at that check, as a hung file
+    /// system does. A second `terminal new` passes in that time. The
+    /// first start passes after its release.
+    ///
+    /// Falsification: in `start_session`, run `check_cwd` under the
+    /// table lock, as before. The second start then waits for the hold,
+    /// the bound of the case passes, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_directory_check_holds_no_other_session_start() {
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let slow_dir = dir.path().display().to_string();
+        let (waiting, open) = arm_start_pause(&slow_dir);
+        let slow = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            let slow_dir = slow_dir.clone();
+            move || {
+                let mut request = NewSession::for_tests(Some("slow"));
+                request.cwd = Some(slow_dir);
+                holder.create_session(request)
+            }
+        });
+        wait_for_a_held_start(&waiting).await;
+        let quick = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("quick")))
+        });
+        let quick = tokio::time::timeout(Duration::from_secs(2), quick)
+            .await
+            .expect("the second start passes while the first one reads its directory")
+            .expect("the second start must run")
+            .expect("the second session must start");
+        assert_eq!(quick.name, "quick");
+        open.send_replace(true);
+        let slow = slow
+            .await
+            .expect("the first start must run")
+            .expect("the first session must start");
+        assert_eq!(slow.name, "slow");
         assert_eq!(holder.session_count(), 2, "the holder lists both sessions");
         *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }

@@ -734,6 +734,75 @@ async fn a_listed_request_has_its_decision_entry() {
     assert!(found, "the listed request {listed} has its decision entry");
 }
 
+/// A poisoned link manager still serves a responder flow.
+///
+/// A thread panics while it holds the lock of the link manager. The
+/// lock is then poisoned. The responder flow takes the state as it is,
+/// creates the inbound request, and lists it. One panic under the lock
+/// thus never stops every later ceremony.
+///
+/// Falsification: in `respond`, let a poisoned lock end the flow with
+/// an error, as before. The request then never appears, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poisoned_manager_still_serves_a_responder() {
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let poison = {
+        let manager = Arc::clone(&stores.manager);
+        std::thread::spawn(move || {
+            let _held = manager.lock().expect("the first lock must hold");
+            panic!("a panic under the manager lock");
+        })
+    };
+    assert!(poison.join().is_err(), "the thread must panic");
+    assert!(stores.manager.lock().is_err(), "the lock must be poisoned");
+    let (local_io, peer_io) = duplex(DUPLEX_SIZE);
+    let target = local.id.clone();
+    let script = tokio::spawn(async move {
+        let mut script = Script::dial(peer_io, &target, LinkKind::Control).await?;
+        script.expect(is_info).await?;
+        Some(script)
+    });
+    let manager = Arc::clone(&stores.manager);
+    let outcome = outcome_with(&peer, Some(MATERIAL));
+    let flow = tokio::spawn(async move {
+        let mut io = local_io;
+        let _ = wire::run_responder(
+            &mut io,
+            outcome,
+            "Local",
+            &manager,
+            std::future::pending::<ResponderDecision>(),
+            |_id, _cards, _true_index| async move { None },
+            |_id: &str| {},
+        )
+        .await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let listed = loop {
+        let listed = stores
+            .manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inbound_requests()
+            .len();
+        if listed == 1 || tokio::time::Instant::now() >= deadline {
+            break listed;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    flow.abort();
+    script.abort();
+    let _ = flow.await;
+    let _ = script.await;
+    assert_eq!(
+        listed, 1,
+        "the flow lists its request under the poisoned lock"
+    );
+}
+
 /// A request whose decision entry fails leaves the manager at once.
 ///
 /// The responder creates the inbound request. The registration of its
