@@ -254,7 +254,8 @@ pub async fn call_simple(data_dir: &Path, cmd: &str) -> Result<Option<Vec<u8>>, 
 /// command gets
 /// [`CLIENT_REPLY_TIMEOUT_SECS`]. `terminal result`
 /// gets no deadline, because a result read waits for the end of a
-/// remote command. It reads its stream through [`call_stream_unbounded`].
+/// remote command. [`call_stream`] then applies no deadline to its
+/// first message.
 pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
     match cmd {
         CMD_TERMINAL_RESULT => None,
@@ -277,17 +278,16 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
 ///
 /// The wait for the reply is bounded by [`first_reply_deadline`]. A
 /// service that accepts the connection and never answers produces
-/// [`ClientError::NoReply`]. A command with no deadline waits for its
-/// reply.
+/// [`ClientError::NoReply`]. A simple call always has a deadline. A
+/// command with no first-reply deadline is a stream command. A simple
+/// call of it takes the deadline of a simple call.
 pub async fn call_with_params(
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
 ) -> Result<Option<Vec<u8>>, ClientError> {
     let stream = connect(data_dir).await?;
-    let Some(secs) = first_reply_deadline(cmd) else {
-        return exchange(stream, cmd, params).await;
-    };
+    let secs = first_reply_deadline(cmd).unwrap_or(CLIENT_REPLY_TIMEOUT_SECS);
     let deadline = Duration::from_secs(secs);
     match tokio::time::timeout(deadline, exchange(stream, cmd, params)).await {
         Ok(result) => result,
@@ -446,27 +446,6 @@ where
         Some(after_stop),
     )
     .await
-}
-
-/// Send a command and read its stream with no deadline at all.
-///
-/// A result read waits for the end of a remote command before its first
-/// message. That end can come after any time. The call is
-/// [`call_stream`] without the deadline of the first message. The person
-/// ends a wait with the stop.
-pub async fn call_stream_unbounded<F>(
-    data_dir: &Path,
-    cmd: &str,
-    params: &[u8],
-    on_update: F,
-    stop: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> Result<StreamEnd, ClientError>
-where
-    F: FnMut(&[u8]) -> Result<(), ClientError>,
-{
-    stream_with(data_dir, cmd, params, on_update, stop, None, None)
-        .await
-        .map(|ended| ended.end)
 }
 
 /// Send a command and read its stream of updates and its final.
@@ -1171,9 +1150,8 @@ mod tests {
              the complete ping path: the gate wait, the dial bound, \
              the probe timeouts, and the probe intervals ({ping} s)"
         );
-        let grant = lptr_daemon::DIAL_GATE_WAIT.as_secs()
-            + dial
-            + lptr_daemon::GRANT_STREAM_ANSWER_SECS;
+        let grant =
+            lptr_daemon::DIAL_GATE_WAIT.as_secs() + dial + lptr_daemon::GRANT_STREAM_ANSWER_SECS;
         assert!(
             CLIENT_REPLY_TIMEOUT_SECS > grant,
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
@@ -1379,18 +1357,23 @@ mod tests {
     /// A silent service holds a terminal list, a terminal exec, and a
     /// network list. The two terminal commands end at the terminal
     /// deadline. The network list ends at the deadline of a simple call.
-    /// The error names the deadline that the call used. The clock
-    /// of the test is paused, so the test takes no real time.
+    /// A simple call of `terminal result` ends at that deadline too: a
+    /// simple call never waits with no bound. The error names the
+    /// deadline that the call used. The clock of the test is paused, so
+    /// the test takes no real time.
     ///
     /// Falsification: let `call_with_params` or `call_stream` take the
     /// deadline of a simple call. That call then names 90 seconds, and
-    /// the test goes RED.
+    /// the test goes RED. Let `call_with_params` wait with no bound for
+    /// a command with no first-reply deadline. The result case then
+    /// ends with the lost connection, and the test goes RED.
     #[tokio::test(start_paused = true)]
     async fn each_call_waits_the_deadline_of_its_command() {
         let cases = [
             (CMD_TERMINAL_LIST, false, TERMINAL_FIRST_READ_TIMEOUT_SECS),
             (CMD_TERMINAL_EXEC, true, TERMINAL_FIRST_READ_TIMEOUT_SECS),
             (CMD_NETWORK_LIST, false, CLIENT_REPLY_TIMEOUT_SECS),
+            (CMD_TERMINAL_RESULT, false, CLIENT_REPLY_TIMEOUT_SECS),
         ];
         for (cmd, stream, deadline) in cases {
             let dir = tempfile::TempDir::new().expect("the data directory must exist");
@@ -1450,9 +1433,9 @@ mod tests {
     /// The client reads that final. The clock of the test is paused, so
     /// the test takes no real time.
     ///
-    /// Falsification: let `call_stream_unbounded` pass the deadline of a
-    /// simple call. The read then ends with no reply, and the test goes
-    /// RED.
+    /// Falsification: give `terminal result` the deadline of a simple
+    /// call in `first_reply_deadline`. The read then ends with no reply,
+    /// and the test goes RED.
     #[tokio::test(start_paused = true)]
     async fn a_result_read_waits_for_a_silent_service() {
         let dir = tempfile::TempDir::new().expect("the data directory must exist");
@@ -1467,8 +1450,7 @@ mod tests {
         });
 
         let started = tokio::time::Instant::now();
-        let end =
-            call_stream_unbounded(dir.path(), CMD_TERMINAL_RESULT, &[], |_| Ok(()), None).await;
+        let end = call_stream(dir.path(), CMD_TERMINAL_RESULT, &[], |_| Ok(()), None).await;
         assert!(
             matches!(end, Ok(StreamEnd::Final(None))),
             "the result read must wait for the final: {end:?}"
