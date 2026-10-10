@@ -772,3 +772,62 @@ fn reinstall_rewrites_and_restarts() {
         "the binary line: {stdout}"
     );
 }
+
+/// The version on disk comes from `<path> --version` of the binary that
+/// the unit names, not from the running Service. A fake executable at
+/// the unit path prints a distinct version, and `service status` shows
+/// it beside the running version in the text and in the JSON.
+///
+/// Falsification: fill `version_on_disk` with the compiled version in
+/// `Systemd::status`. The binary line assertion goes RED.
+#[test]
+fn status_reads_the_version_from_the_unit_binary() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let bin_dir = TempDir::new().unwrap();
+    let fake_bin = bin_dir.path().join("lptr");
+    fs::write(&fake_bin, "#!/bin/sh\necho 'lptr 9.9.9'\n").unwrap();
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    case.write_unit(&fake_bin);
+    let show = format!(
+        "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
+         MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
+         ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+        fake_bin.display(),
+        fake_bin.display()
+    );
+    let tools = FakeTools::builder().show(&show).write();
+    let running = env!("CARGO_PKG_VERSION");
+    assert_ne!(running, "9.9.9");
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
+    assert_eq!(
+        stdout.lines().nth(2),
+        Some(
+            format!(
+                "binary: {}, version on disk 9.9.9, running {running}",
+                fake_bin.display()
+            )
+            .as_str()
+        ),
+        "the binary line: {stdout}"
+    );
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["binary"]["version_on_disk"], "9.9.9");
+    assert_eq!(json["service"]["version"], running);
+}
