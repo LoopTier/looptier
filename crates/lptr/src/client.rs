@@ -1438,16 +1438,18 @@ mod tests {
     /// A stop between the length and the payload of a frame keeps the
     /// frame.
     ///
-    /// The service writes the first two bytes of the final, waits, and
-    /// writes the rest. The stop lands in that wait. The client sends the
-    /// stop input and reads on. The final arrives whole, so the end is
-    /// the final with the stop sent. The clock of the test is paused, so
-    /// the test takes no real time.
+    /// The service writes the first two bytes of the final and waits.
+    /// The stop lands in that wait, and the client sends the stop input.
+    /// The service writes the rest of the frame only after it read that
+    /// input. The client reads on, so the final arrives whole. The
+    /// end is the final with the stop sent. The case runs on the real
+    /// clock, because the paused clock jumps while a read waits on the
+    /// socket.
     ///
     /// Falsification: in `stream_with`, create a new read after the stop
     /// input, as before. The new read then takes the payload bytes as a
     /// length, the final never decodes, and the assertion goes RED.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_stop_between_the_parts_of_a_frame_keeps_the_frame() {
         use tokio::io::AsyncWriteExt;
         let dir = tempfile::TempDir::new().expect("the data directory must exist");
@@ -1457,7 +1459,16 @@ mod tests {
                 .write_all(&frame[..2])
                 .await
                 .expect("the first part must go out");
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // The rest of the frame follows the stop input of the client.
+            let input: ClientMsg =
+                tokio::time::timeout(Duration::from_secs(10), read_msg(&mut stream))
+                    .await
+                    .expect("the stop input must come")
+                    .expect("the stop input must read");
+            assert!(
+                matches!(input, ClientMsg::Input { .. }),
+                "the client sends the stop input"
+            );
             stream
                 .write_all(&frame[2..])
                 .await
@@ -1468,7 +1479,8 @@ mod tests {
         });
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // The client consumes the first part in this time.
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let _ = stop_tx.send(());
         });
         let end = call_stream_stoppable(
