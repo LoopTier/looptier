@@ -14,6 +14,7 @@ pub mod process;
 pub mod router;
 /// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
+pub mod watch;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use ipc_server::FilesInputHold;
@@ -631,6 +632,11 @@ pub struct Daemon {
     files_put_ahead: std::sync::atomic::AtomicU64,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
+    /// The change hub of the watches.
+    ///
+    /// Every state source publishes its change events here. A watch
+    /// reads them in sequence order.
+    changes: Arc<watch::ChangeHub>,
     /// The dial gate of each peer.
     ///
     /// One command of this Point dials a peer at a time. A second
@@ -1887,6 +1893,7 @@ impl Daemon {
     /// Every constructor ends here. The identity decides the Device ID of
     /// the link manager and of the session table.
     fn with_identity(data_dir: PathBuf, identity: DeviceIdentity) -> Result<Self, DaemonError> {
+        let changes = Arc::new(watch::ChangeHub::new());
         let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
         let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
         let link_manager = Arc::new(Mutex::new(LinkManager::new(
@@ -1973,6 +1980,7 @@ impl Daemon {
             files,
             files_put_ahead: std::sync::atomic::AtomicU64::new(0),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
+            changes,
             dial_gates: Mutex::new(HashMap::new()),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-util"))]
@@ -2345,6 +2353,11 @@ impl Daemon {
     /// Return the advertising state handle.
     pub fn advertising(&self) -> &Arc<Mutex<bool>> {
         &self.advertising
+    }
+
+    /// The change hub of the watches.
+    pub fn changes(&self) -> &Arc<watch::ChangeHub> {
+        &self.changes
     }
 
     /// Return the overlay pre-handshake semaphore.

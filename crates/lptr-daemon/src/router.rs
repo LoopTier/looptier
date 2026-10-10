@@ -67,7 +67,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
 /// Build the reply for a command name that the router does not serve.
 ///
 /// The reply names the command, so the user sees which name failed.
-fn unknown_command(cmd: &str) -> ServerMsg {
+pub(crate) fn unknown_command(cmd: &str) -> ServerMsg {
     let mut args = BTreeMap::new();
     args.insert("cmd".to_string(), cmd.to_string());
     ServerMsg::err(IpcError::with_args(
