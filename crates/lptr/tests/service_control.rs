@@ -175,10 +175,11 @@ async fn restart_warns_with_sessions_and_forces() {
     assert_eq!(
         tools.records(),
         [
+            "systemctl --user is-system-running",
             "systemctl --user enable lptr.service",
             "systemctl --user restart lptr.service",
         ],
-        "the forced restart enables then restarts"
+        "the forced restart checks the manager, enables, then restarts"
     );
     assert_eq!(
         holder_and_parent(data_dir),
@@ -238,10 +239,11 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
     assert_eq!(
         tools.records(),
         [
+            "systemctl --user is-system-running",
             "systemctl --user disable --now lptr.service",
             "systemctl --user daemon-reload",
         ],
-        "the forced uninstall disables then reloads"
+        "the forced uninstall checks the manager, disables, then reloads"
     );
     assert!(!folders.unit_path().exists(), "the unit file is gone");
 

@@ -81,8 +81,10 @@ impl Systemd {
         }
     }
 
-    /// The unit must exist before a control command.
+    /// The manager check, then the unit must exist. Every control
+    /// command starts here.
     fn require_installed(&self) -> Result<PathBuf, ManagerError> {
+        self.check_manager()?;
         let path = self.unit_path()?;
         if path.is_file() {
             Ok(path)

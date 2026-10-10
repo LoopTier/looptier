@@ -1049,9 +1049,11 @@ impl Catalog {
     pub fn service_value_unknown(&self) -> String {
         self.get("service-value-unknown")
     }
-    /// The line before the unit text of a refused install.
-    pub fn service_manual_setup(&self) -> String {
-        self.get("service-manual-setup")
+    /// The one refusal line of an install on a host without a reachable
+    /// manager. The reason comes first, then the note that the unit text
+    /// follows.
+    pub fn service_manual_setup(&self, reason: &str) -> String {
+        self.get1("service-manual-setup", "reason", reason)
     }
     /// The refusal when `XDG_RUNTIME_DIR` is not set.
     pub fn error_service_no_runtime_dir(&self) -> String {
@@ -1086,6 +1088,23 @@ impl Catalog {
             &self
                 .loader
                 .get_args_concrete("error-service-manager-failed", args),
+        )
+    }
+    /// The failure of a manager tool with its last stderr line.
+    pub fn error_service_manager_failed_detail(
+        &self,
+        tool: &str,
+        code: i32,
+        detail: &str,
+    ) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("tool", FluentValue::String(tool.into()));
+        args.insert("code", FluentValue::from(code as i64));
+        args.insert("detail", FluentValue::String(detail.into()));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("error-service-manager-failed-detail", args),
         )
     }
     /// The refusal on a platform without a manager implementation.
@@ -1157,6 +1176,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-foreground",
     "error-service-not-installed",
     "error-service-manager-failed",
+    "error-service-manager-failed-detail",
     "error-service-manager-unsupported",
     "error-service-start-silent",
     "error-service-sessions-open",

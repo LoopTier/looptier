@@ -1091,8 +1091,11 @@ pub fn holds_local_row(paths_out: &str) -> bool {
 /// Fake `systemctl` and `loginctl` scripts on a folder for `PATH`.
 ///
 /// Each script appends its name and its arguments as one line to a
-/// record file. It then answers as the builder set it. A test puts the
-/// folder first on `PATH` and reads [`FakeTools::records`].
+/// record file. It then answers as the builder set it. A script matches
+/// each complete argument list of the manager table. An argument list
+/// outside the table fails with exit 2 and a stderr line, as the real
+/// tool would. A test puts the folder first on `PATH` and reads
+/// [`FakeTools::records`].
 #[allow(dead_code)]
 pub struct FakeTools {
     dir: tempfile::TempDir,
@@ -1108,6 +1111,9 @@ pub struct FakeToolsBuilder {
     show: String,
     /// The answer of `show-user -p Linger`.
     linger: bool,
+    /// The `systemctl` argument lists that fail, with the exit code and
+    /// the stderr line of each.
+    failing: Vec<(String, i32, String)>,
 }
 
 #[allow(dead_code)]
@@ -1137,6 +1143,15 @@ impl FakeToolsBuilder {
         self
     }
 
+    /// The `systemctl` call with this complete argument list, such as
+    /// `--user enable --now lptr.service`, writes `stderr` and exits
+    /// with `code`.
+    pub fn fail(mut self, args: &str, code: i32, stderr: &str) -> Self {
+        self.failing
+            .push((args.to_string(), code, stderr.to_string()));
+        self
+    }
+
     /// Write the scripts.
     pub fn write(self) -> FakeTools {
         let dir = tempfile::TempDir::new().expect("a folder for the fake tools");
@@ -1145,16 +1160,30 @@ impl FakeToolsBuilder {
         if let Some(state) = &self.state {
             let state_exit = if state == "running" { 0 } else { 1 };
             let show = self.show.replace('\'', "'\\''");
+            let failing: String = self
+                .failing
+                .iter()
+                .map(|(args, code, stderr)| {
+                    let stderr = stderr.replace('\'', "'\\''");
+                    format!("\"{args}\") printf '%s\\n' '{stderr}' >&2; exit {code} ;;\n")
+                })
+                .collect();
             write_script(
                 &dir.path().join("systemctl"),
                 &format!(
                     "#!/bin/sh\n\
                      echo \"systemctl $*\" >> '{record_text}'\n\
-                     case \"$2\" in\n\
-                     is-system-running) echo '{state}'; exit {state_exit} ;;\n\
-                     show) printf '%s\\n' '{show}'; exit 0 ;;\n\
-                     esac\n\
-                     exit 0\n"
+                     case \"$*\" in\n\
+                     {failing}\
+                     \"--user is-system-running\") echo '{state}'; exit {state_exit} ;;\n\
+                     \"--user show -p \"*\" lptr.service\") printf '%s\\n' '{show}'; exit 0 ;;\n\
+                     \"--user daemon-reload\"|\
+                     \"--user enable --now lptr.service\"|\
+                     \"--user enable lptr.service\"|\
+                     \"--user restart lptr.service\"|\
+                     \"--user disable --now lptr.service\") exit 0 ;;\n\
+                     *) echo \"fake systemctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
+                     esac\n"
                 ),
             );
         }
@@ -1165,11 +1194,12 @@ impl FakeToolsBuilder {
             &format!(
                 "#!/bin/sh\n\
                  echo \"loginctl $*\" >> '{record_text}'\n\
-                 case \"$1\" in\n\
-                 enable-linger) exit {linger_exit} ;;\n\
-                 show-user) echo 'Linger={linger_word}'; exit 0 ;;\n\
-                 esac\n\
-                 exit 0\n"
+                 uid=$(id -u)\n\
+                 case \"$*\" in\n\
+                 \"enable-linger\") exit {linger_exit} ;;\n\
+                 \"show-user $uid -p Linger\") echo 'Linger={linger_word}'; exit 0 ;;\n\
+                 *) echo \"fake loginctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
+                 esac\n"
             ),
         );
         FakeTools { dir, record }
@@ -1194,6 +1224,7 @@ impl FakeTools {
                    ExecMainStatus=0\n"
                 .to_string(),
             linger: true,
+            failing: Vec::new(),
         }
     }
 

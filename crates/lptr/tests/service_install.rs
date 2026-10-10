@@ -85,9 +85,15 @@ fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// The position of the first record that starts with `prefix`.
-fn record_index(records: &[String], prefix: &str) -> Option<usize> {
-    records.iter().position(|line| line.starts_with(prefix))
+/// The position of the first record that equals `line`.
+fn record_index(records: &[String], line: &str) -> Option<usize> {
+    records.iter().position(|record| record == line)
+}
+
+/// The one refusal line of an install on a host without a reachable
+/// manager.
+fn refusal_line(reason: &str) -> String {
+    format!("error: {reason}; the unit file text follows for a manual setup\n")
 }
 
 /// The install writes the unit with mode 0644, reloads, enables, and
@@ -234,12 +240,12 @@ fn linger_refusal_warns_and_installs() {
     );
 }
 
-/// Without a user manager the install refuses and names the host
-/// condition. It prints the unit text on stdout and writes no file.
+/// Without a user manager the install refuses with one stderr line
+/// that names the host condition. stdout holds the unit text alone, and
+/// no file is written.
 ///
 /// Falsification: accept `offline` in `MANAGER_STATES`. The install
-/// then runs and ends on the start wait; the host condition assertion
-/// goes RED.
+/// then runs and ends on the start wait; the stderr assertion goes RED.
 #[test]
 fn no_user_manager_prints_the_unit() {
     let case = Case::new();
@@ -255,37 +261,118 @@ fn no_user_manager_prints_the_unit() {
         .args(["service", "install"])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
-    assert!(
-        stderr.contains("no systemd user manager") && stderr.contains("\"offline\""),
-        "the message names the host condition: {stderr}"
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        refusal_line(
+            "no systemd user manager on this host \
+             (systemctl --user is-system-running answered \"offline\")"
+        )
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     assert!(!case.unit_path().exists(), "no file is written");
-    assert!(
-        !offline.records().iter().any(|line| line.contains("enable")),
-        "no enable call: {:?}",
-        offline.records()
+    assert_eq!(
+        offline.records(),
+        ["systemctl --user is-system-running"],
+        "the manager check is the one call"
     );
 
     let missing = FakeTools::builder().without_systemctl().write();
     let mut cmd = case.cmd(&missing, &lptr_bin());
     cmd.env("PATH", missing.path_env(true));
     let output = cmd.args(["service", "install"]).output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
-    assert!(
-        stderr.contains("systemctl is not on PATH"),
-        "the message names the missing tool: {stderr}"
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        refusal_line("no systemd user manager on this host (systemctl is not on PATH)")
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     assert!(!case.unit_path().exists(), "no file is written");
 }
 
-/// Without `XDG_RUNTIME_DIR` the install refuses and names the
-/// variable before any tool call. `service status` prints the manager
-/// line as unknown with the same name.
+/// A manager tool that exits with an error gives `manager_failed`. One
+/// stderr line holds the tool name, the exit code, and the last stderr
+/// line of the tool. The exit code is 1.
+///
+/// Falsification: drop the `detail` of `ManagerFailed` in `run_ok`.
+/// The stderr assertion goes RED.
+#[test]
+fn manager_failed_names_the_tool_and_the_code() {
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let tools = FakeTools::builder()
+        .fail(
+            "--user enable --now lptr.service",
+            1,
+            "Failed to enable unit: Unit lptr.service does not exist",
+        )
+        .write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "start"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: systemctl exited with code 1: \
+         Failed to enable unit: Unit lptr.service does not exist\n"
+    );
+    assert_eq!(
+        tools.records().last().map(String::as_str),
+        Some("systemctl --user enable --now lptr.service"),
+        "the failed call is the last record"
+    );
+}
+
+/// `uninstall`, `start`, `stop`, and `restart` run the manager check
+/// first. Without `systemctl` on `PATH` each refuses with
+/// `no_user_manager`; without `XDG_RUNTIME_DIR` each names the
+/// variable. The unit stays.
+///
+/// Falsification: drop the `check_manager` call of `require_installed`.
+/// The missing-tool assertion goes RED, because the error names the
+/// tool exit instead.
+#[test]
+fn control_commands_run_the_manager_check() {
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let missing = FakeTools::builder().without_systemctl().write();
+    let present = FakeTools::builder().write();
+
+    for action in ["uninstall", "start", "stop", "restart"] {
+        let mut cmd = case.cmd(&missing, &lptr_bin());
+        cmd.env("PATH", missing.path_env(true));
+        let output = cmd.args(["service", action]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{action}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "error: no systemd user manager on this host (systemctl is not on PATH)\n",
+            "{action} names the missing tool"
+        );
+
+        let output = case
+            .cmd(&present, &lptr_bin())
+            .env_remove("XDG_RUNTIME_DIR")
+            .args(["service", action])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{action}: {stderr}");
+        assert!(
+            stderr.starts_with("error: XDG_RUNTIME_DIR is not set"),
+            "{action} names the variable: {stderr}"
+        );
+        assert!(case.unit_path().is_file(), "{action} leaves the unit");
+    }
+    assert!(present.records().is_empty(), "no tool was called");
+}
+
+/// Without `XDG_RUNTIME_DIR` the install refuses with one stderr line
+/// that names the variable, before any tool call. stdout holds the
+/// unit text alone. `service status` prints the manager line as
+/// unknown with the same name.
 ///
 /// Falsification: drop the `XDG_RUNTIME_DIR` check of `check_manager`.
 /// The records assertion goes RED, because the fake tools answer.
@@ -293,6 +380,11 @@ fn no_user_manager_prints_the_unit() {
 fn runtime_dir_unset_names_the_variable() {
     let case = Case::new();
     let tools = FakeTools::builder().write();
+    let expected = UnitFile {
+        binary: lptr_bin(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    }
+    .text();
 
     let output = case
         .cmd(&tools, &lptr_bin())
@@ -300,12 +392,15 @@ fn runtime_dir_unset_names_the_variable() {
         .args(["service", "install"])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
-    assert!(
-        stderr.contains("XDG_RUNTIME_DIR"),
-        "the message names the variable: {stderr}"
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        refusal_line(
+            "XDG_RUNTIME_DIR is not set; \
+             no user service manager is reachable from this session"
+        )
     );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     assert!(tools.records().is_empty(), "no tool was called");
     assert!(!case.unit_path().exists(), "no file is written");
 

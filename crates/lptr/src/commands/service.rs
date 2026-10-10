@@ -31,12 +31,11 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     }
     let report = match manager.install() {
         Ok(report) => report,
-        Err(ManagerError::NoUserManager(condition)) => {
-            eprint_error(
-                cat,
-                &cat.error_service_no_user_manager(&condition_text(cat, &condition)),
-            );
-            eprintln!("{}", cat.service_manual_setup());
+        Err(error @ (ManagerError::NoUserManager(_) | ManagerError::NoRuntimeDir)) => {
+            // The refusal of a host without a reachable manager. One
+            // stderr line, then the unit text on stdout for a manual
+            // setup.
+            eprint_error(cat, &cat.service_manual_setup(&error_text(cat, &error)));
             print!("{}", manager.file_text());
             return EXIT_CODE_ERROR;
         }
@@ -392,7 +391,10 @@ fn error_text(cat: &Catalog, error: &ManagerError) -> String {
         ManagerError::ForegroundService => cat.error_service_foreground(),
         ManagerError::NotInstalled => cat.error_service_not_installed(),
         ManagerError::SessionsOpen { count } => cat.error_service_sessions_open(*count),
-        ManagerError::ManagerFailed { tool, code } => cat.error_service_manager_failed(tool, *code),
+        ManagerError::ManagerFailed { tool, code, detail } => match detail {
+            Some(detail) => cat.error_service_manager_failed_detail(tool, *code, detail),
+            None => cat.error_service_manager_failed(tool, *code),
+        },
         ManagerError::Unsupported => cat.error_service_manager_unsupported(),
         ManagerError::Io { .. } => error.to_string(),
     }

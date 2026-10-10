@@ -54,6 +54,8 @@ pub enum ManagerError {
         tool: String,
         /// The exit code of the tool, or -1 when a signal ended it.
         code: i32,
+        /// The last line that the tool wrote on stderr, when it wrote one.
+        detail: Option<String>,
     },
     /// The platform has no manager implementation yet.
     #[error("the service manager of this platform is not supported")]
@@ -102,12 +104,23 @@ pub struct ToolOutput {
     pub code: i32,
     /// The standard output as text.
     pub stdout: String,
+    /// The standard error as text.
+    pub stderr: String,
 }
 
 impl ToolOutput {
     /// True when the tool exited with code 0.
     pub fn ok(&self) -> bool {
         self.code == 0
+    }
+
+    /// The last line of stderr that is not blank, for a failure message.
+    pub fn last_stderr_line(&self) -> Option<String> {
+        self.stderr
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(str::to_string)
     }
 }
 
@@ -141,22 +154,24 @@ impl ToolRunner {
         Ok(Some(ToolOutput {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }))
     }
 
-    /// Run `tool` and fail with `manager_failed` on a missing tool or an
-    /// error exit.
+    /// Run the manager tool `tool` and fail on an error exit.
+    ///
+    /// An error exit is `manager_failed` with the code and the last
+    /// stderr line of the tool. A missing tool is `no_user_manager`:
+    /// the host has no manager to talk to.
     pub fn run_ok(&self, tool: &str, args: &[&str]) -> Result<ToolOutput, ManagerError> {
         match self.run(tool, args)? {
             Some(output) if output.ok() => Ok(output),
             Some(output) => Err(ManagerError::ManagerFailed {
                 tool: tool.to_string(),
                 code: output.code,
+                detail: output.last_stderr_line(),
             }),
-            None => Err(ManagerError::ManagerFailed {
-                tool: tool.to_string(),
-                code: 127,
-            }),
+            None => Err(ManagerError::NoUserManager(HostCondition::NoSystemctl)),
         }
     }
 }
