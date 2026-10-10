@@ -680,8 +680,9 @@ impl Holder {
     /// The admission takes three steps. The first step runs under one
     /// lock of the table. It checks the bound of the end records again
     /// and finds the session again. It reserves the place of the session
-    /// name among the handle counters, the ID of the child, and the ID
-    /// of the session. The second step starts the child with no lock.
+    /// name among the handle counters. It also reserves the ID of the
+    /// child and the ID of the session. The second step starts the child
+    /// with no lock.
     /// The spawn of the standard library reads the exec result through
     /// a close-on-exec pipe. A shell or a directory on a hung file
     /// system thus holds that one start alone. The third step runs under
@@ -691,10 +692,10 @@ impl Holder {
     ///
     /// The reservations of the first step hold the bounds for the second
     /// step. Two starts of new names at the bound of the handle counters
-    /// thus never both start a process: the second one gets
+    /// thus never both start a process. The second one gets
     /// `resource_exhausted` at the first step. A session that ends during
-    /// the second step keeps its ID out of the draws of a new session,
-    /// so the third step never finds a new session under the selected
+    /// the second step keeps its ID out of the draws of a new session.
+    /// The third step thus never finds a new session under the selected
     /// ID.
     ///
     /// An end record can come between the first step and the third. The

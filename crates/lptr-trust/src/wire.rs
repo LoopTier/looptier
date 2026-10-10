@@ -1082,8 +1082,8 @@ where
 /// `on_request_created` answers whether the caller registered the
 /// decision entry of the request. A failed registration leaves a
 /// request that no `grant allow` can reach. The flow then cancels the
-/// request under the same lock of the link manager, so no list shows
-/// it, and the flow ends with the error of the callback.
+/// request under the same lock of the link manager. No list shows it,
+/// and the flow ends with the error of the callback.
 ///
 /// Every end of the flow writes one log line that names the end. A
 /// caller that drops the flow before its end gets the line with the

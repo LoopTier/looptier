@@ -170,8 +170,8 @@ pub(crate) struct SessionTable {
     /// after its session ended, so no number comes twice for a name. It
     /// holds at most [`HANDLE_NAME_LIMIT`] names.
     handles: HashMap<String, u64>,
-    /// The new names whose place in the table of the handle counters a
-    /// start holds, each with the number of such starts.
+    /// The new names whose handle-counter place a start holds. Each
+    /// name carries the number of such starts.
     reserved_handles: HashMap<String, usize>,
     /// The IDs that a start holds while its child starts. A child start
     /// also holds the ID of its session.
