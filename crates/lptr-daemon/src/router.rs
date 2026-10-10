@@ -1261,6 +1261,11 @@ pub(crate) fn internal_ipc_error(detail: &str) -> IpcError {
 ///    with [`DialError::SessionOnOtherNetwork`].
 ///
 /// The Session of a dial passes the same check (see [`dial_named`]).
+/// The close of step 3 comes before the dial, because admission admits
+/// one Session per peer. A dial that fails then leaves no Session. The
+/// caller holds the dial gate of the Point (see [`dial_under_gate`]).
+/// No other command thus has a stream open in flight on the Session
+/// that closes.
 pub(crate) async fn get_or_dial(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,

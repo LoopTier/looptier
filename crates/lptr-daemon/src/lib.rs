@@ -5900,6 +5900,9 @@ pub enum DialError {
         /// The name of the network of the command.
         network: String,
         /// The names of the other networks that have a candidate.
+        ///
+        /// A candidate is a known address of the peer on that network,
+        /// not a live path. The dial of that network can still fail.
         available: Vec<String>,
     },
     /// The live Session runs over another network and carries a stream.
