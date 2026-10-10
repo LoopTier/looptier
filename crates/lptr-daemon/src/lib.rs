@@ -3443,7 +3443,7 @@ pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 ///
 /// Another command of the Point can dial at the same time. A ping, a
 /// path list, and the reverse path of `grant add` wait this long for
-/// the end of that dial, so the two dials never overlap. The client
+/// the end of that dial. The two dials thus never overlap. The client
 /// reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr` crate)
 /// covers this wait, so the constant is public.
 pub const DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
@@ -6047,8 +6047,7 @@ async fn open_grant_stream(
     // The dial gate of the Point stays held to the answer of the peer.
     // The grant stream has no local open reply, so only that answer
     // proves the stream. A command that waits at the gate then reads it.
-    let Some((opened, hold)) =
-        router::dial_under_gate(daemon, peer, None, DIAL_GATE_WAIT).await
+    let Some((opened, hold)) = router::dial_under_gate(daemon, peer, None, DIAL_GATE_WAIT).await
     else {
         return Err(ReverseGrantError::Dial(DialError::GateBusy));
     };
