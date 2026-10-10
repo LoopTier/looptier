@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -651,26 +651,143 @@ async fn gate_errors() {
     assert_eq!(refused_code(answer), "no_provider");
 }
 
+/// The save and the restore of the general pasteboard around the live
+/// case, through the pasteboard seam of the platform.
+#[cfg(target_os = "macos")]
+mod pasteboard {
+    use lptr_cap_clipboard::platform::macos::{GeneralPasteboard, Pasteboard};
+
+    /// The types of the pasteboard content, each with its data.
+    pub type Items = Vec<(String, Vec<u8>)>;
+
+    /// Read every type with its data, from the first item that holds it.
+    pub fn save() -> Result<Items, String> {
+        let board = GeneralPasteboard;
+        let types = board
+            .types()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        for kind in types {
+            if let Some(data) = board
+                .data_for_type(&kind)
+                .map_err(|error| error.to_string())?
+            {
+                items.push((kind, data));
+            }
+        }
+        Ok(items)
+    }
+
+    /// Put the saved content back, as one new content of the pasteboard.
+    pub fn restore(items: &Items) -> Result<(), String> {
+        let board = GeneralPasteboard;
+        board
+            .prepare_for_new_contents()
+            .map_err(|error| error.to_string())?;
+        let mut refused = Vec::new();
+        for (kind, data) in items {
+            if !board
+                .set_data(data, kind)
+                .map_err(|error| error.to_string())?
+            {
+                refused.push(kind.as_str());
+            }
+        }
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("the pasteboard refused {}", refused.join(", ")))
+        }
+    }
+}
+
+/// The platform has no general pasteboard. The live case returns before
+/// it calls this module.
+#[cfg(not(target_os = "macos"))]
+mod pasteboard {
+    /// The types of the pasteboard content, each with its data.
+    pub type Items = Vec<(String, Vec<u8>)>;
+
+    /// No general pasteboard exists on this platform.
+    pub fn save() -> Result<Items, String> {
+        Err("no general pasteboard on this platform".to_string())
+    }
+
+    /// No general pasteboard exists on this platform.
+    pub fn restore(_items: &Items) -> Result<(), String> {
+        Err("no general pasteboard on this platform".to_string())
+    }
+}
+
+/// Put the saved pasteboard content back at the end of the live case.
+///
+/// The drop runs on every exit path of the case, also on the unwind of
+/// a failed assertion. It prints its result and never panics.
+struct RestorePasteboard(pasteboard::Items);
+
+impl Drop for RestorePasteboard {
+    fn drop(&mut self) {
+        match pasteboard::restore(&self.0) {
+            Ok(()) => eprintln!(
+                "macos_paths: the pasteboard content is restored ({} types)",
+                self.0.len()
+            ),
+            Err(error) => eprintln!("macos_paths: the restore of the pasteboard failed: {error}"),
+        }
+    }
+}
+
+/// The longest wait for one pasteboard tool.
+const TOOL_BOUND: Duration = Duration::from_secs(10);
+
 /// Run one pasteboard tool of macOS with optional input, and read its
 /// output as text.
-#[cfg(target_os = "macos")]
+///
+/// A tool that still runs at [`TOOL_BOUND`] is killed and reaped, and
+/// the call gives `None`. A reader thread drains the output, so a long
+/// output never blocks the tool.
 fn pasteboard_tool(tool: &str, input: Option<&str>) -> Option<String> {
     let mut child = std::process::Command::new(tool)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout.read_to_end(&mut output);
+        output
+    });
     if let Some(mut stdin) = child.stdin.take() {
-        if let Some(text) = input {
-            stdin.write_all(text.as_bytes()).ok()?;
+        let written = input.map_or(Ok(()), |text| stdin.write_all(text.as_bytes()));
+        drop(stdin);
+        if written.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
         }
     }
-    let output = child.wait_with_output().ok()?;
-    output
-        .status
+    let deadline = Instant::now() + TOOL_BOUND;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => break None,
+        }
+    };
+    if status.is_none() {
+        eprintln!("macos_paths: {tool} ran past {TOOL_BOUND:?}: killed");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let output = reader.join().ok()?;
+    status?
         .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        .then(|| String::from_utf8_lossy(&output).into_owned())
 }
 
 /// The live write and read paths of the general pasteboard on macOS.
@@ -681,14 +798,22 @@ fn pasteboard_tool(tool: &str, input: Option<&str>) -> Option<String> {
 /// and `pbpaste` shows the text. A local copy with `pbcopy` reaches a
 /// get as an item of the Target. A refused read names the "Paste from
 /// Other Apps" setting. The case passes on both outcomes and prints
-/// which one it saw.
+/// which one it saw. The case saves the pasteboard content before its
+/// first write and puts it back at its end, on every exit path. On
+/// another platform the case returns at once.
 ///
 /// Falsification: drop the origin mark from the write in
 /// `platform/macos.rs`. The origin assertion of the first get goes RED.
-#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "runs in a Mac window only; it replaces the general pasteboard with one test string"]
+#[ignore = "runs in a Mac window only; it writes the general pasteboard of the login session"]
 async fn macos_paths() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("macos_paths: no general pasteboard on this platform; nothing to observe");
+        return;
+    }
+    let saved = pasteboard::save().expect("the pasteboard content before the case");
+    eprintln!("macos_paths: saved {} types of the pasteboard", saved.len());
+    let _restore = RestorePasteboard(saved);
     let fixture = Fixture::start(1).await;
     let controller = &fixture.controllers[0];
     let denied = english().get("error-clipboard-pasteboard-denied");
