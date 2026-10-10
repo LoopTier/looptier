@@ -831,9 +831,10 @@ impl SettleStep {
 
 /// Take the dial gate of a Point, then take or dial its Session.
 ///
-/// The call is [`router::dial_under_gate`] that marks its step. `step`
-/// reads [`SettleStep::Gate`] during the wait and [`SettleStep::Dial`]
-/// from the take of the hold on.
+/// The call is [`router::dial_under_gate`] that marks its step. The
+/// caller sets `step` to [`SettleStep::Gate`] before the wait. The call
+/// sets it to [`SettleStep::Dial`] at the take of the hold. A wait that
+/// runs out leaves it at the gate.
 async fn dial_under_gate_marked(
     daemon: &Arc<Daemon>,
     peer: &lptr_identity::DeviceId,
@@ -844,10 +845,7 @@ async fn dial_under_gate_marked(
     Result<crate::session_lifecycle::SessionRequest, crate::DialError>,
     router::GateHold,
 )> {
-    *step = SettleStep::Gate;
-    let hold = router::take_dial_gate(daemon, peer, wait).await?;
-    *step = SettleStep::Dial;
-    Some((router::get_or_dial(daemon, peer, network).await, hold))
+    router::dial_under_gate_with(daemon, peer, network, wait, || *step = SettleStep::Dial).await
 }
 
 /// Open one terminal stream, with the bounds of the Session settle.

@@ -303,13 +303,8 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
     // Get or create a session command channel behind the dial gate.
     // The probes open no stream, so the gate opens before them.
-    let (opened, hold) = gated_session(
-        daemon,
-        &peer_id,
-        network.as_ref(),
-        crate::DIAL_GATE_WAIT,
-    )
-    .await;
+    let (opened, hold) =
+        gated_session(daemon, &peer_id, network.as_ref(), crate::DIAL_GATE_WAIT).await;
     drop(hold);
     let cmd_tx = match opened {
         Ok(streams) => streams,
@@ -1356,7 +1351,23 @@ pub(crate) async fn dial_under_gate(
     network: Option<&PathNetwork>,
     wait: Duration,
 ) -> Option<(Result<SessionRequest, DialError>, GateHold)> {
+    dial_under_gate_with(daemon, peer_id, network, wait, || {}).await
+}
+
+/// [`dial_under_gate`] with a call at the take of the hold.
+///
+/// `held` runs once, after the gate opened for this command and before
+/// the take or the dial of the Session. A caller marks its step with
+/// it. A wait that runs out never runs it.
+pub(crate) async fn dial_under_gate_with(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
+    wait: Duration,
+    held: impl FnOnce(),
+) -> Option<(Result<SessionRequest, DialError>, GateHold)> {
     let hold = take_dial_gate(daemon, peer_id, wait).await?;
+    held();
     Some((get_or_dial(daemon, peer_id, network).await, hold))
 }
 
