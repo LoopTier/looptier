@@ -120,6 +120,11 @@ fn install_writes_enables_and_starts() {
     assert!(unit_path.is_file(), "the unit file must exist");
     let mode = fs::metadata(&unit_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644, "the unit mode must be 0644, got {mode:o}");
+    let entries: Vec<String> = fs::read_dir(unit_path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, ["lptr.service"], "no temporary file stays");
     let expected = UnitFile {
         binary: lptr_bin(),
         data_dir: Some(case.data_dir().to_path_buf()),
@@ -148,6 +153,43 @@ fn install_writes_enables_and_starts() {
     assert!(
         !stderr.contains("enable-linger"),
         "no linger warning with Linger=yes: {stderr}"
+    );
+}
+
+/// With `XDG_DATA_HOME` set and no `LPTR_DATA_DIR`, the data directory
+/// is the default of the install shell. It is not the HOME-based one. The
+/// unit names it in an `Environment=` line, because the user manager
+/// carries no variable of the install shell.
+///
+/// Falsification: compare the data directory with `dirs::data_dir()`
+/// in `default_data_dir`. The `Environment=` assertion goes RED.
+#[test]
+fn install_with_xdg_data_home_names_the_data_dir() {
+    let case = Case::new();
+    let xdg = TempDir::new().unwrap();
+    let data_dir = xdg.path().join(lptr::defaults::product_dir_name());
+    fs::create_dir_all(&data_dir).unwrap();
+    let _svc = ServiceProcess::builder(&data_dir)
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .env_remove("LPTR_DATA_DIR")
+        .env("XDG_DATA_HOME", xdg.path())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    let unit = fs::read_to_string(case.unit_path()).unwrap();
+    assert!(
+        unit.contains(&format!(
+            "Environment=LPTR_DATA_DIR={}\n",
+            data_dir.display()
+        )),
+        "the unit names the data directory of the shell: {unit}"
     );
 }
 

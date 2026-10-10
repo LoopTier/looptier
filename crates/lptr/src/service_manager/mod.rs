@@ -375,7 +375,15 @@ pub fn wait_for_service(data_dir: &Path, bound: Duration) -> Option<ServiceInfoR
 
 /// The default data directory of this platform, when it is known.
 ///
-/// The unit file names the data directory only when it is not this one.
+/// The unit file or the plist names the data directory only when it is
+/// not this one. The managed Service runs without the variables of the
+/// install shell, so this is the HOME-based default. On Linux it is
+/// `~/.local/share/<product>` even when `XDG_DATA_HOME` is set.
 pub fn default_data_dir() -> Option<PathBuf> {
-    dirs::data_dir().map(|base| base.join(crate::defaults::product_dir_name()))
+    let base = if cfg!(target_os = "linux") {
+        dirs::home_dir()?.join(".local").join("share")
+    } else {
+        dirs::data_dir()?
+    };
+    Some(base.join(crate::defaults::product_dir_name()))
 }

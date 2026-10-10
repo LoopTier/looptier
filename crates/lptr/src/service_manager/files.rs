@@ -1,6 +1,7 @@
 //! The unit file of systemd and the plist of launchd as pure text
 //! builders, and the folder rules of each.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// The file name of the LaunchAgent plist.
@@ -24,6 +25,10 @@ impl UnitFile {
     /// The `Environment=` line appears only with a data directory. The
     /// unit sets no `KillMode=`, no `TimeoutStopSec=`, no `After=`, and
     /// no `Wants=`. The Service retries the network in its own loops.
+    ///
+    /// Each path is one unit word. A `%` is doubled in both words (a
+    /// specifier). A `$` is doubled in the `ExecStart=` word (a
+    /// variable). A word with a space or a quote is quoted whole.
     pub fn text(&self) -> String {
         let mut text = String::new();
         text.push_str("[Unit]\n");
@@ -34,12 +39,12 @@ impl UnitFile {
         text.push_str("Type=exec\n");
         text.push_str(&format!(
             "ExecStart={} service run\n",
-            quote_unit_word(&self.binary.to_string_lossy())
+            exec_start_word(&self.binary.to_string_lossy())
         ));
         if let Some(data_dir) = &self.data_dir {
             text.push_str(&format!(
-                "Environment=LPTR_DATA_DIR={}\n",
-                quote_unit_word(&data_dir.to_string_lossy())
+                "Environment={}\n",
+                environment_word("LPTR_DATA_DIR", &data_dir.to_string_lossy())
             ));
         }
         text.push_str("Restart=on-failure\n");
@@ -53,10 +58,28 @@ impl UnitFile {
     }
 }
 
+/// The binary path as the first word of `ExecStart=`.
+///
+/// systemd expands `%` specifiers and `$` variables in that line, so
+/// both characters are doubled. A path with a space or a quote is
+/// quoted whole.
+fn exec_start_word(path: &str) -> String {
+    quote_unit_word(&path.replace('%', "%%").replace('$', "$$"))
+}
+
+/// One `NAME=value` assignment as a word of `Environment=`.
+///
+/// systemd expands `%` specifiers in that line and no variables, so
+/// only `%` is doubled. The whole assignment is quoted when the value
+/// holds a space or a quote: `Environment="LPTR_DATA_DIR=/a b"`.
+fn environment_word(name: &str, value: &str) -> String {
+    quote_unit_word(&format!("{name}={}", value.replace('%', "%%")))
+}
+
 /// Quote one word of a unit line when it holds a space or a quote.
 ///
 /// systemd splits `ExecStart=` and `Environment=` on whitespace. A
-/// path without such a character stays as it is, so the common text
+/// word without such a character stays as it is, so the common text
 /// matches the specification line for line.
 fn quote_unit_word(word: &str) -> String {
     if word
@@ -73,9 +96,20 @@ fn quote_unit_word(word: &str) -> String {
 /// The folder of the user units: `$XDG_CONFIG_HOME/systemd/user/`, else
 /// `~/.config/systemd/user/`.
 pub fn unit_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+    unit_dir_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// The unit folder from the two variables.
+///
+/// systemd reads `XDG_CONFIG_HOME` only as an absolute path. A relative
+/// or empty value is ignored, and `HOME/.config` is used.
+fn unit_dir_from(config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let base = match config_home.map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => PathBuf::from(home?).join(".config"),
     };
     Some(base.join("systemd").join("user"))
 }
@@ -191,7 +225,12 @@ mod tests {
         }
     }
 
-    /// A path with a space is quoted; a plain path is not.
+    /// A path with a space is quoted whole in both lines; a plain path
+    /// is not quoted. The `Environment=` word quotes the whole
+    /// assignment, as `systemd.service(5)` requires.
+    ///
+    /// Falsification: quote only the value of the assignment. The
+    /// `Environment=` assertion goes RED.
     #[test]
     fn a_path_with_a_space_is_quoted() {
         assert_eq!(quote_unit_word("/opt/lptr"), "/opt/lptr");
@@ -199,6 +238,59 @@ mod tests {
             quote_unit_word("/home/a b/lptr"),
             "\"/home/a b/lptr\"".to_string()
         );
+        let unit = UnitFile {
+            binary: PathBuf::from("/home/a b/lptr"),
+            data_dir: Some(PathBuf::from("/home/a b/data")),
+        };
+        let text = unit.text();
+        assert!(
+            text.contains("ExecStart=\"/home/a b/lptr\" service run\n"),
+            "the binary word is quoted: {text}"
+        );
+        assert!(
+            text.contains("Environment=\"LPTR_DATA_DIR=/home/a b/data\"\n"),
+            "the whole assignment is quoted: {text}"
+        );
+    }
+
+    /// `%` is doubled in both words. `$` is doubled in the `ExecStart=`
+    /// word only. A quote inside a word is escaped inside the quotes.
+    ///
+    /// Falsification: drop the `$` doubling of `exec_start_word`. The
+    /// first assertion goes RED.
+    #[test]
+    fn unit_words_escape_specifiers_and_variables() {
+        assert_eq!(
+            exec_start_word("/opt/100%/$HOME/lptr"),
+            "/opt/100%%/$$HOME/lptr"
+        );
+        assert_eq!(
+            environment_word("LPTR_DATA_DIR", "/srv/100%/$d"),
+            "LPTR_DATA_DIR=/srv/100%%/$d"
+        );
+        assert_eq!(
+            exec_start_word("/opt/a \"b\"/lptr"),
+            "\"/opt/a \\\"b\\\"/lptr\""
+        );
+    }
+
+    /// `XDG_CONFIG_HOME` counts only as an absolute path; a relative or
+    /// an empty value gives `HOME/.config`.
+    #[test]
+    fn a_relative_config_home_is_ignored() {
+        let home = Some(OsString::from("/home/u"));
+        assert_eq!(
+            unit_dir_from(Some(OsString::from("/etc/x")), home.clone()),
+            Some(PathBuf::from("/etc/x/systemd/user"))
+        );
+        for value in ["cfg", "./cfg", ""] {
+            assert_eq!(
+                unit_dir_from(Some(OsString::from(value)), home.clone()),
+                Some(PathBuf::from("/home/u/.config/systemd/user")),
+                "{value:?} is ignored"
+            );
+        }
+        assert_eq!(unit_dir_from(Some(OsString::from("cfg")), None), None);
     }
 
     /// The plist text equals the specification block. The

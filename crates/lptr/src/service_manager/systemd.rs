@@ -7,7 +7,8 @@ use super::{
     ManagerStatus, ToolRunner, UNIT_NAME,
 };
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The tool that manages the user units.
@@ -31,6 +32,10 @@ pub struct Systemd {
 
 impl Systemd {
     /// The manager for the Service of `data_dir`, started from `binary`.
+    ///
+    /// The unit names the data directory unless it is the HOME-based
+    /// default. The user manager carries no variable of the install
+    /// shell, so a directory under `XDG_DATA_HOME` counts as custom.
     pub fn new(binary: PathBuf, data_dir: &Path) -> Self {
         let default = super::default_data_dir();
         let custom = default.as_deref() != Some(data_dir);
@@ -286,23 +291,48 @@ fn exec_start_path(value: &str) -> Option<PathBuf> {
 }
 
 /// Write the unit file with mode 0644 under the home of the user.
+///
+/// The text goes to a temporary file in the same folder, private at
+/// first. The mode is set, then the rename replaces the unit in one
+/// step. The manager never reads a half-written unit.
 fn write_unit(path: &Path, text: &str) -> Result<(), ManagerError> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|source| ManagerError::Io {
-            context: format!("create {}", dir.display()),
-            source,
-        })?;
-    }
-    fs::write(path, text).map_err(|source| ManagerError::Io {
-        context: format!("write {}", path.display()),
+    let dir = path.parent().ok_or_else(|| ManagerError::Io {
+        context: format!("find the folder of {}", path.display()),
+        source: std::io::Error::other("the unit path has no folder"),
+    })?;
+    fs::create_dir_all(dir).map_err(|source| ManagerError::Io {
+        context: format!("create {}", dir.display()),
         source,
     })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).map_err(|source| {
-        ManagerError::Io {
-            context: format!("set the mode of {}", path.display()),
+    let temp = dir.join(format!(".{UNIT_NAME}.{}.tmp", std::process::id()));
+    let result = write_temp_unit(&temp, text).and_then(|()| {
+        fs::rename(&temp, path).map_err(|source| ManagerError::Io {
+            context: format!("write {}", path.display()),
             source,
-        }
-    })
+        })
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Write the text of the unit to the temporary file and set mode 0644.
+fn write_temp_unit(temp: &Path, text: &str) -> Result<(), ManagerError> {
+    let io_error = |source| ManagerError::Io {
+        context: format!("write {}", temp.display()),
+        source,
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp)
+        .map_err(io_error)?;
+    file.write_all(text.as_bytes()).map_err(io_error)?;
+    file.sync_all().map_err(io_error)?;
+    file.set_permissions(fs::Permissions::from_mode(0o644))
+        .map_err(io_error)
 }
 
 /// The uid of the caller.
