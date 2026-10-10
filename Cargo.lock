@@ -3232,6 +3232,7 @@ dependencies = [
  "lptr-proto",
  "objc2",
  "objc2-app-kit",
+ "objc2-encode",
  "objc2-foundation",
  "rustix 1.1.4",
  "serde",

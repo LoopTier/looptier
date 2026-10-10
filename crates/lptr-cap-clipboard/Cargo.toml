@@ -65,3 +65,6 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSObject", "NSString"] }
 # The Objective-C runtime of the two binding crates.
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+# The type encodings of the runtime. The pin holds the version that the
+# three crates above resolved against.
+objc2-encode = { version = "=4.1.0", default-features = false }
