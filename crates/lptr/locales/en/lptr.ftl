@@ -360,6 +360,7 @@ msg-default-point-cleared = the default Point { $name } ({ $short }) is removed.
 msg-default-point-none-set = no default Point was set
 msg-default-point-removed = the removed Point was the default Point. No default Point is set now.
 error-point-unknown = no Point that this Point controls matches "{ $prefix }". Run `lptr control list` to see them.
+error-service-older = the service runs an older version than this command line. Restart it after an upgrade.
 error-point-ambiguous = "{ $prefix }" matches more than one Point: { $matches }. Give more characters of the Device ID.
 error-no-path-on-network = no path to the Point on the network { $network }. Networks with a path: { $available }
 error-session-on-other-network = the Session to the Point runs over the network { $network } and has an open stream. End that stream first, or leave out --network.
