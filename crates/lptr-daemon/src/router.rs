@@ -2520,7 +2520,7 @@ pub(crate) fn resolve_controlled_point(daemon: &Daemon, point: &str) -> Result<D
 }
 
 /// Validate a point prefix argument and return an IPC error on failure.
-fn validate_point_prefix(prefix: &str) -> Option<IpcError> {
+pub(crate) fn validate_point_prefix(prefix: &str) -> Option<IpcError> {
     if prefix.is_empty() {
         return Some(IpcError::simple(ERR_PREFIX_EMPTY, "error-prefix-empty"));
     }

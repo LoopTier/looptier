@@ -935,8 +935,35 @@ impl WatchView for StatusView {
 struct PathsView {
     /// The one-shot reply of the command.
     inner: OneShotView,
-    /// The watched Point, resolved at the snapshot.
+    /// The watched Point, resolved before the snapshot route.
     peer: Option<DeviceId>,
+}
+
+impl PathsView {
+    /// Resolve the watched Point in the trust store and record its mark.
+    ///
+    /// The call runs before the route of the snapshot. A removal during
+    /// the dial of the route thus gets a number above the mark. The watch
+    /// then ends with `no_link`. A Point with no record ends the watch
+    /// at once with `no_link`, as the one-shot command answers.
+    fn resolve(&mut self, daemon: &Daemon, marks: &mut SnapshotMarks) -> Result<(), ServerMsg> {
+        let params: PointParams = decode_body(&self.inner.params).map_err(|_| invalid_params())?;
+        if let Some(error) = router::validate_point_prefix(&params.point) {
+            return Err(ServerMsg::err(error));
+        }
+        let store = daemon
+            .trust_store()
+            .lock()
+            .map_err(|_| ServerMsg::err(router::internal_ipc_error("lock poisoned")))?;
+        let known: Vec<DeviceId> = store.peers().map(|p| p.device_id.clone()).collect();
+        let peer = DeviceId::resolve_prefix(&params.point, &known)
+            .ok()
+            .and_then(|index| known.get(index).cloned())
+            .ok_or_else(no_link)?;
+        self.peer = Some(peer);
+        marks.record(daemon.changes(), Source::Trust);
+        Ok(())
+    }
 }
 
 impl WatchView for PathsView {
@@ -950,29 +977,22 @@ impl WatchView for PathsView {
         marks: &'a mut SnapshotMarks,
     ) -> SnapshotFuture<'a> {
         Box::pin(async move {
-            let body = self.inner.snapshot(daemon, marks).await?;
-            let point = decode_body::<PointParams>(&self.inner.params)
-                .map(|params| params.point)
-                .unwrap_or_default();
-            if let Ok(store) = daemon.trust_store().lock() {
-                let known: Vec<DeviceId> = store.peers().map(|p| p.device_id.clone()).collect();
-                self.peer = DeviceId::resolve_prefix(&point, &known)
-                    .ok()
-                    .and_then(|index| known.get(index).cloned());
-                marks.record(daemon.changes(), Source::Trust);
-            }
-            Ok(body)
+            self.resolve(daemon, marks)?;
+            self.inner.snapshot(daemon, marks).await
         })
     }
 
     fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
         match change {
-            Change::RecordRemoved(id) if self.peer.as_ref() == Some(id) => Err(ServerMsg::err(
-                IpcError::simple(ERR_NO_LINK, "error-no-link"),
-            )),
+            Change::RecordRemoved(id) if self.peer.as_ref() == Some(id) => Err(no_link()),
             _ => Ok(Vec::new()),
         }
     }
+}
+
+/// The error final of a watched Point with no record.
+fn no_link() -> ServerMsg {
+    ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link"))
 }
 
 /// The view of one command name, or `None` outside the nine.
@@ -1499,6 +1519,82 @@ mod tests {
         fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
             self.inner.apply(change)
         }
+    }
+
+    /// The paths watch resolves its Point before the snapshot route.
+    ///
+    /// A Point with no record ends the watch with `no_link`, and no
+    /// snapshot comes. A linked Point with no address fails at the dial
+    /// of the route. The view still holds the Point, so the removal of
+    /// its record after the mark ends the watch with `no_link`.
+    ///
+    /// Falsification: resolve the Point after the route in
+    /// `PathsView::snapshot`. The failed route then leaves no Point, the
+    /// removal gives no end, and the case goes RED.
+    #[tokio::test]
+    async fn the_paths_watch_resolves_before_the_route() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let code_of = |reply: ServerMsg| match reply {
+            ServerMsg::Final {
+                ok: false,
+                error: Some(error),
+                ..
+            } => error.code,
+            other => panic!("an error final: {other:?}"),
+        };
+        let params = |id: &DeviceId| {
+            encode_body(&PointParams {
+                point: id.full(),
+                network: None,
+            })
+            .expect("the params encode")
+        };
+
+        // A Point with no record.
+        let mut view = view_of(CMD_PATHS, params(&peer(4))).expect("paths takes a watch");
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        let reply = view.snapshot(&daemon, &mut marks).await.err();
+        assert_eq!(
+            reply.map(code_of).as_deref(),
+            Some(ERR_NO_LINK),
+            "an unknown Point ends the watch with no_link"
+        );
+
+        // A linked Point whose route fails at the dial.
+        let linked = peer(3);
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store")
+            .add_link(
+                &linked,
+                &lptr_identity::SpkiDer::from(vec![3; 16]),
+                "peer",
+                1,
+            )
+            .expect("the link");
+        let mut view = view_of(CMD_PATHS, params(&linked)).expect("paths takes a watch");
+        let mut subscription = daemon.changes().subscribe(view.sources());
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        let routed = tokio::time::timeout(BOUND, view.snapshot(&daemon, &mut marks))
+            .await
+            .expect("the route ends inside the bound");
+        assert!(routed.is_err(), "the Point has no address");
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store")
+            .remove(&linked)
+            .expect("the removal");
+        let event = next_of(&mut subscription).await.expect("the removal event");
+        assert!(!marks.covers(&event), "the removal comes after the mark");
+        let end = view.apply(&event.change).err();
+        assert_eq!(
+            end.map(code_of).as_deref(),
+            Some(ERR_NO_LINK),
+            "the removal ends the watch with no_link"
+        );
     }
 
     /// A full queue ends the watch with the lag end. No event merges
