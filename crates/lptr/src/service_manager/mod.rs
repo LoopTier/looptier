@@ -300,7 +300,8 @@ fn run_with_readers(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error(error)),
     };
-    let output = read_tool(&mut child, deadline, start_reader);
+    let output = start_readers(&mut child, start_reader)
+        .and_then(|readers| read_tool(&mut child, deadline, readers));
     // Each path after the spawn comes here: an exit, the bound, a read
     // error, or a failed reader start.
     let stopped = stop_and_reap(&mut child);
@@ -309,17 +310,15 @@ fn run_with_readers(
     Ok(output)
 }
 
-/// Start the readers of `child`, wait for its exit, and read its output,
-/// until `deadline` at most.
+/// Start the read of the stdout and the stderr of `child` with
+/// `start_reader`, in this order.
 ///
-/// `None` means the tool did not exit, or a stream stayed open past the
-/// deadline. The call returns a read error before it looks for a
-/// missing stream. It does not stop the tool.
-fn read_tool(
+/// A stream that `child` does not have gives `None`. The first reader
+/// that does not start gives its error.
+fn start_readers(
     child: &mut Child,
-    deadline: Instant,
     mut start_reader: impl FnMut(Stream, Pipe) -> std::io::Result<PipeRead>,
-) -> std::io::Result<Option<ToolOutput>> {
+) -> std::io::Result<(Option<PipeRead>, Option<PipeRead>)> {
     let stdout = child
         .stdout
         .take()
@@ -330,6 +329,20 @@ fn read_tool(
         .take()
         .map(|pipe| start_reader(Stream::Stderr, Box::new(pipe)))
         .transpose()?;
+    Ok((stdout, stderr))
+}
+
+/// Wait for the exit of `child`, and read its output from `readers`,
+/// until `deadline` at most.
+///
+/// `None` means the tool did not exit, or a stream stayed open past the
+/// deadline. The call returns a read error before it looks for a
+/// missing stream. It does not stop the tool.
+fn read_tool(
+    child: &mut Child,
+    deadline: Instant,
+    (stdout, stderr): (Option<PipeRead>, Option<PipeRead>),
+) -> std::io::Result<Option<ToolOutput>> {
     let status = wait_for_exit(child, deadline)?;
     let stdout = read_until(stdout, deadline).transpose()?;
     let stderr = read_until(stderr, deadline).transpose()?;
