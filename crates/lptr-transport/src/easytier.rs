@@ -688,20 +688,22 @@ fn state_from_info(info: &serde_json::Value, secret: &str) -> StackState {
 
 /// Give the sink one update per route notice of the node.
 ///
-/// Each message on `notices` is one peer notice of the core. A route
-/// notice that `mine` accepts carries a copy of the route list of the
-/// node. The call builds one update from that copy alone and gives it to
-/// the sink. It never reads the node, so a later state never stands in
-/// for an earlier notice. Other notices give no update: the peer rows
-/// come from the route list. The call returns when every sender of
-/// `notices` is gone. It blocks, so a caller runs it on its own thread.
+/// Each message on `notices` is one peer notice of the core. The core
+/// gives the notices of every instance in the process. Only a notice that
+/// names `instance_id` belongs to the node. A route notice of the node
+/// carries a copy of its route list. The call builds one update from that
+/// copy alone and gives it to the sink. It never reads the node, so a
+/// later state never stands in for an earlier notice. Other notices give
+/// no update: the peer rows come from the route list. The call returns
+/// when every sender of `notices` is gone. It blocks, so a caller runs it
+/// on its own thread.
 fn follow_notices(
     notices: &std::sync::mpsc::Receiver<easytier_core::events::PeerNotice>,
-    mine: impl Fn(&easytier_core::events::PeerNotice) -> bool,
+    instance_id: [u8; 16],
     sink: &PeerSink,
 ) {
     for notice in notices.iter() {
-        if !mine(&notice) {
+        if notice.instance_id != instance_id {
             continue;
         }
         if let easytier_core::events::PeerNoticeKind::RoutesChanged(routes) = &notice.kind {
@@ -734,7 +736,7 @@ impl NetworkStack for EasytierNode {
         let spawned = std::thread::Builder::new()
             .name("et-peers".into())
             .spawn(move || {
-                follow_notices(&notices, |notice| notice.instance_id == instance_id, &sink);
+                follow_notices(&notices, instance_id, &sink);
             });
         if spawned.is_err() {
             return false;
@@ -1551,7 +1553,9 @@ mod tests {
     /// give none. The end of the notices ends the follower.
     ///
     /// Falsification: skip the `send` call in `follow_notices`. The
-    /// update list stays empty and goes RED.
+    /// update list stays empty and goes RED. Or drop the instance check
+    /// in `follow_notices`, the filter of the production watch. The list
+    /// of the other instance then reaches the sink, and the case goes RED.
     #[test]
     fn each_route_notice_gives_one_update_with_its_own_list() {
         let (sender, notices) = mpsc::channel();
@@ -1580,7 +1584,7 @@ mod tests {
             sender.send(notice).expect("a notice");
         }
         drop(sender);
-        follow_notices(&notices, |notice| notice.instance_id == [1; 16], &sink);
+        follow_notices(&notices, [1; 16], &sink);
         assert_eq!(
             *updates.lock().expect("the updates"),
             [
