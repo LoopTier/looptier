@@ -96,3 +96,48 @@ fn file_rm_names_ctrl_c() {
         assert!(flat.contains(sentence), "{sentence}: {text}");
     }
 }
+
+/// The help of each `service` row with `--force` shows the catalog text
+/// on the option line of the flag.
+///
+/// Falsification: let `localize_help` in `main.rs` match the group name
+/// `services`. The flag then has no help text and the option line
+/// assertion goes RED.
+#[test]
+fn service_force_help_comes_from_the_catalog() {
+    let tmp = TempDir::new().expect("a data directory");
+    let cat = lptr::i18n::Catalog::english();
+    assert_eq!(
+        cat.service_force_help(),
+        "End the open terminal sessions of this Point (Linux)."
+    );
+    for (action, text) in [
+        ("install", cat.service_force_help_reinstall()),
+        ("uninstall", cat.service_force_help()),
+        ("stop", cat.service_force_help()),
+        ("restart", cat.service_force_help()),
+    ] {
+        let output = lptr_cmd(tmp.path())
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .args(["service", action, "--help"])
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("the help must run");
+        assert_eq!(output.status.code(), Some(0), "{action}: the help exits 0");
+        let help = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = help.lines().map(str::trim).collect();
+        let index = lines
+            .iter()
+            .position(|line| line.starts_with("--force"))
+            .unwrap_or_else(|| panic!("{action}: an option line for --force: {help}"));
+        // The long help puts the text on the line below the flag.
+        let same_line = lines[index].trim_start_matches("--force").trim_start();
+        let shown = if same_line.is_empty() {
+            lines.get(index + 1).copied().unwrap_or_default()
+        } else {
+            same_line
+        };
+        assert_eq!(shown, text, "{action}: the help text of --force: {help}");
+    }
+}

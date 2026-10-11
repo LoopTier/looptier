@@ -781,7 +781,7 @@ enum ServiceAction {
     ///
     /// Example: `lptr service install`.
     Install {
-        /// End the open terminal sessions of this Point on a reinstall (Linux).
+        // The help text comes from the catalog (`localize_help`).
         #[arg(long)]
         force: bool,
     },
@@ -789,7 +789,7 @@ enum ServiceAction {
     ///
     /// Example: `lptr service uninstall`.
     Uninstall {
-        /// End the open terminal sessions of this Point (Linux).
+        // The help text comes from the catalog (`localize_help`).
         #[arg(long)]
         force: bool,
     },
@@ -801,7 +801,7 @@ enum ServiceAction {
     ///
     /// Example: `lptr service stop`.
     Stop {
-        /// End the open terminal sessions of this Point (Linux).
+        // The help text comes from the catalog (`localize_help`).
         #[arg(long)]
         force: bool,
     },
@@ -809,7 +809,7 @@ enum ServiceAction {
     ///
     /// Example: `lptr service restart --force`.
     Restart {
-        /// End the open terminal sessions of this Point (Linux).
+        // The help text comes from the catalog (`localize_help`).
         #[arg(long)]
         force: bool,
     },
@@ -1023,9 +1023,45 @@ enum CliError {
     Reported,
 }
 
+/// Parse the command line with the help texts of the catalog.
+///
+/// The parse and the error exit are those of `Cli::parse`.
+fn parse_cli(cat: &Catalog) -> Cli {
+    use clap::{CommandFactory, FromArgMatches};
+    let mut matches = localize_help(Cli::command(), cat).get_matches();
+    Cli::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|error| error.format(&mut Cli::command()).exit())
+}
+
+/// Set the help text of each `service` `--force` flag from the catalog.
+///
+/// The walk visits each subcommand and each argument by name, so a
+/// renamed command or flag changes nothing and never panics.
+fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
+    command.mut_subcommands(|group| {
+        if group.get_name() != "service" {
+            return group;
+        }
+        group.mut_subcommands(|action| {
+            let help = match action.get_name() {
+                "install" => cat.service_force_help_reinstall(),
+                "uninstall" | "stop" | "restart" => cat.service_force_help(),
+                _ => return action,
+            };
+            action.mut_args(|arg| {
+                if arg.get_id() == "force" {
+                    arg.help(help.clone())
+                } else {
+                    arg
+                }
+            })
+        })
+    })
+}
+
 fn main() {
     let cat = Catalog::load(&[lptr::i18n::locale_from_env()]);
-    let cli = Cli::parse();
+    let cli = parse_cli(&cat);
     let data_dir = resolve_data_dir(&cat, cli.data_dir);
 
     let result = match cli.command {

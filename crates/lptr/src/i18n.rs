@@ -1153,6 +1153,15 @@ impl Catalog {
             i64::try_from(count).unwrap_or(i64::MAX),
         )
     }
+    /// The help text of the `--force` flag of `stop`, `restart`, and
+    /// `uninstall`.
+    pub fn service_force_help(&self) -> String {
+        self.get("service-force-help")
+    }
+    /// The help text of the `--force` flag of `install`.
+    pub fn service_force_help_reinstall(&self) -> String {
+        self.get("service-force-help-reinstall")
+    }
     /// The refusal when a reachable Service gives no terminal session
     /// count within `secs` seconds.
     pub fn error_service_sessions_unknown(&self, secs: u64) -> String {
@@ -1220,6 +1229,8 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-start-silent",
     "error-service-sessions-open",
     "error-service-sessions-unknown",
+    "service-force-help",
+    "service-force-help-reinstall",
     "error-service-no-home",
     "error-service-io-run-tool",
     "error-service-io-binary-path",

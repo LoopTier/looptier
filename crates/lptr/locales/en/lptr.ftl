@@ -459,6 +459,8 @@ error-service-sessions-open =
         [one] one terminal session is open on this point and this command ends it; run it again with --force
        *[other] { $count } terminal sessions are open on this point and this command ends them; run it again with --force
     }
+service-force-help = End the open terminal sessions of this Point (Linux).
+service-force-help-reinstall = End the open terminal sessions of this Point on a reinstall (Linux).
 error-service-sessions-unknown = the service gave no terminal session count within { $secs } seconds; this command can end open sessions; run it again with --force
 
 error-service-no-home = HOME is not set; the unit folder is unknown
