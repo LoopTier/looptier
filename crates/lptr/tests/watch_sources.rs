@@ -5,18 +5,33 @@
 
 mod common;
 
+use common::link::{Pick, drive_grant_add};
 use common::lptr_cmd;
-use common::services::{Fixture, Guard};
+use common::services::{Fixture, Guard, Service};
+use common::watch::WatchChild;
 use lptr::i18n::Catalog;
+use lptr_daemon::Daemon;
 use lptr_daemon::network::NetworkType;
+use lptr_daemon::network::local_status::LocalProbe;
+use lptr_daemon::watch::{Change, ChangeEvent, Source};
+use lptr_transport::DiscoveredPoint;
+use lptr_transport::stack::{
+    AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayPeer, PeerSink, PeerUpdate, StackState,
+};
 use std::io::{BufRead, BufReader, Read};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The bound of a snapshot line or an end.
 const START_BOUND: Duration = Duration::from_secs(30);
+
+/// The bound of one change line after its event (the one-second rule).
+const LINE_BOUND: Duration = Duration::from_secs(1);
 
 /// The name of a network profile with no running stack.
 const DOWN: &str = "et-down";
@@ -307,5 +322,1071 @@ async fn every_watch_opens_against_a_service() {
         controller.daemon().changes().open_watches(),
         0,
         "the refusal opens no watch on the Service"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The helpers of the source cases
+// ---------------------------------------------------------------------------
+
+/// Parse one JSON line.
+fn json(line: &str) -> serde_json::Value {
+    serde_json::from_str(line.trim_end()).expect("each line is one JSON object")
+}
+
+/// The keys of one JSON object, sorted.
+fn object_keys(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+/// The sorted list of the keys of one row form.
+fn keys(names: &[&str]) -> Vec<String> {
+    let mut keys: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
+    keys.sort();
+    keys
+}
+
+/// Check one JSON change line: compact, `event` first, one line feed.
+fn check_change_line(line: &str) -> serde_json::Value {
+    assert!(
+        line.starts_with("{\"event\":\"change\","),
+        "the line starts with the change event: {line:?}"
+    );
+    assert!(
+        line.ends_with('\n') && !line[..line.len() - 1].contains('\n'),
+        "one line: {line:?}"
+    );
+    json(line)
+}
+
+/// Run `lptr <args>` against a data directory and return the output.
+async fn run(dir: &Path, args: &[&str]) -> common::services::Output {
+    let mut command = Fixture::command(dir, "C");
+    command.args(args);
+    common::services::wait_for_output(Guard::new(
+        command.spawn().expect("the lptr binary must start"),
+    ))
+    .await
+}
+
+/// Run `lptr <args>`, require exit 0, and return the stdout.
+async fn run_ok(dir: &Path, args: &[&str]) -> String {
+    let output = run(dir, args).await;
+    assert_eq!(
+        output.code,
+        0,
+        "{args:?} succeeds: {} {}",
+        output.stdout_text(),
+        output.stderr
+    );
+    output.stdout_text()
+}
+
+/// The change events of one Service, each with its arrival time.
+///
+/// A task reads a subscription of the hub. A case compares the arrival
+/// time of a watch line with the time of its event on the Service.
+struct EventClock {
+    /// The events in sequence order, each with its arrival time.
+    events: Arc<Mutex<Vec<(Instant, ChangeEvent)>>>,
+    /// The reader task.
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl EventClock {
+    /// Start to read the events of `sources`.
+    fn start(daemon: &Daemon, sources: &[Source]) -> Self {
+        let mut subscription = daemon.changes().subscribe(sources);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let task = tokio::spawn(async move {
+            while let Ok(event) = subscription.next().await {
+                sink.lock()
+                    .expect("the event list")
+                    .push((Instant::now(), event));
+            }
+        });
+        Self { events, task }
+    }
+
+    /// The first event that meets the test, with its arrival time.
+    fn find(&self, test: impl Fn(&Change) -> bool) -> Option<(Instant, u64)> {
+        self.events
+            .lock()
+            .expect("the event list")
+            .iter()
+            .find(|(_, event)| test(&event.change))
+            .map(|(at, event)| (*at, event.seq))
+    }
+
+    /// Wait for the first event that meets the test.
+    async fn wait(&self, test: impl Fn(&Change) -> bool) -> (Instant, u64) {
+        let deadline = Instant::now() + START_BOUND;
+        loop {
+            if let Some(found) = self.find(&test) {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the event inside {START_BOUND:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl Drop for EventClock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Require a line within one second of its event.
+fn within_a_second(line_at: Instant, event_at: Instant, what: &str) {
+    let late = line_at.saturating_duration_since(event_at);
+    assert!(
+        late <= LINE_BOUND,
+        "{what}: the line arrives within one second of its event: {late:?}"
+    );
+}
+
+/// A test stack whose node reports its peers.
+///
+/// The case sends a report through the sink that the Service gave the
+/// stack. A read of the node answers the last report, as a real node
+/// does. The stack counts the reads of its node, so a case sees that
+/// the Service reads the node at the snapshot alone.
+struct ReportingStack {
+    /// The sink that the Service gave the stack.
+    sink: Mutex<Option<PeerSink>>,
+    /// The state and the peers of the last report.
+    node: Mutex<(StackState, Vec<OverlayPeer>)>,
+    /// The reads of the node: the peer reads and the state reads.
+    reads: AtomicUsize,
+}
+
+impl ReportingStack {
+    /// A stack with no report yet.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sink: Mutex::new(None),
+            node: Mutex::new((StackState::Joining, Vec::new())),
+            reads: AtomicUsize::new(0),
+        })
+    }
+
+    /// Send one report of the node: its state and its peers.
+    fn report(&self, state: StackState, addresses: &[&str]) {
+        let peers = addresses
+            .iter()
+            .map(|address| OverlayPeer {
+                name: format!("node-{}", address.rsplit('.').next().unwrap_or("x")),
+                address: (*address).to_string(),
+                presence: "online".to_string(),
+            })
+            .collect::<Vec<_>>();
+        *self.node.lock().expect("the node") = (state.clone(), peers.clone());
+        let sink = self.sink.lock().expect("the sink");
+        sink.as_ref()
+            .expect("the Service follows the stack")
+            .send(PeerUpdate { state, peers });
+    }
+}
+
+impl NetworkStack for ReportingStack {
+    fn state_sync(&self) -> StackState {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.node.lock().expect("the node").0.clone()
+    }
+
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
+
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.node.lock().expect("the node").1.clone()
+    }
+
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "dial".into(),
+                source: std::io::Error::other("the test stack dials nothing"),
+            })
+        })
+    }
+
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+        Box::pin(std::future::pending())
+    }
+
+    fn watch_peers(&self, sink: PeerSink) -> bool {
+        *self.sink.lock().expect("the sink") = Some(sink);
+        true
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Add an overlay profile with a reporting test stack to one Service.
+fn add_reporting_profile(daemon: &Daemon, name: &str) -> Arc<ReportingStack> {
+    let id = format!("{name}-id");
+    daemon
+        .network_registry()
+        .lock()
+        .expect("the registry lock")
+        .add(id.clone(), NetworkType::Easytier, name.to_string(), None)
+        .expect("the profile must be added");
+    let stack = ReportingStack::new();
+    assert!(daemon.insert_test_stack(id, stack.clone()));
+    stack
+}
+
+/// One discovery entry of a Point on the loopback address.
+fn discovered(id: lptr_identity::DeviceId, port: u16) -> DiscoveredPoint {
+    DiscoveredPoint {
+        device_id: id,
+        addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        port,
+        target_capable: true,
+        seen_at: Instant::now(),
+    }
+}
+
+/// Replace the reader of the host interfaces of one Service.
+///
+/// The reader answers the interface that `wifi` names and counts its
+/// reads. The case sets `wifi` to change the interface state.
+fn fake_interfaces(daemon: &Daemon) -> (Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let wifi = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let counted = Arc::clone(&reads);
+    let switch = Arc::clone(&wifi);
+    daemon.set_local_probe(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        if switch.load(Ordering::SeqCst) {
+            LocalProbe {
+                primary_ip: Some("192.0.2.20".to_string()),
+                interface: (Some("Wi-Fi".to_string()), Some("wlan9".to_string())),
+            }
+        } else {
+            LocalProbe {
+                primary_ip: Some("192.0.2.10".to_string()),
+                interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
+            }
+        }
+    }));
+    (reads, wifi)
+}
+
+/// Let one link request of an unlinked Point arrive at a Service.
+///
+/// The request enters the link manager as the responder of the link
+/// flow enters it. The answer is the request ID.
+fn arrive_request(target: &Service) -> String {
+    let dialer = Service::start();
+    let outcome = lptr_secure::HandshakeOutcome::from_parts(
+        dialer.daemon().identity().public_key().clone(),
+        lptr_secure::SessionMode::LinkOnly,
+        Some([7; 32]),
+    );
+    let mut manager = target.daemon().link_manager().lock().expect("the manager");
+    manager
+        .create_inbound(
+            &dialer.device_id(),
+            outcome,
+            "dialer",
+            lptr_trust::link::LinkKind::Control,
+        )
+        .expect("the request arrives");
+    manager
+        .open_request_facts()
+        .into_iter()
+        .map(|facts| facts.id)
+        .next()
+        .expect("one open request")
+}
+
+/// Read `count` more lines of a plain snapshot.
+fn read_lines(watch: &mut WatchChild, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|_| watch.next(START_BOUND).1.trim_end().to_string())
+        .collect()
+}
+
+/// Read the change lines of a row change on a pipe: the CHANGE header
+/// when `header` is true, then the row line. Return the row line.
+fn read_row_line(watch: &mut WatchChild, header: bool) -> (Instant, String) {
+    let cat = Catalog::english();
+    if header {
+        let (_, line) = watch.next(START_BOUND);
+        assert!(
+            line.starts_with(&cat.get("header-change")),
+            "the header of the change lines comes first: {line:?}"
+        );
+    }
+    let (at, line) = watch.next(START_BOUND);
+    (at, line.trim_end().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// The source cases
+// ---------------------------------------------------------------------------
+
+/// The six watches of the link and trust sources follow the form of the
+/// status watch. Each JSON snapshot holds `event` first and the keys of
+/// the one-shot `--json`. Each change line has the row form with the row
+/// of the `--json` form, or the field form. Each plain watch prints its
+/// table once and then one line per change, with CHANGE first.
+///
+/// Falsification: let `ListWatch::change_json` give the row of the
+/// Service as it stands. The `control list` row then holds `id`, and
+/// the row key assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn six_commands_form() {
+    let fixture = Fixture::start(1).await;
+    let target = &fixture.target;
+    let controller = &fixture.controllers[0];
+    let prefix = fixture.target_prefix();
+    let cat = Catalog::english();
+    fake_interfaces(controller.daemon());
+    let stack = add_reporting_profile(controller.daemon(), "et-peers");
+    let mut extra = Vec::new();
+
+    for (round, as_json) in [(0u8, true), (1u8, false)] {
+        let form: &[&str] = if as_json {
+            &["--watch", "--json"]
+        } else {
+            &["--watch"]
+        };
+        let watch_of = |dir: &Path, row: &[&str]| -> (WatchChild, String) {
+            let mut args = row.to_vec();
+            args.extend_from_slice(form);
+            let mut watch = WatchChild::spawn(dir, &args, "C");
+            let first = watch.next(START_BOUND).1;
+            (watch, first)
+        };
+        // The snapshot of each form against the one-shot output.
+        let check_snapshot =
+            |dir: &Path, row: &[&str], first: &str, watch: &mut WatchChild, one: &str| {
+                if as_json {
+                    let one_shot: serde_json::Value = serde_json::from_str(one).expect("JSON");
+                    let snapshot = json(first);
+                    assert!(
+                        first.starts_with("{\"event\":\"snapshot\","),
+                        "{row:?}: {first}"
+                    );
+                    let mut snapshot_keys = object_keys(&snapshot);
+                    snapshot_keys.retain(|key| key != "event");
+                    assert_eq!(
+                        snapshot_keys,
+                        object_keys(&one_shot),
+                        "{row:?}: the keys of the one-shot --json in {dir:?}"
+                    );
+                } else {
+                    let mut table = vec![first.trim_end().to_string()];
+                    let rest = one.lines().count().saturating_sub(1);
+                    table.extend(read_lines(watch, rest));
+                    assert_eq!(
+                        table.len(),
+                        one.lines().count(),
+                        "{row:?}: the table once: {table:?} against {one:?}"
+                    );
+                    assert!(
+                        !table.iter().any(|line| line.starts_with("CHANGE")),
+                        "{row:?}: no CHANGE column in the table: {table:?}"
+                    );
+                }
+            };
+        let one_shot = |dir: &Path, row: &[&str]| {
+            let mut args = row.to_vec();
+            if as_json {
+                args.push("--json");
+            }
+            let dir = dir.to_path_buf();
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_ok(&dir, &args).await
+            }
+        };
+
+        // point paths: a route record adds an overlay row.
+        let row: &[&str] = &["point", "paths", &prefix];
+        let one = one_shot(controller.dir(), row).await;
+        let (mut watch, first) = watch_of(controller.dir(), row);
+        check_snapshot(controller.dir(), row, &first, &mut watch, &one);
+        let profile = format!("et-r{round}");
+        let address = format!("100.64.0.{}", 9 + round);
+        controller
+            .daemon()
+            .record_overlay_peer(&profile, &target.device_id(), &address, 47_100)
+            .await
+            .expect("the route record");
+        if as_json {
+            let change = check_change_line(&watch.next(START_BOUND).1);
+            assert_eq!(change["kind"], "added", "{change}");
+            assert_eq!(change["row"]["network"], profile.as_str(), "{change}");
+            assert_eq!(change["row"]["address"], address.as_str(), "{change}");
+            assert_eq!(change["row"]["port"], 47_100, "{change}");
+            assert_eq!(
+                object_keys(&change["row"]),
+                keys(&[
+                    "network",
+                    "address",
+                    "port",
+                    "latency_us",
+                    "active",
+                    "draining"
+                ]),
+                "the row of the one-shot --json"
+            );
+        } else {
+            let (_, line) = read_row_line(&mut watch, true);
+            assert!(
+                line.starts_with("added") && line.contains(&profile) && line.contains(&address),
+                "the added row: {line:?}"
+            );
+        }
+        drop(watch);
+
+        // control list: a record of a new controlled Point.
+        let point = Service::start();
+        let row: &[&str] = &["control", "list"];
+        let one = one_shot(controller.dir(), row).await;
+        let (mut watch, first) = watch_of(controller.dir(), row);
+        check_snapshot(controller.dir(), row, &first, &mut watch, &one);
+        controller.seed_record(&point, false, true, "new-point");
+        if as_json {
+            let change = check_change_line(&watch.next(START_BOUND).1);
+            assert_eq!(change["kind"], "added", "{change}");
+            assert_eq!(change["row"]["short_id"], point.short_id(), "{change}");
+            assert_eq!(
+                object_keys(&change["row"]),
+                keys(&["short_id", "name", "since", "online"]),
+                "the row of the one-shot --json"
+            );
+        } else {
+            let (_, line) = read_row_line(&mut watch, true);
+            assert!(
+                line.starts_with("added") && line.contains(&point.short_id()),
+                "the added row: {line:?}"
+            );
+        }
+        drop(watch);
+
+        // grant list: a record of a new controlling Point.
+        let row: &[&str] = &["grant", "list"];
+        let one = one_shot(target.dir(), row).await;
+        let (mut watch, first) = watch_of(target.dir(), row);
+        check_snapshot(target.dir(), row, &first, &mut watch, &one);
+        target.seed_record(&point, true, false, "new-point");
+        if as_json {
+            let change = check_change_line(&watch.next(START_BOUND).1);
+            assert_eq!(change["kind"], "added", "{change}");
+            assert_eq!(change["row"]["short_id"], point.short_id(), "{change}");
+            assert_eq!(
+                object_keys(&change["row"]),
+                keys(&["short_id", "name", "granted", "online"]),
+                "the row of the one-shot --json"
+            );
+        } else {
+            let (_, line) = read_row_line(&mut watch, true);
+            assert!(
+                line.starts_with("added") && line.contains(&point.short_id()),
+                "the added row: {line:?}"
+            );
+        }
+        drop(watch);
+        extra.push(point);
+
+        // grant requests: an inbound request arrives.
+        let row: &[&str] = &["grant", "requests"];
+        let one = one_shot(target.dir(), row).await;
+        let (mut watch, first) = watch_of(target.dir(), row);
+        check_snapshot(target.dir(), row, &first, &mut watch, &one);
+        let id = arrive_request(target);
+        if as_json {
+            let change = check_change_line(&watch.next(START_BOUND).1);
+            assert_eq!(change["kind"], "added", "{change}");
+            assert_eq!(change["row"]["id"], id.as_str(), "{change}");
+            assert_eq!(
+                object_keys(&change["row"]),
+                keys(&["id", "peer_short_id", "peer_name", "kind", "remaining_secs"]),
+                "the row of the one-shot --json"
+            );
+        } else {
+            let (_, line) = read_row_line(&mut watch, true);
+            assert!(
+                line.starts_with("added") && line.contains(&id),
+                "the added row: {line:?}"
+            );
+        }
+        drop(watch);
+        target
+            .daemon()
+            .link_manager()
+            .lock()
+            .expect("the manager")
+            .deny(&id)
+            .expect("the deny frees the slot");
+
+        // network local: a discovery entry changes the count.
+        let row: &[&str] = &["network", "local"];
+        let one = one_shot(controller.dir(), row).await;
+        let (mut watch, first) = watch_of(controller.dir(), row);
+        check_snapshot(controller.dir(), row, &first, &mut watch, &one);
+        let before = controller
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the cache")
+            .len();
+        let seen = Service::start();
+        controller
+            .daemon()
+            .discovery_cache()
+            .lock()
+            .expect("the cache")
+            .insert(discovered(seen.device_id(), 47_100));
+        if as_json {
+            let change = check_change_line(&watch.next(START_BOUND).1);
+            assert_eq!(change["field"], "discovered_count", "{change}");
+            assert_eq!(change["value"], before + 1, "{change}");
+        } else {
+            let (_, line) = watch.next(START_BOUND);
+            assert!(
+                line.starts_with(&format!("{}:", cat.get("label-discovery")))
+                    && line.contains(&(before + 1).to_string()),
+                "the line of the count: {line:?}"
+            );
+        }
+        drop(watch);
+        extra.push(seen);
+
+        // network peers: the node reports a new peer.
+        let row: &[&str] = &["network", "peers", "et-peers"];
+        let one = one_shot(controller.dir(), row).await;
+        let (mut watch, first) = watch_of(controller.dir(), row);
+        check_snapshot(controller.dir(), row, &first, &mut watch, &one);
+        let addresses: Vec<String> = (0..=round).map(|n| format!("100.64.1.{n}")).collect();
+        let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        stack.report(StackState::Joined, &addresses);
+        let new = format!("100.64.1.{round}");
+        if as_json {
+            let change = check_change_line(&watch.next(START_BOUND).1);
+            assert_eq!(change["kind"], "added", "{change}");
+            assert_eq!(change["row"]["address"], new.as_str(), "{change}");
+            assert_eq!(
+                object_keys(&change["row"]),
+                keys(&["name", "address", "presence"]),
+                "the row of the one-shot --json"
+            );
+            let state = check_change_line(&watch.next(START_BOUND).1);
+            assert_eq!(state["field"], "state", "{state}");
+            assert_eq!(state["value"], "joined", "{state}");
+        } else {
+            let (_, line) = read_row_line(&mut watch, true);
+            assert!(
+                line.starts_with("added") && line.contains(&new),
+                "the added row: {line:?}"
+            );
+        }
+        drop(watch);
+    }
+    let deadline = Instant::now() + START_BOUND;
+    for daemon in [target.daemon(), controller.daemon()] {
+        while daemon.changes().open_watches() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the Service releases the watches"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// A change made by a second CLI and by the wire reaches the watches of
+/// a Service within one second of its event.
+///
+/// Two Services A and B start unlinked. A watches `grant requests` and
+/// `control list`. B runs `grant add <A>`, the wire form of a link
+/// request (the suite has no DNS-SD daemon for `control request`). A
+/// allows it, and B picks the true card. A then watches the paths of B,
+/// and a second CLI on A runs `point remove <B>`.
+///
+/// Falsification: drop the publish of the trust sink in
+/// `watch::install_sinks`. The `control list` line never comes, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_cli_changes() {
+    let mut a = Service::start();
+    let mut b = Service::start();
+    a.listen().await;
+    b.listen().await;
+    a.serve_ipc();
+    b.serve_ipc();
+    a.seed_discovery(&b);
+    b.seed_discovery(&a);
+    let clock = EventClock::start(a.daemon(), &[Source::Links, Source::Trust]);
+
+    let mut requests = WatchChild::spawn(a.dir(), &["grant", "requests", "--watch", "--json"], "C");
+    let mut control = WatchChild::spawn(a.dir(), &["control", "list", "--watch", "--json"], "C");
+    assert_eq!(json(&requests.next(START_BOUND).1)["event"], "snapshot");
+    assert_eq!(json(&control.next(START_BOUND).1)["event"], "snapshot");
+
+    let a_prefix = a.device_id().full()[..12].to_string();
+    let (b_dir, a_dir) = (b.dir().to_path_buf(), a.dir().to_path_buf());
+    let link =
+        tokio::task::spawn_blocking(move || drive_grant_add(&b_dir, &a_dir, &a_prefix, Pick::True))
+            .await
+            .expect("the link driver");
+    assert!(
+        link.request.success() && link.allow.success(),
+        "the link ends: {} / {}",
+        link.request.end_text(),
+        link.allow.end_text()
+    );
+
+    let (arrived, _) = clock
+        .wait(|change| matches!(change, Change::RequestAdded(facts) if facts.id == link.request_id))
+        .await;
+    let (at, line) = requests.next(START_BOUND);
+    let added = check_change_line(&line);
+    assert_eq!(added["kind"], "added", "{added}");
+    assert_eq!(added["row"]["id"], link.request_id.as_str(), "{added}");
+    assert_eq!(added["row"]["peer_short_id"], b.short_id(), "{added}");
+    within_a_second(at, arrived, "the request");
+    let (at, line) = requests.next(START_BOUND);
+    let decided = check_change_line(&line);
+    assert_eq!(decided["kind"], "removed", "{decided}");
+    assert_eq!(decided["row"]["id"], link.request_id.as_str(), "{decided}");
+    let (decided_at, _) = clock
+        .wait(|change| {
+            matches!(change, Change::RequestUpdated(facts) | Change::RequestRemoved(facts)
+                if facts.id == link.request_id && !matches!(facts.state, lptr_trust::link::RequestState::Pending))
+        })
+        .await;
+    within_a_second(at, decided_at, "the decision");
+
+    let b_id = b.device_id();
+    let (written, _) = clock
+        .wait(|change| matches!(change, Change::RecordWritten(facts) if facts.device_id == b_id && facts.control_since.is_some()))
+        .await;
+    let (at, line) = control.next(START_BOUND);
+    let linked = check_change_line(&line);
+    assert_eq!(linked["kind"], "added", "{linked}");
+    assert_eq!(linked["row"]["short_id"], b.short_id(), "{linked}");
+    within_a_second(at, written, "the record");
+
+    // The paths of B, then the removal of B by a second CLI on A.
+    let b_prefix = b.device_id().full()[..12].to_string();
+    let mut paths = WatchChild::spawn(
+        a.dir(),
+        &["point", "paths", &b_prefix, "--watch", "--json"],
+        "C",
+    );
+    let snapshot = json(&paths.next(START_BOUND).1);
+    assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["paths"][0]["network"], "local", "{snapshot}");
+    run_ok(a.dir(), &["point", "remove", &b_prefix]).await;
+    let ended = Instant::now();
+    let (at, line) = control.until(START_BOUND, |line| json(line)["kind"] == "removed");
+    let removed = check_change_line(&line);
+    assert_eq!(removed["row"]["short_id"], b.short_id(), "{removed}");
+    assert!(
+        at <= ended + LINE_BOUND,
+        "the removal line within one second of the command end"
+    );
+    let (at, line) = paths.next(START_BOUND);
+    assert_eq!(line, "{\"event\":\"lost\",\"reason\":\"no_link\"}\n");
+    assert!(at <= ended + LINE_BOUND, "the lost line within one second");
+    assert_eq!(
+        paths.wait(START_BOUND).code(),
+        Some(1),
+        "the lost end exits 1"
+    );
+}
+
+/// A request and its decision come in order. The record event of the
+/// decision has a lower sequence number than the end of the request.
+/// A reader that merges the two watches thus never sees the request end
+/// before the entry. The expiry and the deny remove the request and
+/// write no record.
+///
+/// The case runs the link 20 times, each with a fresh pair of Services.
+/// The dialer runs `grant add`, the wire form of a link request, so the
+/// decider gains control: its `control list` gets the entry.
+///
+/// Falsification: emit the end of the request before the record write
+/// in `LinkManager::complete_link`. The order assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_then_decision() {
+    for run in 0..20 {
+        let mut a = Service::start();
+        let mut b = Service::start();
+        a.listen().await;
+        b.listen().await;
+        a.serve_ipc();
+        b.serve_ipc();
+        a.seed_discovery(&b);
+        b.seed_discovery(&a);
+        let clock = EventClock::start(b.daemon(), &[Source::Links, Source::Trust]);
+        let mut requests =
+            WatchChild::spawn(b.dir(), &["grant", "requests", "--watch", "--json"], "C");
+        let mut control =
+            WatchChild::spawn(b.dir(), &["control", "list", "--watch", "--json"], "C");
+        assert_eq!(json(&requests.next(START_BOUND).1)["event"], "snapshot");
+        assert_eq!(json(&control.next(START_BOUND).1)["event"], "snapshot");
+
+        let b_prefix = b.device_id().full()[..12].to_string();
+        let (a_dir, b_dir) = (a.dir().to_path_buf(), b.dir().to_path_buf());
+        let link = tokio::task::spawn_blocking(move || {
+            drive_grant_add(&a_dir, &b_dir, &b_prefix, Pick::True)
+        })
+        .await
+        .expect("the link driver");
+        assert!(
+            link.request.success() && link.allow.success(),
+            "run {run}: the link ends: {} / {}",
+            link.request.end_text(),
+            link.allow.end_text()
+        );
+
+        let added = check_change_line(&requests.next(START_BOUND).1);
+        assert_eq!(
+            (added["kind"].as_str(), added["row"]["id"].as_str()),
+            (Some("added"), Some(link.request_id.as_str())),
+            "run {run}: {added}"
+        );
+        let removed = check_change_line(&requests.next(START_BOUND).1);
+        assert_eq!(
+            (removed["kind"].as_str(), removed["row"]["id"].as_str()),
+            (Some("removed"), Some(link.request_id.as_str())),
+            "run {run}: {removed}"
+        );
+        let entry = check_change_line(&control.next(START_BOUND).1);
+        assert_eq!(
+            (entry["kind"].as_str(), entry["row"]["short_id"].as_str()),
+            (Some("added"), Some(a.short_id().as_str())),
+            "run {run}: {entry}"
+        );
+
+        let a_id = a.device_id();
+        let (_, record) = clock
+            .wait(
+                |change| matches!(change, Change::RecordWritten(facts) if facts.device_id == a_id),
+            )
+            .await;
+        let (_, end) = clock
+            .wait(|change| matches!(change, Change::RequestRemoved(facts) if facts.id == link.request_id))
+            .await;
+        assert!(
+            record < end,
+            "run {run}: the record event ({record}) precedes the request end ({end})"
+        );
+    }
+
+    // The deny and the expiry remove the request and add no entry.
+    let mut a = Service::start();
+    let mut b = Service::start();
+    a.listen().await;
+    b.listen().await;
+    a.serve_ipc();
+    b.serve_ipc();
+    a.seed_discovery(&b);
+    let mut requests = WatchChild::spawn(b.dir(), &["grant", "requests", "--watch", "--json"], "C");
+    let mut control = WatchChild::spawn(b.dir(), &["control", "list", "--watch", "--json"], "C");
+    assert_eq!(json(&requests.next(START_BOUND).1)["event"], "snapshot");
+    assert_eq!(json(&control.next(START_BOUND).1)["event"], "snapshot");
+    let b_prefix = b.device_id().full()[..12].to_string();
+    for end in ["deny", "expire"] {
+        let mut offer = Fixture::command(a.dir(), "C");
+        offer.args(["grant", "add", &b_prefix]);
+        let mut offer = Guard::new(offer.spawn().expect("the lptr binary must start"));
+        let added = check_change_line(&requests.next(START_BOUND).1);
+        assert_eq!(added["kind"], "added", "{end}: {added}");
+        let id = added["row"]["id"].as_str().expect("an ID").to_string();
+        if end == "deny" {
+            run_ok(b.dir(), &["grant", "deny", &id]).await;
+        } else {
+            b.daemon()
+                .link_manager()
+                .lock()
+                .expect("the manager")
+                .expire(&id)
+                .expect("the request expires");
+        }
+        let removed = check_change_line(&requests.next(START_BOUND).1);
+        assert_eq!(
+            (removed["kind"].as_str(), removed["row"]["id"].as_str()),
+            (Some("removed"), Some(id.as_str())),
+            "{end}: {removed}"
+        );
+        assert!(
+            control.try_next(LINE_BOUND).is_none(),
+            "{end}: no entry: {:?}",
+            control.seen
+        );
+        offer.end();
+    }
+}
+
+/// A Point goes away and returns under `point paths --watch`. The
+/// snapshot dials the Point once. A change never dials: the Sessions of
+/// the Point open twice, once for the snapshot and once by the second
+/// CLI of the case.
+///
+/// Falsification: let `PathsView::apply` ignore the discovery events.
+/// The `removed` line never comes, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paths_gone_and_back() {
+    let fixture = Fixture::start(1).await;
+    let controller = &fixture.controllers[0];
+    let target_id = fixture.target.device_id();
+    let prefix = fixture.target_prefix();
+    let clock = EventClock::start(controller.daemon(), &[Source::Sessions]);
+    // The number of Session opens of the Target: each change of the
+    // Target from no active Session to an active Session.
+    let opened = || {
+        let mut active = false;
+        let mut opens = 0;
+        for (_, event) in clock.events.lock().expect("the event list").iter() {
+            if let Change::Session {
+                peer, active: now, ..
+            } = &event.change
+                && *peer == target_id
+            {
+                if now.is_some() && !active {
+                    opens += 1;
+                }
+                active = now.is_some();
+            }
+        }
+        opens
+    };
+
+    let mut watch = WatchChild::spawn(
+        controller.dir(),
+        &["point", "paths", &prefix, "--watch", "--json"],
+        "C",
+    );
+    let snapshot = json(&watch.next(START_BOUND).1);
+    assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["paths"][0]["network"], "local", "{snapshot}");
+    assert_eq!(snapshot["paths"][0]["active"], true, "{snapshot}");
+    assert_eq!(opened(), 1, "the snapshot dials once");
+
+    // The Point goes away: its Session ends, then its discovery entry.
+    let daemon = controller.daemon();
+    let request = daemon
+        .session_request(&target_id)
+        .expect("the admission lock")
+        .expect("the open Session");
+    daemon
+        .invalidate_session(&request)
+        .expect("the Session ends");
+    let ended = check_change_line(&watch.next(START_BOUND).1);
+    assert_eq!(ended["kind"], "updated", "{ended}");
+    assert_eq!(ended["row"]["network"], "local", "{ended}");
+    assert_eq!(ended["row"]["active"], false, "{ended}");
+    daemon
+        .discovery_cache()
+        .lock()
+        .expect("the cache")
+        .remove(&target_id);
+    let gone = check_change_line(&watch.next(START_BOUND).1);
+    assert_eq!(gone["kind"], "removed", "{gone}");
+    assert_eq!(gone["row"]["network"], "local", "{gone}");
+
+    // The Point returns: its discovery entry, then a Session of a
+    // second CLI.
+    controller.seed_discovery(&fixture.target);
+    let back = check_change_line(&watch.next(START_BOUND).1);
+    assert_eq!(back["kind"], "added", "{back}");
+    assert_eq!(back["row"]["active"], false, "{back}");
+    run_ok(controller.dir(), &["point", "paths", &prefix]).await;
+    let active = check_change_line(&watch.next(START_BOUND).1);
+    assert_eq!(active["kind"], "updated", "{active}");
+    assert_eq!(active["row"]["active"], true, "{active}");
+    assert_eq!(opened(), 2, "the second CLI dials once more");
+
+    // Five more changes: five route records.
+    for n in 0..5u8 {
+        daemon
+            .record_overlay_peer(
+                &format!("et-{n}"),
+                &target_id,
+                &format!("100.64.2.{n}"),
+                47_100,
+            )
+            .await
+            .expect("the route record");
+        let line = check_change_line(&watch.next(START_BOUND).1);
+        assert_eq!(line["kind"], "added", "{line}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(opened(), 2, "no change dials");
+    assert!(watch.running(), "the watch stays open");
+}
+
+/// `network local --watch` follows the discovery cache and the host
+/// interface events. `network peers --watch` follows the reports of the
+/// node. Neither reads its source at an interval: each read counter
+/// stays at the reads that the snapshot and the events made.
+///
+/// Falsification: drop the publish of the registry sink in
+/// `watch::install_sinks`. The interface lines never come, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_local_changes() {
+    let mut service = Service::start();
+    service.serve_ipc();
+    let daemon = service.daemon();
+    let (reads, wifi) = fake_interfaces(daemon);
+    let mut watch = WatchChild::spawn(
+        service.dir(),
+        &["network", "local", "--watch", "--json"],
+        "C",
+    );
+    let snapshot = json(&watch.next(START_BOUND).1);
+    assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["state"], "ethernet", "{snapshot}");
+    assert_eq!(snapshot["discovered_count"], 0, "{snapshot}");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "the snapshot reads once");
+
+    let point = Service::start();
+    daemon
+        .discovery_cache()
+        .lock()
+        .expect("the cache")
+        .insert(discovered(point.device_id(), 47_100));
+    let (at, line) = watch.next(START_BOUND);
+    let added = check_change_line(&line);
+    assert_eq!(
+        (added["field"].as_str(), &added["value"]),
+        (Some("discovered_count"), &serde_json::json!(1))
+    );
+    let _ = at;
+    daemon
+        .discovery_cache()
+        .lock()
+        .expect("the cache")
+        .remove(&point.device_id());
+    let removed = check_change_line(&watch.next(START_BOUND).1);
+    assert_eq!(
+        (removed["field"].as_str(), &removed["value"]),
+        (Some("discovered_count"), &serde_json::json!(0))
+    );
+
+    // The interface changes: the follower reads the host once.
+    wifi.store(true, Ordering::SeqCst);
+    let recorded = Instant::now();
+    assert!(daemon.nudge_local_interfaces(), "the follower runs");
+    let mut fields = Vec::new();
+    for _ in 0..4 {
+        let (at, line) = watch.next(START_BOUND);
+        within_a_second(at, recorded, "the interface line");
+        let change = check_change_line(&line);
+        fields.push((
+            change["field"].as_str().unwrap_or_default().to_string(),
+            change["value"].clone(),
+        ));
+    }
+    assert_eq!(
+        fields,
+        [
+            ("state".to_string(), serde_json::json!("wifi")),
+            ("interface_type".to_string(), serde_json::json!("Wi-Fi")),
+            ("interface_name".to_string(), serde_json::json!("wlan9")),
+            ("local_ip".to_string(), serde_json::json!("192.0.2.20")),
+        ],
+        "one field line per changed key, in key order"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "one read for the snapshot and one for the event, no interval read"
+    );
+    assert!(
+        watch.try_next(Duration::from_millis(100)).is_none(),
+        "no line without an event"
+    );
+    drop(watch);
+    let deadline = Instant::now() + START_BOUND;
+    while daemon.nudge_local_interfaces() {
+        assert!(
+            Instant::now() < deadline,
+            "the follower ends with the watch"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `network peers --watch` shows each reported peer `added` and
+/// `removed` by its address and the `state` field line. The Service
+/// reads the node at the snapshot alone.
+///
+/// Falsification: drop the publish in the sink of `watch::follow_peers`.
+/// The row lines never come, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_peers_changes() {
+    let mut service = Service::start();
+    service.serve_ipc();
+    let stack = add_reporting_profile(service.daemon(), "et-peers");
+    let mut watch = WatchChild::spawn(
+        service.dir(),
+        &["network", "peers", "et-peers", "--watch", "--json"],
+        "C",
+    );
+    let snapshot = json(&watch.next(START_BOUND).1);
+    assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["state"], "joining", "{snapshot}");
+    assert_eq!(snapshot["peers"], serde_json::json!([]), "{snapshot}");
+    let snapshot_reads = stack.reads.load(Ordering::SeqCst);
+    assert_eq!(
+        snapshot_reads, 2,
+        "the snapshot reads the peers and the state once"
+    );
+
+    let recorded = Instant::now();
+    stack.report(StackState::Joining, &["100.64.3.1"]);
+    let (at, line) = watch.next(START_BOUND);
+    within_a_second(at, recorded, "the peer line");
+    let added = check_change_line(&line);
+    assert_eq!(
+        (added["kind"].as_str(), added["row"]["address"].as_str()),
+        (Some("added"), Some("100.64.3.1"))
+    );
+    stack.report(StackState::Joining, &[]);
+    let removed = check_change_line(&watch.next(START_BOUND).1);
+    assert_eq!(
+        (removed["kind"].as_str(), removed["row"]["address"].as_str()),
+        (Some("removed"), Some("100.64.3.1"))
+    );
+    stack.report(StackState::Joined, &[]);
+    let state = check_change_line(&watch.next(START_BOUND).1);
+    assert_eq!(
+        (state["field"].as_str(), state["value"].as_str()),
+        (Some("state"), Some("joined"))
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        stack.reads.load(Ordering::SeqCst),
+        snapshot_reads,
+        "no read of the node after the snapshot"
+    );
+    assert!(
+        watch.try_next(Duration::from_millis(100)).is_none(),
+        "no line without a report"
     );
 }
