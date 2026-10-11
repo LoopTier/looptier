@@ -15,6 +15,7 @@ use lptr::service_manager::files::UnitFile;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The folders of one case: the data directory, the config home, and
@@ -837,5 +838,76 @@ fn status_reads_the_version_from_the_unit_binary() {
     assert_eq!(output.status.code(), Some(0));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["binary"]["version_on_disk"], "9.9.9");
+    assert_eq!(json["service"]["version"], running);
+}
+
+/// A binary that does not answer `--version` does not hold `service
+/// status`. The call ends at its bound. The disk version reads as
+/// unknown in the text and as null in the JSON. A fake executable at the
+/// unit path sleeps for 30 seconds.
+///
+/// Falsification: run `--version` with no bound in `version_on_disk`.
+/// The status then waits 30 seconds, and the time assertion goes RED.
+#[test]
+fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let bin_dir = TempDir::new().unwrap();
+    let fake_bin = bin_dir.path().join("lptr");
+    fs::write(&fake_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    case.write_unit(&fake_bin);
+    let show = format!(
+        "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
+         MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
+         ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+        fake_bin.display(),
+        fake_bin.display()
+    );
+    let tools = FakeTools::builder().show(&show).write();
+    let running = env!("CARGO_PKG_VERSION");
+    let bound = lptr::service_manager::VERSION_PROBE_WAIT + Duration::from_secs(4);
+
+    let started = Instant::now();
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
+    assert!(
+        elapsed >= lptr::service_manager::VERSION_PROBE_WAIT && elapsed < bound,
+        "the status waits for the version bound and no longer: {elapsed:?}"
+    );
+    assert_eq!(
+        stdout.lines().nth(2),
+        Some(
+            format!(
+                "binary: {}, version on disk unknown, running {running}",
+                fake_bin.display()
+            )
+            .as_str()
+        ),
+        "the binary line: {stdout}"
+    );
+
+    let started = Instant::now();
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        elapsed < bound,
+        "the JSON status ends at the bound: {elapsed:?}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["binary"]["version_on_disk"], serde_json::Value::Null);
     assert_eq!(json["service"]["version"], running);
 }

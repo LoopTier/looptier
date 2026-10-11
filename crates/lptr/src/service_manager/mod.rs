@@ -34,6 +34,15 @@ pub const SESSION_COUNT_WAIT: Duration = Duration::from_secs(2);
 /// The pause between two probes of the start wait.
 const PROBE_PAUSE: Duration = Duration::from_millis(250);
 
+/// The bound for the `--version` call of the binary on disk.
+///
+/// A binary that does not answer within this bound reads as an unknown
+/// version. `service status` thus does not hang on it.
+pub const VERSION_PROBE_WAIT: Duration = Duration::from_secs(3);
+
+/// The pause between two checks of a bounded tool run.
+const TOOL_POLL_PAUSE: Duration = Duration::from_millis(10);
+
 /// A failure of the manager work.
 #[derive(Debug, Error)]
 pub enum ManagerError {
@@ -207,6 +216,67 @@ impl ToolRunner {
         }))
     }
 
+    /// Run `tool` with `args` as [`ToolRunner::run`] does, for `bound` at
+    /// most.
+    ///
+    /// `Ok(None)` means the tool is not on `PATH`, or it did not end
+    /// within the bound. A tool that runs past the bound is killed. The
+    /// call reads its output until the bound only. A child of the tool
+    /// that holds a stream open thus does not hold the call.
+    pub fn run_bounded(
+        &self,
+        tool: &str,
+        args: &[&str],
+        bound: Duration,
+    ) -> Result<Option<ToolOutput>, ManagerError> {
+        let deadline = std::time::Instant::now() + bound;
+        let io_error = |source| ManagerError::Io {
+            operation: IoOperation::RunTool(tool.to_string()),
+            source,
+        };
+        let mut child = match Command::new(tool)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        };
+        let stdout = child.stdout.take().map(read_in_background);
+        let stderr = child.stderr.take().map(read_in_background);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(TOOL_POLL_PAUSE);
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io_error(error));
+                }
+            }
+        };
+        let (Some(stdout), Some(stderr)) =
+            (read_until(stdout, deadline), read_until(stderr, deadline))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ToolOutput {
+            code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }))
+    }
+
     /// Run the manager tool `tool` and fail on an error exit.
     ///
     /// An error exit is `manager_failed` with the code and the last
@@ -222,6 +292,38 @@ impl ToolRunner {
             }),
             None => Err(ManagerError::NoUserManager(HostCondition::NoSystemctl)),
         }
+    }
+}
+
+/// Read `pipe` to its end on a thread of its own.
+///
+/// The receiver gets the bytes when the pipe closes.
+fn read_in_background(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        let _ = sender.send(bytes);
+    });
+    receiver
+}
+
+/// The bytes of a pipe that [`read_in_background`] reads, until
+/// `deadline` at most.
+///
+/// No stream reads as empty. `None` means the pipe stayed open past the
+/// deadline.
+fn read_until(
+    bytes: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    match bytes {
+        Some(bytes) => bytes
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .ok(),
+        None => Some(Vec::new()),
     }
 }
 
@@ -386,10 +488,15 @@ pub fn current_binary() -> Result<PathBuf, ManagerError> {
 }
 
 /// The version that `<binary> --version` prints, without the program
-/// name. `None` when the binary does not answer.
+/// name. `None` when the binary does not answer within
+/// [`VERSION_PROBE_WAIT`].
 pub fn version_on_disk(runner: &ToolRunner, binary: &Path) -> Option<String> {
     let output = runner
-        .run(&binary.to_string_lossy(), &["--version"])
+        .run_bounded(
+            &binary.to_string_lossy(),
+            &["--version"],
+            VERSION_PROBE_WAIT,
+        )
         .ok()
         .flatten()?;
     if !output.ok() {
