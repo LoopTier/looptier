@@ -2,26 +2,36 @@
 
 use lptr::i18n::Catalog;
 use lptr_ipc::{ServiceInfoResult, StatusResult};
+use std::fmt::Write;
 
 /// Print the full status overview to stdout.
 ///
 /// Every human-readable string goes through the catalog. The
 /// `--json` output (separate function) uses raw English keys by design.
 pub fn print_status(cat: &Catalog, result: &StatusResult) {
-    println!("{}:  {}", cat.label_point_id(), result.point.short_id);
-    println!("{}:  {}", cat.label_name(), result.point.name);
-    println!(
+    print!("{}", status_table(cat, result));
+}
+
+/// Build the lines of the status overview.
+pub fn status_table(cat: &Catalog, result: &StatusResult) -> String {
+    let mut buf = String::new();
+    let _ = writeln!(buf, "{}:  {}", cat.label_point_id(), result.point.short_id);
+    let _ = writeln!(buf, "{}:  {}", cat.label_name(), result.point.name);
+    let _ = writeln!(
+        buf,
         "{}:  {}",
         cat.label_can_control(),
         cat.format_bool(result.point.can_control)
     );
-    println!(
+    let _ = writeln!(
+        buf,
         "{}:  {}",
         cat.label_can_be_controlled(),
         cat.format_bool(result.point.can_be_controlled)
     );
-    println!();
-    println!(
+    let _ = writeln!(buf);
+    let _ = writeln!(
+        buf,
         "{}",
         cat.status_service_line(
             &result.service.state,
@@ -29,7 +39,8 @@ pub fn print_status(cat: &Catalog, result: &StatusResult) {
             result.service.uptime_seconds,
         )
     );
-    println!(
+    let _ = writeln!(
+        buf,
         "{}",
         cat.status_links_line(
             result.links.control,
@@ -37,16 +48,26 @@ pub fn print_status(cat: &Catalog, result: &StatusResult) {
             result.links.online
         )
     );
-    println!("{}", cat.status_requests_line(result.requests.pending));
-    println!("{}", cat.status_sessions_line(result.sessions));
-    println!("{}", cat.status_processes_line(result.processes));
+    let _ = writeln!(buf, "{}", cat.status_requests_line(result.requests.pending));
+    let _ = writeln!(buf, "{}", cat.status_sessions_line(result.sessions));
+    let _ = writeln!(buf, "{}", cat.status_processes_line(result.processes));
     let adv = cat.format_bool(result.discovery.advertising);
-    println!("{}", cat.status_discovery_line(&adv));
+    let _ = writeln!(buf, "{}", cat.status_discovery_line(&adv));
+    buf
 }
 
 /// Print the status as JSON.
 pub fn print_status_json(result: &StatusResult) {
-    let json = serde_json::json!({
+    let json = status_json(result);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the status, as `status --json` prints it.
+pub fn status_json(result: &StatusResult) -> serde_json::Value {
+    serde_json::json!({
         "point": {
             "id": result.point.id,
             "short_id": result.point.short_id,
@@ -72,11 +93,7 @@ pub fn print_status_json(result: &StatusResult) {
         "discovery": {
             "advertising": result.discovery.advertising,
         },
-    });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
+    })
 }
 
 /// Print the service info (for `lptr service status`).

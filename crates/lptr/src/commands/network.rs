@@ -30,15 +30,37 @@ pub fn print_network_list(cat: &Catalog, result: &NetworkListResult) {
 
 /// Print the `network local` output.
 pub fn print_network_local(cat: &Catalog, result: &NetworkLocalResult) {
-    println!("{}: {}", cat.get("label-state"), result.state);
+    print!("{}", network_local_table(cat, result));
+}
+
+/// Print the `network local` output as JSON.
+///
+/// The keys are the fields of the reply, as stable English words. A
+/// field that the Service does not send stays away.
+pub fn print_network_local_json(result: &NetworkLocalResult) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&network_local_json(result)).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the local status, as `network local --json` prints it.
+pub fn network_local_json(result: &NetworkLocalResult) -> serde_json::Value {
+    serde_json::to_value(result).unwrap_or_default()
+}
+
+/// Build the lines of the `network local` output.
+pub fn network_local_table(cat: &Catalog, result: &NetworkLocalResult) -> String {
+    let mut buf = String::new();
+    let _ = writeln!(buf, "{}: {}", cat.get("label-state"), result.state);
     if let Some(ref iface_type) = result.interface_type {
-        println!("{}: {}", cat.get("label-interface-type"), iface_type);
+        let _ = writeln!(buf, "{}: {}", cat.get("label-interface-type"), iface_type);
     }
     if let Some(ref iface_name) = result.interface_name {
-        println!("{}: {}", cat.get("label-interface-name"), iface_name);
+        let _ = writeln!(buf, "{}: {}", cat.get("label-interface-name"), iface_name);
     }
     if let Some(ref ip) = result.local_ip {
-        println!("{}: {}", cat.get("label-local-ip"), ip);
+        let _ = writeln!(buf, "{}: {}", cat.get("label-local-ip"), ip);
     }
     if let Some(count) = result.discovered_count {
         // The daemon sends the number. The client renders the line in
@@ -48,14 +70,15 @@ pub fn print_network_local(cat: &Catalog, result: &NetworkLocalResult) {
         } else {
             cat.getn1("msg-discovery-points-nearby", "count", count as i64)
         };
-        println!("{}: {text}", cat.get("label-discovery"));
+        let _ = writeln!(buf, "{}: {text}", cat.get("label-discovery"));
     }
     if let Some(ref perm) = result.permission_name {
-        println!("{}: {}", cat.get("label-permission"), perm);
+        let _ = writeln!(buf, "{}: {}", cat.get("label-permission"), perm);
     }
     if let Some(ref path) = result.settings_path {
-        println!("{}: {}", cat.get("label-settings-path"), path);
+        let _ = writeln!(buf, "{}: {}", cat.get("label-settings-path"), path);
     }
+    buf
 }
 
 /// Print the `network show` output.
@@ -101,6 +124,22 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
 /// away.
 pub fn print_network_peers(cat: &Catalog, result: &NetworkPeersResult) {
     print!("{}", format_network_peers(cat, result));
+}
+
+/// Print the `network peers` output as JSON.
+///
+/// The keys are the fields of the reply, as stable English words. The
+/// values stay raw, so a name keeps every byte that the node sent.
+pub fn print_network_peers_json(result: &NetworkPeersResult) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&network_peers_json(result)).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the peers, as `network peers --json` prints it.
+pub fn network_peers_json(result: &NetworkPeersResult) -> serde_json::Value {
+    serde_json::to_value(result).unwrap_or_default()
 }
 
 /// Format the `network peers` output as a displayable string.

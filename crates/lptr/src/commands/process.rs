@@ -35,7 +35,12 @@ type FixedCells = [String; FIXED_COLUMNS];
 /// The width of the output decides the cut of the command text. The
 /// table itself comes from [`process_table`].
 pub fn print_process_list(cat: &Catalog, result: &ProcessListResult) {
-    print!("{}", process_table(cat, result, output_width()));
+    print!("{}", process_list_table(cat, result));
+}
+
+/// Build the table of the processes with the width rule of the output.
+pub fn process_list_table(cat: &Catalog, result: &ProcessListResult) -> String {
+    process_table(cat, result, output_width())
 }
 
 /// Build the table of the processes of the Service.
@@ -123,12 +128,17 @@ fn row_line(cells: &FixedCells, widths: &[usize; FIXED_COLUMNS], command: &str) 
 /// command text keeps every byte of the Target, and the encoder
 /// escapes a line break inside it.
 pub fn print_process_list_json(result: &ProcessListResult) {
-    let processes: Vec<serde_json::Value> = result.processes.iter().map(process_json).collect();
-    let json = serde_json::json!({ "processes": processes });
+    let json = process_list_json(result);
     println!(
         "{}",
         serde_json::to_string_pretty(&json).unwrap_or_default()
     );
+}
+
+/// The JSON object of the list, as `process list --json` prints it.
+pub fn process_list_json(result: &ProcessListResult) -> serde_json::Value {
+    let processes: Vec<serde_json::Value> = result.processes.iter().map(process_json).collect();
+    serde_json::json!({ "processes": processes })
 }
 
 /// Print one process of the Service.

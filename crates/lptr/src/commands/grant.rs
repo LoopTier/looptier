@@ -9,7 +9,7 @@
 //! therefore holds the visible form of such a name. The `--json` form
 //! carries the exact name.
 
-use super::link_table::{LinkRow, print_link_table, status_word};
+use super::link_table::{LinkRow, format_link_table, status_word};
 use crate::commands::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
 use lptr::i18n::Catalog;
 use lptr_ipc::{
@@ -25,6 +25,11 @@ use lptr_ipc::{
 /// the command prints the catalog message. Every label comes from the
 /// message catalog.
 pub fn print_grant_list(cat: &Catalog, result: &GrantListResult) {
+    print!("{}", grant_list_table(cat, result));
+}
+
+/// Build the table of the Points that control this Point.
+pub fn grant_list_table(cat: &Catalog, result: &GrantListResult) -> String {
     let rows: Vec<LinkRow<'_>> = result
         .points
         .iter()
@@ -35,7 +40,7 @@ pub fn print_grant_list(cat: &Catalog, result: &GrantListResult) {
             online: p.online,
         })
         .collect();
-    print_link_table(cat, &cat.header_granted(), &cat.msg_no_grants(), &rows);
+    format_link_table(cat, &cat.header_granted(), &cat.msg_no_grants(), &rows)
 }
 
 /// Print the Points that control this Point as JSON.
@@ -43,6 +48,15 @@ pub fn print_grant_list(cat: &Catalog, result: &GrantListResult) {
 /// The keys are stable English words, and the values stay raw.
 /// `granted` holds the Unix time in seconds.
 pub fn print_grant_list_json(result: &GrantListResult) {
+    let json = grant_list_json(result);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the list, as `grant list --json` prints it.
+pub fn grant_list_json(result: &GrantListResult) -> serde_json::Value {
     let points: Vec<serde_json::Value> = result
         .points
         .iter()
@@ -55,11 +69,7 @@ pub fn print_grant_list_json(result: &GrantListResult) {
             })
         })
         .collect();
-    let json = serde_json::json!({ "points": points });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
+    serde_json::json!({ "points": points })
 }
 
 /// Print one Point that controls this Point.
@@ -171,6 +181,22 @@ pub fn print_grant_add(cat: &Catalog, result: &GrantAddResult) -> bool {
 /// from the message catalog.
 pub fn print_grant_requests(cat: &Catalog, list: &GrantRequestsList) {
     print!("{}", format_grant_requests(cat, list));
+}
+
+/// Print the inbound link requests as JSON.
+///
+/// The keys are the fields of the reply, as stable English words. The
+/// values stay raw. `remaining_secs` holds the seconds of the window.
+pub fn print_grant_requests_json(list: &GrantRequestsList) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&grant_requests_json(list)).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the requests, as `grant requests --json` prints it.
+pub fn grant_requests_json(list: &GrantRequestsList) -> serde_json::Value {
+    serde_json::to_value(list).unwrap_or_default()
 }
 
 /// Build the table of the inbound link requests.

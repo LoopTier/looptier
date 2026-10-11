@@ -92,7 +92,7 @@ pub fn print_session_list(cat: &Catalog, result: &TerminalListResult) {
 }
 
 /// Build the table of the terminal sessions.
-fn session_table(cat: &Catalog, result: &TerminalListResult) -> String {
+pub fn session_table(cat: &Catalog, result: &TerminalListResult) -> String {
     let mut table = String::new();
     if result.holder == "needs_restart" {
         table.push_str(&cat.get("msg-terminal-holder-needs-restart"));
@@ -157,9 +157,14 @@ fn session_table(cat: &Catalog, result: &TerminalListResult) -> String {
 ///
 /// The keys stay stable, and each text is the exact text of the Target.
 pub fn print_session_list_json(result: &TerminalListResult) {
-    let sessions: Vec<serde_json::Value> = result.sessions.iter().map(session_json).collect();
-    let json = serde_json::json!({ "holder": result.holder, "sessions": sessions });
+    let json = session_list_json(result);
     print_line(serde_json::to_string_pretty(&json).unwrap_or_default());
+}
+
+/// The JSON object of the list, as `terminal list --json` prints it.
+pub fn session_list_json(result: &TerminalListResult) -> serde_json::Value {
+    let sessions: Vec<serde_json::Value> = result.sessions.iter().map(session_json).collect();
+    serde_json::json!({ "holder": result.holder, "sessions": sessions })
 }
 
 /// The JSON value of one terminal session, with the keys of a list row.

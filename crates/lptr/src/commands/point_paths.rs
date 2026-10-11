@@ -20,6 +20,15 @@ pub fn print_paths(cat: &Catalog, result: &PathsResult) {
 /// The keys are stable English words, and the values stay raw. A path
 /// without a measured latency carries `null`.
 pub fn print_paths_json(result: &PathsResult) {
+    let json = paths_json(result);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the paths, as `point paths --json` prints it.
+pub fn paths_json(result: &PathsResult) -> serde_json::Value {
     let paths: Vec<serde_json::Value> = result
         .paths
         .iter()
@@ -34,11 +43,7 @@ pub fn print_paths_json(result: &PathsResult) {
             })
         })
         .collect();
-    let json = serde_json::json!({ "paths": paths });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
+    serde_json::json!({ "paths": paths })
 }
 
 /// Format the paths table as a displayable string.

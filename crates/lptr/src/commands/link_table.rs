@@ -32,21 +32,6 @@ pub fn status_word(cat: &Catalog, online: bool) -> String {
     }
 }
 
-/// Print the rows of one link direction as a table.
-///
-/// The table itself comes from [`format_link_table`].
-pub fn print_link_table(
-    cat: &Catalog,
-    time_header: &str,
-    empty_message: &str,
-    rows: &[LinkRow<'_>],
-) {
-    print!(
-        "{}",
-        format_link_table(cat, time_header, empty_message, rows)
-    );
-}
-
 /// Build the table of one link direction.
 ///
 /// The columns are POINT, NAME, the time column, and STATUS.

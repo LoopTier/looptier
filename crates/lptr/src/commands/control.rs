@@ -6,7 +6,7 @@
 //! therefore holds the visible form of such a name. The `--json` form
 //! carries the exact name.
 
-use super::link_table::{LinkRow, print_link_table};
+use super::link_table::{LinkRow, format_link_table};
 use crate::commands::text::visible_one_line;
 use lptr::i18n::Catalog;
 use lptr_ipc::{ControlListResult, ControlStatusInfo};
@@ -19,6 +19,11 @@ use lptr_ipc::{ControlListResult, ControlStatusInfo};
 /// the command prints the catalog message. Every label comes from the
 /// message catalog.
 pub fn print_control_list(cat: &Catalog, result: &ControlListResult) {
+    print!("{}", control_list_table(cat, result));
+}
+
+/// Build the table of the Points that this Point controls.
+pub fn control_list_table(cat: &Catalog, result: &ControlListResult) -> String {
     let rows: Vec<LinkRow<'_>> = result
         .points
         .iter()
@@ -29,7 +34,7 @@ pub fn print_control_list(cat: &Catalog, result: &ControlListResult) {
             online: p.online,
         })
         .collect();
-    print_link_table(cat, &cat.header_since(), &cat.msg_no_control_links(), &rows);
+    format_link_table(cat, &cat.header_since(), &cat.msg_no_control_links(), &rows)
 }
 
 /// Print the Points that this Point controls as JSON.
@@ -37,6 +42,15 @@ pub fn print_control_list(cat: &Catalog, result: &ControlListResult) {
 /// The keys are stable English words, and the values stay raw.
 /// `since` holds the Unix time in seconds.
 pub fn print_control_list_json(result: &ControlListResult) {
+    let json = control_list_json(result);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the list, as `control list --json` prints it.
+pub fn control_list_json(result: &ControlListResult) -> serde_json::Value {
     let points: Vec<serde_json::Value> = result
         .points
         .iter()
@@ -49,11 +63,7 @@ pub fn print_control_list_json(result: &ControlListResult) {
             })
         })
         .collect();
-    let json = serde_json::json!({ "points": points });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
+    serde_json::json!({ "points": points })
 }
 
 /// Print the status of a link request. The header label comes from
