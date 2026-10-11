@@ -1442,10 +1442,10 @@ async fn flow_end_names_the_way() {
             failures.push(format!("{way:?}: the result names {end:?}, not {wanted:?}"));
         }
         let role = match way.role() {
-            Role::Responder => "role=\"responder\"",
-            Role::Initiator => "role=\"initiator\"",
+            Role::Responder => "(role responder,",
+            Role::Initiator => "(role initiator,",
         };
-        let named = format!("end={expected} ");
+        let named = format!("end {expected})");
         let logged = lines_with(&lines, &["link flow ended", role, &named]);
         let all = lines_with(&lines, &["link flow ended"]);
         if logged.len() != 1 || all.len() != 1 {
@@ -1969,8 +1969,8 @@ async fn a_dropped_flow_writes_its_end_line() {
         let _ = script.await;
 
         let role_field = match role {
-            Role::Responder => "role=\"responder\"",
-            Role::Initiator => "role=\"initiator\"",
+            Role::Responder => "(role responder,",
+            Role::Initiator => "(role initiator,",
         };
         if ended {
             failures.push(format!("{role:?}: the flow ended before the drop"));
@@ -1978,7 +1978,7 @@ async fn a_dropped_flow_writes_its_end_line() {
         if held_id(&created).is_none() {
             failures.push(format!("{role:?}: the flow never created its request"));
         }
-        let named = lines_with(&lines, &["link flow ended", role_field, "end=failed "]);
+        let named = lines_with(&lines, &["link flow ended", role_field, "end failed)"]);
         let all = lines_with(&lines, &["link flow ended"]);
         if named.len() != 1 || all.len() != 1 {
             failures.push(format!(
@@ -2265,8 +2265,8 @@ async fn problems_with_pick(case: WithPick, lines: &Lines) -> Vec<String> {
         // An error result names its end in the log line alone.
         Ok(_) => {}
     }
-    let named = format!("end={expected} ");
-    let logged = lines_with(lines, &["link flow ended", "role=\"responder\"", &named]);
+    let named = format!("end {expected})");
+    let logged = lines_with(lines, &["link flow ended", "(role responder,", &named]);
     let all = lines_with(lines, &["link flow ended"]);
     if logged.len() != 1 || all.len() != 1 {
         problems.push(format!("one log line must name {expected}: {all:?}"));
@@ -2450,7 +2450,7 @@ async fn a_peer_expiry_with_the_pick_expires_the_dialer() {
     }
     let logged = lines_with(
         &lines,
-        &["link flow ended", "role=\"initiator\"", "end=expired "],
+        &["link flow ended", "(role initiator,", "end expired)"],
     );
     let all = lines_with(&lines, &["link flow ended"]);
     if logged.len() != 1 || all.len() != 1 {
@@ -2791,10 +2791,10 @@ async fn problems_at_write(case: AtWrite, lines: &Lines) -> Vec<String> {
     }
     let expected = case.expected();
     let role = match case.role() {
-        Role::Responder => "role=\"responder\"",
-        Role::Initiator => "role=\"initiator\"",
+        Role::Responder => "(role responder,",
+        Role::Initiator => "(role initiator,",
     };
-    let named = format!("end={expected} ");
+    let named = format!("end {expected})");
     let logged = lines_with(lines, &["link flow ended", role, &named]);
     let all = lines_with(lines, &["link flow ended"]);
     if logged.len() != 1 || all.len() != 1 {

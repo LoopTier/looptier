@@ -3078,7 +3078,7 @@ async fn a_closed_link_only_flow_writes_its_end_line() {
     let log = sink.text();
     let lines: Vec<&str> = log
         .lines()
-        .filter(|line| line.contains("link flow ended") && line.contains("role=\"responder\""))
+        .filter(|line| line.contains("link flow ended") && line.contains("(role responder,"))
         .collect();
     assert_eq!(
         lines.len(),
@@ -3086,7 +3086,7 @@ async fn a_closed_link_only_flow_writes_its_end_line() {
         "the closed flow must write one end line of the responder: {log}"
     );
     assert!(
-        lines[0].contains(&request_id) && lines[0].contains("end=failed"),
+        lines[0].contains(&request_id) && lines[0].contains("end failed)"),
         "the line must name the request and the failed end: {}",
         lines[0]
     );
