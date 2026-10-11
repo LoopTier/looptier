@@ -14,15 +14,22 @@
 //! profile state of the registry is then the source: every command that
 //! reads the host gives its reading to the registry.
 //!
+//! The kernel drops messages when the socket buffer is full, and it
+//! reports the loss (`ENOBUFS`). The follower then ends every open
+//! `network local` watch with the lag end, because no reading can stand
+//! in for the lost messages. Then it reads a fresh dump. A new watch
+//! starts from a fresh snapshot.
+//!
 //! A test replaces the reader of the host. The follower then takes its
 //! readings from the test instead of the kernel: each reading stands for
-//! one kernel message.
+//! one kernel message. A test can also report a lost message.
 //!
 //! The follower runs while a watch holds it. The last holder that goes
 //! away ends it.
 
 use super::local_status::LocalProbe;
 use crate::Daemon;
+use crate::watch::Change;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -35,8 +42,8 @@ pub type ProbeFn = Arc<dyn Fn() -> LocalProbe + Send + Sync>;
 pub struct LocalWatch {
     /// The task that waits for the events, or `None` without a source.
     task: Option<tokio::task::JoinHandle<()>>,
-    /// The sender of the test readings, when a test reads the host.
-    injected: Option<UnboundedSender<LocalProbe>>,
+    /// The sender of the test events, when a test reads the host.
+    injected: Option<UnboundedSender<Injected>>,
     /// The last reading that the follower derived, or `None` without a
     /// source.
     reading: Arc<Mutex<Option<LocalProbe>>>,
@@ -61,8 +68,16 @@ enum Source {
     /// The kernel messages and the model that they change.
     #[cfg(target_os = "linux")]
     Kernel(kernel::Events, kernel::Model),
-    /// The readings of a test, one per stand-in message.
-    Injected(UnboundedReceiver<LocalProbe>),
+    /// The events of a test, one per stand-in message.
+    Injected(UnboundedReceiver<Injected>),
+}
+
+/// One stand-in kernel event of a test.
+enum Injected {
+    /// The host state after one kernel message.
+    Reading(LocalProbe),
+    /// The kernel lost messages.
+    Lost,
 }
 
 impl LocalWatch {
@@ -129,7 +144,17 @@ impl LocalWatch {
     pub fn inject(&self, reading: LocalProbe) -> bool {
         self.injected
             .as_ref()
-            .is_some_and(|sender| sender.send(reading).is_ok())
+            .is_some_and(|sender| sender.send(Injected::Reading(reading)).is_ok())
+    }
+
+    /// Handle one lost-message report of a test.
+    ///
+    /// The follower acts as at a full kernel socket buffer. The answer is
+    /// false when the follower takes no test event.
+    pub fn inject_lost(&self) -> bool {
+        self.injected
+            .as_ref()
+            .is_some_and(|sender| sender.send(Injected::Lost).is_ok())
     }
 }
 
@@ -188,20 +213,25 @@ async fn open_kernel(_reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source
 
 /// Give each reading of the source to the registry, in order.
 ///
-/// A failed kernel source ends the task. The task logs the failure once.
+/// A lost message ends every open `network local` watch. The follower
+/// then reads the host again and publishes that reading. The gate stays
+/// held from the end of the watches through that publish. A new snapshot
+/// thus shows the fresh reading. A failed kernel source ends the
+/// task. The task logs the failure once.
 async fn follow(daemon: Weak<Daemon>, mut source: Source, reading: Arc<Mutex<Option<LocalProbe>>>) {
     loop {
-        let readings = match &mut source {
+        let (readings, lost) = match &mut source {
             #[cfg(target_os = "linux")]
             Source::Kernel(events, model) => match events.next(model).await {
-                Ok(readings) => readings,
+                Ok(batch) => (batch.readings, batch.lost),
                 Err(error) => {
                     tracing::warn!(%error, "the kernel interface events stopped");
                     return;
                 }
             },
             Source::Injected(receiver) => match receiver.recv().await {
-                Some(reading) => vec![reading],
+                Some(Injected::Reading(reading)) => (vec![reading], false),
+                Some(Injected::Lost) => (Vec::new(), true),
                 None => return,
             },
         };
@@ -213,6 +243,37 @@ async fn follow(daemon: Weak<Daemon>, mut source: Source, reading: Arc<Mutex<Opt
         let _gate = daemon.local_gate().lock().await;
         for next in readings {
             publish(&daemon, &reading, next);
+        }
+        if !lost {
+            continue;
+        }
+        daemon.changes().publish(Change::LocalLagged);
+        match read_again(&daemon, &mut source).await {
+            Ok(fresh) => publish(&daemon, &reading, fresh),
+            Err(error) => {
+                tracing::warn!(%error, "no fresh reading after lost kernel messages");
+                return;
+            }
+        }
+    }
+}
+
+/// Read the host again after lost messages.
+///
+/// The kernel source drops the messages that wait and takes a new dump.
+/// A test source reads the test reader of the host.
+async fn read_again(daemon: &Daemon, source: &mut Source) -> std::io::Result<LocalProbe> {
+    match source {
+        #[cfg(target_os = "linux")]
+        Source::Kernel(events, model) => {
+            events.reload(model).await?;
+            Ok(model.reading())
+        }
+        Source::Injected(_) => {
+            let probe = daemon.local_probe();
+            tokio::task::spawn_blocking(move || probe())
+                .await
+                .map_err(std::io::Error::other)
         }
     }
 }
@@ -661,6 +722,17 @@ mod kernel {
     /// The netlink socket of the interface reports.
     pub(super) struct Events(AsyncFd<Socket>);
 
+    /// The result of one wait for kernel messages.
+    #[derive(Debug, Default)]
+    pub(super) struct Batch {
+        /// One reading after each message that changed the reading, in
+        /// the order of the messages.
+        pub(super) readings: Vec<LocalProbe>,
+        /// The kernel lost messages after these readings. The caller
+        /// ends the watches and calls [`Events::reload`].
+        pub(super) lost: bool,
+    }
+
     impl Events {
         /// Open the socket and join the report groups.
         pub(super) fn open() -> std::io::Result<Self> {
@@ -697,39 +769,55 @@ mod kernel {
         ///
         /// The answer holds one reading after each message that changed
         /// the reading, in the order of the messages. A full socket
-        /// buffer lost messages: the call then takes a new dump and
-        /// gives the reading of that dump.
-        pub(super) async fn next(&mut self, model: &mut Model) -> std::io::Result<Vec<LocalProbe>> {
+        /// buffer lost messages: the answer then ends at the loss and
+        /// marks it. No dump stands in for the lost messages.
+        pub(super) async fn next(&mut self, model: &mut Model) -> std::io::Result<Batch> {
             let mut buffer = Vec::with_capacity(DATAGRAM_BYTES);
             loop {
                 let mut guard = self.0.readable().await?;
-                let mut readings = Vec::new();
+                let mut batch = Batch::default();
                 loop {
                     buffer.clear();
                     match guard.get_inner().recv(&mut buffer, 0) {
-                        Ok(_) => readings.extend(model.apply_datagram(&buffer)),
+                        Ok(_) => batch.readings.extend(model.apply_datagram(&buffer)),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             guard.clear_ready();
                             break;
                         }
                         Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                            let wireless = model.wireless;
-                            let before = model.reading();
-                            *model = tokio::task::spawn_blocking(move || dump(wireless))
-                                .await
-                                .map_err(std::io::Error::other)??;
-                            let after = model.reading();
-                            if after != before {
-                                readings.push(after);
-                            }
+                            batch.lost = true;
+                            return Ok(batch);
                         }
                         Err(error) => return Err(error),
                     }
                 }
-                if !readings.is_empty() {
-                    return Ok(readings);
+                if !batch.readings.is_empty() {
+                    return Ok(batch);
                 }
             }
+        }
+
+        /// Drop the messages that wait and read a new dump into the model.
+        ///
+        /// The messages that wait came before the dump, so the dump holds
+        /// their changes. A message after the dump still reaches the
+        /// model.
+        pub(super) async fn reload(&mut self, model: &mut Model) -> std::io::Result<()> {
+            let mut buffer = Vec::with_capacity(DATAGRAM_BYTES);
+            loop {
+                buffer.clear();
+                match self.0.get_ref().recv(&mut buffer, 0) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let wireless = model.wireless;
+            *model = tokio::task::spawn_blocking(move || dump(wireless))
+                .await
+                .map_err(std::io::Error::other)??;
+            Ok(())
         }
     }
 

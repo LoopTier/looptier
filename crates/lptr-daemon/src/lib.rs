@@ -2586,6 +2586,22 @@ impl Daemon {
         running.is_some_and(|running| running.inject(reading))
     }
 
+    /// Report lost host interface messages to the running follower. Test
+    /// use only.
+    ///
+    /// The follower acts as at a full kernel socket buffer. It ends every
+    /// open `network local` watch and reads the host again. The answer is
+    /// whether a follower runs and takes the report.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn lose_local_interface_messages(&self) -> bool {
+        let running = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        running.is_some_and(|running| running.inject_lost())
+    }
+
     /// The peers and the state that each overlay node reported last.
     pub(crate) fn overlay_peers(&self) -> &Arc<Mutex<HashMap<String, watch::PeerSet>>> {
         &self.overlay_peers

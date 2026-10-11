@@ -181,6 +181,10 @@ pub enum Change {
     },
     /// The network registry took a new reading of the host interfaces.
     LocalInterface(LocalProbe),
+    /// The follower of the host interfaces lost kernel messages. Every
+    /// `network local` watch then ends with the lag end, because it
+    /// cannot show each change.
+    LocalLagged,
     /// The route hints of one Point after a write, in the order of the
     /// hint store.
     Hints {
@@ -214,7 +218,9 @@ impl Change {
             Change::MirrorAdded(_) | Change::MirrorRemoved(_) | Change::MirrorReplaced(_) => {
                 Source::Mirror
             }
-            Change::ProfileState { .. } | Change::LocalInterface(_) => Source::Network,
+            Change::ProfileState { .. } | Change::LocalInterface(_) | Change::LocalLagged => {
+                Source::Network
+            }
             Change::Hints { .. } => Source::Hints,
             Change::OverlayPeers { .. } => Source::Peers,
         }
@@ -942,6 +948,7 @@ impl StatusSets {
             // The overview counts no network state and no route hint.
             Change::ProfileState { .. }
             | Change::LocalInterface(_)
+            | Change::LocalLagged
             | Change::Hints { .. }
             | Change::OverlayPeers { .. } => {}
         }
@@ -1625,6 +1632,10 @@ impl WatchView for NetworkLocalView {
     fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
         match change {
             Change::LocalInterface(probe) => self.probe = Some(probe.clone()),
+            // The follower lost kernel messages. A dump cannot stand in
+            // for them, so the watch ends. A new watch starts from a
+            // fresh snapshot.
+            Change::LocalLagged => return Err(lagged()),
             Change::PointSeen(point) => {
                 self.discovered.insert(point.device_id.clone());
             }
@@ -1893,10 +1904,7 @@ async fn serve_view(
     gone.abort();
     match end? {
         End::ClientGone | End::Closed => Ok(()),
-        End::Lagged => {
-            let reply = ServerMsg::err(IpcError::simple(ERR_WATCH_LAGGED, KEY_WATCH_LAGGED));
-            write_msg(writer, &reply).await
-        }
+        End::Lagged => write_msg(writer, &lagged()).await,
         End::Ended(reply) => write_msg(writer, &reply).await,
     }
 }
@@ -1950,6 +1958,11 @@ fn update(body: &WatchUpdate) -> Result<ServerMsg, CodecError> {
     Ok(ServerMsg::Update {
         body: encode_body(body)?,
     })
+}
+
+/// The lag final of a watch: the watch cannot show every change.
+fn lagged() -> ServerMsg {
+    ServerMsg::err(IpcError::simple(ERR_WATCH_LAGGED, KEY_WATCH_LAGGED))
 }
 
 /// The error of a request with bad parameters.
@@ -3250,6 +3263,100 @@ mod tests {
             !daemon.nudge_local_interfaces(reading(4)),
             "the follower ends with its last holder"
         );
+    }
+
+    /// Lost kernel messages end every open `network local` watch. The
+    /// follower publishes the lag change, then reads the host again and
+    /// publishes that reading. The view of a watch ends with the lag
+    /// final at the lag change.
+    ///
+    /// Falsification: drop the publish of `Change::LocalLagged` in
+    /// `local_watch::follow`. The first event is then the fresh reading,
+    /// and the case goes RED.
+    #[tokio::test]
+    async fn lost_interface_messages_end_the_local_watches() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let reading = |last: u8| LocalProbe {
+            primary_ip: Some(format!("192.0.2.{last}")),
+            interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
+        };
+        daemon.set_local_probe(Arc::new(move || {
+            // The first read is the start reading. Each later read
+            // finds the host on a new address.
+            let count = counted.fetch_add(1, Ordering::SeqCst);
+            reading(u8::try_from(count + 1).unwrap_or(u8::MAX))
+        }));
+        let mut subscription = daemon.changes().subscribe(&[Source::Network]);
+        let follower = {
+            let _gate = daemon.local_gate().lock().await;
+            daemon.follow_local_interfaces().await
+        };
+        assert_eq!(follower.reading(), Some(reading(1)), "the start reading");
+        assert!(
+            daemon.nudge_local_interfaces(reading(7)),
+            "the follower runs"
+        );
+        assert!(
+            daemon.lose_local_interface_messages(),
+            "the follower takes the loss"
+        );
+        let mut changes = Vec::new();
+        for _ in 0..3 {
+            changes.push(next_of(&mut subscription).await.expect("an event").change);
+        }
+        let probes: Vec<Option<&LocalProbe>> = changes
+            .iter()
+            .map(|change| match change {
+                Change::LocalInterface(probe) => Some(probe),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            probes,
+            [Some(&reading(7)), None, Some(&reading(2))],
+            "the reading before the loss, the lag change, then the fresh reading: {changes:?}"
+        );
+        assert!(
+            matches!(changes[1], Change::LocalLagged),
+            "the loss publishes the lag change: {changes:?}"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "one fresh read after the loss"
+        );
+        assert_eq!(
+            follower.reading(),
+            Some(reading(2)),
+            "a one-shot read gets the fresh reading"
+        );
+
+        let mut view = NetworkLocalView::default();
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        view.snapshot(&daemon, &mut marks)
+            .await
+            .expect("the snapshot of the view");
+        let end = view
+            .apply(&Change::LocalLagged)
+            .expect_err("the lag change ends the watch");
+        let ServerMsg::Final {
+            ok: false,
+            error: Some(error),
+            ..
+        } = end
+        else {
+            panic!("an error final: {end:?}");
+        };
+        assert_eq!(
+            (error.code.as_str(), error.key.as_str()),
+            (ERR_WATCH_LAGGED, KEY_WATCH_LAGGED),
+            "the lag final"
+        );
+        drop(view);
+        drop(follower);
     }
 
     /// A route record publishes the hints of its Point after the save.
