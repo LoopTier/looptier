@@ -260,7 +260,9 @@ async fn connect(data_dir: &Path) -> Result<UnixStream, ClientError> {
 /// (`EAGAIN`) and every other connect error give [`ClientError::Busy`].
 /// The caller thus never reads a busy service as a stopped one. The
 /// command prints the message of the catalog, not the text of the
-/// operating system. A `debug` line keeps that text.
+/// operating system. A `debug` line keeps that text
+/// ([`lptr_log::catalog::CLIENT_CONNECT_FAILED`]). A client process
+/// installs no log sink, so that line reaches no output.
 fn connect_outcome<T>(
     outcome: Result<std::io::Result<T>, tokio::time::error::Elapsed>,
 ) -> Result<T, ClientError> {
