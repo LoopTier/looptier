@@ -14,7 +14,7 @@ pub mod catalog;
 pub mod level;
 pub mod prefix;
 
-pub use catalog::{Line, RelPath, ShortId};
+pub use catalog::{Line, RelPath, RelText, ShortId};
 pub use level::{
     ConfigLevel, LevelSelection, LevelSource, LevelWarning, LogLevel, UnknownLevel,
     read_config_level, select,

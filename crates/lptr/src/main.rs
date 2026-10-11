@@ -2544,9 +2544,11 @@ fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 /// each line carries the `<N>` priority prefix. The level comes from
 /// `RUST_LOG`, then `log_level`, then the `log_level` key of
 /// `service.toml`, then `info`.
+///
+/// An error after the install goes through the sink as one `error`
+/// line ([`log_service_error`]). The command then returns
+/// [`CliError::Reported`], so `main` prints no second line.
 fn cmd_service_run(data_dir: &Path, log_level: Option<LogLevel>) -> Result<(), CliError> {
-    use lptr_daemon::ipc_server;
-
     let config_level = lptr_log::read_config_level(data_dir);
     let env_filter = std::env::var(lptr_log::level::ENV_FILTER_VARIABLE).ok();
     let selection = lptr_log::select(env_filter.as_deref(), log_level, &config_level);
@@ -2571,6 +2573,33 @@ fn cmd_service_run(data_dir: &Path, log_level: Option<LogLevel>) -> Result<(), C
         source = selection.source,
         journal = installed.journal
     );
+
+    run_service(data_dir).map_err(|error| log_service_error(data_dir, &error))
+}
+
+/// Write the error of a Service run as a line of the sink.
+///
+/// The `error` line renders the error with the English catalog and
+/// names each path relative to the data directory. A `debug` line holds
+/// the full text. The answer is [`CliError::Reported`].
+fn log_service_error(data_dir: &Path, error: &CliError) -> CliError {
+    let cat = Catalog::english();
+    let detail = match error {
+        CliError::Daemon(error) => cat.render_daemon_error(error),
+        CliError::Client(error) => cat.render_client_error(error),
+        CliError::Reported => return CliError::Reported,
+    };
+    emit!(
+        log_lines::SERVICE_STOPPED,
+        error = lptr_log::RelText::new(data_dir, &detail)
+    );
+    emit!(log_lines::SERVICE_STOPPED_DETAIL, detail = detail);
+    CliError::Reported
+}
+
+/// The body of `service run` after the install of the log sink.
+fn run_service(data_dir: &Path) -> Result<(), CliError> {
+    use lptr_daemon::ipc_server;
 
     ipc_server::ensure_dir_permissions(data_dir).map_err(CliError::Daemon)?;
 

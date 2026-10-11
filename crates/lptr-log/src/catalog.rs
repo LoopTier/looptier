@@ -116,6 +116,70 @@ impl fmt::Display for RelPath {
     }
 }
 
+/// A text with each path under the data directory written relative to it.
+///
+/// The text of an error can carry an absolute path. Each copy of the data
+/// directory drops with its slash: `<data-dir>/lptr.sock` reads
+/// `lptr.sock`, and the data directory alone reads `.`. A path under the
+/// home that stays reads `~/...`. A line at `info` or above thus shows
+/// no folder above the data directory and no home path. The full text
+/// belongs in a `debug` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelText(String);
+
+impl RelText {
+    /// The text of `text` with the paths under `base` relative to it.
+    pub fn new(base: &Path, text: impl fmt::Display) -> Self {
+        let text = replace_folder(&text.to_string(), base, "", ".");
+        match std::env::var_os("HOME") {
+            Some(home) => Self(replace_folder(&text, Path::new(&home), "~/", "~")),
+            None => Self(text),
+        }
+    }
+}
+
+impl fmt::Display for RelText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Replace each copy of `folder` in `text`.
+///
+/// A path under the folder keeps its rest after `under`. The folder
+/// alone becomes `alone`. A copy inside a longer path, or a copy that a
+/// longer folder name continues, stays as it is. A folder of one
+/// character or none changes nothing.
+fn replace_folder(text: &str, folder: &Path, under: &str, alone: &str) -> String {
+    let folder = folder.to_string_lossy();
+    let folder = folder.trim_end_matches('/');
+    if folder.len() < 2 {
+        return text.to_string();
+    }
+    let is_path_char = |c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(folder) {
+        let before = rest[..at].chars().last().or_else(|| out.chars().last());
+        let after = &rest[at + folder.len()..];
+        let next = after.chars().next();
+        if before.is_some_and(is_path_char) || next.is_some_and(|c| c != '/' && is_path_char(c)) {
+            out.push_str(&rest[..at + folder.len()]);
+        } else if next == Some('/') {
+            out.push_str(&rest[..at]);
+            out.push_str(under);
+            rest = &after[1..];
+            continue;
+        } else {
+            out.push_str(&rest[..at]);
+            out.push_str(alone);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 // -- The lines of `service run` and the log sink --
 
 /// The Service started and holds the lock. The short ID names the Point.
@@ -124,6 +188,17 @@ pub const SERVICE_STARTED: Line = Line::new(Level::INFO, "service started: {shor
 pub const SERVICE_DISPLAY_NAME: Line = Line::new(Level::DEBUG, "display name: {name}");
 /// The Service listens on the Local port.
 pub const SERVICE_READY: Line = Line::new(Level::INFO, "service ready: {short_id} port {port}");
+/// The Service stopped on an error after the sink started. The error
+/// names each path relative to the data directory.
+pub const SERVICE_STOPPED: Line = Line::new(Level::ERROR, "service stopped: {error}");
+/// The full text of the error of [`SERVICE_STOPPED`], with its paths.
+pub const SERVICE_STOPPED_DETAIL: Line =
+    Line::new(Level::DEBUG, "service stopped, full error: {detail}");
+/// The English message catalog of the Service did not load.
+pub const CATALOG_LOAD_FAILED: Line = Line::new(
+    Level::WARN,
+    "the English message catalog did not load: {error}",
+);
 /// The sink is installed: the level, its source, and the journal check.
 pub const LOG_SINK_INSTALLED: Line = Line::new(
     Level::TRACE,
@@ -403,6 +478,9 @@ pub const LINES: &[&Line] = &[
     &SERVICE_STARTED,
     &SERVICE_DISPLAY_NAME,
     &SERVICE_READY,
+    &SERVICE_STOPPED,
+    &SERVICE_STOPPED_DETAIL,
+    &CATALOG_LOAD_FAILED,
     &LOG_SINK_INSTALLED,
     &LOG_LEVEL_UNKNOWN,
     &LOG_CONFIG_UNREADABLE,
@@ -578,6 +656,42 @@ mod tests {
         let outside = Path::new("/home/someone/Documents/notes.txt");
         assert_eq!(RelPath::new(base, outside).to_string(), "notes.txt");
         assert_eq!(RelPath::file_name(Path::new("/")).to_string(), "");
+    }
+
+    /// A relative text drops the data directory from each path under it,
+    /// writes the folder alone as `.`, and keeps a longer folder name.
+    ///
+    /// Falsification: let `replace_folder` return the text unchanged. The
+    /// first assertion goes RED.
+    #[test]
+    fn rel_text_hides_the_folder_above_the_data_dir() {
+        let base = Path::new("/srv/someone/.local/share/looptier");
+        let text = "bind IPC socket /srv/someone/.local/share/looptier/lptr.sock: too long";
+        assert_eq!(
+            RelText::new(base, text).to_string(),
+            "bind IPC socket lptr.sock: too long"
+        );
+        assert_eq!(
+            RelText::new(
+                base,
+                "create data directory /srv/someone/.local/share/looptier: denied"
+            )
+            .to_string(),
+            "create data directory .: denied"
+        );
+        let longer =
+            "open /srv/someone/.local/share/looptier2/x and /x/srv/someone/.local/share/looptier/y";
+        assert_eq!(RelText::new(base, longer).to_string(), longer);
+        assert_eq!(
+            replace_folder(
+                "read /home/kim/notes: denied",
+                Path::new("/home/kim"),
+                "~/",
+                "~"
+            ),
+            "read ~/notes: denied"
+        );
+        assert_eq!(replace_folder("a / b", Path::new("/"), "", "."), "a / b");
     }
 
     /// The emit macro renders the line at the level of the catalog.

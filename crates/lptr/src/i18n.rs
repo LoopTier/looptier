@@ -61,11 +61,14 @@ impl Catalog {
 
     /// Load the catalog with English only (for tests and the service
     /// stderr path).
+    ///
+    /// The Service is the one production caller. A load failure is
+    /// therefore a `warn` line of the log sink, not a print.
     pub fn english() -> Self {
         let loader = Self::create_loader();
-        loader
-            .load_languages(&Localizations, &[en_langid()])
-            .unwrap_or_else(|e| eprintln!("warning: load en: {e}"));
+        if let Err(error) = loader.load_languages(&Localizations, &[en_langid()]) {
+            lptr_log::emit!(lptr_log::catalog::CATALOG_LOAD_FAILED, error = error);
+        }
         Self { loader }
     }
 

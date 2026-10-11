@@ -151,6 +151,143 @@ fn every_line_is_a_tracing_line_on_stderr() {
     );
 }
 
+/// The result of one `service run` that fails at its start.
+#[cfg(target_os = "linux")]
+struct FailedRun {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<String>,
+}
+
+/// Run `service run` on `data_dir` under a German locale. Stderr is a
+/// pipe that `JOURNAL_STREAM` names, as under the user manager. The
+/// run must end within 20 s.
+#[cfg(target_os = "linux")]
+fn run_failing_service(data_dir: &Path) -> FailedRun {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Stdio;
+
+    let (mut reader, writer) = std::io::pipe().expect("a pipe for stderr");
+    let metadata = std::fs::File::from(writer.as_fd().try_clone_to_owned().unwrap())
+        .metadata()
+        .unwrap();
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command
+        .env("LPTR_DATA_DIR", data_dir)
+        .env("LC_ALL", "de_DE.UTF-8")
+        .env("LANG", "de_DE.UTF-8")
+        .env_remove("RUST_LOG")
+        .env(
+            "JOURNAL_STREAM",
+            format!("{}:{}", metadata.dev(), metadata.ino()),
+        )
+        .args(["service", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(writer);
+    let mut child = command.spawn().expect("the second run starts");
+    drop(command);
+    let mut stdout = child.stdout.take().unwrap();
+    let readers = std::thread::spawn(move || {
+        let mut err = String::new();
+        let mut out = Vec::new();
+        let _ = reader.read_to_string(&mut err);
+        let _ = stdout.read_to_end(&mut out);
+        (out, err)
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the failing run must end within 20 s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let (stdout, stderr) = readers.join().unwrap();
+    FailedRun {
+        code: status.code(),
+        stdout,
+        stderr: lines(stderr.as_bytes()),
+    }
+}
+
+/// A start failure after the sink starts is one English `error` line of
+/// the sink, and no other text. Under the journal stream it carries the
+/// prefix `<3>`.
+///
+/// 1. A second `service run` on a data folder that a running Service
+///    holds. The lock is held, so the run stops before its start line.
+/// 2. A run on a data folder whose socket path is too long. The run
+///    stops after its start line. The error line names the socket
+///    relative to the data folder.
+///
+/// Falsification: let `cmd_service_run` return the error of
+/// `run_service` as it is. `main` then prints the German line without
+/// a prefix, and the assertion on the one line goes RED.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_failure_is_one_english_error_line_of_the_sink() {
+    let tmp = TempDir::new().unwrap();
+    let mut first = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let second = run_failing_service(tmp.path());
+    first.stop_and_collect();
+    assert_eq!(
+        second.code,
+        Some(1),
+        "the second run exits 1: {:?}",
+        second.stderr
+    );
+    assert!(second.stdout.is_empty(), "stdout carries nothing");
+    assert_eq!(second.stderr.len(), 1, "one line: {:?}", second.stderr);
+    let line = &second.stderr[0];
+    assert!(line.starts_with("<3>"), "error is priority 3: {line}");
+    assert!(starts_with_time(&line[3..]), "a sink line: {line}");
+    assert!(
+        line.ends_with(
+            " ERROR service stopped: another service instance is running in this data directory"
+        ),
+        "the English error line: {line}"
+    );
+
+    // A socket path above the limit of the system fails the bind.
+    let long = TempDir::new().unwrap();
+    let data_dir = long.path().join("d".repeat(110));
+    let run = run_failing_service(&data_dir);
+    assert_eq!(run.code, Some(1), "the run exits 1: {:?}", run.stderr);
+    assert!(run.stdout.is_empty(), "stdout carries nothing");
+    let errors: Vec<&String> = run
+        .stderr
+        .iter()
+        .filter(|line| line.starts_with("<3>"))
+        .collect();
+    assert_eq!(errors.len(), 1, "one error line: {:?}", run.stderr);
+    assert!(
+        errors[0].contains(" ERROR service stopped: bind IPC socket lptr.sock: "),
+        "the socket relative to the data folder: {}",
+        errors[0]
+    );
+    let folder = data_dir.to_string_lossy();
+    for line in &run.stderr {
+        assert!(
+            line.starts_with('<') && starts_with_time(&line[3..]),
+            "every line is a sink line: {line}"
+        );
+        assert!(
+            !line.contains(folder.as_ref()),
+            "no absolute data folder: {line}"
+        );
+        assert!(!line.contains("Fehler"), "no German text: {line}");
+    }
+}
+
 /// A start with blocked discovery retries in the background, and each
 /// retry line is a `debug` line. The Service stays up.
 #[test]
