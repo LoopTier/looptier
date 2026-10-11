@@ -850,9 +850,9 @@ fn status_reads_the_version_from_the_unit_binary() {
 ///
 /// Falsification: run `--version` with no bound in `version_on_disk`.
 /// The status then waits 30 seconds, and the time assertion goes RED.
-/// Remove the kill and the reap at the bound in `run_bounded`. The probe
-/// then stays alive, and the process assertion goes RED. Remove the reap
-/// only. The direct call then leaves a zombie, and the same assertion
+/// Send no kill at the bound in `run_bounded`. The reap then waits for
+/// the probe, and the same assertion goes RED. Skip the reap after the
+/// kill. The direct call then leaves a zombie, and the process assertion
 /// goes RED.
 #[test]
 fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
@@ -939,19 +939,17 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
 }
 
 /// A child of the version probe that holds both output streams does not
-/// outlive `service status`. Each fake binary at the unit path starts a
+/// hold `service status`. Each fake binary at the unit path starts a
 /// `sleep 30` that keeps the streams, and records both pids. One fake
 /// waits for the sleep. The other prints a version and exits at once.
-/// After each status, the disk version reads as unknown. The fake is
-/// gone and reaped, and its sleep is no longer alive.
+/// Each status ends at the version bound, and the disk version reads as
+/// unknown. The fake is gone and reaped. The sleep is out of scope of the
+/// probe, so the test ends it.
 ///
-/// Falsification: kill only the direct child at the bound in
-/// `run_bounded`, with no group kill. The sleep of the waiting fake then
-/// stays alive, and the child assertion goes RED. Remove the group kill
-/// where the tool ended but a stream stays open. The sleep of the
-/// exiting fake then stays alive, and the same assertion goes RED.
+/// Falsification: read the streams with no bound in `run_bounded`. The
+/// status then waits for the sleep, and the time assertion goes RED.
 #[test]
-fn status_stops_the_children_of_a_hung_version_probe() {
+fn status_ends_at_the_bound_when_a_version_probe_child_holds_the_streams() {
     let case = Case::new();
     let _svc = ServiceProcess::builder(case.data_dir())
         .without_local_discovery()
@@ -985,23 +983,15 @@ fn status_stops_the_children_of_a_hung_version_probe() {
             .unwrap();
         let elapsed = started.elapsed();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let child_file = PathBuf::from(format!("{}.child", fake_bin.display()));
-        let child_pid = take_pid(&child_file);
-        let child_alive = wait_until_not_alive(child_pid, Duration::from_secs(1));
-        if child_alive {
-            // SAFETY: the pid is the sleep of this fake; SIGKILL ends a
-            // child that the code under test left alive.
-            unsafe {
-                libc::kill(child_pid, libc::SIGKILL);
-            }
+        let child_pid = take_pid(&PathBuf::from(format!("{}.child", fake_bin.display())));
+        // SAFETY: the pid is the sleep of this fake. A child of the probe
+        // is out of scope of the status, so the test ends it.
+        unsafe {
+            libc::kill(child_pid, libc::SIGKILL);
         }
         assert_probe_gone(
             &PathBuf::from(format!("{}.pid", fake_bin.display())),
             &format!("{name}: the status"),
-        );
-        assert!(
-            !child_alive,
-            "{name}: the sleep {child_pid} of the probe is not alive after the status"
         );
         assert_eq!(output.status.code(), Some(0), "{name}: stdout: {stdout}");
         assert!(
@@ -1019,112 +1009,6 @@ fn status_stops_the_children_of_a_hung_version_probe() {
             ),
             "{name}: the binary line: {stdout}"
         );
-    }
-}
-
-/// A child of the version probe that leaves both output streams does not
-/// outlive `service status`. The fake binary at the unit path starts a
-/// `sleep 30` with both streams sent to `/dev/null`, and records both
-/// pids. The fake then prints a version and exits. The status reads that
-/// version before the bound. After the status, the fake is gone and
-/// reaped, and its sleep is no longer alive. A direct call of
-/// `version_on_disk` from the test process gives the same result.
-///
-/// Falsification: skip the group kill when the tool exits with both
-/// streams read in `run_bounded`. The sleep then stays alive, and the
-/// child assertion goes RED.
-#[test]
-fn status_stops_a_version_probe_child_that_left_the_streams() {
-    let case = Case::new();
-    let _svc = ServiceProcess::builder(case.data_dir())
-        .without_local_discovery()
-        .start();
-    let bin_dir = TempDir::new().unwrap();
-    let fake_bin = bin_dir.path().join("lptr");
-    fs::write(
-        &fake_bin,
-        "#!/bin/sh\necho $$ > \"$0.pid\"\nsleep 30 > /dev/null 2>&1 &\n\
-         echo $! > \"$0.child\"\necho 'lptr 9.9.9'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
-    case.write_unit(&fake_bin);
-    let pid_file = PathBuf::from(format!("{}.pid", fake_bin.display()));
-    let child_file = PathBuf::from(format!("{}.child", fake_bin.display()));
-    let show = format!(
-        "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
-         MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
-         ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
-        fake_bin.display(),
-        fake_bin.display()
-    );
-    let tools = FakeTools::builder().show(&show).write();
-    let running = env!("CARGO_PKG_VERSION");
-
-    let started = Instant::now();
-    let output = case
-        .cmd(&tools, &lptr_bin())
-        .args(["service", "status"])
-        .output()
-        .unwrap();
-    let elapsed = started.elapsed();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_child_stopped(&child_file, "the status");
-    assert_probe_gone(&pid_file, "the status");
-    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
-    assert!(
-        elapsed < lptr::service_manager::VERSION_PROBE_WAIT,
-        "the status does not wait for the version bound: {elapsed:?}"
-    );
-    assert_eq!(
-        stdout.lines().nth(2),
-        Some(
-            format!(
-                "binary: {}, version on disk 9.9.9, running {running}",
-                fake_bin.display()
-            )
-            .as_str()
-        ),
-        "the binary line: {stdout}"
-    );
-
-    let version =
-        lptr::service_manager::version_on_disk(&lptr::service_manager::ToolRunner, &fake_bin);
-    assert_child_stopped(&child_file, "the direct call");
-    assert_probe_gone(&pid_file, "the direct call");
-    assert_eq!(version.as_deref(), Some("9.9.9"), "the direct call");
-}
-
-/// Assert that the child whose pid is in `child_file` is no longer alive
-/// within 1 s. The child is then gone, or a zombie of its new parent.
-fn assert_child_stopped(child_file: &Path, step: &str) {
-    let pid = take_pid(child_file);
-    let alive = wait_until_not_alive(pid, Duration::from_secs(1));
-    if alive {
-        // SAFETY: the pid is the sleep of the fake probe. SIGKILL ends a
-        // child that the code under test left alive.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
-    }
-    assert!(
-        !alive,
-        "{step}: the sleep {pid} of the probe is not alive after the call"
-    );
-}
-
-/// Wait up to `limit` until process `pid` is gone or a zombie. Returns
-/// true when the process is still alive at the limit.
-fn wait_until_not_alive(pid: i32, limit: Duration) -> bool {
-    let until = Instant::now() + limit;
-    loop {
-        if matches!(process_state(pid), None | Some('Z' | 'X')) {
-            return false;
-        }
-        if Instant::now() >= until {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

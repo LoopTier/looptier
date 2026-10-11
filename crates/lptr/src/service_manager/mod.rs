@@ -10,8 +10,8 @@
 use lptr_ipc::{ProcessListParams, ProcessListResult, ServiceInfoResult};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub mod files;
@@ -220,20 +220,24 @@ impl ToolRunner {
     /// most.
     ///
     /// `Ok(None)` means the tool is not on `PATH`, or it did not end
-    /// within the bound. The tool runs in a process group of its own. The
-    /// call reads the output until the bound only. A child of the tool that
-    /// holds a stream open thus does not hold the call. Before the call
-    /// returns, it kills that group and then reaps the tool. The kill
-    /// thus also ends a child in the group that left the streams. A child
-    /// that left the group is out of reach. A read error of a stream is an
-    /// error, not a short output.
+    /// within the bound. It also means that a stream stayed open past the
+    /// bound. The call reads the output until the bound only. A child of
+    /// the tool that holds a stream open thus does not hold the call.
+    ///
+    /// Before the call returns, it kills the tool if the tool still runs.
+    /// Then it reaps the tool. The call holds the tool until the reap, so
+    /// the pid of the tool cannot name another process. A child of the
+    /// tool is out of scope. It can outlive the call.
+    ///
+    /// A read error of a stream is an error, not a short output. This is
+    /// also true when the other stream stays open past the bound.
     pub fn run_bounded(
         &self,
         tool: &str,
         args: &[&str],
         bound: Duration,
     ) -> Result<Option<ToolOutput>, ManagerError> {
-        run_in_group(tool, args, bound, kill_group)
+        run_with_readers(tool, args, bound, |_, pipe| read_in_background(pipe))
     }
 
     /// Run the manager tool `tool` and fail on an error exit.
@@ -254,22 +258,33 @@ impl ToolRunner {
     }
 }
 
-/// The body of [`ToolRunner::run_bounded`]. `signal_group` gets the
-/// group id of the tool once, on each path after the spawn.
+/// One output stream of a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    /// The standard output.
+    Stdout,
+    /// The standard error.
+    Stderr,
+}
+
+/// The pipe of one output stream of a tool.
+type Pipe = Box<dyn std::io::Read + Send>;
+
+/// The receiver of one pipe read. It gets the bytes, or the read error,
+/// when the read ends.
+type PipeRead = std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>;
+
+/// The body of [`ToolRunner::run_bounded`].
 ///
-/// The tool leads a new group, so the group id is the pid of the tool.
-/// The call reaps the tool only after `signal_group` returns. An exited
-/// tool thus stays a zombie until then, and its pid stays in use. The
-/// group id thus cannot name another group when the signal goes out.
-fn run_in_group(
+/// `start_reader` starts the read of each stream. Production code passes
+/// [`read_in_background`]. A test passes a reader that fails.
+fn run_with_readers(
     tool: &str,
     args: &[&str],
     bound: Duration,
-    signal_group: impl FnOnce(libc::pid_t),
+    start_reader: impl FnMut(Stream, Pipe) -> std::io::Result<PipeRead>,
 ) -> Result<Option<ToolOutput>, ManagerError> {
-    use std::os::unix::process::CommandExt;
-
-    let deadline = std::time::Instant::now() + bound;
+    let deadline = Instant::now() + bound;
     let io_error = |source| ManagerError::Io {
         operation: IoOperation::RunTool(tool.to_string()),
         source,
@@ -279,109 +294,100 @@ fn run_in_group(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .spawn()
     {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error(error)),
     };
-    let stdout = child.stdout.take().map(read_in_background);
-    let stderr = child.stderr.take().map(read_in_background);
-    let streams = wait_for_exit(child.id(), deadline)
-        .map(|exited| exited.then(|| (read_until(stdout, deadline), read_until(stderr, deadline))));
-    // Each path after the spawn comes here, with the tool not reaped.
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        signal_group(group);
-    }
-    let _ = child.kill();
-    let status = child.wait();
-    let Some((stdout, stderr)) = streams.map_err(io_error)? else {
-        // The tool did not end within the bound.
-        return Ok(None);
-    };
-    let status = status.map_err(io_error)?;
-    let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
-        // The tool ended, but a child of it held a stream open.
+    let output = read_tool(&mut child, deadline, start_reader);
+    // Each path after the spawn comes here: an exit, the bound, a read
+    // error, and a reader that did not start.
+    let stopped = stop_and_reap(&mut child);
+    let output = output.map_err(io_error)?;
+    stopped.map_err(io_error)?;
+    Ok(output)
+}
+
+/// Start the readers of `child`, wait for its exit, and read its output,
+/// until `deadline` at most.
+///
+/// `None` means the tool did not exit, or a stream stayed open past the
+/// deadline. The call returns a read error before it looks for a
+/// missing stream. It does not stop the tool.
+fn read_tool(
+    child: &mut Child,
+    deadline: Instant,
+    mut start_reader: impl FnMut(Stream, Pipe) -> std::io::Result<PipeRead>,
+) -> std::io::Result<Option<ToolOutput>> {
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| start_reader(Stream::Stdout, Box::new(pipe)))
+        .transpose()?;
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| start_reader(Stream::Stderr, Box::new(pipe)))
+        .transpose()?;
+    let status = wait_for_exit(child, deadline)?;
+    let stdout = read_until(stdout, deadline).transpose()?;
+    let stderr = read_until(stderr, deadline).transpose()?;
+    let (Some(status), Some(stdout), Some(stderr)) = (status, stdout, stderr) else {
+        // The tool did not exit, or a child of it held a stream open.
         return Ok(None);
     };
     Ok(Some(ToolOutput {
         code: status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&stdout.map_err(io_error)?).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr.map_err(io_error)?).into_owned(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     }))
 }
 
-/// Send `SIGKILL` to the process group `group`.
-fn kill_group(group: libc::pid_t) {
-    // SAFETY: `killpg` only sends a signal and touches no memory of this
-    // process. `run_in_group` calls this while the group leader is not
-    // reaped. The id thus names the group of the tool.
-    unsafe {
-        libc::killpg(group, libc::SIGKILL);
+/// Wait until `child` exits, until `deadline` at most.
+///
+/// `None` means the child still ran at the deadline. A child that exited
+/// is reaped, and `child` keeps its status.
+fn wait_for_exit(child: &mut Child, deadline: Instant) -> std::io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(TOOL_POLL_PAUSE.min(deadline - now));
     }
 }
 
-/// Wait until the child `pid` exits, until `deadline` at most.
+/// Kill `child` if it still runs, and then reap it.
 ///
-/// True means the child exited. The call does not reap the child.
-fn wait_for_exit(pid: u32, deadline: std::time::Instant) -> std::io::Result<bool> {
-    loop {
-        if has_exited(pid)? {
-            return Ok(true);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(TOOL_POLL_PAUSE);
+/// A child that exited is reaped with no kill. When the child is not
+/// waitable, the call sends no kill, because its pid can be free. A
+/// failed kill returns its error with no wait, because the wait could
+/// then block.
+fn stop_and_reap(child: &mut Child) -> std::io::Result<ExitStatus> {
+    if child.try_wait()?.is_none() {
+        child.kill()?;
     }
-}
-
-/// True when the child `pid` exited. The child stays unreaped.
-///
-/// `WNOWAIT` keeps the child a zombie, so its pid stays in use. On a
-/// `WNOHANG` miss, macOS does not write the record. The record is thus
-/// zero before each call, and a pid of zero means no exit.
-fn has_exited(pid: u32) -> std::io::Result<bool> {
-    loop {
-        // SAFETY: `siginfo_t` is plain data. All zero bytes are a valid
-        // value of it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `info` is a valid, writable record that lives for the
-        // whole call. `waitid` writes only into that record.
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            // SAFETY: `info` is all zero, or `waitid` filled it for a
-            // child. Both cases hold the pid field that `si_pid` reads.
-            return Ok(unsafe { info.si_pid() } != 0);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+    child.wait()
 }
 
 /// Read `pipe` to its end on a thread of its own.
 ///
 /// The receiver gets the bytes, or the read error, when the read ends.
-fn read_in_background(
-    mut pipe: impl std::io::Read + Send + 'static,
-) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+/// A thread that does not start is an error.
+fn read_in_background(mut pipe: Pipe) -> std::io::Result<PipeRead> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
-        let _ = sender.send(result);
-    });
-    receiver
+    std::thread::Builder::new()
+        .name("lptr-tool-read".to_string())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = sender.send(result);
+        })?;
+    Ok(receiver)
 }
 
 /// The result of a pipe that [`read_in_background`] reads, until
@@ -389,13 +395,10 @@ fn read_in_background(
 ///
 /// No stream reads as empty. `None` means the pipe stayed open past the
 /// deadline.
-fn read_until(
-    bytes: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
-    deadline: std::time::Instant,
-) -> Option<std::io::Result<Vec<u8>>> {
+fn read_until(bytes: Option<PipeRead>, deadline: Instant) -> Option<std::io::Result<Vec<u8>>> {
     match bytes {
         Some(bytes) => bytes
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .ok(),
         None => Some(Ok(Vec::new())),
     }
@@ -775,57 +778,213 @@ mod tests {
         stat.rsplit_once(") ")?.1.chars().next()
     }
 
-    /// The group signal of a bounded run finds the tool not reaped. The
-    /// group id thus still names the group of the tool. Each case ends on
-    /// another path. The tool exits at once and is a zombie at the
-    /// signal. The tool hangs past the bound and is alive at the signal.
-    /// The tool exits while its child holds the streams, and is a zombie
-    /// at the signal. After each call, the tool is reaped.
+    /// The pid that a shell writes to `path`, within 5 s.
+    #[cfg(target_os = "linux")]
+    fn read_pid(path: &Path) -> libc::pid_t {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(line) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.strip_suffix('\n').map(str::to_string))
+            {
+                return line.parse().expect("a pid");
+            }
+            assert!(
+                Instant::now() < until,
+                "the shell writes {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Send `SIGKILL` to `pid`, a process that this test started.
+    #[cfg(target_os = "linux")]
+    fn kill_pid(pid: libc::pid_t) {
+        // SAFETY: `kill` only sends a signal and touches no memory of this
+        // process. The pid is a process of this test that is not reaped.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    /// End the child of a tool whose pid the tool wrote to `path`. A child
+    /// of the tool is out of scope of the run, so the test ends it.
+    #[cfg(target_os = "linux")]
+    fn kill_tool_child(path: &Path) {
+        if path.exists() {
+            kill_pid(read_pid(path));
+        }
+    }
+
+    /// A bounded run kills the tool if it still runs, and then reaps it.
+    /// Each case ends on another path. The tool exits at once, and the
+    /// call gives its output. The tool hangs past the bound. The tool
+    /// exits while its child holds the streams. In the last two cases the
+    /// call gives no output and ends at the bound.
     ///
-    /// Falsification: reap the tool when it exits, before the signal.
-    /// The tool is then gone at the signal, and the state assertion of
-    /// the first case goes RED. Signal the group only when the run fails.
-    /// The first case then sends no signal, and the signal assertion
-    /// goes RED.
+    /// Falsification: send no kill at the bound. The reap of the hung
+    /// tool then waits 30 s, and the time assertion goes RED. Skip the
+    /// reap after the kill. The hung tool then stays a zombie, and the
+    /// reap assertion goes RED.
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_group_signal_finds_the_tool_not_reaped() {
+    fn a_bounded_run_stops_and_reaps_the_tool_on_each_path() {
+        let folder = tempfile::TempDir::new().expect("a temporary folder");
         let bound = Duration::from_secs(2);
         let cases = [
-            ("exits", "echo 'lptr 1.2.3'", true),
-            ("hangs", "exec sleep 30", false),
-            ("holds", "sleep 30 & echo 'lptr 1.2.3'", false),
+            ("exits", "echo $$ > \"$1\"; echo 'lptr 1.2.3'", true),
+            ("hangs", "echo $$ > \"$1\"; exec sleep 30", false),
+            (
+                "holds",
+                "echo $$ > \"$1\"; sleep 30 & echo $! > \"$1.child\"; echo 'lptr 1.2.3'",
+                false,
+            ),
         ];
         for (name, script, has_output) in cases {
-            let mut signals = Vec::new();
-            let result = run_in_group("/bin/sh", &["-c", script], bound, |group| {
-                signals.push((group, process_state(group)));
-                kill_group(group);
-            });
-            assert_eq!(signals.len(), 1, "{name}: one group signal: {signals:?}");
-            let (group, state) = signals[0];
-            match name {
-                "hangs" => assert!(
-                    matches!(state, Some(letter) if letter != 'Z' && letter != 'X'),
-                    "{name}: the tool is alive at the signal: {state:?}"
-                ),
-                _ => assert_eq!(
-                    state,
-                    Some('Z'),
-                    "{name}: the tool is an unreaped zombie at the signal"
-                ),
+            let pid_file = folder.path().join(name);
+            let pid_path = pid_file.to_string_lossy().into_owned();
+            let started = Instant::now();
+            let result = ToolRunner.run_bounded("/bin/sh", &["-c", script, "sh", &pid_path], bound);
+            let elapsed = started.elapsed();
+            let pid = read_pid(&pid_file);
+            let state = process_state(pid);
+            if state.is_some() {
+                kill_pid(pid);
             }
-            assert_eq!(
-                process_state(group),
-                None,
-                "{name}: the call reaps the tool"
-            );
+            kill_tool_child(&folder.path().join(format!("{name}.child")));
+            assert_eq!(state, None, "{name}: the call kills and reaps the tool");
             let output = result.expect("the bounded run");
             assert_eq!(output.is_some(), has_output, "{name}: {output:?}");
             if let Some(output) = output {
                 assert_eq!(output.code, 0, "{name}");
                 assert_eq!(output.stdout, "lptr 1.2.3\n", "{name}");
+                assert!(
+                    elapsed < bound,
+                    "{name}: the call ends at the exit: {elapsed:?}"
+                );
+            } else {
+                assert!(
+                    elapsed >= bound && elapsed < bound + Duration::from_secs(1),
+                    "{name}: the call ends at the bound: {elapsed:?}"
+                );
             }
+        }
+    }
+
+    /// A reader that does not start ends the run with its error. Before
+    /// the call returns, it kills and reaps the tool. The reader of each
+    /// stream fails in turn, while the tool runs.
+    ///
+    /// Falsification: return the start error before the stop and the
+    /// reap. The tool then stays alive, and the reap assertion goes RED.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reader_that_does_not_start_stops_and_reaps_the_tool() {
+        let folder = tempfile::TempDir::new().expect("a temporary folder");
+        let bound = Duration::from_secs(2);
+        for failing in [Stream::Stdout, Stream::Stderr] {
+            let pid_file = folder.path().join(format!("{failing:?}"));
+            let pid_path = pid_file.to_string_lossy().into_owned();
+            let mut starts = Vec::new();
+            let mut tool_pid = None;
+            let started = Instant::now();
+            let result = run_with_readers(
+                "/bin/sh",
+                &["-c", "echo $$ > \"$1\"; exec sleep 30", "sh", &pid_path],
+                bound,
+                |stream, pipe| {
+                    starts.push(stream);
+                    if stream == failing {
+                        tool_pid = Some(read_pid(&pid_file));
+                        return Err(std::io::Error::other("no reader thread"));
+                    }
+                    read_in_background(pipe)
+                },
+            );
+            let elapsed = started.elapsed();
+            let pid = tool_pid.expect("the failing reader reads the pid");
+            let state = process_state(pid);
+            if state.is_some() {
+                kill_pid(pid);
+            }
+            assert_eq!(
+                state, None,
+                "{failing:?}: the call kills and reaps the tool"
+            );
+            match result {
+                Err(ManagerError::Io { source, .. }) => {
+                    assert_eq!(source.to_string(), "no reader thread", "{failing:?}")
+                }
+                other => panic!("{failing:?}: the start error, not {other:?}"),
+            }
+            let expected = match failing {
+                Stream::Stdout => vec![Stream::Stdout],
+                Stream::Stderr => vec![Stream::Stdout, Stream::Stderr],
+            };
+            assert_eq!(starts, expected, "{failing:?}: the started readers");
+            assert!(
+                elapsed < bound,
+                "{failing:?}: the call does not wait for the bound: {elapsed:?}"
+            );
+        }
+    }
+
+    /// A read error of one stream ends the run with that error. This is
+    /// also true when the other stream stays open past the bound. A child
+    /// of the tool holds the other stream open. The read of each stream
+    /// fails in turn. The call reaps the tool and ends at the bound at
+    /// most.
+    ///
+    /// Falsification: look for a missing stream before the read errors.
+    /// The call then gives no output and no error, and the error
+    /// assertion goes RED in both orders.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_error_is_returned_when_the_other_stream_stays_open() {
+        let folder = tempfile::TempDir::new().expect("a temporary folder");
+        let bound = Duration::from_secs(2);
+        for failing in [Stream::Stdout, Stream::Stderr] {
+            let pid_file = folder.path().join(format!("{failing:?}"));
+            let pid_path = pid_file.to_string_lossy().into_owned();
+            let started = Instant::now();
+            let result = run_with_readers(
+                "/bin/sh",
+                &[
+                    "-c",
+                    "echo $$ > \"$1\"; sleep 30 & echo $! > \"$1.child\"",
+                    "sh",
+                    &pid_path,
+                ],
+                bound,
+                |stream, pipe| {
+                    if stream != failing {
+                        return read_in_background(pipe);
+                    }
+                    drop(pipe);
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let _ = sender.send(Err(std::io::Error::other("the read failed")));
+                    Ok(receiver)
+                },
+            );
+            let elapsed = started.elapsed();
+            let pid = read_pid(&pid_file);
+            let state = process_state(pid);
+            if state.is_some() {
+                kill_pid(pid);
+            }
+            kill_tool_child(&PathBuf::from(format!("{pid_path}.child")));
+            match result {
+                Err(ManagerError::Io { source, .. }) => {
+                    assert_eq!(source.to_string(), "the read failed", "{failing:?}")
+                }
+                other => panic!("{failing:?}: the read error, not {other:?}"),
+            }
+            assert_eq!(state, None, "{failing:?}: the call reaps the tool");
+            assert!(
+                elapsed < bound + Duration::from_secs(1),
+                "{failing:?}: the call ends at the bound at most: {elapsed:?}"
+            );
         }
     }
 }
