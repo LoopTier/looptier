@@ -304,10 +304,10 @@ pub struct Subscription {
 impl Subscription {
     /// Read the next event in sequence order.
     ///
-    /// The call waits for one event, then takes every event that already
-    /// waits in a channel, and sorts the batch by sequence number. An
-    /// event that arrives later carries a higher number than every event
-    /// of the batch, because the hub sends in number order.
+    /// The call waits for one event. Then it takes every event that
+    /// already waits in a channel. It sorts the batch by sequence number.
+    /// The hub sends in number order. An event that arrives later thus
+    /// carries a higher number than every event of the batch.
     pub async fn next(&mut self) -> Result<ChangeEvent, SubscriptionEnd> {
         loop {
             if let Some(event) = self.ready.pop_front() {
@@ -769,10 +769,10 @@ mod tests {
         }
     }
 
-    /// The watch flow on the socket: the snapshot is the first update,
+    /// The watch flow on the socket. The snapshot is the first update.
     /// `self` and a name outside the nine get the unknown-command error
-    /// that names the command, and an input message ends the watch like
-    /// a close, with no final.
+    /// that names the command. An input message ends the watch like a
+    /// close, with no final.
     ///
     /// Falsification: send a `ready` update before the snapshot in
     /// `handle_watch_flow`. The first assertion goes RED.

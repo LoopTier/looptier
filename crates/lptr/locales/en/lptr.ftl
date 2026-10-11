@@ -426,3 +426,10 @@ msg-clipboard-watch-skipped = seq { $seq } from { $origin }: skipped a concealed
 msg-clipboard-watch-mixed = seq { $seq } from { $origin }: text, { $text } bytes, and image, { $image } bytes
 msg-clipboard-watch-busy = skipped a change: the clipboard of the point stayed busy
 error-clipboard-watch-image-folder = with --watch, --image takes a folder, not -
+
+# The watch form of the state commands.
+header-change = CHANGE
+kind-change-added = added
+kind-change-updated = updated
+kind-change-removed = removed
+error-watch-lagged = the watch fell behind the changes of the service. Start it again for a fresh state.

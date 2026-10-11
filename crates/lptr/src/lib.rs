@@ -6,3 +6,4 @@ pub mod defaults;
 pub mod i18n;
 pub mod output;
 pub mod text;
+pub mod watch;
