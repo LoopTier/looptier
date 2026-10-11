@@ -355,6 +355,9 @@ mod kernel {
     const RTA_GATEWAY: u16 = 5;
     const RTA_PRIORITY: u16 = 6;
     const RTA_PREFSRC: u16 = 7;
+    const RTA_MULTIPATH: u16 = 9;
+    /// The size of one `rtnexthop` before its attributes.
+    const NEXTHOP_BYTES: usize = 8;
     const RTA_TABLE: u16 = 15;
     const RTN_UNICAST: u8 = 1;
     const RT_TABLE_MAIN: u32 = 254;
@@ -410,9 +413,13 @@ mod kernel {
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Route {
         priority: u32,
+        /// The output link, or the link of the first nexthop of a
+        /// multipath route.
         oif: Option<u32>,
         gateway: Option<Ipv4Addr>,
         prefsrc: Option<Ipv4Addr>,
+        /// The route has more than one nexthop (`RTA_MULTIPATH`).
+        multipath: bool,
     }
 
     /// One kernel message that the model reads.
@@ -517,17 +524,21 @@ mod kernel {
             }
         }
 
-        /// Drop each route whose link is administratively down.
+        /// Drop each single-path route whose link is administratively
+        /// down.
         ///
         /// The kernel removes the IPv4 routes of such a link. A dump can
-        /// start before that removal ends, so the dump drops them too.
+        /// start before that removal ends, so the dump drops them too. A
+        /// multipath route stays: the kernel keeps it for its other
+        /// nexthops.
         fn drop_routes_of_down_links(&mut self) {
             let links = &self.links;
             self.routes.retain(|route| {
-                route
-                    .oif
-                    .and_then(|index| links.get(&index))
-                    .is_none_or(|link| link.admin_up)
+                route.multipath
+                    || route
+                        .oif
+                        .and_then(|index| links.get(&index))
+                        .is_none_or(|link| link.admin_up)
             });
         }
 
@@ -634,6 +645,21 @@ mod kernel {
         found
     }
 
+    /// The link and the gateway of the first nexthop of a multipath
+    /// attribute.
+    ///
+    /// Each nexthop is an `rtnexthop` (length, flags, hops, link index)
+    /// with its own attributes after it.
+    fn first_nexthop(value: &[u8]) -> Option<(u32, Option<Ipv4Addr>)> {
+        let length = usize::from(u16_at(value, 0)?);
+        let index = u32_at(value, 4)?;
+        let gateway = attributes(value.get(NEXTHOP_BYTES..length)?)
+            .into_iter()
+            .find(|(attribute, _)| *attribute == RTA_GATEWAY)
+            .and_then(|(_, value)| ipv4(value));
+        Some((index, gateway))
+    }
+
     /// An IPv4 address from a four-byte attribute value.
     fn ipv4(value: &[u8]) -> Option<Ipv4Addr> {
         let octets: [u8; 4] = value.try_into().ok()?;
@@ -735,7 +761,9 @@ mod kernel {
                     oif: None,
                     gateway: None,
                     prefsrc: None,
+                    multipath: false,
                 };
+                let mut first = None;
                 for (attribute, value) in attributes(body.get(ROUTE_BYTES..)?) {
                     match attribute {
                         RTA_TABLE => table = u32_at(value, 0)?,
@@ -743,8 +771,16 @@ mod kernel {
                         RTA_PRIORITY => route.priority = u32_at(value, 0)?,
                         RTA_GATEWAY => route.gateway = ipv4(value),
                         RTA_PREFSRC => route.prefsrc = ipv4(value),
+                        RTA_MULTIPATH => first = first_nexthop(value),
                         _ => {}
                     }
+                }
+                // A multipath route has no output link of its own. The
+                // model takes the first nexthop.
+                if let (None, Some((index, gateway))) = (route.oif, first) {
+                    route.oif = Some(index);
+                    route.gateway = route.gateway.or(gateway);
+                    route.multipath = true;
                 }
                 (table == RT_TABLE_MAIN).then_some(Message::Route {
                     added: kind == RTM_NEWROUTE,
@@ -1221,6 +1257,62 @@ mod kernel {
             assert_eq!(calls.get(), 1, "one dump at the replace");
         }
 
+        /// A multipath default route has no output-link attribute. The
+        /// model reads the first nexthop: the reading names its link. The
+        /// delete of the same route removes it. A dump keeps a multipath
+        /// route whose first link is down, as the kernel keeps it.
+        ///
+        /// Falsification: skip the multipath attribute in `parse_body`.
+        /// The route then names no link, and the case goes RED.
+        #[tokio::test]
+        async fn a_multipath_default_route_names_its_first_nexthop() {
+            let multipath = |kind: u16| {
+                let mut nexthops = Vec::new();
+                for (index, gateway) in [(4u32, [198, 51, 100, 1]), (2, [192, 0, 2, 1])] {
+                    nexthops.extend_from_slice(&16u16.to_ne_bytes());
+                    nexthops.extend_from_slice(&[0, 0]);
+                    nexthops.extend_from_slice(&index.to_ne_bytes());
+                    nexthops.extend_from_slice(&8u16.to_ne_bytes());
+                    nexthops.extend_from_slice(&RTA_GATEWAY.to_ne_bytes());
+                    nexthops.extend_from_slice(&gateway);
+                }
+                let body = [AF_INET, 0, 0, 0, 254, 3, 0, RTN_UNICAST, 0, 0, 0, 0];
+                message(
+                    kind,
+                    &body,
+                    &[
+                        (RTA_TABLE, &RT_TABLE_MAIN.to_ne_bytes()),
+                        (RTA_PRIORITY, &50u32.to_ne_bytes()),
+                        (RTA_MULTIPATH, &nexthops),
+                    ],
+                )
+            };
+            let mut model = model_of(&two_links());
+            let mut datagram = multipath(RTM_NEWROUTE);
+            datagram.extend(multipath(RTM_DELROUTE));
+            assert_eq!(
+                model
+                    .apply_datagram(&datagram, no_dump)
+                    .await
+                    .expect("no dump"),
+                [
+                    reading("198.51.100.7", "Ethernet", "eth8"),
+                    reading("192.0.2.10", "Ethernet", "eth9"),
+                ],
+                "the add names the first nexthop; the delete removes the route"
+            );
+
+            let mut down = multipath(RTM_NEWROUTE);
+            down.extend(link_state(RTM_NEWLINK, 4, "eth8", false, false));
+            let mut model = model_of(&down);
+            model.drop_routes_of_down_links();
+            assert_eq!(
+                model.routes.len(),
+                1,
+                "a dump keeps the multipath route of a down first link"
+            );
+        }
+
         /// A dump drops the routes of a link that is administratively
         /// down. The kernel removes them, but a dump can start before the
         /// removal ends.
@@ -1388,6 +1480,22 @@ mod kernel {
         /// The batches of the kernel loop, read by a task.
         type Batches = tokio::sync::mpsc::UnboundedReceiver<std::io::Result<Batch>>;
 
+        /// Take the batches until no batch comes for a moment. `current`
+        /// ends at the last reading.
+        async fn quiet(batches: &mut Batches, current: &mut LocalProbe, step: &str) {
+            while let Ok(batch) =
+                tokio::time::timeout(Duration::from_millis(300), batches.recv()).await
+            {
+                let batch = batch
+                    .expect("the kernel loop runs")
+                    .expect("the kernel loop reads");
+                assert!(!batch.lost, "{step}: no lost message");
+                if let Some(last) = batch.readings.last() {
+                    current.clone_from(last);
+                }
+            }
+        }
+
         /// Take the batches until the watch reading, a one-shot read, and
         /// the kernel agree.
         ///
@@ -1397,17 +1505,7 @@ mod kernel {
         async fn settle(batches: &mut Batches, current: &mut LocalProbe, step: &str) {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                while let Ok(batch) =
-                    tokio::time::timeout(Duration::from_millis(300), batches.recv()).await
-                {
-                    let batch = batch
-                        .expect("the kernel loop runs")
-                        .expect("the kernel loop reads");
-                    assert!(!batch.lost, "{step}: no lost message");
-                    if let Some(last) = batch.readings.last() {
-                        current.clone_from(last);
-                    }
-                }
+                quiet(batches, current, step).await;
                 let kernel = kernel_reading();
                 let one_shot = super::super::read_host();
                 if *current == kernel && one_shot.as_ref() == Some(&kernel) {
@@ -1428,7 +1526,8 @@ mod kernel {
         /// after each step. A burst of two route messages gives two
         /// readings. An admin down of the default-route link moves the
         /// reading to the other link. The admin up keeps it there. A
-        /// route replace moves the default route. A full socket buffer
+        /// route replace moves the default route. A multipath route names
+        /// its first nexthop. A full socket buffer
         /// reports the loss, and the reload reads the kernel state.
         ///
         /// Falsification: let `Events::next` keep only the last reading of
@@ -1509,6 +1608,27 @@ mod kernel {
                     ip("route replace default via 198.51.100.1 dev ltv2 metric 100");
                     settle(&mut batches, &mut current, "the replace").await;
                     assert_eq!(current, on_ltv2, "the replace moves the route to ltv2");
+
+                    // The kernel picks a nexthop of a multipath route per
+                    // flow. The watch and the one-shot read both name the
+                    // first nexthop.
+                    ip(
+                        "route add default metric 50 nexthop via 192.0.2.1 dev ltv0 \
+                        nexthop via 198.51.100.1 dev ltv2",
+                    );
+                    quiet(&mut batches, &mut current, "the multipath route").await;
+                    assert_eq!(
+                        current, on_ltv0,
+                        "the multipath route names its first nexthop"
+                    );
+                    assert_eq!(
+                        super::super::read_host(),
+                        Some(on_ltv0.clone()),
+                        "the one-shot names the first nexthop"
+                    );
+                    ip("route del default metric 50");
+                    settle(&mut batches, &mut current, "the multipath delete").await;
+                    assert_eq!(current, on_ltv2, "the delete removes the multipath route");
                     reader.abort();
 
                     // A socket with a small buffer loses messages in a
