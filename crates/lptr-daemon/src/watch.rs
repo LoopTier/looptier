@@ -879,10 +879,25 @@ pub(crate) async fn handle_watch_flow(
     let Ok(params) = decode_body::<WatchParams>(params) else {
         return crate::ipc_server::timed_write_msg(writer, &invalid_params()).await;
     };
-    let Some(mut view) = view_of(&params.cmd, params.params) else {
+    let Some(view) = view_of(&params.cmd, params.params) else {
         let reply = router::unknown_command(&params.cmd);
         return crate::ipc_server::timed_write_msg(writer, &reply).await;
     };
+    serve_view(daemon, &params.cmd, view, reader, writer).await
+}
+
+/// Run one watch of a view on its connection.
+///
+/// The flow subscribes to the sources of the view first. Then it reads
+/// the snapshot and sends it. A change after the subscribe thus reaches
+/// the watch, also when it lands during the snapshot read.
+async fn serve_view(
+    daemon: &Arc<Daemon>,
+    cmd: &str,
+    mut view: Box<dyn WatchView>,
+    reader: OwnedReadHalf,
+    writer: &mut OwnedWriteHalf,
+) -> Result<(), CodecError> {
     let hub = Arc::clone(daemon.changes());
     let mut subscription = hub.subscribe(view.sources());
     if view.refresh_mirror_first() {
@@ -893,7 +908,7 @@ pub(crate) async fn handle_watch_flow(
         Ok(body) => body,
         Err(reply) => return crate::ipc_server::timed_write_msg(writer, &reply).await,
     };
-    let _open = hub.open_watch(&params.cmd);
+    let _open = hub.open_watch(cmd);
     crate::ipc_server::timed_write_msg(writer, &update(&WatchUpdate::Snapshot(body))?).await?;
     let mut gone = tokio::spawn(client_gone(reader));
     let end = relay(&mut subscription, view.as_mut(), seq, writer, &mut gone).await;
@@ -1056,6 +1071,54 @@ mod tests {
             unsubscribed.slots.iter().all(Option::is_none),
             "an empty subscription holds no receiver"
         );
+
+        // The flow subscribes before the snapshot read. A change that
+        // lands during the read reaches the watch as one line.
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
+        let (reader, mut writer) = server.into_split();
+        let served = Arc::clone(&daemon);
+        let task = tokio::spawn(async move {
+            let view: Box<dyn WatchView> = Box::new(RacingView);
+            serve_view(&served, CMD_STATUS, view, reader, &mut writer).await
+        });
+        let mut client = Client { stream: client };
+        let snapshot = client.snapshot().await;
+        assert_eq!(snapshot, vec![0xa0], "the snapshot of the view");
+        let line = tokio::time::timeout(BOUND, read_msg::<ServerMsg>(&mut client.stream)).await;
+        assert!(
+            matches!(line, Ok(Ok(ServerMsg::Update { .. }))),
+            "the change during the snapshot read reaches the watch: {line:?}"
+        );
+        drop(client);
+        let _ = tokio::time::timeout(BOUND, task).await;
+    }
+
+    /// A view whose snapshot read races with one change.
+    ///
+    /// The read publishes the change itself, after the number of the
+    /// snapshot is taken.
+    struct RacingView;
+
+    impl WatchView for RacingView {
+        fn sources(&self) -> &'static [Source] {
+            &[Source::Discovery]
+        }
+
+        fn snapshot<'a>(&'a mut self, daemon: &'a Arc<Daemon>) -> SnapshotFuture<'a> {
+            Box::pin(async move {
+                daemon.changes().publish(Change::Advertising(true));
+                Ok(vec![0xa0])
+            })
+        }
+
+        fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+            Ok(match change {
+                Change::Advertising(on) => field("advertising", on).into_iter().collect(),
+                _ => Vec::new(),
+            })
+        }
     }
 
     /// A full queue ends the watch with the lag end. No event merges
