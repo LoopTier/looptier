@@ -1127,16 +1127,6 @@ mod tests {
         )
     }
 
-    /// A schema 2 file reads as schema 3 and the load writes nothing.
-    ///
-    /// The record with a grant keeps the grant with an empty capability
-    /// list and gains no control-link marker. The record without a grant
-    /// gains the control-link marker at its link time. The file bytes
-    /// stay until the next save, and that save writes schema 3 with
-    /// `linked_at`.
-    ///
-    /// Falsification: write the file at the end of `TrustStore::load`.
-    /// The byte comparison after the load then goes RED.
     /// The sink of the store gets one event per saved change. Each marker
     /// write sends the record, and the removal sends the Device ID. A change
     /// that saves nothing sends nothing.
@@ -1180,6 +1170,16 @@ mod tests {
         );
     }
 
+    /// A schema 2 file reads as schema 3 and the load writes nothing.
+    ///
+    /// The record with a grant keeps the grant with an empty capability
+    /// list and gains no control-link marker. The record without a grant
+    /// gains the control-link marker at its link time. The file bytes
+    /// stay until the next save, and that save writes schema 3 with
+    /// `linked_at`.
+    ///
+    /// Falsification: write the file at the end of `TrustStore::load`.
+    /// The byte comparison after the load then goes RED.
     #[test]
     fn schema_two_reads_as_three() {
         let tmp = TempDir::new().unwrap();
