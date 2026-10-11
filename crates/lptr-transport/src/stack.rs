@@ -303,11 +303,10 @@ mod tests {
                 &sink,
             );
         });
-        for _ in 0..3 {
+        for count in 1..=3 {
             writer.write_all(&[1]).expect("a report");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let before = *reads.lock().expect("the reads");
-            while *reads.lock().expect("the reads") == before {
+            while *reads.lock().expect("the reads") < count {
                 assert!(std::time::Instant::now() < deadline, "the report is read");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
