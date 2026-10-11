@@ -1319,6 +1319,15 @@ fn main() {
                 json,
                 watch,
             } => {
+                // The watch of the own sessions follows the holder mirror. Its
+                // view is not built yet, so the flag stops with a clear text.
+                if watch {
+                    action_usage(
+                        "terminal",
+                        "list",
+                        cat.get("error-terminal-list-watch-later"),
+                    );
+                }
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
                 let params = encode_body(&PointParams {
@@ -1326,19 +1335,6 @@ fn main() {
                     network: network.network,
                 })
                 .ok();
-                if watch {
-                    cmd_watch(
-                        &cat,
-                        &data_dir,
-                        CMD_TERMINAL_LIST,
-                        params.unwrap_or_default(),
-                        json,
-                        &mut SnapshotView::new(
-                            commands::terminal::session_list_json,
-                            commands::terminal::session_table,
-                        ),
-                    );
-                }
                 let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -2190,11 +2186,17 @@ fn clipboard_set_source(
 /// Stop one `clipboard` action with a usage error in the clap format,
 /// code 2.
 fn clipboard_usage(action: &str, message: String) -> ! {
+    action_usage("clipboard", action, message)
+}
+
+/// Stop one action of a command group with a usage error in the clap
+/// format, code 2.
+fn action_usage(group: &str, action: &str, message: String) -> ! {
     use clap::CommandFactory;
     let mut root = Cli::command();
     root.build();
     match root
-        .find_subcommand_mut("clipboard")
+        .find_subcommand_mut(group)
         .and_then(|group| group.find_subcommand_mut(action))
     {
         Some(command) => command

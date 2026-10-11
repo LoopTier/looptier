@@ -434,3 +434,4 @@ kind-change-added = added
 kind-change-updated = updated
 kind-change-removed = removed
 error-watch-lagged = the watch fell behind the changes of the service. Start it again for a fresh state.
+error-terminal-list-watch-later = terminal list --watch is not available yet. Run the command without --watch to see the sessions once.

@@ -994,6 +994,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "kind-change-updated",
     "kind-change-removed",
     "error-watch-lagged",
+    "error-terminal-list-watch-later",
 ];
 
 /// Collect the message keys of one Fluent catalog.
