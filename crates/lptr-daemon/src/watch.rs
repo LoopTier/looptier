@@ -1395,27 +1395,30 @@ mod tests {
         }
     }
 
-    /// An opposite pair of changes during the snapshot read gives no line.
+    /// Two opposite changes during the snapshot read give no line.
     ///
-    /// The pair lands after the subscribe and before the state read of its
-    /// source. The snapshot shows the state after the pair. The relay
+    /// The two changes land after the subscribe and before the state read
+    /// of their source. The snapshot shows the state after them. The relay
     /// skips both events by the mark of the source. A later change gives
     /// exactly one line.
     ///
     /// Falsification: change `<=` to `<` in `SnapshotMarks::covers`, or
-    /// delete the skip in `relay`. A line of the pair then reaches the
-    /// watch, and the case goes RED.
+    /// delete the skip in `relay`. A line of the two changes then
+    /// reaches the watch, and the case goes RED.
     #[tokio::test]
-    async fn an_opposite_pair_in_the_read_gives_no_line() {
+    async fn two_opposite_changes_in_the_read_give_no_line() {
         let tmp = tempfile::TempDir::new().expect("a data directory");
         let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
-        let mut client = serve_on_socket(&daemon, tmp.path(), Box::new(PairBeforeRead)).await;
+        let mut client = serve_on_socket(&daemon, tmp.path(), Box::new(TwoBeforeRead)).await;
         let snapshot: bool = decode_body(&client.snapshot().await).expect("the flag");
-        assert!(!snapshot, "the snapshot shows the state after the pair");
+        assert!(
+            !snapshot,
+            "the snapshot shows the state after the two changes"
+        );
         let lines = client.lines_for(Duration::from_millis(300)).await;
         assert!(
             lines.is_empty(),
-            "no line for the pair before the read: {:?}",
+            "no line for the two changes before the read: {:?}",
             fields(lines)
         );
         daemon.set_advertising(true);
@@ -1430,14 +1433,15 @@ mod tests {
         );
     }
 
-    /// A view of the advertising flag whose read follows an opposite pair.
+    /// A view of the advertising flag whose read follows two opposite
+    /// changes.
     ///
     /// The read sets the flag and clears it again. Then it reads the flag
     /// and records the mark. Every event gives one line with its value.
     /// An event that the relay does not skip thus shows as a line.
-    struct PairBeforeRead;
+    struct TwoBeforeRead;
 
-    impl WatchView for PairBeforeRead {
+    impl WatchView for TwoBeforeRead {
         fn sources(&self) -> &'static [Source] {
             &[Source::Advertising]
         }
