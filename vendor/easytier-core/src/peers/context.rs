@@ -1376,6 +1376,19 @@ pub(crate) mod tests {
         ));
     }
 
+    /// The peer notices that wait in `notices` for the named network.
+    fn notice_kinds(
+        notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
+        network_name: &str,
+    ) -> Vec<PeerNoticeKind> {
+        notices
+            .try_iter()
+            // Other tests raise events in the same process.
+            .filter(|notice| notice.network_name == network_name)
+            .map(|notice| notice.kind)
+            .collect()
+    }
+
     /// Each peer event of an instance reaches a process-wide observer once,
     /// with the network name of the instance. A dropped registration gets
     /// no later notice.
@@ -1388,14 +1401,7 @@ pub(crate) mod tests {
             Arc::new(()),
             test_core_context_adapters(Arc::new(())),
         );
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let observed = seen.clone();
-        let handle = crate::events::observe_peer_notices(move |notice| {
-            // Other tests raise events in the same process.
-            if notice.network_name == "peer-notice-test" {
-                observed.lock().unwrap().push(notice.kind);
-            }
-        });
+        let (handle, notices) = crate::events::observe_peer_notices();
 
         context.issue_event(PeerEvent::PeerAdded(7));
         context.issue_event(PeerEvent::PeerConnAdded(Default::default()));
@@ -1405,13 +1411,48 @@ pub(crate) mod tests {
         context.issue_event(PeerEvent::PeerAdded(8));
 
         assert_eq!(
-            seen.lock().unwrap().as_slice(),
+            notice_kinds(&notices, "peer-notice-test"),
             [
                 PeerNoticeKind::PeerAdded(7),
                 PeerNoticeKind::PeerConnAdded,
                 PeerNoticeKind::PeerConnRemoved,
                 PeerNoticeKind::PeerRemoved(7),
             ]
+        );
+    }
+
+    /// LoopTier patch: an observer that never reads its notices holds no
+    /// peer event. The event path sends each notice and goes on.
+    #[tokio::test]
+    async fn a_blocked_observer_holds_no_peer_event() {
+        const EVENTS: u32 = 2_000;
+        let mut snapshot = submitted_snapshot("blocked", false);
+        snapshot.runtime.network_identity.network_name = "blocked-observer-test".to_owned();
+        let context = Arc::new(CorePeerContext::new(
+            submitted_config(snapshot),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        ));
+        // The receiver stays unread until every event was raised.
+        let (_handle, notices) = crate::events::observe_peer_notices();
+        let (done, finished) = std::sync::mpsc::channel();
+        let raising = Arc::clone(&context);
+        std::thread::spawn(move || {
+            for peer_id in 0..EVENTS {
+                raising.issue_event(PeerEvent::PeerAdded(peer_id));
+            }
+            let _ = done.send(());
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .is_ok(),
+            "the event path never waits for an unread observer"
+        );
+        assert_eq!(
+            notice_kinds(&notices, "blocked-observer-test").len(),
+            EVENTS as usize,
+            "every event waits in the channel"
         );
     }
 

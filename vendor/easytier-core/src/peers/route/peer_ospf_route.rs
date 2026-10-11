@@ -5419,6 +5419,50 @@ mod tests {
         assert_eq!(route.task_count(), 0);
     }
 
+    /// The route notices that wait in `notices` for the named network.
+    fn route_notices(
+        notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
+        network_name: &str,
+    ) -> usize {
+        notices
+            .try_iter()
+            // Other tests raise notices in the same process.
+            .filter(|notice| notice.network_name == network_name)
+            .inspect(|notice| {
+                assert_eq!(notice.kind, crate::events::PeerNoticeKind::RoutesChanged);
+            })
+            .count()
+    }
+
+    /// Build the route table of `service` from a list of peers.
+    ///
+    /// `relayed` adds peer 3 behind peer 2.
+    fn rebuild_routes(service: &PeerRouteServiceImpl, relayed: bool, version: u32) {
+        let (peer_infos, conn_map) = if relayed {
+            (
+                vec![peer(1), peer(2), peer(3)],
+                vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])],
+            )
+        } else {
+            (
+                vec![peer(1), peer(2)],
+                vec![connected(1, [2]), connected(2, [1])],
+            )
+        };
+        service.route_table.build_from_snapshot(
+            1,
+            &OspfRouteSnapshot {
+                peer_infos,
+                conn_map,
+                suppressed_peer_ids: BTreeSet::new(),
+                version,
+            },
+            NextHopPolicy::LeastHop,
+            &DefaultRouteCostCalculator,
+        );
+        service.notify_route_change();
+    }
+
     /// LoopTier patch: a rebuild that changes the route list gives one
     /// route notice. A rebuild that keeps the list gives none.
     #[test]
@@ -5428,48 +5472,55 @@ mod tests {
             "route-notice-secret".to_string(),
         );
         let service = PeerRouteServiceImpl::new(1, Arc::new(NoopPeerContext::new(identity)));
-        let notices = Arc::new(StdMutex::new(0usize));
-        let counted = notices.clone();
-        let _observer = crate::events::observe_peer_notices(move |notice| {
-            // Other tests raise notices in the same process.
-            if notice.network_name == "route-notice-test" {
-                assert_eq!(notice.kind, crate::events::PeerNoticeKind::RoutesChanged);
-                *counted.lock().unwrap() += 1;
-            }
-        });
-        let build = |peer_infos: Vec<OspfPeerInfo>, conn_map, version| {
-            service.route_table.build_from_snapshot(
-                1,
-                &OspfRouteSnapshot {
-                    peer_infos,
-                    conn_map,
-                    suppressed_peer_ids: BTreeSet::new(),
-                    version,
-                },
-                NextHopPolicy::LeastHop,
-                &DefaultRouteCostCalculator,
-            );
-            service.notify_route_change();
-            *notices.lock().unwrap()
+        let (_observer, notices) = crate::events::observe_peer_notices();
+        let mut count = 0;
+        let mut build = |relayed, version| {
+            rebuild_routes(&service, relayed, version);
+            count += route_notices(&notices, "route-notice-test");
+            count
         };
 
-        let one_peer = || {
-            (
-                vec![peer(1), peer(2)],
-                vec![connected(1, [2]), connected(2, [1])],
-            )
-        };
-        let (infos, conns) = one_peer();
-        assert_eq!(build(infos, conns, 1), 1, "a new route gives a notice");
-        let (infos, conns) = one_peer();
-        assert_eq!(build(infos, conns, 2), 1, "the same route list gives none");
-        let (infos, conns) = (
-            vec![peer(1), peer(2), peer(3)],
-            vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])],
+        assert_eq!(build(false, 1), 1, "a new route gives a notice");
+        assert_eq!(build(false, 2), 1, "the same route list gives none");
+        assert_eq!(build(true, 3), 2, "a relayed route gives a notice");
+        assert_eq!(build(false, 4), 3, "a lost route gives a notice");
+    }
+
+    /// LoopTier patch: an observer that never reads its notices holds no
+    /// route rebuild. The rebuild sends its notice and goes on.
+    #[test]
+    fn a_blocked_observer_holds_no_route_rebuild() {
+        const REBUILDS: u32 = 400;
+        let identity = CoreNetworkIdentity::new(
+            "blocked-route-test".to_string(),
+            "blocked-route-secret".to_string(),
         );
-        assert_eq!(build(infos, conns, 3), 2, "a relayed route gives a notice");
-        let (infos, conns) = one_peer();
-        assert_eq!(build(infos, conns, 4), 3, "a lost route gives a notice");
+        let service = Arc::new(PeerRouteServiceImpl::new(
+            1,
+            Arc::new(NoopPeerContext::new(identity)),
+        ));
+        // The receiver stays unread until every rebuild ran.
+        let (_observer, notices) = crate::events::observe_peer_notices();
+        let (done, finished) = std::sync::mpsc::channel();
+        let rebuilding = Arc::clone(&service);
+        std::thread::spawn(move || {
+            for version in 0..REBUILDS {
+                // Each rebuild changes the list, so each gives a notice.
+                rebuild_routes(&rebuilding, version % 2 == 1, version + 1);
+            }
+            let _ = done.send(());
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .is_ok(),
+            "the route rebuild never waits for an unread observer"
+        );
+        assert_eq!(
+            route_notices(&notices, "blocked-route-test"),
+            REBUILDS as usize,
+            "every notice waits in the channel"
+        );
     }
 
     #[test]

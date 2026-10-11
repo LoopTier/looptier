@@ -139,16 +139,23 @@ pub enum PeerNoticeKind {
     RoutesChanged,
 }
 
-type PeerObserver = Arc<dyn Fn(&PeerNotice) + Send + Sync>;
+/// The observers of every instance in this process.
+///
+/// LoopTier patch: each observer is the sender of an unbounded channel.
+/// A send never blocks, so no host code runs on a core task.
+struct PeerObservers {
+    /// The key of the next observer.
+    next_key: u64,
+    /// The sender of each observer, by its key.
+    senders: Vec<(u64, std::sync::mpsc::Sender<PeerNotice>)>,
+}
 
-/// The observers of every instance in this process, by their key.
-static PEER_OBSERVERS: std::sync::Mutex<Vec<(u64, PeerObserver)>> =
-    std::sync::Mutex::new(Vec::new());
+static PEER_OBSERVERS: std::sync::Mutex<PeerObservers> = std::sync::Mutex::new(PeerObservers {
+    next_key: 0,
+    senders: Vec::new(),
+});
 
-/// The key of the next observer.
-static NEXT_PEER_OBSERVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn peer_observers() -> std::sync::MutexGuard<'static, Vec<(u64, PeerObserver)>> {
+fn peer_observers() -> std::sync::MutexGuard<'static, PeerObservers> {
     PEER_OBSERVERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -156,50 +163,47 @@ fn peer_observers() -> std::sync::MutexGuard<'static, Vec<(u64, PeerObserver)>> 
 
 /// The registration of one peer observer.
 ///
-/// The drop of the value removes the observer. A notice that runs at the
-/// time of the drop can still reach the observer once.
+/// The drop of the value removes the observer. Its receiver then ends
+/// after the notices that wait in it.
 #[derive(Debug)]
 pub struct PeerObserverHandle(u64);
 
 impl Drop for PeerObserverHandle {
     fn drop(&mut self) {
-        peer_observers().retain(|(key, _)| *key != self.0);
+        peer_observers().senders.retain(|(key, _)| *key != self.0);
     }
 }
 
-/// Give every later peer notice of every instance to `observer`.
+/// Give every later peer notice of every instance to a new observer.
 ///
-/// The core calls the observer on the task that raised the change. The
-/// observer must therefore return at once and must not block.
-pub fn observe_peer_notices(
-    observer: impl Fn(&PeerNotice) + Send + Sync + 'static,
-) -> PeerObserverHandle {
-    let key = NEXT_PEER_OBSERVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    peer_observers().push((key, Arc::new(observer)));
-    PeerObserverHandle(key)
+/// The answer is the registration and the receiver of the notices. The
+/// receiver gets the notices in the order of the changes. The core never
+/// waits for the receiver: the channel has no bound. A receiver that is
+/// never read therefore holds no core task.
+pub fn observe_peer_notices() -> (PeerObserverHandle, std::sync::mpsc::Receiver<PeerNotice>) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut observers = peer_observers();
+    let key = observers.next_key;
+    observers.next_key += 1;
+    observers.senders.push((key, sender));
+    (PeerObserverHandle(key), receiver)
 }
 
 /// Give one peer change to every observer.
 ///
 /// The call builds the network name only when an observer exists. It
-/// calls the observers outside the lock, so an observer can drop its
-/// own registration.
+/// sends under the lock of the list, so all observers get the notices in
+/// one order. A send never blocks. A dropped receiver loses its sender.
 pub(crate) fn publish_peer_notice(network_name: impl FnOnce() -> String, kind: PeerNoticeKind) {
-    let observers: Vec<PeerObserver> = {
-        let observers = peer_observers();
-        if observers.is_empty() {
-            return;
-        }
-        observers
-            .iter()
-            .map(|(_, observer)| Arc::clone(observer))
-            .collect()
-    };
+    let mut observers = peer_observers();
+    if observers.senders.is_empty() {
+        return;
+    }
     let notice = PeerNotice {
         network_name: network_name(),
         kind,
     };
-    for observer in observers {
-        observer(&notice);
-    }
+    observers
+        .senders
+        .retain(|(_, sender)| sender.send(notice.clone()).is_ok());
 }

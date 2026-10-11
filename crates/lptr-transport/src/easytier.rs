@@ -620,14 +620,15 @@ fn state_from_info(info: &serde_json::Value, secret: &str) -> StackState {
 /// Give the sink one reading of the node at the start and one per batch
 /// of notices.
 ///
-/// Each message on `notices` stands for one peer notice of the node.
-/// The call reads the node once, then waits for a notice. At a notice it
-/// takes every notice that waits, reads the node once, and gives the
-/// reading to the sink. A failed read gives no update. The call returns
-/// when every sender of `notices` is gone. It blocks, so a caller runs
-/// it on its own thread.
+/// Each message on `notices` is one peer notice of the core. The call
+/// reads the node once, then waits for a notice that `mine` accepts. At
+/// such a notice it takes every notice that waits, reads the node once,
+/// and gives the reading to the sink. A failed read gives no update. The
+/// call returns when every sender of `notices` is gone. It blocks, so a
+/// caller runs it on its own thread.
 fn follow_notices(
-    notices: &std::sync::mpsc::Receiver<()>,
+    notices: &std::sync::mpsc::Receiver<easytier_core::events::PeerNotice>,
+    mine: impl Fn(&easytier_core::events::PeerNotice) -> bool,
     read: impl Fn() -> Option<PeerUpdate>,
     sink: &PeerSink,
 ) {
@@ -635,8 +636,12 @@ fn follow_notices(
         if let Some(update) = read() {
             sink.send(update);
         }
-        if notices.recv().is_err() {
-            return;
+        loop {
+            match notices.recv() {
+                Ok(notice) if mine(&notice) => break,
+                Ok(_) => {}
+                Err(_) => return,
+            }
         }
         while notices.try_recv().is_ok() {}
     }
@@ -659,15 +664,10 @@ impl NetworkStack for EasytierNode {
     /// the state to the sink. The close of the node drops the observer.
     /// The thread then ends.
     fn watch_peers(&self, sink: PeerSink) -> bool {
-        let (sender, notices) = std::sync::mpsc::channel();
+        // The core sends each notice into the channel of the observer. A
+        // send never blocks a core task.
+        let (observer, notices) = easytier_core::events::observe_peer_notices();
         let network = self.network_name.clone();
-        // The core calls the observer on one of its tasks. A send on an
-        // unbounded channel never blocks that task.
-        let observer = easytier_core::events::observe_peer_notices(move |notice| {
-            if notice.network_name == network {
-                let _ = sender.send(());
-            }
-        });
         let inst_name = self.inst_name.clone();
         let secret = self.secret.clone();
         let spawned = std::thread::Builder::new()
@@ -675,6 +675,7 @@ impl NetworkStack for EasytierNode {
             .spawn(move || {
                 follow_notices(
                     &notices,
+                    |notice| notice.network_name == network,
                     || {
                         collect_info_sync(&inst_name).map(|info| PeerUpdate {
                             state: state_from_info(&info, &secret),
@@ -1500,6 +1501,7 @@ mod tests {
         let follower = std::thread::spawn(move || {
             follow_notices(
                 &notices,
+                |_| true,
                 move || {
                     let reads = counted.fetch_add(1, Ordering::SeqCst) + 1;
                     Some(PeerUpdate {
@@ -1519,7 +1521,12 @@ mod tests {
         });
         wait_for("the start reading", || reads.load(Ordering::SeqCst) == 1);
         for count in 2..=3 {
-            sender.send(()).expect("a notice");
+            sender
+                .send(easytier_core::events::PeerNotice {
+                    network_name: "net".to_string(),
+                    kind: easytier_core::events::PeerNoticeKind::RoutesChanged,
+                })
+                .expect("a notice");
             wait_for("the reading of a notice", || {
                 reads.load(Ordering::SeqCst) == count
             });
