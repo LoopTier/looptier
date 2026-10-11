@@ -182,11 +182,11 @@ pub async fn run(
         Ok(StreamEnd::Stopped) => EXIT_CODE_ERROR,
         Err(ClientError::ServiceStopped) => {
             let text = cat.render_client_error(&ClientError::ServiceStopped);
-            feed.lost(REASON_SERVICE_STOPPED, &text);
+            lost_unless_closed(&mut feed, REASON_SERVICE_STOPPED, &text);
             EXIT_CODE_STOPPED
         }
         Err(ClientError::IpcError(error)) => {
-            feed.lost(&error.code, &cat.render_ipc_error(&error));
+            lost_unless_closed(&mut feed, &error.code, &cat.render_ipc_error(&error));
             EXIT_CODE_ERROR
         }
         Err(error) => report(cat, &error),
@@ -194,6 +194,19 @@ pub async fn run(
     // The lost line can find the closed output too. The watch then ends
     // quietly, as at a change line.
     if feed.closed { 0 } else { code }
+}
+
+/// Print the lost end, or mark the feed closed when stdout has no reader.
+///
+/// The JSON form writes its lost line to stdout, and that write finds a
+/// closed output. The table and line forms write their text on stderr.
+/// They write nothing to stdout there, so they probe stdout first.
+fn lost_unless_closed<W: Write>(feed: &mut Feed<'_, W>, reason: &str, text: &str) {
+    if feed.form != Form::Json && crate::output::stdout_closed() {
+        feed.closed = true;
+        return;
+    }
+    feed.lost(reason, text);
 }
 
 /// Print one failure that ended the watch before its stream, and

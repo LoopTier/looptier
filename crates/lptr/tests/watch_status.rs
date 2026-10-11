@@ -918,7 +918,7 @@ async fn closed_pipe_exit_zero() {
     wait_watches(&daemon, 0, LINE_BOUND).await;
 }
 
-/// One JSON watch whose reader closes the output after the snapshot.
+/// One watch whose reader closes the output after the first line.
 ///
 /// The drop kills and reaps the child, so no watch outlives its case.
 struct ClosedWatch {
@@ -926,9 +926,17 @@ struct ClosedWatch {
     child: Option<Child>,
 }
 
+/// Whether a line is the JSON snapshot line.
+fn is_snapshot(line: &str) -> bool {
+    line.starts_with("{\"event\":\"snapshot\",")
+}
+
 impl ClosedWatch {
-    /// Start `lptr <args>`, read the snapshot line, and close the output.
-    fn spawn(data_dir: &Path, args: &[&str]) -> Self {
+    /// Start `lptr <args>`, read the first line, and close the output.
+    ///
+    /// `first` checks the first line: the snapshot line, or the first
+    /// line of the table.
+    fn spawn(data_dir: &Path, args: &[&str], first: fn(&str) -> bool) -> Self {
         let mut child = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
             .env("LPTR_DATA_DIR", data_dir)
             .env("LC_ALL", "C")
@@ -939,9 +947,9 @@ impl ClosedWatch {
             .spawn()
             .expect("the watch must start");
         let mut reader = BufReader::new(child.stdout.take().expect("a piped output"));
-        let mut first = String::new();
-        reader.read_line(&mut first).expect("the snapshot line");
-        assert!(first.starts_with("{\"event\":\"snapshot\","), "{first}");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("the first line");
+        assert!(first(&line), "the first line: {line:?}");
         drop(reader);
         Self { child: Some(child) }
     }
@@ -989,7 +997,7 @@ fn closed_pipe_then_service_stops() {
     let mut service = ServiceProcess::builder(tmp.path())
         .without_local_discovery()
         .start();
-    let mut watch = ClosedWatch::spawn(tmp.path(), &["status", "--watch", "--json"]);
+    let mut watch = ClosedWatch::spawn(tmp.path(), &["status", "--watch", "--json"], is_snapshot);
     send_signal(service.pid(), libc::SIGKILL);
     assert!(
         service.wait(Duration::from_secs(5)).is_some(),
@@ -1016,11 +1024,63 @@ async fn closed_pipe_then_error_final() {
     let mut watch = ClosedWatch::spawn(
         controller,
         &["point", "paths", &prefix, "--watch", "--json"],
+        is_snapshot,
     );
     wait_watches(&daemon, 1, START_BOUND).await;
     run_ok(controller, &["point", "remove", &prefix]).await;
     let (status, stderr) = watch.wait(START_BOUND);
     assert_eq!(status.code(), Some(0), "a closed output ends with 0");
+    assert!(stderr.is_empty(), "no error text: {stderr}");
+    wait_watches(&daemon, 0, LINE_BOUND).await;
+}
+
+/// The table and line forms end quietly too when the reader closed the
+/// output before the end. A Service stop and an error final then give
+/// exit 0 and no error text. These forms print their lost text on
+/// stderr, so they probe stdout before it.
+///
+/// Falsification: print the lost text without the stdout probe in
+/// `lost_unless_closed` (`crates/lptr/src/watch.rs`). The Service stop
+/// then exits 3, and the exit code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closed_pipe_plain_forms() {
+    let tmp = tempfile::TempDir::new().expect("a data directory");
+    let mut service = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let mut watch = ClosedWatch::spawn(tmp.path(), &["status", "--watch"], |line| {
+        line.starts_with("Point ID:")
+    });
+    send_signal(service.pid(), libc::SIGKILL);
+    assert!(
+        service.wait(Duration::from_secs(5)).is_some(),
+        "the Service ends"
+    );
+    let (status, stderr) = watch.wait(START_BOUND);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "a closed output ends with 0 at a Service stop"
+    );
+    assert!(stderr.is_empty(), "no error text: {stderr}");
+
+    let fixture = Fixture::start(1).await;
+    let controller = fixture.controllers[0].dir();
+    let daemon = Arc::clone(fixture.controllers[0].daemon());
+    let prefix = fixture.target_prefix();
+    let mut watch = ClosedWatch::spawn(
+        controller,
+        &["point", "paths", &prefix, "--watch"],
+        |line| !line.trim().is_empty(),
+    );
+    wait_watches(&daemon, 1, START_BOUND).await;
+    run_ok(controller, &["point", "remove", &prefix]).await;
+    let (status, stderr) = watch.wait(START_BOUND);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "a closed output ends with 0 at an error final"
+    );
     assert!(stderr.is_empty(), "no error text: {stderr}");
     wait_watches(&daemon, 0, LINE_BOUND).await;
 }
