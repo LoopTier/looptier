@@ -1540,6 +1540,7 @@ const SERVICE_KEYS: &[&str] = &[
     "service-logs-since-help",
     "service-logs-since-invalid",
     "service-logs-json-help",
+    "error-service-busy",
 ];
 
 /// Every service manager key exists in English and in each other

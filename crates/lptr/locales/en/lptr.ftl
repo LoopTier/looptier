@@ -119,6 +119,7 @@ error-service-no-reply =
         [one] the service did not answer within { $secs } second. Restart it with: lptr service run
        *[other] the service did not answer within { $secs } seconds. Restart it with: lptr service run
     }
+error-service-busy = the service did not accept the connection. Restart it with: lptr service run
 error-lost-connection = lost connection to the service
 error-protocol = protocol error: { $detail }
 error-invalid-pick-number = invalid pick number

@@ -156,29 +156,30 @@ fn silent_service_reply_deadline() {
     );
 }
 
-/// A busy service prints the no-reply message of the catalog, never the
+/// A busy service prints the busy message of the catalog, never the
 /// text of the operating system. The socket has a full backlog, so each
 /// connect fails at once with `EAGAIN`. The locale is German, so the
-/// line must come from the German catalog.
+/// line must come from the German catalog. The busy key waits for its
+/// translation, so its text is the English fallback after the German
+/// prefix.
 ///
 /// Falsification: map a connect error to `ClientError::Io` again in
 /// `connect_outcome`. The command then prints the English text of the
 /// operating system, and the test goes RED.
 #[test]
-fn a_busy_service_prints_the_catalog_no_reply_line() {
+fn a_busy_service_prints_the_catalog_busy_line() {
     let tmp = TempDir::new().unwrap();
     let _busy = FullBacklogService::listen(tmp.path());
     let german = lptr::i18n::Catalog::load(&["de".parse().expect("a valid language tag")]);
     let expected = format!(
         "{}: {}\n",
         german.error_prefix(),
-        german.render_client_error(&lptr::client::ClientError::NoReply(
-            lptr_ipc::CLIENT_CONNECT_TIMEOUT_SECS
-        ))
+        german.render_client_error(&lptr::client::ClientError::Busy)
     );
-    assert!(
-        expected.contains("Sekunden geantwortet"),
-        "the expected line is German: {expected}"
+    assert_eq!(
+        expected,
+        "Fehler: the service did not accept the connection. Restart it with: lptr service run\n",
+        "the German prefix and the pending busy text"
     );
     let os_text = std::io::Error::from_raw_os_error(libc::EAGAIN).to_string();
     for args in [
@@ -200,7 +201,7 @@ fn a_busy_service_prints_the_catalog_no_reply_line() {
             Some(lptr_ipc::EXIT_CODE_ERROR),
             "{args:?}: {stderr}"
         );
-        assert_eq!(stderr, expected, "{args:?}: the catalog no-reply line");
+        assert_eq!(stderr, expected, "{args:?}: the catalog busy line");
         assert!(
             !stderr.contains(&os_text),
             "{args:?}: no text of the operating system: {stderr}"

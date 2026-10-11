@@ -202,6 +202,15 @@ pub enum ClientError {
     #[error("the service did not answer within {0} seconds. Restart it with: lptr service run")]
     NoReply(u64),
 
+    /// A service socket exists, and the connect to it failed at once.
+    ///
+    /// A full backlog (`EAGAIN`) and every connect error other than a
+    /// missing socket or a refused connection give this error. A service
+    /// may run, so a caller never reads this error as a stopped service.
+    /// A `debug` line keeps the cause of the operating system.
+    #[error("the service did not accept the connection. Restart it with: lptr service run")]
+    Busy,
+
     /// The service closed a reply stream before the final message.
     ///
     /// A long command reads a stream of updates. The service can stop
@@ -245,11 +254,11 @@ async fn connect(data_dir: &Path) -> Result<UnixStream, ClientError> {
 /// listener refuses the connection.
 ///
 /// Every other result means that a service may run. A connect past the
-/// bound, a full backlog (`EAGAIN`), and every other connect error give
-/// [`ClientError::NoReply`] with the bound. The caller thus never reads
-/// a busy service as a stopped one. The command prints the no-reply
-/// message of the catalog, not the text of the operating system. A
-/// `debug` line keeps that text.
+/// bound gives [`ClientError::NoReply`] with the bound. A full backlog
+/// (`EAGAIN`) and every other connect error give [`ClientError::Busy`].
+/// The caller thus never reads a busy service as a stopped one. The
+/// command prints the message of the catalog, not the text of the
+/// operating system. A `debug` line keeps that text.
 fn connect_outcome<T>(
     outcome: Result<std::io::Result<T>, tokio::time::error::Elapsed>,
 ) -> Result<T, ClientError> {
@@ -266,7 +275,7 @@ fn connect_outcome<T>(
         }
         Ok(Err(error)) => {
             lptr_log::emit!(lptr_log::catalog::CLIENT_CONNECT_FAILED, error = error);
-            Err(ClientError::NoReply(CLIENT_CONNECT_TIMEOUT_SECS))
+            Err(ClientError::Busy)
         }
         Err(_) => Err(ClientError::NoReply(CLIENT_CONNECT_TIMEOUT_SECS)),
     }
@@ -1514,8 +1523,8 @@ mod tests {
 
     /// Only a missing socket and a refused connection read as no
     /// service. A connect past its bound, a full backlog (`EAGAIN`), and
-    /// another connect error read as a service that gives no reply. A
-    /// connect error keeps its cause in one `debug` line. A real socket
+    /// another connect error read as a service that may run. A connect
+    /// error gives `Busy` and keeps its cause in one `debug` line. A real socket
     /// file without a listener refuses the connection.
     ///
     /// The clock is paused, so the bound of the connect passes at once.
@@ -1548,8 +1557,8 @@ mod tests {
             let (outcome, lines) =
                 lptr_log::capture::lines(|| connect_outcome::<()>(Ok(Err(error))));
             assert!(
-                matches!(outcome, Err(ClientError::NoReply(secs)) if secs == CLIENT_CONNECT_TIMEOUT_SECS),
-                "{case} is a service with no reply: {outcome:?}"
+                matches!(outcome, Err(ClientError::Busy)),
+                "{case} is a busy service: {outcome:?}"
             );
             let lines: Vec<(&str, String)> = lines
                 .into_iter()

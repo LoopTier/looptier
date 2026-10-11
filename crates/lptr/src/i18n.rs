@@ -249,6 +249,7 @@ impl Catalog {
             ClientError::NoReply(secs) => {
                 self.getn1("error-service-no-reply", "secs", *secs as i64)
             }
+            ClientError::Busy => self.get("error-service-busy"),
             ClientError::ServiceStopped => self.get("error-service-stopped-mid-stream"),
             ClientError::Protocol(detail) => self.get1("error-protocol", "detail", detail),
             ClientError::IpcError(e) => self.render_ipc_error(e),
@@ -1291,6 +1292,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-io-write-file",
     "error-service-io-remove-file",
     "error-service-tool-missing",
+    "error-service-busy",
 ];
 
 /// Collect the message keys of one Fluent catalog.
