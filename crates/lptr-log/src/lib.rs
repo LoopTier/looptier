@@ -150,7 +150,7 @@ mod tests {
     }
 
     /// Under the flag, the key, or the default, an `info` event of another
-    /// target is off and an `info` event of LoopTier is on. `RUST_LOG`
+    /// target is off. An `info` event of LoopTier is on. `RUST_LOG`
     /// replaces the whole filter and can turn another target on.
     ///
     /// Falsification: let `looptier_filter` give the bare level. The

@@ -397,14 +397,14 @@ fn new_records(tools: &FakeTools, before: usize) -> Vec<String> {
 /// A Service that accepts the connection and never answers gives no
 /// session count. `service restart` and `service stop` then refuse with
 /// `sessions_unknown` within 3 s and change nothing. With `--force` each
-/// runs its manager calls. A Service that closes the connection at once
-/// (an IPC error), a Service that answers a body of another type (a
-/// decode error), and a Service with a full backlog (`EAGAIN` at the
-/// connect) each give an uncertain count as well. A refused
+/// runs its manager calls. Three more Services give an uncertain count.
+/// One closes the connection at once (an IPC error). One answers a body
+/// of another type (a decode error). One has a full backlog (`EAGAIN`
+/// at the connect). A refused
 /// connection and a missing socket each count as zero sessions, and the
 /// restart runs. A connect past its bound is the unit test
-/// `client::tests::only_a_missing_or_refused_socket_reads_as_no_service`:
-/// a connect to a Unix socket on Linux never waits, so only a seam
+/// `client::tests::only_a_missing_or_refused_socket_reads_as_no_service`.
+/// A connect to a Unix socket on Linux never waits, so only a seam
 /// reaches that case.
 ///
 /// Falsification: give 0 for a read that times out in
@@ -486,8 +486,8 @@ fn an_uncertain_session_count_refuses_without_force() {
         );
     }
 
-    // A Service that closes the connection at once gives an IPC error,
-    // and a Service that answers a body of another type gives a decode
+    // A Service that closes the connection at once gives an IPC error.
+    // A Service that answers a body of another type gives a decode
     // error. Each count is uncertain.
     drop(silent);
     let undecodable = lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Final {

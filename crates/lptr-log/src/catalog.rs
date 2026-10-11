@@ -696,8 +696,8 @@ mod tests {
         assert_eq!(RelPath::file_name(Path::new("/")).to_string(), "");
     }
 
-    /// A relative text drops the data directory from each path under it,
-    /// writes the folder alone as `.`, and keeps a longer folder name.
+    /// A relative text drops the data directory from each path under it.
+    /// It writes the folder alone as `.` and keeps a longer folder name.
     ///
     /// Falsification: let `replace_folder` return the text unchanged. The
     /// first assertion goes RED.

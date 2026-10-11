@@ -1211,7 +1211,7 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
 /// before the rejoin wait. `service run` hands its discovery handles to
 /// their teardown thread in that hook. The peer of the Session therefore
 /// reads the end of the connection before the discovery unregistration
-/// starts, and the teardown runs beside the later stop steps.
+/// starts. The teardown runs beside the later stop steps.
 ///
 /// The Session comes through the admission of the Service. The drop of
 /// its transport waits until 300 ms after the Session table clears. The
@@ -2819,8 +2819,8 @@ struct CloseIoState {
     pending: tokio::sync::Notify,
     dropped: AtomicBool,
     written: AtomicUsize,
-    /// When set, the drop of the adapter waits for one message on this
-    /// gate (10 s at most) before it releases the real stream.
+    /// A gate for the drop of the adapter. When it is set, the drop waits
+    /// for one message on it, 10 s at most. Then it releases the stream.
     drop_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 

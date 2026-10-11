@@ -163,7 +163,7 @@ pub enum LevelWarning {
 
 /// The prefix of every target of LoopTier.
 ///
-/// The crates of LoopTier start with it, and a catalog line with its own
+/// The crates of LoopTier start with it. A catalog line with its own
 /// target uses a name such as `lptr::tsnet`. A filter directive matches a
 /// target by its prefix, so one directive covers them all.
 pub const LOOPTIER_TARGET: &str = "lptr";

@@ -1483,12 +1483,12 @@ impl Daemon {
         #[cfg(any(test, feature = "test-util"))]
         let task_terminal = Arc::clone(&terminal);
         // The count holds this task until its last value drops. The
-        // shutdown flag stands under the lock above, so a Service stop
-        // either refuses this Session or waits for its task.
+        // shutdown flag stands under the lock above. A Service stop thus
+        // refuses this Session or waits for its task.
         let task_mark = self.session_tasks.enter();
         let task = tokio::spawn(async move {
-            // The mark drops after every other value of the task, so a
-            // stop that waits for the count finds the stream closed.
+            // The mark drops after every other value of the task. A stop
+            // that waits for the count thus finds the stream closed.
             let _mark = task_mark;
             // The share of the task drops last. The stream drops before
             // it on every path, so the end of the connection follows

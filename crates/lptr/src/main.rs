@@ -1021,11 +1021,11 @@ fn parse_cli(cat: &Catalog) -> Cli {
 
 /// Set the help texts of the `service` rows from the catalog.
 ///
-/// The `--force` help of `install`, `uninstall`, `stop`, and `restart`,
-/// the help of `run` and `logs`, and the usage errors of `--log-level`
-/// and `--since` come from the catalog. The walk visits each subcommand
-/// and each argument by name. A renamed command or flag therefore
-/// changes nothing and never panics.
+/// The `--force` help of `install`, `uninstall`, `stop`, and `restart`
+/// comes from the catalog. So does the help of `run` and `logs`. So do
+/// the usage errors of `--log-level` and `--since`. The walk visits each
+/// subcommand and each argument by name. A renamed command or flag
+/// therefore changes nothing and never panics.
 fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
     command.mut_subcommands(|group| {
         if group.get_name() != "service" {

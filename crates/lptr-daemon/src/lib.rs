@@ -6653,8 +6653,8 @@ mod tests {
     /// The display name appears at `debug` only. A rejoin error names
     /// each path relative to the data directory.
     ///
-    /// The case renders the real lines of the rejoin with a display name
-    /// and an error that holds a home path.
+    /// The case renders the real lines of the rejoin. The profile has a
+    /// display name, and the error holds a home path.
     ///
     /// Falsification: pass the error text as it is to
     /// `PROFILE_REJOIN_FAILED` in `log_rejoin_outcome`. The home path then
