@@ -302,7 +302,7 @@ fn run_with_readers(
     };
     let output = read_tool(&mut child, deadline, start_reader);
     // Each path after the spawn comes here: an exit, the bound, a read
-    // error, and a reader that did not start.
+    // error, or a failed reader start.
     let stopped = stop_and_reap(&mut child);
     let output = output.map_err(io_error)?;
     stopped.map_err(io_error)?;
