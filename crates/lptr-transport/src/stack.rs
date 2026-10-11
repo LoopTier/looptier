@@ -78,29 +78,42 @@ impl std::fmt::Debug for PeerSink {
     }
 }
 
-/// Give the sink one reading of the node per batch of reports.
+/// The largest frame that [`follow_frames`] takes, in bytes.
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Give the sink one update per frame of the node.
 ///
-/// A node writes one byte to `reports` per change that it reports. The
-/// call reads every byte that waits, reads the node once with `read`,
-/// and gives the reading to the sink. It returns at the end of
-/// `reports`: the node closed its end. A failed read of the node gives
-/// no update. The call blocks, so a caller runs it on its own thread.
-pub fn follow_reports(
+/// A node writes one frame to `reports` per change that it reports. A
+/// frame is a four-byte big-endian length and that many bytes. Each
+/// frame holds the state of the node after its change, so `parse` builds
+/// the update from the frame alone. The call never reads the node. A
+/// frame that `parse` refuses gives no update. The call returns at the
+/// end of `reports`: the node closed its end. It also returns at a read
+/// error or at a frame above the size bound. The call blocks, so a
+/// caller runs it on its own thread.
+pub fn follow_frames(
     mut reports: impl std::io::Read,
-    read: impl Fn() -> Option<PeerUpdate>,
+    parse: impl Fn(&[u8]) -> Option<PeerUpdate>,
     sink: &PeerSink,
 ) {
-    let mut batch = [0u8; 64];
+    let mut length = [0u8; 4];
+    let mut body = Vec::new();
     loop {
-        match reports.read(&mut batch) {
-            Ok(0) => return,
-            Ok(_) => {
-                if let Some(update) = read() {
-                    sink.send(update);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return,
+        if reports.read_exact(&mut length).is_err() {
+            return;
+        }
+        let Ok(size) = usize::try_from(u32::from_be_bytes(length)) else {
+            return;
+        };
+        if size > MAX_FRAME_BYTES {
+            return;
+        }
+        body.resize(size, 0);
+        if reports.read_exact(&mut body).is_err() {
+            return;
+        }
+        if let Some(update) = parse(&body) {
+            sink.send(update);
         }
     }
 }
@@ -267,58 +280,64 @@ mod tests {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
-    /// Each report gives one reading of the node and one update. The
-    /// end of the pipe ends the reader.
+    /// Write one frame with the given text.
+    fn frame(writer: &mut impl Write, text: &str) {
+        let length = u32::try_from(text.len()).expect("a short frame");
+        writer.write_all(&length.to_be_bytes()).expect("a length");
+        writer.write_all(text.as_bytes()).expect("a body");
+    }
+
+    /// Each frame gives one update, built from the frame alone. A burst
+    /// with no wait between the frames keeps every frame: an add and then
+    /// a remove give both updates. The end of the pipe ends the reader.
     ///
-    /// Falsification: skip the `send` call in `follow_reports`. The
-    /// update count goes RED.
+    /// Falsification: skip the `send` call in `follow_frames`. The
+    /// update list stays empty and goes RED.
     #[test]
-    fn each_report_gives_one_update() {
+    fn each_frame_gives_one_update() {
         let (reader, mut writer) = std::io::pipe().expect("a pipe");
+        // The whole burst waits in the pipe before the reader runs.
+        frame(&mut writer, "100.64.0.1");
+        frame(&mut writer, "");
+        frame(&mut writer, "refused");
+        frame(&mut writer, "100.64.0.2");
+        drop(writer);
         let updates = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&updates);
         let sink = PeerSink::new(move |update: PeerUpdate| {
-            seen.lock().expect("the updates").push(update.peers.len());
+            let addresses: Vec<String> =
+                update.peers.into_iter().map(|peer| peer.address).collect();
+            seen.lock().expect("the updates").push(addresses);
         });
-        let reads = Arc::new(Mutex::new(0usize));
-        let counted = Arc::clone(&reads);
-        let thread = std::thread::spawn(move || {
-            follow_reports(
-                reader,
-                move || {
-                    let mut reads = counted.lock().expect("the reads");
-                    *reads += 1;
-                    Some(PeerUpdate {
-                        state: StackState::Joined,
-                        peers: vec![
-                            OverlayPeer {
-                                name: "node".to_string(),
-                                address: "100.64.0.1".to_string(),
-                                presence: "online".to_string(),
-                            };
-                            *reads
-                        ],
-                    })
-                },
-                &sink,
-            );
-        });
-        for count in 1..=3 {
-            writer.write_all(&[1]).expect("a report");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while *reads.lock().expect("the reads") < count {
-                assert!(std::time::Instant::now() < deadline, "the report is read");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-        drop(writer);
-        thread
-            .join()
-            .expect("the reader ends at the end of the pipe");
+        follow_frames(
+            reader,
+            |body| {
+                let text = std::str::from_utf8(body).ok()?;
+                if text == "refused" {
+                    return None;
+                }
+                Some(PeerUpdate {
+                    state: StackState::Joined,
+                    peers: text
+                        .split_terminator(',')
+                        .map(|address| OverlayPeer {
+                            name: "node".to_string(),
+                            address: address.to_string(),
+                            presence: "online".to_string(),
+                        })
+                        .collect(),
+                })
+            },
+            &sink,
+        );
         assert_eq!(
             *updates.lock().expect("the updates"),
-            [1, 2, 3],
-            "one update per report, in order"
+            [
+                vec!["100.64.0.1".to_string()],
+                Vec::new(),
+                vec!["100.64.0.2".to_string()],
+            ],
+            "one update per frame, in order"
         );
     }
 }

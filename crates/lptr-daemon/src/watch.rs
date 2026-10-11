@@ -1590,10 +1590,15 @@ impl WatchView for NetworkLocalView {
         marks: &'a mut SnapshotMarks,
     ) -> SnapshotFuture<'a> {
         Box::pin(async move {
-            // The follower starts before the reading, so an interface
-            // event during the reading gives a later reading.
-            self.follower = Some(daemon.follow_local_interfaces());
-            let probe = router::probe_local_network(daemon).await?;
+            // The follower starts before the reading. With a source it
+            // holds the reading of its start, and each later message
+            // gives a later reading.
+            let follower = daemon.follow_local_interfaces().await;
+            let probe = match follower.reading() {
+                Some(reading) => reading,
+                None => router::probe_local_network(daemon).await?,
+            };
+            self.follower = Some(follower);
             {
                 let mut registry = daemon.network_registry().lock().map_err(|_| poisoned())?;
                 registry.refresh_local(&probe);
@@ -3195,9 +3200,10 @@ mod tests {
         );
     }
 
-    /// The follower of the host interfaces reads the host once per event
-    /// and gives the reading to the registry. The registry publishes it.
-    /// The follower ends with its last holder.
+    /// The follower of the host interfaces takes one reading at its start
+    /// and one per event, and gives each event reading to the registry.
+    /// The registry publishes it. A burst keeps every reading. The
+    /// follower ends with its last holder.
     ///
     /// Falsification: drop the `emit` call in `Registry::refresh_local`.
     /// The event assertion goes RED.
@@ -3207,25 +3213,36 @@ mod tests {
         let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
         let reads = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&reads);
+        let reading = |last: u8| LocalProbe {
+            primary_ip: Some(format!("192.0.2.{last}")),
+            interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
+        };
         daemon.set_local_probe(Arc::new(move || {
-            let n = counted.fetch_add(1, Ordering::SeqCst);
-            LocalProbe {
-                primary_ip: Some(format!("192.0.2.{}", n + 1)),
-                interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
-            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            reading(1)
         }));
         let mut subscription = daemon.changes().subscribe(&[Source::Network]);
-        let follower = daemon.follow_local_interfaces();
-        assert!(daemon.nudge_local_interfaces(), "the follower runs");
-        let event = next_of(&mut subscription).await.expect("the reading");
-        let Change::LocalInterface(probe) = event.change else {
-            panic!("a reading of the host: {:?}", event.change);
-        };
-        assert_eq!(probe.primary_ip.as_deref(), Some("192.0.2.1"));
-        assert_eq!(reads.load(Ordering::SeqCst), 1, "one read per event");
+        let follower = daemon.follow_local_interfaces().await;
+        assert_eq!(follower.reading(), Some(reading(1)), "the start reading");
+        assert!(
+            daemon.nudge_local_interfaces(reading(2)),
+            "the follower runs"
+        );
+        assert!(
+            daemon.nudge_local_interfaces(reading(3)),
+            "the follower runs"
+        );
+        for last in [2, 3] {
+            let event = next_of(&mut subscription).await.expect("the reading");
+            let Change::LocalInterface(probe) = event.change else {
+                panic!("a reading of the host: {:?}", event.change);
+            };
+            assert_eq!(probe, reading(last), "each event keeps its reading");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "one read at the start");
         drop(follower);
         assert!(
-            !daemon.nudge_local_interfaces(),
+            !daemon.nudge_local_interfaces(reading(4)),
             "the follower ends with its last holder"
         );
     }

@@ -561,30 +561,35 @@ fn discovered(id: lptr_identity::DeviceId, port: u16) -> DiscoveredPoint {
     }
 }
 
+/// The reading of the wired test interface.
+fn wired() -> LocalProbe {
+    LocalProbe {
+        primary_ip: Some("192.0.2.10".to_string()),
+        interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
+    }
+}
+
+/// The reading of the wireless test interface.
+fn wireless() -> LocalProbe {
+    LocalProbe {
+        primary_ip: Some("192.0.2.20".to_string()),
+        interface: (Some("Wi-Fi".to_string()), Some("wlan9".to_string())),
+    }
+}
+
 /// Replace the reader of the host interfaces of one Service.
 ///
-/// The reader answers the interface that `wifi` names and counts its
-/// reads. The case sets `wifi` to change the interface state.
-fn fake_interfaces(daemon: &Daemon) -> (Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>) {
+/// The reader answers the wired interface and counts its reads. The
+/// follower of the interface events then takes the readings that the
+/// case gives to `nudge_local_interfaces`, not the kernel messages.
+fn fake_interfaces(daemon: &Daemon) -> Arc<AtomicUsize> {
     let reads = Arc::new(AtomicUsize::new(0));
-    let wifi = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let counted = Arc::clone(&reads);
-    let switch = Arc::clone(&wifi);
     daemon.set_local_probe(Arc::new(move || {
         counted.fetch_add(1, Ordering::SeqCst);
-        if switch.load(Ordering::SeqCst) {
-            LocalProbe {
-                primary_ip: Some("192.0.2.20".to_string()),
-                interface: (Some("Wi-Fi".to_string()), Some("wlan9".to_string())),
-            }
-        } else {
-            LocalProbe {
-                primary_ip: Some("192.0.2.10".to_string()),
-                interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
-            }
-        }
+        wired()
     }));
-    (reads, wifi)
+    reads
 }
 
 /// Let one link request of an unlinked Point arrive at a Service.
@@ -1253,7 +1258,7 @@ async fn network_local_changes() {
     let mut service = Service::start();
     service.serve_ipc();
     let daemon = service.daemon();
-    let (reads, wifi) = fake_interfaces(daemon);
+    let reads = fake_interfaces(daemon);
     let mut watch = WatchChild::spawn(
         service.dir(),
         &["network", "local", "--watch", "--json"],
@@ -1289,12 +1294,16 @@ async fn network_local_changes() {
         (Some("discovered_count"), &serde_json::json!(0))
     );
 
-    // The interface changes: the follower reads the host once.
-    wifi.store(true, Ordering::SeqCst);
+    // A burst of two kernel messages with no wait between them: the
+    // host moves to Wi-Fi and back. Each message gives its own lines.
     let recorded = Instant::now();
-    assert!(daemon.nudge_local_interfaces(), "the follower runs");
+    assert!(
+        daemon.nudge_local_interfaces(wireless()),
+        "the follower runs"
+    );
+    assert!(daemon.nudge_local_interfaces(wired()), "the follower runs");
     let mut fields = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..8 {
         let (at, line) = watch.next(START_BOUND);
         within_a_second(at, recorded, "the interface line");
         let change = check_change_line(&line);
@@ -1303,21 +1312,26 @@ async fn network_local_changes() {
             change["value"].clone(),
         ));
     }
+    let field = |key: &str, value: &str| (key.to_string(), serde_json::json!(value));
     assert_eq!(
         fields,
         [
-            ("state".to_string(), serde_json::json!("wifi")),
-            ("interface_type".to_string(), serde_json::json!("Wi-Fi")),
-            ("interface_name".to_string(), serde_json::json!("wlan9")),
-            ("local_ip".to_string(), serde_json::json!("192.0.2.20")),
+            field("state", "wifi"),
+            field("interface_type", "Wi-Fi"),
+            field("interface_name", "wlan9"),
+            field("local_ip", "192.0.2.20"),
+            field("state", "ethernet"),
+            field("interface_type", "Ethernet"),
+            field("interface_name", "eth9"),
+            field("local_ip", "192.0.2.10"),
         ],
-        "one field line per changed key, in key order"
+        "one field line per changed key and message, in key order"
     );
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
         reads.load(Ordering::SeqCst),
-        2,
-        "one read for the snapshot and one for the event, no interval read"
+        1,
+        "one read for the snapshot; each message carries its reading; no interval read"
     );
     assert!(
         watch.try_next(Duration::from_millis(100)).is_none(),
@@ -1325,7 +1339,7 @@ async fn network_local_changes() {
     );
     drop(watch);
     let deadline = Instant::now() + START_BOUND;
-    while daemon.nudge_local_interfaces() {
+    while daemon.nudge_local_interfaces(wired()) {
         assert!(
             Instant::now() < deadline,
             "the follower ends with the watch"
@@ -1360,8 +1374,11 @@ async fn network_peers_changes() {
         "the snapshot reads the peers and the state once"
     );
 
+    // A burst of two reports with no wait between them: the peer comes
+    // and goes. Each report gives its own line.
     let recorded = Instant::now();
     stack.report(StackState::Joining, &["100.64.3.1"]);
+    stack.report(StackState::Joining, &[]);
     let (at, line) = watch.next(START_BOUND);
     within_a_second(at, recorded, "the peer line");
     let added = check_change_line(&line);
@@ -1369,7 +1386,6 @@ async fn network_peers_changes() {
         (added["kind"].as_str(), added["row"]["address"].as_str()),
         (Some("added"), Some("100.64.3.1"))
     );
-    stack.report(StackState::Joining, &[]);
     let removed = check_change_line(&watch.next(START_BOUND).1);
     assert_eq!(
         (removed["kind"].as_str(), removed["row"]["address"].as_str()),

@@ -4,11 +4,14 @@
 // of an embedded node.
 //
 // `network peers --watch` follows the peers of a node. The node reports
-// every change of its state and of its network map on the IPN bus. The
-// host program gives this package the write end of a pipe. A goroutine
-// watches the bus. It writes one byte to the pipe per report with a
-// state or a network map. The host reads the node once per byte. It
-// never reads the node at an interval.
+// every change of its state, its network map, and its health on the IPN
+// bus. The host program gives this package the write end of a pipe. A
+// goroutine watches the bus. It keeps the state, the peers, and the
+// health of the messages, in the order of the messages. For each
+// message with one of the three it writes one frame to the pipe. A
+// frame holds the state after that message, in the form of the status
+// JSON. The host builds its update from the frame alone. It never reads
+// the node after a message.
 //
 // The goroutine owns the write end and closes it at its end. The bus
 // watch ends at the close of the node. A write ends when the host
@@ -20,13 +23,84 @@ import "C"
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"os"
+	"sort"
 
+	"tailscale.com/health"
 	"tailscale.com/ipn"
+	"tailscale.com/net/tsaddr"
+	"tailscale.com/types/netmap"
 )
 
-// peerReport is the byte that one report of the node writes.
-const peerReport = 1
+// peerFrame is the state of the node after one bus message.
+//
+// The field names match the status JSON, so the host maps a frame with
+// the functions that map a status.
+type peerFrame struct {
+	// BackendState is the name of the backend state.
+	BackendState string
+	// Peer holds the peers of the network map, by node key.
+	Peer map[string]peerFrameEntry
+	// Health holds the text of each health warning.
+	Health []string
+}
+
+// peerFrameEntry is one peer of a frame, with the fields of the status.
+type peerFrameEntry struct {
+	HostName     string
+	DNSName      string
+	TailscaleIPs []string
+	Online       bool
+}
+
+// peersOf maps the peers of a network map as the status maps them.
+//
+// The status lists each single Tailscale address of a peer, in the
+// order of the node. The host name comes from the host info.
+func peersOf(nm *netmap.NetworkMap) map[string]peerFrameEntry {
+	peers := make(map[string]peerFrameEntry, len(nm.Peers))
+	for _, p := range nm.Peers {
+		ips := make([]string, 0, p.Addresses().Len())
+		for i := range p.Addresses().Len() {
+			addr := p.Addresses().At(i)
+			if addr.IsSingleIP() && tsaddr.IsTailscaleIP(addr.Addr()) {
+				ips = append(ips, addr.Addr().String())
+			}
+		}
+		peers[p.Key().String()] = peerFrameEntry{
+			HostName:     p.Hostinfo().Hostname(),
+			DNSName:      p.Name(),
+			TailscaleIPs: ips,
+			Online:       p.Online().Get(),
+		}
+	}
+	return peers
+}
+
+// healthOf lists the text of each warning of a health state, sorted.
+func healthOf(st *health.State) []string {
+	texts := make([]string, 0, len(st.Warnings))
+	for _, warning := range st.Warnings {
+		texts = append(texts, warning.Text)
+	}
+	sort.Strings(texts)
+	return texts
+}
+
+// writeFrame writes one frame: a four-byte big-endian length and the
+// JSON text of the frame.
+func writeFrame(out *os.File, frame *peerFrame) error {
+	body, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 4, 4+len(body))
+	binary.BigEndian.PutUint32(buf, uint32(len(body)))
+	_, err = out.Write(append(buf, body...))
+	return err
+}
 
 // TsnetWatchPeers starts the peer subscription of one node.
 //
@@ -48,7 +122,8 @@ func TsnetWatchPeers(sd C.int, fd C.int) C.int {
 		return s.recErr(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialNetMap)
+	opts := ipn.NotifyInitialState | ipn.NotifyInitialNetMap | ipn.NotifyInitialHealthState
+	watcher, err := lc.WatchIPNBus(ctx, opts)
 	if err != nil {
 		cancel()
 		out.Close()
@@ -58,15 +133,25 @@ func TsnetWatchPeers(sd C.int, fd C.int) C.int {
 		defer cancel()
 		defer watcher.Close()
 		defer out.Close()
+		frame := peerFrame{BackendState: ipn.NoState.String()}
 		for {
 			notify, err := watcher.Next()
 			if err != nil {
 				return
 			}
-			if notify.State == nil && notify.NetMap == nil {
+			if notify.State == nil && notify.NetMap == nil && notify.Health == nil {
 				continue
 			}
-			if _, err := out.Write([]byte{peerReport}); err != nil {
+			if notify.State != nil {
+				frame.BackendState = notify.State.String()
+			}
+			if notify.NetMap != nil {
+				frame.Peer = peersOf(notify.NetMap)
+			}
+			if notify.Health != nil {
+				frame.Health = healthOf(notify.Health)
+			}
+			if err := writeFrame(out, &frame); err != nil {
 				return
 			}
 		}

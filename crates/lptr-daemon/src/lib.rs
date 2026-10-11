@@ -665,6 +665,11 @@ pub struct Daemon {
     /// test replaces the reader, so a case sets the interface state that
     /// the Service reads.
     local_probe: Mutex<network::local_watch::ProbeFn>,
+    /// Whether a test replaced the reader of the host interfaces.
+    ///
+    /// The follower then takes its readings from the test, not from the
+    /// kernel.
+    local_injected: std::sync::atomic::AtomicBool,
     /// The follower of the host interface events, while a watch holds
     /// it.
     local_watch: Mutex<std::sync::Weak<network::local_watch::LocalWatch>>,
@@ -2046,6 +2051,7 @@ impl Daemon {
             dial_gates: Mutex::new(HashMap::new()),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
             local_probe: Mutex::new(Arc::new(network::local_status::probe_local)),
+            local_injected: std::sync::atomic::AtomicBool::new(false),
             local_watch: Mutex::new(std::sync::Weak::new()),
             overlay_peers: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(test, feature = "test-util"))]
@@ -2462,52 +2468,62 @@ impl Daemon {
     /// Replace the reader of the host interfaces. Test use only.
     ///
     /// A case then sets the interface state that the Service reads, and
-    /// it counts the reads.
+    /// it counts the reads. The follower of the interface events then
+    /// takes its readings from [`Daemon::nudge_local_interfaces`], not
+    /// from the kernel.
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_local_probe(&self, probe: network::local_watch::ProbeFn) {
         *self
             .local_probe
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = probe;
+        self.local_injected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a test replaced the reader of the host interfaces.
+    pub(crate) fn local_reader_injected(&self) -> bool {
+        self.local_injected
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Hold the follower of the host interface events.
     ///
-    /// The first holder starts the follower. Every later holder shares
-    /// it. The drop of the last holder ends it.
-    pub(crate) fn follow_local_interfaces(
+    /// The first holder starts the follower and waits for its first
+    /// reading. Every later holder shares it. The drop of the last holder
+    /// ends it.
+    pub(crate) async fn follow_local_interfaces(
         self: &Arc<Self>,
     ) -> Arc<network::local_watch::LocalWatch> {
-        let mut slot = self
+        let running = self
             .local_watch
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(running) = slot.upgrade() {
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        if let Some(running) = running {
             return running;
         }
-        let started = network::local_watch::LocalWatch::start(Arc::downgrade(self));
-        *slot = Arc::downgrade(&started);
+        let started = network::local_watch::LocalWatch::start(self).await;
+        *self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&started);
         started
     }
 
     /// Report one host interface event to the running follower. Test use
     /// only.
     ///
-    /// The event stands for a kernel report. The answer is whether a
-    /// follower runs.
+    /// The reading stands for the host state after one kernel message.
+    /// The answer is whether a follower runs and takes the reading.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn nudge_local_interfaces(&self) -> bool {
-        let slot = self
+    pub fn nudge_local_interfaces(&self, reading: network::local_status::LocalProbe) -> bool {
+        let running = self
             .local_watch
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match slot.upgrade() {
-            Some(running) => {
-                running.nudge();
-                true
-            }
-            None => false,
-        }
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        running.is_some_and(|running| running.inject(reading))
     }
 
     /// The peers and the state that each overlay node reported last.

@@ -38,6 +38,9 @@ Each `PeerNotice` holds the network name of the instance and the kind of change.
 `CorePeerContext::issue_event` gives each peer event to the observers.
 The route service gives a `RoutesChanged` notice after a route table rebuild.
 It does so only when the listed peers or their info versions changed.
+The first rebuild of a route service always gives one.
+The notice carries a copy of the route list, so a host needs no read of its own.
+The last list of each running route service stays kept, and a new observer gets it first.
 A host that cannot install the instance event sink uses these notices.
 The instance event sink, the peer event channel, and the route table remain unchanged.
 The patch adds no timer, no protocol message, and no network behavior.
