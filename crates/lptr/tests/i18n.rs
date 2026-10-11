@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::lptr_cmd;
+use common::{FullBacklogService, lptr_cmd};
 use tempfile::TempDir;
 
 /// Build an `lptr service status` command with `LC_ALL` set and the
@@ -165,7 +165,12 @@ fn unsupported_locale_selects_english() {
 // ---------------------------------------------------------------------------
 
 /// A socket that accepts but stays silent triggers the not-responding
-/// exit code 1 within the read timeout (~2 s).
+/// exit code 1 within the read timeout (~2 s). A socket with a full
+/// backlog is a busy service. It gives the same line and exit code, not
+/// the stopped state.
+///
+/// Falsification: read `ClientError::Busy` as `Stopped` in the probe of
+/// `service status`. The busy step then exits 3, and the test goes RED.
 #[test]
 fn service_status_not_responding() {
     let tmp = TempDir::new().unwrap();
@@ -188,6 +193,29 @@ fn service_status_not_responding() {
     assert!(
         stderr.contains("not responding"),
         "silent socket must produce not-responding, got: {stderr}"
+    );
+
+    drop(_listener);
+    std::fs::remove_file(&sock_path).unwrap();
+    let _busy = FullBacklogService::listen(tmp.path());
+    let output = lptr_cmd(tmp.path())
+        .args(["service", "status"])
+        .env("LC_ALL", "en_US.UTF-8")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "a busy service: {stderr}");
+    assert!(
+        stderr.contains("service: not responding"),
+        "a busy service is not responding, got: {stderr}"
+    );
+    assert!(
+        !stdout.contains("service: stopped"),
+        "a busy service is no stopped service, got: {stdout}"
     );
 }
 
