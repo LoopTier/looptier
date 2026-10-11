@@ -1022,7 +1022,10 @@ impl PeerContext for CorePeerContext {
         };
         let _ = self.peer_events.send(context_event);
         // LoopTier patch: give the event to the process-wide observers.
-        crate::events::publish_peer_notice(|| self.network_name(), notice);
+        crate::events::publish_peer_notice(
+            || (*self.instance_id().as_bytes(), self.network_name()),
+            notice,
+        );
         let event = match event {
             PeerEvent::PeerAdded(peer_id) => CoreEvent::PeerAdded(peer_id),
             PeerEvent::PeerRemoved(peer_id) => CoreEvent::PeerRemoved(peer_id),
@@ -1376,16 +1379,29 @@ pub(crate) mod tests {
         ));
     }
 
-    /// The peer notices that wait in `notices` for the named network.
-    fn notice_kinds(
+    /// The peer notices that wait in `notices` for the named network,
+    /// with the instance identifier of each.
+    fn notices_of(
         notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
         network_name: &str,
-    ) -> Vec<PeerNoticeKind> {
+    ) -> Vec<([u8; 16], PeerNoticeKind)> {
         notices
             .try_iter()
             // Other tests raise events in the same process.
             .filter(|notice| notice.network_name == network_name)
-            .map(|notice| notice.kind)
+            .map(|notice| (notice.instance_id, notice.kind))
+            .collect()
+    }
+
+    /// The kinds of the peer notices that wait in `notices` for the named
+    /// network.
+    fn notice_kinds(
+        notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
+        network_name: &str,
+    ) -> Vec<PeerNoticeKind> {
+        notices_of(notices, network_name)
+            .into_iter()
+            .map(|(_, kind)| kind)
             .collect()
     }
 
@@ -1396,6 +1412,7 @@ pub(crate) mod tests {
     async fn core_peer_context_gives_each_peer_event_to_the_process_observers() {
         let mut snapshot = submitted_snapshot("notices", false);
         snapshot.runtime.network_identity.network_name = "peer-notice-test".to_owned();
+        snapshot.runtime.core.node.instance_id = Some([5; 16]);
         let context = CorePeerContext::new(
             submitted_config(snapshot),
             Arc::new(()),
@@ -1411,13 +1428,14 @@ pub(crate) mod tests {
         context.issue_event(PeerEvent::PeerAdded(8));
 
         assert_eq!(
-            notice_kinds(&notices, "peer-notice-test"),
+            notices_of(&notices, "peer-notice-test"),
             [
-                PeerNoticeKind::PeerAdded(7),
-                PeerNoticeKind::PeerConnAdded,
-                PeerNoticeKind::PeerConnRemoved,
-                PeerNoticeKind::PeerRemoved(7),
-            ]
+                ([5; 16], PeerNoticeKind::PeerAdded(7)),
+                ([5; 16], PeerNoticeKind::PeerConnAdded),
+                ([5; 16], PeerNoticeKind::PeerConnRemoved),
+                ([5; 16], PeerNoticeKind::PeerRemoved(7)),
+            ],
+            "each notice names the instance"
         );
     }
 

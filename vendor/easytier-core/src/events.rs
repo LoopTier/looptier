@@ -110,6 +110,11 @@ impl CoreEventSink for () {
 /// interface cannot install that sink. It observes these notices instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerNotice {
+    /// The instance identifier of the instance that raised the change.
+    ///
+    /// Two instances of one network in one process tell their notices
+    /// apart by this value.
+    pub instance_id: [u8; 16],
     /// The network name of the instance that raised the change.
     pub network_name: String,
     /// The change itself.
@@ -221,16 +226,22 @@ pub fn observe_peer_notices() -> (PeerObserverHandle, std::sync::mpsc::Receiver<
 
 /// Give one peer change to every observer.
 ///
-/// The call builds the network name only when an observer exists. It
-/// sends under the lock of the list, so all observers get the notices in
-/// one order. A send never blocks. A dropped receiver loses its sender.
-pub(crate) fn publish_peer_notice(network_name: impl FnOnce() -> String, kind: PeerNoticeKind) {
+/// `instance` gives the instance identifier and the network name of the
+/// instance. The call runs it only when an observer exists. It sends
+/// under the lock of the list, so all observers get the notices in one
+/// order. A send never blocks. A dropped receiver loses its sender.
+pub(crate) fn publish_peer_notice(
+    instance: impl FnOnce() -> ([u8; 16], String),
+    kind: PeerNoticeKind,
+) {
     let mut observers = peer_observers();
     if observers.senders.is_empty() {
         return;
     }
+    let (instance_id, network_name) = instance();
     let notice = PeerNotice {
-        network_name: network_name(),
+        instance_id,
+        network_name,
         kind,
     };
     observers
@@ -252,9 +263,15 @@ pub(crate) fn route_list_key() -> u64 {
 /// The call keeps the notice also without an observer: a later observer
 /// gets it first. It sends under the lock of the list, as
 /// [`publish_peer_notice`] does.
-pub(crate) fn publish_route_list(key: u64, network_name: String, routes: Vec<PeerRoute>) {
+pub(crate) fn publish_route_list(
+    key: u64,
+    instance_id: [u8; 16],
+    network_name: String,
+    routes: Vec<PeerRoute>,
+) {
     let mut observers = peer_observers();
     let notice = PeerNotice {
+        instance_id,
         network_name,
         kind: PeerNoticeKind::RoutesChanged(routes),
     };

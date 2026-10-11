@@ -3394,6 +3394,7 @@ dependencies = [
  "easytier-core",
  "easytier-ffi",
  "futures-util",
+ "getrandom 0.4.3",
  "libc",
  "lptr-identity",
  "lptr-transport",

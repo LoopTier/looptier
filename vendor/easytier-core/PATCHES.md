@@ -34,7 +34,7 @@ Secure-mode protocol and cryptographic behavior remain unchanged.
 A host registers one with `observe_peer_notices` and reads the returned receiver.
 Each observer is the sender of an unbounded channel, so a send never blocks a core task.
 The drop of the returned handle removes the sender.
-Each `PeerNotice` holds the network name of the instance and the kind of change.
+Each `PeerNotice` holds the instance identifier, the network name of the instance, and the kind of change.
 `CorePeerContext::issue_event` gives each peer event to the observers.
 The route service gives a `RoutesChanged` notice after a route table rebuild.
 It does so only when the listed peers or their info versions changed.

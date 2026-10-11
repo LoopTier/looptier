@@ -2764,7 +2764,12 @@ impl PeerRouteServiceImpl {
             })
             .collect();
         routes.sort_unstable_by_key(|route| route.peer_id);
-        crate::events::publish_route_list(self.route_list_key, self.context.network_name(), routes);
+        crate::events::publish_route_list(
+            self.route_list_key,
+            *self.context.instance_id().as_bytes(),
+            self.context.network_name(),
+            routes,
+        );
     }
 
     fn update_foreign_network_owner_map(&self) {

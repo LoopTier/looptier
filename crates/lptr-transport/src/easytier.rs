@@ -156,11 +156,11 @@ fn spawn_completion_dispatcher(state: Arc<SessionState>) -> Result<(), Transport
 /// One embedded EasyTier instance with a long-lived data-plane session.
 pub struct EasytierNode {
     inst_name: String,
-    /// The network name of this instance.
+    /// The instance identifier of this instance.
     ///
-    /// A peer notice of the core names its network. The peer watch of
-    /// the node follows the notices of this name.
-    network_name: String,
+    /// A peer notice of the core names its instance. The peer watch of
+    /// the node follows the notices of this identifier.
+    instance_id: [u8; 16],
     session: Arc<SessionState>,
     /// The network secret of this instance.
     ///
@@ -465,10 +465,15 @@ impl EasytierNode {
             });
         }
 
+        let instance_id = new_instance_id()?;
         let mut config = toml::map::Map::new();
         config.insert(
             "instance_name".into(),
             toml::Value::String(inst_name.into()),
+        );
+        config.insert(
+            "instance_id".into(),
+            toml::Value::String(uuid_text(&instance_id)),
         );
         // The config schema keeps the network name and the secret in a
         // `network_identity` table. The parser ignores an unknown
@@ -625,13 +630,38 @@ impl EasytierNode {
 
         Ok(Self {
             inst_name: inst_name.to_string(),
-            network_name: network_name.to_string(),
+            instance_id,
             session,
             secret: secret.to_string(),
             close_started: std::sync::atomic::AtomicBool::new(false),
             peer_observers: Mutex::new(Vec::new()),
         })
     }
+}
+
+/// A new random instance identifier, in the form of a version 4 UUID.
+fn new_instance_id() -> Result<[u8; 16], TransportError> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(|error| TransportError::Io {
+        context: "easytier instance identifier".into(),
+        source: std::io::Error::other(error.to_string()),
+    })?;
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Ok(id)
+}
+
+/// The text form of a UUID: 8-4-4-4-12 hexadecimal digits.
+fn uuid_text(id: &[u8; 16]) -> String {
+    let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
 /// Map the collected instance info to the state of the node.
@@ -700,11 +730,11 @@ impl NetworkStack for EasytierNode {
         // The core sends each notice into the channel of the observer. A
         // send never blocks a core task.
         let (observer, notices) = easytier_core::events::observe_peer_notices();
-        let network = self.network_name.clone();
+        let instance_id = self.instance_id;
         let spawned = std::thread::Builder::new()
             .name("et-peers".into())
             .spawn(move || {
-                follow_notices(&notices, |notice| notice.network_name == network, &sink);
+                follow_notices(&notices, |notice| notice.instance_id == instance_id, &sink);
             });
         if spawned.is_err() {
             return false;
@@ -1493,10 +1523,11 @@ mod tests {
         );
     }
 
-    /// One route notice of the test network with the given addresses.
-    fn route_notice(network: &str, addresses: &[[u8; 4]]) -> easytier_core::events::PeerNotice {
+    /// One route notice of one instance with the given addresses.
+    fn route_notice(instance: u8, addresses: &[[u8; 4]]) -> easytier_core::events::PeerNotice {
         easytier_core::events::PeerNotice {
-            network_name: network.to_string(),
+            instance_id: [instance; 16],
+            network_name: "net".to_string(),
             kind: easytier_core::events::PeerNoticeKind::RoutesChanged(
                 addresses
                     .iter()
@@ -1516,8 +1547,8 @@ mod tests {
     /// Each route notice of the node gives one update, built from the
     /// list that the notice carries. A burst with no wait between the
     /// notices keeps every list: an add and then a remove give both
-    /// updates. Other notices and other networks give none. The end of
-    /// the notices ends the follower.
+    /// updates. Other notices and other instances of the same network
+    /// give none. The end of the notices ends the follower.
     ///
     /// Falsification: skip the `send` call in `follow_notices`. The
     /// update list stays empty and goes RED.
@@ -1535,20 +1566,21 @@ mod tests {
         });
         // The whole burst waits in the channel before the follower runs.
         let burst = [
-            route_notice("net", &[]),
+            route_notice(1, &[]),
             easytier_core::events::PeerNotice {
+                instance_id: [1; 16],
                 network_name: "net".to_string(),
                 kind: easytier_core::events::PeerNoticeKind::PeerAdded(2),
             },
-            route_notice("net", &[[198, 51, 100, 2]]),
-            route_notice("other-net", &[[198, 51, 100, 9]]),
-            route_notice("net", &[]),
+            route_notice(1, &[[198, 51, 100, 2]]),
+            route_notice(2, &[[198, 51, 100, 9]]),
+            route_notice(1, &[]),
         ];
         for notice in burst {
             sender.send(notice).expect("a notice");
         }
         drop(sender);
-        follow_notices(&notices, |notice| notice.network_name == "net", &sink);
+        follow_notices(&notices, |notice| notice.instance_id == [1; 16], &sink);
         assert_eq!(
             *updates.lock().expect("the updates"),
             [
@@ -1557,6 +1589,21 @@ mod tests {
                 (StackState::Connecting, Vec::new()),
             ],
             "one update per route notice of the node, in order"
+        );
+    }
+
+    /// A new instance identifier is a version 4 UUID, and its text form
+    /// has the five groups of a UUID.
+    #[test]
+    fn an_instance_identifier_is_a_random_uuid() {
+        let first = super::new_instance_id().expect("an identifier");
+        let second = super::new_instance_id().expect("an identifier");
+        assert_ne!(first, second, "two identifiers differ");
+        assert_eq!(first[6] >> 4, 4, "version 4");
+        assert_eq!(first[8] >> 6, 2, "the RFC variant");
+        assert_eq!(
+            super::uuid_text(&[0xab; 16]),
+            "abababab-abab-abab-abab-abababababab"
         );
     }
 
