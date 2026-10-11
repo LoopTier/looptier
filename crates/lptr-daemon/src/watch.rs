@@ -2003,6 +2003,63 @@ mod tests {
         );
     }
 
+    /// A trust write takes no longer with open watches. One watch reads
+    /// the line of each write before the next write. A second watch never
+    /// reads its socket. Each of 20 writes ends within the one-second
+    /// bound.
+    ///
+    /// Falsification: sleep three seconds in the trust sink of
+    /// `install_sinks`. The bound assertion of the first write goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_trust_write_does_not_wait_for_a_watch() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(
+            Daemon::start_with_watch_queue(tmp.path().to_path_buf(), 8).expect("the daemon starts"),
+        );
+        // SAFETY: `getuid` reads the real user of this process. It takes
+        // no argument and touches no memory.
+        let uid = unsafe { libc::getuid() };
+        let server = crate::ipc_server::IpcServer::new(Arc::clone(&daemon), uid);
+        let path = tmp.path().join("watch.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("the socket binds");
+        let mut reading = Client::connect(&server, &listener, &path).await;
+        reading.watch(CMD_STATUS).await;
+        reading.snapshot().await;
+        let mut held = Client::connect(&server, &listener, &path).await;
+        held.watch(CMD_STATUS).await;
+        held.snapshot().await;
+
+        const WRITES: u8 = 20;
+        for n in 0..WRITES {
+            let started = std::time::Instant::now();
+            daemon
+                .trust_store()
+                .lock()
+                .expect("the store")
+                .add_link(
+                    &peer(n),
+                    &lptr_identity::SpkiDer::from(vec![n; 16]),
+                    "peer",
+                    1,
+                )
+                .expect("the link");
+            let took = started.elapsed();
+            assert!(
+                took < Duration::from_secs(1),
+                "write {n} takes {took:?} under two watches"
+            );
+            let line = reading.change().await;
+            let [(field, value)] =
+                <[(String, ciborium::Value); 1]>::try_from(fields(vec![line])).expect("one field");
+            assert_eq!(
+                (field.as_str(), text(&value)),
+                ("links", format!("control={},grant=0,online=0", n + 1)),
+                "the reading watch gets each write"
+            );
+        }
+        drop(held);
+    }
+
     /// One client connection to an in-process Service on a socket.
     struct Client {
         /// The connection of the client.
