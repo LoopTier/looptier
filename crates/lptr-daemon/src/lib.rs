@@ -128,6 +128,11 @@ pub const SESSION_STOP_WAIT: Duration = Duration::from_secs(5);
 /// its hook. A task that blocks its thread holds the drop, so this wait
 /// carries its own bound. At the bound the stop logs the number of tasks
 /// that still run, and it goes on.
+///
+/// Tokio drives its timers on a worker thread of the runtime. This bound
+/// and [`SESSION_STOP_WAIT`] thus hold only while one worker thread is
+/// free. A Session task that blocks a worker thread is a defect. Such a
+/// task runs its blocking step with `spawn_blocking`.
 pub const SESSION_CANCEL_WAIT: Duration = Duration::from_secs(1);
 
 /// The time bound for the stop of the clipboard actor at shutdown.
@@ -3400,10 +3405,15 @@ impl Daemon {
     /// thus reads the end of the connection before the hook runs. A task
     /// that blocks its worker thread does not see its cancel. Such a task
     /// can still run after the cancel wait. The call then logs one `warn`
-    /// line with the count, and the hook runs all the same. The stop thus
-    /// stays bounded. The hook then runs on a blocking thread, and the
-    /// call waits for it until the deadline. A hook that blocks thus holds the later steps
-    /// until the deadline at most.
+    /// line with the count, and the hook runs all the same. The hook runs
+    /// on a blocking thread, and the call waits for it until the deadline.
+    /// A hook that blocks thus holds the later steps until the deadline at
+    /// most.
+    ///
+    /// The stop stays bounded only while one worker thread of the runtime
+    /// is free. Tokio drives its timers on a worker thread. When every
+    /// worker thread is blocked, no deadline fires, and the stop has no
+    /// bound. A Session task that blocks a worker thread is thus a defect.
     ///
     /// The caller starts its discovery teardown in the hook. The stop
     /// order of the Service (Sessions closed, then the discovery
