@@ -1061,7 +1061,7 @@ fn assert_probe_gone(pid_file: &Path, step: &str) {
     let pid = take_pid(pid_file);
     let state = process_state(pid);
     if state.is_some() {
-        // SAFETY: the pid is the fake probe of this test; SIGKILL ends a
+        // SAFETY: the pid is the fake probe of this test. SIGKILL ends a
         // probe that the code under test left alive.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
