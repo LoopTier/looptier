@@ -6656,9 +6656,9 @@ mod tests {
     /// The case renders the real lines of the rejoin with a display name
     /// and an error that holds a home path.
     ///
-    /// Falsification: pass the display name to `PROFILE_REJOINED` in
-    /// `log_rejoin_outcome`. The name then appears at `info`, and the
-    /// test goes RED.
+    /// Falsification: pass the error text as it is to
+    /// `PROFILE_REJOIN_FAILED` in `log_rejoin_outcome`. The home path then
+    /// appears at `warn`, and the test goes RED.
     #[test]
     fn profile_lines_name_the_profile_id_at_info_and_warn() {
         let data_dir = std::path::Path::new("/home/alice/.local/share/looptier");
@@ -6691,6 +6691,61 @@ mod tests {
             if *level <= tracing::Level::INFO {
                 assert!(!text.contains(name), "a display name at {level}: {text}");
                 assert!(!text.contains("/home/"), "a home path at {level}: {text}");
+            }
+        }
+    }
+
+    /// The rejoin loop names a saved profile by its ID at `warn`. The
+    /// display name appears in the `debug` line alone.
+    ///
+    /// An EasyTier profile with no secret file ends at the secret read.
+    /// A build without EasyTier skips the profile. Each end is a `warn`
+    /// line of the real loop.
+    ///
+    /// Falsification: pass `profile.display_name` to the secret read line
+    /// or to the skip line. The name then appears at `warn`, and the test
+    /// goes RED.
+    #[test]
+    fn the_rejoin_loop_names_a_profile_by_its_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = "easytier-00112233445566aa";
+        let name = "Alice's Home Net";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                network::NetworkType::Easytier,
+                name.to_string(),
+                None,
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ((), lines) =
+            lptr_log::capture::lines(|| runtime.block_on(daemon.rejoin_saved_profiles()));
+        let warned: Vec<&(tracing::Level, String)> = lines
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .collect();
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(
+            warned[0].1.starts_with(&format!("profile {id} ")),
+            "{warned:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(level, text)| *level == tracing::Level::DEBUG && text.contains(name)),
+            "the debug line names the profile: {lines:?}"
+        );
+        for (level, text) in &lines {
+            if *level <= tracing::Level::INFO {
+                assert!(!text.contains(name), "a display name at {level}: {text}");
             }
         }
     }
