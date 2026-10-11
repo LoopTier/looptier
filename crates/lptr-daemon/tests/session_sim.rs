@@ -1207,6 +1207,24 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
     }
 }
 
+/// True when the raw stream of the peer reads its end now.
+///
+/// The read drains the bytes that wait on the stream. It never blocks.
+fn reads_end_now(raw: &mut tokio::io::DuplexStream) -> bool {
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::AsyncRead;
+    let mut context = Context::from_waker(Waker::noop());
+    let mut buffer = [0u8; 4096];
+    loop {
+        let mut read = tokio::io::ReadBuf::new(&mut buffer);
+        match std::pin::Pin::new(&mut *raw).poll_read(&mut context, &mut read) {
+            Poll::Ready(Ok(())) if read.filled().is_empty() => return true,
+            Poll::Ready(Ok(())) => continue,
+            Poll::Ready(Err(_)) | Poll::Pending => return false,
+        }
+    }
+}
+
 /// The hook of the Service stop runs after every Session task ended and
 /// before the rejoin wait. `service run` hands its discovery handles to
 /// their teardown thread in that hook. The peer of the Session therefore
@@ -1223,23 +1241,6 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
 /// stands, and the assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_stop_hook_runs_after_the_sessions_close() {
-    use std::task::{Context, Poll, Waker};
-    use tokio::io::AsyncRead;
-
-    /// True when the raw stream of the peer reads its end now.
-    fn reads_end_now(raw: &mut tokio::io::DuplexStream) -> bool {
-        let mut context = Context::from_waker(Waker::noop());
-        let mut buffer = [0u8; 4096];
-        loop {
-            let mut read = tokio::io::ReadBuf::new(&mut buffer);
-            match std::pin::Pin::new(&mut *raw).poll_read(&mut context, &mut read) {
-                Poll::Ready(Ok(())) if read.filled().is_empty() => return true,
-                Poll::Ready(Ok(())) => continue,
-                Poll::Ready(Err(_)) | Poll::Pending => return false,
-            }
-        }
-    }
-
     let fixture = HandoverFixture::new();
     let candidate = fixture.incoming().await;
     let (open_gate, gate) = std::sync::mpsc::channel();
@@ -1304,7 +1305,8 @@ async fn the_stop_hook_runs_after_the_sessions_close() {
     );
 }
 
-/// A hook that blocks holds the later stop steps for its bound only.
+/// A hook that blocks holds the later stop steps until the shared
+/// deadline only. With no Session the hook gets the whole bound.
 ///
 /// Falsification: call `sessions_closed` inline in
 /// `Daemon::shutdown_then`. The stop then waits for the whole block, and
@@ -1323,8 +1325,72 @@ async fn a_blocking_stop_hook_holds_the_stop_for_its_bound() {
     let elapsed = started.elapsed();
     let _ = release.send(());
     assert!(
-        elapsed >= lptr_daemon::STOP_HOOK_WAIT && elapsed < Duration::from_secs(15),
+        elapsed >= lptr_daemon::SESSION_STOP_WAIT && elapsed < Duration::from_secs(15),
         "the stop waits for the hook bound and no longer: {elapsed:?}"
+    );
+}
+
+/// A Session task that does not end by itself is cancelled at the shared
+/// deadline of the stop. Its stream drops before the hook runs. The
+/// peer thus reads the end of the connection before the discovery
+/// teardown starts. The Session task wait and the hook share one
+/// deadline. The stop thus ends within that deadline and the cancel wait.
+///
+/// The task holds its stream at a test pause before its loop. The pause
+/// lasts longer than the deadline.
+///
+/// Falsification: drop the abort loop of `SessionTasks::end_by`. The hook
+/// then runs while the stream stands, and the order assertion goes RED.
+/// Run the hook before `end_by` in `Daemon::shutdown_then`. The same
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overdue_session_task_is_cancelled_before_the_stop_hook() {
+    let fixture = HandoverFixture::new();
+    let daemon = Arc::clone(&fixture.daemon);
+    let hold = daemon.hold_next_session_task_for_test().unwrap();
+    let candidate = fixture.incoming().await;
+    let live = fixture.admit(candidate).await;
+    let reached = std::time::Instant::now() + Duration::from_secs(10);
+    while !hold.is_reached() {
+        assert!(
+            std::time::Instant::now() < reached,
+            "the task reaches its pause"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let (record, seen) = std::sync::mpsc::channel();
+    let state = Arc::clone(&live.state);
+    let mut peer = live.peer;
+    let started = std::time::Instant::now();
+    daemon
+        .shutdown_then(None, move || {
+            let (raw, _) = peer.get_mut();
+            let _ = record.send((
+                reads_end_now(raw),
+                state.dropped.load(Ordering::SeqCst),
+                started.elapsed(),
+            ));
+        })
+        .await;
+    let stopped = started.elapsed();
+    let (peer_read_end, released, hook_at) = seen
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the stop runs its hook");
+    drop(hold);
+    assert!(
+        peer_read_end && released,
+        "the hook sees the peer read the end and the transport released: \
+         end {peer_read_end}, released {released}"
+    );
+    let bound = lptr_daemon::SESSION_STOP_WAIT + lptr_daemon::SESSION_CANCEL_WAIT;
+    assert!(
+        hook_at >= lptr_daemon::SESSION_STOP_WAIT && hook_at < bound,
+        "the hook starts after the cancel at the deadline: {hook_at:?}"
+    );
+    assert!(
+        stopped < bound,
+        "the stop ends within the deadline and the cancel wait: {stopped:?}"
     );
 }
 

@@ -253,6 +253,11 @@ pub const TERMINAL_FLOW_PAST_REVOKE_BOUND: Line = Line::new(
     Level::WARN,
     "a terminal flow of the peer stayed past the end bound of the revoke (peer {peer})",
 );
+/// The Service stop cancelled the Session tasks that ran past its bound.
+pub const SESSION_TASKS_CANCELLED: Line = Line::new(
+    Level::WARN,
+    "the stop cancelled {count} session tasks at the end of its bound",
+);
 /// A dial over another network closed an idle session.
 pub const SESSION_CLOSED_FOR_OTHER_NETWORK: Line = Line::new(
     Level::INFO,
@@ -510,6 +515,7 @@ pub const LINES: &[&Line] = &[
     &HANDSHAKE_REJECTIONS,
     &TERMINAL_FLOW_PAST_REVOKE_BOUND,
     &SESSION_CLOSED_FOR_OTHER_NETWORK,
+    &SESSION_TASKS_CANCELLED,
     &ROLLBACK_REGISTRY_REMOVE_FAILED,
     &ROLLBACK_DIRECTORY_REMOVE_FAILED,
     &ABANDONED_JOIN_NO_NODE,

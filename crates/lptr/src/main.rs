@@ -2907,7 +2907,8 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
         //    never comes before the Session close. A thread that failed
         //    to start drops its receiver, so the send fails. The hook
         //    then drops the handles itself, still after the Session
-        //    close. The daemon runs the hook under its own bound.
+        //    close. One deadline of the daemon covers the Session wait
+        //    and the hook.
         let (discovery_tx, discovery_rx) = std::sync::mpsc::channel();
         let discovery_stop = std::thread::Builder::new()
             .name("lptr-stop-discovery".to_string())
@@ -2920,7 +2921,8 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
 
         // 2. The daemon stop. It blocks pending admissions, drops the
         //    command channels, and closes every open Session. It waits
-        //    for the end of each Session task. Then the hook hands the
+        //    for the end of each Session task, and it cancels each task
+        //    that runs past its deadline. Then the hook hands the
         //    discovery handles to the thread of step 1.
         //    The stop waits for the rejoin task under its bound. It
         //    closes the overlay stacks and joins their accept tasks. It

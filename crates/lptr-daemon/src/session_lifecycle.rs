@@ -54,36 +54,126 @@ pub enum AdmissionError {
 /// The per-peer owners. A short map lock only obtains the affected peer's slot.
 pub(crate) type AdmissionMap = Mutex<HashMap<DeviceId, Arc<AsyncMutex<PeerSession>>>>;
 
-/// The count of the running Session tasks of one Service.
+/// The running Session tasks of one Service.
 ///
-/// Each admitted Session task holds one [`SessionTaskMark`]. The mark
-/// drops last in the task, after the stream of the Session. When the
-/// count is zero, every Session stream of the Service is closed. A
-/// Service stop waits for that state before its discovery teardown.
-pub(crate) struct SessionTasks(watch::Sender<usize>);
+/// Each Session task starts through [`SessionTasks::spawn`] and holds
+/// one [`SessionTaskMark`]. The mark drops after the whole task, so
+/// after the stream of the Session. When the count is zero, every
+/// Session stream of the Service is closed. A Service stop waits for
+/// that state before its discovery teardown. At its deadline the stop
+/// cancels the tasks that still run, through their abort handles.
+pub(crate) struct SessionTasks {
+    /// The count of the tasks whose mark has not dropped.
+    count: watch::Sender<usize>,
+    /// The abort handles of the tasks. A spawn removes the handles of
+    /// the tasks that finished, so the list stays short.
+    handles: Mutex<Vec<tokio::task::AbortHandle>>,
+}
 
 impl SessionTasks {
     /// A count of zero.
     pub(crate) fn new() -> Self {
-        Self(watch::Sender::new(0))
+        Self {
+            count: watch::Sender::new(0),
+            handles: Mutex::new(Vec::new()),
+        }
     }
 
     /// Count one more task. The mark ends the count of that task at its
     /// drop.
     pub(crate) fn enter(&self) -> SessionTaskMark {
-        self.0.send_modify(|count| *count += 1);
-        SessionTaskMark(self.0.clone())
+        self.count.send_modify(|count| *count += 1);
+        SessionTaskMark(self.count.clone())
+    }
+
+    /// Spawn one Session task, count it, and keep its abort handle.
+    ///
+    /// The mark drops after the future of the task, also when an abort
+    /// drops a future that never ran. A stop that reads a count of zero
+    /// thus finds every stream of the tasks closed.
+    pub(crate) fn spawn<F>(&self, task: F) -> JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let tracked = TrackedTask {
+            task: Box::pin(task),
+            _mark: self.enter(),
+        };
+        let handle = tokio::spawn(tracked);
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        handles.retain(|handle| !handle.is_finished());
+        handles.push(handle.abort_handle());
+        handle
     }
 
     /// Wait until no Session task runs, for `bound` at most.
     ///
     /// The answer is true when the count reached zero within the bound.
     pub(crate) async fn wait_until_none(&self, bound: std::time::Duration) -> bool {
-        let mut count = self.0.subscribe();
+        self.wait_until_none_at(tokio::time::Instant::now() + bound)
+            .await
+    }
+
+    /// Wait until no Session task runs, until `deadline` at most.
+    async fn wait_until_none_at(&self, deadline: tokio::time::Instant) -> bool {
+        let mut count = self.count.subscribe();
         matches!(
-            tokio::time::timeout(bound, count.wait_for(|count| *count == 0)).await,
+            tokio::time::timeout_at(deadline, count.wait_for(|count| *count == 0)).await,
             Ok(Ok(_))
         )
+    }
+
+    /// End every Session task by `deadline`.
+    ///
+    /// The call waits until no task runs, until `deadline` at most. It
+    /// then cancels each task that still runs. The cancel drops the
+    /// future of the task, and with it the stream of its Session. The
+    /// call waits for those drops under [`crate::SESSION_CANCEL_WAIT`].
+    /// The answer is the number of cancelled tasks.
+    pub(crate) async fn end_by(&self, deadline: tokio::time::Instant) -> usize {
+        if self.wait_until_none_at(deadline).await {
+            return 0;
+        }
+        let handles = std::mem::take(
+            &mut *self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut cancelled = 0;
+        for handle in handles {
+            if !handle.is_finished() {
+                handle.abort();
+                cancelled += 1;
+            }
+        }
+        self.wait_until_none(crate::SESSION_CANCEL_WAIT).await;
+        cancelled
+    }
+}
+
+/// One Session task with its mark.
+///
+/// The fields drop in their order. The future of the task, with its
+/// stream, thus drops before the mark ends the count of the task.
+struct TrackedTask {
+    /// The future of the Session task.
+    task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    /// The share of the task in the count.
+    _mark: SessionTaskMark,
+}
+
+impl std::future::Future for TrackedTask {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        self.get_mut().task.as_mut().poll(context)
     }
 }
 
@@ -790,6 +880,9 @@ pub(crate) struct StepPauses {
     /// The pause of the next grant revocation, after it resolved the
     /// peer and released the trust lock.
     resolved_revoke: Mutex<Option<Arc<StepPause>>>,
+    /// The pause of the next admitted Session task. The task waits
+    /// there with its stream, before its loop starts.
+    session_task: Mutex<Option<Arc<StepPause>>>,
 }
 
 /// A hold on one step of a Service. Test use only.
@@ -961,6 +1054,15 @@ impl Daemon {
     #[cfg(any(test, feature = "test-util"))]
     pub fn hold_next_replacement_for_test(&self) -> Result<StepHold, AdmissionError> {
         StepHold::arm(&self.step_pauses.replacement)
+    }
+
+    /// Hold the next admitted Session task before its loop. Test use only.
+    ///
+    /// The task keeps its stream and does not end by itself. It waits
+    /// for the release, for the bound of a step pause, or for a cancel.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_next_session_task_for_test(&self) -> Result<StepHold, AdmissionError> {
+        StepHold::arm(&self.step_pauses.session_task)
     }
 
     /// Wait at the armed pause of a replacement. Test use only.
@@ -1482,20 +1584,27 @@ impl Daemon {
         let task_connection = connection.clone();
         #[cfg(any(test, feature = "test-util"))]
         let task_terminal = Arc::clone(&terminal);
-        // The count holds this task until its last value drops. The
-        // shutdown flag stands under the lock above. A Service stop thus
-        // refuses this Session or waits for its task.
-        let task_mark = self.session_tasks.enter();
-        let task = tokio::spawn(async move {
-            // The mark drops after every other value of the task. A stop
-            // that waits for the count thus finds the stream closed.
-            let _mark = task_mark;
+        #[cfg(any(test, feature = "test-util"))]
+        let task_pause = self
+            .step_pauses
+            .session_task
+            .lock()
+            .ok()
+            .and_then(|mut armed| armed.take());
+        // The count holds this task until its future drops. The shutdown
+        // flag stands under the lock above. A Service stop thus refuses
+        // this Session, or it waits for its task and then cancels it.
+        let task = self.session_tasks.spawn(async move {
             // The share of the task drops last. The stream drops before
             // it on every path, so the end of the connection follows
             // the release of the transport.
             let connection = task_connection;
             let stream = stream;
             if ready.await.is_ok() {
+                #[cfg(any(test, feature = "test-util"))]
+                if let Some(pause) = task_pause {
+                    pause.reach_and_yield().await;
+                }
                 let reason = crate::run_session_with_policy_inner(
                     stream,
                     task_peer,
@@ -2176,6 +2285,46 @@ mod tests {
         let started = tokio::time::Instant::now();
         assert!(!tasks.wait_until_none(Duration::from_secs(5)).await);
         assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    /// At the deadline, the stop cancels a Session task that does not
+    /// end by itself. The call returns after the future of that task
+    /// dropped. A task that ended is not counted.
+    ///
+    /// Falsification: drop the abort loop of `SessionTasks::end_by`. The
+    /// task then stays, its future never drops, and the test goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_stop_cancels_an_overdue_session_task_at_the_deadline() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let tasks = SessionTasks::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let overdue = tasks.spawn(async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+        });
+        let quick = tasks.spawn(async {});
+        let started = tokio::time::Instant::now();
+        let cancelled = tasks.end_by(started + Duration::from_secs(5)).await;
+        let elapsed = started.elapsed();
+        assert_eq!(cancelled, 1, "one task was overdue");
+        assert!(
+            elapsed >= Duration::from_secs(5)
+                && elapsed < Duration::from_secs(5) + crate::SESSION_CANCEL_WAIT,
+            "the cancel comes at the deadline: {elapsed:?}"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the future of the task dropped"
+        );
+        assert!(overdue.await.unwrap_err().is_cancelled());
+        quick.await.unwrap();
+        assert!(tasks.wait_until_none(Duration::ZERO).await);
     }
 
     const HELD_LOCK_DEADLINE: Duration = Duration::from_secs(2);

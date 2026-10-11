@@ -109,20 +109,25 @@ const OVERLAY_TASK_DEADLINE: Duration = Duration::from_secs(2);
 /// A blocking join has no cancel point, so the wait carries this bound.
 pub const REJOIN_STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// The time bound for the end of the Session tasks at shutdown.
+/// The shared time bound for the end of the Session tasks and the stop
+/// hook at shutdown.
 ///
 /// The first stop step clears the Session table. Each Session task then
 /// ends and drops its stream. The stop waits for those ends, so the
-/// discovery teardown starts after the streams close. The bound is the
-/// five seconds that a Service stop gives a process before `SIGKILL`.
+/// discovery teardown starts after the streams close. At the bound the
+/// stop cancels each Session task that still runs. The hook of
+/// [`Daemon::shutdown_then`] then gets the rest of the same bound. The
+/// bound is the five seconds that a Service stop gives a process before
+/// `SIGKILL`.
 pub const SESSION_STOP_WAIT: Duration = Duration::from_secs(5);
 
-/// The time bound for the hook of [`Daemon::shutdown_then`].
+/// The time bound for the drops of the cancelled Session tasks.
 ///
-/// The hook runs on a blocking thread. A hook that blocks therefore holds
-/// the later stop steps for this bound at most. The bound covers the two
-/// joins of the discovery handles of `service run`, two seconds each.
-pub const STOP_HOOK_WAIT: Duration = Duration::from_secs(5);
+/// A cancel drops the future of a task, and with it its stream, when the
+/// runtime next runs the task. The stop waits for those drops before
+/// its hook. A task that blocks its thread holds the drop, so this wait
+/// carries its own bound.
+pub const SESSION_CANCEL_WAIT: Duration = Duration::from_secs(1);
 
 /// The time bound for the stop of the clipboard actor at shutdown.
 ///
@@ -3310,7 +3315,9 @@ impl Daemon {
     /// 1. End every Session ([`Daemon::stop_sessions`]): the shutdown
     ///    flag blocks the pending admissions, the command channels drop,
     ///    and the Session table clears. The stop then waits for the end
-    ///    of each Session task under [`SESSION_STOP_WAIT`].
+    ///    of each Session task under [`SESSION_STOP_WAIT`]. At that bound
+    ///    it cancels each task that still runs, and it waits for their
+    ///    drops under [`SESSION_CANCEL_WAIT`].
     /// 2. Wait for the rejoin task under [`REJOIN_STOP_WAIT`]. The flag
     ///    of step 1 stops its inserts; this wait lets it end.
     /// 3. Close every overlay stack ([`Daemon::shutdown_overlays`]).
@@ -3329,11 +3336,15 @@ impl Daemon {
     /// Run the stop of [`Daemon::shutdown`] and call `sessions_closed`
     /// between step 1 and step 2.
     ///
-    /// After step 1 the call waits for the end of every Session task,
-    /// under [`SESSION_STOP_WAIT`]. Each task drops its stream at its
-    /// end, so the peer reads the end of the connection. The hook then
-    /// runs on a blocking thread under [`STOP_HOOK_WAIT`]. A hook that
-    /// blocks thus holds the later steps for that bound at most.
+    /// After step 1 the call waits for the end of every Session task.
+    /// One deadline, [`SESSION_STOP_WAIT`] after the start, covers that
+    /// wait and the hook. At the deadline the call cancels each task that
+    /// still runs. It waits for their drops under [`SESSION_CANCEL_WAIT`].
+    /// Each task drops its stream at its end or at its cancel. The peer
+    /// thus reads the end of the connection before the hook runs. The
+    /// hook then runs on a blocking thread, and the call waits for it
+    /// until the deadline. A hook that blocks thus holds the later steps
+    /// until the deadline at most.
     ///
     /// The caller starts its discovery teardown in the hook. The stop
     /// order of the Service (Sessions closed, then the discovery
@@ -3344,10 +3355,17 @@ impl Daemon {
         rejoin: Option<tokio::task::JoinHandle<()>>,
         sessions_closed: impl FnOnce() + Send + 'static,
     ) {
+        let deadline = tokio::time::Instant::now() + SESSION_STOP_WAIT;
         self.stop_sessions();
-        self.session_tasks.wait_until_none(SESSION_STOP_WAIT).await;
-        let _ = tokio::time::timeout(STOP_HOOK_WAIT, tokio::task::spawn_blocking(sessions_closed))
-            .await;
+        let cancelled = self.session_tasks.end_by(deadline).await;
+        if cancelled > 0 {
+            lptr_log::emit!(
+                lptr_log::catalog::SESSION_TASKS_CANCELLED,
+                count = cancelled
+            );
+        }
+        let hook = tokio::task::spawn_blocking(sessions_closed);
+        let _ = tokio::time::timeout_at(deadline, hook).await;
         if let Some(rejoin) = rejoin {
             let _ = tokio::time::timeout(REJOIN_STOP_WAIT, rejoin).await;
         }
