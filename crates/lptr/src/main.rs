@@ -2797,10 +2797,11 @@ fn cmd_service_run(data_dir: &Path, log_level: Option<LogLevel>) -> Result<(), C
         //
         //    The handles reach that thread through a channel. The send
         //    runs in the hook of the daemon stop, after every Session
-        //    ended. So the unregistration never comes before the
-        //    Session close. A thread that failed to start drops its
-        //    receiver, so the send fails. The hook then drops the
-        //    handles on this thread, still after the Session close.
+        //    task ended and dropped its stream. So the unregistration
+        //    never comes before the Session close. A thread that failed
+        //    to start drops its receiver, so the send fails. The hook
+        //    then drops the handles itself, still after the Session
+        //    close. The daemon runs the hook under its own bound.
         let (discovery_tx, discovery_rx) = std::sync::mpsc::channel();
         let discovery_stop = std::thread::Builder::new()
             .name("lptr-stop-discovery".to_string())
@@ -2812,8 +2813,9 @@ fn cmd_service_run(data_dir: &Path, log_level: Option<LogLevel>) -> Result<(), C
         let discovery_handles = (_browse, _registration);
 
         // 2. The daemon stop. It blocks pending admissions, drops the
-        //    command channels, and closes every open Session. Then the
-        //    hook hands the discovery handles to the thread of step 1.
+        //    command channels, and closes every open Session. It waits
+        //    for the end of each Session task. Then the hook hands the
+        //    discovery handles to the thread of step 1.
         //    The stop waits for the rejoin task under its bound. It
         //    closes the overlay stacks and joins their accept tasks. It
         //    stops the clipboard actor. Each step carries its own bound.

@@ -54,6 +54,48 @@ pub enum AdmissionError {
 /// The per-peer owners. A short map lock only obtains the affected peer's slot.
 pub(crate) type AdmissionMap = Mutex<HashMap<DeviceId, Arc<AsyncMutex<PeerSession>>>>;
 
+/// The count of the running Session tasks of one Service.
+///
+/// Each admitted Session task holds one [`SessionTaskMark`]. The mark
+/// drops last in the task, after the stream of the Session. When the
+/// count is zero, every Session stream of the Service is closed. A
+/// Service stop waits for that state before its discovery teardown.
+pub(crate) struct SessionTasks(watch::Sender<usize>);
+
+impl SessionTasks {
+    /// A count of zero.
+    pub(crate) fn new() -> Self {
+        Self(watch::Sender::new(0))
+    }
+
+    /// Count one more task. The mark ends the count of that task at its
+    /// drop.
+    pub(crate) fn enter(&self) -> SessionTaskMark {
+        self.0.send_modify(|count| *count += 1);
+        SessionTaskMark(self.0.clone())
+    }
+
+    /// Wait until no Session task runs, for `bound` at most.
+    ///
+    /// The answer is true when the count reached zero within the bound.
+    pub(crate) async fn wait_until_none(&self, bound: std::time::Duration) -> bool {
+        let mut count = self.0.subscribe();
+        matches!(
+            tokio::time::timeout(bound, count.wait_for(|count| *count == 0)).await,
+            Ok(Ok(_))
+        )
+    }
+}
+
+/// The share of one Session task in [`SessionTasks`].
+pub(crate) struct SessionTaskMark(watch::Sender<usize>);
+
+impl Drop for SessionTaskMark {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 /// The admission places that the candidates of each Point hold.
 ///
 /// The key is the Point and whether this end dialed the candidate.
@@ -1440,7 +1482,14 @@ impl Daemon {
         let task_connection = connection.clone();
         #[cfg(any(test, feature = "test-util"))]
         let task_terminal = Arc::clone(&terminal);
+        // The count holds this task until its last value drops. The
+        // shutdown flag stands under the lock above, so a Service stop
+        // either refuses this Session or waits for its task.
+        let task_mark = self.session_tasks.enter();
         let task = tokio::spawn(async move {
+            // The mark drops after every other value of the task, so a
+            // stop that waits for the count finds the stream closed.
+            let _mark = task_mark;
             // The share of the task drops last. The stream drops before
             // it on every path, so the end of the connection follows
             // the release of the transport.
@@ -2090,6 +2139,33 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// The wait for the Session tasks ends when the last mark drops. A
+    /// mark that stays holds the wait for its bound, not longer.
+    ///
+    /// Falsification: let `SessionTaskMark` keep its count at the drop.
+    /// The first wait then ends at its bound, and the test goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_session_task_wait_ends_at_zero_or_at_its_bound() {
+        let tasks = SessionTasks::new();
+        assert!(tasks.wait_until_none(Duration::from_secs(5)).await);
+        let first = tasks.enter();
+        let second = tasks.enter();
+        drop(first);
+        let ender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(second);
+        });
+        let started = tokio::time::Instant::now();
+        assert!(tasks.wait_until_none(Duration::from_secs(5)).await);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        ender.await.unwrap();
+
+        let _held = tasks.enter();
+        let started = tokio::time::Instant::now();
+        assert!(!tasks.wait_until_none(Duration::from_secs(5)).await);
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
 
     const HELD_LOCK_DEADLINE: Duration = Duration::from_secs(2);
 

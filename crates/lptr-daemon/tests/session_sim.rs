@@ -1207,49 +1207,124 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
     }
 }
 
-/// The hook of the Service stop runs after every Session ended and
+/// The hook of the Service stop runs after every Session task ended and
 /// before the rejoin wait. `service run` hands its discovery handles to
-/// their teardown thread in that hook. The discovery unregistration
-/// therefore never comes before the Session close, and the teardown
-/// runs beside the later stop steps.
+/// their teardown thread in that hook. The peer of the Session therefore
+/// reads the end of the connection before the discovery unregistration
+/// starts, and the teardown runs beside the later stop steps.
 ///
-/// Falsification: call `sessions_closed` before `stop_sessions` in
-/// `Daemon::shutdown_then`. The hook then sees the open Session and the
-/// assertion goes RED.
-#[tokio::test]
+/// The Session comes through the admission of the Service. The drop of
+/// its transport waits until 300 ms after the Session table clears. The
+/// hook then must find the transport released and the end of the
+/// connection readable at the peer.
+///
+/// Falsification: drop the wait for the Session tasks in
+/// `Daemon::shutdown_then`. The hook then runs while the transport still
+/// stands, and the assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_stop_hook_runs_after_the_sessions_close() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let harness = setup_ping_teardown_harness().await;
-    let daemon = Arc::clone(&harness.daemon);
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::AsyncRead;
+
+    /// True when the raw stream of the peer reads its end now.
+    fn reads_end_now(raw: &mut tokio::io::DuplexStream) -> bool {
+        let mut context = Context::from_waker(Waker::noop());
+        let mut buffer = [0u8; 4096];
+        loop {
+            let mut read = tokio::io::ReadBuf::new(&mut buffer);
+            match std::pin::Pin::new(&mut *raw).poll_read(&mut context, &mut read) {
+                Poll::Ready(Ok(())) if read.filled().is_empty() => return true,
+                Poll::Ready(Ok(())) => continue,
+                Poll::Ready(Err(_)) | Poll::Pending => return false,
+            }
+        }
+    }
+
+    let fixture = HandoverFixture::new();
+    let candidate = fixture.incoming().await;
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    *candidate.state.drop_gate.lock().unwrap() = Some(gate);
+    let live = fixture.admit(candidate).await;
+    let daemon = Arc::clone(&fixture.daemon);
     assert!(
         !daemon.sessions().lock().unwrap().is_empty(),
         "one Session is open before the stop"
     );
+
+    // The gate opens 300 ms after the Session table clears.
+    let watched = Arc::clone(&daemon);
+    let opener = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !watched.sessions().lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stop clears the table"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = open_gate.send(());
+    });
+
     let rejoin_done = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&rejoin_done);
     let rejoin = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
         flag.store(true, Ordering::SeqCst);
     });
 
-    let mut seen = None;
+    let seen = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&seen);
+    let hook_daemon = Arc::clone(&daemon);
+    let hook_rejoin = Arc::clone(&rejoin_done);
+    let state = Arc::clone(&live.state);
+    let mut peer = live.peer;
     daemon
-        .shutdown_then(Some(rejoin), || {
-            seen = Some((
-                daemon.sessions().lock().unwrap().is_empty(),
-                daemon.session_channels().lock().unwrap().is_empty(),
-                rejoin_done.load(Ordering::SeqCst),
+        .shutdown_then(Some(rejoin), move || {
+            let (raw, _) = peer.get_mut();
+            *record.lock().unwrap() = Some((
+                reads_end_now(raw),
+                state.dropped.load(Ordering::SeqCst),
+                hook_daemon.sessions().lock().unwrap().is_empty(),
+                hook_daemon.session_channels().lock().unwrap().is_empty(),
+                hook_rejoin.load(Ordering::SeqCst),
             ));
         })
         .await;
+    opener.join().unwrap();
     assert_eq!(
-        seen,
-        Some((true, true, false)),
-        "the hook sees no Session and no channel, before the rejoin task ends"
+        *seen.lock().unwrap(),
+        Some((true, true, true, true, false)),
+        "the hook sees the peer read the end, the transport released, no Session, \
+         and no channel, before the rejoin task ends"
     );
     assert!(
         rejoin_done.load(Ordering::SeqCst),
         "the stop waits for the rejoin task after the hook"
+    );
+}
+
+/// A hook that blocks holds the later stop steps for its bound only.
+///
+/// Falsification: call `sessions_closed` inline in
+/// `Daemon::shutdown_then`. The stop then waits for the whole block, and
+/// the time assertion goes RED.
+#[tokio::test]
+async fn a_blocking_stop_hook_holds_the_stop_for_its_bound() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let started = std::time::Instant::now();
+    daemon
+        .shutdown_then(None, move || {
+            let _ = released.recv_timeout(Duration::from_secs(30));
+        })
+        .await;
+    let elapsed = started.elapsed();
+    let _ = release.send(());
+    assert!(
+        elapsed >= lptr_daemon::STOP_HOOK_WAIT && elapsed < Duration::from_secs(15),
+        "the stop waits for the hook bound and no longer: {elapsed:?}"
     );
 }
 
@@ -2744,6 +2819,9 @@ struct CloseIoState {
     pending: tokio::sync::Notify,
     dropped: AtomicBool,
     written: AtomicUsize,
+    /// When set, the drop of the adapter waits for one message on this
+    /// gate (10 s at most) before it releases the real stream.
+    drop_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl CloseIoState {
@@ -2768,6 +2846,10 @@ struct CloseIo {
 
 impl Drop for CloseIo {
     fn drop(&mut self) {
+        let gate = self.state.drop_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(10));
+        }
         drop(self.inner.take());
         self.state.dropped.store(true, Ordering::SeqCst);
         tracing::debug!(session = ?*self.state.established.lock().unwrap(),
