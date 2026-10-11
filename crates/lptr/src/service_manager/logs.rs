@@ -234,8 +234,8 @@ fn oslog_predicate() -> String {
 /// The end of one `service logs` run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogsOutcome {
-    /// The tool ran and exited with this code, or -1 when a signal ended
-    /// it.
+    /// The tool ran and exited with this code. A tool that a signal
+    /// ended gives 128 plus the signal number, as a shell does.
     Exited(i32),
     /// The tool is not on `PATH`.
     ToolMissing,
@@ -259,7 +259,7 @@ pub fn run_tool(tool: &str, args: &[String]) -> Result<LogsOutcome, ManagerError
         .stderr(Stdio::inherit())
         .status();
     match status {
-        Ok(status) => Ok(LogsOutcome::Exited(status.code().unwrap_or(-1))),
+        Ok(status) => Ok(LogsOutcome::Exited(exit_code(status))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LogsOutcome::ToolMissing),
         Err(error) => Err(ManagerError::Io {
             operation: IoOperation::RunTool(tool.to_string()),
@@ -268,9 +268,37 @@ pub fn run_tool(tool: &str, args: &[String]) -> Result<LogsOutcome, ManagerError
     }
 }
 
+/// The exit code of a finished tool. A tool that a signal ended gives
+/// 128 plus the signal number, as a shell does. A status with neither
+/// gives 1.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tool that a signal ends gives 128 plus the signal number. A
+    /// tool that exits gives its code.
+    ///
+    /// Falsification: map a status without a code to -1 in `exit_code`.
+    /// The signal assertion goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_ended_by_a_signal_gives_128_plus_the_signal() {
+        let outcome = run_tool("sh", &words(&["-c", "kill -TERM $$"])).expect("sh runs");
+        assert_eq!(outcome, LogsOutcome::Exited(128 + libc::SIGTERM));
+        let outcome = run_tool("sh", &words(&["-c", "exit 3"])).expect("sh runs");
+        assert_eq!(outcome, LogsOutcome::Exited(3));
+    }
 
     fn args(lines: Option<u32>, follow: bool, since: Option<&str>, json: bool) -> LogsArgs {
         LogsArgs {
