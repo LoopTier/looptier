@@ -172,4 +172,79 @@ mod tests {
             ]
         );
     }
+
+    /// The production text of one source file: every line before a
+    /// `#[cfg(test)]` module, without the comment lines.
+    fn production_lines(source: &str) -> Vec<&str> {
+        let lines: Vec<&str> = source.lines().collect();
+        let mut kept = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            let next = lines.get(at + 1).map_or("", |next| next.trim_start());
+            if line.trim() == "#[cfg(test)]" && next.starts_with("mod ") {
+                break;
+            }
+            if !line.trim_start().starts_with("//") {
+                kept.push(*line);
+            }
+        }
+        kept
+    }
+
+    /// Every `.rs` file under `folder`, at any depth.
+    fn rust_files(folder: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        let entries = std::fs::read_dir(folder).expect("a readable source folder");
+        for entry in entries {
+            let path = entry.expect("a readable folder entry").path();
+            if path.is_dir() {
+                rust_files(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// Every explicit log target in the production source of the crates
+    /// starts with `lptr`. The level filter turns on the LoopTier targets
+    /// by that prefix, so a line with another target would be off.
+    ///
+    /// The scan reads each `target: "<x>"` in `crates/*/src`. It skips the
+    /// comment lines and the test module of each file.
+    ///
+    /// Falsification: give a catalog line of the EasyTier stack the target
+    /// `easytier`. The scan names that target, and the test goes RED.
+    #[test]
+    fn every_log_target_starts_with_lptr() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the crates folder");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(crates).expect("a readable crates folder") {
+            let source = entry.expect("a readable folder entry").path().join("src");
+            if source.is_dir() {
+                rust_files(&source, &mut files);
+            }
+        }
+        let mut targets = Vec::new();
+        for file in &files {
+            let source = std::fs::read_to_string(file).expect("a readable source file");
+            for line in production_lines(&source) {
+                let mut rest = line;
+                while let Some(at) = rest.find("target: \"") {
+                    let value = &rest[at + "target: \"".len()..];
+                    let end = value.find('"').expect("a closed target string");
+                    targets.push((file.display().to_string(), value[..end].to_string()));
+                    rest = &value[end..];
+                }
+            }
+        }
+        assert!(
+            targets.iter().any(|(_, target)| target == "lptr::easytier"),
+            "the scan finds the known targets: {targets:?}"
+        );
+        let foreign: Vec<&(String, String)> = targets
+            .iter()
+            .filter(|(_, target)| !target.starts_with("lptr"))
+            .collect();
+        assert!(foreign.is_empty(), "targets outside lptr: {foreign:?}");
+    }
 }
