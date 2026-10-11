@@ -1391,4 +1391,44 @@ async fn network_peers_changes() {
         watch.try_next(Duration::from_millis(100)).is_none(),
         "no line without a report"
     );
+
+    // A profile with no running node: the registry state gives the
+    // `state` line.
+    service
+        .daemon()
+        .network_registry()
+        .lock()
+        .expect("the registry lock")
+        .add(
+            "et-down-id".to_string(),
+            NetworkType::Easytier,
+            "et-down".to_string(),
+            None,
+        )
+        .expect("the profile must be added");
+    let mut down = WatchChild::spawn(
+        service.dir(),
+        &["network", "peers", "et-down", "--watch", "--json"],
+        "C",
+    );
+    let snapshot = json(&down.next(START_BOUND).1);
+    assert_eq!(snapshot["state"], "joining", "{snapshot}");
+    let recorded = Instant::now();
+    service
+        .daemon()
+        .network_registry()
+        .lock()
+        .expect("the registry lock")
+        .set_state(
+            "et-down-id",
+            lptr_daemon::network::NetworkState::Error,
+            None,
+        );
+    let (at, line) = down.next(START_BOUND);
+    within_a_second(at, recorded, "the registry state line");
+    let state = check_change_line(&line);
+    assert_eq!(
+        (state["field"].as_str(), state["value"].as_str()),
+        (Some("state"), Some("error"))
+    );
 }
