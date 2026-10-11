@@ -156,20 +156,9 @@ fn silent_service_reply_deadline() {
     );
 }
 
-/// A busy service prints the busy message of the catalog, never the
-/// text of the operating system. The socket has a full backlog, so each
-/// connect fails at once with `EAGAIN`. The locale is German, so the
-/// line must come from the German catalog. The busy key waits for its
-/// translation, so its text is the English fallback after the German
-/// prefix.
-///
-/// Falsification: map a connect error to `ClientError::Io` again in
-/// `connect_outcome`. The command then prints the English text of the
-/// operating system, and the test goes RED.
-#[test]
-fn a_busy_service_prints_the_catalog_busy_line() {
-    let tmp = TempDir::new().unwrap();
-    let _busy = FullBacklogService::listen(tmp.path());
+/// The busy line of the German catalog: the German prefix and the
+/// pending busy text.
+fn german_busy_line() -> String {
     let german = lptr::i18n::Catalog::load(&["de".parse().expect("a valid language tag")]);
     let expected = format!(
         "{}: {}\n",
@@ -181,11 +170,41 @@ fn a_busy_service_prints_the_catalog_busy_line() {
         "Fehler: the service did not accept the connection. Restart it with: lptr service run\n",
         "the German prefix and the pending busy text"
     );
+    expected
+}
+
+/// A busy service prints the busy message of the catalog, never the
+/// text of the operating system. The socket has a full backlog, so each
+/// connect fails at once with `EAGAIN`. The locale is German, so the
+/// line must come from the German catalog. The busy key waits for its
+/// translation, so its text is the English fallback after the German
+/// prefix.
+///
+/// The commands reach each error printer of the client. `status`,
+/// `point self`, and `control status` use the central printer of
+/// `main.rs`. `terminal exec` uses the printer of the terminal command.
+/// `clipboard get` uses the printer of the clipboard command, and
+/// `point use` prints its own line. The attach has a test of its own,
+/// because it needs a terminal.
+///
+/// Falsification: map a connect error to `ClientError::Io` again in
+/// `connect_outcome`. The command then prints the English text of the
+/// operating system, and the test goes RED. Print the `Debug` form of
+/// the error in one of the command printers. That command then prints
+/// another line, and the test goes RED.
+#[test]
+fn a_busy_service_prints_the_catalog_busy_line() {
+    let tmp = TempDir::new().unwrap();
+    let _busy = FullBacklogService::listen(tmp.path());
+    let expected = german_busy_line();
     let os_text = std::io::Error::from_raw_os_error(libc::EAGAIN).to_string();
     for args in [
         vec!["status"],
         vec!["point", "self"],
         vec!["control", "status"],
+        vec!["terminal", "exec", "abcdabcd", "--", "true"],
+        vec!["clipboard", "get", "abcdabcd"],
+        vec!["point", "use", "abcdabcd"],
     ] {
         let output = lptr_cmd(tmp.path())
             .args(&args)
@@ -207,4 +226,33 @@ fn a_busy_service_prints_the_catalog_busy_line() {
             "{args:?}: no text of the operating system: {stderr}"
         );
     }
+}
+
+/// A busy service gives the attach the busy message of the catalog. The
+/// attach needs a terminal, so the command runs on a pty. The locale is
+/// German, so the line must come from the German catalog.
+///
+/// Falsification: print the `Debug` form of the error in the `report`
+/// function of the attach. The attach then prints another line, and the
+/// test goes RED.
+#[test]
+fn a_busy_service_prints_the_catalog_busy_line_on_attach() {
+    let tmp = TempDir::new().unwrap();
+    let _busy = FullBacklogService::listen(tmp.path());
+    let expected = german_busy_line();
+    let mut client = common::pty::PtyClient::spawn(
+        tmp.path(),
+        &["terminal", "attach", "abcdabcd", "work"],
+        &[("LC_ALL", "de_DE.UTF-8"), ("LANG", "de_DE.UTF-8")],
+        120,
+        24,
+    );
+    let status = client.wait_exit(std::time::Duration::from_secs(10));
+    let output = client.raw_text().replace("\r\n", "\n");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(lptr_ipc::EXIT_CODE_ERROR),
+        "the attach exits with the error code: {output:?}"
+    );
+    assert_eq!(output, expected, "the catalog busy line on the terminal");
 }
