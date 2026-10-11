@@ -15,7 +15,7 @@ mod common;
 
 use common::holders::{HolderGuard, holder_pids, parent_of};
 use common::services::{Fixture, Guard, Output, wait_for_output};
-use common::{FakeTools, ServiceProcess, SilentService};
+use common::{FakeTools, FullBacklogService, ServiceProcess, SilentService};
 use lptr::service_manager::files::UnitFile;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -397,11 +397,18 @@ fn new_records(tools: &FakeTools, before: usize) -> Vec<String> {
 /// A Service that accepts the connection and never answers gives no
 /// session count. `service restart` and `service stop` then refuse with
 /// `sessions_unknown` within 3 s and change nothing. With `--force` each
-/// runs its manager calls. A refused connection and a missing socket
-/// each count as zero sessions, and the restart runs.
+/// runs its manager calls. A Service with a full backlog fails the
+/// connect with `EAGAIN`; the count is uncertain as well. A refused
+/// connection and a missing socket each count as zero sessions, and the
+/// restart runs. A connect past its bound is the unit test
+/// `client::tests::only_a_missing_or_refused_socket_reads_as_no_service`:
+/// a connect to a Unix socket on Linux never waits, so only a seam
+/// reaches that case.
 ///
 /// Falsification: give 0 for a read that times out in
 /// `terminal_session_count`. The first exit code assertion goes RED.
+/// Map every connect error to `NoService` in `connect_outcome`. The
+/// full backlog assertion goes RED.
 #[test]
 fn an_uncertain_session_count_refuses_without_force() {
     let data = TempDir::new().unwrap();
@@ -475,8 +482,32 @@ fn an_uncertain_session_count_refuses_without_force() {
         );
     }
 
-    // A socket file without a listener refuses the connection.
+    // A Service with a full backlog fails the connect at once with
+    // `EAGAIN`. It is reachable, so the count is uncertain.
     drop(silent);
+    let busy = FullBacklogService::listen(data.path());
+    assert_eq!(
+        lptr::service_manager::terminal_session_count(data.path()).map_err(|error| error.code()),
+        Err("sessions_unknown"),
+        "a full backlog gives the code sessions_unknown"
+    );
+    let before = tools.records().len();
+    let output = folders
+        .cmd(&tools, data.path())
+        .args(["service", "restart"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "full backlog: {stderr}");
+    assert_eq!(stderr, SESSIONS_UNKNOWN, "full backlog: the refusal text");
+    assert_eq!(
+        new_records(&tools, before),
+        [MANAGER_CHECK],
+        "full backlog: the manager check alone"
+    );
+    drop(busy);
+
+    // A socket file without a listener refuses the connection.
     let stale = std::os::unix::net::UnixListener::bind(data.path().join("lptr.sock")).unwrap();
     drop(stale);
     assert_eq!(

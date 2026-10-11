@@ -1217,6 +1217,53 @@ impl Drop for SilentService {
     }
 }
 
+/// A socket at the place of the Service with a full backlog.
+///
+/// The socket listens with a backlog of zero and never accepts. Held
+/// connections fill the queue, so the next connect fails at once with
+/// `EAGAIN`. That is a reachable Service that takes no connection.
+#[allow(dead_code)]
+pub struct FullBacklogService {
+    _listener: socket2::Socket,
+    _held: Vec<socket2::Socket>,
+    path: std::path::PathBuf,
+}
+
+#[allow(dead_code)]
+impl FullBacklogService {
+    /// Bind the socket of `data_dir` and fill its backlog.
+    pub fn listen(data_dir: &Path) -> Self {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let path = data_dir.join("lptr.sock");
+        let address = SockAddr::unix(&path).unwrap();
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&address).unwrap();
+        listener.listen(0).unwrap();
+        let mut held = Vec::new();
+        loop {
+            assert!(held.len() < 256, "the backlog must fill");
+            let socket = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            match socket.connect(&address) {
+                Ok(()) => held.push(socket),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("an unexpected connect error: {error}"),
+            }
+        }
+        Self {
+            _listener: listener,
+            _held: held,
+            path,
+        }
+    }
+}
+
+impl Drop for FullBacklogService {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fake manager tools
 // ---------------------------------------------------------------------------
