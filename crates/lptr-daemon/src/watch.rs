@@ -1238,7 +1238,7 @@ mod tests {
         // one after it, both during the snapshot read.
         let tmp = tempfile::TempDir::new().expect("a data directory");
         let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
-        let mut client = serve_on_pair(&daemon, Box::new(RacingView));
+        let mut client = serve_on_socket(&daemon, tmp.path(), Box::new(RacingView)).await;
         let snapshot: bool = decode_body(&client.snapshot().await).expect("the flag");
         assert!(snapshot, "the snapshot shows the change before the read");
         let lines = client.lines_for(Duration::from_millis(300)).await;
@@ -1254,7 +1254,8 @@ mod tests {
         // The status view: two opposite changes before its read.
         let tmp = tempfile::TempDir::new().expect("a data directory");
         let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
-        let mut client = serve_on_pair(&daemon, Box::new(TwiceBeforeStatus::default()));
+        let mut client =
+            serve_on_socket(&daemon, tmp.path(), Box::new(TwiceBeforeStatus::default())).await;
         let status: StatusResult = decode_body(&client.snapshot().await).expect("the status");
         assert!(
             !status.discovery.advertising,
@@ -1272,9 +1273,20 @@ mod tests {
         );
     }
 
-    /// Serve one watch of `view` on a socket pair and return the client.
-    fn serve_on_pair(daemon: &Arc<Daemon>, view: Box<dyn WatchView>) -> Client {
-        let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
+    /// Serve one watch of `view` on a socket in `dir` and return the
+    /// client.
+    async fn serve_on_socket(
+        daemon: &Arc<Daemon>,
+        dir: &std::path::Path,
+        view: Box<dyn WatchView>,
+    ) -> Client {
+        let path = dir.join("view.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("the socket binds");
+        let client = tokio::net::UnixStream::connect(&path)
+            .await
+            .expect("the client connects");
+        let (server, _) = listener.accept().await.expect("the server accepts");
         let (reader, mut writer) = server.into_split();
         let served = Arc::clone(daemon);
         tokio::spawn(
