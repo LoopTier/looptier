@@ -1108,7 +1108,7 @@ pub struct PathsResult {
 }
 
 /// One connection path to a peer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathInfo {
     /// The network name (e.g. "local").
     pub network: String,
@@ -1230,7 +1230,7 @@ pub struct NetworkListResult {
 }
 
 /// The result of `network_local`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkLocalResult {
     /// The state word.
     pub state: String,
@@ -1307,7 +1307,7 @@ pub enum NetworkShowResult {
 }
 
 /// One overlay peer in the `network_peers` result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkPeerRow {
     /// The peer name or hostname.
     pub name: String,
@@ -1371,7 +1371,7 @@ pub struct GrantRequestsList {
 }
 
 /// One inbound link request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantRequestInfo {
     /// The request ID (8 hex characters).
     pub id: String,
@@ -1442,7 +1442,7 @@ pub struct PointRemoveResult {
 }
 
 /// One Point that this Point controls.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlledPointInfo {
     /// The full Device ID.
     ///
@@ -1472,7 +1472,7 @@ pub struct GrantListResult {
 }
 
 /// One Point that holds a grant on this Point.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantedPointInfo {
     /// The short (12-character) Device ID.
     pub short_id: String,

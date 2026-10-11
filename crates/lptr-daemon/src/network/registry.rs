@@ -63,6 +63,35 @@ fn write_registry_file(data_dir: &Path, profiles: &[FileProfile]) -> Result<(), 
     std::fs::write(data_dir.join("networks.json"), content)
 }
 
+/// One change of the runtime state of the registry.
+#[derive(Debug, Clone)]
+pub enum RegistryEvent {
+    /// The Local profile took a new reading of the host interfaces.
+    LocalRefreshed(local_status::LocalProbe),
+    /// One configured profile took a new runtime state.
+    ProfileState {
+        /// The profile ID.
+        id: String,
+        /// The state word of the profile.
+        state: String,
+    },
+}
+
+/// The receiver of the runtime changes of the registry.
+///
+/// The registry calls it once per change, while the caller holds the
+/// lock of the registry. The call must not block and must not take the
+/// lock of the registry.
+#[derive(Clone)]
+pub struct RegistrySink(std::sync::Arc<dyn Fn(RegistryEvent) + Send + Sync>);
+
+impl RegistrySink {
+    /// Wrap one change receiver.
+    pub fn new(sink: impl Fn(RegistryEvent) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(sink))
+    }
+}
+
 /// The runtime network registry.
 ///
 /// Holds the merged set of profiles: built-in Local and file entries.
@@ -74,6 +103,8 @@ pub struct Registry {
     file_profiles: Vec<FileProfile>,
     /// Runtime states for configured profiles, keyed by profile ID.
     runtime_states: std::collections::HashMap<String, (NetworkState, Option<String>)>,
+    /// The receiver of the runtime changes, when one is set.
+    sink: Option<RegistrySink>,
 }
 
 impl Registry {
@@ -97,6 +128,23 @@ impl Registry {
             local,
             file_profiles,
             runtime_states: std::collections::HashMap::new(),
+            sink: None,
+        }
+    }
+
+    /// Set the receiver of the runtime changes.
+    ///
+    /// The registry calls the sink under its own lock, in the order of
+    /// the changes. A reading of the host interfaces and a state of a
+    /// profile each give one call.
+    pub fn set_sink(&mut self, sink: RegistrySink) {
+        self.sink = Some(sink);
+    }
+
+    /// Give one change to the sink, when one is set.
+    fn emit(&self, event: RegistryEvent) {
+        if let Some(sink) = &self.sink {
+            (sink.0)(event);
         }
     }
 
@@ -108,6 +156,8 @@ impl Registry {
     /// thread and takes the registry lock only for this update. The
     /// same reading also builds the `network local` view, so both
     /// consumers report the same interface.
+    ///
+    /// The sink gets the reading, also when the state stays the same.
     pub fn refresh_local(&mut self, probe: &local_status::LocalProbe) {
         self.local.state = if probe.primary_ip.is_some() {
             match probe.interface.0.as_deref() {
@@ -119,6 +169,7 @@ impl Registry {
             NetworkState::NoInterface
         };
         self.local.self_addr = probe.primary_ip.clone();
+        self.emit(RegistryEvent::LocalRefreshed(probe.clone()));
     }
 
     /// Add a new profile to the registry and save.
@@ -176,7 +227,12 @@ impl Registry {
 
     /// Update the runtime state for a profile.
     pub fn set_state(&mut self, id: &str, state: NetworkState, addr: Option<String>) {
+        let word = state.to_string();
         self.runtime_states.insert(id.to_string(), (state, addr));
+        self.emit(RegistryEvent::ProfileState {
+            id: id.to_string(),
+            state: word,
+        });
     }
 
     /// Return all profiles in the registry.

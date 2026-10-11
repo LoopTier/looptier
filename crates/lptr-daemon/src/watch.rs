@@ -12,6 +12,7 @@
 //! own watch and nothing else. At the bound the Service ends that watch
 //! with the lag code, so no event is dropped in silence.
 
+use crate::network::local_status::LocalProbe;
 use crate::process::registry::HolderEntry;
 use crate::{Daemon, router};
 use lptr_identity::DeviceId;
@@ -52,7 +53,8 @@ pub enum Source {
     Advertising,
     /// The holder mirror: the terminal sessions and the exec children.
     Mirror,
-    /// The network registry: the state of each overlay profile.
+    /// The network registry: the state of each overlay profile and the
+    /// reading of the host interfaces.
     Network,
     /// The address hints of the overlay paths.
     Hints,
@@ -92,6 +94,38 @@ pub use lptr_trust::link::RequestFacts;
 /// The facts of one trust record that an event carries.
 pub use lptr_trust::store::RecordFacts;
 
+/// The path of one Session: its network and its address.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionPath {
+    /// The overlay profile of the Session. `None` names the local path.
+    pub profile: Option<String>,
+    /// The address and the port that the Session reached, when known.
+    pub addr: Option<(String, u16)>,
+}
+
+impl SessionPath {
+    /// Read the path of one Session.
+    pub fn of(session: &lptr_secure::session::Session) -> Self {
+        Self {
+            profile: session.connected_profile().map(str::to_string),
+            addr: session
+                .connected_addr()
+                .map(|(addr, port)| (addr.to_string(), port)),
+        }
+    }
+}
+
+/// One route hint of a Point: an overlay profile, an address, a port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HintRow {
+    /// The overlay profile ID.
+    pub profile: String,
+    /// The overlay address.
+    pub address: String,
+    /// The port.
+    pub port: u16,
+}
+
 /// One change of one state source.
 ///
 /// A source publishes one change per mutation, with the values after
@@ -103,10 +137,13 @@ pub enum Change {
     Session {
         /// The peer of the Session.
         peer: DeviceId,
-        /// Whether the peer holds an active Session now.
-        active: bool,
-        /// Whether the peer holds a draining Session now.
-        draining: bool,
+        /// The path of the active Session of the peer, when one is open.
+        active: Option<SessionPath>,
+        /// The path of the draining Session of the peer, when one drains.
+        draining: Option<SessionPath>,
+        /// The last measured latency of the active Session, in
+        /// microseconds.
+        latency_us: Option<u64>,
     },
     /// A link request entered a slot of the link manager.
     RequestAdded(RequestFacts),
@@ -130,6 +167,23 @@ pub enum Change {
     MirrorRemoved(String),
     /// The holder mirror holds exactly these entries.
     MirrorReplaced(Vec<HolderEntry>),
+    /// The network registry set the state of one overlay profile.
+    ProfileState {
+        /// The profile ID.
+        id: String,
+        /// The state word of the profile.
+        state: String,
+    },
+    /// The network registry took a new reading of the host interfaces.
+    LocalInterface(LocalProbe),
+    /// The route hints of one Point after a write, in the order of the
+    /// hint store.
+    Hints {
+        /// The full Device ID of the Point.
+        device: String,
+        /// Every hint of the Point.
+        hints: Vec<HintRow>,
+    },
 }
 
 impl Change {
@@ -146,6 +200,8 @@ impl Change {
             Change::MirrorAdded(_) | Change::MirrorRemoved(_) | Change::MirrorReplaced(_) => {
                 Source::Mirror
             }
+            Change::ProfileState { .. } | Change::LocalInterface(_) => Source::Network,
+            Change::Hints { .. } => Source::Hints,
         }
     }
 }
@@ -271,10 +327,14 @@ impl ChangeHub {
     /// The caller holds the lock of the table and calls this after each
     /// change of the slots of `peer`.
     pub fn publish_session(&self, table: &SessionTable, peer: &DeviceId) -> u64 {
+        let active = table.get(peer);
         self.publish(Change::Session {
             peer: peer.clone(),
-            active: table.get(peer).is_some(),
-            draining: table.draining(peer).is_some(),
+            active: active.map(SessionPath::of),
+            draining: table.draining(peer).map(SessionPath::of),
+            latency_us: active
+                .and_then(|session| session.mux().last_latency())
+                .map(|latency| u64::try_from(latency.as_micros()).unwrap_or(u64::MAX)),
         })
     }
 
@@ -513,12 +573,25 @@ impl SnapshotMarks {
     }
 }
 
+/// The route hints of one Point, in the order of the hint store.
+pub(crate) fn hint_rows(store: &crate::network::hints::HintStore, device: &str) -> Vec<HintRow> {
+    store
+        .hints_for_device(device)
+        .into_iter()
+        .map(|(profile, hint)| HintRow {
+            profile: profile.to_string(),
+            address: hint.address.clone(),
+            port: hint.port,
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // The sinks of the sources
 // ---------------------------------------------------------------------------
 
-/// Connect the trust store, the link manager, and the discovery cache to
-/// the hub.
+/// Connect the trust store, the link manager, the discovery cache, and
+/// the network registry to the hub.
 ///
 /// Each source then publishes one change per mutation under its own
 /// lock. A poisoned lock leaves its source without a sink: that source
@@ -528,6 +601,7 @@ pub(crate) fn install_sinks(
     trust: &Mutex<lptr_trust::store::TrustStore>,
     links: &Mutex<lptr_trust::link::LinkManager>,
     cache: &Mutex<lptr_transport::dnssd::DiscoveryCache>,
+    registry: &Mutex<crate::network::registry::Registry>,
 ) {
     use lptr_trust::link::{LinkEvent, LinkSink};
     use lptr_trust::store::{StoreEvent, StoreSink};
@@ -563,6 +637,16 @@ pub(crate) fn install_sinks(
                 lptr_transport::DiscoveryEvent::BackendError(_) => {}
             },
         ));
+    }
+    if let Ok(mut registry) = registry.lock() {
+        use crate::network::registry::{RegistryEvent, RegistrySink};
+        let hub = Arc::clone(hub);
+        registry.set_sink(RegistrySink::new(move |event| {
+            hub.publish(match event {
+                RegistryEvent::LocalRefreshed(probe) => Change::LocalInterface(probe),
+                RegistryEvent::ProfileState { id, state } => Change::ProfileState { id, state },
+            });
+        }));
     }
 }
 
@@ -801,7 +885,7 @@ impl StatusSets {
     pub fn apply(&mut self, change: &Change) {
         match change {
             Change::Session { peer, active, .. } => {
-                if *active {
+                if active.is_some() {
                     self.sessions.insert(peer.clone());
                 } else {
                     self.sessions.remove(peer);
@@ -840,6 +924,8 @@ impl StatusSets {
             Change::MirrorReplaced(entries) => {
                 self.processes = entries.iter().map(|entry| entry.id.clone()).collect();
             }
+            // The overview counts no network state and no route hint.
+            Change::ProfileState { .. } | Change::LocalInterface(_) | Change::Hints { .. } => {}
         }
     }
 }
@@ -945,49 +1031,260 @@ impl WatchView for StatusView {
     }
 }
 
-/// The view of `point paths` before its rows follow their sources.
+// ---------------------------------------------------------------------------
+// The row lines of the list views
+// ---------------------------------------------------------------------------
+
+/// One row of a list watch.
 ///
-/// The snapshot is the one-shot reply. The view follows the trust store
-/// alone. The removal of the record of the watched Point ends the watch
-/// with `no_link`. The rows of the paths stay silent until their view
-/// replaces this one.
-struct PathsView {
-    /// The one-shot reply of the command.
-    inner: OneShotView,
-    /// The watched Point, resolved before the snapshot route.
-    peer: Option<DeviceId>,
+/// The key names the row across its changes. A row with a new key is
+/// `added`, a row whose key went away is `removed`, and a row whose
+/// values changed under one key is `updated`.
+pub(crate) trait WatchRow: serde::Serialize {
+    /// The values that name the row.
+    type Key: PartialEq;
+
+    /// The key of this row.
+    fn key(&self) -> Self::Key;
+
+    /// Whether a line reports the change from `before` to this row.
+    fn changed_from(&self, before: &Self) -> bool;
 }
 
-impl PathsView {
-    /// Resolve the watched Point in the trust store and record its mark.
-    ///
-    /// The call runs before the route of the snapshot. A removal during
-    /// the dial of the route thus gets a number above the mark. The watch
-    /// then ends with `no_link`. A Point with no record ends the watch
-    /// at once with `no_link`, as the one-shot command answers.
-    fn resolve(&mut self, daemon: &Daemon, marks: &mut SnapshotMarks) -> Result<(), ServerMsg> {
-        let params: PointParams = decode_body(&self.inner.params).map_err(|_| invalid_params())?;
-        if let Some(error) = router::validate_point_prefix(&params.point) {
-            return Err(ServerMsg::err(error));
-        }
-        let store = daemon
-            .trust_store()
-            .lock()
-            .map_err(|_| ServerMsg::err(router::internal_ipc_error("lock poisoned")))?;
-        let known: Vec<DeviceId> = store.peers().map(|p| p.device_id.clone()).collect();
-        let peer = DeviceId::resolve_prefix(&params.point, &known)
-            .ok()
-            .and_then(|index| known.get(index).cloned())
-            .ok_or_else(no_link)?;
-        self.peer = Some(peer);
-        marks.record(daemon.changes(), Source::Trust);
-        Ok(())
+impl WatchRow for PathInfo {
+    type Key = (String, String, u16);
+
+    fn key(&self) -> Self::Key {
+        (self.network.clone(), self.address.clone(), self.port)
+    }
+
+    fn changed_from(&self, before: &Self) -> bool {
+        self != before
     }
 }
 
-impl WatchView for PathsView {
+impl WatchRow for ControlledPointInfo {
+    type Key = String;
+
+    fn key(&self) -> Self::Key {
+        self.short_id.clone()
+    }
+
+    fn changed_from(&self, before: &Self) -> bool {
+        self != before
+    }
+}
+
+impl WatchRow for GrantedPointInfo {
+    type Key = String;
+
+    fn key(&self) -> Self::Key {
+        self.short_id.clone()
+    }
+
+    fn changed_from(&self, before: &Self) -> bool {
+        self != before
+    }
+}
+
+impl WatchRow for GrantRequestInfo {
+    type Key = String;
+
+    fn key(&self) -> Self::Key {
+        self.id.clone()
+    }
+
+    /// The seconds left in the window are a clock, so they change no
+    /// line. The row of a line carries their value at the event.
+    fn changed_from(&self, before: &Self) -> bool {
+        self.peer_short_id != before.peer_short_id
+            || self.peer_name != before.peer_name
+            || self.kind != before.kind
+    }
+}
+
+impl WatchRow for NetworkPeerRow {
+    type Key = String;
+
+    fn key(&self) -> Self::Key {
+        self.address.clone()
+    }
+
+    fn changed_from(&self, before: &Self) -> bool {
+        self != before
+    }
+}
+
+/// One row change body, or nothing when the row does not encode.
+fn row_line<R: serde::Serialize>(kind: ChangeKind, row: &R) -> Option<ChangeBody> {
+    match encode_body(row) {
+        Ok(row) => Some(ChangeBody::Row { kind, row }),
+        Err(error) => {
+            tracing::warn!(%error, "a watch row does not encode");
+            None
+        }
+    }
+}
+
+/// The row lines from one list of rows to the next.
+///
+/// The removed rows come first, in the order of the old list, with their
+/// last values. The added and the updated rows follow, in the order of
+/// the new list.
+pub(crate) fn row_lines<R: WatchRow>(before: &[R], after: &[R]) -> Vec<ChangeBody> {
+    let mut lines = Vec::new();
+    for old in before {
+        let key = old.key();
+        if !after.iter().any(|row| row.key() == key) {
+            lines.extend(row_line(ChangeKind::Removed, old));
+        }
+    }
+    for row in after {
+        let key = row.key();
+        match before.iter().find(|old| old.key() == key) {
+            None => lines.extend(row_line(ChangeKind::Added, row)),
+            Some(old) if row.changed_from(old) => {
+                lines.extend(row_line(ChangeKind::Updated, row));
+            }
+            Some(_) => {}
+        }
+    }
+    lines
+}
+
+/// The internal error final of a poisoned source lock.
+fn poisoned() -> ServerMsg {
+    ServerMsg::err(router::internal_ipc_error("lock poisoned"))
+}
+
+/// The encoded result body of a snapshot, or the internal error final.
+fn snapshot_body<T: serde::Serialize>(result: &T) -> Result<Vec<u8>, ServerMsg> {
+    encode_body(result)
+        .map_err(|error| ServerMsg::err(router::internal_ipc_error(&error.to_string())))
+}
+
+// ---------------------------------------------------------------------------
+// The views of `control list` and `grant list`
+// ---------------------------------------------------------------------------
+
+/// The facts behind `control list` and `grant list`: the records, the
+/// Points with an active Session, and the discovered Points.
+#[derive(Debug, Default)]
+pub(crate) struct LinkSets {
+    /// The facts of each record.
+    records: HashMap<DeviceId, RecordFacts>,
+    /// The Points with an active Session.
+    sessions: HashSet<DeviceId>,
+    /// The Points in the discovery cache.
+    discovered: HashSet<DeviceId>,
+}
+
+impl LinkSets {
+    /// Read the sets and record the mark of each source.
+    ///
+    /// A poisoned trust lock gives the internal error, as the one-final
+    /// handlers answer.
+    fn read_marked(daemon: &Daemon, marks: &mut SnapshotMarks) -> Result<Self, ServerMsg> {
+        let hub = daemon.changes();
+        let mut sets = Self::default();
+        {
+            let store = daemon.trust_store().lock().map_err(|_| poisoned())?;
+            sets.records = store
+                .peers()
+                .map(|record| (record.device_id.clone(), RecordFacts::of(record)))
+                .collect();
+            marks.record(hub, Source::Trust);
+        }
+        if let Ok(table) = daemon.sessions().lock() {
+            sets.sessions = table.iter().map(|session| session.peer().clone()).collect();
+            marks.record(hub, Source::Sessions);
+        }
+        if let Ok(cache) = daemon.discovery_cache().lock() {
+            sets.discovered = cache
+                .all()
+                .into_iter()
+                .map(|point| point.device_id)
+                .collect();
+            marks.record(hub, Source::Discovery);
+        }
+        Ok(sets)
+    }
+
+    /// Whether a Point has an active Session or a discovery entry.
+    fn online(&self, id: &DeviceId) -> bool {
+        self.sessions.contains(id) || self.discovered.contains(id)
+    }
+
+    /// The rows of one direction, before their online state.
+    fn points(
+        &self,
+        of: fn(&RecordFacts) -> Option<router::MarkedPoint>,
+    ) -> Vec<router::MarkedPoint> {
+        self.records.values().filter_map(of).collect()
+    }
+
+    /// Apply one change. The answer is whether the change touched a set.
+    fn apply(&mut self, change: &Change) -> bool {
+        match change {
+            Change::Session { peer, active, .. } => {
+                if active.is_some() {
+                    self.sessions.insert(peer.clone());
+                } else {
+                    self.sessions.remove(peer);
+                }
+            }
+            Change::RecordWritten(facts) => {
+                self.records.insert(facts.device_id.clone(), facts.clone());
+            }
+            Change::RecordRemoved(id) => {
+                self.records.remove(id);
+            }
+            Change::PointSeen(point) => {
+                self.discovered.insert(point.device_id.clone());
+            }
+            Change::PointGone(id) => {
+                self.discovered.remove(id);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The rows of `control list` from the sets.
+fn control_rows(sets: &LinkSets) -> Vec<ControlledPointInfo> {
+    router::control_rows(sets.points(router::MarkedPoint::control_of), |id| {
+        sets.online(id)
+    })
+}
+
+/// The rows of `grant list` from the sets.
+fn grant_rows(sets: &LinkSets) -> Vec<GrantedPointInfo> {
+    router::grant_rows(sets.points(router::MarkedPoint::grant_of), |id| {
+        sets.online(id)
+    })
+}
+
+/// The view of `control list` or `grant list`.
+///
+/// The view keeps the sets behind the rows. Every event of a set builds
+/// the rows again, and the difference gives the lines. A record write
+/// gives `added` or `updated`, a removal `removed`. A Session or a
+/// discovery entry changes the `online` value of a row.
+struct LinkListView<R> {
+    /// The facts behind the rows.
+    sets: LinkSets,
+    /// The rows of the last state.
+    rows: Vec<R>,
+    /// The rows of the command from the sets.
+    rows_of: fn(&LinkSets) -> Vec<R>,
+    /// The result body of the command from its rows.
+    body_of: fn(Vec<R>) -> Result<Vec<u8>, ServerMsg>,
+}
+
+impl<R: WatchRow + Clone + Send> WatchView for LinkListView<R> {
     fn sources(&self) -> &'static [Source] {
-        &[Source::Trust]
+        &[Source::Trust, Source::Sessions, Source::Discovery]
     }
 
     fn snapshot<'a>(
@@ -996,16 +1293,216 @@ impl WatchView for PathsView {
         marks: &'a mut SnapshotMarks,
     ) -> SnapshotFuture<'a> {
         Box::pin(async move {
-            self.resolve(daemon, marks)?;
-            self.inner.snapshot(daemon, marks).await
+            self.sets = LinkSets::read_marked(daemon, marks)?;
+            self.rows = (self.rows_of)(&self.sets);
+            (self.body_of)(self.rows.clone())
         })
     }
 
     fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
-        match change {
-            Change::RecordRemoved(id) if self.peer.as_ref() == Some(id) => Err(no_link()),
-            _ => Ok(Vec::new()),
+        if !self.sets.apply(change) {
+            return Ok(Vec::new());
         }
+        let rows = (self.rows_of)(&self.sets);
+        let lines = row_lines(&self.rows, &rows);
+        self.rows = rows;
+        Ok(lines)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The view of `grant requests`
+// ---------------------------------------------------------------------------
+
+/// The view of `grant requests`: the inbound requests that wait for an
+/// answer.
+///
+/// A request is `added` at its arrival. It is `removed` at its answer,
+/// its expiry, or its cancel: the request then leaves the pending state.
+#[derive(Debug, Default)]
+struct GrantRequestsView {
+    /// The open requests of both directions, in the order of arrival.
+    open: Vec<RequestFacts>,
+    /// The rows of the last state.
+    rows: Vec<GrantRequestInfo>,
+}
+
+impl WatchView for GrantRequestsView {
+    fn sources(&self) -> &'static [Source] {
+        &[Source::Links]
+    }
+
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
+        Box::pin(async move {
+            {
+                let manager = daemon.link_manager().lock().map_err(|_| poisoned())?;
+                self.open = manager.open_request_facts();
+                marks.record(daemon.changes(), Source::Links);
+            }
+            self.rows = router::grant_request_rows(&self.open);
+            snapshot_body(&GrantRequestsList {
+                requests: self.rows.clone(),
+            })
+        })
+    }
+
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+        let facts = match change {
+            Change::RequestAdded(facts)
+            | Change::RequestUpdated(facts)
+            | Change::RequestRemoved(facts) => facts,
+            _ => return Ok(Vec::new()),
+        };
+        let key = request_key(facts);
+        let removed = matches!(change, Change::RequestRemoved(_)) || !facts.is_open();
+        match self.open.iter_mut().find(|open| request_key(open) == key) {
+            Some(slot) if !removed => *slot = facts.clone(),
+            Some(_) => self.open.retain(|open| request_key(open) != key),
+            None if !removed => self.open.push(facts.clone()),
+            None => {}
+        }
+        let rows = router::grant_request_rows(&self.open);
+        let lines = row_lines(&self.rows, &rows);
+        self.rows = rows;
+        Ok(lines)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The view of `point paths`
+// ---------------------------------------------------------------------------
+
+/// The view of `point paths`: the paths of one linked Point.
+///
+/// The snapshot dials the Point once, as the one-final command does. A
+/// change never dials and never sends a probe. Three sources give the
+/// lines: the discovery cache the local row, the Session table the
+/// active and draining marks and the latency, the route hints the
+/// overlay rows. The removal of the record of the Point ends the watch
+/// with `no_link`.
+struct PathsView {
+    /// The params of the command, unchanged.
+    params: Vec<u8>,
+    /// The watched Point, resolved before the snapshot route.
+    peer: Option<DeviceId>,
+    /// The state behind the rows.
+    model: router::PathsModel,
+    /// The last measured latency of the active Session.
+    latency: Option<u64>,
+    /// The rows of the last state.
+    rows: Vec<PathInfo>,
+}
+
+impl PathsView {
+    /// A view of the command with these params.
+    fn new(params: Vec<u8>) -> Self {
+        Self {
+            params,
+            peer: None,
+            model: router::PathsModel::default(),
+            latency: None,
+            rows: Vec::new(),
+        }
+    }
+
+    /// Resolve the watched Point in the trust store and record its mark.
+    ///
+    /// The call runs before the route of the snapshot. A removal during
+    /// the dial of the route thus gets a number above the mark. The watch
+    /// then ends with `no_link`. A Point with no record ends the watch
+    /// at once with `no_link`, as the one-shot command answers.
+    fn resolve(
+        &mut self,
+        daemon: &Daemon,
+        marks: &mut SnapshotMarks,
+    ) -> Result<DeviceId, ServerMsg> {
+        let params: PointParams = decode_body(&self.params).map_err(|_| invalid_params())?;
+        if let Some(error) = router::validate_point_prefix(&params.point) {
+            return Err(ServerMsg::err(error));
+        }
+        let store = daemon.trust_store().lock().map_err(|_| poisoned())?;
+        let known: Vec<DeviceId> = store.peers().map(|p| p.device_id.clone()).collect();
+        let peer = DeviceId::resolve_prefix(&params.point, &known)
+            .ok()
+            .and_then(|index| known.get(index).cloned())
+            .ok_or_else(no_link)?;
+        self.peer = Some(peer.clone());
+        marks.record(daemon.changes(), Source::Trust);
+        Ok(peer)
+    }
+
+    /// Apply one change to the state of the watched Point.
+    ///
+    /// The answer is whether the change touched the state.
+    fn apply_to_model(&mut self, peer: &DeviceId, change: &Change) -> bool {
+        match change {
+            Change::Session {
+                peer: changed,
+                active,
+                draining,
+                latency_us,
+            } if changed == peer => {
+                self.model.active = active.clone();
+                self.model.draining = draining.clone();
+                self.latency = *latency_us;
+            }
+            Change::PointSeen(point) if &point.device_id == peer => {
+                self.model.local = Some(router::PathsModel::local_of(point));
+            }
+            Change::PointGone(id) if id == peer => self.model.local = None,
+            Change::Hints { device, hints } if *device == peer.full() => {
+                self.model.hints = hints.clone();
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl WatchView for PathsView {
+    fn sources(&self) -> &'static [Source] {
+        &[
+            Source::Trust,
+            Source::Sessions,
+            Source::Discovery,
+            Source::Hints,
+        ]
+    }
+
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
+        Box::pin(async move {
+            let peer = self.resolve(daemon, marks)?;
+            self.latency = router::measure_path(daemon, &peer).await?;
+            self.model = router::PathsModel::read(daemon, &peer, marks).await;
+            self.rows = self.model.rows(self.latency);
+            snapshot_body(&PathsResult {
+                paths: self.rows.clone(),
+            })
+        })
+    }
+
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+        let Some(peer) = self.peer.clone() else {
+            return Ok(Vec::new());
+        };
+        if matches!(change, Change::RecordRemoved(id) if *id == peer) {
+            return Err(no_link());
+        }
+        if !self.apply_to_model(&peer, change) {
+            return Ok(Vec::new());
+        }
+        let rows = self.model.rows(self.latency);
+        let lines = row_lines(&self.rows, &rows);
+        self.rows = rows;
+        Ok(lines)
     }
 }
 
@@ -1014,27 +1511,206 @@ fn no_link() -> ServerMsg {
     ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link"))
 }
 
+// ---------------------------------------------------------------------------
+// The views of `network local` and `network peers`
+// ---------------------------------------------------------------------------
+
+/// The view of `network local`: the host interfaces and the number of
+/// discovered Points.
+///
+/// Each reading of the host that reaches the network registry gives the
+/// field lines of the keys that changed. Each discovery event changes
+/// `discovered_count`.
+#[derive(Default)]
+struct NetworkLocalView {
+    /// The last reading of the host interfaces.
+    probe: Option<LocalProbe>,
+    /// The Points in the discovery cache.
+    discovered: HashSet<DeviceId>,
+    /// The result of the last state.
+    result: Option<NetworkLocalResult>,
+}
+
+/// The field lines from one `network local` result to the next, in the
+/// key order of the result.
+fn local_lines(before: &NetworkLocalResult, after: &NetworkLocalResult) -> Vec<ChangeBody> {
+    let mut lines = Vec::new();
+    if before.state != after.state {
+        lines.extend(field("state", &after.state));
+    }
+    if before.interface_type != after.interface_type {
+        lines.extend(field("interface_type", &after.interface_type));
+    }
+    if before.interface_name != after.interface_name {
+        lines.extend(field("interface_name", &after.interface_name));
+    }
+    if before.local_ip != after.local_ip {
+        lines.extend(field("local_ip", &after.local_ip));
+    }
+    if before.discovered_count != after.discovered_count {
+        lines.extend(field("discovered_count", &after.discovered_count));
+    }
+    if before.permission_name != after.permission_name {
+        lines.extend(field("permission_name", &after.permission_name));
+    }
+    if before.settings_path != after.settings_path {
+        lines.extend(field("settings_path", &after.settings_path));
+    }
+    lines
+}
+
+impl WatchView for NetworkLocalView {
+    fn sources(&self) -> &'static [Source] {
+        &[Source::Network, Source::Discovery]
+    }
+
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
+        Box::pin(async move {
+            let probe = router::probe_local_network().await?;
+            {
+                let mut registry = daemon.network_registry().lock().map_err(|_| poisoned())?;
+                registry.refresh_local(&probe);
+                marks.record(daemon.changes(), Source::Network);
+            }
+            if let Ok(cache) = daemon.discovery_cache().lock() {
+                self.discovered = cache
+                    .all()
+                    .into_iter()
+                    .map(|point| point.device_id)
+                    .collect();
+                marks.record(daemon.changes(), Source::Discovery);
+            }
+            let result = router::local_result(&probe, self.discovered.len());
+            self.probe = Some(probe);
+            let body = snapshot_body(&result);
+            self.result = Some(result);
+            body
+        })
+    }
+
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+        match change {
+            Change::LocalInterface(probe) => self.probe = Some(probe.clone()),
+            Change::PointSeen(point) => {
+                self.discovered.insert(point.device_id.clone());
+            }
+            Change::PointGone(id) => {
+                self.discovered.remove(id);
+            }
+            _ => return Ok(Vec::new()),
+        }
+        let (Some(probe), Some(before)) = (&self.probe, &self.result) else {
+            return Ok(Vec::new());
+        };
+        let after = router::local_result(probe, self.discovered.len());
+        let lines = local_lines(before, &after);
+        self.result = Some(after);
+        Ok(lines)
+    }
+}
+
+/// The view of `network peers`: the peers of one overlay profile and
+/// its state.
+///
+/// The rows stay as the snapshot read them. The state of the registry
+/// gives the `state` line.
+struct NetworkPeersView {
+    /// The params of the command, unchanged.
+    params: Vec<u8>,
+    /// The profile ID, after the snapshot.
+    profile: Option<String>,
+    /// The state of the last state.
+    state: String,
+}
+
+impl NetworkPeersView {
+    /// A view of the command with these params.
+    fn new(params: Vec<u8>) -> Self {
+        Self {
+            params,
+            profile: None,
+            state: String::new(),
+        }
+    }
+
+    /// The `state` line when the state changed.
+    fn state_line(&mut self, state: &str) -> Vec<ChangeBody> {
+        if self.state == state {
+            return Vec::new();
+        }
+        self.state = state.to_string();
+        field("state", &self.state).into_iter().collect()
+    }
+}
+
+impl WatchView for NetworkPeersView {
+    fn sources(&self) -> &'static [Source] {
+        &[Source::Network]
+    }
+
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
+        Box::pin(async move {
+            let params: NetworkPeersParams =
+                decode_body(&self.params).map_err(|_| invalid_params())?;
+            let profile = router::peers_profile(daemon, &params.network, marks)?;
+            let result = router::peers_of_profile(daemon, &profile).await;
+            self.profile = Some(profile.id);
+            self.state = result.state.clone();
+            snapshot_body(&result)
+        })
+    }
+
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+        let Some(id) = self.profile.clone() else {
+            return Ok(Vec::new());
+        };
+        match change {
+            Change::ProfileState { id: changed, state } if *changed == id => {
+                Ok(self.state_line(state))
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
 /// The view of one command name, or `None` outside the nine.
 fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
     if !WATCH_COMMANDS.contains(&cmd) {
         return None;
     }
-    if cmd == CMD_STATUS {
-        return Some(Box::<StatusView>::default());
-    }
-    if cmd == CMD_PATHS {
-        return Some(Box::new(PathsView {
-            inner: OneShotView {
-                cmd: cmd.to_string(),
-                params,
-            },
-            peer: None,
-        }));
-    }
-    Some(Box::new(OneShotView {
-        cmd: cmd.to_string(),
-        params,
-    }))
+    let view: Box<dyn WatchView> = match cmd {
+        CMD_STATUS => Box::<StatusView>::default(),
+        CMD_PATHS => Box::new(PathsView::new(params)),
+        CMD_CONTROL_LIST => Box::new(LinkListView {
+            sets: LinkSets::default(),
+            rows: Vec::new(),
+            rows_of: control_rows,
+            body_of: |points| snapshot_body(&ControlListResult { points }),
+        }),
+        CMD_GRANT_LIST => Box::new(LinkListView {
+            sets: LinkSets::default(),
+            rows: Vec::new(),
+            rows_of: grant_rows,
+            body_of: |points| snapshot_body(&GrantListResult { points }),
+        }),
+        CMD_GRANT_REQUESTS => Box::<GrantRequestsView>::default(),
+        CMD_NETWORK_LOCAL => Box::<NetworkLocalView>::default(),
+        CMD_NETWORK_PEERS => Box::new(NetworkPeersView::new(params)),
+        // The holder mirror views come with their own story.
+        _ => Box::new(OneShotView {
+            cmd: cmd.to_string(),
+            params,
+        }),
+    };
+    Some(view)
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,8 +1867,9 @@ mod tests {
     fn session_change(n: u8) -> Change {
         Change::Session {
             peer: peer(n),
-            active: true,
-            draining: false,
+            active: Some(SessionPath::default()),
+            draining: None,
+            latency_us: None,
         }
     }
 
@@ -1928,8 +2605,9 @@ mod tests {
                 &mut view,
                 Change::Session {
                     peer: peer(3),
-                    active: false,
-                    draining: true,
+                    active: None,
+                    draining: Some(SessionPath::default()),
+                    latency_us: None,
                 }
             ),
             [
@@ -2252,6 +2930,84 @@ mod tests {
             "the close releases the watch"
         );
         wait_subscriptions(&daemon, 0).await;
+    }
+
+    /// The row lines name each kind by the key of the row. A removed
+    /// row carries its last values. A row whose key stays and whose
+    /// values change is updated. The seconds left of a request are a
+    /// clock and change no line.
+    ///
+    /// Falsification: give an added row the kind `Updated` in
+    /// `row_lines`. The kind assertion goes RED.
+    #[test]
+    fn row_lines_name_each_kind() {
+        let row = |address: &str, presence: &str| NetworkPeerRow {
+            name: "node".to_string(),
+            address: address.to_string(),
+            presence: presence.to_string(),
+        };
+        let before = [row("100.64.0.1", "online"), row("100.64.0.2", "online")];
+        let after = [row("100.64.0.2", "offline"), row("100.64.0.3", "online")];
+        let lines: Vec<(ChangeKind, NetworkPeerRow)> = row_lines(&before, &after)
+            .into_iter()
+            .map(|line| match line {
+                ChangeBody::Row { kind, row } => (kind, decode_body(&row).expect("a row")),
+                ChangeBody::Field { field, .. } => panic!("a row line, not {field}"),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (ChangeKind::Removed, row("100.64.0.1", "online")),
+                (ChangeKind::Updated, row("100.64.0.2", "offline")),
+                (ChangeKind::Added, row("100.64.0.3", "online")),
+            ],
+            "one line per row, removed first, with the values of the line"
+        );
+        assert!(
+            row_lines(&after, &after).is_empty(),
+            "an unchanged list gives no line"
+        );
+
+        let request = |remaining_secs: u64| GrantRequestInfo {
+            id: "0a0b0c0d".to_string(),
+            peer_short_id: peer(7).short(),
+            peer_name: "peer".to_string(),
+            kind: "control".to_string(),
+            remaining_secs,
+        };
+        assert!(
+            row_lines(&[request(90)], &[request(30)]).is_empty(),
+            "the seconds left change no line"
+        );
+    }
+
+    /// A route record publishes the hints of its Point after the save.
+    ///
+    /// Falsification: drop the publish in `Daemon::record_overlay_peer`.
+    /// The event assertion goes RED.
+    #[tokio::test]
+    async fn a_route_record_publishes_the_hints() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let mut subscription = daemon.changes().subscribe(&[Source::Hints]);
+        daemon
+            .record_overlay_peer("et-x", &peer(5), "100.64.0.9", 47_100)
+            .await
+            .expect("the record");
+        let event = next_of(&mut subscription).await.expect("the hint event");
+        let Change::Hints { device, hints } = event.change else {
+            panic!("a hint change: {:?}", event.change);
+        };
+        assert_eq!(device, peer(5).full());
+        assert_eq!(
+            hints,
+            [HintRow {
+                profile: "et-x".to_string(),
+                address: "100.64.0.9".to_string(),
+                port: 47_100,
+            }]
+        );
     }
 
     /// Wait until the hub holds `count` subscriptions, inside the bound.

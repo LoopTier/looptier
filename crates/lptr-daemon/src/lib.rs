@@ -1945,11 +1945,16 @@ impl Daemon {
             identity.device_id().clone(),
         )));
         let discovery_cache = Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new()));
-        watch::install_sinks(&changes, &trust_store, &link_manager, &discovery_cache);
-
         let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(
             data_dir.clone(),
         )));
+        watch::install_sinks(
+            &changes,
+            &trust_store,
+            &link_manager,
+            &discovery_cache,
+            &network_registry,
+        );
 
         // The Service serves the terminal capability from its start.
         // The registry of the providers holds it. The stream gate then
@@ -2427,6 +2432,15 @@ impl Daemon {
         &self.changes
     }
 
+    /// The lock of the route records.
+    ///
+    /// A record of a route holds it over the load, the change, and the
+    /// save of the hint file. A reader that holds it reads no half
+    /// written record.
+    pub(crate) fn route_write(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.route_write
+    }
+
     /// Return the overlay pre-handshake semaphore.
     pub fn overlay_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.overlay_semaphore
@@ -2479,6 +2493,7 @@ impl Daemon {
         // The wait for the lock runs here, so the records take the
         // lock in the order of the calls.
         let guard = Arc::clone(&self.route_write).lock_owned().await;
+        let changes = Arc::clone(&self.changes);
         let written = tokio::task::spawn_blocking(move || {
             // The blocking thread owns the guard. The lock therefore
             // stands until this write ends, even when the caller
@@ -2491,7 +2506,14 @@ impl Daemon {
                 .as_secs();
             let added = if added == 0 { now } else { added };
             hints.put(&device, &profile_id, &address, port, now, added);
-            hints.save()
+            hints.save()?;
+            // The guard still stands, so the event of this record comes
+            // before the event of the next record.
+            changes.publish(watch::Change::Hints {
+                hints: watch::hint_rows(&hints, &device),
+                device,
+            });
+            Ok(())
         })
         .await;
         match written {
