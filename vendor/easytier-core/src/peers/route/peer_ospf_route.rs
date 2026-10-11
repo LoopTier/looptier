@@ -5535,6 +5535,49 @@ mod tests {
         assert_eq!(build(false, 4), 3, "a lost route gives a notice");
     }
 
+    /// LoopTier patch: the first rebuild of a route service gives one
+    /// route notice, also with an empty table. A rebuild that keeps the
+    /// empty table gives none. A later observer gets the empty list.
+    ///
+    /// Falsification: start `notified_route_peers` at an empty list. The
+    /// first rebuild then gives no notice, and the case goes RED.
+    #[test]
+    fn the_first_rebuild_gives_a_route_notice() {
+        let identity = CoreNetworkIdentity::new(
+            "route-first-test".to_string(),
+            "route-first-secret".to_string(),
+        );
+        let service = PeerRouteServiceImpl::new(1, Arc::new(NoopPeerContext::new(identity)));
+        let (_early, early_notices) = crate::events::observe_peer_notices();
+        let rebuild_alone = |version| {
+            service.route_table.build_from_snapshot(
+                1,
+                &OspfRouteSnapshot {
+                    peer_infos: vec![peer(1)],
+                    conn_map: vec![connected(1, [])],
+                    suppressed_peer_ids: BTreeSet::new(),
+                    version,
+                },
+                NextHopPolicy::LeastHop,
+                &DefaultRouteCostCalculator,
+            );
+            service.notify_route_change();
+        };
+        rebuild_alone(1);
+        rebuild_alone(2);
+        assert_eq!(
+            route_lists(&early_notices, "route-first-test"),
+            [Vec::new()],
+            "one notice with an empty list: the first rebuild"
+        );
+        let (_late, late_notices) = crate::events::observe_peer_notices();
+        assert_eq!(
+            route_lists(&late_notices, "route-first-test"),
+            [Vec::new()],
+            "a later observer gets the empty list"
+        );
+    }
+
     /// LoopTier patch: a route notice carries a copy of the new route
     /// list. A later observer first gets the last list of each running
     /// route service. It gets no list of a service that ended.
