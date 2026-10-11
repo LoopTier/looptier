@@ -174,8 +174,10 @@ pub(crate) struct SessionTable {
     /// name carries the number of such starts.
     reserved_handles: HashMap<String, usize>,
     /// The IDs that a start holds while its child starts. A child start
-    /// also holds the ID of its session.
-    reserved_ids: BTreeSet<String>,
+    /// also holds the ID of its session. Each ID carries the number of
+    /// starts that hold it, because two child starts can hold the ID of
+    /// one session.
+    reserved_ids: BTreeMap<String, usize>,
     /// The names that a start holds while its shell starts.
     reserved_names: BTreeSet<String>,
     /// The last pane ID that the table gave.
@@ -250,7 +252,7 @@ impl SessionTable {
                 self.release(&ids, None);
                 return Err(ERR_RESOURCE_EXHAUSTED);
             };
-            self.reserved_ids.insert(id.clone());
+            self.hold_id(&id);
             ids.push(id);
         }
         Ok(ids)
@@ -262,18 +264,27 @@ impl SessionTable {
     /// then stays out of the draws of [`SessionTable::free_id`] until
     /// the start gives it back with [`SessionTable::release`]. No new
     /// session thus takes the ID of the session that the start selected.
+    /// Each hold counts. Two starts on one session hold its ID twice, and
+    /// the ID stays held until both gave it back.
     pub fn hold_id(&mut self, id: &str) {
-        self.reserved_ids.insert(id.to_string());
+        let count = self.reserved_ids.entry(id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
     }
 
     /// Give reserved IDs and a reserved name back.
     ///
     /// The registration of the entry calls this under the same lock. No
     /// gap thus stands between the reservation and the entry. A start
-    /// that failed calls it too.
+    /// that failed calls it too. Each ID gives back one hold. The ID
+    /// stays held while another start still holds it.
     pub fn release(&mut self, ids: &[String], name: Option<&str>) {
         for id in ids {
-            self.reserved_ids.remove(id);
+            if let Some(count) = self.reserved_ids.get_mut(id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.reserved_ids.remove(id);
+                }
+            }
         }
         if let Some(name) = name {
             self.reserved_names.remove(name);
@@ -343,7 +354,7 @@ impl SessionTable {
     /// Report whether an ID names an entry, a start, or an end record.
     fn id_taken(&self, id: &str) -> bool {
         self.sessions.contains_key(id)
-            || self.reserved_ids.contains(id)
+            || self.reserved_ids.contains_key(id)
             || self
                 .sessions
                 .values()

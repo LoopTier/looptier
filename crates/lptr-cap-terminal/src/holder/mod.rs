@@ -701,10 +701,12 @@ impl Holder {
     /// The reservations of the first step hold the bounds for the second
     /// step. Two starts of new names at the bound of the handle counters
     /// thus never both start a process. The second one gets
-    /// `resource_exhausted` at the first step. A session that ends during
-    /// the second step keeps its ID out of the draws of a new session.
-    /// The third step thus never finds a new session under the selected
-    /// ID.
+    /// `resource_exhausted` at the first step. Each start holds the ID of
+    /// its session, and the table counts the holds of each ID. A session
+    /// that ends during the second step thus keeps its ID out of the
+    /// draws of a new session. The ID stays held until the last start
+    /// that holds it registers or fails. The third step of each start
+    /// thus never finds a new session under the selected ID.
     ///
     /// An end record can come between the first step and the third. The
     /// bound of the end records holds at the first step, as it holds for
@@ -2191,6 +2193,75 @@ mod tests {
             answers,
             vec![error(ERR_SESSION_NOT_FOUND)],
             "the held start finds its session gone"
+        );
+        assert!(
+            children_of(&holder, "again").await.is_empty(),
+            "no child enters the new session"
+        );
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        holder.close_all().await;
+    }
+
+    /// Two child starts on one session hold its ID twice.
+    ///
+    /// One child start selects its session and waits before its child
+    /// starts. A second start on the same session passes and registers,
+    /// so it gives its hold of the session ID back. The session then
+    /// ends, and a new session draws its ID with the ID of the ended
+    /// session offered first. The new session gets another ID, because
+    /// the held start still holds the selected one. The held start then
+    /// passes and gets `session_not_found`. Its command never runs in
+    /// the new session.
+    ///
+    /// Falsification: in `SessionTable`, hold the IDs in a set with no
+    /// count. The second start then gives the ID back for both, the new
+    /// session takes it, and the assertion on its ID goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_starts_on_one_session_each_hold_its_id() {
+        const HELD: &str = "echo held";
+        let holder = Holder::for_tests();
+        let gone = start(&holder, "gone");
+        let (waiting, open) = arm_start_pause(HELD);
+        let held = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec(&holder, "gone", false, HELD).await }
+        });
+        wait_for_a_held_start(&waiting).await;
+        let passed = exec(&holder, "gone", false, "echo passed").await;
+        assert!(
+            matches!(passed.first(), Some(SessionMsg::ExecStarted { .. })),
+            "the second start passes while the first one waits: {passed:?}"
+        );
+        holder
+            .stop_session("gone")
+            .await
+            .expect("the session must stop");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while holder.table().find_mut("gone").is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the ended session must leave the table"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        holder.table().set_id_hint(&gone);
+        let again = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("again")))
+        })
+        .await
+        .expect("the session start must run")
+        .expect("the new session must start");
+        assert_ne!(
+            again.session, gone,
+            "a new session never takes the ID while the first start still holds it"
+        );
+        open.send_replace(true);
+        let answers = held.await.expect("the exec must run");
+        assert_eq!(
+            answers,
+            vec![error(ERR_SESSION_NOT_FOUND)],
+            "the held start finds its session gone and sends no output"
         );
         assert!(
             children_of(&holder, "again").await.is_empty(),
