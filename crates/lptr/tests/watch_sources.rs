@@ -620,6 +620,33 @@ fn arrive_request(target: &Service) -> String {
         .expect("one open request")
 }
 
+/// The cells of each line of a plain table.
+///
+/// A measured latency (`0.1 ms`) changes from one dial to the next, and
+/// the column width follows it. The cells therefore drop the padding and
+/// hold the word `latency` in place of the measured value.
+fn table_cells(lines: &[String]) -> Vec<Vec<String>> {
+    lines
+        .iter()
+        .map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let mut cells = Vec::new();
+            let mut at = 0;
+            while at < words.len() {
+                let measured = words[at].parse::<f64>().is_ok() && words.get(at + 1) == Some(&"ms");
+                if measured {
+                    cells.push("latency".to_string());
+                    at += 2;
+                } else {
+                    cells.push(words[at].to_string());
+                    at += 1;
+                }
+            }
+            cells
+        })
+        .collect()
+}
+
 /// Read `count` more lines of a plain snapshot.
 fn read_lines(watch: &mut WatchChild, count: usize) -> Vec<String> {
     (0..count)
@@ -702,10 +729,15 @@ async fn six_commands_form() {
                     let mut table = vec![first.trim_end().to_string()];
                     let rest = one.lines().count().saturating_sub(1);
                     table.extend(read_lines(watch, rest));
+                    let one_shot_table: Vec<String> = one
+                        .lines()
+                        .map(|line| line.trim_end().to_string())
+                        .collect();
                     assert_eq!(
-                        table.len(),
-                        one.lines().count(),
-                        "{row:?}: the table once: {table:?} against {one:?}"
+                        table_cells(&table),
+                        table_cells(&one_shot_table),
+                        "{row:?}: the table once, as the one-shot prints it: \
+                         {table:?} against {one_shot_table:?}"
                     );
                     assert!(
                         !table.iter().any(|line| line.starts_with("CHANGE")),
