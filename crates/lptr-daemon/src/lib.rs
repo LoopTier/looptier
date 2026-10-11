@@ -3304,11 +3304,29 @@ impl Daemon {
     ///    actor gives up an owned selection and joins its thread.
     ///
     /// `rejoin` is the task of [`Daemon::rejoin_saved_profiles`], when
-    /// the caller started one. `service run` calls this method, and a
-    /// simulation calls the same code. The discovery teardown and the
-    /// socket removal stay with the caller: they hold no daemon state.
+    /// the caller started one. A simulation calls this method. The
+    /// discovery teardown and the socket removal stay with the caller:
+    /// they hold no daemon state. `service run` uses
+    /// [`Daemon::shutdown_then`] to order its discovery teardown.
     pub async fn shutdown(&self, rejoin: Option<tokio::task::JoinHandle<()>>) {
+        self.shutdown_then(rejoin, || {}).await;
+    }
+
+    /// Run the stop of [`Daemon::shutdown`] and call `sessions_closed`
+    /// between step 1 and step 2.
+    ///
+    /// The call comes after every Session ended, and before the waits of
+    /// the later steps. The caller starts its discovery teardown there.
+    /// The stop order of the Service (Sessions first, then the discovery
+    /// unregistration) then holds by construction. The teardown still
+    /// runs beside steps 2 to 4, so the stop takes no longer.
+    pub async fn shutdown_then(
+        &self,
+        rejoin: Option<tokio::task::JoinHandle<()>>,
+        sessions_closed: impl FnOnce(),
+    ) {
         self.stop_sessions();
+        sessions_closed();
         if let Some(rejoin) = rejoin {
             let _ = tokio::time::timeout(REJOIN_STOP_WAIT, rejoin).await;
         }

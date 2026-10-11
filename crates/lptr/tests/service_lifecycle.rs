@@ -100,18 +100,31 @@ fn signal_shutdown() {
 }
 
 /// The stop of `service run` is the one daemon method, not an inline
-/// copy of its steps. The source of the binary calls `shutdown` and
-/// holds no call of the steps that it covers.
+/// copy of its steps. The source of the binary calls `shutdown_then`
+/// and holds no call of the steps that it covers. The discovery
+/// handles reach their teardown thread only through the hook of that
+/// method, so no drop of them comes before the Session close.
 ///
-/// Falsification: call `stop_sessions` before `shutdown` in the stop
-/// sequence of `main.rs`. The inline-copy assertion goes RED.
+/// Falsification: call `stop_sessions` before `shutdown_then` in the
+/// stop sequence of `main.rs`. The inline-copy assertion goes RED.
 #[test]
 fn service_run_calls_the_daemon_shutdown() {
     let source = include_str!("../src/main.rs");
     assert!(
-        source.contains("daemon.shutdown(Some(_rejoin_handle)).await"),
-        "service run calls the daemon stop method"
+        source.contains(".shutdown_then(Some(_rejoin_handle), move || {"),
+        "service run calls the daemon stop method with its hook"
     );
+    assert!(
+        source.contains("discovery_tx.send(discovery_handles)")
+            && source.contains("discovery_rx.recv()"),
+        "the discovery handles pass through the hook of the stop"
+    );
+    for early_drop in ["drop(_browse)", "drop(_registration)"] {
+        assert!(
+            !source.contains(early_drop),
+            "main.rs drops no discovery handle outside the hook: {early_drop}"
+        );
+    }
     for step in [
         ".stop_sessions()",
         ".shutdown_overlays()",

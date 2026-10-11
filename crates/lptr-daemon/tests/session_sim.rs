@@ -1207,6 +1207,52 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
     }
 }
 
+/// The hook of the Service stop runs after every Session ended and
+/// before the rejoin wait. `service run` hands its discovery handles to
+/// their teardown thread in that hook. The discovery unregistration
+/// therefore never comes before the Session close, and the teardown
+/// runs beside the later stop steps.
+///
+/// Falsification: call `sessions_closed` before `stop_sessions` in
+/// `Daemon::shutdown_then`. The hook then sees the open Session and the
+/// assertion goes RED.
+#[tokio::test]
+async fn the_stop_hook_runs_after_the_sessions_close() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let harness = setup_ping_teardown_harness().await;
+    let daemon = Arc::clone(&harness.daemon);
+    assert!(
+        !daemon.sessions().lock().unwrap().is_empty(),
+        "one Session is open before the stop"
+    );
+    let rejoin_done = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&rejoin_done);
+    let rejoin = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        flag.store(true, Ordering::SeqCst);
+    });
+
+    let mut seen = None;
+    daemon
+        .shutdown_then(Some(rejoin), || {
+            seen = Some((
+                daemon.sessions().lock().unwrap().is_empty(),
+                daemon.session_channels().lock().unwrap().is_empty(),
+                rejoin_done.load(Ordering::SeqCst),
+            ));
+        })
+        .await;
+    assert_eq!(
+        seen,
+        Some((true, true, false)),
+        "the hook sees no Session and no channel, before the rejoin task ends"
+    );
+    assert!(
+        rejoin_done.load(Ordering::SeqCst),
+        "the stop waits for the rejoin task after the hook"
+    );
+}
+
 /// When every probe times out and NO replacement session exists, the
 /// teardown must remove the session and its channel from the daemon.
 ///

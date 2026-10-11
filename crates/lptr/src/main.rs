@@ -2754,25 +2754,42 @@ fn cmd_service_run(data_dir: &Path, log_level: Option<LogLevel>) -> Result<(), C
         //    thread. It joins that thread under a bound of two
         //    seconds.
         //
-        //    The two drops run beside the daemon stop below. They
-        //    block their thread, and they need nothing from the
-        //    daemon, so a thread of their own carries them. A close
-        //    that runs to its deadline would otherwise add its time
-        //    to theirs. A spawn that fails drops the closure at once,
-        //    and the two drops then run on this thread.
+        //    The two drops run on a thread of their own, beside the
+        //    daemon stop below. They need nothing from the daemon. A
+        //    close that runs to its deadline would otherwise add its
+        //    time to theirs.
+        //
+        //    The handles reach that thread through a channel. The send
+        //    runs in the hook of the daemon stop, after every Session
+        //    ended. So the unregistration never comes before the
+        //    Session close. A thread that failed to start drops its
+        //    receiver; the send then fails, and the hook drops the
+        //    handles on this thread, still after the Session close.
+        let (discovery_tx, discovery_rx) = std::sync::mpsc::channel();
         let discovery_stop = std::thread::Builder::new()
             .name("lptr-stop-discovery".to_string())
             .spawn(move || {
-                drop(_browse);
-                drop(_registration);
+                if let Ok(handles) = discovery_rx.recv() {
+                    drop(handles);
+                }
             });
+        let discovery_handles = (_browse, _registration);
 
         // 2. The daemon stop. It blocks pending admissions, drops the
-        //    command channels, and closes every open Session. It waits
-        //    for the rejoin task under its bound. It closes the overlay
-        //    stacks and joins their accept tasks. It stops the
-        //    clipboard actor. Each step carries its own bound.
-        daemon.shutdown(Some(_rejoin_handle)).await;
+        //    command channels, and closes every open Session. Then the
+        //    hook hands the discovery handles to the thread of step 1.
+        //    The stop waits for the rejoin task under its bound. It
+        //    closes the overlay stacks and joins their accept tasks. It
+        //    stops the clipboard actor. Each step carries its own bound.
+        daemon
+            .shutdown_then(Some(_rejoin_handle), move || {
+                if let Err(std::sync::mpsc::SendError(handles)) =
+                    discovery_tx.send(discovery_handles)
+                {
+                    drop(handles);
+                }
+            })
+            .await;
 
         // 3. Join the discovery teardown. Both drops carry their own
         //    bound, so this join is bounded as well.
