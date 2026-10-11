@@ -2214,8 +2214,8 @@ mod tests {
     /// the new session.
     ///
     /// Falsification: in `SessionTable`, hold the IDs in a set with no
-    /// count. The second start then gives the ID back for both, the new
-    /// session takes it, and the assertion on its ID goes RED.
+    /// count. The second start then gives the ID back for both starts.
+    /// The new session takes it, and the assertion on its ID goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_starts_on_one_session_each_hold_its_id() {
         const HELD: &str = "echo held";

@@ -174,9 +174,9 @@ pub(crate) struct SessionTable {
     /// name carries the number of such starts.
     reserved_handles: HashMap<String, usize>,
     /// The IDs that a start holds while its child starts. A child start
-    /// also holds the ID of its session. Each ID carries the number of
-    /// starts that hold it, because two child starts can hold the ID of
-    /// one session.
+    /// also holds the ID of its session. Two child starts can hold the
+    /// ID of one session. Each ID thus carries the number of starts that
+    /// hold it.
     reserved_ids: BTreeMap<String, usize>,
     /// The names that a start holds while its shell starts.
     reserved_names: BTreeSet<String>,
