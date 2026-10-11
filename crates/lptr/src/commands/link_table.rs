@@ -32,6 +32,30 @@ pub fn status_word(cat: &Catalog, online: bool) -> String {
     }
 }
 
+/// The headers of the columns of a link row: POINT, NAME, the time
+/// column, and STATUS.
+pub fn link_headers(cat: &Catalog, time_header: &str) -> Vec<String> {
+    vec![
+        cat.header_point(),
+        cat.header_peer_name(),
+        time_header.to_string(),
+        cat.header_status(),
+    ]
+}
+
+/// The cells of one link row, in the order of [`link_headers`].
+///
+/// NAME holds the visible form of the name of the record, on one line.
+/// The time column holds the marker time in UTC.
+pub fn link_cells(cat: &Catalog, row: &LinkRow<'_>) -> Vec<String> {
+    vec![
+        row.short_id.to_string(),
+        visible_one_line(row.name),
+        lptr_daemon::format_unix_time(row.time),
+        status_word(cat, row.online),
+    ]
+}
+
 /// Build the table of one link direction.
 ///
 /// The columns are POINT, NAME, the time column, and STATUS.

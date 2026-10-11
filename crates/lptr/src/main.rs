@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use lptr::client::{self, ClientError};
 use lptr::defaults;
 use lptr::i18n::Catalog;
-use lptr::watch::SnapshotView;
+use lptr::watch::{ListWatch, SnapshotView};
 use lptr_daemon::{Daemon, DaemonError};
 use lptr_ipc::*;
 use std::path::{Path, PathBuf};
@@ -1021,10 +1021,7 @@ fn main() {
                 CMD_NETWORK_LOCAL,
                 Vec::new(),
                 json,
-                &mut SnapshotView::new(
-                    commands::network::network_local_json,
-                    commands::network::network_local_table,
-                ),
+                &mut commands::network::NetworkLocalWatch::default(),
             ),
             NetworkAction::Local { watch: false, json } => {
                 cmd_ipc_simple(&cat, &data_dir, CMD_NETWORK_LOCAL, |body| {
@@ -1064,10 +1061,7 @@ fn main() {
                         CMD_NETWORK_PEERS,
                         params.unwrap_or_default(),
                         json,
-                        &mut SnapshotView::new(
-                            commands::network::network_peers_json,
-                            commands::network::format_network_peers,
-                        ),
+                        &mut ListWatch::new(commands::network::network_peers_form()),
                     );
                 }
                 cmd_ipc_with_params(
@@ -1559,10 +1553,7 @@ fn main() {
                         CMD_PATHS,
                         params.unwrap_or_default(),
                         json,
-                        &mut SnapshotView::new(
-                            commands::point_paths::paths_json,
-                            commands::point_paths::format_paths,
-                        ),
+                        &mut ListWatch::new(commands::point_paths::paths_form()),
                     );
                 }
                 let result = cmd_ipc_with_params(
@@ -1632,10 +1623,7 @@ fn main() {
                 CMD_CONTROL_LIST,
                 Vec::new(),
                 json,
-                &mut SnapshotView::new(
-                    commands::control::control_list_json,
-                    commands::control::control_list_table,
-                ),
+                &mut ListWatch::new(commands::control::control_list_form()),
             ),
             ControlAction::List { json, watch: false } => {
                 cmd_ipc_simple(&cat, &data_dir, CMD_CONTROL_LIST, |body| {
@@ -1687,10 +1675,7 @@ fn main() {
                 CMD_GRANT_LIST,
                 Vec::new(),
                 json,
-                &mut SnapshotView::new(
-                    commands::grant::grant_list_json,
-                    commands::grant::grant_list_table,
-                ),
+                &mut ListWatch::new(commands::grant::grant_list_form()),
             ),
             GrantAction::List { json, watch: false } => {
                 cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_LIST, |body| {
@@ -1752,10 +1737,7 @@ fn main() {
                 CMD_GRANT_REQUESTS,
                 Vec::new(),
                 json,
-                &mut SnapshotView::new(
-                    commands::grant::grant_requests_json,
-                    commands::grant::format_grant_requests,
-                ),
+                &mut ListWatch::new(commands::grant::grant_requests_form()),
             ),
             GrantAction::Requests { watch: false, json } => {
                 cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_REQUESTS, |body| {
