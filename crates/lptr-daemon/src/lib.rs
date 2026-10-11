@@ -1843,6 +1843,24 @@ impl Daemon {
         data_dir: PathBuf,
         hostname: &dyn HostnameProvider,
     ) -> Result<Self, DaemonError> {
+        Self::start_with_queue(data_dir, hostname, lptr_ipc::WATCH_QUEUE_EVENTS)
+    }
+
+    /// Start the daemon with a lower event bound of each watch. Test use
+    /// only.
+    ///
+    /// A case then reaches the lag end of a watch with few events.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn start_with_watch_queue(data_dir: PathBuf, events: usize) -> Result<Self, DaemonError> {
+        Self::start_with_queue(data_dir, &SystemHostname, events)
+    }
+
+    /// Start the daemon with a hostname provider and a watch bound.
+    fn start_with_queue(
+        data_dir: PathBuf,
+        hostname: &dyn HostnameProvider,
+        watch_queue: usize,
+    ) -> Result<Self, DaemonError> {
         // Install the LoopTier crypto provider before anything else.
         // The workspace unifies the rustls features `ring` and `aws_lc_rs`,
         // because EasyTier brings `ring`. With both features on,
@@ -1859,7 +1877,7 @@ impl Daemon {
         store.check_integrity()?;
 
         let identity = store.load_or_create(hostname)?;
-        Self::with_identity(data_dir, identity)
+        Self::with_identity(data_dir, identity, watch_queue)
     }
 
     /// Start the daemon with a signer that another crate holds.
@@ -1885,15 +1903,20 @@ impl Daemon {
         let store = FileKeyStore::new(data_dir.clone());
         store.check_integrity_with_signer(signer_type, &signer.public_key())?;
         let identity = store.load_or_create_with_signer(signer_type, signer, display_name)?;
-        Self::with_identity(data_dir, identity)
+        Self::with_identity(data_dir, identity, lptr_ipc::WATCH_QUEUE_EVENTS)
     }
 
     /// Build the daemon state around one identity.
     ///
     /// Every constructor ends here. The identity decides the Device ID of
-    /// the link manager and of the session table.
-    fn with_identity(data_dir: PathBuf, identity: DeviceIdentity) -> Result<Self, DaemonError> {
-        let changes = Arc::new(watch::service_hub());
+    /// the link manager and of the session table. `watch_queue` is the
+    /// event bound of each watch.
+    fn with_identity(
+        data_dir: PathBuf,
+        identity: DeviceIdentity,
+        watch_queue: usize,
+    ) -> Result<Self, DaemonError> {
+        let changes = Arc::new(watch::ChangeHub::with_queue(watch_queue));
         let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
         let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
         let link_manager = Arc::new(Mutex::new(LinkManager::new(
@@ -2012,7 +2035,11 @@ impl Daemon {
         let store = FileKeyStore::new(data_dir.clone());
         store.check_integrity()?;
         match store.load()? {
-            Some(identity) => Ok(Some(Self::with_identity(data_dir, identity)?)),
+            Some(identity) => Ok(Some(Self::with_identity(
+                data_dir,
+                identity,
+                lptr_ipc::WATCH_QUEUE_EVENTS,
+            )?)),
             None => Ok(None),
         }
     }

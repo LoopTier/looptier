@@ -67,6 +67,27 @@ impl Service {
         }
     }
 
+    /// Start a service whose watches hold at most `events` events each.
+    ///
+    /// A case then reaches the lag end of a watch with few changes.
+    pub fn start_with_watch_queue(events: usize) -> Self {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        ipc_server::ensure_dir_permissions(dir.path())
+            .expect("the data directory permissions must apply");
+        let daemon = Arc::new(
+            Daemon::start_with_watch_queue(dir.path().to_path_buf(), events)
+                .expect("the service must start"),
+        );
+        Self {
+            daemon,
+            port: 0,
+            accept: None,
+            ipc: None,
+            dir,
+            listener: None,
+        }
+    }
+
     /// The data directory of the service.
     pub fn dir(&self) -> &Path {
         self.dir.path()

@@ -383,26 +383,6 @@ async fn recv_slot(
 // The sinks of the sources
 // ---------------------------------------------------------------------------
 
-/// The variable of a test build that lowers the queue bound of a watch.
-///
-/// A release build never reads it.
-#[cfg(any(test, feature = "test-util"))]
-pub const QUEUE_EVENTS_VAR: &str = "LPTR_TEST_WATCH_QUEUE_EVENTS";
-
-/// Build the change hub of one Service.
-///
-/// A test build reads [`QUEUE_EVENTS_VAR`] for a lower queue bound.
-pub(crate) fn service_hub() -> ChangeHub {
-    #[cfg(any(test, feature = "test-util"))]
-    if let Some(events) = std::env::var(QUEUE_EVENTS_VAR)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-    {
-        return ChangeHub::with_queue(events);
-    }
-    ChangeHub::new()
-}
-
 /// Connect the trust store, the link manager, and the discovery cache to
 /// the hub.
 ///
@@ -485,7 +465,10 @@ pub trait WatchView: Send {
     fn snapshot<'a>(&'a mut self, daemon: &'a Arc<Daemon>) -> SnapshotFuture<'a>;
 
     /// Apply one change and return the lines that it makes.
-    fn apply(&mut self, change: &Change) -> Vec<ChangeBody>;
+    ///
+    /// An error ends the watch with that error final: the change took
+    /// the object of the watch away.
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg>;
 }
 
 /// The view of a command whose change source is not wired yet.
@@ -516,8 +499,8 @@ impl WatchView for OneShotView {
         })
     }
 
-    fn apply(&mut self, _change: &Change) -> Vec<ChangeBody> {
-        Vec::new()
+    fn apply(&mut self, _change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+        Ok(Vec::new())
     }
 }
 
@@ -789,11 +772,55 @@ impl WatchView for StatusView {
         })
     }
 
-    fn apply(&mut self, change: &Change) -> Vec<ChangeBody> {
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
         let before = self.sets.counts();
         self.sets.apply(change);
         let after = self.sets.counts();
-        Self::diff(before, after, &self.sets)
+        Ok(Self::diff(before, after, &self.sets))
+    }
+}
+
+/// The view of `point paths` before its rows follow their sources.
+///
+/// The snapshot is the one-shot reply. The view follows the trust store
+/// alone. The removal of the record of the watched Point ends the watch
+/// with `no_link`. The rows of the paths stay silent until their view
+/// replaces this one.
+struct PathsView {
+    /// The one-shot reply of the command.
+    inner: OneShotView,
+    /// The watched Point, resolved at the snapshot.
+    peer: Option<DeviceId>,
+}
+
+impl WatchView for PathsView {
+    fn sources(&self) -> &'static [Source] {
+        &[Source::Trust]
+    }
+
+    fn snapshot<'a>(&'a mut self, daemon: &'a Arc<Daemon>) -> SnapshotFuture<'a> {
+        Box::pin(async move {
+            let body = self.inner.snapshot(daemon).await?;
+            let point = decode_body::<PointParams>(&self.inner.params)
+                .map(|params| params.point)
+                .unwrap_or_default();
+            if let Ok(store) = daemon.trust_store().lock() {
+                let known: Vec<DeviceId> = store.peers().map(|p| p.device_id.clone()).collect();
+                self.peer = DeviceId::resolve_prefix(&point, &known)
+                    .ok()
+                    .and_then(|index| known.get(index).cloned());
+            }
+            Ok(body)
+        })
+    }
+
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+        match change {
+            Change::RecordRemoved(id) if self.peer.as_ref() == Some(id) => Err(ServerMsg::err(
+                IpcError::simple(ERR_NO_LINK, "error-no-link"),
+            )),
+            _ => Ok(Vec::new()),
+        }
     }
 }
 
@@ -804,6 +831,15 @@ fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
     }
     if cmd == CMD_STATUS {
         return Some(Box::<StatusView>::default());
+    }
+    if cmd == CMD_PATHS {
+        return Some(Box::new(PathsView {
+            inner: OneShotView {
+                cmd: cmd.to_string(),
+                params,
+            },
+            peer: None,
+        }));
     }
     Some(Box::new(OneShotView {
         cmd: cmd.to_string(),
@@ -816,7 +852,7 @@ fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
 // ---------------------------------------------------------------------------
 
 /// How a watch ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum End {
     /// The client closed its connection or sent a message.
     ClientGone,
@@ -824,6 +860,8 @@ enum End {
     Closed,
     /// The queue of the watch was full.
     Lagged,
+    /// A change took the object of the watch away. The final names why.
+    Ended(ServerMsg),
 }
 
 /// Handle the `watch` command with its streaming reply.
@@ -866,6 +904,7 @@ pub(crate) async fn handle_watch_flow(
             let reply = ServerMsg::err(IpcError::simple(ERR_WATCH_LAGGED, KEY_WATCH_LAGGED));
             write_msg(writer, &reply).await
         }
+        End::Ended(reply) => write_msg(writer, &reply).await,
     }
 }
 
@@ -891,7 +930,11 @@ async fn relay(
                 if event.seq <= snapshot_seq {
                     continue;
                 }
-                for change in view.apply(&event.change) {
+                let lines = match view.apply(&event.change) {
+                    Ok(lines) => lines,
+                    Err(reply) => return Ok(End::Ended(reply)),
+                };
+                for change in lines {
                     write_msg(writer, &update(&WatchUpdate::Change(change))?).await?;
                 }
             }
@@ -1165,7 +1208,7 @@ mod tests {
         use lptr_trust::link::RequestState;
         let mut view = StatusView::default();
         let lines = |view: &mut StatusView, change: Change| -> Vec<(String, String)> {
-            fields(view.apply(&change))
+            fields(view.apply(&change).expect("the status view never ends"))
                 .into_iter()
                 .map(|(field, value)| (field, text(&value)))
                 .collect()
