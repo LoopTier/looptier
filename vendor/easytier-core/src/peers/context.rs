@@ -27,6 +27,7 @@ use crate::{
         CoreConfig, IpPrefix, NodeConfig, PeerId, PeerPolicyConfig, ProxyNetworkConfig,
         RouteConfig, TrafficConfig,
     },
+    // LoopTier patch: `PeerNoticeKind` for the process-wide notices.
     events::{CoreEvent, CoreEventSink, PeerNoticeKind},
     foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
@@ -1014,6 +1015,7 @@ impl PeerContext for CorePeerContext {
             PeerEvent::PeerConnAdded(_) => PeerContextEvent::PeerConnAdded,
             PeerEvent::PeerConnRemoved(_) => PeerContextEvent::PeerConnRemoved,
         };
+        // LoopTier patch: map the event to a process-wide peer notice.
         let notice = match &context_event {
             PeerContextEvent::PeerAdded(peer_id) => PeerNoticeKind::PeerAdded(*peer_id),
             PeerContextEvent::PeerRemoved(peer_id) => PeerNoticeKind::PeerRemoved(*peer_id),
@@ -1379,8 +1381,8 @@ pub(crate) mod tests {
         ));
     }
 
-    /// The peer notices that wait in `notices` for the named network,
-    /// with the instance identifier of each.
+    /// LoopTier patch: the peer notices that wait in `notices` for the
+    /// named network, with the instance identifier of each.
     fn notices_of(
         notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
         network_name: &str,
@@ -1393,8 +1395,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The kinds of the peer notices that wait in `notices` for the named
-    /// network.
+    /// LoopTier patch: the kinds of the peer notices that wait in
+    /// `notices` for the named network.
     fn notice_kinds(
         notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
         network_name: &str,
@@ -1405,7 +1407,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Each peer event of an instance reaches a process-wide observer once,
+    /// LoopTier patch: each peer event of an instance reaches a
+    /// process-wide observer once,
     /// with the network name of the instance. A dropped registration gets
     /// no later notice.
     #[tokio::test]

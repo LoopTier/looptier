@@ -2474,6 +2474,7 @@ impl PeerRouteServiceImpl {
 
             peer_info_last_update: AtomicCell::new(Instant::now()),
 
+            // LoopTier patch: the state of the route notice.
             notified_route_peers: std::sync::Mutex::new(None),
             route_list_key: crate::events::route_list_key(),
         }
@@ -2723,6 +2724,8 @@ impl PeerRouteServiceImpl {
             .unwrap()
             .end_update();
 
+        // LoopTier patch: one route notice after a rebuild that changed
+        // the route list.
         self.notify_route_change();
     }
 
@@ -5448,8 +5451,8 @@ mod tests {
         assert_eq!(route.task_count(), 0);
     }
 
-    /// The route lists of the route notices that wait in `notices` for
-    /// the named network.
+    /// LoopTier patch: the route lists of the route notices that wait in
+    /// `notices` for the named network.
     fn route_lists(
         notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
         network_name: &str,
@@ -5465,8 +5468,8 @@ mod tests {
             .collect()
     }
 
-    /// The count of the route notices that wait in `notices` for the
-    /// named network.
+    /// LoopTier patch: the count of the route notices that wait in
+    /// `notices` for the named network.
     fn route_notices(
         notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
         network_name: &str,
@@ -5474,7 +5477,8 @@ mod tests {
         route_lists(notices, network_name).len()
     }
 
-    /// Build the route table of `service` from a list of peers.
+    /// LoopTier patch: build the route table of `service` from a list of
+    /// peers.
     ///
     /// `relayed` adds peer 3 behind peer 2.
     fn rebuild_routes(service: &PeerRouteServiceImpl, relayed: bool, version: u32) {

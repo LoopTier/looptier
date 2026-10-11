@@ -30,17 +30,38 @@ Secure-mode protocol and cryptographic behavior remain unchanged.
 
 ## Process-wide peer notices
 
-`events.rs` adds a process-wide list of peer observers.
-A host registers one with `observe_peer_notices` and reads the returned receiver.
-Each observer is the sender of an unbounded channel, so a send never blocks a core task.
-The drop of the returned handle removes the sender.
-Each `PeerNotice` holds the instance identifier, the network name of the instance, and the kind of change.
-`CorePeerContext::issue_event` gives each peer event to the observers.
-The route service gives a `RoutesChanged` notice after a route table rebuild.
-It does so only when the listed peers or their info versions changed.
-The first rebuild of a route service always gives one.
-The notice carries a copy of the route list, so a host needs no read of its own.
-The last list of each running route service stays kept, and a new observer gets it first.
+The patch touches three files.
+Each patched block carries a "LoopTier patch" comment.
+
+`src/events.rs` adds the notices at the end of the file:
+
+- `PeerNotice` holds the instance identifier, the network name of the instance, and the kind of change.
+- `PeerNoticeKind` holds the four peer events and `RoutesChanged`, which carries a copy of the route list.
+- `PeerRoute` holds the peer id, host name, IPv4 address, hop count, and public-server flag of one route.
+- `observe_peer_notices` registers an observer and returns its drop handle and its receiver.
+- `publish_peer_notice`, `route_list_key`, `publish_route_list`, and `forget_route_list` are crate-private.
+
+`src/peers/context.rs` changes `CorePeerContext::issue_event`.
+It maps each peer event to a notice and publishes it after the send on the peer event channel.
+
+`src/peers/route/peer_ospf_route.rs` adds the route notice:
+
+- `OspfRouteTable::route_peer_versions` lists the routed peers and their info versions.
+- `PeerRouteServiceImpl` gains two fields: `notified_route_peers` and `route_list_key`.
+- `update_route_table` ends with a call of `notify_route_change`.
+- `notify_route_change` gives one notice when the listed peers or their info versions changed.
+- The first rebuild of a route service always gives one.
+- It reads the table, compares, and sends under one lock, so two rebuilds keep their order.
+- The `Drop` of `PeerRouteServiceImpl` forgets the kept list of the service.
+
+The observer rule:
+
+- Each observer is the sender of an unbounded channel, so a send never blocks a core task.
+- No host code runs on a core task or on the route rebuild.
+- The core sends under the lock of the observer list, so every observer sees one order.
+- The last list of each running route service stays kept, and a new observer gets it first.
+- A host therefore needs no read of its own.
+
 A host that cannot install the instance event sink uses these notices.
 The instance event sink, the peer event channel, and the route table remain unchanged.
 The patch adds no timer, no protocol message, and no network behavior.

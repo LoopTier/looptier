@@ -103,6 +103,9 @@ impl CoreEventSink for () {
     fn emit(&self, _event: CoreEvent) {}
 }
 
+// LoopTier patch: the process-wide peer notices, to the end of the file.
+// `PATCHES.md` ("Process-wide peer notices") describes them.
+
 /// One peer change of one running instance, for a process-wide observer.
 ///
 /// The instance sink of [`CoreEventSink`] belongs to the host that built
