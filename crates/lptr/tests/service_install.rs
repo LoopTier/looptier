@@ -281,6 +281,53 @@ fn an_io_failure_names_the_operation_and_the_error() {
     );
 }
 
+/// The fake `systemctl` accepts each complete argument list of the
+/// manager table and nothing else. `show` takes two property sets only.
+/// An added option, another property set, or a split argument exits 2,
+/// as the real tool would.
+///
+/// Falsification: match `show` on `--user|show|-p|*|lptr.service` in
+/// the fake script. The added-option assertion goes RED.
+#[test]
+fn the_fake_manager_matches_whole_argument_lists() {
+    let tools = FakeTools::builder().write();
+    let systemctl = tools.dir().join("systemctl");
+    let status_set = "LoadState,UnitFileState,ActiveState,SubState,MainPID,\
+                      NRestarts,ExecMainCode,ExecMainStatus,ExecStart";
+    let code = |args: &[&str]| {
+        std::process::Command::new(&systemctl)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    for args in [
+        &["--user", "show", "-p", "ActiveState", "lptr.service"][..],
+        &["--user", "show", "-p", status_set, "lptr.service"][..],
+        &["--user", "is-system-running"][..],
+        &["--user", "disable", "--now", "lptr.service"][..],
+    ] {
+        assert_eq!(code(args), Some(0), "the table form {args:?}");
+    }
+    for args in [
+        &[
+            "--user",
+            "show",
+            "-p",
+            "ActiveState",
+            "--no-pager",
+            "lptr.service",
+        ][..],
+        &["--user", "show", "-p", "SubState", "lptr.service"][..],
+        &["--user", "show", "-p", "ActiveState lptr.service"][..],
+        &["--user", "disable --now", "lptr.service"][..],
+        &["--user", "restart", "lptr.service", "extra"][..],
+    ] {
+        assert_eq!(code(args), Some(2), "a form outside the table {args:?}");
+    }
+}
+
 /// A refused linger: the unit is written and enabled. stderr holds one
 /// warning line with the manual command and the last-logout fact. The
 /// exit code is 0.

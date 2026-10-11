@@ -1226,9 +1226,12 @@ impl Drop for SilentService {
 ///
 /// Each script appends its name and its arguments as one line to a
 /// record file. It then answers as the builder set it. A manager script
-/// matches each complete argument list of the manager table. An argument
-/// list outside the table fails with exit 2 and a stderr line, as the
-/// real tool would. The `journalctl` script prints two JSON lines and
+/// joins its arguments with `|` and matches each complete list of the
+/// manager table. Each argument and the count of arguments must match.
+/// `show` permits two property sets: the active state of the foreground
+/// check and the full set of the status read. An argument list outside
+/// the table fails with exit 2 and a stderr line, as the real tool
+/// would. The `journalctl` script prints two JSON lines and
 /// exits with the code of the builder. A test puts the folder first on
 /// `PATH` and reads [`FakeTools::records`].
 #[allow(dead_code)]
@@ -1260,6 +1263,14 @@ pub const FAKE_JOURNAL_LINES: [&str; 2] = [
     r#"{"PRIORITY":"4","MESSAGE":"inbound connection closed: refused"}"#,
 ];
 
+/// The two `show` forms of the manager table, one property set each:
+/// the foreground check and the status read.
+const SHOW_FORMS: [&str; 2] = [
+    "--user|show|-p|ActiveState|lptr.service",
+    "--user|show|-p|LoadState,UnitFileState,ActiveState,SubState,MainPID,\
+     NRestarts,ExecMainCode,ExecMainStatus,ExecStart|lptr.service",
+];
+
 #[allow(dead_code)]
 impl FakeToolsBuilder {
     /// The state word of `systemctl --user is-system-running`.
@@ -1289,7 +1300,7 @@ impl FakeToolsBuilder {
 
     /// The `systemctl` call with this complete argument list, such as
     /// `--user enable --now lptr.service`, writes `stderr` and exits
-    /// with `code`.
+    /// with `code`. The arguments are the words of `args`.
     pub fn fail(mut self, args: &str, code: i32, stderr: &str) -> Self {
         self.failing
             .push((args.to_string(), code, stderr.to_string()));
@@ -1321,6 +1332,7 @@ impl FakeToolsBuilder {
                 .iter()
                 .map(|(args, code, stderr)| {
                     let stderr = stderr.replace('\'', "'\\''");
+                    let args = args.split_whitespace().collect::<Vec<_>>().join("|");
                     format!("\"{args}\") printf '%s\\n' '{stderr}' >&2; exit {code} ;;\n")
                 })
                 .collect();
@@ -1329,17 +1341,20 @@ impl FakeToolsBuilder {
                 &format!(
                     "#!/bin/sh\n\
                      echo \"systemctl $*\" >> '{record_text}'\n\
+                     IFS='|'\n\
                      case \"$*\" in\n\
                      {failing}\
-                     \"--user is-system-running\") echo '{state}'; exit {state_exit} ;;\n\
-                     \"--user show -p \"*\" lptr.service\") printf '%s\\n' '{show}'; exit 0 ;;\n\
-                     \"--user daemon-reload\"|\
-                     \"--user enable --now lptr.service\"|\
-                     \"--user enable lptr.service\"|\
-                     \"--user restart lptr.service\"|\
-                     \"--user disable --now lptr.service\") exit 0 ;;\n\
+                     \"--user|is-system-running\") echo '{state}'; exit {state_exit} ;;\n\
+                     \"{show_active}\"|\"{show_status}\") printf '%s\\n' '{show}'; exit 0 ;;\n\
+                     \"--user|daemon-reload\"|\
+                     \"--user|enable|--now|lptr.service\"|\
+                     \"--user|enable|lptr.service\"|\
+                     \"--user|restart|lptr.service\"|\
+                     \"--user|disable|--now|lptr.service\") exit 0 ;;\n\
                      *) echo \"fake systemctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
-                     esac\n"
+                     esac\n",
+                    show_active = SHOW_FORMS[0],
+                    show_status = SHOW_FORMS[1],
                 ),
             );
         }
@@ -1351,9 +1366,10 @@ impl FakeToolsBuilder {
                 "#!/bin/sh\n\
                  echo \"loginctl $*\" >> '{record_text}'\n\
                  uid=$(id -u)\n\
+                 IFS='|'\n\
                  case \"$*\" in\n\
                  \"enable-linger\") exit {linger_exit} ;;\n\
-                 \"show-user $uid -p Linger\") echo 'Linger={linger_word}'; exit 0 ;;\n\
+                 \"show-user|$uid|-p|Linger\") echo 'Linger={linger_word}'; exit 0 ;;\n\
                  *) echo \"fake loginctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
                  esac\n"
             ),
