@@ -111,12 +111,13 @@ fn signal_shutdown() {
 fn service_run_calls_the_daemon_shutdown() {
     let source = include_str!("../src/main.rs");
     assert!(
-        source.contains(".shutdown_then(Some(_rejoin_handle), move || {"),
+        source.contains(".shutdown_then(Some(_rejoin_handle), hand_over)"),
         "service run calls the daemon stop method with its hook"
     );
     assert!(
-        source.contains("discovery_tx.send(discovery_handles)")
-            && source.contains("discovery_rx.recv()"),
+        source.contains("discovery_teardown((_browse, _registration), DISCOVERY_HAND_OVER_WAIT)")
+            && source.contains("discovery_tx.send(handles)")
+            && source.contains("discovery_rx.recv_timeout(bound)"),
         "the discovery handles pass through the hook of the stop"
     );
     for early_drop in ["drop(_browse)", "drop(_registration)"] {

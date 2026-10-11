@@ -2565,6 +2565,47 @@ const STATUS_READ_TIMEOUT_SECS: u64 = 2;
 /// service.
 const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The longest wait of the discovery teardown of `service run` for its
+/// handles.
+///
+/// The hook of the daemon stop sends the handles. The hook starts by
+/// [`lptr_daemon::SESSION_STOP_WAIT`] and [`lptr_daemon::SESSION_CANCEL_WAIT`]
+/// after the start of the stop. One second more lets the hook send.
+const DISCOVERY_HAND_OVER_WAIT: std::time::Duration = std::time::Duration::from_secs(
+    lptr_daemon::SESSION_STOP_WAIT.as_secs() + lptr_daemon::SESSION_CANCEL_WAIT.as_secs() + 1,
+);
+
+/// Start the discovery teardown of `service run`.
+///
+/// The call starts the thread `lptr-stop-discovery`. The thread waits for
+/// `handles` for `bound` at most, and it drops them when they arrive.
+/// The returned hook sends the handles to the thread. When the thread
+/// is gone, the hook drops the handles itself. The thread thus ends
+/// within `bound` and the drop of the handles, also when the hook never
+/// runs.
+fn discovery_teardown<H: Send + 'static>(
+    handles: H,
+    bound: std::time::Duration,
+) -> (
+    impl FnOnce() + Send + 'static,
+    std::io::Result<std::thread::JoinHandle<()>>,
+) {
+    let (discovery_tx, discovery_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("lptr-stop-discovery".to_string())
+        .spawn(move || {
+            if let Ok(handles) = discovery_rx.recv_timeout(bound) {
+                drop(handles);
+            }
+        });
+    let hand_over = move || {
+        if let Err(std::sync::mpsc::SendError(handles)) = discovery_tx.send(handles) {
+            drop(handles);
+        }
+    };
+    (hand_over, thread)
+}
+
 /// `lptr status [--json]`: show the full status overview over IPC.
 fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
@@ -2908,16 +2949,11 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
         //    to start drops its receiver, so the send fails. The hook
         //    then drops the handles itself, still after the Session
         //    close. One deadline of the daemon covers the Session wait
-        //    and the hook.
-        let (discovery_tx, discovery_rx) = std::sync::mpsc::channel();
-        let discovery_stop = std::thread::Builder::new()
-            .name("lptr-stop-discovery".to_string())
-            .spawn(move || {
-                if let Ok(handles) = discovery_rx.recv() {
-                    drop(handles);
-                }
-            });
-        let discovery_handles = (_browse, _registration);
+        //    and the hook. The thread waits for the handles under
+        //    `DISCOVERY_HAND_OVER_WAIT`, so a hook that blocks cannot
+        //    hold the stop.
+        let (hand_over, discovery_stop) =
+            discovery_teardown((_browse, _registration), DISCOVERY_HAND_OVER_WAIT);
 
         // 2. The daemon stop. It blocks pending admissions, drops the
         //    command channels, and closes every open Session. It waits
@@ -2927,18 +2963,11 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
         //    The stop waits for the rejoin task under its bound. It
         //    closes the overlay stacks and joins their accept tasks. It
         //    stops the clipboard actor. Each step carries its own bound.
-        daemon
-            .shutdown_then(Some(_rejoin_handle), move || {
-                if let Err(std::sync::mpsc::SendError(handles)) =
-                    discovery_tx.send(discovery_handles)
-                {
-                    drop(handles);
-                }
-            })
-            .await;
+        daemon.shutdown_then(Some(_rejoin_handle), hand_over).await;
 
-        // 3. Join the discovery teardown. Both drops carry their own
-        //    bound, so this join is bounded as well.
+        // 3. Join the discovery teardown. The wait for the handles and
+        //    both drops carry their own bound, so this join is bounded
+        //    as well.
         if let Ok(handle) = discovery_stop {
             let _ = handle.join();
         }
@@ -3560,4 +3589,70 @@ fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Resu
         commands::network::print_network_add(cat, &result);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Discovery handles that report the thread of their drop.
+    struct Handles(mpsc::Sender<Option<String>>);
+
+    impl Drop for Handles {
+        fn drop(&mut self) {
+            let _ = self
+                .0
+                .send(std::thread::current().name().map(str::to_string));
+        }
+    }
+
+    /// Join `thread` on a helper thread, for 10 s at most.
+    fn join_within(thread: std::thread::JoinHandle<()>) -> Option<Duration> {
+        let started = Instant::now();
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = thread.join();
+            let _ = ended.send(());
+        });
+        end.recv_timeout(Duration::from_secs(10))
+            .ok()
+            .map(|()| started.elapsed())
+    }
+
+    /// The hook hands the handles to the teardown thread, which drops
+    /// them. When the hook never runs, the thread ends at its bound, and
+    /// a late hook drops the handles itself.
+    ///
+    /// Falsification: let the thread wait with `recv()`, with no bound.
+    /// The join then waits for the hook, and the test goes RED.
+    #[test]
+    fn the_discovery_teardown_ends_at_its_bound() {
+        let bound = Duration::from_millis(300);
+        let (dropped, drops) = mpsc::channel();
+        let (hand_over, thread) = discovery_teardown(Handles(dropped), bound);
+        hand_over();
+        assert!(join_within(thread.unwrap()).is_some(), "the thread ends");
+        assert_eq!(
+            drops.try_recv(),
+            Ok(Some("lptr-stop-discovery".to_string())),
+            "the thread drops the handles"
+        );
+
+        let (dropped, drops) = mpsc::channel();
+        let (hand_over, thread) = discovery_teardown(Handles(dropped), bound);
+        let waited = join_within(thread.unwrap()).expect("the thread ends without the hook");
+        assert!(
+            waited < bound + Duration::from_secs(2),
+            "the thread ends at its bound: {waited:?}"
+        );
+        assert!(drops.try_recv().is_err(), "no drop before the hook");
+        hand_over();
+        assert_eq!(
+            drops.try_recv(),
+            Ok(std::thread::current().name().map(str::to_string)),
+            "a late hook drops the handles itself"
+        );
+    }
 }
