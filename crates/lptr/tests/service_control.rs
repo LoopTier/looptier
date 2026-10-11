@@ -116,6 +116,12 @@ async fn open_two_sessions(fixture: &Fixture) {
     fixture.wait_entries(2).await;
 }
 
+/// The uid of the test process.
+fn uid() -> u32 {
+    // SAFETY: `getuid` reads one value of the process and never fails.
+    unsafe { libc::getuid() }
+}
+
 /// The one holder of the Target and its parent process.
 fn holder_and_parent(data_dir: &Path) -> (i32, Option<i32>) {
     let pids = holder_pids(data_dir);
@@ -190,11 +196,14 @@ async fn restart_warns_with_sessions_and_forces() {
 }
 
 /// With sessions open, `stop`, `uninstall`, and a reinstall refuse in
-/// the same way and change nothing. With `--force` the uninstall runs.
-/// A first install with sessions open does not warn.
+/// the same way and change nothing. With `--force` each runs its manager
+/// calls: the stop disables, the reinstall rewrites and restarts, and
+/// the uninstall removes the unit. A first install with sessions open
+/// does not warn.
 ///
-/// Falsification: drop the `is_installed` check of `run_install`. The
-/// reinstall assertion goes RED, because the install then writes.
+/// Falsification: let `run_stop` or `run_install` pass `false` for
+/// `force` to the session rule. The forced stop or the forced reinstall
+/// then refuses, and its exit code assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
     let fixture = Fixture::start(1).await;
@@ -233,6 +242,48 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
             "{args:?}: the unit file is unchanged"
         );
     }
+
+    let before = tools.records().len();
+    let mut cmd = folders.cmd(&tools, data_dir);
+    cmd.args(["service", "stop", "--force"]);
+    let output = run(cmd).await;
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        new_records(&tools, before),
+        [MANAGER_CHECK, "systemctl --user disable --now lptr.service"],
+        "the forced stop checks the manager, then disables"
+    );
+    assert_eq!(
+        fs::read_to_string(folders.unit_path()).unwrap(),
+        old_unit,
+        "the forced stop keeps the unit file"
+    );
+
+    let before = tools.records().len();
+    let mut cmd = folders.cmd(&tools, data_dir);
+    cmd.args(["service", "install", "--force"]);
+    let output = run(cmd).await;
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let linger_readback = format!("loginctl show-user {} -p Linger", uid());
+    assert_eq!(
+        new_records(&tools, before),
+        [
+            MANAGER_CHECK,
+            "systemctl --user show -p ActiveState lptr.service",
+            "systemctl --user daemon-reload",
+            "systemctl --user enable --now lptr.service",
+            "systemctl --user restart lptr.service",
+            "loginctl enable-linger",
+            linger_readback.as_str(),
+        ],
+        "the forced reinstall checks the manager and the active unit, rewrites, and restarts"
+    );
+    let unit = fs::read_to_string(folders.unit_path()).unwrap();
+    assert_ne!(unit, old_unit, "the forced reinstall rewrites the unit");
+    assert!(
+        unit.contains(&lptr_bin().display().to_string()),
+        "the unit names the binary of this run: {unit}"
+    );
 
     let before = tools.records().len();
     let mut cmd = folders.cmd(&tools, data_dir);
