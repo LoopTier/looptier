@@ -82,7 +82,8 @@ fn wait_until_answering(data_dir: &Path) {
 /// Every line of a run goes through the one sink on stderr; stdout is
 /// empty. The started line and the ready line are `info` lines with the
 /// time and the level. The discovery line is English under a German
-/// locale.
+/// locale. No line at `info`, `warn`, or `error` names the data folder,
+/// the display name, or the full Point ID.
 ///
 /// Falsification: print the ready line with `println!` again. The
 /// stdout assertion goes RED.
@@ -95,6 +96,24 @@ fn every_line_is_a_tracing_line_on_stderr() {
         .without_local_discovery()
         .start();
     let port = svc.port;
+    // The display name and the full Point ID of this Point, for the
+    // privacy clause below.
+    let own = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", tmp.path())
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .args(["point", "self"])
+        .output()
+        .unwrap();
+    let own = String::from_utf8_lossy(&own.stdout).into_owned();
+    let field = |label: &str| {
+        own.lines()
+            .find_map(|line| line.strip_prefix(label))
+            .map(|value| value.trim().to_string())
+            .unwrap_or_else(|| panic!("{label} in {own}"))
+    };
+    let display_name = field("Name:");
+    let full_id = field("Point ID:");
     let capture = svc.stop_and_collect();
 
     assert!(
@@ -149,6 +168,18 @@ fn every_line_is_a_tracing_line_on_stderr() {
             .any(|line| line.contains("DNS-SD-Dienst") || line.contains("Erkennung")),
         "no German text: {stderr:?}"
     );
+
+    // No line at info, warn, or error names the data folder, the
+    // display name, or the full Point ID. The Point is its short ID.
+    let folder = tmp.path().to_string_lossy().into_owned();
+    assert!(!display_name.is_empty() && full_id.len() > short_id.len());
+    for line in stderr.iter().filter(|line| {
+        line.contains(" INFO ") || line.contains(" WARN ") || line.contains(" ERROR ")
+    }) {
+        assert!(!line.contains(&folder), "the data folder: {line}");
+        assert!(!line.contains(&display_name), "the display name: {line}");
+        assert!(!line.contains(&full_id), "the full Point ID: {line}");
+    }
 }
 
 /// The result of one `service run` that fails at its start.
