@@ -284,9 +284,9 @@ impl<'a, W: Write> Feed<'a, W> {
 
 /// One JSON line: the `event` key first, then the keys of the object.
 ///
-/// The JSON map of the CLI sorts its keys by name, so the line is
-/// written as `{"event":"<event>",` and the compact body of the object
-/// without its opening brace.
+/// The JSON map of the CLI sorts its keys by name. The line therefore
+/// starts with `{"event":"<event>",`. The compact body of the object
+/// follows without its opening brace.
 pub fn json_line(event: &str, value: &serde_json::Value) -> Result<String, ClientError> {
     let Some(object) = value.as_object() else {
         return Err(ClientError::Protocol(

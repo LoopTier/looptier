@@ -176,10 +176,10 @@ pub struct ChangeEvent {
 
 /// The change hub: one broadcast channel per source and one sequence.
 ///
-/// A publish takes the next sequence number and sends the event into the
-/// channel of its source, under one short lock. The send order of the
-/// channels therefore equals the sequence order. A subscription merges
-/// its channels by that number.
+/// A publish takes the next sequence number under one short lock. Under
+/// the same lock it sends the event into the channel of its source. The
+/// send order of the channels therefore equals the sequence order. A
+/// subscription merges its channels by that number.
 pub struct ChangeHub {
     /// The last sequence number given.
     seq: AtomicU64,
@@ -234,8 +234,8 @@ impl ChangeHub {
 
     /// The last sequence number given.
     ///
-    /// A snapshot that a task reads after this call holds every
-    /// mutation whose event carries this number or a lower one.
+    /// A task can read a snapshot after this call. That snapshot holds
+    /// every mutation whose event carries this number or a lower one.
     pub fn sequence(&self) -> u64 {
         self.seq.load(Ordering::SeqCst)
     }
