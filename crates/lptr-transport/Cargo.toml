@@ -10,7 +10,7 @@ build = "build.rs"
 [features]
 default = ["net-tailscale", "net-easytier"]
 net-tailscale = []
-net-easytier = ["dep:easytier-ffi", "dep:toml"]
+net-easytier = ["dep:easytier-ffi", "dep:easytier-core", "dep:toml"]
 # Test only. Never turn this feature on for a shipped build.
 #
 # The test hooks of the Tailscale overlay. The set holds the start
@@ -49,6 +49,10 @@ toml = { version = "1.1.4", optional = true }
 libc = "0.2"
 tracing = "0.1"
 easytier-ffi = { git = "https://github.com/EasyTier/EasyTier", rev = "81487c3", default-features = false, features = ["ffi-dataplane"], optional = true }
+# The core of the FFI above, at the same pin. The workspace patches it
+# to the vendored copy. Its process-wide peer notices are the change
+# source of the peer list. The FFI exports no such call.
+easytier-core = { git = "https://github.com/EasyTier/EasyTier", rev = "81487c3", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util = "0.3"

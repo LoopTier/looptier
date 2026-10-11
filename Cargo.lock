@@ -3391,6 +3391,7 @@ dependencies = [
 name = "lptr-transport"
 version = "0.1.0"
 dependencies = [
+ "easytier-core",
  "easytier-ffi",
  "futures-util",
  "libc",
