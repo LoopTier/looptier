@@ -293,7 +293,19 @@ fn write_unit(path: &Path, text: &str) -> Result<(), ManagerError> {
         operation: IoOperation::CreateFolder(dir.to_path_buf()),
         source,
     })?;
-    let temp = dir.join(format!(".{UNIT_NAME}.{}.tmp", std::process::id()));
+    let temp = temp_unit_path(dir);
+    // A killed install can leave a temporary file of a recycled pid.
+    // The open below creates a new file only, so remove such a file.
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(ManagerError::Io {
+                operation: IoOperation::RemoveFile(temp),
+                source,
+            });
+        }
+    }
     let result = write_temp_unit(&temp, text).and_then(|()| {
         fs::rename(&temp, path).map_err(|source| ManagerError::Io {
             operation: IoOperation::WriteFile(path.to_path_buf()),
@@ -304,6 +316,12 @@ fn write_unit(path: &Path, text: &str) -> Result<(), ManagerError> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// The temporary file of one unit write in `dir`. The name carries the
+/// pid, so two installs at one time never share it.
+fn temp_unit_path(dir: &Path) -> PathBuf {
+    dir.join(format!(".{UNIT_NAME}.{}.tmp", std::process::id()))
 }
 
 /// Write the text of the unit to the temporary file and set mode 0644.
@@ -355,6 +373,28 @@ mod tests {
         assert_eq!(parse_last_exit("2", "9"), Some(LastExit::Signal(9)));
         assert_eq!(parse_last_exit("killed", "15"), Some(LastExit::Signal(15)));
         assert_eq!(parse_last_exit("", ""), None);
+    }
+
+    /// A temporary file that a killed install left under the pid of this
+    /// process does not block the write. The unit gets the new text with
+    /// mode 0644, and no temporary file stays.
+    ///
+    /// Falsification: drop the removal of the leftover file in
+    /// `write_unit`. The open with `create_new` then fails and the first
+    /// assertion goes RED.
+    #[test]
+    fn a_leftover_temporary_unit_is_replaced() {
+        let dir = tempfile::TempDir::new().expect("a unit folder");
+        let path = dir.path().join(UNIT_NAME);
+        let temp = temp_unit_path(dir.path());
+        fs::write(&temp, "stale").expect("a leftover temporary file");
+
+        let result = write_unit(&path, "[Unit]\n");
+        assert!(result.is_ok(), "the write passes: {result:?}");
+        assert_eq!(fs::read_to_string(&path).ok().as_deref(), Some("[Unit]\n"));
+        let mode = fs::metadata(&path).map(|meta| meta.permissions().mode() & 0o777);
+        assert_eq!(mode.ok(), Some(0o644));
+        assert!(!temp.exists(), "no temporary file stays");
     }
 
     /// The binary path comes from the `path=` field of `ExecStart`.
