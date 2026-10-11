@@ -678,6 +678,11 @@ pub struct Daemon {
     /// registry therefore publishes the readings in the order of the
     /// reads.
     local_gate: tokio::sync::Mutex<()>,
+    /// The count of the Session requests of the commands: each take or
+    /// dial of a Session of a Point.
+    dial_count: std::sync::atomic::AtomicU64,
+    /// The count of the latency probes of `ping` and of the path list.
+    probe_count: std::sync::atomic::AtomicU64,
     /// The follower of the host interface events, while a watch holds
     /// it.
     local_watch: Mutex<std::sync::Weak<network::local_watch::LocalWatch>>,
@@ -2061,6 +2066,8 @@ impl Daemon {
             local_probe: Mutex::new(Arc::new(network::local_status::probe_local)),
             local_injected: std::sync::atomic::AtomicBool::new(false),
             local_gate: tokio::sync::Mutex::new(()),
+            dial_count: std::sync::atomic::AtomicU64::new(0),
+            probe_count: std::sync::atomic::AtomicU64::new(0),
             local_watch: Mutex::new(std::sync::Weak::new()),
             overlay_peers: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(test, feature = "test-util"))]
@@ -2494,6 +2501,32 @@ impl Daemon {
     pub(crate) fn local_reader_injected(&self) -> bool {
         self.local_injected
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count one Session request of a command.
+    pub(crate) fn note_dial(&self) {
+        self.dial_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Count one latency probe of `ping` or of the path list.
+    pub(crate) fn note_probe(&self) {
+        self.probe_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The count of the Session requests of the commands so far: each
+    /// take or dial of a Session of a Point. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn dial_count(&self) -> u64 {
+        self.dial_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The count of the latency probes of `ping` and of the path list so
+    /// far. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn probe_count(&self) -> u64 {
+        self.probe_count.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The source gate of the host interface readings.

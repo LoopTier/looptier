@@ -321,6 +321,7 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
     for seq in 1..=probe_count {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        daemon.note_probe();
         let send_result = cmd_tx.try_send(SessionCmd::PingProbe { reply: reply_tx });
 
         if send_result.is_err() {
@@ -487,6 +488,7 @@ pub(crate) async fn measure_path(
         // the probe its own wire token.
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let probe_timeout = Duration::from_secs(crate::PING_PROBE_TIMEOUT_SECS);
+        daemon.note_probe();
         if cmd_tx
             .try_send(SessionCmd::PingProbe { reply: reply_tx })
             .is_ok()
@@ -1375,6 +1377,7 @@ pub(crate) async fn get_or_dial(
     peer_id: &DeviceId,
     network: Option<&PathNetwork>,
 ) -> Result<SessionRequest, DialError> {
+    daemon.note_dial();
     if let Some(request) = daemon
         .session_request(peer_id)
         .map_err(crate::admission_error_to_dial)?

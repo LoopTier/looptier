@@ -1180,9 +1180,10 @@ async fn request_then_decision() {
 }
 
 /// A Point goes away and returns under `point paths --watch`. The
-/// snapshot dials the Point once. A change never dials. The Sessions of
-/// the Point open twice: for the snapshot and for the second CLI of the
-/// case.
+/// snapshot dials the Point once. A change never dials and never
+/// probes. The dial and probe counters of the Service rise for the
+/// snapshot and for the second CLI of the case, and for nothing else.
+/// The Sessions of the Point open twice, for the same two commands.
 ///
 /// Falsification: let `PathsView::apply` ignore the discovery events.
 /// The `removed` line never comes, and the case goes RED.
@@ -1213,6 +1214,8 @@ async fn paths_gone_and_back() {
         opens
     };
 
+    let daemon = controller.daemon();
+    let (dials, probes) = (daemon.dial_count(), daemon.probe_count());
     let mut watch = WatchChild::spawn(
         controller.dir(),
         &["point", "paths", &prefix, "--watch", "--json"],
@@ -1222,10 +1225,15 @@ async fn paths_gone_and_back() {
     assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
     assert_eq!(snapshot["paths"][0]["network"], "local", "{snapshot}");
     assert_eq!(snapshot["paths"][0]["active"], true, "{snapshot}");
-    assert_eq!(opened(), 1, "the snapshot dials once");
+    assert_eq!(opened(), 1, "the snapshot opens one Session");
+    assert_eq!(daemon.dial_count(), dials + 1, "the snapshot dials once");
+    let snapshot_probes = daemon.probe_count();
+    assert!(
+        snapshot_probes <= probes + 1,
+        "the snapshot sends one probe at most: {probes} then {snapshot_probes}"
+    );
 
     // The Point goes away: its Session ends, then its discovery entry.
-    let daemon = controller.daemon();
     let request = daemon
         .session_request(&target_id)
         .expect("the admission lock")
@@ -1252,11 +1260,18 @@ async fn paths_gone_and_back() {
     let back = check_change_line(&watch.next(START_BOUND).1);
     assert_eq!(back["kind"], "added", "{back}");
     assert_eq!(back["row"]["active"], false, "{back}");
+    assert_eq!(
+        (daemon.dial_count(), daemon.probe_count()),
+        (dials + 1, snapshot_probes),
+        "the end, the removal, and the return give no dial and no probe"
+    );
     run_ok(controller.dir(), &["point", "paths", &prefix]).await;
     let active = check_change_line(&watch.next(START_BOUND).1);
     assert_eq!(active["kind"], "updated", "{active}");
     assert_eq!(active["row"]["active"], true, "{active}");
-    assert_eq!(opened(), 2, "the second CLI dials once more");
+    assert_eq!(opened(), 2, "the second CLI opens one more Session");
+    assert_eq!(daemon.dial_count(), dials + 2, "the second CLI dials once");
+    let cli_probes = daemon.probe_count();
 
     // Five more changes: five route records.
     for n in 0..5u8 {
@@ -1273,7 +1288,12 @@ async fn paths_gone_and_back() {
         assert_eq!(line["kind"], "added", "{line}");
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(opened(), 2, "no change dials");
+    assert_eq!(opened(), 2, "no change opens a Session");
+    assert_eq!(
+        (daemon.dial_count(), daemon.probe_count()),
+        (dials + 2, cli_probes),
+        "no change dials or probes"
+    );
     assert!(watch.running(), "the watch stays open");
 }
 
