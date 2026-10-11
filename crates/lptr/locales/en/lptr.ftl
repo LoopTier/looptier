@@ -461,6 +461,16 @@ error-service-sessions-open =
     }
 service-force-help = End the open terminal sessions of this Point (Linux).
 service-force-help-reinstall = End the open terminal sessions of this Point on a reinstall (Linux).
+service-help-example = Example: { $command }.
+service-run-about = Start the service in the foreground.
+service-run-log-level-help = The log level of this run: info, debug, or trace. RUST_LOG overrides it; the log_level key of service.toml is the default.
+service-run-log-level-unknown = unknown log level "{ $value }"; use info, debug, or trace
+service-logs-about = Read the service log of the system log.
+service-logs-lines-help = Show the last N lines (default 100).
+service-logs-follow-help = Keep reading new lines.
+service-logs-since-help = Show lines after a duration (10m, 2h, 1d) or a timestamp (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
+service-logs-since-invalid = "{ $value }" is not a duration (<N>m, <N>h, <N>d) or a timestamp (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
+service-logs-json-help = Print one JSON object per line.
 error-service-sessions-unknown = the service gave no terminal session count within { $secs } seconds; this command can end open sessions; run it again with --force
 
 error-service-no-home = HOME is not set; the unit folder is unknown

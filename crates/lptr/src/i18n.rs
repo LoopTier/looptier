@@ -1165,6 +1165,46 @@ impl Catalog {
     pub fn service_force_help_reinstall(&self) -> String {
         self.get("service-force-help-reinstall")
     }
+    /// The example line of the long help of a `service` row.
+    pub fn service_help_example(&self, command: &str) -> String {
+        self.get1("service-help-example", "command", command)
+    }
+    /// The help summary of `service run`.
+    pub fn service_run_about(&self) -> String {
+        self.get("service-run-about")
+    }
+    /// The help text of `--log-level` of `service run`.
+    pub fn service_run_log_level_help(&self) -> String {
+        self.get("service-run-log-level-help")
+    }
+    /// The usage error of a `--log-level` value outside the three names.
+    pub fn service_run_log_level_unknown(&self, value: &str) -> String {
+        self.get1("service-run-log-level-unknown", "value", value)
+    }
+    /// The help summary of `service logs`.
+    pub fn service_logs_about(&self) -> String {
+        self.get("service-logs-about")
+    }
+    /// The help text of `-n` of `service logs`.
+    pub fn service_logs_lines_help(&self) -> String {
+        self.get("service-logs-lines-help")
+    }
+    /// The help text of `-f` of `service logs`.
+    pub fn service_logs_follow_help(&self) -> String {
+        self.get("service-logs-follow-help")
+    }
+    /// The help text of `--since` of `service logs`.
+    pub fn service_logs_since_help(&self) -> String {
+        self.get("service-logs-since-help")
+    }
+    /// The usage error of a `--since` value outside the accepted forms.
+    pub fn service_logs_since_invalid(&self, value: &str) -> String {
+        self.get1("service-logs-since-invalid", "value", value)
+    }
+    /// The help text of `--json` of `service logs`.
+    pub fn service_logs_json_help(&self) -> String {
+        self.get("service-logs-json-help")
+    }
     /// The refusal when a reachable Service gives no terminal session
     /// count within `secs` seconds.
     pub fn error_service_sessions_unknown(&self, secs: u64) -> String {
@@ -1234,6 +1274,16 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-sessions-unknown",
     "service-force-help",
     "service-force-help-reinstall",
+    "service-help-example",
+    "service-run-about",
+    "service-run-log-level-help",
+    "service-run-log-level-unknown",
+    "service-logs-about",
+    "service-logs-lines-help",
+    "service-logs-follow-help",
+    "service-logs-since-help",
+    "service-logs-since-invalid",
+    "service-logs-json-help",
     "error-service-no-home",
     "error-service-io-run-tool",
     "error-service-io-binary-path",

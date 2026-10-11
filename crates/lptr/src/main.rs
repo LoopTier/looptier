@@ -813,13 +813,10 @@ enum ServiceAction {
         #[arg(long)]
         force: bool,
     },
-    /// Start the service in the foreground.
-    ///
-    /// Example: `lptr service run --log-level debug`.
+    // The help and the value parser of `run` come from the catalog
+    // (`localize_help`).
     Run {
-        /// The log level of this run: info, debug, or trace. RUST_LOG
-        /// overrides it; the log_level key of service.toml is the default.
-        #[arg(long, value_parser = parse_log_level)]
+        #[arg(long)]
         log_level: Option<LogLevel>,
     },
     /// Show the service state, the manager state, and the binary.
@@ -830,29 +827,18 @@ enum ServiceAction {
         #[arg(long)]
         json: bool,
     },
-    /// Read the service log of the system log.
-    ///
-    /// Example: `lptr service logs -n 50 --since 10m --json`.
+    // The help of `logs` and the parser of `--since` come from the
+    // catalog (`localize_help`).
     Logs {
-        /// Show the last N lines (default 100).
         #[arg(short = 'n', long = "lines")]
         lines: Option<u32>,
-        /// Keep reading new lines.
         #[arg(short, long)]
         follow: bool,
-        /// Show lines after a duration (10m, 2h, 1d) or a timestamp
-        /// (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
         #[arg(long, value_parser = lptr::service_manager::logs::parse_since)]
         since: Option<Since>,
-        /// Print one JSON object per line.
         #[arg(long)]
         json: bool,
     },
-}
-
-/// The `--log-level` value: one of the three level names.
-fn parse_log_level(value: &str) -> Result<LogLevel, String> {
-    value.parse::<LogLevel>().map_err(|error| error.to_string())
 }
 
 #[derive(Subcommand)]
@@ -1033,29 +1019,116 @@ fn parse_cli(cat: &Catalog) -> Cli {
         .unwrap_or_else(|error| error.format(&mut Cli::command()).exit())
 }
 
-/// Set the help text of each `service` `--force` flag from the catalog.
+/// Set the help texts of the `service` rows from the catalog.
 ///
-/// The walk visits each subcommand and each argument by name. A
-/// renamed command or flag therefore changes nothing and never panics.
+/// The `--force` help of `install`, `uninstall`, `stop`, and `restart`,
+/// the help of `run` and `logs`, and the usage errors of `--log-level`
+/// and `--since` come from the catalog. The walk visits each subcommand
+/// and each argument by name. A renamed command or flag therefore
+/// changes nothing and never panics.
 fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
     command.mut_subcommands(|group| {
         if group.get_name() != "service" {
             return group;
         }
-        group.mut_subcommands(|action| {
-            let help = match action.get_name() {
-                "install" => cat.service_force_help_reinstall(),
-                "uninstall" | "stop" | "restart" => cat.service_force_help(),
-                _ => return action,
-            };
-            action.mut_args(|arg| {
-                if arg.get_id() == "force" {
-                    arg.help(help.clone())
-                } else {
-                    arg
-                }
-            })
+        group.mut_subcommands(|action| match action.get_name() {
+            "install" => set_arg_help(action, "force", cat.service_force_help_reinstall()),
+            "uninstall" | "stop" | "restart" => {
+                set_arg_help(action, "force", cat.service_force_help())
+            }
+            "run" => localize_run_help(action, cat),
+            "logs" => localize_logs_help(action, cat),
+            _ => action,
         })
+    })
+}
+
+/// Set the help text of the argument `id` of `command`.
+fn set_arg_help(command: clap::Command, id: &str, help: String) -> clap::Command {
+    command.mut_args(|arg| {
+        if arg.get_id() == id {
+            arg.help(help.clone())
+        } else {
+            arg
+        }
+    })
+}
+
+/// Set the summary and the long help of one `service` row. The long help
+/// adds the example line.
+fn set_about(command: clap::Command, cat: &Catalog, about: String, example: &str) -> clap::Command {
+    let long = format!("{about}\n\n{}", cat.service_help_example(example));
+    command.about(about).long_about(long)
+}
+
+/// A catalog text with one value that the parser fills in at parse time.
+///
+/// The catalog renders the text once, with a mark at the place of the
+/// value. A parser of clap holds no catalog, so it puts the value at the
+/// mark.
+#[derive(Clone)]
+struct ValueText(String);
+
+impl ValueText {
+    /// The mark at the place of the value: a control character that no
+    /// catalog text holds.
+    const MARK: &'static str = "\u{1}";
+
+    /// Render the text of `render` with the mark as its value.
+    fn new(render: impl FnOnce(&str) -> String) -> Self {
+        Self(render(Self::MARK))
+    }
+
+    /// The text with `value` at the mark.
+    fn fill(&self, value: &str) -> String {
+        self.0.replace(Self::MARK, value)
+    }
+}
+
+/// The help of `service run` and the parser of `--log-level`.
+fn localize_run_help(action: clap::Command, cat: &Catalog) -> clap::Command {
+    let unknown = ValueText::new(|value| cat.service_run_log_level_unknown(value));
+    let help = cat.service_run_log_level_help();
+    set_about(
+        action,
+        cat,
+        cat.service_run_about(),
+        "`lptr service run --log-level debug`",
+    )
+    .mut_args(|arg| {
+        if arg.get_id() != "log_level" {
+            return arg;
+        }
+        let unknown = unknown.clone();
+        arg.help(help.clone())
+            .value_parser(move |value: &str| -> Result<LogLevel, String> {
+                value.parse::<LogLevel>().map_err(|_| unknown.fill(value))
+            })
+    })
+}
+
+/// The help of `service logs` and the parser of `--since`.
+fn localize_logs_help(action: clap::Command, cat: &Catalog) -> clap::Command {
+    let invalid = ValueText::new(|value| cat.service_logs_since_invalid(value));
+    let action = set_about(
+        action,
+        cat,
+        cat.service_logs_about(),
+        "`lptr service logs -n 50 --since 10m --json`",
+    );
+    let action = set_arg_help(action, "lines", cat.service_logs_lines_help());
+    let action = set_arg_help(action, "follow", cat.service_logs_follow_help());
+    let action = set_arg_help(action, "json", cat.service_logs_json_help());
+    let since = cat.service_logs_since_help();
+    action.mut_args(|arg| {
+        if arg.get_id() != "since" {
+            return arg;
+        }
+        let invalid = invalid.clone();
+        arg.help(since.clone())
+            .value_parser(move |value: &str| -> Result<Since, String> {
+                lptr::service_manager::logs::parse_since(value).map_err(|_| invalid.fill(value))
+            })
     })
 }
 

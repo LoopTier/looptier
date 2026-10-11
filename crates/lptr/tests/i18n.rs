@@ -1529,6 +1529,17 @@ const SERVICE_KEYS: &[&str] = &[
     "error-service-io-create-folder",
     "error-service-io-write-file",
     "error-service-io-remove-file",
+    "error-service-tool-missing",
+    "service-help-example",
+    "service-run-about",
+    "service-run-log-level-help",
+    "service-run-log-level-unknown",
+    "service-logs-about",
+    "service-logs-lines-help",
+    "service-logs-follow-help",
+    "service-logs-since-help",
+    "service-logs-since-invalid",
+    "service-logs-json-help",
 ];
 
 /// Every service manager key exists in English and in each other
