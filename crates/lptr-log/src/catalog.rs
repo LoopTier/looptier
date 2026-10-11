@@ -600,6 +600,37 @@ mod tests {
         );
     }
 
+    /// Every `pub const` line of this file is in [`LINES`] once, so the
+    /// privacy test above reads every line.
+    ///
+    /// Falsification: remove `&CLIPBOARD_DISPLAY_CONNECTED` from `LINES`.
+    /// The test goes RED and names that line.
+    #[test]
+    fn every_catalog_line_is_in_the_table() {
+        let source = include_str!("catalog.rs");
+        let table_start = source.find("pub const LINES").expect("the table");
+        let table_end = table_start + source[table_start..].find("];").expect("the table end");
+        let table = &source[table_start..table_end];
+        let mut names = Vec::new();
+        for line in source[..table_start].lines() {
+            let Some(rest) = line.strip_prefix("pub const ") else {
+                continue;
+            };
+            let Some((name, kind)) = rest.split_once(':') else {
+                continue;
+            };
+            if kind.trim_start().starts_with("Line =") {
+                names.push(name.trim().to_string());
+            }
+        }
+        let missing: Vec<&String> = names
+            .iter()
+            .filter(|name| !table.contains(&format!("&{name},")))
+            .collect();
+        assert!(missing.is_empty(), "lines outside LINES: {missing:?}");
+        assert_eq!(names.len(), LINES.len(), "{names:?}");
+    }
+
     /// The table lists a `debug` line with a name, so the level check of
     /// the test above is real.
     #[test]
