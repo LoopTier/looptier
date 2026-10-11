@@ -1505,6 +1505,7 @@ const SERVICE_KEYS: &[&str] = &[
     "error-service-manager-unsupported",
     "error-service-start-silent",
     "error-service-sessions-open",
+    "error-service-sessions-unknown",
     "error-service-no-home",
     "error-service-io-run-tool",
     "error-service-io-binary-path",

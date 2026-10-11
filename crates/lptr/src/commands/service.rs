@@ -379,9 +379,10 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
 ///
 /// Some managers end the holder at a stop. Under such a manager, open
 /// terminal sessions refuse the command with `sessions_open` and their count.
-/// `force` skips the refusal. A manager that keeps the holder alive
-/// never refuses. No Service answer means no sessions. The answer is the
-/// exit code of the refusal.
+/// A reachable Service without a usable count refuses with
+/// `sessions_unknown`. `force` skips both refusals. A manager that keeps
+/// the holder alive never refuses. A Service that is not reachable has
+/// no sessions. The answer is the exit code of the refusal.
 fn refuse_open_sessions(
     cat: &Catalog,
     manager: &dyn Manager,
@@ -391,7 +392,8 @@ fn refuse_open_sessions(
     if force || !manager.ends_terminal_sessions() {
         return Ok(());
     }
-    let count = service_manager::terminal_session_count(data_dir);
+    let count = service_manager::terminal_session_count(data_dir)
+        .map_err(|error| report_error(cat, &error))?;
     if count == 0 {
         return Ok(());
     }
@@ -429,6 +431,9 @@ fn error_text(cat: &Catalog, error: &ManagerError) -> String {
         ManagerError::ForegroundService => cat.error_service_foreground(),
         ManagerError::NotInstalled => cat.error_service_not_installed(),
         ManagerError::SessionsOpen { count } => cat.error_service_sessions_open(*count),
+        ManagerError::SessionsUnknown => {
+            cat.error_service_sessions_unknown(service_manager::SESSION_COUNT_WAIT.as_secs())
+        }
         ManagerError::ManagerFailed { tool, code, detail } => match detail {
             Some(detail) => cat.error_service_manager_failed_detail(tool, *code, detail),
             None => cat.error_service_manager_failed(tool, *code),

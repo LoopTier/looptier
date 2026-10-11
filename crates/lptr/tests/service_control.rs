@@ -15,7 +15,7 @@ mod common;
 
 use common::holders::{HolderGuard, holder_pids, parent_of};
 use common::services::{Fixture, Guard, Output, wait_for_output};
-use common::{FakeTools, ServiceProcess};
+use common::{FakeTools, ServiceProcess, SilentService};
 use lptr::service_manager::files::UnitFile;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -263,6 +263,126 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
             .contains(&"systemctl --user enable --now lptr.service".to_string()),
         "the first install enables: {:?}",
         tools.records()
+    );
+}
+
+/// The refusal text of an uncertain session count.
+const SESSIONS_UNKNOWN: &str = "error: the service gave no terminal session count within 2 seconds; \
+                                this command can end open sessions; run it again with --force\n";
+
+/// The calls that one command added to the records.
+fn new_records(tools: &FakeTools, before: usize) -> Vec<String> {
+    tools.records().split_off(before)
+}
+
+/// A Service that accepts the connection and never answers gives no
+/// session count. `service restart` and `service stop` then refuse with
+/// `sessions_unknown` within 3 s and change nothing. With `--force` each
+/// runs its manager calls. A refused connection and a missing socket
+/// each count as zero sessions, and the restart runs.
+///
+/// Falsification: give 0 for a read that times out in
+/// `terminal_session_count`. The first exit code assertion goes RED.
+#[test]
+fn an_uncertain_session_count_refuses_without_force() {
+    let data = TempDir::new().unwrap();
+    let folders = Folders::new();
+    let unit = folders.write_unit(&lptr_bin(), data.path());
+    let tools = FakeTools::builder().write();
+    let silent = SilentService::listen(data.path());
+
+    for action in ["restart", "stop"] {
+        let before = tools.records().len();
+        let start = std::time::Instant::now();
+        let output = folders
+            .cmd(&tools, data.path())
+            .args(["service", action])
+            .output()
+            .unwrap();
+        let elapsed = start.elapsed();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{action}: {stderr}");
+        assert_eq!(stderr, SESSIONS_UNKNOWN, "{action}: the refusal text");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "{action}: the refusal comes inside 3 s: {elapsed:?}"
+        );
+        assert!(
+            new_records(&tools, before).is_empty(),
+            "{action}: no manager call: {:?}",
+            tools.records()
+        );
+        assert_eq!(
+            fs::read_to_string(folders.unit_path()).unwrap(),
+            unit,
+            "{action}: the unit file is unchanged"
+        );
+    }
+    assert_eq!(
+        lptr::service_manager::terminal_session_count(data.path()).map_err(|error| error.code()),
+        Err("sessions_unknown"),
+        "the silent Service gives the code sessions_unknown"
+    );
+
+    for (action, calls) in [
+        (
+            "restart",
+            &[
+                "systemctl --user is-system-running",
+                "systemctl --user enable lptr.service",
+                "systemctl --user restart lptr.service",
+            ][..],
+        ),
+        (
+            "stop",
+            &[
+                "systemctl --user is-system-running",
+                "systemctl --user disable --now lptr.service",
+            ][..],
+        ),
+    ] {
+        let before = tools.records().len();
+        let output = folders
+            .cmd(&tools, data.path())
+            .args(["service", action, "--force"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{action} --force: {stderr}");
+        assert_eq!(
+            new_records(&tools, before),
+            calls,
+            "{action} --force runs its manager calls"
+        );
+    }
+
+    // A socket file without a listener refuses the connection.
+    drop(silent);
+    let stale = std::os::unix::net::UnixListener::bind(data.path().join("lptr.sock")).unwrap();
+    drop(stale);
+    assert_eq!(
+        lptr::service_manager::terminal_session_count(data.path()).map_err(|error| error.code()),
+        Ok(0),
+        "a refused connection counts as zero sessions"
+    );
+    fs::remove_file(data.path().join("lptr.sock")).unwrap();
+
+    let before = tools.records().len();
+    let output = folders
+        .cmd(&tools, data.path())
+        .args(["service", "restart"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "no socket: {stderr}");
+    assert_eq!(
+        new_records(&tools, before),
+        [
+            "systemctl --user is-system-running",
+            "systemctl --user enable lptr.service",
+            "systemctl --user restart lptr.service",
+        ],
+        "without a socket the count is zero and the restart runs"
     );
 }
 

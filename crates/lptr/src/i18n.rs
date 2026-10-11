@@ -1153,6 +1153,15 @@ impl Catalog {
             i64::try_from(count).unwrap_or(i64::MAX),
         )
     }
+    /// The refusal when a reachable Service gives no terminal session
+    /// count within `secs` seconds.
+    pub fn error_service_sessions_unknown(&self, secs: u64) -> String {
+        self.getn1(
+            "error-service-sessions-unknown",
+            "secs",
+            i64::try_from(secs).unwrap_or(i64::MAX),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1210,6 +1219,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-manager-unsupported",
     "error-service-start-silent",
     "error-service-sessions-open",
+    "error-service-sessions-unknown",
     "error-service-no-home",
     "error-service-io-run-tool",
     "error-service-io-binary-path",

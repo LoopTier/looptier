@@ -28,6 +28,9 @@ pub const START_WAIT: Duration = Duration::from_secs(15);
 /// The bound for one `service_info` probe of a Service that may run.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The bound for the terminal session count of a reachable Service.
+pub const SESSION_COUNT_WAIT: Duration = Duration::from_secs(2);
+
 /// The pause between two probes of the start wait.
 const PROBE_PAUSE: Duration = Duration::from_millis(250);
 
@@ -52,6 +55,10 @@ pub enum ManagerError {
         /// The number of open terminal sessions of this Point.
         count: usize,
     },
+    /// A Service is reachable and gave no usable terminal session count
+    /// within [`SESSION_COUNT_WAIT`]. Sessions may be open.
+    #[error("the terminal session count is unknown")]
+    SessionsUnknown,
     /// A manager tool exited with an error.
     #[error("{tool} exited with code {code}")]
     ManagerFailed {
@@ -129,6 +136,7 @@ impl ManagerError {
             ManagerError::ForegroundService => "foreground_service",
             ManagerError::NotInstalled => "not_installed",
             ManagerError::SessionsOpen { .. } => "sessions_open",
+            ManagerError::SessionsUnknown => "sessions_unknown",
             ManagerError::ManagerFailed { .. } => "manager_failed",
             ManagerError::Unsupported => "unsupported",
             ManagerError::NoHome => "no_home",
@@ -388,23 +396,25 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
 /// `process_list` for the kind `terminal`. A named session is one row
 /// without a `session` field. The hidden session of an ephemeral exec
 /// child is such a row as well. The count takes those rows. An exec
-/// child inside a named session carries that session and is left out. A Service that
-/// gives no answer within [`PROBE_TIMEOUT`] means no sessions.
-pub fn terminal_session_count(data_dir: &Path) -> usize {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+/// child inside a named session carries that session and is left out.
+///
+/// A Service that is not reachable has no sessions: no socket, or a
+/// refused connection, gives zero. A reachable Service that gives no
+/// usable count within [`SESSION_COUNT_WAIT`] is uncertain. A timeout,
+/// an IPC error, or a decode error therefore gives
+/// [`ManagerError::SessionsUnknown`].
+pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(runtime) => runtime,
-        Err(_) => return 0,
-    };
+        .map_err(|_| ManagerError::SessionsUnknown)?;
     let count = runtime.block_on(async {
         let params = lptr_ipc::encode_body(&ProcessListParams {
             kind: Some("terminal".to_string()),
         })
-        .unwrap_or_default();
+        .map_err(|_| ManagerError::SessionsUnknown)?;
         let call = crate::client::call_with_params(data_dir, lptr_ipc::CMD_PROCESS_LIST, &params);
-        match tokio::time::timeout(PROBE_TIMEOUT, call).await {
+        match tokio::time::timeout(SESSION_COUNT_WAIT, call).await {
             Ok(Ok(Some(body))) => lptr_ipc::decode_body::<ProcessListResult>(&body)
                 .map(|list| {
                     list.processes
@@ -412,8 +422,9 @@ pub fn terminal_session_count(data_dir: &Path) -> usize {
                         .filter(|process| process.session.is_none())
                         .count()
                 })
-                .unwrap_or(0),
-            _ => 0,
+                .map_err(|_| ManagerError::SessionsUnknown),
+            Ok(Err(crate::client::ClientError::NoService)) => Ok(0),
+            _ => Err(ManagerError::SessionsUnknown),
         }
     });
     runtime.shutdown_background();

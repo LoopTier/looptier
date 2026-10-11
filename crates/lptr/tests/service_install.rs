@@ -10,7 +10,7 @@
 mod common;
 
 use assert_cmd::Command;
-use common::{FakeTools, ServiceProcess, write_identity};
+use common::{FakeTools, ServiceProcess, SilentService, write_identity};
 use lptr::service_manager::files::UnitFile;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -246,49 +246,6 @@ fn install_without_an_answer_fails_after_the_wait() {
         !records.iter().any(|line| line.contains("disable")),
         "the unit stays enabled: {records:?}"
     );
-}
-
-/// A socket at the place of the Service that accepts each connection
-/// and never answers.
-struct SilentService {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    path: PathBuf,
-}
-
-impl SilentService {
-    fn listen(data_dir: &Path) -> Self {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let path = data_dir.join("lptr.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let thread = std::thread::spawn(move || {
-            let mut held = Vec::new();
-            while !flag.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => held.push(stream),
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                }
-            }
-        });
-        Self {
-            stop,
-            thread: Some(thread),
-            path,
-        }
-    }
-}
-
-impl Drop for SilentService {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 /// An IO failure names the operation and the error of the operating

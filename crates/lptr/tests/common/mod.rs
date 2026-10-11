@@ -1168,6 +1168,56 @@ pub fn holds_local_row(paths_out: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// A silent Service
+// ---------------------------------------------------------------------------
+
+/// A socket at the place of the Service that accepts each connection
+/// and never answers.
+#[allow(dead_code)]
+pub struct SilentService {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    path: std::path::PathBuf,
+}
+
+#[allow(dead_code)]
+impl SilentService {
+    /// Bind the socket of `data_dir` and accept on a thread of its own.
+    pub fn listen(data_dir: &Path) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let path = data_dir.join("lptr.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+            path,
+        }
+    }
+}
+
+impl Drop for SilentService {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Fake manager tools
 // ---------------------------------------------------------------------------
 
