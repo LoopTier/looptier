@@ -836,10 +836,14 @@ mod tests {
     /// exits while its child holds the streams. In the last two cases the
     /// call gives no output and ends at the bound.
     ///
-    /// Falsification: send no kill at the bound. The reap of the hung
-    /// tool then waits 30 s, and the time assertion goes RED. Skip the
-    /// reap after the kill. The hung tool then stays a zombie, and the
-    /// reap assertion goes RED.
+    /// Falsification: in `stop_and_reap`, send no kill. The reap of the
+    /// hung tool then waits 30 s, and the time assertion goes RED. In
+    /// `stop_and_reap`, skip the wait after the kill. The hung tool is
+    /// then not reaped, and the reap assertion goes RED. Let `read_until`
+    /// wait with no deadline. The read of the hung tool then waits 30 s,
+    /// and the time assertion goes RED. In `read_tool`, read with no
+    /// deadline once the tool exits. The held case then gives output, and
+    /// the output assertion goes RED.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_bounded_run_stops_and_reaps_the_tool_on_each_path() {
@@ -889,8 +893,12 @@ mod tests {
     /// the call returns, it kills and reaps the tool. The reader of each
     /// stream fails in turn, while the tool runs.
     ///
-    /// Falsification: return the start error before the stop and the
-    /// reap. The tool then stays alive, and the reap assertion goes RED.
+    /// Falsification: in `run_with_readers`, return the start error
+    /// before `stop_and_reap`. The tool then stays alive, and the reap
+    /// assertion goes RED. In `stop_and_reap`, skip the wait after the
+    /// kill. The reap assertion also goes RED. In `stop_and_reap`, send
+    /// no kill. The call then waits 30 s for the tool, and the time
+    /// assertion goes RED.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_reader_that_does_not_start_stops_and_reaps_the_tool() {
@@ -949,9 +957,13 @@ mod tests {
     /// fails in turn. The call reaps the tool and ends at the bound at
     /// most.
     ///
-    /// Falsification: look for a missing stream before the read errors.
-    /// The call then gives no output and no error, and the error
-    /// assertion goes RED in both orders.
+    /// Falsification: in `read_tool`, look for a missing stream before
+    /// the read errors. The call then gives no output and no error, and
+    /// the error assertion goes RED for the stdout read. Make this change
+    /// for the stderr read only. The error assertion then goes RED for
+    /// the stderr read. Let `read_until` wait with no deadline. The
+    /// stderr case then waits 30 s for the held stdout, and the time
+    /// assertion goes RED.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_read_error_is_returned_when_the_other_stream_stays_open() {

@@ -848,12 +848,13 @@ fn status_reads_the_version_from_the_unit_binary() {
 /// status, that process is gone: killed and reaped. A direct call of
 /// `version_on_disk` from the test process also leaves no zombie child.
 ///
-/// Falsification: run `--version` with no bound in `version_on_disk`.
-/// The status then waits 30 seconds, and the time assertion goes RED.
-/// Send no kill at the bound in `run_bounded`. The reap then waits for
-/// the probe, and the same assertion goes RED. Skip the reap after the
-/// kill. The direct call then leaves a zombie, and the process assertion
-/// goes RED.
+/// Falsification: in `version_on_disk`, call `run` with no bound. The
+/// status then runs until the 30 s timeout of `Case::cmd` ends it, and
+/// the exit-code assertion goes RED. In `stop_and_reap`, send no kill.
+/// The same assertion goes RED. Let `read_until` wait with no deadline.
+/// The same assertion goes RED. In `stop_and_reap`, skip the wait after
+/// the kill. The direct call then leaves the probe unreaped, and the
+/// process assertion goes RED.
 #[test]
 fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
     let case = Case::new();
@@ -946,8 +947,14 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
 /// unknown. The fake is gone and reaped. The sleep is out of scope of the
 /// probe, so the test ends it.
 ///
-/// Falsification: read the streams with no bound in `run_bounded`. The
-/// status then waits for the sleep, and the time assertion goes RED.
+/// Falsification: let `read_until` wait with no deadline. The status of
+/// the waiting fake then runs until the 30 s timeout of `Case::cmd`
+/// ends it. The fake is then still alive, and the process assertion
+/// goes RED before the time assertion. In `read_tool`, read with no
+/// deadline once the tool exits. The status of the exiting fake then
+/// runs until the timeout, and the exit-code assertion goes RED. In
+/// `stop_and_reap`, send no kill. The process assertion of the waiting
+/// fake goes RED.
 #[test]
 fn status_ends_at_the_bound_when_a_version_probe_child_holds_the_streams() {
     let case = Case::new();
