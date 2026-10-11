@@ -987,7 +987,7 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &["error-service-older"];
 
 /// Collect the message keys of one Fluent catalog.
 ///

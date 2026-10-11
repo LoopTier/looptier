@@ -14,6 +14,7 @@
 //! arguments. It reads no trust store and no name list, so a session
 //! name that looks like a Device ID prefix stays a session name.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -173,9 +174,19 @@ pub fn config_dir() -> Result<PathBuf, DefaultsError> {
 
 /// The value of [`POINT_VAR`] in this process, when set and not empty.
 pub fn point_from_env() -> Option<String> {
-    std::env::var(POINT_VAR)
-        .ok()
+    point_from_env_value(std::env::var_os(POINT_VAR))
+}
+
+/// The Point that a value of [`POINT_VAR`] names.
+///
+/// An empty value counts as unset. A value that is no Unicode text
+/// reads as its lossy text. Such a value never matches a Point, so the
+/// command fails and names it. It never reads as unset, because the
+/// default of the config file would then apply in its place.
+fn point_from_env_value(value: Option<OsString>) -> Option<String> {
+    value
         .filter(|value| !value.is_empty())
+        .map(|value| value.to_string_lossy().into_owned())
 }
 
 /// The default Point of the config file.
@@ -809,6 +820,28 @@ mod tests {
         assert_eq!(
             config.notice(&cat).as_deref(),
             Some("Point: office\\x1b[31m (abcdefghijkl)")
+        );
+    }
+
+    /// The variable names a Point when it is set and not empty. A value
+    /// that is no Unicode text reads as its lossy text, not as unset.
+    ///
+    /// Falsification: read the variable with `std::env::var` again, so a
+    /// non-Unicode value gives nothing. The last assertion goes RED.
+    #[test]
+    fn point_variable_reads_every_set_value() {
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(point_from_env_value(None), None);
+        assert_eq!(point_from_env_value(Some(OsString::new())), None);
+        assert_eq!(
+            point_from_env_value(Some(OsString::from("abcd"))).as_deref(),
+            Some("abcd")
+        );
+        let raw = OsString::from_vec(vec![b'a', b'b', 0xff]);
+        assert_eq!(
+            point_from_env_value(Some(raw)).as_deref(),
+            Some("ab\u{fffd}"),
+            "a non-Unicode value reads as its lossy text"
         );
     }
 

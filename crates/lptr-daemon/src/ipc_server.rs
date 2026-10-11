@@ -678,6 +678,15 @@ impl ChildFlow {
     fn stops_child(self) -> bool {
         !matches!(self, Self::Reading | Self::Delivering)
     }
+
+    /// Report whether the first answer of the Target has a bound.
+    ///
+    /// An exec request gets `exec_started`, `exec_queued`, or an error
+    /// from the state of the Target. That answer thus comes at once. A
+    /// result read waits for the end of the child, with no bound.
+    fn bounds_first_answer(self) -> bool {
+        matches!(self, Self::Starting | Self::Queuing)
+    }
 }
 
 /// Carry the messages of one exec child or one result read to the client.
@@ -694,6 +703,12 @@ impl ChildFlow {
 /// A client that reads slowly therefore holds the Target. A stop of the
 /// client, and its end, close the stream. A stop of an exec first sends
 /// `exec_stop`, and the Target ends the child.
+///
+/// The first answer of the Target to an exec request has the bound
+/// [`crate::EXEC_ACK_BOUND`]. A Target that sends nothing that long
+/// ends the command with `target_silent`, and the stream closes. The
+/// first answer of a result read has no bound (see
+/// [`ChildFlow::bounds_first_answer`]).
 async fn relay_child(
     handle: &mut StreamHandle,
     actions: &mut tokio::sync::mpsc::Receiver<ExecClient>,
@@ -704,9 +719,18 @@ async fn relay_child(
     use lptr_cap_terminal::session_msg::SessionMsg;
     let mut flow = ChildFlow::of(request);
     let stops_child = flow.stops_child();
+    let mut first = flow
+        .bounds_first_answer()
+        .then(|| tokio::time::Instant::now() + crate::EXEC_ACK_BOUND);
     loop {
+        let next = async {
+            match first {
+                Some(deadline) => tokio::time::timeout_at(deadline, handle.recv()).await,
+                None => Ok(handle.recv().await),
+            }
+        };
         let event = tokio::select! {
-            event = handle.recv() => event,
+            event = next => event,
             _ = actions.recv() => {
                 if stops_child
                     && let Ok(body) = lptr_cap_terminal::session_msg::encode(&SessionMsg::ExecStop {})
@@ -718,12 +742,20 @@ async fn relay_child(
             }
         };
         let body = match event {
-            Some(StreamEvent::Data(body)) => body,
-            Some(StreamEvent::Credit(_)) => continue,
-            Some(StreamEvent::Closed) | None => {
+            // The bound of the first answer ran out. The Session stands,
+            // so the flow closes its one stream.
+            Err(_) => {
+                handle.close().await;
+                let error = IpcError::simple(ERR_TARGET_SILENT, KEY_TARGET_SILENT);
+                return timed_write_msg(writer, &ServerMsg::err(error)).await;
+            }
+            Ok(Some(StreamEvent::Data(body))) => body,
+            Ok(Some(StreamEvent::Credit(_))) => continue,
+            Ok(Some(StreamEvent::Closed) | None) => {
                 return timed_write_msg(writer, &exec_session_lost()).await;
             }
         };
+        first = None;
         let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
         let message = match lptr_cap_terminal::session_msg::decode(&body) {
             Ok(message) => message,
@@ -831,9 +863,10 @@ impl SettleStep {
 
 /// Take the dial gate of a Point, then take or dial its Session.
 ///
-/// The call is [`router::dial_under_gate`] that marks its step. `step`
-/// reads [`SettleStep::Gate`] during the wait and [`SettleStep::Dial`]
-/// from the take of the hold on.
+/// The call is [`router::dial_under_gate`] that marks its step. The
+/// caller sets `step` to [`SettleStep::Gate`] before the wait. The call
+/// sets it to [`SettleStep::Dial`] at the take of the hold. A wait that
+/// runs out leaves it at the gate.
 async fn dial_under_gate_marked(
     daemon: &Arc<Daemon>,
     peer: &lptr_identity::DeviceId,
@@ -844,10 +877,7 @@ async fn dial_under_gate_marked(
     Result<crate::session_lifecycle::SessionRequest, crate::DialError>,
     router::GateHold,
 )> {
-    *step = SettleStep::Gate;
-    let hold = router::take_dial_gate(daemon, peer, wait).await?;
-    *step = SettleStep::Dial;
-    Some((router::get_or_dial(daemon, peer, network).await, hold))
+    router::dial_under_gate_with(daemon, peer, network, wait, || *step = SettleStep::Dial).await
 }
 
 /// Open one terminal stream, with the bounds of the Session settle.
@@ -1292,6 +1322,10 @@ fn tree_input(input: FilePutInput) -> Option<FilesClient> {
 /// writes faster than the Target reads thus waits on its socket. A stop, a
 /// request, a message that does not decode, and the end of the
 /// connection end the client.
+///
+/// Each input decodes as a put input first and as a stop second. A put
+/// chunk, the common input of the hot path, thus decodes once. A stop
+/// input has no `type` field, so it never decodes as a put input.
 async fn read_files_client(
     mut reader: tokio::net::unix::OwnedReadHalf,
     inputs: tokio::sync::mpsc::Sender<FilesClient>,
@@ -1304,13 +1338,13 @@ async fn read_files_client(
         permit.forget();
         let message: Result<ClientMsg, CodecError> = read_msg(&mut reader).await;
         let input = match message {
-            Ok(ClientMsg::Input { body }) => match decode_body::<StopInput>(&body) {
-                Ok(StopInput { stop: true }) => FilesClient::Stop,
-                _ => decode_body::<FilePutInput>(&body)
-                    .ok()
-                    .and_then(tree_input)
+            Ok(ClientMsg::Input { body }) => match decode_body::<FilePutInput>(&body) {
+                Ok(input) => tree_input(input).unwrap_or(FilesClient::Gone),
+                Err(_) => match decode_body::<StopInput>(&body) {
+                    Ok(StopInput { stop: true }) => FilesClient::Stop,
                     // Every other body ends the client.
-                    .unwrap_or(FilesClient::Gone),
+                    _ => FilesClient::Gone,
+                },
             },
             Ok(ClientMsg::Request { .. }) | Err(_) => FilesClient::Gone,
         };
@@ -1767,14 +1801,12 @@ impl FilesTarget<'_> {
     }
 
     /// Count one input of the client of a tree write. Hold before its
-    /// send when a test set a hold at it.
+    /// send when a test set a hold at it. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
     async fn hold_input(&mut self) {
-        #[cfg(any(test, feature = "test-util"))]
-        {
-            self.inputs += 1;
-            if let Some(hold) = self.input_hold.as_ref() {
-                hold.hold(self).await;
-            }
+        self.inputs += 1;
+        if let Some(hold) = self.input_hold.as_ref() {
+            hold.hold(self).await;
         }
     }
 
@@ -2274,6 +2306,7 @@ async fn relay_tree_write(
                     // the write.
                     Some(FilesClient::Gone | FilesClient::Stop) | None => return Ok(()),
                 };
+                #[cfg(any(test, feature = "test-util"))]
                 target.hold_input().await;
                 for message in messages {
                     let Ok(body) = encode(&message) else {
@@ -5472,7 +5505,9 @@ mod tests {
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
 
         // Register the entry.
-        registry.register("aabb1122", decision_tx, cards_rx, pick_tx, result_rx);
+        registry
+            .register("aabb1122", decision_tx, cards_rx, pick_tx, result_rx)
+            .expect("the entry must register");
 
         // Simulate the IPC handler: resolve Allow.
         let handles = registry
@@ -5566,7 +5601,9 @@ mod tests {
         let (_ctx2, crx2) = tokio::sync::mpsc::channel::<crate::AllowView>(1);
         let (ptx2, _prx2) = tokio::sync::oneshot::channel::<usize>();
         let (_rtx2, rrx2) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
-        registry.register("ccdd3344", dtx2, crx2, ptx2, rrx2);
+        registry
+            .register("ccdd3344", dtx2, crx2, ptx2, rrx2)
+            .expect("the entry must register");
         let first = registry.resolve_allow("ccdd3344");
         assert!(first.is_ok(), "first resolve must succeed");
         let second = registry.resolve_allow("ccdd3344");
@@ -5589,7 +5626,9 @@ mod tests {
         let (pick_tx, _) = tokio::sync::oneshot::channel::<usize>();
         let (_, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
 
-        registry.register("deny0001", decision_tx, cards_rx, pick_tx, result_rx);
+        registry
+            .register("deny0001", decision_tx, cards_rx, pick_tx, result_rx)
+            .expect("the entry must register");
         registry.resolve_deny("deny0001");
 
         let decision = tokio::time::timeout(tokio::time::Duration::from_secs(2), decision_rx)
@@ -5676,7 +5715,9 @@ mod tests {
         let (pick_tx, pick_rx) = tokio::sync::oneshot::channel::<usize>();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
 
-        registry.register("cancel01", decision_tx, cards_rx, pick_tx, result_rx);
+        registry
+            .register("cancel01", decision_tx, cards_rx, pick_tx, result_rx)
+            .expect("the entry must register");
 
         let handles = registry
             .resolve_allow("cancel01")
@@ -6265,6 +6306,82 @@ mod tests {
             "{rule}: the client gets the lost Session: {replies:?}"
         );
         assert_eq!(reported, 1, "{rule}: the flow reports one violation");
+    }
+
+    /// A Target that sends no first answer to an exec ends the command
+    /// at the bound.
+    ///
+    /// The Target took the stream and sends nothing. A synchronous exec
+    /// and an asynchronous exec wait `EXEC_ACK_BOUND` for the first
+    /// answer. The client then gets `target_silent`, and the flow closes
+    /// the stream. A result read waits past that bound. Its first answer
+    /// comes with the end of the child, and the flow delivers it. The
+    /// clock of the test is paused, so the test takes no real time.
+    ///
+    /// Falsification: in `relay_child`, wait with no bound for the first
+    /// answer. The exec cases then never end, the outer bound of the
+    /// case ends them, and the assertion goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_target_ends_an_exec_at_the_bound() {
+        use exec_answers::*;
+        let peer = lptr_identity::DeviceId::from_spki(&[7u8; 91]);
+        for (request, rule) in [
+            (sync_start(), "a synchronous exec"),
+            (async_start(), "an asynchronous exec"),
+        ] {
+            let (mut handle, end) = target_stream();
+            let (_client, mut actions) = tokio::sync::mpsc::channel::<ExecClient>(4);
+            let mut out: Vec<u8> = Vec::new();
+            let started = tokio::time::Instant::now();
+            let ended = tokio::time::timeout(
+                crate::EXEC_ACK_BOUND * 3,
+                relay_child(&mut handle, &mut actions, &mut out, &peer, &request),
+            )
+            .await;
+            assert!(ended.is_ok(), "{rule}: the flow ends at the bound");
+            let waited = started.elapsed();
+            assert!(
+                waited >= crate::EXEC_ACK_BOUND && waited < crate::EXEC_ACK_BOUND * 2,
+                "{rule}: the flow waits the bound alone: {waited:?}"
+            );
+            let mut reader = out.as_slice();
+            let reply: ServerMsg = read_msg(&mut reader).await.expect("one final must go out");
+            assert_eq!(
+                final_code(&reply).as_deref(),
+                Some(ERR_TARGET_SILENT),
+                "{rule}: the client gets target_silent: {reply:?}"
+            );
+            assert_eq!(
+                end.violations.load(Ordering::SeqCst),
+                0,
+                "{rule}: no violation"
+            );
+        }
+
+        let (mut handle, end) = target_stream();
+        let (_client, mut actions) = tokio::sync::mpsc::channel::<ExecClient>(4);
+        let request = result_read();
+        let flow = tokio::spawn(async move {
+            let mut out: Vec<u8> = Vec::new();
+            relay_child(&mut handle, &mut actions, &mut out, &peer, &request)
+                .await
+                .expect("the replies must go out");
+            out
+        });
+        tokio::time::sleep(crate::EXEC_ACK_BOUND * 3).await;
+        assert!(!flow.is_finished(), "a result read waits past the bound");
+        target_says(&end, &[output(), exit()]).await;
+        let out = flow.await.expect("the flow must end");
+        let mut replies = Vec::new();
+        let mut reader = out.as_slice();
+        while let Ok(reply) = read_msg::<ServerMsg>(&mut reader).await {
+            replies.push(reply);
+        }
+        assert_eq!(
+            exit_code(&replies),
+            Some(3),
+            "the result read delivers the exit: {replies:?}"
+        );
     }
 
     /// A synchronous exec takes the answers of the Target in their order
@@ -7473,7 +7590,7 @@ mod tests {
         );
         assert_eq!(
             started.elapsed(),
-            crate::PING_DIAL_GATE_WAIT,
+            crate::DIAL_GATE_WAIT,
             "the command waits the bound of its gate wait"
         );
         assert!(

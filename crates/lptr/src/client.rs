@@ -16,7 +16,7 @@ use tokio::time::Duration;
 /// bound, because it dials and then measures. Its bounds are these:
 ///
 /// - The wait at the dial gate of the Point: 10 seconds
-///   (`PING_DIAL_GATE_WAIT` in `lptr-daemon`).
+///   (`DIAL_GATE_WAIT` in `lptr-daemon`).
 /// - The dial: 55 seconds (`NAMED_DIAL_DEADLINE` in `lptr-daemon`).
 ///   That is the dial walk budget plus the handshake that follows the
 ///   walk. A dial for a named network can dial twice. Both dials share
@@ -64,8 +64,8 @@ pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// `clipboard get`, `clipboard set`, and `clipboard watch` open their
 /// stream on the same path, so they take the same deadline.
 /// `terminal result` has no deadline for its first reply. The Service
-/// writes the first reply only after it opens the terminal stream. The
-/// bounds of that open phase are these:
+/// writes the first reply of an exec only after the Target answered.
+/// The bounds of that phase are these:
 ///
 /// - The settle of the Session: 120 seconds
 ///   (`TERMINAL_SETTLE_DEADLINE` in `lptr-daemon`). The gate waits, the
@@ -73,9 +73,11 @@ pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// - The reply of the Session to the stream open: 10 seconds
 ///   (`EXEC_ACK_BOUND` in `lptr-daemon`).
 /// - The answer of the gate of the Target: 10 seconds, the same bound.
+/// - The first answer of the Target to an exec: 10 seconds, the same
+///   bound. A slow disk of the Target spends that bound, not this one.
 ///
-/// That is 140 seconds. The remainder is the margin.
-pub const TERMINAL_FIRST_READ_TIMEOUT_SECS: u64 = 150;
+/// That is 150 seconds. The remainder is the margin.
+pub const TERMINAL_FIRST_READ_TIMEOUT_SECS: u64 = 180;
 
 /// Read deadline for the first reply of a files command, in seconds.
 ///
@@ -254,7 +256,13 @@ pub async fn call_simple(data_dir: &Path, cmd: &str) -> Result<Option<Vec<u8>>, 
 /// command gets
 /// [`CLIENT_REPLY_TIMEOUT_SECS`]. `terminal result`
 /// gets no deadline, because a result read waits for the end of a
-/// remote command. It reads its stream through [`call_stream_unbounded`].
+/// remote command. [`call_stream`] then applies no deadline to its
+/// first message.
+///
+/// The list is closed: a kind that no arm names gets the deadline of a
+/// simple call. The test `every_request_kind_has_its_listed_deadline`
+/// holds one row per kind of `REQUEST_KINDS`. A new kind therefore
+/// enters this list and that test together.
 pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
     match cmd {
         CMD_TERMINAL_RESULT => None,
@@ -277,17 +285,16 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
 ///
 /// The wait for the reply is bounded by [`first_reply_deadline`]. A
 /// service that accepts the connection and never answers produces
-/// [`ClientError::NoReply`]. A command with no deadline waits for its
-/// reply.
+/// [`ClientError::NoReply`]. A simple call always has a deadline. A
+/// command with no first-reply deadline is a stream command. A simple
+/// call of it takes the deadline of a simple call.
 pub async fn call_with_params(
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
 ) -> Result<Option<Vec<u8>>, ClientError> {
     let stream = connect(data_dir).await?;
-    let Some(secs) = first_reply_deadline(cmd) else {
-        return exchange(stream, cmd, params).await;
-    };
+    let secs = first_reply_deadline(cmd).unwrap_or(CLIENT_REPLY_TIMEOUT_SECS);
     let deadline = Duration::from_secs(secs);
     match tokio::time::timeout(deadline, exchange(stream, cmd, params)).await {
         Ok(result) => result,
@@ -448,39 +455,22 @@ where
     .await
 }
 
-/// Send a command and read its stream with no deadline at all.
-///
-/// A result read waits for the end of a remote command before its first
-/// message. That end can come after any time. The call is
-/// [`call_stream`] without the deadline of the first message. The person
-/// ends a wait with the stop.
-pub async fn call_stream_unbounded<F>(
-    data_dir: &Path,
-    cmd: &str,
-    params: &[u8],
-    on_update: F,
-    stop: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> Result<StreamEnd, ClientError>
-where
-    F: FnMut(&[u8]) -> Result<(), ClientError>,
-{
-    stream_with(data_dir, cmd, params, on_update, stop, None, None)
-        .await
-        .map(|ended| ended.end)
-}
-
 /// Send a command and read its stream of updates and its final.
 ///
 /// With `first_bound`, the first server message carries that deadline in
 /// seconds. Without `after_stop` a stop ends the read at once. With it
 /// the read goes on for that time after the stop input. The answer
 /// tells whether the call sent the stop input.
+///
+/// The read of one message is one future for the whole message. A stop
+/// that lands between the length and the payload of a frame therefore
+/// never cuts the frame. The same read goes on after the stop input.
 async fn stream_with<F>(
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
-    mut on_update: F,
-    mut stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    on_update: F,
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
     first_bound: Option<u64>,
     after_stop: Option<Duration>,
 ) -> Result<StoppableEnd, ClientError>
@@ -490,43 +480,73 @@ where
     let stream = connect(data_dir).await?;
     let (mut reader, mut writer) = stream.into_split();
     send_request(&mut writer, cmd, params).await?;
+    read_stream(
+        &mut reader,
+        &mut writer,
+        on_update,
+        stop,
+        first_bound,
+        after_stop,
+    )
+    .await
+}
 
+/// Read the stream of a sent request (see [`stream_with`]).
+///
+/// The reader is any byte source, so a test can watch the progress of
+/// a read. The stop input goes out on `writer`.
+async fn read_stream<F>(
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    mut on_update: F,
+    mut stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    first_bound: Option<u64>,
+    after_stop: Option<Duration>,
+) -> Result<StoppableEnd, ClientError>
+where
+    F: FnMut(&[u8]) -> Result<(), ClientError>,
+{
     let mut bound = first_bound;
     let mut stop_deadline = None;
     let mut stop_sent = false;
     loop {
-        let message = match (stop.as_mut(), stop_deadline) {
-            (Some(asked), _) => {
-                tokio::select! {
-                    biased;
-                    _ = &mut *asked => {
-                        send_stop_input(&mut writer).await?;
-                        stop_sent = true;
-                        let Some(after_stop) = after_stop else {
+        // One read per message. The stop below keeps this read, so a
+        // frame that the stop cut in half reads on.
+        let read = read_reply(reader, bound);
+        tokio::pin!(read);
+        let message = loop {
+            match (stop.as_mut(), stop_deadline) {
+                (Some(asked), _) => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut *asked => {
+                            send_stop_input(writer).await?;
+                            stop_sent = true;
+                            let Some(after_stop) = after_stop else {
+                                return Ok(StoppableEnd {
+                                    end: StreamEnd::Stopped,
+                                    stop_sent,
+                                });
+                            };
+                            stop = None;
+                            stop_deadline = Some(tokio::time::Instant::now() + after_stop);
+                        }
+                        message = &mut read => break message?,
+                    }
+                }
+                (None, Some(deadline)) => {
+                    match tokio::time::timeout_at(deadline, &mut read).await {
+                        Ok(message) => break message?,
+                        Err(_) => {
                             return Ok(StoppableEnd {
                                 end: StreamEnd::Stopped,
                                 stop_sent,
                             });
-                        };
-                        stop = None;
-                        stop_deadline = Some(tokio::time::Instant::now() + after_stop);
-                        continue;
-                    }
-                    message = read_reply(&mut reader, bound) => message?,
-                }
-            }
-            (None, Some(deadline)) => {
-                match tokio::time::timeout_at(deadline, read_reply(&mut reader, bound)).await {
-                    Ok(message) => message?,
-                    Err(_) => {
-                        return Ok(StoppableEnd {
-                            end: StreamEnd::Stopped,
-                            stop_sent,
-                        });
+                        }
                     }
                 }
+                (None, None) => break read.as_mut().await?,
             }
-            (None, None) => read_reply(&mut reader, bound).await?,
         };
         bound = None;
         match message {
@@ -563,7 +583,7 @@ async fn send_stop_input(writer: &mut tokio::net::unix::OwnedWriteHalf) -> Resul
 /// The first message carries the deadline `bound` in seconds. Every
 /// later message carries none, so the caller passes nothing.
 async fn read_reply(
-    reader: &mut tokio::net::unix::OwnedReadHalf,
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
     bound: Option<u64>,
 ) -> Result<ServerMsg, ClientError> {
     let Some(secs) = bound else {
@@ -1164,16 +1184,15 @@ mod tests {
             dial >= lptr_daemon::DIAL_WALK_DEADLINE.as_secs() + lptr_secure::HANDSHAKE_TIMEOUT_SECS,
             "the dial bound ({dial} s) must cover one walk and one handshake"
         );
-        let ping = lptr_daemon::PING_DIAL_GATE_WAIT.as_secs() + dial + probes + intervals;
+        let ping = lptr_daemon::DIAL_GATE_WAIT.as_secs() + dial + probes + intervals;
         assert!(
             CLIENT_REPLY_TIMEOUT_SECS > ping,
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
              the complete ping path: the gate wait, the dial bound, \
              the probe timeouts, and the probe intervals ({ping} s)"
         );
-        let grant = lptr_daemon::PING_DIAL_GATE_WAIT.as_secs()
-            + dial
-            + lptr_daemon::GRANT_STREAM_ANSWER_SECS;
+        let grant =
+            lptr_daemon::DIAL_GATE_WAIT.as_secs() + dial + lptr_daemon::GRANT_STREAM_ANSWER_SECS;
         assert!(
             CLIENT_REPLY_TIMEOUT_SECS > grant,
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
@@ -1198,20 +1217,22 @@ mod tests {
     /// bounds add up. Without the settle bound, the waits and dials of
     /// the Service chain to more than the deadline.
     ///
-    /// Falsification: set `TERMINAL_FIRST_READ_TIMEOUT_SECS` to 90 ->
-    /// RED. Raise `lptr_daemon::TERMINAL_SETTLE_DEADLINE` to 140 s, so
-    /// the open phase sums to 160 -> RED.
+    /// Falsification: set `TERMINAL_FIRST_READ_TIMEOUT_SECS` to 150 ->
+    /// RED. Raise `lptr_daemon::TERMINAL_SETTLE_DEADLINE` to 150 s, so
+    /// the phase sums to 180 -> RED.
     #[test]
     fn terminal_first_read_deadline_covers_the_open_phase() {
         let settle = lptr_daemon::TERMINAL_SETTLE_DEADLINE.as_secs();
         let stream_open = lptr_daemon::EXEC_ACK_BOUND.as_secs();
         let gate_answer = lptr_daemon::EXEC_ACK_BOUND.as_secs();
-        let open = settle + stream_open + gate_answer;
+        let first_answer = lptr_daemon::EXEC_ACK_BOUND.as_secs();
+        let open = settle + stream_open + gate_answer + first_answer;
+        assert_eq!(open, 150, "120 + 10 + 10 + 10");
         assert!(
             TERMINAL_FIRST_READ_TIMEOUT_SECS > open,
             "the first-reply deadline of a terminal command \
-             ({TERMINAL_FIRST_READ_TIMEOUT_SECS} s) must stay above the open phase: \
-             the settle bound, the stream open, and the gate answer ({open} s)"
+             ({TERMINAL_FIRST_READ_TIMEOUT_SECS} s) must stay above the open phase \
+             and the first answer of the Target ({open} s)"
         );
     }
 
@@ -1265,9 +1286,85 @@ mod tests {
         );
     }
 
+    /// Every request kind of the IPC surface has its listed deadline.
+    ///
+    /// The table names each kind of `REQUEST_KINDS` with its deadline.
+    /// A kind that joins the surface must enter the table. A stream
+    /// command thus never keeps the deadline of a simple call by an
+    /// omission.
+    ///
+    /// Falsification: move `CMD_FILE_LS` to the simple arm of
+    /// `first_reply_deadline`. Its row goes RED. Add a kind to
+    /// `REQUEST_KINDS` without a row here: the name check goes RED.
+    #[test]
+    fn every_request_kind_has_its_listed_deadline() {
+        const SIMPLE: Option<u64> = Some(CLIENT_REPLY_TIMEOUT_SECS);
+        const TERMINAL: Option<u64> = Some(TERMINAL_FIRST_READ_TIMEOUT_SECS);
+        const FILES: Option<u64> = Some(FILES_FIRST_READ_TIMEOUT_SECS);
+        let listed: &[(&str, Option<u64>)] = &[
+            (CMD_STATUS, SIMPLE),
+            (CMD_SERVICE_INFO, SIMPLE),
+            (CMD_SELF, SIMPLE),
+            (CMD_DISCOVER, SIMPLE),
+            (CMD_PING, SIMPLE),
+            (CMD_PATHS, SIMPLE),
+            (CMD_CONTROL_REQUEST, SIMPLE),
+            (CMD_CONTROL_STATUS, SIMPLE),
+            (CMD_CONTROL_CANCEL, SIMPLE),
+            (CMD_CONTROL_LIST, SIMPLE),
+            (CMD_GRANT_REQUESTS, SIMPLE),
+            (CMD_GRANT_ALLOW, SIMPLE),
+            (CMD_GRANT_DENY, SIMPLE),
+            (CMD_GRANT_LIST, SIMPLE),
+            (CMD_GRANT_SHOW, SIMPLE),
+            (CMD_GRANT_ADD, SIMPLE),
+            (CMD_GRANT_REVOKE, SIMPLE),
+            (CMD_POINT_REMOVE, SIMPLE),
+            (CMD_NETWORK_LIST, SIMPLE),
+            (CMD_NETWORK_LOCAL, SIMPLE),
+            (CMD_NETWORK_SHOW, SIMPLE),
+            (CMD_NETWORK_PEERS, SIMPLE),
+            (CMD_NETWORK_ADD, SIMPLE),
+            (CMD_TERMINAL_EXEC, TERMINAL),
+            (CMD_TERMINAL_NEW, TERMINAL),
+            (CMD_TERMINAL_ATTACH, TERMINAL),
+            (CMD_TERMINAL_LIST, TERMINAL),
+            (CMD_TERMINAL_SHOW, TERMINAL),
+            (CMD_TERMINAL_STOP, TERMINAL),
+            (CMD_TERMINAL_RESULT, None),
+            (CMD_PROCESS_LIST, SIMPLE),
+            (CMD_PROCESS_SHOW, SIMPLE),
+            (CMD_PROCESS_STOP, SIMPLE),
+            (CMD_CLIPBOARD_GET, TERMINAL),
+            (CMD_CLIPBOARD_SET, TERMINAL),
+            (CMD_CLIPBOARD_WATCH, TERMINAL),
+            (CMD_FILE_LS, FILES),
+            (CMD_FILE_STAT, FILES),
+            (CMD_FILE_CAT, FILES),
+            (CMD_FILE_GET, FILES),
+            (CMD_FILE_PUT, FILES),
+            (CMD_FILE_MKDIR, FILES),
+            (CMD_FILE_TOUCH, FILES),
+            (CMD_FILE_MV, FILES),
+            (CMD_FILE_RM, FILES),
+        ];
+        let mut surface: Vec<&str> = REQUEST_KINDS.to_vec();
+        let mut names: Vec<&str> = listed.iter().map(|(cmd, _)| *cmd).collect();
+        surface.sort_unstable();
+        names.sort_unstable();
+        assert_eq!(surface, names, "the table names each request kind once");
+        for (cmd, deadline) in listed {
+            assert_eq!(
+                first_reply_deadline(cmd),
+                *deadline,
+                "the deadline of {cmd}"
+            );
+        }
+    }
+
     /// Each terminal command of the IPC surface has its listed deadline.
     ///
-    /// Six terminal commands wait 150 seconds for their first reply.
+    /// Six terminal commands wait 180 seconds for their first reply.
     /// `terminal result` has no deadline. `ping` keeps 90 seconds. A
     /// terminal command that the surface adds must enter this list.
     ///
@@ -1276,12 +1373,12 @@ mod tests {
     #[test]
     fn every_terminal_command_has_its_listed_deadline() {
         let listed = [
-            (CMD_TERMINAL_EXEC, Some(150)),
-            (CMD_TERMINAL_NEW, Some(150)),
-            (CMD_TERMINAL_ATTACH, Some(150)),
-            (CMD_TERMINAL_LIST, Some(150)),
-            (CMD_TERMINAL_SHOW, Some(150)),
-            (CMD_TERMINAL_STOP, Some(150)),
+            (CMD_TERMINAL_EXEC, Some(180)),
+            (CMD_TERMINAL_NEW, Some(180)),
+            (CMD_TERMINAL_ATTACH, Some(180)),
+            (CMD_TERMINAL_LIST, Some(180)),
+            (CMD_TERMINAL_SHOW, Some(180)),
+            (CMD_TERMINAL_STOP, Some(180)),
             (CMD_TERMINAL_RESULT, None),
         ];
         let mut surface: Vec<&str> = REQUEST_KINDS
@@ -1304,6 +1401,8 @@ mod tests {
     ///
     /// Falsification: drop the clipboard arm of `first_reply_deadline`.
     /// The assertion goes RED with 90 s.
+    ///
+    /// The clipboard commands wait 180 seconds, as the terminal commands do.
     #[test]
     fn every_clipboard_command_has_the_terminal_deadline() {
         let mut surface: Vec<&str> = REQUEST_KINDS
@@ -1319,7 +1418,7 @@ mod tests {
         for cmd in surface {
             assert_eq!(
                 first_reply_deadline(cmd),
-                Some(150),
+                Some(180),
                 "the deadline of {cmd}"
             );
         }
@@ -1328,8 +1427,10 @@ mod tests {
     /// Each files command of the IPC surface has its listed deadline.
     ///
     /// A files command opens its stream on the open path of a terminal
-    /// command. Its first reply therefore waits 150 seconds. A files
-    /// command that the surface adds must enter this list.
+    /// command. Its first reply therefore waits 180 seconds. The bounds
+    /// of the Service take 150 seconds of that, and 30 seconds are the
+    /// margin. A files command that the surface adds must enter this
+    /// list.
     ///
     /// Falsification: drop `CMD_FILE_STAT` from the files arm of
     /// `first_reply_deadline`. The assertion then goes RED.
@@ -1379,18 +1480,23 @@ mod tests {
     /// A silent service holds a terminal list, a terminal exec, and a
     /// network list. The two terminal commands end at the terminal
     /// deadline. The network list ends at the deadline of a simple call.
-    /// The error names the deadline that the call used. The clock
-    /// of the test is paused, so the test takes no real time.
+    /// A simple call of `terminal result` ends at that deadline too: a
+    /// simple call never waits with no bound. The error names the
+    /// deadline that the call used. The clock of the test is paused, so
+    /// the test takes no real time.
     ///
     /// Falsification: let `call_with_params` or `call_stream` take the
     /// deadline of a simple call. That call then names 90 seconds, and
-    /// the test goes RED.
+    /// the test goes RED. Let `call_with_params` wait with no bound for
+    /// a command with no first-reply deadline. The result case then
+    /// ends with the lost connection, and the test goes RED.
     #[tokio::test(start_paused = true)]
     async fn each_call_waits_the_deadline_of_its_command() {
         let cases = [
             (CMD_TERMINAL_LIST, false, TERMINAL_FIRST_READ_TIMEOUT_SECS),
             (CMD_TERMINAL_EXEC, true, TERMINAL_FIRST_READ_TIMEOUT_SECS),
             (CMD_NETWORK_LIST, false, CLIENT_REPLY_TIMEOUT_SECS),
+            (CMD_TERMINAL_RESULT, false, CLIENT_REPLY_TIMEOUT_SECS),
         ];
         for (cmd, stream, deadline) in cases {
             let dir = tempfile::TempDir::new().expect("the data directory must exist");
@@ -1443,6 +1549,136 @@ mod tests {
         service.await.expect("the service task must finish");
     }
 
+    /// A byte source that reports when its reads passed a mark.
+    ///
+    /// The wrapper counts the bytes that the reads of the client took.
+    /// It sends its signal in the poll that reaches the mark. The signal
+    /// thus proves that the read future holds those bytes.
+    struct ReadProgress<R> {
+        /// The real reader.
+        inner: R,
+        /// The bytes that the reads took so far.
+        seen: usize,
+        /// The count that sends the signal.
+        mark: usize,
+        /// The signal; it goes once.
+        reached: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ReadProgress<R> {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let before = buf.filled().len();
+            let polled = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+            this.seen += buf.filled().len() - before;
+            if this.seen >= this.mark
+                && let Some(reached) = this.reached.take()
+            {
+                let _ = reached.send(());
+            }
+            polled
+        }
+    }
+
+    /// A stop between the length and the payload of a frame keeps the
+    /// frame.
+    ///
+    /// The service sends the first update, then the first two bytes of
+    /// the final, and waits. The reader of the client signals when its
+    /// reads took those two bytes. The stop comes only after that
+    /// signal, so it always lands inside the frame. The client sends the
+    /// stop input. The service writes the rest of the frame only after
+    /// it read that input. The client reads on, so the final arrives
+    /// whole. The end is the final with the stop sent. No fixed sleep
+    /// orders the case.
+    ///
+    /// Falsification: in `read_stream`, create a new read after the stop
+    /// input, as before. The new read then takes the payload bytes as a
+    /// length, the final never decodes, and the assertion goes RED.
+    #[tokio::test]
+    async fn a_stop_between_the_parts_of_a_frame_keeps_the_frame() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let service = serve_stream(dir.path(), move |mut stream| async move {
+            let frame = encode_frame(&ServerMsg::ok_empty()).expect("the final must encode");
+            stream
+                .write_all(&frame[..2])
+                .await
+                .expect("the first part must go out");
+            // The rest of the frame follows the stop input of the client.
+            let input: ClientMsg =
+                tokio::time::timeout(Duration::from_secs(10), read_msg(&mut stream))
+                    .await
+                    .expect("the stop input must come")
+                    .expect("the stop input must read");
+            assert!(
+                matches!(input, ClientMsg::Input { .. }),
+                "the client sends the stop input"
+            );
+            stream
+                .write_all(&frame[2..])
+                .await
+                .expect("the second part must go out");
+            // The service keeps the connection open past the end of the
+            // read. The end of the connection thus never ends the call.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        // The mark is the whole first update and two bytes of the final.
+        let update = ServerMsg::Update {
+            body: encode_body(&"started").expect("the update must encode"),
+        };
+        let mark = encode_frame(&update).expect("the update must encode").len() + 2;
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if reached_rx.await.is_ok() {
+                let _ = stop_tx.send(());
+            }
+        });
+        let (reader, mut writer) = open_connection(dir.path())
+            .await
+            .expect("the client must connect");
+        send_request(&mut writer, CMD_FILE_RM, &[])
+            .await
+            .expect("the request must go out");
+        let mut reader = ReadProgress {
+            inner: reader,
+            seen: 0,
+            mark,
+            reached: Some(reached_tx),
+        };
+        let end = read_stream(
+            &mut reader,
+            &mut writer,
+            |_| Ok(()),
+            Some(stop_rx),
+            first_reply_deadline(CMD_FILE_RM),
+            Some(Duration::from_secs(10)),
+        )
+        .await;
+        // The stop goes only after the signal, so a sent stop proves the
+        // order.
+        assert!(
+            reader.reached.is_none(),
+            "the reads took two bytes of the final before the stop"
+        );
+        assert!(
+            matches!(
+                end,
+                Ok(StoppableEnd {
+                    end: StreamEnd::Final(None),
+                    stop_sent: true,
+                })
+            ),
+            "the final reads whole after the stop: {end:?}"
+        );
+        service.abort();
+    }
+
     /// A result read has no deadline, also for its first reply.
     ///
     /// The service reads the request of `terminal result`. It then stays
@@ -1450,9 +1686,9 @@ mod tests {
     /// The client reads that final. The clock of the test is paused, so
     /// the test takes no real time.
     ///
-    /// Falsification: let `call_stream_unbounded` pass the deadline of a
-    /// simple call. The read then ends with no reply, and the test goes
-    /// RED.
+    /// Falsification: give `terminal result` the deadline of a simple
+    /// call in `first_reply_deadline`. The read then ends with no reply,
+    /// and the test goes RED.
     #[tokio::test(start_paused = true)]
     async fn a_result_read_waits_for_a_silent_service() {
         let dir = tempfile::TempDir::new().expect("the data directory must exist");
@@ -1467,8 +1703,7 @@ mod tests {
         });
 
         let started = tokio::time::Instant::now();
-        let end =
-            call_stream_unbounded(dir.path(), CMD_TERMINAL_RESULT, &[], |_| Ok(()), None).await;
+        let end = call_stream(dir.path(), CMD_TERMINAL_RESULT, &[], |_| Ok(()), None).await;
         assert!(
             matches!(end, Ok(StreamEnd::Final(None))),
             "the result read must wait for the final: {end:?}"

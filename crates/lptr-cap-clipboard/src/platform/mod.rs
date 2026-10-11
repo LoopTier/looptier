@@ -85,7 +85,10 @@ pub struct Snapshot {
     /// The selection generation of the platform.
     ///
     /// The value rises at each selection change that the platform
-    /// reports, also when the new item has the same content.
+    /// reports, also when the new item has the same content. The actor
+    /// counts the difference of two values as the number of changes
+    /// between them. A platform therefore counts from zero: the first
+    /// value after a new selection source is one, on every platform.
     pub generation: u64,
     /// The text of the item, as the platform gave it.
     pub text: Option<Vec<u8>>,
@@ -186,7 +189,9 @@ pub trait Platform: Send {
     ///
     /// The value rises at each selection change that the platform
     /// observed, in an event pass or in a call. The actor reads it after
-    /// each pass and tells every watch of a change.
+    /// each pass and tells every watch of a change. The actor counts the
+    /// difference of two values as the number of changes. The value
+    /// therefore counts from zero (see [`Snapshot::generation`]).
     fn generation(&self) -> u64 {
         0
     }

@@ -699,15 +699,28 @@ impl StepPause {
     /// Mark the pause as reached, then wait for the release or the bound.
     ///
     /// The wait blocks the thread of the step. The task of the step
-    /// therefore reads no signal during the wait.
+    /// therefore reads no signal during the wait. On a worker of a
+    /// multi-thread runtime the wait first gives the other tasks of that
+    /// worker to another thread. The timer and the other tasks of the
+    /// test thus run on. On any other thread the wait blocks in place.
     fn reach_and_wait(&self) {
         self.reached.store(true, Ordering::SeqCst);
-        let Ok(released) = self.released.lock() else {
-            return;
+        let wait = || {
+            let Ok(released) = self.released.lock() else {
+                return;
+            };
+            let _ = self
+                .released_cv
+                .wait_timeout_while(released, STEP_PAUSE_BOUND, |released| !*released);
         };
-        let _ = self
-            .released_cv
-            .wait_timeout_while(released, STEP_PAUSE_BOUND, |released| !*released);
+        let on_worker = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        });
+        if on_worker {
+            tokio::task::block_in_place(wait);
+        } else {
+            wait();
+        }
     }
 
     /// Mark the pause as reached, then yield until the release or the
@@ -1430,6 +1443,8 @@ impl Daemon {
             // A simulation lowers this bound, so a case reads a peer
             // that stops reading without a long wait.
             write_stall: self.session_write_stall(),
+            #[cfg(any(test, feature = "test-util"))]
+            credit_hold: self.dialer_credit_hold(),
         };
         // The Session of a simulation can carry its own triggers.
         let policy = self.key_update_policy();
