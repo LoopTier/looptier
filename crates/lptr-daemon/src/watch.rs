@@ -209,7 +209,11 @@ impl Default for ChangeHub {
 }
 
 impl Drop for ChangeHub {
-    /// Close every queue: the Service stops.
+    /// Close every queue.
+    ///
+    /// The hub drops after its last holder. Every watch task holds the
+    /// hub, so a running Service never reaches this end. At a Service
+    /// stop the process exit closes the connection of each watch instead.
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         for queue in state.queues.drain(..).filter_map(|weak| weak.upgrade()) {
@@ -350,7 +354,8 @@ impl Drop for OpenWatch {
 pub enum SubscriptionEnd {
     /// The queue of the watch was full. Events were lost.
     Lagged,
-    /// The hub is gone: the Service stops.
+    /// The hub is gone. Only a hub with no watch task drops, so a test
+    /// reaches this end and a running Service does not.
     Closed,
 }
 
@@ -377,7 +382,7 @@ struct QueueState {
     events: VecDeque<ChangeEvent>,
     /// The queue was full at a push. The watch ends with the lag end.
     lagged: bool,
-    /// The hub is gone.
+    /// The hub is gone. See [`SubscriptionEnd::Closed`].
     closed: bool,
 }
 
@@ -1027,7 +1032,8 @@ fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
 enum End {
     /// The client closed its connection or sent a message.
     ClientGone,
-    /// The hub is gone: the Service stops.
+    /// The hub is gone. The relay ends with no final. A running Service
+    /// never gets here: see [`SubscriptionEnd::Closed`].
     Closed,
     /// The queue of the watch was full.
     Lagged,
@@ -1725,7 +1731,8 @@ mod tests {
         );
     }
 
-    /// The end of the hub ends the watch: the Service stops.
+    /// The end of the hub ends the subscription after its held events.
+    /// A real Service ends a watch by the process exit instead.
     ///
     /// Falsification: return `Lagged` for a closed queue in
     /// `Subscription::next`. The assertion then goes RED.
