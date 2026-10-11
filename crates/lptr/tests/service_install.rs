@@ -250,15 +250,19 @@ fn install_without_an_answer_fails_after_the_wait() {
 
 /// An IO failure names the operation and the error of the operating
 /// system. The sample is an uninstall whose unit folder refuses the removal.
+/// Root ignores the folder mode, so under root the case fails with a
+/// clear message instead of a pass that tests nothing.
 ///
 /// Falsification: print the IO error through `to_string()` in
 /// `error_text`. The stderr assertion goes RED.
 #[test]
 fn an_io_failure_names_the_operation_and_the_error() {
-    if uid() == 0 {
-        eprintln!("skipped: root ignores the folder mode");
-        return;
-    }
+    assert_ne!(
+        uid(),
+        0,
+        "this case needs a user that is not root: root ignores the folder mode, \
+         so the removal cannot fail; run the case as a normal user"
+    );
     let case = Case::new();
     case.write_unit(&lptr_bin());
     let folder = case.unit_path().parent().unwrap().to_path_buf();
