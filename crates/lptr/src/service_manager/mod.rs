@@ -220,15 +220,19 @@ impl ToolRunner {
     /// most.
     ///
     /// `Ok(None)` means the tool is not on `PATH`, or it did not end
-    /// within the bound. A tool that runs past the bound is killed. The
-    /// call reads its output until the bound only. A child of the tool
-    /// that holds a stream open thus does not hold the call.
+    /// within the bound. The tool runs in a process group of its own. At
+    /// the bound the call kills that group and reaps the tool. The call
+    /// reads the output until the bound only. A child of the tool that
+    /// holds a stream open thus does not hold the call, and the group kill
+    /// ends that child too.
     pub fn run_bounded(
         &self,
         tool: &str,
         args: &[&str],
         bound: Duration,
     ) -> Result<Option<ToolOutput>, ManagerError> {
+        use std::os::unix::process::CommandExt;
+
         let deadline = std::time::Instant::now() + bound;
         let io_error = |source| ManagerError::Io {
             operation: IoOperation::RunTool(tool.to_string()),
@@ -239,6 +243,7 @@ impl ToolRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
         {
             Ok(child) => child,
@@ -254,13 +259,11 @@ impl ToolRunner {
                     std::thread::sleep(TOOL_POLL_PAUSE);
                 }
                 Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_group(&mut child);
                     return Ok(None);
                 }
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_group(&mut child);
                     return Err(io_error(error));
                 }
             }
@@ -268,6 +271,8 @@ impl ToolRunner {
         let (Some(stdout), Some(stderr)) =
             (read_until(stdout, deadline), read_until(stderr, deadline))
         else {
+            // The tool ended, but a child of it holds a stream open.
+            stop_group(&mut child);
             return Ok(None);
         };
         Ok(Some(ToolOutput {
@@ -293,6 +298,26 @@ impl ToolRunner {
             None => Err(ManagerError::NoUserManager(HostCondition::NoSystemctl)),
         }
     }
+}
+
+/// Kill the process group that `child` leads, then reap `child`.
+///
+/// [`ToolRunner::run_bounded`] starts `child` as the leader of a new
+/// group, so the group id is the pid of `child`. The children of `child`
+/// stay in that group unless they leave it. A child that left the group
+/// is out of reach. When `child` is already reaped, a member that still
+/// holds a stream keeps the group id in use, so the id cannot name
+/// another group.
+fn stop_group(child: &mut std::process::Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `killpg` only sends a signal and touches no memory of
+        // this process. `group` is the id of the group that `child` leads.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Read `pipe` to its end on a thread of its own.

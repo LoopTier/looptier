@@ -938,6 +938,105 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
     assert_probe_gone(&pid_file, "the direct call");
 }
 
+/// A child of the version probe that holds both output streams does not
+/// outlive `service status`. Each fake binary at the unit path starts a
+/// `sleep 30` that keeps the streams, and records both pids. One fake
+/// waits for the sleep. The other prints a version and exits at once.
+/// After each status, the disk version reads as unknown. The fake is
+/// gone and reaped, and its sleep is no longer alive.
+///
+/// Falsification: kill only the direct child at the bound in
+/// `run_bounded`, with no group kill. The sleep of the waiting fake then
+/// stays alive, and the child assertion goes RED. Remove the group kill
+/// where the tool ended but a stream stays open. The sleep of the
+/// exiting fake then stays alive, and the same assertion goes RED.
+#[test]
+fn status_stops_the_children_of_a_hung_version_probe() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let bin_dir = TempDir::new().unwrap();
+    let running = env!("CARGO_PKG_VERSION");
+    let bound = lptr::service_manager::VERSION_PROBE_WAIT + Duration::from_secs(4);
+    let fakes = [("waits", "wait\n"), ("exits", "echo 'lptr 9.9.9'\n")];
+    for (name, tail) in fakes {
+        let fake_bin = bin_dir.path().join(name).join("lptr");
+        fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
+        let script =
+            format!("#!/bin/sh\necho $$ > \"$0.pid\"\nsleep 30 &\necho $! > \"$0.child\"\n{tail}");
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        case.write_unit(&fake_bin);
+        let show = format!(
+            "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
+             MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
+             ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+            fake_bin.display(),
+            fake_bin.display()
+        );
+        let tools = FakeTools::builder().show(&show).write();
+
+        let started = Instant::now();
+        let output = case
+            .cmd(&tools, &lptr_bin())
+            .args(["service", "status"])
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let child_file = PathBuf::from(format!("{}.child", fake_bin.display()));
+        let child_pid = take_pid(&child_file);
+        let child_alive = wait_until_not_alive(child_pid, Duration::from_secs(1));
+        if child_alive {
+            // SAFETY: the pid is the sleep of this fake; SIGKILL ends a
+            // child that the code under test left alive.
+            unsafe {
+                libc::kill(child_pid, libc::SIGKILL);
+            }
+        }
+        assert_probe_gone(
+            &PathBuf::from(format!("{}.pid", fake_bin.display())),
+            &format!("{name}: the status"),
+        );
+        assert!(
+            !child_alive,
+            "{name}: the sleep {child_pid} of the probe is not alive after the status"
+        );
+        assert_eq!(output.status.code(), Some(0), "{name}: stdout: {stdout}");
+        assert!(
+            elapsed >= lptr::service_manager::VERSION_PROBE_WAIT && elapsed < bound,
+            "{name}: the status waits for the version bound and no longer: {elapsed:?}"
+        );
+        assert_eq!(
+            stdout.lines().nth(2),
+            Some(
+                format!(
+                    "binary: {}, version on disk unknown, running {running}",
+                    fake_bin.display()
+                )
+                .as_str()
+            ),
+            "{name}: the binary line: {stdout}"
+        );
+    }
+}
+
+/// Wait up to `limit` until process `pid` is gone or a zombie. Returns
+/// true when the process is still alive at the limit.
+fn wait_until_not_alive(pid: i32, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    loop {
+        if matches!(process_state(pid), None | Some('Z' | 'X')) {
+            return false;
+        }
+        if Instant::now() >= until {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The state letter of process `pid` in `/proc`, or `None` when the
 /// process is gone and reaped. A zombie reads as `Some('Z')`.
 fn process_state(pid: i32) -> Option<char> {
