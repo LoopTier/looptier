@@ -442,7 +442,7 @@ fn level_sources_in_order() {
     assert!(
         trace_lines
             .iter()
-            .any(|line| line.contains("log sink installed: level trace from --log-level")),
+            .any(|line| line.contains("log sink installed: level off,lptr=trace from --log-level")),
         "the sink names the flag as the source: {trace_lines:?}"
     );
 

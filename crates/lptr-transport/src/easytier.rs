@@ -882,7 +882,7 @@ impl NetworkStack for EasytierNode {
                 // A second close from the drop of the node would block
                 // the thread of that drop. It could also run beside
                 // the first close.
-                lptr_log::emit!(target: "easytier", lptr_log::catalog::NODE_CLOSE_STOPPED, error = e);
+                lptr_log::emit!(target: "lptr::easytier", lptr_log::catalog::NODE_CLOSE_STOPPED, error = e);
             }
         })
     }

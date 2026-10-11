@@ -66,10 +66,15 @@ fn install_with(selection: &LevelSelection, journal: bool) -> Result<(), Install
         .with_ansi(false)
         .event_format(prefix::PriorityPrefix::new(format, journal));
     tracing_subscriber::registry()
-        .with(EnvFilter::new(&selection.filter))
+        .with(env_filter(selection))
         .with(layer)
         .try_init()
         .map_err(|error| InstallError::AlreadyInstalled(error.to_string()))
+}
+
+/// The filter of the subscriber for `selection`.
+fn env_filter(selection: &LevelSelection) -> EnvFilter {
+    EnvFilter::new(&selection.filter)
 }
 
 /// Emit one line of the catalog at the level of the line.
@@ -103,4 +108,70 @@ macro_rules! emit {
             LINE.render(&[$((::core::stringify!($key), &$value as &dyn ::core::fmt::Display)),*])
         )
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::{Context, Layer};
+
+    /// A layer that records the target of each event that the filter lets
+    /// through.
+    struct Targets(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Targets {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event.metadata().target().to_string());
+        }
+    }
+
+    /// The targets of a fixed set of `info` events under `selection`.
+    fn enabled_targets(selection: &LevelSelection) -> Vec<String> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry()
+            .with(env_filter(selection))
+            .with(Targets(Arc::clone(&seen)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "easytier_core::tunnel", "a library line");
+            tracing::info!(target: "easytier", "a bare library line");
+            tracing::info!(target: "lptr_daemon::router", "a daemon line");
+            tracing::info!(target: "lptr::easytier", "a catalog line of the overlay");
+            tracing::info!(target: "lptr", "a line of the binary");
+        });
+        let targets = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        targets
+    }
+
+    /// Under the flag, the key, or the default, an `info` event of another
+    /// target is off and an `info` event of LoopTier is on. `RUST_LOG`
+    /// replaces the whole filter and can turn another target on.
+    ///
+    /// Falsification: let `looptier_filter` give the bare level. The
+    /// library events then pass, and the first assertion goes RED.
+    #[test]
+    fn the_level_applies_to_the_looptier_targets_only() {
+        let looptier = ["lptr_daemon::router", "lptr::easytier", "lptr"];
+        let default = select(None, None, &ConfigLevel::Absent);
+        assert_eq!(enabled_targets(&default), looptier);
+        let flag = select(None, Some(LogLevel::Debug), &ConfigLevel::Absent);
+        assert_eq!(enabled_targets(&flag), looptier);
+        let developer = select(Some("info"), None, &ConfigLevel::Absent);
+        assert_eq!(
+            enabled_targets(&developer),
+            [
+                "easytier_core::tunnel",
+                "easytier",
+                "lptr_daemon::router",
+                "lptr::easytier",
+                "lptr"
+            ]
+        );
+    }
 }

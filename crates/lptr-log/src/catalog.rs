@@ -707,7 +707,7 @@ mod tests {
         let ((), events) = crate::capture::lines(|| {
             crate::emit!(SERVICE_READY, short_id = ShortId::new("abc"), port = 7);
             crate::emit!(SERVICE_DISPLAY_NAME, name = "Kimi's Laptop");
-            crate::emit!(target: "tsnet", DISCOVERY_RESTORED);
+            crate::emit!(target: "lptr::tsnet", DISCOVERY_RESTORED);
         });
         assert_eq!(
             events,

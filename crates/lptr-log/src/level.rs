@@ -161,10 +161,29 @@ pub enum LevelWarning {
     },
 }
 
+/// The prefix of every target of LoopTier.
+///
+/// The crates of LoopTier start with it, and a catalog line with its own
+/// target uses a name such as `lptr::tsnet`. A filter directive matches a
+/// target by its prefix, so one directive covers them all.
+pub const LOOPTIER_TARGET: &str = "lptr";
+
+/// The filter directives of one level: `off` for every target, then the
+/// level for the LoopTier targets.
+///
+/// A library of the process, for example the vendored EasyTier core,
+/// thus writes no line. Its lines are no catalog templates. Only
+/// `RUST_LOG` can turn them on.
+pub fn looptier_filter(level: LogLevel) -> String {
+    format!("off,{LOOPTIER_TARGET}={level}")
+}
+
 /// The level of one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LevelSelection {
-    /// The filter directives for the subscriber.
+    /// The filter directives for the subscriber. The flag, the key, and
+    /// the default give [`looptier_filter`]; `RUST_LOG` gives its own
+    /// text.
     pub filter: String,
     /// The source that gave the filter.
     pub source: LevelSource,
@@ -214,7 +233,7 @@ pub fn select(
         (None, _) => (LogLevel::Info, LevelSource::Default),
     };
     LevelSelection {
-        filter: level.as_str().to_string(),
+        filter: looptier_filter(level),
         source,
         warnings,
     }
@@ -245,15 +264,15 @@ mod tests {
                 None,
                 None,
                 &ConfigLevel::Absent,
-                "info",
+                "off,lptr=info",
                 LevelSource::Default,
             ),
-            (None, None, &key, "debug", LevelSource::Config),
+            (None, None, &key, "off,lptr=debug", LevelSource::Config),
             (
                 None,
                 Some(LogLevel::Trace),
                 &key,
-                "trace",
+                "off,lptr=trace",
                 LevelSource::Flag,
             ),
             (
@@ -285,7 +304,7 @@ mod tests {
     fn unknown_key_value_warns_and_gives_info() {
         let config = ConfigLevel::Unknown("loud".to_string());
         let selection = select(None, None, &config);
-        assert_eq!(selection.filter, "info");
+        assert_eq!(selection.filter, "off,lptr=info");
         assert_eq!(selection.source, LevelSource::Default);
         assert_eq!(
             selection.warnings,
@@ -293,7 +312,7 @@ mod tests {
         );
 
         let selection = select(None, Some(LogLevel::Debug), &config);
-        assert_eq!(selection.filter, "debug");
+        assert_eq!(selection.filter, "off,lptr=debug");
         assert_eq!(selection.source, LevelSource::Flag);
         assert_eq!(selection.warnings.len(), 1);
     }
@@ -303,12 +322,12 @@ mod tests {
     #[test]
     fn env_filter_empty_or_invalid_falls_through() {
         let selection = select(Some("  "), Some(LogLevel::Trace), &ConfigLevel::Absent);
-        assert_eq!(selection.filter, "trace");
+        assert_eq!(selection.filter, "off,lptr=trace");
         assert_eq!(selection.source, LevelSource::Flag);
         assert!(selection.warnings.is_empty());
 
         let selection = select(Some("lptr_daemon=loud"), None, &ConfigLevel::Absent);
-        assert_eq!(selection.filter, "info");
+        assert_eq!(selection.filter, "off,lptr=info");
         assert_eq!(selection.source, LevelSource::Default);
         assert!(matches!(
             selection.warnings.as_slice(),
