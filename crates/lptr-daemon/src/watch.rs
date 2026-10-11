@@ -1190,6 +1190,69 @@ mod tests {
         assert_eq!(seen, unsorted, "the sequence counts from one");
     }
 
+    /// Events of two sources come out in the order in which the hub
+    /// published them. Two threads publish while the watch reads.
+    ///
+    /// One thread publishes Session events and one thread publishes the
+    /// advertising flag. The watch reads at the same time on another
+    /// thread. The case runs 100 rounds of 4000 events. Every event
+    /// arrives once. No event comes after an event with a higher number.
+    ///
+    /// Falsification: let `Subscription::next` take the held event of the
+    /// lowest source index first. A drain of one channel per source does
+    /// that. The inversion count goes RED.
+    #[test]
+    fn two_sources_keep_the_publish_order() {
+        const ROUNDS: usize = 100;
+        const PER_SOURCE: u32 = 2000;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let mut inversions = 0usize;
+            let mut first: Option<(u64, u64)> = None;
+            for _ in 0..ROUNDS {
+                let hub = Arc::new(ChangeHub::with_queue(1 << 16));
+                let mut subscription = hub.subscribe(&[Source::Sessions, Source::Advertising]);
+                let sessions = Arc::clone(&hub);
+                let flags = Arc::clone(&hub);
+                let threads = [
+                    std::thread::spawn(move || {
+                        for n in 0..PER_SOURCE {
+                            sessions.publish(session_change((n % 251) as u8));
+                        }
+                    }),
+                    std::thread::spawn(move || {
+                        for n in 0..PER_SOURCE {
+                            flags.publish(Change::Advertising(n % 2 == 0));
+                        }
+                    }),
+                ];
+                let mut last = 0u64;
+                let mut counts = [0u32; 2];
+                for _ in 0..2 * PER_SOURCE {
+                    let event = next_of(&mut subscription).await.expect("an event");
+                    if event.seq <= last {
+                        inversions += 1;
+                        first.get_or_insert((last, event.seq));
+                    }
+                    last = last.max(event.seq);
+                    counts[usize::from(event.change.source() == Source::Advertising)] += 1;
+                }
+                for thread in threads {
+                    thread.join().expect("a publisher");
+                }
+                assert_eq!(counts, [PER_SOURCE; 2], "every event arrives once");
+            }
+            assert_eq!(
+                inversions, 0,
+                "events of two sources keep the publish order; first inversion {first:?}"
+            );
+        });
+    }
+
     /// An event that the snapshot shows is skipped by the mark of its
     /// source. An event after the state read of its source gives one
     /// change, also when it lands during the snapshot read.
