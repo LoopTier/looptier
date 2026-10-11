@@ -212,14 +212,45 @@ impl std::fmt::Debug for TrustVersion {
     }
 }
 
+/// The facts of one record that a watched row prints.
+///
+/// A watch of `status`, `control list`, or `grant list` needs these
+/// fields alone. The facts thus carry no public key, no grant object,
+/// and no time that no row prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordFacts {
+    /// The Device ID of the Point. `control list` prints it in full.
+    pub device_id: DeviceId,
+    /// The display name that the record holds.
+    pub display_name: String,
+    /// When this Point gained control of the Point, when the record
+    /// holds the control-link marker (Unix timestamp).
+    pub control_since: Option<u64>,
+    /// When the Point got its grant on this Point, when the record holds
+    /// a grant (Unix timestamp).
+    pub granted_at: Option<u64>,
+}
+
+impl RecordFacts {
+    /// Read the facts of one record.
+    pub fn of(record: &PeerRecord) -> Self {
+        Self {
+            device_id: record.device_id.clone(),
+            display_name: record.display_name.clone(),
+            control_since: record.control_link.as_ref().map(|link| link.since),
+            granted_at: record.control_grant.as_ref().map(|grant| grant.granted_at),
+        }
+    }
+}
+
 /// One change of the trust store.
 ///
-/// The event carries the public fields of a record only. A record holds
-/// no secret: the key is the public key of the peer.
-#[derive(Debug, Clone)]
+/// The event carries the facts that a watched row prints, and nothing
+/// more.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreEvent {
-    /// The store wrote this record.
-    Written(PeerRecord),
+    /// The store wrote a record with these facts.
+    Written(RecordFacts),
     /// The store removed the record of this Point.
     Removed(DeviceId),
 }
@@ -493,7 +524,7 @@ impl TrustStore {
             self.remove(&id)?;
             return Ok(());
         }
-        let written = self.sink.as_ref().map(|_| record.clone());
+        let written = self.sink.as_ref().map(|_| RecordFacts::of(&record));
         let mut trial = self.peers.clone();
         trial.insert(id.clone(), record);
         let old = std::mem::replace(&mut self.peers, trial);
@@ -502,8 +533,8 @@ impl TrustStore {
             return Err(e);
         }
         self.versions.insert(id, TrustVersion(Arc::new(())));
-        if let Some(record) = written {
-            self.emit(StoreEvent::Written(record));
+        if let Some(facts) = written {
+            self.emit(StoreEvent::Written(facts));
         }
         Ok(())
     }
@@ -1128,11 +1159,16 @@ mod tests {
     }
 
     /// The sink of the store gets one event per saved change. Each marker
-    /// write sends the record, and the removal sends the Device ID. A change
-    /// that saves nothing sends nothing.
+    /// write sends the facts of the record, and the removal sends the
+    /// Device ID. A change that saves nothing sends nothing.
+    ///
+    /// The facts hold the four fields that a watched row prints. The
+    /// debug form names every field, so a field put back shows there.
+    /// No key, no grant object, and no other time leaves the store.
     ///
     /// Falsification: drop the `emit` call of `remove`. The event list
-    /// assertion goes RED.
+    /// assertion goes RED. Put `public_key_spki` back into
+    /// `RecordFacts`. The field set assertion goes RED.
     #[test]
     fn sink_reports_every_saved_change() {
         let tmp = TempDir::new().expect("a data directory");
@@ -1140,15 +1176,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = Arc::clone(&events);
         store.set_sink(StoreSink::new(move |event| {
-            let word = match event {
-                StoreEvent::Written(record) => format!(
-                    "written {} {}",
-                    record.control_link.is_some(),
-                    record.control_grant.is_some()
-                ),
-                StoreEvent::Removed(_) => "removed".to_string(),
-            };
-            seen.lock().expect("the event list").push(word);
+            seen.lock().expect("the event list").push(event);
         }));
         let (id, key) = make_test_id(5);
         store.add_link(&id, &key, "peer", 1).expect("the link");
@@ -1158,8 +1186,19 @@ mod tests {
         store.remove_grant(&id).expect("the grant removal");
         store.remove(&id).expect("a removal of nothing");
         let taken = events.lock().expect("the event list").clone();
+        let words: Vec<String> = taken
+            .iter()
+            .map(|event| match event {
+                StoreEvent::Written(facts) => format!(
+                    "written {} {}",
+                    facts.control_since.is_some(),
+                    facts.granted_at.is_some()
+                ),
+                StoreEvent::Removed(_) => "removed".to_string(),
+            })
+            .collect();
         assert_eq!(
-            taken,
+            words,
             [
                 "written true false",
                 "written true true",
@@ -1168,6 +1207,18 @@ mod tests {
             ],
             "one event per saved change, in order"
         );
+        let StoreEvent::Written(facts) = &taken[1] else {
+            panic!("the second event writes the record: {taken:?}");
+        };
+        assert_eq!(
+            format!("{facts:?}"),
+            format!(
+                "RecordFacts {{ device_id: {id:?}, display_name: \"peer\", \
+                 control_since: Some(1), granted_at: Some(2) }}"
+            ),
+            "the facts hold the printed fields alone"
+        );
+        assert_eq!(taken[3], StoreEvent::Removed(id));
     }
 
     /// A schema 2 file reads as schema 3 and the load writes nothing.

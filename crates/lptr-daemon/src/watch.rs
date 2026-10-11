@@ -18,7 +18,6 @@ use lptr_identity::DeviceId;
 use lptr_ipc::*;
 use lptr_secure::session::SessionTable;
 use lptr_transport::DiscoveredPoint;
-use lptr_trust::store::PeerRecord;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -90,6 +89,9 @@ impl Source {
 /// The public facts of one link request that an event carries.
 pub use lptr_trust::link::RequestFacts;
 
+/// The facts of one trust record that an event carries.
+pub use lptr_trust::store::RecordFacts;
+
 /// One change of one state source.
 ///
 /// A source publishes one change per mutation, with the values after
@@ -112,8 +114,8 @@ pub enum Change {
     RequestUpdated(RequestFacts),
     /// A link request left its slot: its state is terminal.
     RequestRemoved(RequestFacts),
-    /// The trust store wrote one record.
-    RecordWritten(PeerRecord),
+    /// The trust store wrote one record with these facts.
+    RecordWritten(RecordFacts),
     /// The trust store removed the record of one Point.
     RecordRemoved(DeviceId),
     /// The discovery cache holds one Point with these values.
@@ -796,12 +798,9 @@ impl StatusSets {
             Change::RequestRemoved(facts) => {
                 self.requests.remove(&request_key(facts));
             }
-            Change::RecordWritten(record) => {
-                let markers = (
-                    record.control_link.is_some(),
-                    record.control_grant.is_some(),
-                );
-                self.records.insert(record.device_id.clone(), markers);
+            Change::RecordWritten(facts) => {
+                let markers = (facts.control_since.is_some(), facts.granted_at.is_some());
+                self.records.insert(facts.device_id.clone(), markers);
             }
             Change::RecordRemoved(id) => {
                 self.records.remove(id);
@@ -1532,16 +1531,14 @@ mod tests {
         }
     }
 
-    /// One record of a linked Point with the control-link marker.
-    fn linked_record(n: u8) -> PeerRecord {
-        PeerRecord {
+    /// The facts of one record of a linked Point with the control-link
+    /// marker.
+    fn linked_record(n: u8) -> RecordFacts {
+        RecordFacts {
             device_id: peer(n),
-            public_key_spki: lptr_identity::SpkiDer::from(vec![n; 16]),
             display_name: "peer".to_string(),
-            linked_at: 1,
-            last_seen: 1,
-            control_grant: None,
-            control_link: Some(lptr_trust::store::ControlLink { since: 1 }),
+            control_since: Some(1),
+            granted_at: None,
         }
     }
 
@@ -1549,7 +1546,7 @@ mod tests {
     fn request(id: &str, state: lptr_trust::link::RequestState) -> RequestFacts {
         RequestFacts {
             id: id.to_string(),
-            peer: peer(7),
+            peer_short_id: peer(7).short(),
             peer_name: "peer".to_string(),
             direction: lptr_trust::link::Direction::Inbound,
             kind: lptr_trust::link::LinkKind::Control,

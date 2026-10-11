@@ -178,14 +178,16 @@ impl std::fmt::Debug for LinkRequest {
 
 /// The public facts of one link request.
 ///
-/// The facts carry no verification material: no triple, no card, and no
-/// handshake outcome.
+/// The facts carry the fields of the row of `grant requests`. Two more
+/// fields route the event: the direction and the state. The facts carry
+/// no verification material: no triple, no card, and no handshake
+/// outcome. They carry the short Device ID of the peer only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestFacts {
     /// The request ID as 8 hex characters.
     pub id: String,
-    /// The Device ID of the peer.
-    pub peer: DeviceId,
+    /// The short Device ID of the peer.
+    pub peer_short_id: String,
     /// The display name that the peer claims, sanitized.
     pub peer_name: String,
     /// The direction of the request.
@@ -203,7 +205,7 @@ impl RequestFacts {
     pub fn of(request: &LinkRequest) -> Self {
         Self {
             id: request.id_hex(),
-            peer: request.peer.clone(),
+            peer_short_id: request.peer.short(),
             peer_name: request.claimed_name.clone(),
             direction: request.direction,
             kind: request.kind,
@@ -1424,8 +1426,13 @@ mod tests {
     /// request, its move to the verification, and its end each send one. The events
     /// carry the public facts only, and the open list follows them.
     ///
+    /// The facts hold the fields of the request row and the two routing
+    /// fields. The debug form names every field, so a field put back
+    /// shows there. The full Device ID of the peer never leaves.
+    ///
     /// Falsification: drop the `emit` call of `archive`. The event list
-    /// assertion goes RED.
+    /// assertion goes RED. Put the full `peer` back into `RequestFacts`.
+    /// The field set assertion goes RED.
     #[test]
     fn sink_reports_every_slot_change() {
         let (local_id, ts, fc, _tmp) = make_test_env();
@@ -1464,10 +1471,20 @@ mod tests {
             panic!("the first event adds the request");
         };
         assert_eq!(facts.id, id);
-        assert_eq!(facts.peer, peer_id);
+        assert_eq!(facts.peer_short_id, peer_id.short());
         assert_eq!(facts.peer_name, "peer");
         assert_eq!(facts.direction, Direction::Inbound);
         assert!(facts.is_open());
+        assert_eq!(
+            format!("{facts:?}"),
+            format!(
+                "RequestFacts {{ id: {id:?}, peer_short_id: {:?}, peer_name: \"peer\", \
+                 direction: Inbound, kind: Control, state: Pending, remaining_secs: {} }}",
+                peer_id.short(),
+                facts.remaining_secs
+            ),
+            "the facts hold the row fields and the routing fields alone"
+        );
     }
 
     #[test]
