@@ -245,9 +245,11 @@ async fn connect(data_dir: &Path) -> Result<UnixStream, ClientError> {
 /// listener refuses the connection.
 ///
 /// Every other result means that a service may run. A connect past the
-/// bound gives [`ClientError::NoReply`] with the bound. A full backlog
-/// (`EAGAIN`) and every other connect error give [`ClientError::Io`].
-/// The caller thus never reads a busy service as a stopped one.
+/// bound, a full backlog (`EAGAIN`), and every other connect error give
+/// [`ClientError::NoReply`] with the bound. The caller thus never reads
+/// a busy service as a stopped one. The command prints the no-reply
+/// message of the catalog, not the text of the operating system. A
+/// `debug` line keeps that text.
 fn connect_outcome<T>(
     outcome: Result<std::io::Result<T>, tokio::time::error::Elapsed>,
 ) -> Result<T, ClientError> {
@@ -262,7 +264,10 @@ fn connect_outcome<T>(
         {
             Err(ClientError::NoService)
         }
-        Ok(Err(error)) => Err(ClientError::Io(error)),
+        Ok(Err(error)) => {
+            lptr_log::emit!(lptr_log::catalog::CLIENT_CONNECT_FAILED, error = error);
+            Err(ClientError::NoReply(CLIENT_CONNECT_TIMEOUT_SECS))
+        }
         Err(_) => Err(ClientError::NoReply(CLIENT_CONNECT_TIMEOUT_SECS)),
     }
 }
@@ -1509,13 +1514,15 @@ mod tests {
 
     /// Only a missing socket and a refused connection read as no
     /// service. A connect past its bound, a full backlog (`EAGAIN`), and
-    /// another connect error read as a service that may run. A real
-    /// socket file without a listener refuses the connection.
+    /// another connect error read as a service that gives no reply. A
+    /// connect error keeps its cause in one `debug` line. A real socket
+    /// file without a listener refuses the connection.
     ///
     /// The clock is paused, so the bound of the connect passes at once.
     ///
     /// Falsification: map `Err(_)` of the bound to `NoService` in
-    /// `connect_outcome`. The timeout assertion goes RED.
+    /// `connect_outcome`. The timeout assertion goes RED. Map a connect
+    /// error to `ClientError::Io` again. The busy assertion goes RED.
     #[tokio::test(start_paused = true)]
     async fn only_a_missing_or_refused_socket_reads_as_no_service() {
         use std::io::{Error, ErrorKind};
@@ -1530,16 +1537,33 @@ mod tests {
             "{missing:?}"
         );
 
-        let busy = connect_outcome::<()>(Ok(Err(Error::from_raw_os_error(libc::EAGAIN))));
-        assert!(
-            matches!(&busy, Err(ClientError::Io(error)) if error.kind() == ErrorKind::WouldBlock),
-            "a full backlog is no stopped service: {busy:?}"
-        );
-        let denied = connect_outcome::<()>(Ok(Err(Error::from(ErrorKind::PermissionDenied))));
-        assert!(
-            matches!(&denied, Err(ClientError::Io(error)) if error.kind() == ErrorKind::PermissionDenied),
-            "another connect error is no stopped service: {denied:?}"
-        );
+        for (case, error) in [
+            ("a full backlog", Error::from_raw_os_error(libc::EAGAIN)),
+            (
+                "another connect error",
+                Error::from(ErrorKind::PermissionDenied),
+            ),
+        ] {
+            let cause = error.to_string();
+            let (outcome, lines) =
+                lptr_log::capture::lines(|| connect_outcome::<()>(Ok(Err(error))));
+            assert!(
+                matches!(outcome, Err(ClientError::NoReply(secs)) if secs == CLIENT_CONNECT_TIMEOUT_SECS),
+                "{case} is a service with no reply: {outcome:?}"
+            );
+            let lines: Vec<(&str, String)> = lines
+                .into_iter()
+                .map(|(level, text)| (level.as_str(), text))
+                .collect();
+            assert_eq!(
+                lines,
+                [(
+                    "DEBUG",
+                    format!("connect to the service socket failed: {cause}")
+                )],
+                "{case} keeps its cause at debug"
+            );
+        }
         let elapsed = tokio::time::timeout(
             Duration::from_secs(CLIENT_CONNECT_TIMEOUT_SECS),
             std::future::pending::<std::io::Result<()>>(),

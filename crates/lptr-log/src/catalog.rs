@@ -380,6 +380,16 @@ pub const IPC_CLIENT_ENDED_LINK: Line =
 /// The session holder could not be reached.
 pub const HOLDER_UNAVAILABLE: Line = Line::new(Level::WARN, "session holder unavailable: {error}");
 
+// -- The lines of the client --
+
+/// A command found a service socket and failed to connect to it. The
+/// command prints the no-reply message of its catalog. This line keeps
+/// the cause.
+pub const CLIENT_CONNECT_FAILED: Line = Line::new(
+    Level::DEBUG,
+    "connect to the service socket failed: {error}",
+);
+
 // -- The lines of the transport --
 
 /// The close of an overlay node stopped with an error.
@@ -553,6 +563,7 @@ pub const LINES: &[&Line] = &[
     &FILES_REQUEST,
     &FILES_WRITE_ENDED,
     &CLIPBOARD_DISPLAY_CONNECTED,
+    &CLIENT_CONNECT_FAILED,
 ];
 
 /// The placeholder names that carry a display name or an absolute path.
