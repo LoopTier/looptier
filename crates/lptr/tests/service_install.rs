@@ -1096,7 +1096,7 @@ fn status_stops_a_version_probe_child_that_left_the_streams() {
 }
 
 /// Assert that the child whose pid is in `child_file` is no longer alive
-/// within 1 s: gone, or a zombie that its new parent reaps.
+/// within 1 s. The child is then gone, or a zombie of its new parent.
 fn assert_child_stopped(child_file: &Path, step: &str) {
     let pid = take_pid(child_file);
     let alive = wait_until_not_alive(pid, Duration::from_secs(1));
