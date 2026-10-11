@@ -51,8 +51,16 @@ It maps each peer event to a notice and publishes it after the send on the peer 
 - `update_route_table` ends with a call of `notify_route_change`.
 - `notify_route_change` gives one notice when the listed peers or their info versions changed.
 - The first rebuild of a route service always gives one.
-- It reads the table, compares, and sends under one lock, so two rebuilds keep their order.
+- It reads the table, compares, and sends under one lock.
 - The `Drop` of `PeerRouteServiceImpl` forgets the kept list of the service.
+
+The unit of change is one route-table rebuild:
+
+- Each notice carries a copy of the route table at its read in `notify_route_change`.
+- Notices come in rebuild order: the order of the table reads under the notice lock.
+- The core can merge two concurrent route updates into one rebuild.
+- That rebuild then gives one notice. The table never holds a state between the two updates.
+- The patch makes no stronger ordering claim. It does not serialize the route updates of the core.
 
 The observer rule:
 
@@ -61,6 +69,11 @@ The observer rule:
 - The core sends under the lock of the observer list, so every observer sees one order.
 - The last list of each running route service stays kept, and a new observer gets it first.
 - A host therefore needs no read of its own.
+
+Each notice names its instance with the identifier of the node config (`instance_id`).
+The host must set `instance_id` in the node config before the start.
+Without it, the config makes a random identifier that the host never sees.
+The host then cannot keep the notices of its own instance apart from the others.
 
 A host that cannot install the instance event sink uses these notices.
 The instance event sink, the peer event channel, and the route table remain unchanged.
