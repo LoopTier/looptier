@@ -988,6 +988,7 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
 pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "error-service-older",
     "header-change",
     "kind-change-added",
     "kind-change-updated",

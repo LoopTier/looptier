@@ -432,8 +432,9 @@ pub async fn run_result(
 /// Run one streamed command of the exec family and return its exit code.
 ///
 /// A result read has no deadline for its first message: the end of the
-/// child can come after any time. A failure names the source of the
-/// Point when the Service does not know the Point.
+/// child can come after any time. The deadline list of the client gives
+/// it none. A failure names the source of the Point when the Service
+/// does not know the Point.
 async fn run_stream(
     cat: &Catalog,
     data_dir: &Path,
@@ -453,11 +454,7 @@ async fn run_stream(
     });
     let mut queued: Option<String> = None;
     let on_update = |body: &[u8]| print_update(body, json, &mut queued);
-    let end = if cmd == CMD_TERMINAL_RESULT {
-        client::call_stream_unbounded(data_dir, cmd, params, on_update, Some(stop_rx)).await
-    } else {
-        client::call_stream(data_dir, cmd, params, on_update, Some(stop_rx)).await
-    };
+    let end = client::call_stream(data_dir, cmd, params, on_update, Some(stop_rx)).await;
     // The command ended on its own. The signal task needs no further
     // turn.
     interrupt.abort();

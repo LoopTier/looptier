@@ -15,7 +15,7 @@ use lptr::output::{eprint_line, print_line};
 use lptr::text::visible_one_line;
 use lptr_identity::DeviceId;
 use lptr_identity::device_id::PrefixError;
-use lptr_ipc::{CMD_CONTROL_LIST, ControlListResult, EXIT_CODE_ERROR};
+use lptr_ipc::{CMD_CONTROL_LIST, ControlListResult, ControlledPointInfo, EXIT_CODE_ERROR};
 
 /// Run `point use` and return the exit code of the command.
 ///
@@ -161,13 +161,14 @@ fn set_default(
             };
         }
     };
-    // A row of an earlier Service has no full ID. It cannot be stored,
-    // so it takes no part in the match.
-    let rows: Vec<(DeviceId, String)> = list
-        .points
-        .into_iter()
-        .filter_map(|row| DeviceId::parse(&row.id).ok().map(|id| (id, row.name)))
-        .collect();
+    let Some(rows) = rows_with_ids(&list.points) else {
+        eprint_line(format_args!(
+            "{}: {}",
+            cat.error_prefix(),
+            cat.get("error-service-older")
+        ));
+        return EXIT_CODE_ERROR;
+    };
     let ids: Vec<DeviceId> = rows.iter().map(|(id, _)| id.clone()).collect();
     let index = match DeviceId::resolve_prefix(prefix, &ids) {
         Ok(index) => index,
@@ -195,6 +196,28 @@ fn set_default(
         ));
     }
     0
+}
+
+/// The rows of a control list that carry a full Device ID, with their
+/// names.
+///
+/// A row of an earlier Service has no full ID. It cannot be stored, so
+/// it takes no part in the match. The answer is nothing when the list
+/// has rows and none carries an ID. The Service is then older than
+/// this command line, and the person restarts it.
+fn rows_with_ids(points: &[ControlledPointInfo]) -> Option<Vec<(DeviceId, String)>> {
+    let rows: Vec<(DeviceId, String)> = points
+        .iter()
+        .filter_map(|row| {
+            DeviceId::parse(&row.id)
+                .ok()
+                .map(|id| (id, row.name.clone()))
+        })
+        .collect();
+    if rows.is_empty() && !points.is_empty() {
+        return None;
+    }
+    Some(rows)
 }
 
 /// Print the error of a prefix that matched no Point or more than one.
@@ -269,4 +292,39 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One row of a control list of a test.
+    fn row(id: &str, name: &str) -> ControlledPointInfo {
+        ControlledPointInfo {
+            id: id.to_string(),
+            short_id: id.chars().take(12).collect(),
+            name: name.to_string(),
+            since: 0,
+            online: false,
+        }
+    }
+
+    /// Rows with an ID enter the match. A list whose rows all lack an
+    /// ID comes from an older Service and gives no rows. An empty list
+    /// gives an empty match.
+    ///
+    /// Falsification: let `rows_with_ids` answer the filtered rows for
+    /// every list. The older-Service assertion then goes RED.
+    #[test]
+    fn rows_without_ids_name_an_older_service() {
+        let full = DeviceId::from_spki(&[7u8; 91]);
+        let rows = rows_with_ids(&[row(&full.full(), "desk"), row("", "old")]);
+        assert_eq!(rows, Some(vec![(full, "desk".to_string())]));
+        assert_eq!(
+            rows_with_ids(&[row("", "old"), row("", "older")]),
+            None,
+            "a list with no ID at all comes from an older Service"
+        );
+        assert_eq!(rows_with_ids(&[]), Some(Vec::new()));
+    }
 }

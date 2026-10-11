@@ -25,6 +25,12 @@
 //! events of a watcher thus keep the order of the changes, and a new
 //! watcher gets the list and then every later change.
 //!
+//! A start reserves its IDs and its name before it starts its child. The
+//! child starts with no lock of the table, so a slow fork or exec holds
+//! no other request. The reservation keeps the IDs and the name from
+//! every other start until the entry registers, or until the start gives
+//! the place back.
+//!
 //! Each exec child that ends leaves an end record: its summary with its
 //! end. The record stays until the Service confirms the end line of the
 //! child. The list of a new watcher holds every running child and every
@@ -33,7 +39,7 @@
 //! list in that time. At [`END_RECORD_LIMIT`] records the holder refuses a
 //! new exec child. It never drops a record.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -41,8 +47,9 @@ use tokio::sync::mpsc;
 use crate::holder::job::{EndCell, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
 use crate::session_msg::{
-    self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, ID_SELECTOR_PREFIX, SessionMsg,
-    SessionMsgError, SessionSummary, split_handle, split_watch_list,
+    self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, ERR_RESOURCE_EXHAUSTED,
+    ID_SELECTOR_PREFIX, SessionMsg, SessionMsgError, SessionSummary, split_handle,
+    split_watch_list,
 };
 
 /// The number of events that may wait for one watcher.
@@ -163,12 +170,25 @@ pub(crate) struct SessionTable {
     /// after its session ended, so no number comes twice for a name. It
     /// holds at most [`HANDLE_NAME_LIMIT`] names.
     handles: HashMap<String, u64>,
+    /// The new names whose handle-counter place a start holds. Each
+    /// name carries the number of such starts.
+    reserved_handles: HashMap<String, usize>,
+    /// The IDs that a start holds while its child starts. A child start
+    /// also holds the ID of its session. Two child starts can hold the
+    /// ID of one session. Each ID thus carries the number of starts that
+    /// hold it.
+    reserved_ids: BTreeMap<String, usize>,
+    /// The names that a start holds while its shell starts.
+    reserved_names: BTreeSet<String>,
     /// The last pane ID that the table gave.
     last_pane: u32,
     /// The watchers of the registry mirror.
     watchers: Vec<Watcher>,
     /// The last watcher ID that the table gave.
     last_watcher: u64,
+    /// The ID that the next draw tries first, for a test.
+    #[cfg(test)]
+    id_hint: Option<String>,
 }
 
 impl SessionTable {
@@ -198,49 +218,165 @@ impl SessionTable {
         }
     }
 
-    /// Report whether a session holds a name.
+    /// Report whether a session, or a start, holds a name.
     fn name_in_use(&self, name: &str) -> bool {
-        self.sessions
-            .values()
-            .any(|entry| entry.summary.name == name)
+        self.reserved_names.contains(name)
+            || self
+                .sessions
+                .values()
+                .any(|entry| entry.summary.name == name)
+    }
+
+    /// Reserve the name of a new session.
+    ///
+    /// The name comes from [`SessionTable::pick_name`]. No other start
+    /// gets it until the session registers, or until the start gives it
+    /// back with [`SessionTable::release`].
+    pub fn reserve_name(&mut self, requested: Option<&str>) -> Result<String, &'static str> {
+        let name = self.pick_name(requested)?;
+        self.reserved_names.insert(name.clone());
+        Ok(name)
+    }
+
+    /// Reserve `count` free IDs for a start.
+    ///
+    /// Each ID comes from [`SessionTable::free_id`]. No other start gets
+    /// one of them until the entry registers, or until the start gives
+    /// them back with [`SessionTable::release`]. When one draw gives no
+    /// ID, the call gives every drawn ID back and answers
+    /// `resource_exhausted`.
+    pub fn reserve_ids(&mut self, count: usize) -> Result<Vec<String>, &'static str> {
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(id) = self.free_id() else {
+                self.release(&ids, None);
+                return Err(ERR_RESOURCE_EXHAUSTED);
+            };
+            self.hold_id(&id);
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Hold the ID of a live session for a start.
+    ///
+    /// The session can end while the child starts with no lock. Its ID
+    /// then stays out of the draws of [`SessionTable::free_id`] until
+    /// the start gives it back with [`SessionTable::release`]. No new
+    /// session thus takes the ID of the session that the start selected.
+    /// Each hold counts. Two starts on one session hold its ID twice, and
+    /// the ID stays held until both gave it back.
+    pub fn hold_id(&mut self, id: &str) {
+        let count = self.reserved_ids.entry(id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Give reserved IDs and a reserved name back.
+    ///
+    /// The registration of the entry calls this under the same lock. No
+    /// gap thus stands between the reservation and the entry. A start
+    /// that failed calls it too. Each ID gives back one hold. The ID
+    /// stays held while another start still holds it.
+    pub fn release(&mut self, ids: &[String], name: Option<&str>) {
+        for id in ids {
+            if let Some(count) = self.reserved_ids.get_mut(id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.reserved_ids.remove(id);
+                }
+            }
+        }
+        if let Some(name) = name {
+            self.reserved_names.remove(name);
+        }
+    }
+
+    /// Reserve the place of a session name in the table of the handle
+    /// counters.
+    ///
+    /// A name with a counter needs no place. A new name takes one of the
+    /// free places. Starts of one new name share its place. The answer
+    /// is false at the bound of the table, and nothing changes. The
+    /// registration of the child gives the place back with
+    /// [`SessionTable::release_handle_room`], after it took the handle
+    /// number. A start that failed gives it back too.
+    pub fn reserve_handle_room(&mut self, name: &str) -> bool {
+        if self.handles.contains_key(name) {
+            return true;
+        }
+        if let Some(count) = self.reserved_handles.get_mut(name) {
+            *count = count.saturating_add(1);
+            return true;
+        }
+        if self.handles.len() + self.reserved_handles.len() >= HANDLE_NAME_LIMIT {
+            return false;
+        }
+        self.reserved_handles.insert(name.to_string(), 1);
+        true
+    }
+
+    /// Give the place of a session name back (see
+    /// [`SessionTable::reserve_handle_room`]).
+    pub fn release_handle_room(&mut self, name: &str) {
+        if let Some(count) = self.reserved_handles.get_mut(name) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.reserved_handles.remove(name);
+            }
+        }
     }
 
     /// Pick a free ID for a session or an exec child.
     ///
     /// The ID holds four random bytes as lowercase hex. No session, no
-    /// child, and no end record of the table holds it, ephemeral ones
-    /// included. It thus names one registry entry. A confirmation thus
+    /// child, no start, and no end record of the table holds it, ephemeral
+    /// ones included. It thus names one registry entry. A confirmation thus
     /// never reaches a later child. The answer is nothing when no free ID
     /// came from the random source.
     pub fn free_id(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(hint) = self.id_hint.as_deref()
+            && !self.id_taken(hint)
+        {
+            return Some(hint.to_string());
+        }
         for _ in 0..ID_ATTEMPTS {
             let mut bytes = [0u8; SESSION_ID_LEN / 2];
             getrandom::fill(&mut bytes).ok()?;
             let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            let taken = self.sessions.contains_key(&id)
-                || self
-                    .sessions
-                    .values()
-                    .any(|entry| entry.children.contains_key(&id))
-                || self.ephemeral.contains_key(&id)
-                || self.ephemeral.values().any(|child| child.summary.id == id)
-                || self.orphans.contains_key(&id)
-                || self.ended.iter().any(|record| record.id == id);
-            if !taken {
+            if !self.id_taken(&id) {
                 return Some(id);
             }
         }
         None
     }
 
+    /// Report whether an ID names an entry, a start, or an end record.
+    fn id_taken(&self, id: &str) -> bool {
+        self.sessions.contains_key(id)
+            || self.reserved_ids.contains_key(id)
+            || self
+                .sessions
+                .values()
+                .any(|entry| entry.children.contains_key(id))
+            || self.ephemeral.contains_key(id)
+            || self.ephemeral.values().any(|child| child.summary.id == id)
+            || self.orphans.contains_key(id)
+            || self.ended.iter().any(|record| record.id == id)
+    }
+
     /// Report whether a session name can take a handle number.
     ///
-    /// A name with a counter always can. A new name can while the table
-    /// holds fewer than [`HANDLE_NAME_LIMIT`] names. The caller checks
-    /// this before the start of an asynchronous child, so a refusal
-    /// starts no process.
+    /// A name with a counter always can, and so can a name with a
+    /// reserved place. Another new name can while the counters and the
+    /// reserved places together stay under [`HANDLE_NAME_LIMIT`]. A
+    /// start reserves the place of its name before it starts a process
+    /// (see [`SessionTable::reserve_handle_room`]), so a refusal starts
+    /// none.
     pub fn handle_room(&self, name: &str) -> bool {
-        self.handles.contains_key(name) || self.handles.len() < HANDLE_NAME_LIMIT
+        self.handles.contains_key(name)
+            || self.reserved_handles.contains_key(name)
+            || self.handles.len() + self.reserved_handles.len() < HANDLE_NAME_LIMIT
     }
 
     /// Give the next handle number of a session name.
@@ -262,6 +398,13 @@ impl SessionTable {
     #[cfg(test)]
     pub fn handle_name_count(&self) -> usize {
         self.handles.len()
+    }
+
+    /// Let the next draw of [`SessionTable::free_id`] try this ID first,
+    /// for a test.
+    #[cfg(test)]
+    pub fn set_id_hint(&mut self, id: &str) {
+        self.id_hint = Some(id.to_string());
     }
 
     /// Give the next pane ID. No ID comes twice while the holder runs.

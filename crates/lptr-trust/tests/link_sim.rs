@@ -4218,7 +4218,7 @@ async fn a_control_flow_records_its_route_on_the_marker_of_the_peer() {
             &mgr_b,
             async { ResponderDecision::Allow },
             |_id, _cards, true_index| async move { Some(true_index) },
-            |_| {},
+            |_| Ok(()),
             |_id, _triple| {},
             || async {},
             || async move {
@@ -4306,7 +4306,7 @@ async fn a_lost_success_of_a_control_flow_records_no_route() {
             &mgr_b,
             async { ResponderDecision::Allow },
             |_id, _cards, true_index| async move { Some(true_index) },
-            |_| {},
+            |_| Ok(()),
             |_id, _triple| {},
             || async {},
             || async move {
@@ -4392,7 +4392,7 @@ async fn a_failed_record_of_a_control_flow_leaves_no_grant() {
             &mgr_b2,
             async { ResponderDecision::Allow },
             |_id, _cards, true_index| async move { Some(true_index) },
-            |_| {},
+            |_| Ok(()),
             |_id, _triple| {},
             || async {},
             || async {

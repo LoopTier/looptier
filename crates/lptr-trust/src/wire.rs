@@ -987,7 +987,10 @@ impl ResponderResult {
 /// 3. Sends its own link_info.
 /// 4. Creates the inbound pending request in the LinkManager.
 /// 5. Calls `on_request_created` with the request ID so the caller can
-///    register the rendezvous channels in the decision registry.
+///    register the rendezvous channels in the decision registry. The
+///    call runs under the lock of the link manager that created the
+///    request. A failed registration cancels the request under that
+///    lock, and the flow ends with the error.
 /// 6. Awaits the `decision` future for the allow/deny signal, bounded by
 ///    the remaining pending window. No decision within the window sends
 ///    `LinkDeny` and cleans the slot.
@@ -1002,10 +1005,16 @@ impl ResponderResult {
 /// The callback is async so the daemon can wait for a human pick over a
 /// cross-process channel without blocking a tokio worker.
 ///
-/// The `on_request_created` callback fires once, right after
-/// `create_inbound`, with the request ID as the argument. The daemon uses
-/// it to register the decision and card/pick channels in the per-request
-/// rendezvous registry.
+/// The `on_request_created` callback fires once, with the request ID as
+/// the argument. It runs inside the lock of the link manager that ran
+/// `create_inbound`. The daemon uses it to register the decision and card/pick
+/// channels in the per-request rendezvous registry. A list of the
+/// requests of the manager therefore never shows a request before its
+/// entry exists. The callback must not lock the link manager. A panic
+/// of the callback cancels the request under the lock. The flow then
+/// gives the lock back unpoisoned and goes on with the panic. This form
+/// takes a callback that cannot fail. A caller whose registration can
+/// fail uses [`run_responder_with_verify_hook`].
 ///
 /// This form runs no action at the verified pick, and it shows no
 /// symbols. A flow of the grant kind shows the three symbols at this
@@ -1032,7 +1041,10 @@ where
         manager,
         decision,
         decide,
-        on_request_created,
+        |request_id: &str| {
+            on_request_created(request_id);
+            Ok(())
+        },
         |_id, _triple| {},
         || async {},
         || async { Ok(()) },
@@ -1069,6 +1081,15 @@ where
 /// Both hooks are async. The caller can therefore write a file or take
 /// a lock with no block of a tokio worker.
 ///
+/// `on_request_created` answers whether the caller registered the
+/// decision entry of the request. It runs under the lock of the link
+/// manager. A failed registration leaves a request that no
+/// `grant allow` can reach. The flow then cancels the request under the
+/// same lock of the link manager. No list shows it, and the flow ends
+/// with the error of the callback. A panic of the callback cancels the
+/// request in the same way. The flow then gives the lock back
+/// unpoisoned and goes on with the panic.
+///
 /// Every end of the flow writes one log line that names the end. A
 /// caller that drops the flow before its end gets the line with the
 /// failed end. Every early return ends the request at once and frees
@@ -1081,7 +1102,7 @@ pub async fn run_responder_with_verify_hook<S, Dec, Fut, Hook, HookFut, Answer, 
     manager: &Arc<Mutex<LinkManager>>,
     decision: Dec,
     decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
-    on_request_created: impl FnOnce(&str),
+    on_request_created: impl FnOnce(&str) -> Result<(), TrustError>,
     on_symbols: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
     on_verified: Hook,
     on_answer: Answer,
@@ -1106,7 +1127,7 @@ where
         decide,
         |request_id: &str| {
             log.request_id = Some(request_id.to_string());
-            on_request_created(request_id);
+            on_request_created(request_id)
         },
         on_symbols,
         on_verified,
@@ -1125,10 +1146,36 @@ where
     }
 }
 
+/// Take the lock of the link manager, also after a panic under it.
+///
+/// A panic under the lock poisons it. The state of the manager stays
+/// readable: every transition writes whole values. The responder flow
+/// therefore takes the state as it is. One panic thus never stops every
+/// later ceremony of the Service.
+///
+/// The recovery is one-sided. The steps of [`respond`] and the request
+/// guard recover. Every other holder of the lock refuses a poisoned
+/// lock. The gate of the Service refuses it, and so do the initiator
+/// flows. The grant steps of the responder and the list and cancel
+/// commands of the Service refuse it too. After a poison the gate thus
+/// admits no new link. A grant flow that passed the gate ends with an
+/// error at its first lock. A control flow goes on, but
+/// `grant requests` cannot list its request, so it usually expires. No
+/// code checks every rule of the manager after an unknown panic, so
+/// these holders stay closed. A panic of the decision callback does
+/// not poison the lock (see [`respond`]).
+fn lock_manager(manager: &Mutex<LinkManager>) -> std::sync::MutexGuard<'_, LinkManager> {
+    manager
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Run the responder flow and name its end.
 ///
 /// The flow is the one of [`run_responder_with_verify_hook`]. An error
-/// carries the end of the flow for the log line.
+/// carries the end of the flow for the log line. Every lock of the
+/// link manager in the flow recovers from a poison (see
+/// [`lock_manager`]).
 #[allow(clippy::too_many_arguments)]
 async fn respond<S, Dec, Fut, Hook, HookFut, Answer, AnswerFut>(
     stream: &mut S,
@@ -1137,7 +1184,7 @@ async fn respond<S, Dec, Fut, Hook, HookFut, Answer, AnswerFut>(
     manager: &Arc<Mutex<LinkManager>>,
     decision: Dec,
     decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
-    on_request_created: impl FnOnce(&str),
+    on_request_created: impl FnOnce(&str) -> Result<(), TrustError>,
     on_symbols: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
     on_verified: Hook,
     on_answer: Answer,
@@ -1196,12 +1243,43 @@ where
     // Create the inbound pending request. A record that already holds
     // the marker of this flow denies the request with that reason. The
     // deny writes nothing and creates no request.
+    //
+    // The caller registers its decision entry under the same lock. A
+    // list of the requests of the manager therefore never shows a
+    // request before its entry exists. An allow that follows the list
+    // at once finds the entry. A request whose entry failed leaves the
+    // manager under the same lock, so no list shows it.
+    //
+    // A panic of the callback also cancels the request under the lock.
+    // The flow then gives the lock back unpoisoned and goes on with the
+    // panic. No request thus stays listed, and the gate stays open.
     let created = {
-        let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-            context: "lock link manager".to_string(),
-            source: std::io::Error::other("poisoned"),
-        })?;
-        mgr.create_inbound(&peer_id, outcome.clone(), &peer_name, kind)
+        let mut mgr = lock_manager(manager);
+        match mgr.create_inbound(&peer_id, outcome.clone(), &peer_name, kind) {
+            Ok(request_id) => {
+                let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    on_request_created(request_id.as_str())
+                }));
+                match registered {
+                    Ok(Ok(())) => Ok(request_id),
+                    Ok(Err(error)) => {
+                        // The request stands in the manager alone. The
+                        // cancel archives it; its failure means that the
+                        // request left already.
+                        let _ = mgr.cancel(&request_id);
+                        Err(error)
+                    }
+                    Err(panic) => {
+                        // No panic runs at the drop of the guard, so the
+                        // lock is not poisoned.
+                        let _ = mgr.cancel(&request_id);
+                        drop(mgr);
+                        std::panic::resume_unwind(panic);
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        }
     };
     let request_id = match created {
         Ok(id) => id,
@@ -1224,16 +1302,10 @@ where
     // The guard ends the request on every early return below.
     let mut guard = RequestGuard::arm(manager, &request_id);
 
-    // Notify the caller so it can register the rendezvous channels.
-    on_request_created(&request_id);
-
     // Compute the remaining pending window. The request deadline was set
     // by create_inbound; use whatever time is left.
     let remaining = {
-        let mgr = manager.lock().map_err(|_| TrustError::Io {
-            context: "lock link manager".to_string(),
-            source: std::io::Error::other("poisoned"),
-        })?;
+        let mgr = lock_manager(manager);
         match mgr.find(&request_id) {
             Some(req) => req.remaining(),
             None => std::time::Duration::from_secs(0),
@@ -1365,10 +1437,7 @@ where
 
     // Allow: start verification.
     let (_triple, cards, true_index) = {
-        let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-            context: "lock link manager".to_string(),
-            source: std::io::Error::other("poisoned"),
-        })?;
+        let mut mgr = lock_manager(manager);
         mgr.allow(&request_id)?
     };
 
@@ -1445,10 +1514,7 @@ where
         Some(pick) => {
             // Validate the pick.
             let correct = {
-                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock link manager".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                })?;
+                let mut mgr = lock_manager(manager);
                 mgr.validate_pick(&request_id, pick, Direction::Inbound)?
             };
 
@@ -1457,10 +1523,7 @@ where
                 // before sending the result. A concurrent cancel could
                 // have moved it to Cancelled.
                 {
-                    let mgr = manager.lock().map_err(|_| TrustError::Io {
-                        context: "lock link manager".to_string(),
-                        source: std::io::Error::other("poisoned"),
-                    })?;
+                    let mgr = lock_manager(manager);
                     match mgr.find(&request_id) {
                         Some(req) if req.state.to_string() == "verifying" => {}
                         _ => {
@@ -1558,10 +1621,7 @@ where
 
                 // Wait for LinkAck, LinkCancel, or EOF/timeout.
                 let remaining = {
-                    let mgr = manager.lock().map_err(|_| TrustError::Io {
-                        context: "lock link manager".to_string(),
-                        source: std::io::Error::other("poisoned"),
-                    })?;
+                    let mgr = lock_manager(manager);
                     match mgr.find(&request_id) {
                         Some(req) => req.remaining(),
                         None => std::time::Duration::from_secs(0),
@@ -1598,10 +1658,7 @@ where
                                     guard.cancel();
                                     return Err(failure.into());
                                 }
-                                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                                    context: "lock link manager".to_string(),
-                                    source: std::io::Error::other("poisoned"),
-                                })?;
+                                let mut mgr = lock_manager(manager);
                                 mgr.complete_link(&request_id, Direction::Inbound)?;
                                 guard.disarm();
                                 Ok(ResponderResult::ended(request_id, FlowEnd::Linked))
@@ -1671,10 +1728,7 @@ where
             // dialer reports an expiry. A pick that the client gave up
             // is a failure, so the message carries no reason.
             let window_over = {
-                let mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock link manager".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                })?;
+                let mgr = lock_manager(manager);
                 match mgr.find(&request_id) {
                     Some(req) if req.state.is_open() => req.is_expired(),
                     Some(req) => req.state == RequestState::Expired,
