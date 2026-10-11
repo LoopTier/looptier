@@ -23,18 +23,21 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::broadcast;
+use tokio::sync::Notify;
 
 // ---------------------------------------------------------------------------
 // Sources and events
 // ---------------------------------------------------------------------------
 
+/// The number of state sources.
+const SOURCE_COUNT: usize = 7;
+
 /// One state source of the Service.
 ///
-/// A watch subscribes to the sources of its command. Each source holds
-/// one channel of the hub.
+/// A watch subscribes to the sources of its command. The queue of the
+/// watch then takes the events of those sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// The Session table: the open Sessions and the draining ones.
@@ -54,8 +57,8 @@ pub enum Source {
 }
 
 impl Source {
-    /// Every source, in the order of the hub channels.
-    pub const ALL: [Source; 7] = [
+    /// Every source, in the order of [`Source::index`].
+    pub const ALL: [Source; SOURCE_COUNT] = [
         Source::Sessions,
         Source::Links,
         Source::Trust,
@@ -65,7 +68,7 @@ impl Source {
         Source::Hints,
     ];
 
-    /// The channel index of this source.
+    /// The index of this source in the per-source arrays.
     fn index(self) -> usize {
         match self {
             Source::Sessions => 0,
@@ -154,27 +157,37 @@ pub struct ChangeEvent {
 // The hub
 // ---------------------------------------------------------------------------
 
-/// The change hub: one broadcast channel per source and one sequence.
+/// The change hub: one bounded queue per watch and one sequence.
 ///
-/// A publish takes the next sequence number under one short lock. Under
-/// the same lock it sends the event into the channel of its source. The
-/// send order of the channels therefore equals the sequence order. A
-/// subscription merges its channels by that number.
+/// A publish takes the next sequence number under the hub lock. Under
+/// the same lock it puts the event into the queue of each watch that
+/// follows its source. Every queue thus holds its events in sequence
+/// order. One queue serves all the sources of its watch, so the bound
+/// counts the events of the whole watch.
 pub struct ChangeHub {
     /// The last sequence number given.
     seq: AtomicU64,
-    /// The lock that keeps the number order and the send order equal.
-    order: Mutex<()>,
-    /// The channel of each source, indexed by [`Source::index`].
-    senders: Vec<broadcast::Sender<ChangeEvent>>,
+    /// The queues of the watches. The lock also keeps the number order
+    /// and the queue order equal.
+    state: Mutex<HubState>,
+    /// The number of events that the queue of one watch holds.
+    capacity: usize,
     /// The number of watches that run now.
     open_watches: AtomicUsize,
+}
+
+/// The state behind the hub lock.
+#[derive(Default)]
+struct HubState {
+    /// The queue of each subscription that lives.
+    queues: Vec<Weak<WatchQueue>>,
 }
 
 impl std::fmt::Debug for ChangeHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChangeHub")
             .field("seq", &self.sequence())
+            .field("capacity", &self.capacity)
             .field("open_watches", &self.open_watches())
             .finish_non_exhaustive()
     }
@@ -186,23 +199,30 @@ impl Default for ChangeHub {
     }
 }
 
+impl Drop for ChangeHub {
+    /// Close every queue: the Service stops.
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for queue in state.queues.drain(..).filter_map(|weak| weak.upgrade()) {
+            queue.close();
+        }
+    }
+}
+
 impl ChangeHub {
-    /// Create a hub whose channels hold [`WATCH_QUEUE_EVENTS`] events.
+    /// Create a hub whose watch queues hold [`WATCH_QUEUE_EVENTS`] events.
     pub fn new() -> Self {
         Self::with_queue(WATCH_QUEUE_EVENTS)
     }
 
-    /// Create a hub whose channels hold `capacity` events each.
+    /// Create a hub whose watch queues hold `capacity` events each.
     ///
     /// A test lowers the bound with this constructor.
     pub fn with_queue(capacity: usize) -> Self {
         Self {
             seq: AtomicU64::new(0),
-            order: Mutex::new(()),
-            senders: Source::ALL
-                .iter()
-                .map(|_| broadcast::channel(capacity.max(1)).0)
-                .collect(),
+            state: Mutex::new(HubState::default()),
+            capacity: capacity.max(1),
             open_watches: AtomicUsize::new(0),
         }
     }
@@ -212,12 +232,23 @@ impl ChangeHub {
     /// The caller holds the lock of the source. The call never waits
     /// for a watch: a full queue marks that watch as lagged.
     pub fn publish(&self, change: Change) -> u64 {
-        let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let index = change.source().index();
-        // No receiver means no watch of this source. The event then
-        // goes nowhere, which is right.
-        let _ = self.senders[index].send(ChangeEvent { seq, change });
+        // A queue whose subscription ended goes away here. No queue
+        // means no watch of this source, so the event goes nowhere.
+        state.queues.retain(|weak| match weak.upgrade() {
+            Some(queue) => {
+                if queue.sources[index] {
+                    queue.push(ChangeEvent {
+                        seq,
+                        change: change.clone(),
+                    });
+                }
+                true
+            }
+            None => false,
+        });
         seq
     }
 
@@ -241,17 +272,24 @@ impl ChangeHub {
         self.seq.load(Ordering::SeqCst)
     }
 
-    /// Subscribe to the channels of `sources`.
+    /// Subscribe to the events of `sources`, in one bounded queue.
     pub fn subscribe(&self, sources: &[Source]) -> Subscription {
-        let mut slots: [Option<broadcast::Receiver<ChangeEvent>>; 7] = Default::default();
+        let mut follows = [false; SOURCE_COUNT];
         for source in sources {
-            let index = source.index();
-            slots[index] = Some(self.senders[index].subscribe());
+            follows[source.index()] = true;
         }
-        Subscription {
-            slots,
-            ready: VecDeque::new(),
-        }
+        let queue = Arc::new(WatchQueue {
+            sources: follows,
+            capacity: self.capacity,
+            state: Mutex::new(QueueState::default()),
+            wake: Notify::new(),
+        });
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .queues
+            .push(Arc::downgrade(&queue));
+        Subscription { queue }
     }
 
     /// The number of watches that run now.
@@ -288,94 +326,110 @@ impl Drop for OpenWatch {
 /// Why a subscription ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubscriptionEnd {
-    /// The queue of one source was full. Events were lost.
+    /// The queue of the watch was full. Events were lost.
     Lagged,
     /// The hub is gone: the Service stops.
     Closed,
 }
 
-/// The receivers of one watch, merged in sequence order.
+/// The bounded queue of one watch.
+///
+/// The hub fills it under the hub lock. The watch task empties it. The
+/// lock of the queue is a leaf lock: no call takes another lock under
+/// it.
+struct WatchQueue {
+    /// Whether the watch follows each source, indexed by [`Source::index`].
+    sources: [bool; SOURCE_COUNT],
+    /// The number of events that the queue holds at most.
+    capacity: usize,
+    /// The events and the end marks.
+    state: Mutex<QueueState>,
+    /// The wake-up of the watch task after a push or a close.
+    wake: Notify,
+}
+
+/// The events of one queue and its end marks.
+#[derive(Default)]
+struct QueueState {
+    /// The events not yet read, in sequence order.
+    events: VecDeque<ChangeEvent>,
+    /// The queue was full at a push. The watch ends with the lag end.
+    lagged: bool,
+    /// The hub is gone.
+    closed: bool,
+}
+
+impl WatchQueue {
+    /// Lock the state of the queue.
+    ///
+    /// A poisoned lock means a panic while a call held it. The state
+    /// holds plain data, so the queue stays usable.
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Put one event at the end of the queue, or mark the lag.
+    ///
+    /// A full queue drops its events and marks the lag. The watch then
+    /// ends at its next read. No later event enters a lagged queue.
+    fn push(&self, event: ChangeEvent) {
+        {
+            let mut state = self.lock();
+            if state.lagged || state.closed {
+                return;
+            }
+            if state.events.len() >= self.capacity {
+                state.lagged = true;
+                state.events.clear();
+            } else {
+                state.events.push_back(event);
+            }
+        }
+        self.wake.notify_one();
+    }
+
+    /// Mark the end of the hub.
+    fn close(&self) {
+        self.lock().closed = true;
+        self.wake.notify_one();
+    }
+}
+
+/// The bounded queue of one watch, merged over its sources.
 pub struct Subscription {
-    /// One receiver per subscribed source, indexed by [`Source::index`].
-    slots: [Option<broadcast::Receiver<ChangeEvent>>; 7],
-    /// The events read from the channels and not yet given, in order.
-    ready: VecDeque<ChangeEvent>,
+    /// The queue that the hub fills.
+    queue: Arc<WatchQueue>,
 }
 
 impl Subscription {
     /// Read the next event in sequence order.
     ///
-    /// The call waits for one event. Then it takes every event that
-    /// already waits in a channel. It sorts the batch by sequence number.
-    /// The hub sends in number order. An event that arrives later thus
-    /// carries a higher number than every event of the batch.
-    ///
-    /// The hub drops every channel at once. A closed channel thus means
-    /// that the Service stops. The call then still gives every event that
-    /// waits in another channel, in order, and ends after the last one.
+    /// The call waits for one event. A lagged queue ends the watch at
+    /// once. A closed hub still gives every event of the queue, in
+    /// order, and ends after the last one.
     pub async fn next(&mut self) -> Result<ChangeEvent, SubscriptionEnd> {
         loop {
-            if let Some(event) = self.ready.pop_front() {
-                return Ok(event);
-            }
-            let mut batch = match self.wait_any().await {
-                Ok(first) => vec![first],
-                Err(SubscriptionEnd::Closed) => Vec::new(),
-                Err(SubscriptionEnd::Lagged) => return Err(SubscriptionEnd::Lagged),
-            };
-            let closed = batch.is_empty();
-            self.drain_into(&mut batch)?;
-            if closed && batch.is_empty() {
-                return Err(SubscriptionEnd::Closed);
-            }
-            batch.sort_by_key(|event| event.seq);
-            self.ready.extend(batch);
-        }
-    }
-
-    /// Wait for one event of any subscribed source.
-    async fn wait_any(&mut self) -> Result<ChangeEvent, SubscriptionEnd> {
-        let [a, b, c, d, e, f, g] = &mut self.slots;
-        let received = tokio::select! {
-            received = recv_slot(a) => received,
-            received = recv_slot(b) => received,
-            received = recv_slot(c) => received,
-            received = recv_slot(d) => received,
-            received = recv_slot(e) => received,
-            received = recv_slot(f) => received,
-            received = recv_slot(g) => received,
-        };
-        received.map_err(|error| match error {
-            broadcast::error::RecvError::Lagged(_) => SubscriptionEnd::Lagged,
-            broadcast::error::RecvError::Closed => SubscriptionEnd::Closed,
-        })
-    }
-
-    /// Take every event that waits in a channel now.
-    fn drain_into(&mut self, batch: &mut Vec<ChangeEvent>) -> Result<(), SubscriptionEnd> {
-        for slot in self.slots.iter_mut().flatten() {
-            loop {
-                match slot.try_recv() {
-                    Ok(event) => batch.push(event),
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                        return Err(SubscriptionEnd::Lagged);
-                    }
-                    Err(broadcast::error::TryRecvError::Empty)
-                    | Err(broadcast::error::TryRecvError::Closed) => break,
+            {
+                let mut state = self.queue.lock();
+                if state.lagged {
+                    return Err(SubscriptionEnd::Lagged);
+                }
+                if let Some(event) = state.events.pop_front() {
+                    return Ok(event);
+                }
+                if state.closed {
+                    return Err(SubscriptionEnd::Closed);
                 }
             }
+            // A push after the check above stores one wake-up, so this
+            // wait misses no event.
+            self.queue.wake.notified().await;
         }
-        Ok(())
     }
-}
 
-/// Read one event of a slot. An empty slot waits forever.
-async fn recv_slot(
-    slot: &mut Option<broadcast::Receiver<ChangeEvent>>,
-) -> Result<ChangeEvent, broadcast::error::RecvError> {
-    match slot {
-        Some(receiver) => receiver.recv().await,
-        None => std::future::pending().await,
+    /// Whether the subscription follows `source`.
+    pub fn follows(&self, source: Source) -> bool {
+        self.queue.sources[source.index()]
     }
 }
 
@@ -1012,12 +1066,11 @@ mod tests {
             .expect("an event inside the bound")
     }
 
-    /// Events of two sources arrive in the order of the sequence, also
-    /// when the channels are read in another order.
+    /// Events of two sources arrive in the order of the sequence: one
+    /// queue holds the events of both sources.
     ///
-    /// Falsification: drop the sort in `Subscription::next`. The order
-    /// assertion then goes RED on some runs, and the drain assertion
-    /// goes RED at once.
+    /// Falsification: push at the front in `WatchQueue::push`. The order
+    /// assertion goes RED.
     #[tokio::test]
     async fn events_keep_the_sequence_order() {
         let hub = Arc::new(ChangeHub::new());
@@ -1068,8 +1121,10 @@ mod tests {
         );
         let unsubscribed = hub.subscribe(&[]);
         assert!(
-            unsubscribed.slots.iter().all(Option::is_none),
-            "an empty subscription holds no receiver"
+            Source::ALL
+                .iter()
+                .all(|source| !unsubscribed.follows(*source)),
+            "an empty subscription follows no source"
         );
 
         // The flow subscribes before the snapshot read. A change that
@@ -1124,8 +1179,8 @@ mod tests {
     /// A full queue ends the watch with the lag end. No event merges
     /// with another before the bound.
     ///
-    /// Falsification: map `Lagged` to `Closed` in `wait_any`. The
-    /// assertion on the end then goes RED.
+    /// Falsification: return `Closed` for a lagged queue in
+    /// `Subscription::next`. The assertion on the end then goes RED.
     #[tokio::test]
     async fn a_full_queue_ends_the_watch() {
         let hub = Arc::new(ChangeHub::with_queue(8));
@@ -1153,10 +1208,106 @@ mod tests {
         );
     }
 
+    /// One queue bounds the events of all the sources of a watch. Three
+    /// sources with three events each overflow a queue of eight. The
+    /// eight events before the bound never arrive. The lag end comes
+    /// first, so no line reports a state after a lost event.
+    ///
+    /// Falsification: give each source its own bound in `WatchQueue::push`
+    /// (count only the events of the pushed source). The lag assertion
+    /// goes RED.
+    #[tokio::test]
+    async fn one_queue_bounds_many_sources() {
+        let hub = Arc::new(ChangeHub::with_queue(8));
+        let mut subscription =
+            hub.subscribe(&[Source::Sessions, Source::Discovery, Source::Mirror]);
+        let mut unwatched = hub.subscribe(&[Source::Links]);
+        for n in 0..3u8 {
+            hub.publish(session_change(n));
+            hub.publish(Change::PointGone(peer(n)));
+            hub.publish(Change::MirrorRemoved(format!("0000000{n}")));
+        }
+        assert_eq!(
+            next_of(&mut subscription).await.err(),
+            Some(SubscriptionEnd::Lagged),
+            "nine events of three sources overflow one queue of eight"
+        );
+        let mut fresh = hub.subscribe(&[Source::Sessions, Source::Discovery, Source::Mirror]);
+        for n in 0..4u8 {
+            hub.publish(session_change(n));
+            hub.publish(Change::PointGone(peer(n)));
+        }
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(next_of(&mut fresh).await.expect("an event").seq);
+        }
+        let first = seen[0];
+        assert_eq!(
+            seen,
+            (first..first + 8).collect::<Vec<u64>>(),
+            "eight events of two sources fit, in sequence order"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), unwatched.next())
+                .await
+                .is_err(),
+            "a watch of another source holds no event"
+        );
+    }
+
+    /// The bound counts the events that the queue still holds. A watch
+    /// that read one of eight events holds seven. A refill of eight then
+    /// overflows the queue, also though no single burst exceeds the
+    /// bound.
+    ///
+    /// Falsification: move the whole queue into a batch of the
+    /// subscription at each read in `Subscription::next`. The batch holds
+    /// events outside the bound, and the lag assertion goes RED.
+    #[tokio::test]
+    async fn a_refill_counts_the_held_events() {
+        let hub = Arc::new(ChangeHub::with_queue(8));
+        let mut subscription = hub.subscribe(&[Source::Sessions, Source::Mirror]);
+        for n in 0..8u8 {
+            hub.publish(session_change(n));
+        }
+        assert_eq!(next_of(&mut subscription).await.expect("an event").seq, 1);
+        hub.publish(Change::MirrorRemoved("0a0b0c0d".to_string()));
+        for n in 0..7u8 {
+            hub.publish(session_change(n));
+        }
+        assert_eq!(
+            next_of(&mut subscription).await.err(),
+            Some(SubscriptionEnd::Lagged),
+            "seven held events and eight new ones overflow the queue of eight"
+        );
+
+        // A refill that fits keeps every event in order.
+        let mut fits = hub.subscribe(&[Source::Sessions, Source::Mirror]);
+        let first = hub.sequence() + 1;
+        for n in 0..8u8 {
+            hub.publish(session_change(n));
+        }
+        for _ in 0..4 {
+            next_of(&mut fits).await.expect("an event");
+        }
+        for n in 0..4u8 {
+            hub.publish(Change::MirrorRemoved(format!("0000000{n}")));
+        }
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            seen.push(next_of(&mut fits).await.expect("an event").seq);
+        }
+        assert_eq!(
+            seen,
+            (first + 4..first + 12).collect::<Vec<u64>>(),
+            "four held events and four new ones fill the queue exactly"
+        );
+    }
+
     /// The end of the hub ends the watch: the Service stops.
     ///
-    /// Falsification: map `Closed` to `Lagged` in `wait_any`. The
-    /// assertion then goes RED.
+    /// Falsification: return `Lagged` for a closed queue in
+    /// `Subscription::next`. The assertion then goes RED.
     #[tokio::test]
     async fn the_stop_ends_the_watch() {
         let hub = Arc::new(ChangeHub::new());
