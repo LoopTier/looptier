@@ -3127,8 +3127,9 @@ impl NetworkStack for TailscaleNode {
     /// message, in the form of the status JSON. A thread maps each frame
     /// with the functions of the status reading and gives the update to
     /// the sink. It never reads the node, so a later state never stands
-    /// in for an earlier message. The thread ends when the node closes
-    /// its end of the pipe.
+    /// in for an earlier message. The close of the node cancels the bus
+    /// watch first. The node then closes its end of the pipe, and the
+    /// thread ends.
     fn watch_peers(&self, sink: crate::stack::PeerSink) -> bool {
         use std::os::fd::IntoRawFd;
         let Ok((reader, writer)) = std::io::pipe() else {

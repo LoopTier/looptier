@@ -22,7 +22,7 @@
 //! turn such a host into a green run.
 
 use lptr_transport::DEFAULT_PORT;
-use lptr_transport::stack::NetworkStack;
+use lptr_transport::stack::{NetworkStack, PeerSink, PeerUpdate};
 use lptr_transport::tailscale::{
     NodeLog, TailscaleNode, accept_test_conn, arm_deferred_close_hold, arm_deferred_log_close_hold,
     arm_dial_hold, arm_drain_recheck_hold, conn_cleanup_total, conn_copy_exit_total,
@@ -1321,5 +1321,98 @@ fn lan_the_deferred_close_of_a_node_ends_its_log_route_last() {
     assert!(
         readers_ended,
         "the log reader thread of the node must end at the end of file"
+    );
+}
+
+/// The wait for the reader thread of a peer watch to end after the close
+/// of its node.
+const WATCH_END_WAIT: Duration = Duration::from_secs(20);
+
+/// The margin of the close of a watched node over a plain close.
+///
+/// A watch that held the local API server of its node made the close
+/// wait for the shutdown bound of that server: five seconds.
+const WATCHED_CLOSE_MARGIN: Duration = Duration::from_secs(2);
+
+/// Start a peer watch of `node` whose updates arrive on the receiver.
+///
+/// Each update gives the addresses of its peers. The end of the reader
+/// thread drops the sender, so the receiver then reads a disconnect.
+fn watch_addresses(node: &TailscaleNode) -> std::sync::mpsc::Receiver<Vec<String>> {
+    let (sender, updates) = std::sync::mpsc::channel();
+    let sender = std::sync::Mutex::new(sender);
+    assert!(
+        node.watch_peers(PeerSink::new(move |update: PeerUpdate| {
+            let addresses = update.peers.into_iter().map(|peer| peer.address).collect();
+            let _ = sender.lock().expect("the sender").send(addresses);
+        })),
+        "the node offers a peer watch"
+    );
+    updates
+}
+
+/// Read updates until the reader thread ends, inside `bound`.
+///
+/// The answer is whether the thread ended. Updates after the close do
+/// not matter.
+fn watch_ends(updates: &std::sync::mpsc::Receiver<Vec<String>>, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        match updates.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+        }
+    }
+}
+
+/// The peer watch of a node holds no close. A watched node closes as
+/// fast as a plain node, and the reader thread of the watch ends.
+///
+/// Falsification: drop the call of `endPeerWatches` in
+/// `TsnetCloseAlways`. The bus watch then holds the local API server of
+/// the node, the close waits five seconds, and the thread never ends.
+#[test]
+fn lan_a_watched_node_closes_as_fast_as_a_plain_node() {
+    let control = ControlFixture::start();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let watched = TailscaleNode::join(
+        dir.path().join("watched-node"),
+        &control.url,
+        &control.key1,
+        "watched-node",
+    )
+    .expect("the watched node must join the fixture tailnet");
+    let plain = TailscaleNode::join(
+        dir.path().join("plain-node"),
+        &control.url,
+        &control.key2,
+        "plain-node",
+    )
+    .expect("the plain node must join the fixture tailnet");
+    let updates = watch_addresses(&watched);
+    updates
+        .recv_timeout(PEER_WAIT)
+        .expect("the watch gives the first report");
+
+    let runtime = test_runtime();
+    let started = Instant::now();
+    runtime.block_on(plain.close());
+    let plain_close = started.elapsed();
+    let started = Instant::now();
+    runtime.block_on(watched.close());
+    let watched_close = started.elapsed();
+    let ended = watch_ends(&updates, WATCH_END_WAIT);
+    drop(watched);
+    drop(plain);
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+    assert!(
+        ended,
+        "the reader thread of the peer watch ends with its node \
+         (closes: plain {plain_close:?}, watched {watched_close:?})"
+    );
+    assert!(
+        watched_close < plain_close + WATCHED_CLOSE_MARGIN,
+        "the peer watch holds no close: watched {watched_close:?}, plain {plain_close:?}"
     );
 }

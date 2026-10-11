@@ -13,8 +13,11 @@
 // JSON. The host builds its update from the frame alone. It never reads
 // the node after a message.
 //
-// The goroutine owns the write end and closes it at its end. The bus
-// watch ends at the close of the node. A write ends when the host
+// The goroutine owns the write end and closes it at its end. The close
+// path of the node cancels every bus watch of the node before it closes
+// the tsnet server. The bus handler holds the local API server of the
+// node, and the tsnet close waits for that server, so a watch that ran
+// on would hold the close. A write also ends the goroutine when the host
 // closed its read end. The host then reads the end of the pipe.
 package main
 
@@ -27,12 +30,53 @@ import (
 	"encoding/json"
 	"os"
 	"sort"
+	"sync"
 
 	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/types/netmap"
 )
+
+// peerWatches holds the cancel of each bus watch, by node handle.
+var peerWatches struct {
+	mu sync.Mutex
+	m  map[C.int][]context.CancelFunc
+}
+
+// addPeerWatch keeps the cancel of one bus watch of the node of sd.
+//
+// It answers false when the server of sd is gone: the node closed. The
+// caller then ends the watch itself. The lock of the watches stays held
+// through the server lookup, so a close that ends the watches of sd
+// either sees this cancel or runs before the lookup.
+func addPeerWatch(sd C.int, cancel context.CancelFunc) bool {
+	peerWatches.mu.Lock()
+	defer peerWatches.mu.Unlock()
+	if getServer(sd) == nil {
+		return false
+	}
+	if peerWatches.m == nil {
+		peerWatches.m = map[C.int][]context.CancelFunc{}
+	}
+	peerWatches.m[sd] = append(peerWatches.m[sd], cancel)
+	return true
+}
+
+// endPeerWatches cancels every bus watch of the node of sd.
+//
+// The close path calls it after the server left the server table and
+// before the close of the server. Each watch goroutine then ends and
+// closes its pipe.
+func endPeerWatches(sd C.int) {
+	peerWatches.mu.Lock()
+	cancels := peerWatches.m[sd]
+	delete(peerWatches.m, sd)
+	peerWatches.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
 
 // peerFrame is the state of the node after one bus message.
 //
@@ -128,6 +172,12 @@ func TsnetWatchPeers(sd C.int, fd C.int) C.int {
 		cancel()
 		out.Close()
 		return s.recErr(err)
+	}
+	if !addPeerWatch(sd, cancel) {
+		cancel()
+		watcher.Close()
+		out.Close()
+		return C.EBADF
 	}
 	go func() {
 		defer cancel()
