@@ -741,7 +741,7 @@ async fn silent_stays_open() {
 /// full queue gives `watch_lagged` after the lines in order, with no
 /// line dropped and none merged. The other watches go on.
 ///
-/// Falsification: map `Lagged` to `Closed` in `Subscription::wait_any`
+/// Falsification: end the relay with `End::Closed` on a lag
 /// (`crates/lptr-daemon/src/watch.rs`). The lagged watch then ends with
 /// no final, and the lost line assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
