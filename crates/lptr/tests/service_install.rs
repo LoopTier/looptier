@@ -844,10 +844,16 @@ fn status_reads_the_version_from_the_unit_binary() {
 /// A binary that does not answer `--version` does not hold `service
 /// status`. The call ends at its bound. The disk version reads as
 /// unknown in the text and as null in the JSON. A fake executable at the
-/// unit path sleeps for 30 seconds.
+/// unit path writes its pid and then sleeps for 30 seconds. After each
+/// status, that process is gone: killed and reaped. A direct call of
+/// `version_on_disk` from the test process also leaves no zombie child.
 ///
 /// Falsification: run `--version` with no bound in `version_on_disk`.
 /// The status then waits 30 seconds, and the time assertion goes RED.
+/// Remove the kill and the reap at the bound in `run_bounded`. The probe
+/// then stays alive, and the process assertion goes RED. Remove the reap
+/// only. The direct call then leaves a zombie, and the same assertion
+/// goes RED.
 #[test]
 fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
     let case = Case::new();
@@ -856,9 +862,14 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
         .start();
     let bin_dir = TempDir::new().unwrap();
     let fake_bin = bin_dir.path().join("lptr");
-    fs::write(&fake_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    fs::write(
+        &fake_bin,
+        "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 30\n",
+    )
+    .unwrap();
     fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
     case.write_unit(&fake_bin);
+    let pid_file = PathBuf::from(format!("{}.pid", fake_bin.display()));
     let show = format!(
         "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
          MainPID=4242\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\n\
@@ -894,6 +905,7 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
         ),
         "the binary line: {stdout}"
     );
+    assert_probe_gone(&pid_file, "the text status");
 
     let started = Instant::now();
     let output = case
@@ -910,4 +922,54 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["binary"]["version_on_disk"], serde_json::Value::Null);
     assert_eq!(json["service"]["version"], running);
+    assert_probe_gone(&pid_file, "the JSON status");
+
+    // The test process is the parent here, so an unreaped probe stays a
+    // zombie that the assertion sees.
+    let started = Instant::now();
+    let version =
+        lptr::service_manager::version_on_disk(&lptr::service_manager::ToolRunner, &fake_bin);
+    let elapsed = started.elapsed();
+    assert_eq!(version, None, "the hung binary has no version");
+    assert!(
+        elapsed < bound,
+        "the direct call ends at the bound: {elapsed:?}"
+    );
+    assert_probe_gone(&pid_file, "the direct call");
+}
+
+/// The state letter of process `pid` in `/proc`, or `None` when the
+/// process is gone and reaped. A zombie reads as `Some('Z')`.
+fn process_state(pid: i32) -> Option<char> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?.1.chars().next()
+}
+
+/// The pid that a fake binary wrote to `pid_file`. The file is removed,
+/// so the next probe writes a fresh one.
+fn take_pid(pid_file: &Path) -> i32 {
+    let text = fs::read_to_string(pid_file)
+        .unwrap_or_else(|error| panic!("the probe writes {}: {error}", pid_file.display()));
+    fs::remove_file(pid_file).unwrap();
+    text.trim()
+        .parse()
+        .unwrap_or_else(|error| panic!("a pid in {}: {text:?}: {error}", pid_file.display()))
+}
+
+/// Assert that the probe whose pid is in `pid_file` is gone: killed and
+/// reaped, not a zombie.
+fn assert_probe_gone(pid_file: &Path, step: &str) {
+    let pid = take_pid(pid_file);
+    let state = process_state(pid);
+    if state.is_some() {
+        // SAFETY: the pid is the fake probe of this test; SIGKILL ends a
+        // probe that the code under test left alive.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    assert_eq!(
+        state, None,
+        "{step}: the probe {pid} is gone and reaped when the call returns"
+    );
 }
