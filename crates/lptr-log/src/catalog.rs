@@ -258,6 +258,12 @@ pub const SESSION_TASKS_CANCELLED: Line = Line::new(
     Level::WARN,
     "the stop cancelled {count} session tasks at the end of its bound",
 );
+/// Cancelled Session tasks did not end within the cancel wait. The stop
+/// goes on, so their streams can outlive the discovery teardown.
+pub const SESSION_TASKS_NOT_ENDED: Line = Line::new(
+    Level::WARN,
+    "{count} cancelled session tasks did not end within the cancel wait; the stop goes on",
+);
 /// A dial over another network closed an idle session.
 pub const SESSION_CLOSED_FOR_OTHER_NETWORK: Line = Line::new(
     Level::INFO,
@@ -516,6 +522,7 @@ pub const LINES: &[&Line] = &[
     &TERMINAL_FLOW_PAST_REVOKE_BOUND,
     &SESSION_CLOSED_FOR_OTHER_NETWORK,
     &SESSION_TASKS_CANCELLED,
+    &SESSION_TASKS_NOT_ENDED,
     &ROLLBACK_REGISTRY_REMOVE_FAILED,
     &ROLLBACK_DIRECTORY_REMOVE_FAILED,
     &ABANDONED_JOIN_NO_NODE,

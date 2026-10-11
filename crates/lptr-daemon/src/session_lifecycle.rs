@@ -132,10 +132,11 @@ impl SessionTasks {
     /// then cancels each task that still runs. The cancel drops the
     /// future of the task, and with it the stream of its Session. The
     /// call waits for those drops under [`crate::SESSION_CANCEL_WAIT`].
-    /// The answer is the number of cancelled tasks.
-    pub(crate) async fn end_by(&self, deadline: tokio::time::Instant) -> usize {
+    /// The answer holds the number of cancelled tasks and the number of
+    /// tasks that still run after that wait.
+    pub(crate) async fn end_by(&self, deadline: tokio::time::Instant) -> TasksEnded {
         if self.wait_until_none_at(deadline).await {
-            return 0;
+            return TasksEnded::default();
         }
         let handles = std::mem::take(
             &mut *self
@@ -150,9 +151,27 @@ impl SessionTasks {
                 cancelled += 1;
             }
         }
-        self.wait_until_none(crate::SESSION_CANCEL_WAIT).await;
-        cancelled
+        let not_ended = if self.wait_until_none(crate::SESSION_CANCEL_WAIT).await {
+            0
+        } else {
+            *self.count.borrow()
+        };
+        TasksEnded {
+            cancelled,
+            not_ended,
+        }
     }
+}
+
+/// The result of [`SessionTasks::end_by`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TasksEnded {
+    /// The number of tasks that the call cancelled at the deadline.
+    pub(crate) cancelled: usize,
+    /// The number of tasks that still ran after the cancel wait. A task
+    /// that blocks its worker thread does not see its cancel, so its
+    /// stream can stay open.
+    pub(crate) not_ended: usize,
 }
 
 /// One Session task with its mark.
@@ -2325,9 +2344,16 @@ mod tests {
         });
         let quick = tasks.spawn(async {});
         let started = tokio::time::Instant::now();
-        let cancelled = tasks.end_by(started + Duration::from_secs(5)).await;
+        let ended = tasks.end_by(started + Duration::from_secs(5)).await;
         let elapsed = started.elapsed();
-        assert_eq!(cancelled, 1, "one task was overdue");
+        assert_eq!(
+            ended,
+            TasksEnded {
+                cancelled: 1,
+                not_ended: 0
+            },
+            "one task was overdue, and its cancel ended it"
+        );
         assert!(
             elapsed >= Duration::from_secs(5)
                 && elapsed < Duration::from_secs(5) + crate::SESSION_CANCEL_WAIT,
@@ -2340,6 +2366,86 @@ mod tests {
         assert!(overdue.await.unwrap_err().is_cancelled());
         quick.await.unwrap();
         assert!(tasks.wait_until_none(Duration::ZERO).await);
+    }
+
+    /// A cancelled Session task that blocks its worker thread does not
+    /// end within the cancel wait. The stop then logs one `warn` line
+    /// with the count, and the hook still runs. The hook starts at the
+    /// deadline plus the cancel wait, and the stop does not wait for the
+    /// blocked task.
+    ///
+    /// Falsification: let `end_by` give zero for `not_ended`. The line
+    /// is then missing, and the test goes RED. Wait for the drops with
+    /// no bound. The stop then waits for the blocked task, and the time
+    /// assertion goes RED.
+    #[test]
+    fn a_session_task_that_outlives_its_cancel_is_logged_and_the_hook_runs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let daemon = Daemon::start(temp.path().to_path_buf()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (entered, entered_seen) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let (hook, hook_seen) = mpsc::channel();
+        let ((stopped, task_ended), lines) = lptr_log::capture::lines(|| {
+            runtime.block_on(async {
+                let _task = daemon.session_tasks.spawn(async move {
+                    let _ = entered.send(());
+                    // The block holds the worker thread, so the cancel
+                    // cannot reach the task.
+                    let _ = released.recv_timeout(Duration::from_secs(30));
+                    std::future::pending::<()>().await;
+                });
+                entered_seen
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the task runs");
+                let started = std::time::Instant::now();
+                daemon
+                    .shutdown_then(None, move || {
+                        let _ = hook.send(started.elapsed());
+                    })
+                    .await;
+                let stopped = started.elapsed();
+                let _ = release.send(());
+                let task_ended = daemon
+                    .session_tasks
+                    .wait_until_none(Duration::from_secs(5))
+                    .await;
+                (stopped, task_ended)
+            })
+        });
+        let hook_at = hook_seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the stop runs its hook");
+        let bound = crate::SESSION_STOP_WAIT + crate::SESSION_CANCEL_WAIT;
+        let slack = Duration::from_millis(900);
+        assert!(
+            hook_at >= bound && hook_at < bound + slack,
+            "the hook starts after the cancel wait: {hook_at:?}"
+        );
+        assert!(
+            stopped >= bound && stopped < bound + slack,
+            "the stop does not wait for the blocked task: {stopped:?}"
+        );
+        let not_ended = lptr_log::catalog::SESSION_TASKS_NOT_ENDED.render(&[("count", &1)]);
+        let warned: Vec<&(tracing::Level, String)> = lines
+            .iter()
+            .filter(|(_, text)| *text == not_ended)
+            .collect();
+        assert_eq!(
+            warned,
+            vec![&(tracing::Level::WARN, not_ended.clone())],
+            "one warn line names the task that did not end: {lines:?}"
+        );
+        let cancelled = lptr_log::catalog::SESSION_TASKS_CANCELLED.render(&[("count", &1)]);
+        assert!(
+            lines.iter().any(|(_, text)| *text == cancelled),
+            "the cancel line: {lines:?}"
+        );
+        assert!(task_ended, "the task ends after its block");
     }
 
     const HELD_LOCK_DEADLINE: Duration = Duration::from_secs(2);

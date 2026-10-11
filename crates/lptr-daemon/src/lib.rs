@@ -126,7 +126,8 @@ pub const SESSION_STOP_WAIT: Duration = Duration::from_secs(5);
 /// A cancel drops the future of a task, and with it its stream, when the
 /// runtime next runs the task. The stop waits for those drops before
 /// its hook. A task that blocks its thread holds the drop, so this wait
-/// carries its own bound.
+/// carries its own bound. At the bound the stop logs the number of tasks
+/// that still run, and it goes on.
 pub const SESSION_CANCEL_WAIT: Duration = Duration::from_secs(1);
 
 /// The time bound for the stop of the clipboard actor at shutdown.
@@ -3396,9 +3397,12 @@ impl Daemon {
     /// wait and the hook. At the deadline the call cancels each task that
     /// still runs. It waits for their drops under [`SESSION_CANCEL_WAIT`].
     /// Each task drops its stream at its end or at its cancel. The peer
-    /// thus reads the end of the connection before the hook runs. The
-    /// hook then runs on a blocking thread, and the call waits for it
-    /// until the deadline. A hook that blocks thus holds the later steps
+    /// thus reads the end of the connection before the hook runs. A task
+    /// that blocks its worker thread does not see its cancel. Such a task
+    /// can still run after the cancel wait. The call then logs one `warn`
+    /// line with the count, and the hook runs all the same. The stop thus
+    /// stays bounded. The hook then runs on a blocking thread, and the
+    /// call waits for it until the deadline. A hook that blocks thus holds the later steps
     /// until the deadline at most.
     ///
     /// The caller starts its discovery teardown in the hook. The stop
@@ -3412,11 +3416,17 @@ impl Daemon {
     ) {
         let deadline = tokio::time::Instant::now() + SESSION_STOP_WAIT;
         self.stop_sessions();
-        let cancelled = self.session_tasks.end_by(deadline).await;
-        if cancelled > 0 {
+        let ended = self.session_tasks.end_by(deadline).await;
+        if ended.cancelled > 0 {
             lptr_log::emit!(
                 lptr_log::catalog::SESSION_TASKS_CANCELLED,
-                count = cancelled
+                count = ended.cancelled
+            );
+        }
+        if ended.not_ended > 0 {
+            lptr_log::emit!(
+                lptr_log::catalog::SESSION_TASKS_NOT_ENDED,
+                count = ended.not_ended
             );
         }
         let hook = tokio::task::spawn_blocking(sessions_closed);
