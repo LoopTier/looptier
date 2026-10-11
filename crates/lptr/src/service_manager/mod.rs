@@ -223,7 +223,7 @@ impl ToolRunner {
     /// within the bound. The tool runs in a process group of its own. At
     /// the bound the call kills that group and reaps the tool. The call
     /// reads the output until the bound only. A child of the tool that
-    /// holds a stream open thus does not hold the call, and the group kill
+    /// holds a stream open thus does not hold the call. The group kill
     /// ends that child too.
     pub fn run_bounded(
         &self,
@@ -305,9 +305,9 @@ impl ToolRunner {
 /// [`ToolRunner::run_bounded`] starts `child` as the leader of a new
 /// group, so the group id is the pid of `child`. The children of `child`
 /// stay in that group unless they leave it. A child that left the group
-/// is out of reach. When `child` is already reaped, a member that still
-/// holds a stream keeps the group id in use, so the id cannot name
-/// another group.
+/// is out of reach. `child` can be reaped already. A member that still
+/// holds a stream then keeps the group id in use. The id thus cannot
+/// name another group.
 fn stop_group(child: &mut std::process::Child) {
     if let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: `killpg` only sends a signal and touches no memory of
