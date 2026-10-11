@@ -11,9 +11,9 @@ use common::{
     make_stores, outcome_with,
 };
 use lptr_identity::DeviceId;
-use lptr_secure::SessionMode;
 use lptr_secure::mux::MuxEvent;
 use lptr_secure::session::{Session, read_frame, write_frame};
+use lptr_secure::{LinkGate, SessionMode};
 use lptr_trust::link::{LinkKind, PENDING_WINDOW_SECS, RequestState, VERIFICATION_WINDOW_SECS};
 use lptr_trust::wire::{
     self, FlowEnd, LINK_NONCE_LEN, LinkMsg, LinkNonce, READ_TIMEOUT_SECS, ResponderDecision,
@@ -863,6 +863,139 @@ async fn a_failed_decision_entry_cancels_the_request() {
         .inbound_requests()
         .len();
     assert_eq!(listed, 0, "the cancelled request leaves the list");
+}
+
+/// A panic in the decision entry cancels the request and keeps the gate.
+///
+/// The responder creates the inbound request. The registration of its
+/// decision entry panics under the lock of the link manager. The flow
+/// then cancels the request, gives the lock back unpoisoned, and goes
+/// on with the panic. The manager lists no request after the flow, and
+/// the gate of the Service still admits a link. A later responder then
+/// lists its own request.
+///
+/// Falsification: in `respond`, keep the request when the callback
+/// panics. The list then holds the request, and the count assertion
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_the_decision_entry_cancels_the_request() {
+    let local = make_point();
+    let stores = make_stores(&local.id);
+    let gate = lptr_trust::TrustLinkGate::new(Arc::clone(&stores.manager));
+    assert!(gate.may_link_now(), "the gate admits a link at the start");
+
+    // The first responder: its decision entry panics.
+    let peer = make_point();
+    let (local_io, peer_io) = duplex(DUPLEX_SIZE);
+    let target = local.id.clone();
+    let script = tokio::spawn(async move {
+        let mut script = Script::dial(peer_io, &target, LinkKind::Control).await?;
+        script.expect(is_info).await?;
+        Some(script)
+    });
+    let manager = Arc::clone(&stores.manager);
+    let outcome = outcome_with(&peer, Some(MATERIAL));
+    let flow = tokio::spawn(async move {
+        let mut io = local_io;
+        let _ = wire::run_responder(
+            &mut io,
+            outcome,
+            "Local",
+            &manager,
+            std::future::pending::<ResponderDecision>(),
+            |_id, _cards, _true_index| async move { None },
+            |_id: &str| panic!("a panic in the decision entry"),
+        )
+        .await;
+    });
+    let ended = tokio::time::timeout(Duration::from_secs(10), flow)
+        .await
+        .expect("the flow must end");
+    script.abort();
+    let _ = script.await;
+    assert!(
+        ended.as_ref().is_err_and(|error| error.is_panic()),
+        "the flow goes on with the panic: {ended:?}"
+    );
+    let listed = stores
+        .manager
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .inbound_requests()
+        .len();
+    assert_eq!(
+        listed, 0,
+        "the request of the panicked entry leaves the list"
+    );
+    assert!(
+        stores.manager.lock().is_ok(),
+        "the panic leaves the manager lock unpoisoned"
+    );
+    assert!(
+        gate.may_link_now(),
+        "the gate admits a link after the panic"
+    );
+
+    // A later responder lists its request.
+    let next = make_point();
+    let (local_io, peer_io) = duplex(DUPLEX_SIZE);
+    let target = local.id.clone();
+    let script = tokio::spawn(async move {
+        let mut script = Script::dial(peer_io, &target, LinkKind::Control).await?;
+        script.expect(is_info).await?;
+        Some(script)
+    });
+    let created = id_holder();
+    let holder = Arc::clone(&created);
+    let manager = Arc::clone(&stores.manager);
+    let outcome = outcome_with(&next, Some(MATERIAL));
+    let flow = tokio::spawn(async move {
+        let mut io = local_io;
+        let _ = wire::run_responder(
+            &mut io,
+            outcome,
+            "Local",
+            &manager,
+            std::future::pending::<ResponderDecision>(),
+            |_id, _cards, _true_index| async move { None },
+            move |id: &str| {
+                if let Ok(mut held) = holder.lock() {
+                    *held = Some(id.to_string());
+                }
+            },
+        )
+        .await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let listed = loop {
+        let listed: Vec<String> = stores
+            .manager
+            .lock()
+            .expect("the manager lock must hold")
+            .inbound_requests()
+            .iter()
+            .map(|request| request.id_hex())
+            .collect();
+        if !listed.is_empty() || tokio::time::Instant::now() >= deadline {
+            break listed;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    flow.abort();
+    script.abort();
+    let _ = flow.await;
+    let _ = script.await;
+    let registered = held_id(&created);
+    assert_eq!(
+        listed.len(),
+        1,
+        "the later responder lists its request: {listed:?}"
+    );
+    assert_eq!(
+        Some(listed[0].clone()),
+        registered,
+        "the listed request is the one of the later responder"
+    );
 }
 
 /// Start a control initiator whose target goes silent.

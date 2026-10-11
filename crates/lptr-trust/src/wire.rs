@@ -1010,10 +1010,11 @@ impl ResponderResult {
 /// `create_inbound`. The daemon uses it to register the decision and card/pick
 /// channels in the per-request rendezvous registry. A list of the
 /// requests of the manager therefore never shows a request before its
-/// entry exists. The callback must not lock the link manager, and it
-/// must not panic. A panic under the lock poisons it for every other
-/// holder. This form takes a callback that cannot fail. A caller whose
-/// registration can fail uses [`run_responder_with_verify_hook`].
+/// entry exists. The callback must not lock the link manager. A panic
+/// of the callback cancels the request under the lock. The flow then
+/// gives the lock back unpoisoned and goes on with the panic. This form
+/// takes a callback that cannot fail. A caller whose registration can
+/// fail uses [`run_responder_with_verify_hook`].
 ///
 /// This form runs no action at the verified pick, and it shows no
 /// symbols. A flow of the grant kind shows the three symbols at this
@@ -1082,10 +1083,12 @@ where
 ///
 /// `on_request_created` answers whether the caller registered the
 /// decision entry of the request. It runs under the lock of the link
-/// manager, so it must not panic. A failed registration leaves a
-/// request that no `grant allow` can reach. The flow then cancels the
-/// request under the same lock of the link manager. No list shows it,
-/// and the flow ends with the error of the callback.
+/// manager. A failed registration leaves a request that no
+/// `grant allow` can reach. The flow then cancels the request under the
+/// same lock of the link manager. No list shows it, and the flow ends
+/// with the error of the callback. A panic of the callback cancels the
+/// request in the same way. The flow then gives the lock back
+/// unpoisoned and goes on with the panic.
 ///
 /// Every end of the flow writes one log line that names the end. A
 /// caller that drops the flow before its end gets the line with the
@@ -1149,6 +1152,18 @@ where
 /// readable: every transition writes whole values. The responder flow
 /// therefore takes the state as it is. One panic thus never stops every
 /// later ceremony of the Service.
+///
+/// The recovery is one-sided. The steps of [`respond`] and the request
+/// guard recover. Every other holder of the lock refuses a poisoned
+/// lock. These holders are the gate of the Service, the grant steps of
+/// the responder, the initiator flows, and the list and cancel commands
+/// of the Service. After a poison the gate thus admits no new link. A
+/// grant flow that passed the gate ends with an error at its first
+/// lock. A control flow goes on, but `grant requests` cannot list its
+/// request, so it usually expires. No code checks every rule of the
+/// manager after an unknown panic, so these holders stay closed. A
+/// panic of the decision callback does not poison the lock (see
+/// [`respond`]).
 fn lock_manager(manager: &Mutex<LinkManager>) -> std::sync::MutexGuard<'_, LinkManager> {
     manager
         .lock()
@@ -1234,19 +1249,37 @@ where
     // request before its entry exists. An allow that follows the list
     // at once finds the entry. A request whose entry failed leaves the
     // manager under the same lock, so no list shows it.
+    //
+    // A panic of the callback also cancels the request under the lock.
+    // The flow then gives the lock back unpoisoned and goes on with the
+    // panic. No request thus stays listed, and the gate stays open.
     let created = {
         let mut mgr = lock_manager(manager);
-        mgr.create_inbound(&peer_id, outcome.clone(), &peer_name, kind)
-            .and_then(|request_id| match on_request_created(request_id.as_str()) {
-                Ok(()) => Ok(request_id),
-                Err(error) => {
-                    // The request stands in the manager alone. The
-                    // cancel archives it; its failure means that the
-                    // request left already.
-                    let _ = mgr.cancel(&request_id);
-                    Err(error)
+        match mgr.create_inbound(&peer_id, outcome.clone(), &peer_name, kind) {
+            Ok(request_id) => {
+                let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    on_request_created(request_id.as_str())
+                }));
+                match registered {
+                    Ok(Ok(())) => Ok(request_id),
+                    Ok(Err(error)) => {
+                        // The request stands in the manager alone. The
+                        // cancel archives it; its failure means that the
+                        // request left already.
+                        let _ = mgr.cancel(&request_id);
+                        Err(error)
+                    }
+                    Err(panic) => {
+                        // No panic runs at the drop of the guard, so the
+                        // lock is not poisoned.
+                        let _ = mgr.cancel(&request_id);
+                        drop(mgr);
+                        std::panic::resume_unwind(panic);
+                    }
                 }
-            })
+            }
+            Err(error) => Err(error),
+        }
     };
     let request_id = match created {
         Ok(id) => id,
