@@ -28,6 +28,19 @@ They omit sessions, digests, proofs, and key-bearing objects.
 The initiator span skips its root-key argument.
 Secure-mode protocol and cryptographic behavior remain unchanged.
 
+## Process-wide peer notices
+
+`events.rs` adds a process-wide list of peer observers.
+A host registers one with `observe_peer_notices`.
+The drop of the returned handle removes it.
+Each `PeerNotice` holds the network name of the instance and the kind of change.
+`CorePeerContext::issue_event` gives each peer event to the observers.
+The route service gives a `RoutesChanged` notice after a route table rebuild.
+It does so only when the listed peers or their info versions changed.
+A host that cannot install the instance event sink uses these notices.
+The instance event sink, the peer event channel, and the route table remain unchanged.
+The patch adds no timer, no protocol message, and no network behavior.
+
 ## Standalone manifest
 
 The manifest sets the inherited edition to 2024.

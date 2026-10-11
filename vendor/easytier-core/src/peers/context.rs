@@ -27,7 +27,7 @@ use crate::{
         CoreConfig, IpPrefix, NodeConfig, PeerId, PeerPolicyConfig, ProxyNetworkConfig,
         RouteConfig, TrafficConfig,
     },
-    events::{CoreEvent, CoreEventSink},
+    events::{CoreEvent, CoreEventSink, PeerNoticeKind},
     foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
@@ -1014,7 +1014,15 @@ impl PeerContext for CorePeerContext {
             PeerEvent::PeerConnAdded(_) => PeerContextEvent::PeerConnAdded,
             PeerEvent::PeerConnRemoved(_) => PeerContextEvent::PeerConnRemoved,
         };
+        let notice = match &context_event {
+            PeerContextEvent::PeerAdded(peer_id) => PeerNoticeKind::PeerAdded(*peer_id),
+            PeerContextEvent::PeerRemoved(peer_id) => PeerNoticeKind::PeerRemoved(*peer_id),
+            PeerContextEvent::PeerConnAdded => PeerNoticeKind::PeerConnAdded,
+            PeerContextEvent::PeerConnRemoved => PeerNoticeKind::PeerConnRemoved,
+        };
         let _ = self.peer_events.send(context_event);
+        // LoopTier patch: give the event to the process-wide observers.
+        crate::events::publish_peer_notice(|| self.network_name(), notice);
         let event = match event {
             PeerEvent::PeerAdded(peer_id) => CoreEvent::PeerAdded(peer_id),
             PeerEvent::PeerRemoved(peer_id) => CoreEvent::PeerRemoved(peer_id),
@@ -1366,6 +1374,45 @@ pub(crate) mod tests {
             sink.events.lock().unwrap().as_slice(),
             [CoreEvent::PeerAdded(7)]
         ));
+    }
+
+    /// Each peer event of an instance reaches a process-wide observer once,
+    /// with the network name of the instance. A dropped registration gets
+    /// no later notice.
+    #[tokio::test]
+    async fn core_peer_context_gives_each_peer_event_to_the_process_observers() {
+        let mut snapshot = submitted_snapshot("notices", false);
+        snapshot.runtime.network_identity.network_name = "peer-notice-test".to_owned();
+        let context = CorePeerContext::new(
+            submitted_config(snapshot),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let observed = seen.clone();
+        let handle = crate::events::observe_peer_notices(move |notice| {
+            // Other tests raise events in the same process.
+            if notice.network_name == "peer-notice-test" {
+                observed.lock().unwrap().push(notice.kind);
+            }
+        });
+
+        context.issue_event(PeerEvent::PeerAdded(7));
+        context.issue_event(PeerEvent::PeerConnAdded(Default::default()));
+        context.issue_event(PeerEvent::PeerConnRemoved(Default::default()));
+        context.issue_event(PeerEvent::PeerRemoved(7));
+        drop(handle);
+        context.issue_event(PeerEvent::PeerAdded(8));
+
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [
+                PeerNoticeKind::PeerAdded(7),
+                PeerNoticeKind::PeerConnAdded,
+                PeerNoticeKind::PeerConnRemoved,
+                PeerNoticeKind::PeerRemoved(7),
+            ]
+        );
     }
 
     #[test]

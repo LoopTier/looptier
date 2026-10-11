@@ -666,6 +666,22 @@ impl OspfRouteTable {
         }
     }
 
+    /// The peers of the route list and the info version of each, in peer
+    /// order.
+    ///
+    /// LoopTier patch: the list holds the peers that `list_routes` lists.
+    /// A new or lost route, or new info of a listed peer, changes it.
+    fn route_peer_versions(&self, my_peer_id: PeerId) -> Vec<(PeerId, Version)> {
+        let mut peers: Vec<(PeerId, Version)> = self
+            .peer_infos
+            .iter()
+            .filter(|item| *item.key() != my_peer_id && self.get_next_hop(*item.key()).is_some())
+            .map(|item| (*item.key(), item.value().version))
+            .collect();
+        peers.sort_unstable();
+        peers
+    }
+
     pub fn list_routes(
         &self,
         my_peer_id: PeerId,
@@ -2378,6 +2394,9 @@ struct PeerRouteServiceImpl {
     last_update_my_foreign_network: AtomicCell<Option<Instant>>,
 
     peer_info_last_update: AtomicCell<Instant>,
+
+    /// LoopTier patch: the route list of the last route notice.
+    notified_route_peers: std::sync::Mutex<Vec<(PeerId, Version)>>,
 }
 
 impl Debug for PeerRouteServiceImpl {
@@ -2450,6 +2469,8 @@ impl PeerRouteServiceImpl {
             last_update_my_foreign_network: AtomicCell::new(None),
 
             peer_info_last_update: AtomicCell::new(Instant::now()),
+
+            notified_route_peers: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -2696,6 +2717,32 @@ impl PeerRouteServiceImpl {
             .as_mut()
             .unwrap()
             .end_update();
+
+        self.notify_route_change();
+    }
+
+    /// LoopTier patch: give one peer notice when the route list changed.
+    ///
+    /// The route of a new peer arrives after its peer event, and the
+    /// route of a lost peer leaves after it. A host that reads the routes
+    /// at a peer event therefore needs this notice too. A rebuild that
+    /// leaves the route list as it was gives no notice.
+    fn notify_route_change(&self) {
+        let peers = self.route_table.route_peer_versions(self.my_peer_id);
+        {
+            let mut notified = self
+                .notified_route_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *notified == peers {
+                return;
+            }
+            *notified = peers;
+        }
+        crate::events::publish_peer_notice(
+            || self.context.network_name(),
+            crate::events::PeerNoticeKind::RoutesChanged,
+        );
     }
 
     fn update_foreign_network_owner_map(&self) {
@@ -5370,6 +5417,59 @@ mod tests {
 
         assert!(route.service_impl.sessions.is_empty());
         assert_eq!(route.task_count(), 0);
+    }
+
+    /// LoopTier patch: a rebuild that changes the route list gives one
+    /// route notice. A rebuild that keeps the list gives none.
+    #[test]
+    fn a_change_of_the_route_list_gives_one_route_notice() {
+        let identity = CoreNetworkIdentity::new(
+            "route-notice-test".to_string(),
+            "route-notice-secret".to_string(),
+        );
+        let service = PeerRouteServiceImpl::new(1, Arc::new(NoopPeerContext::new(identity)));
+        let notices = Arc::new(StdMutex::new(0usize));
+        let counted = notices.clone();
+        let _observer = crate::events::observe_peer_notices(move |notice| {
+            // Other tests raise notices in the same process.
+            if notice.network_name == "route-notice-test" {
+                assert_eq!(notice.kind, crate::events::PeerNoticeKind::RoutesChanged);
+                *counted.lock().unwrap() += 1;
+            }
+        });
+        let build = |peer_infos: Vec<OspfPeerInfo>, conn_map, version| {
+            service.route_table.build_from_snapshot(
+                1,
+                &OspfRouteSnapshot {
+                    peer_infos,
+                    conn_map,
+                    suppressed_peer_ids: BTreeSet::new(),
+                    version,
+                },
+                NextHopPolicy::LeastHop,
+                &DefaultRouteCostCalculator,
+            );
+            service.notify_route_change();
+            *notices.lock().unwrap()
+        };
+
+        let one_peer = || {
+            (
+                vec![peer(1), peer(2)],
+                vec![connected(1, [2]), connected(2, [1])],
+            )
+        };
+        let (infos, conns) = one_peer();
+        assert_eq!(build(infos, conns, 1), 1, "a new route gives a notice");
+        let (infos, conns) = one_peer();
+        assert_eq!(build(infos, conns, 2), 1, "the same route list gives none");
+        let (infos, conns) = (
+            vec![peer(1), peer(2), peer(3)],
+            vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])],
+        );
+        assert_eq!(build(infos, conns, 3), 2, "a relayed route gives a notice");
+        let (infos, conns) = one_peer();
+        assert_eq!(build(infos, conns, 4), 3, "a lost route gives a notice");
     }
 
     #[test]
