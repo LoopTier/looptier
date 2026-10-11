@@ -132,6 +132,9 @@ impl Service {
     }
 
     /// Start the channel listener of the Target.
+    ///
+    /// A linked dial opens a Session. A link dial runs the responder of
+    /// the link flow, as the Service binary does at a Local accept.
     pub async fn listen(&mut self) {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -168,12 +171,21 @@ impl Service {
                                 return;
                             }
                         };
-                    if outcome.mode() != SessionMode::Linked {
-                        return;
+                    match outcome.mode() {
+                        SessionMode::Linked => {
+                            let session = Session::new(
+                                outcome.peer_device_id().clone(),
+                                outcome.mode(),
+                                false,
+                            );
+                            let _ = daemon.admit_session(stream, outcome, session).await;
+                        }
+                        // A Local accept records no route: discovery
+                        // names that path.
+                        SessionMode::LinkOnly => {
+                            let _ = daemon.serve_link_only(stream, outcome, None).await;
+                        }
                     }
-                    let session =
-                        Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
-                    let _ = daemon.admit_session(stream, outcome, session).await;
                 });
             }
         }));

@@ -277,6 +277,23 @@ fn arrive_request(target: &Service) {
         .expect("the request arrives");
 }
 
+/// Send one link request from an unlinked Point to the Target over the
+/// wire.
+///
+/// `grant add` of the dialer offers control of the dialer to the Target.
+/// Its first contact reads the address of the Target from the seeded
+/// discovery entry: the loopback address and port. It dials that address
+/// with the link dial. The responder of the Target creates the request.
+/// The command then waits for the answer of the Target, and the guard
+/// ends it.
+fn request_over_the_wire(dialer: &mut Service, target: &Service) -> Guard {
+    dialer.seed_discovery(target);
+    dialer.serve_ipc();
+    let mut command = Fixture::command(dialer.dir(), "C");
+    command.args(["grant", "add", &target.device_id().full()[..12]]);
+    Guard::new(command.spawn().expect("the lptr binary must start"))
+}
+
 /// Wait until the Target holds a number of watches.
 async fn wait_watches(fixture_daemon: &lptr_daemon::Daemon, count: usize, bound: Duration) {
     let deadline = Instant::now() + bound;
@@ -404,6 +421,12 @@ async fn snapshot_then_changes() {
 /// second CLI. The values are `sessions` 1, `requests.pending` 1, and
 /// `processes` 1. The wire and the second CLI make lines of one form.
 ///
+/// The Session and the request both come over the wire on the loopback
+/// address. The request is the `grant add` offer of an unlinked dialer.
+/// `control request` finds a Local target only through a DNS-SD browse,
+/// and the normal suite has no DNS-SD daemon. The first contact of
+/// `grant add` reads the seeded discovery entry instead.
+///
 /// Falsification: drop the `publish_session` call after the insert in
 /// `admit_session` (`crates/lptr-daemon/src/session_lifecycle.rs`). The
 /// sessions line never comes, and the case goes RED.
@@ -427,14 +450,34 @@ async fn within_one_second() {
         at.duration_since(recorded)
     );
 
+    let mut dialer = Service::start();
     let recorded = Instant::now();
-    arrive_request(&fixture.target);
+    let mut offer = request_over_the_wire(&mut dialer, &fixture.target);
     let (at, line) = watch.until(START_BOUND, |line| json(line)["field"] == "requests");
     assert_eq!(json(&line)["value"]["pending"], 1, "{line}");
     assert!(
         at.duration_since(recorded) <= LINE_BOUND,
         "the request line arrives within one second: {:?}",
         at.duration_since(recorded)
+    );
+    let inbound = fixture
+        .target
+        .daemon()
+        .link_manager()
+        .lock()
+        .expect("the link manager")
+        .open_request_facts();
+    assert_eq!(
+        inbound
+            .iter()
+            .map(|facts| (facts.peer_short_id.clone(), facts.direction, facts.kind))
+            .collect::<Vec<_>>(),
+        [(
+            dialer.short_id(),
+            lptr_trust::link::Direction::Inbound,
+            lptr_trust::link::LinkKind::Grant
+        )],
+        "the request came over the wire from the dialer"
     );
 
     let recorded = Instant::now();
@@ -447,6 +490,7 @@ async fn within_one_second() {
         at.duration_since(recorded)
     );
     fixture.end_commands(vec![running]).await;
+    offer.end();
 }
 
 /// On a terminal without `--json` the watch moves the cursor home and
