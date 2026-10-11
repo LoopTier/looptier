@@ -1337,12 +1337,14 @@ async fn a_blocking_stop_hook_holds_the_stop_for_its_bound() {
 /// deadline. The stop thus ends within that deadline and the cancel wait.
 ///
 /// The task holds its stream at a test pause before its loop. The pause
-/// lasts longer than the deadline.
+/// lasts longer than the deadline. The hook blocks after its record, so
+/// the stop waits for it until the shared deadline only.
 ///
 /// Falsification: drop the abort loop of `SessionTasks::end_by`. The hook
 /// then runs while the stream stands, and the order assertion goes RED.
 /// Run the hook before `end_by` in `Daemon::shutdown_then`. The same
-/// assertion goes RED.
+/// assertion goes RED. Give the hook a bound of its own. The stop then
+/// waits for the blocked hook, and the time assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_overdue_session_task_is_cancelled_before_the_stop_hook() {
     let fixture = HandoverFixture::new();
@@ -1360,6 +1362,7 @@ async fn an_overdue_session_task_is_cancelled_before_the_stop_hook() {
     }
 
     let (record, seen) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
     let state = Arc::clone(&live.state);
     let mut peer = live.peer;
     let started = std::time::Instant::now();
@@ -1371,9 +1374,11 @@ async fn an_overdue_session_task_is_cancelled_before_the_stop_hook() {
                 state.dropped.load(Ordering::SeqCst),
                 started.elapsed(),
             ));
+            let _ = released.recv_timeout(Duration::from_secs(30));
         })
         .await;
     let stopped = started.elapsed();
+    let _ = release.send(());
     let (peer_read_end, released, hook_at) = seen
         .recv_timeout(Duration::from_secs(10))
         .expect("the stop runs its hook");
