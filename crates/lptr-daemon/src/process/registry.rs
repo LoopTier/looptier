@@ -440,10 +440,18 @@ impl ProcessRegistry {
 
     /// Return the IDs of the rows of every kind.
     ///
+    /// The call runs `after_read` under the lock of the mirror after the
+    /// read.
+    ///
     /// The list holds [`ProcessRegistry::row_count`] IDs in no fixed
-    /// order. A watch reads it for its snapshot.
-    pub fn row_ids(&self) -> Vec<String> {
-        self.mirror().keys().cloned().collect()
+    /// order. A watch reads the IDs for its snapshot. `after_read` records the
+    /// last event of the mirror that the read shows. The call must not
+    /// take the lock of the mirror.
+    pub fn row_ids_then(&self, after_read: impl FnOnce()) -> Vec<String> {
+        let mirror = self.mirror();
+        let ids = mirror.keys().cloned().collect();
+        after_read();
+        ids
     }
 
     /// Return the number of rows of every kind.

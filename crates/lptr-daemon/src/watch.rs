@@ -32,7 +32,7 @@ use tokio::sync::Notify;
 // ---------------------------------------------------------------------------
 
 /// The number of state sources.
-const SOURCE_COUNT: usize = 7;
+const SOURCE_COUNT: usize = 8;
 
 /// One state source of the Service.
 ///
@@ -46,8 +46,11 @@ pub enum Source {
     Links,
     /// The trust store: the records of the linked Points.
     Trust,
-    /// The discovery cache and the advertising flag.
+    /// The discovery cache.
     Discovery,
+    /// The advertising flag. It has its own lock, so it is its own
+    /// source.
+    Advertising,
     /// The holder mirror: the terminal sessions and the exec children.
     Mirror,
     /// The network registry: the state of each overlay profile.
@@ -63,6 +66,7 @@ impl Source {
         Source::Links,
         Source::Trust,
         Source::Discovery,
+        Source::Advertising,
         Source::Mirror,
         Source::Network,
         Source::Hints,
@@ -75,9 +79,10 @@ impl Source {
             Source::Links => 1,
             Source::Trust => 2,
             Source::Discovery => 3,
-            Source::Mirror => 4,
-            Source::Network => 5,
-            Source::Hints => 6,
+            Source::Advertising => 4,
+            Source::Mirror => 5,
+            Source::Network => 6,
+            Source::Hints => 7,
         }
     }
 }
@@ -134,9 +139,8 @@ impl Change {
                 Source::Links
             }
             Change::RecordWritten(_) | Change::RecordRemoved(_) => Source::Trust,
-            Change::PointSeen(_) | Change::PointGone(_) | Change::Advertising(_) => {
-                Source::Discovery
-            }
+            Change::PointSeen(_) | Change::PointGone(_) => Source::Discovery,
+            Change::Advertising(_) => Source::Advertising,
             Change::MirrorAdded(_) | Change::MirrorRemoved(_) | Change::MirrorReplaced(_) => {
                 Source::Mirror
             }
@@ -181,6 +185,9 @@ pub struct ChangeHub {
 struct HubState {
     /// The queue of each subscription that lives.
     queues: Vec<Weak<WatchQueue>>,
+    /// The sequence number of the last event of each source, indexed by
+    /// [`Source::index`].
+    last: [u64; SOURCE_COUNT],
 }
 
 impl std::fmt::Debug for ChangeHub {
@@ -235,6 +242,7 @@ impl ChangeHub {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let index = change.source().index();
+        state.last[index] = seq;
         // A queue whose subscription ended goes away here. No queue
         // means no watch of this source, so the event goes nowhere.
         state.queues.retain(|weak| match weak.upgrade() {
@@ -270,6 +278,18 @@ impl ChangeHub {
     /// every mutation whose event carries this number or a lower one.
     pub fn sequence(&self) -> u64 {
         self.seq.load(Ordering::SeqCst)
+    }
+
+    /// The sequence number of the last event of `source`, or 0.
+    ///
+    /// A caller holds the lock of the source. It then gets the number of
+    /// the last mutation that its state read shows. A later mutation of
+    /// the source waits for that lock, so its event gets a higher number.
+    pub fn last_sequence(&self, source: Source) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last[source.index()]
     }
 
     /// Subscribe to the events of `sources`, in one bounded queue.
@@ -433,6 +453,45 @@ impl Subscription {
     }
 }
 
+/// The events that a snapshot shows already, per source.
+///
+/// A snapshot read takes one source lock at a time. Under each lock it
+/// reads the state and then records the last sequence number of that
+/// source. An event of the source at or below that number is in the
+/// snapshot. An event above it came after the read. The watch skips the
+/// first kind and applies the second.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotMarks {
+    /// The mark of each source, indexed by [`Source::index`].
+    marks: [u64; SOURCE_COUNT],
+}
+
+impl SnapshotMarks {
+    /// Marks that cover every event up to `floor` in every source.
+    ///
+    /// The floor is the hub sequence before the snapshot read starts. A
+    /// state read after that point shows every event up to the floor.
+    pub fn new(floor: u64) -> Self {
+        Self {
+            marks: [floor; SOURCE_COUNT],
+        }
+    }
+
+    /// Record that the snapshot shows every event of `source` so far.
+    ///
+    /// Call this under the lock of the source, right after its state
+    /// read.
+    pub fn record(&mut self, hub: &ChangeHub, source: Source) {
+        let mark = &mut self.marks[source.index()];
+        *mark = (*mark).max(hub.last_sequence(source));
+    }
+
+    /// Whether the snapshot shows `event` already.
+    pub fn covers(&self, event: &ChangeEvent) -> bool {
+        event.seq <= self.marks[event.change.source().index()]
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The sinks of the sources
 // ---------------------------------------------------------------------------
@@ -513,10 +572,15 @@ pub trait WatchView: Send {
 
     /// Read the snapshot and keep the state behind it.
     ///
-    /// The answer is the encoded result body of the command. An error
-    /// final ends the watch before the snapshot, with the code of the
-    /// command.
-    fn snapshot<'a>(&'a mut self, daemon: &'a Arc<Daemon>) -> SnapshotFuture<'a>;
+    /// The read records the mark of each followed source in `marks`. It
+    /// does so under the lock of the source, right after its state read. The
+    /// answer is the encoded result body of the command. An error final
+    /// ends the watch before the snapshot, with the code of the command.
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a>;
 
     /// Apply one change and return the lines that it makes.
     ///
@@ -542,7 +606,11 @@ impl WatchView for OneShotView {
         &[]
     }
 
-    fn snapshot<'a>(&'a mut self, daemon: &'a Arc<Daemon>) -> SnapshotFuture<'a> {
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        _marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
         Box::pin(async move {
             match router::route(daemon, &self.cmd, &self.params).await {
                 ServerMsg::Final {
@@ -601,6 +669,15 @@ impl StatusSets {
     /// The read takes one source lock at a time. A poisoned lock gives an
     /// empty set, as the one-shot counts did before.
     pub fn read(daemon: &Daemon) -> Self {
+        Self::read_marked(daemon, &mut SnapshotMarks::new(0))
+    }
+
+    /// Read the sets and record the mark of each source in `marks`.
+    ///
+    /// Each mark comes under the lock of its source, right after the
+    /// state read of that source.
+    pub fn read_marked(daemon: &Daemon, marks: &mut SnapshotMarks) -> Self {
+        let hub = daemon.changes();
         let mut sets = Self::default();
         if let Ok(store) = daemon.trust_store().lock() {
             sets.records = store
@@ -613,9 +690,11 @@ impl StatusSets {
                     (record.device_id.clone(), markers)
                 })
                 .collect();
+            marks.record(hub, Source::Trust);
         }
         if let Ok(table) = daemon.sessions().lock() {
             sets.sessions = table.iter().map(|session| session.peer().clone()).collect();
+            marks.record(hub, Source::Sessions);
         }
         if let Ok(cache) = daemon.discovery_cache().lock() {
             sets.discovered = cache
@@ -623,6 +702,7 @@ impl StatusSets {
                 .into_iter()
                 .map(|point| point.device_id)
                 .collect();
+            marks.record(hub, Source::Discovery);
         }
         if let Ok(manager) = daemon.link_manager().lock() {
             sets.requests = manager
@@ -630,9 +710,17 @@ impl StatusSets {
                 .into_iter()
                 .map(|facts| request_key(&facts))
                 .collect();
+            marks.record(hub, Source::Links);
         }
-        sets.processes = daemon.processes().row_ids().into_iter().collect();
-        sets.advertising = daemon.advertising().lock().map(|v| *v).unwrap_or(false);
+        sets.processes = daemon
+            .processes()
+            .row_ids_then(|| marks.record(hub, Source::Mirror))
+            .into_iter()
+            .collect();
+        if let Ok(advertising) = daemon.advertising().lock() {
+            sets.advertising = *advertising;
+            marks.record(hub, Source::Advertising);
+        }
         sets
     }
 
@@ -809,6 +897,7 @@ impl WatchView for StatusView {
             Source::Links,
             Source::Trust,
             Source::Discovery,
+            Source::Advertising,
             Source::Mirror,
         ]
     }
@@ -817,9 +906,13 @@ impl WatchView for StatusView {
         true
     }
 
-    fn snapshot<'a>(&'a mut self, daemon: &'a Arc<Daemon>) -> SnapshotFuture<'a> {
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
         Box::pin(async move {
-            self.sets = StatusSets::read(daemon);
+            self.sets = StatusSets::read_marked(daemon, marks);
             let result = daemon.status_from(&self.sets);
             encode_body(&result)
                 .map_err(|error| ServerMsg::err(router::internal_ipc_error(&error.to_string())))
@@ -852,9 +945,13 @@ impl WatchView for PathsView {
         &[Source::Trust]
     }
 
-    fn snapshot<'a>(&'a mut self, daemon: &'a Arc<Daemon>) -> SnapshotFuture<'a> {
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
         Box::pin(async move {
-            let body = self.inner.snapshot(daemon).await?;
+            let body = self.inner.snapshot(daemon, marks).await?;
             let point = decode_body::<PointParams>(&self.inner.params)
                 .map(|params| params.point)
                 .unwrap_or_default();
@@ -863,6 +960,7 @@ impl WatchView for PathsView {
                 self.peer = DeviceId::resolve_prefix(&point, &known)
                     .ok()
                     .and_then(|index| known.get(index).cloned());
+                marks.record(daemon.changes(), Source::Trust);
             }
             Ok(body)
         })
@@ -957,15 +1055,15 @@ async fn serve_view(
     if view.refresh_mirror_first() {
         daemon.terminal().refresh_mirror().await;
     }
-    let seq = hub.sequence();
-    let body = match view.snapshot(daemon).await {
+    let mut marks = SnapshotMarks::new(hub.sequence());
+    let body = match view.snapshot(daemon, &mut marks).await {
         Ok(body) => body,
         Err(reply) => return crate::ipc_server::timed_write_msg(writer, &reply).await,
     };
     let _open = hub.open_watch(cmd);
     crate::ipc_server::timed_write_msg(writer, &update(&WatchUpdate::Snapshot(body))?).await?;
     let mut gone = tokio::spawn(client_gone(reader));
-    let end = relay(&mut subscription, view.as_mut(), seq, writer, &mut gone).await;
+    let end = relay(&mut subscription, view.as_mut(), &marks, writer, &mut gone).await;
     gone.abort();
     match end? {
         End::ClientGone | End::Closed => Ok(()),
@@ -979,13 +1077,13 @@ async fn serve_view(
 
 /// Send one change update per event until the watch ends.
 ///
-/// An event at or below the snapshot number is in the snapshot already,
-/// so the relay skips it. A write carries no deadline: a slow client
-/// holds its own queue, and the lag end covers a full one.
+/// An event at or below the mark of its source is in the snapshot
+/// already, so the relay skips it. A write carries no deadline: a slow
+/// client holds its own queue, and the lag end covers a full one.
 async fn relay(
     subscription: &mut Subscription,
     view: &mut dyn WatchView,
-    snapshot_seq: u64,
+    marks: &SnapshotMarks,
     writer: &mut OwnedWriteHalf,
     gone: &mut tokio::task::JoinHandle<()>,
 ) -> Result<End, CodecError> {
@@ -996,7 +1094,7 @@ async fn relay(
         };
         match next {
             Ok(event) => {
-                if event.seq <= snapshot_seq {
+                if marks.covers(&event) {
                     continue;
                 }
                 let lines = match view.apply(&event.change) {
@@ -1074,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn events_keep_the_sequence_order() {
         let hub = Arc::new(ChangeHub::new());
-        let mut subscription = hub.subscribe(&[Source::Sessions, Source::Discovery]);
+        let mut subscription = hub.subscribe(&[Source::Sessions, Source::Advertising]);
         let mut expected = Vec::new();
         for n in 0..20u8 {
             let change = if n % 3 == 0 {
@@ -1093,31 +1191,41 @@ mod tests {
         assert_eq!(seen, unsorted, "the sequence counts from one");
     }
 
-    /// An event before the snapshot read is in the snapshot already and
-    /// is skipped by its number. An event after it gives one change.
+    /// An event that the snapshot shows is skipped by the mark of its
+    /// source. An event after the state read of its source gives one
+    /// change, also when it lands during the snapshot read.
     ///
-    /// Falsification: compare with `<` in `relay`. The event at the
-    /// snapshot number then gives a second line, and the case goes RED.
+    /// The first part checks the marks against the hub alone. The second
+    /// part runs the watch flow on a socket. Its view changes the flag
+    /// before the state read and again after it. Only the second change
+    /// reaches the watch. The third part changes the flag twice before
+    /// the read of the real status view. The snapshot shows the end state,
+    /// and no line of the two changes follows it.
+    ///
+    /// Falsification: skip the `record` call of the advertising read in
+    /// `StatusSets::read_marked`. The status part then gets two stale
+    /// lines, and the case goes RED.
     #[tokio::test]
     async fn snapshot_after_subscribe() {
         let hub = Arc::new(ChangeHub::new());
-        let mut subscription = hub.subscribe(&[Source::Sessions]);
+        let mut subscription = hub.subscribe(&[Source::Sessions, Source::Mirror]);
+        let mut marks = SnapshotMarks::new(hub.sequence());
         let before = hub.publish(session_change(1));
-        let snapshot_seq = hub.sequence();
-        assert_eq!(before, snapshot_seq, "the event is at the snapshot number");
+        marks.record(&hub, Source::Sessions);
+        let mirror = hub.publish(Change::MirrorRemoved("0a0b0c0d".to_string()));
         let after = hub.publish(session_change(2));
         let mut applied = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let event = next_of(&mut subscription).await.expect("an event");
-            if event.seq <= snapshot_seq {
-                continue;
+            if !marks.covers(&event) {
+                applied.push(event.seq);
             }
-            applied.push(event.seq);
         }
+        assert_eq!(before, 1, "the first event of the hub");
         assert_eq!(
             applied,
-            [after],
-            "only the event after the snapshot applies"
+            [mirror, after],
+            "the read shows the first Session event only"
         );
         let unsubscribed = hub.subscribe(&[]);
         assert!(
@@ -1127,44 +1235,81 @@ mod tests {
             "an empty subscription follows no source"
         );
 
-        // The flow subscribes before the snapshot read. A change that
-        // lands during the read reaches the watch as one line.
+        // The flow on a socket: one change before the state read and
+        // one after it, both during the snapshot read.
         let tmp = tempfile::TempDir::new().expect("a data directory");
         let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
-        let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
-        let (reader, mut writer) = server.into_split();
-        let served = Arc::clone(&daemon);
-        let task = tokio::spawn(async move {
-            let view: Box<dyn WatchView> = Box::new(RacingView);
-            serve_view(&served, CMD_STATUS, view, reader, &mut writer).await
-        });
-        let mut client = Client { stream: client };
-        let snapshot = client.snapshot().await;
-        assert_eq!(snapshot, vec![0xa0], "the snapshot of the view");
-        let line = tokio::time::timeout(BOUND, read_msg::<ServerMsg>(&mut client.stream)).await;
-        assert!(
-            matches!(line, Ok(Ok(ServerMsg::Update { .. }))),
-            "the change during the snapshot read reaches the watch: {line:?}"
+        let mut client = serve_on_pair(&daemon, Box::new(RacingView));
+        let snapshot: bool = decode_body(&client.snapshot().await).expect("the flag");
+        assert!(snapshot, "the snapshot shows the change before the read");
+        let lines = client.lines_for(Duration::from_millis(300)).await;
+        assert_eq!(
+            fields(lines)
+                .into_iter()
+                .map(|(field, value)| (field, text(&value)))
+                .collect::<Vec<_>>(),
+            [("advertising".to_string(), "false".to_string())],
+            "only the change after the read reaches the watch"
         );
-        drop(client);
-        let _ = tokio::time::timeout(BOUND, task).await;
+
+        // The status view: two opposite changes before its read.
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let mut client = serve_on_pair(&daemon, Box::new(TwiceBeforeStatus::default()));
+        let status: StatusResult = decode_body(&client.snapshot().await).expect("the status");
+        assert!(
+            !status.discovery.advertising,
+            "the snapshot shows the end state"
+        );
+        daemon.set_advertising(true);
+        let lines = client.lines_for(Duration::from_millis(300)).await;
+        assert_eq!(
+            fields(lines)
+                .into_iter()
+                .map(|(field, value)| (field, text(&value)))
+                .collect::<Vec<_>>(),
+            [("discovery".to_string(), "advertising=true".to_string())],
+            "no stale line of the two changes; the later change gives one line"
+        );
     }
 
-    /// A view whose snapshot read races with one change.
+    /// Serve one watch of `view` on a socket pair and return the client.
+    fn serve_on_pair(daemon: &Arc<Daemon>, view: Box<dyn WatchView>) -> Client {
+        let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
+        let (reader, mut writer) = server.into_split();
+        let served = Arc::clone(daemon);
+        tokio::spawn(
+            async move { serve_view(&served, CMD_STATUS, view, reader, &mut writer).await },
+        );
+        Client { stream: client }
+    }
+
+    /// A view of the advertising flag whose read races with two changes.
     ///
-    /// The read publishes the change itself, after the number of the
-    /// snapshot is taken.
+    /// The read sets the flag before its state read and clears it after.
+    /// The snapshot is the flag that the state read saw. Every event gives
+    /// one line with its value, so a stale event shows as a line.
     struct RacingView;
 
     impl WatchView for RacingView {
         fn sources(&self) -> &'static [Source] {
-            &[Source::Discovery]
+            &[Source::Advertising]
         }
 
-        fn snapshot<'a>(&'a mut self, daemon: &'a Arc<Daemon>) -> SnapshotFuture<'a> {
+        fn snapshot<'a>(
+            &'a mut self,
+            daemon: &'a Arc<Daemon>,
+            marks: &'a mut SnapshotMarks,
+        ) -> SnapshotFuture<'a> {
             Box::pin(async move {
-                daemon.changes().publish(Change::Advertising(true));
-                Ok(vec![0xa0])
+                daemon.set_advertising(true);
+                let seen = {
+                    let flag = daemon.advertising().lock().expect("the flag");
+                    marks.record(daemon.changes(), Source::Advertising);
+                    *flag
+                };
+                daemon.set_advertising(false);
+                encode_body(&seen).map_err(|_| invalid_params())
             })
         }
 
@@ -1173,6 +1318,36 @@ mod tests {
                 Change::Advertising(on) => field("advertising", on).into_iter().collect(),
                 _ => Vec::new(),
             })
+        }
+    }
+
+    /// The status view after two opposite changes of the flag.
+    ///
+    /// The changes land after the subscribe and before the state read of
+    /// the status view.
+    #[derive(Default)]
+    struct TwiceBeforeStatus {
+        /// The real status view.
+        inner: StatusView,
+    }
+
+    impl WatchView for TwiceBeforeStatus {
+        fn sources(&self) -> &'static [Source] {
+            self.inner.sources()
+        }
+
+        fn snapshot<'a>(
+            &'a mut self,
+            daemon: &'a Arc<Daemon>,
+            marks: &'a mut SnapshotMarks,
+        ) -> SnapshotFuture<'a> {
+            daemon.set_advertising(true);
+            daemon.set_advertising(false);
+            self.inner.snapshot(daemon, marks)
+        }
+
+        fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+            self.inner.apply(change)
         }
     }
 
@@ -1642,6 +1817,22 @@ mod tests {
                 WatchUpdate::Change(change) => change,
                 other => panic!("a later update is a change: {other:?}"),
             }
+        }
+
+        /// Read every change update that arrives within `quiet` of the
+        /// last one.
+        async fn lines_for(&mut self, quiet: Duration) -> Vec<ChangeBody> {
+            let mut lines = Vec::new();
+            while let Ok(message) = tokio::time::timeout(quiet, read_msg(&mut self.stream)).await {
+                let Ok(ServerMsg::Update { body }) = message else {
+                    panic!("a change is an update: {message:?}");
+                };
+                match decode_body(&body).expect("a watch update") {
+                    WatchUpdate::Change(change) => lines.push(change),
+                    other => panic!("a later update is a change: {other:?}"),
+                }
+            }
+            lines
         }
 
         /// Read one server message inside the bound.
