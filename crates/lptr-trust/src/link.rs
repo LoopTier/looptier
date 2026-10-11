@@ -858,7 +858,10 @@ impl LinkManager {
         if let Ok(mut fc) = self.failure_counter.lock()
             && let Err(e) = fc.reset()
         {
-            tracing::warn!("failure counter reset after the link: {e}");
+            lptr_log::emit!(
+                lptr_log::catalog::FAILURE_COUNTER_RESET_FAILED,
+                error = lptr_log::RelText::new(fc.data_dir(), &e)
+            );
         }
 
         // Move the request to the terminal archive.
@@ -1209,9 +1212,10 @@ fn count_failure(counter: &Mutex<FailureCounter>) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(error) = counter.record_failure() {
-        tracing::warn!(
-            path = %counter.state_file().display(),
-            "failed to save the link failure counter: {error}"
+        lptr_log::emit!(
+            lptr_log::catalog::FAILURE_COUNTER_SAVE_FAILED,
+            error = lptr_log::RelText::new(counter.data_dir(), &error),
+            rel_path = lptr_log::RelPath::file_name(&counter.state_file())
         );
     }
 }

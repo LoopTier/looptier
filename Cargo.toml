@@ -9,6 +9,7 @@ members = [
     "crates/lptr-grid",
     "crates/lptr-identity",
     "crates/lptr-ipc",
+    "crates/lptr-log",
     "crates/lptr-proto",
     "crates/lptr-secure",
     "crates/lptr-transport",

@@ -1119,7 +1119,7 @@ async fn put_conflict() {
     let ended = log.lines_with("files write ended");
     assert_eq!(ended.len(), 1, "one write ended: {ended:?}");
     assert!(
-        ended[0].contains("chunks=0") && ended[0].contains("exists"),
+        ended[0].contains("files write ended: 0 chunks, exists"),
         "the Service log shows no chunk: {ended:?}"
     );
     assert_eq!(

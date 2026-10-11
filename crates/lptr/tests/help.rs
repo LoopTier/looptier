@@ -96,3 +96,127 @@ fn file_rm_names_ctrl_c() {
         assert!(flat.contains(sentence), "{sentence}: {text}");
     }
 }
+
+/// The help of each `service` row with `--force` shows the catalog text
+/// on the option line of the flag.
+///
+/// Falsification: let `localize_help` in `main.rs` match the group name
+/// `services`. The flag then has no help text and the option line
+/// assertion goes RED.
+#[test]
+fn service_force_help_comes_from_the_catalog() {
+    let tmp = TempDir::new().expect("a data directory");
+    let cat = lptr::i18n::Catalog::english();
+    assert_eq!(
+        cat.service_force_help(),
+        "End the open terminal sessions of this Point (Linux)."
+    );
+    for (action, text) in [
+        ("install", cat.service_force_help_reinstall()),
+        ("uninstall", cat.service_force_help()),
+        ("stop", cat.service_force_help()),
+        ("restart", cat.service_force_help()),
+    ] {
+        let output = lptr_cmd(tmp.path())
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .args(["service", action, "--help"])
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("the help must run");
+        assert_eq!(output.status.code(), Some(0), "{action}: the help exits 0");
+        let help = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = help.lines().map(str::trim).collect();
+        let index = lines
+            .iter()
+            .position(|line| line.starts_with("--force"))
+            .unwrap_or_else(|| panic!("{action}: an option line for --force: {help}"));
+        // The long help puts the text on the line below the flag.
+        let same_line = lines[index].trim_start_matches("--force").trim_start();
+        let shown = if same_line.is_empty() {
+            lines.get(index + 1).copied().unwrap_or_default()
+        } else {
+            same_line
+        };
+        assert_eq!(shown, text, "{action}: the help text of --force: {help}");
+    }
+}
+
+/// The help of `service run` and `service logs` and the usage errors of
+/// `--log-level` and `--since` show the catalog texts.
+///
+/// The short help of `service` lists each summary. The long help of
+/// each row shows the summary, the example, and the help of each flag.
+/// A value outside the accepted forms is a usage error, exit 2, with the
+/// catalog text.
+///
+/// Falsification: let `localize_help` in `main.rs` skip the `logs` row.
+/// The row then has no summary, and the assertion on it goes RED.
+#[test]
+fn service_run_and_logs_help_come_from_the_catalog() {
+    let tmp = TempDir::new().expect("a data directory");
+    let cat = lptr::i18n::Catalog::english();
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let run = |args: &[&str]| {
+        lptr_cmd(tmp.path())
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .args(args)
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("the command must run")
+    };
+
+    let group = flat(&String::from_utf8_lossy(
+        &run(&["service", "--help"]).stdout,
+    ));
+    for about in [cat.service_run_about(), cat.service_logs_about()] {
+        assert!(group.contains(&about), "{about}: {group}");
+    }
+
+    let rows = [
+        (
+            "run",
+            vec![
+                cat.service_run_about(),
+                cat.service_help_example("`lptr service run --log-level debug`"),
+                cat.service_run_log_level_help(),
+            ],
+        ),
+        (
+            "logs",
+            vec![
+                cat.service_logs_about(),
+                cat.service_help_example("`lptr service logs -n 50 --since 10m --json`"),
+                cat.service_logs_lines_help(),
+                cat.service_logs_follow_help(),
+                cat.service_logs_since_help(),
+                cat.service_logs_json_help(),
+            ],
+        ),
+    ];
+    for (action, texts) in rows {
+        let output = run(&["service", action, "--help"]);
+        assert_eq!(output.status.code(), Some(0), "{action}: the help exits 0");
+        let help = flat(&String::from_utf8_lossy(&output.stdout));
+        for text in texts {
+            assert!(help.contains(&flat(&text)), "{action}: {text}: {help}");
+        }
+    }
+
+    for (args, text) in [
+        (
+            &["service", "run", "--log-level", "loud"][..],
+            cat.service_run_log_level_unknown("loud"),
+        ),
+        (
+            &["service", "logs", "--since", "soon"][..],
+            cat.service_logs_since_invalid("soon"),
+        ),
+    ] {
+        let output = run(args);
+        let stderr = flat(&String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(&flat(&text)), "{args:?}: {text}: {stderr}");
+    }
+}

@@ -513,6 +513,24 @@ fn abandon_start(child: &mut Child, tracked: &fixture_log::Tracked) {
     tracked.log_stop(end);
 }
 
+/// The `JOURNAL_STREAM` value of one pipe end: `<device>:<inode>`.
+///
+/// The read goes through a duplicate of the descriptor, as the service
+/// reads its own fd 2.
+#[cfg(unix)]
+fn journal_stream_of(writer: &std::io::PipeWriter) -> String {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    let owned = writer
+        .as_fd()
+        .try_clone_to_owned()
+        .expect("duplicate the pipe end");
+    let metadata = std::fs::File::from(owned)
+        .metadata()
+        .expect("the metadata of the pipe end");
+    format!("{}:{}", metadata.dev(), metadata.ino())
+}
+
 /// Every raw byte that one service wrote before it stopped.
 ///
 /// [`ServiceProcess::stop_and_collect`] is the only source of this value.
@@ -605,6 +623,20 @@ pub struct ServiceProcessBuilder {
     data_dir: std::path::PathBuf,
     env_vars: Vec<(String, String)>,
     discovery: LocalDiscovery,
+    args: Vec<String>,
+    stderr: StderrMode,
+    wait_for_ready: bool,
+}
+
+/// How the harness connects the stderr of the service.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StderrMode {
+    /// A pipe that `spawn` creates.
+    Piped,
+    /// A pipe of the harness, named in `JOURNAL_STREAM` as the device
+    /// and inode of its write end. The service then takes stderr for
+    /// the journal stream and prefixes each line.
+    JournalStream,
 }
 
 #[allow(dead_code)]
@@ -626,9 +658,34 @@ impl ServiceProcessBuilder {
         self
     }
 
+    /// Add one argument after `service run`, such as `--log-level`.
+    pub fn arg(mut self, arg: &str) -> Self {
+        self.args.push(arg.to_string());
+        self
+    }
+
+    /// Present the stderr pipe as the journal stream.
+    ///
+    /// The harness creates the pipe and names its write end in
+    /// `JOURNAL_STREAM`, as the systemd user manager does. The service
+    /// then prefixes each line with the `<N>` priority.
+    pub fn stderr_as_journal_stream(mut self) -> Self {
+        self.stderr = StderrMode::JournalStream;
+        self
+    }
+
+    /// Return right after the spawn, without the wait for the ready
+    /// line. A case whose level hides the `info` lines uses this. Such a
+    /// case waits for the service on its own, for example with `lptr
+    /// status`. The port of the process is then 0.
+    pub fn without_ready_wait(mut self) -> Self {
+        self.wait_for_ready = false;
+        self
+    }
+
     /// Spawn the service and wait for the ready line.
     pub fn start(self) -> ServiceProcess {
-        ServiceProcess::start_inner(&self.data_dir, &self.env_vars, self.discovery)
+        ServiceProcess::start_inner(&self)
     }
 }
 
@@ -640,70 +697,91 @@ impl ServiceProcess {
             data_dir: data_dir.to_path_buf(),
             env_vars: Vec::new(),
             discovery: LocalDiscovery::Platform,
+            args: Vec::new(),
+            stderr: StderrMode::Piped,
+            wait_for_ready: true,
         }
     }
 
-    /// Spawn `lptr service run` and wait for the ready line on stdout.
+    /// Spawn `lptr service run` and wait for the ready line on stderr.
     ///
     /// Returns the running process with the bound port. Panics when the
     /// service does not print the ready line within 15 seconds. Both stdout
     /// and stderr are captured in background threads and available via
-    /// `captured_stdout` and `captured_stderr`.
+    /// `captured_stdout` and `captured_stderr`. The service writes every
+    /// log line on stderr; stdout stays empty.
     #[allow(dead_code)]
     pub fn start(data_dir: &std::path::Path) -> Self {
-        Self::start_inner(data_dir, &[], LocalDiscovery::Platform)
+        Self::builder(data_dir).start()
     }
 
-    /// Internal constructor shared by `start` and the builder.
-    fn start_inner(
-        data_dir: &std::path::Path,
-        extra_env: &[(String, String)],
-        discovery: LocalDiscovery,
-    ) -> Self {
+    /// Internal constructor of the builder.
+    fn start_inner(builder: &ServiceProcessBuilder) -> Self {
+        let discovery = builder.discovery;
         let mut cmd = service_command(discovery);
         with_test_history(&mut cmd);
-        cmd.env("LPTR_DATA_DIR", data_dir)
+        cmd.env("LPTR_DATA_DIR", &builder.data_dir)
             .args(["service", "run"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .args(&builder.args)
+            .stdout(Stdio::piped());
+        // The stderr pipe. In the journal form the harness creates the
+        // pipe. The device and inode of its write end are then known
+        // before the spawn, and they go into `JOURNAL_STREAM`.
+        let mut journal_reader = None;
+        match builder.stderr {
+            StderrMode::Piped => {
+                cmd.stderr(Stdio::piped());
+            }
+            StderrMode::JournalStream => {
+                let (reader, writer) = std::io::pipe().expect("a pipe for stderr");
+                cmd.env("JOURNAL_STREAM", journal_stream_of(&writer));
+                cmd.stderr(writer);
+                journal_reader = Some(reader);
+            }
+        }
         if discovery == LocalDiscovery::Blocked {
             // An invalid address stops the contact with the system bus.
             // The Avahi client of the Service then reaches no daemon.
             let bus = format!("unix:path=/nonexistent-{}", std::process::id());
             cmd.env("DBUS_SYSTEM_BUS_ADDRESS", bus);
         }
-        for (key, value) in extra_env {
+        for (key, value) in &builder.env_vars {
             cmd.env(key, value);
         }
         let mut child = cmd.spawn().expect("spawn must succeed");
         let tracked = fixture_log::Tracked::child(&cmd, &child);
 
         let stdout = child.stdout.take().expect("stdout must be piped");
-        let stderr = child.stderr.take().expect("stderr must be piped");
+        let stderr: Box<dyn Read + Send> = match journal_reader {
+            Some(reader) => Box::new(reader),
+            None => Box::new(child.stderr.take().expect("stderr must be piped")),
+        };
 
-        // Buffer stderr in the background, as bytes and as lines.
+        // Buffer stderr in the background, as bytes and as lines. The
+        // channel lets the constructor wait for the ready line. The line
+        // carries the time and the level of the log sink. Under the
+        // journal stream it also carries the `<N>` priority prefix.
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stderr_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr_read_error = Arc::new(Mutex::new(None));
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
         let stderr_reader = capture_stream_with_error(
             stderr,
             Arc::clone(&stderr_bytes),
             Arc::clone(&stderr_lines),
-            None,
+            Some(tx),
             Some(Arc::clone(&stderr_read_error)),
         );
 
-        // Buffer stdout the same way. The channel lets the constructor
-        // wait for the ready line.
+        // Buffer stdout the same way.
         let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stdout_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stdout_read_error = Arc::new(Mutex::new(None));
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
         let stdout_reader = capture_stream_with_error(
             stdout,
             Arc::clone(&stdout_bytes),
             Arc::clone(&stdout_lines),
-            Some(tx),
+            None,
             Some(Arc::clone(&stdout_read_error)),
         );
 
@@ -711,36 +789,42 @@ impl ServiceProcess {
         let deadline = std::time::Instant::now() + timeout;
         let mut port = 0u16;
 
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                abandon_start(&mut child, &tracked);
-                panic!("service did not print ready line within {timeout:?}");
-            }
-            match rx.recv_timeout(remaining) {
-                Ok(line) if line.contains("service ready:") => {
-                    if let Some(port_str) = line.rsplit("port ").next() {
-                        port = port_str
-                            .trim()
-                            .parse()
-                            .expect("port in ready line must be a number");
-                    }
-                    break;
-                }
-                Ok(_) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+        if builder.wait_for_ready {
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
                     abandon_start(&mut child, &tracked);
                     panic!("service did not print ready line within {timeout:?}");
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    abandon_start(&mut child, &tracked);
-                    panic!("service stdout closed before ready line");
+                match rx.recv_timeout(remaining) {
+                    Ok(line) if line.contains("service ready:") => {
+                        if let Some(port_str) = line.rsplit("port ").next() {
+                            port = port_str
+                                .trim()
+                                .parse()
+                                .expect("port in ready line must be a number");
+                        }
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        abandon_start(&mut child, &tracked);
+                        panic!("service did not print ready line within {timeout:?}");
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        abandon_start(&mut child, &tracked);
+                        panic!("service stderr closed before ready line");
+                    }
                 }
             }
         }
         // The listener binds every IPv4 address on the port of the ready
         // line.
-        let tracked = tracked.listen(format!("0.0.0.0:{port}"));
+        let tracked = if port == 0 {
+            tracked
+        } else {
+            tracked.listen(format!("0.0.0.0:{port}"))
+        };
         tracked.log_start();
 
         ServiceProcess {
@@ -899,9 +983,8 @@ impl ServiceProcess {
 
     /// Wait for one line of the service log.
     ///
-    /// The check reads both streams. The service prints its operator
-    /// diagnostics on stderr, and the tracing subscriber writes its
-    /// records on stdout.
+    /// The check reads both streams. The log sink of the service writes
+    /// every line on stderr; stdout stays empty.
     ///
     /// Returns the first line that holds the text, or `None` at the
     /// bound. The reader threads buffer the lines, and they can lag
@@ -1082,4 +1165,377 @@ pub fn holds_local_row(paths_out: &str) -> bool {
         .lines()
         .filter_map(|line| line.trim_start_matches('*').split_whitespace().next())
         .any(|network| network == LOCAL_NETWORK)
+}
+
+// ---------------------------------------------------------------------------
+// A silent Service
+// ---------------------------------------------------------------------------
+
+/// A socket at the place of the Service that accepts each connection
+/// and never answers.
+///
+/// [`SilentService::closing`] closes each connection at once instead.
+/// [`SilentService::answering`] reads one request and writes one frame.
+#[allow(dead_code)]
+pub struct SilentService {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    path: std::path::PathBuf,
+}
+
+/// What the socket of a [`SilentService`] does with a connection.
+#[derive(Clone)]
+enum SilentMode {
+    /// Hold the connection and send nothing.
+    Hold,
+    /// Close the connection at once.
+    Close,
+    /// Read one request, write these bytes, and hold the connection.
+    Answer(Vec<u8>),
+}
+
+#[allow(dead_code)]
+impl SilentService {
+    /// Bind the socket of `data_dir` and accept on a thread of its own.
+    pub fn listen(data_dir: &Path) -> Self {
+        Self::start(data_dir, SilentMode::Hold)
+    }
+
+    /// Bind the socket of `data_dir` and close each connection at once.
+    pub fn closing(data_dir: &Path) -> Self {
+        Self::start(data_dir, SilentMode::Close)
+    }
+
+    /// Bind the socket of `data_dir`, read one request of each
+    /// connection, and answer with the frame `frame`.
+    pub fn answering(data_dir: &Path, frame: Vec<u8>) -> Self {
+        Self::start(data_dir, SilentMode::Answer(frame))
+    }
+
+    fn start(data_dir: &Path, mode: SilentMode) -> Self {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let path = data_dir.join("lptr.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !flag.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                };
+                match &mode {
+                    SilentMode::Hold => held.push(stream),
+                    SilentMode::Close => drop(stream),
+                    SilentMode::Answer(frame) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut length = [0u8; 4];
+                        if stream.read_exact(&mut length).is_ok() {
+                            let mut request = vec![0u8; u32::from_be_bytes(length) as usize];
+                            if stream.read_exact(&mut request).is_ok() {
+                                let _ = stream.write_all(frame);
+                            }
+                        }
+                        held.push(stream);
+                    }
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+            path,
+        }
+    }
+}
+
+impl Drop for SilentService {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A socket at the place of the Service with a full backlog.
+///
+/// The socket listens with a backlog of zero and never accepts. Held
+/// connections fill the queue, so the next connect fails at once with
+/// `EAGAIN`. That is a reachable Service that takes no connection.
+#[allow(dead_code)]
+pub struct FullBacklogService {
+    _listener: socket2::Socket,
+    _held: Vec<socket2::Socket>,
+    path: std::path::PathBuf,
+}
+
+#[allow(dead_code)]
+impl FullBacklogService {
+    /// Bind the socket of `data_dir` and fill its backlog.
+    pub fn listen(data_dir: &Path) -> Self {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let path = data_dir.join("lptr.sock");
+        let address = SockAddr::unix(&path).unwrap();
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&address).unwrap();
+        listener.listen(0).unwrap();
+        let mut held = Vec::new();
+        loop {
+            assert!(held.len() < 256, "the backlog must fill");
+            let socket = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            match socket.connect(&address) {
+                Ok(()) => held.push(socket),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("an unexpected connect error: {error}"),
+            }
+        }
+        Self {
+            _listener: listener,
+            _held: held,
+            path,
+        }
+    }
+}
+
+impl Drop for FullBacklogService {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fake manager tools
+// ---------------------------------------------------------------------------
+
+/// Fake `systemctl`, `loginctl`, and `journalctl` scripts on a folder
+/// for `PATH`.
+///
+/// Each script appends its name and its arguments as one line to a
+/// record file. It then answers as the builder set it. A manager script
+/// joins its arguments with `|` and matches each complete list of the
+/// manager table. Each argument and the count of arguments must match.
+/// `show` permits two property sets: the active state of the foreground
+/// check and the full set of the status read. An argument list outside
+/// the table fails with exit 2 and a stderr line, as the real tool
+/// would. The `journalctl` script prints two JSON lines and
+/// exits with the code of the builder. A test puts the folder first on
+/// `PATH` and reads [`FakeTools::records`].
+#[allow(dead_code)]
+pub struct FakeTools {
+    dir: tempfile::TempDir,
+    record: std::path::PathBuf,
+}
+
+/// The answers of the fake tools.
+#[allow(dead_code)]
+pub struct FakeToolsBuilder {
+    /// The word of `is-system-running`; `None` writes no `systemctl`.
+    state: Option<String>,
+    /// The output of `show`.
+    show: String,
+    /// The answer of `show-user -p Linger`.
+    linger: bool,
+    /// The `systemctl` argument lists that fail, with the exit code and
+    /// the stderr line of each.
+    failing: Vec<(String, i32, String)>,
+    /// The exit code of `journalctl`; `None` writes no `journalctl`.
+    journalctl_exit: Option<i32>,
+}
+
+/// The two lines that the fake `journalctl` prints, as `-o json` would.
+#[allow(dead_code)]
+pub const FAKE_JOURNAL_LINES: [&str; 2] = [
+    r#"{"PRIORITY":"6","MESSAGE":"service ready: abcdefghijkl port 11010"}"#,
+    r#"{"PRIORITY":"4","MESSAGE":"inbound connection closed: refused"}"#,
+];
+
+/// The two `show` forms of the manager table, one property set each:
+/// the foreground check and the status read.
+const SHOW_FORMS: [&str; 2] = [
+    "--user|show|-p|ActiveState|lptr.service",
+    "--user|show|-p|LoadState,UnitFileState,ActiveState,SubState,MainPID,\
+     NRestarts,ExecMainCode,ExecMainStatus,ExecStart|lptr.service",
+];
+
+#[allow(dead_code)]
+impl FakeToolsBuilder {
+    /// The state word of `systemctl --user is-system-running`.
+    pub fn state(mut self, state: &str) -> Self {
+        self.state = Some(state.to_string());
+        self
+    }
+
+    /// Write no `systemctl` script.
+    pub fn without_systemctl(mut self) -> Self {
+        self.state = None;
+        self
+    }
+
+    /// The property lines of `systemctl --user show`.
+    pub fn show(mut self, properties: &str) -> Self {
+        self.show = properties.to_string();
+        self
+    }
+
+    /// The answer of `loginctl`: `enable-linger` fails and the readback
+    /// prints `Linger=no` when `linger` is false.
+    pub fn linger(mut self, linger: bool) -> Self {
+        self.linger = linger;
+        self
+    }
+
+    /// The `systemctl` call with this complete argument list, such as
+    /// `--user enable --now lptr.service`, writes `stderr` and exits
+    /// with `code`. The arguments are the words of `args`.
+    pub fn fail(mut self, args: &str, code: i32, stderr: &str) -> Self {
+        self.failing
+            .push((args.to_string(), code, stderr.to_string()));
+        self
+    }
+
+    /// The exit code of `journalctl`.
+    pub fn journalctl_exit(mut self, code: i32) -> Self {
+        self.journalctl_exit = Some(code);
+        self
+    }
+
+    /// Write no `journalctl` script.
+    pub fn without_journalctl(mut self) -> Self {
+        self.journalctl_exit = None;
+        self
+    }
+
+    /// Write the scripts.
+    pub fn write(self) -> FakeTools {
+        let dir = tempfile::TempDir::new().expect("a folder for the fake tools");
+        let record = dir.path().join("records.log");
+        let record_text = record.display();
+        if let Some(state) = &self.state {
+            let state_exit = if state == "running" { 0 } else { 1 };
+            let show = self.show.replace('\'', "'\\''");
+            let failing: String = self
+                .failing
+                .iter()
+                .map(|(args, code, stderr)| {
+                    let stderr = stderr.replace('\'', "'\\''");
+                    let args = args.split_whitespace().collect::<Vec<_>>().join("|");
+                    format!("\"{args}\") printf '%s\\n' '{stderr}' >&2; exit {code} ;;\n")
+                })
+                .collect();
+            write_script(
+                &dir.path().join("systemctl"),
+                &format!(
+                    "#!/bin/sh\n\
+                     echo \"systemctl $*\" >> '{record_text}'\n\
+                     IFS='|'\n\
+                     case \"$*\" in\n\
+                     {failing}\
+                     \"--user|is-system-running\") echo '{state}'; exit {state_exit} ;;\n\
+                     \"{show_active}\"|\"{show_status}\") printf '%s\\n' '{show}'; exit 0 ;;\n\
+                     \"--user|daemon-reload\"|\
+                     \"--user|enable|--now|lptr.service\"|\
+                     \"--user|enable|lptr.service\"|\
+                     \"--user|restart|lptr.service\"|\
+                     \"--user|disable|--now|lptr.service\") exit 0 ;;\n\
+                     *) echo \"fake systemctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
+                     esac\n",
+                    show_active = SHOW_FORMS[0],
+                    show_status = SHOW_FORMS[1],
+                ),
+            );
+        }
+        let linger_exit = if self.linger { 0 } else { 1 };
+        let linger_word = if self.linger { "yes" } else { "no" };
+        write_script(
+            &dir.path().join("loginctl"),
+            &format!(
+                "#!/bin/sh\n\
+                 echo \"loginctl $*\" >> '{record_text}'\n\
+                 uid=$(id -u)\n\
+                 IFS='|'\n\
+                 case \"$*\" in\n\
+                 \"enable-linger\") exit {linger_exit} ;;\n\
+                 \"show-user|$uid|-p|Linger\") echo 'Linger={linger_word}'; exit 0 ;;\n\
+                 *) echo \"fake loginctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
+                 esac\n"
+            ),
+        );
+        if let Some(code) = self.journalctl_exit {
+            let lines = FAKE_JOURNAL_LINES
+                .iter()
+                .map(|line| format!("'{line}'"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            write_script(
+                &dir.path().join("journalctl"),
+                &format!(
+                    "#!/bin/sh\n\
+                     echo \"journalctl $*\" >> '{record_text}'\n\
+                     printf '%s\\n' {lines}\n\
+                     exit {code}\n"
+                ),
+            );
+        }
+        FakeTools { dir, record }
+    }
+}
+
+/// Write one executable script.
+fn write_script(path: &Path, text: &str) {
+    std::fs::write(path, text).expect("write the fake tool");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("mark the fake tool executable");
+}
+
+#[allow(dead_code)]
+impl FakeTools {
+    /// A builder with a running manager, an active unit, and linger on.
+    pub fn builder() -> FakeToolsBuilder {
+        FakeToolsBuilder {
+            state: Some("running".to_string()),
+            show: "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\n\
+                   SubState=running\nMainPID=4242\nNRestarts=0\nExecMainCode=0\n\
+                   ExecMainStatus=0\n"
+                .to_string(),
+            linger: true,
+            failing: Vec::new(),
+            journalctl_exit: Some(0),
+        }
+    }
+
+    /// The folder of the scripts.
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// A `PATH` value with the script folder first.
+    ///
+    /// With `only` the value holds the script folder alone, so that no
+    /// real tool is found.
+    pub fn path_env(&self, only: bool) -> String {
+        let dir = self.dir.path().display();
+        if only {
+            return dir.to_string();
+        }
+        match std::env::var("PATH") {
+            Ok(path) if !path.is_empty() => format!("{dir}:{path}"),
+            _ => dir.to_string(),
+        }
+    }
+
+    /// The recorded calls, one line each: `<tool> <arguments>`.
+    pub fn records(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.record)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
 }

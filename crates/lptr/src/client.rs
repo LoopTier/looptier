@@ -204,6 +204,15 @@ pub enum ClientError {
     #[error("the service did not answer within {0} seconds. Restart it with: lptr service run")]
     NoReply(u64),
 
+    /// A service socket exists, and the connect to it failed at once.
+    ///
+    /// A full backlog (`EAGAIN`) and every connect error other than a
+    /// missing socket or a refused connection give this error. A service
+    /// may run, so a caller never reads this error as a stopped service.
+    /// A `debug` line keeps the cause of the operating system.
+    #[error("the service did not accept the connection. Restart it with: lptr service run")]
+    Busy,
+
     /// The service closed a reply stream before the final message.
     ///
     /// A long command reads a stream of updates. The service can stop
@@ -227,18 +236,52 @@ pub enum ClientError {
 
 /// Connect to the service IPC socket.
 ///
-/// Returns the connected stream. Returns [`ClientError::NoService`] when
-/// the socket does not exist or the connection times out within 2 seconds.
+/// Returns the connected stream. A socket that does not exist gives
+/// [`ClientError::NoService`]. The connect itself runs under a bound of
+/// [`CLIENT_CONNECT_TIMEOUT_SECS`], and [`connect_outcome`] reads its
+/// result.
 async fn connect(data_dir: &Path) -> Result<UnixStream, ClientError> {
     let sock_path = data_dir.join("lptr.sock");
     if !sock_path.exists() {
         return Err(ClientError::NoService);
     }
     let timeout = Duration::from_secs(CLIENT_CONNECT_TIMEOUT_SECS);
-    match tokio::time::timeout(timeout, UnixStream::connect(&sock_path)).await {
+    connect_outcome(tokio::time::timeout(timeout, UnixStream::connect(&sock_path)).await)
+}
+
+/// Read the result of one bounded connect to the service socket.
+///
+/// Only a missing socket and a refused connection mean that no service
+/// runs. Both give [`ClientError::NoService`]. A socket file without a
+/// listener refuses the connection.
+///
+/// Every other result means that a service may run. A connect past the
+/// bound gives [`ClientError::NoReply`] with the bound. A full backlog
+/// (`EAGAIN`) and every other connect error give [`ClientError::Busy`].
+/// The caller thus never reads a busy service as a stopped one. The
+/// command prints the message of the catalog, not the text of the
+/// operating system. A `debug` line keeps that text
+/// ([`lptr_log::catalog::CLIENT_CONNECT_FAILED`]). A client process
+/// installs no log sink, so that line reaches no output.
+fn connect_outcome<T>(
+    outcome: Result<std::io::Result<T>, tokio::time::error::Elapsed>,
+) -> Result<T, ClientError> {
+    use std::io::ErrorKind;
+    match outcome {
         Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(_)) => Err(ClientError::NoService),
-        Err(_) => Err(ClientError::NoService),
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Err(ClientError::NoService)
+        }
+        Ok(Err(error)) => {
+            lptr_log::emit!(lptr_log::catalog::CLIENT_CONNECT_FAILED, error = error);
+            Err(ClientError::Busy)
+        }
+        Err(_) => Err(ClientError::NoReply(CLIENT_CONNECT_TIMEOUT_SECS)),
     }
 }
 
@@ -1713,5 +1756,74 @@ mod tests {
             "the result read waits through the silence"
         );
         service.await.expect("the service task must finish");
+    }
+
+    /// Only a missing socket and a refused connection read as no
+    /// service. A connect past its bound, a full backlog (`EAGAIN`), and
+    /// another connect error read as a service that may run. A connect
+    /// error gives `Busy` and keeps its cause in one `debug` line. A real socket
+    /// file without a listener refuses the connection.
+    ///
+    /// The clock is paused, so the bound of the connect passes at once.
+    ///
+    /// Falsification: map `Err(_)` of the bound to `NoService` in
+    /// `connect_outcome`. The timeout assertion goes RED. Map a connect
+    /// error to `ClientError::Io` again. The busy assertion goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_missing_or_refused_socket_reads_as_no_service() {
+        use std::io::{Error, ErrorKind};
+        let refused = connect_outcome::<()>(Ok(Err(Error::from(ErrorKind::ConnectionRefused))));
+        assert!(
+            matches!(refused, Err(ClientError::NoService)),
+            "{refused:?}"
+        );
+        let missing = connect_outcome::<()>(Ok(Err(Error::from(ErrorKind::NotFound))));
+        assert!(
+            matches!(missing, Err(ClientError::NoService)),
+            "{missing:?}"
+        );
+
+        for (case, error) in [
+            ("a full backlog", Error::from_raw_os_error(libc::EAGAIN)),
+            (
+                "another connect error",
+                Error::from(ErrorKind::PermissionDenied),
+            ),
+        ] {
+            let cause = error.to_string();
+            let (outcome, lines) =
+                lptr_log::capture::lines(|| connect_outcome::<()>(Ok(Err(error))));
+            assert!(
+                matches!(outcome, Err(ClientError::Busy)),
+                "{case} is a busy service: {outcome:?}"
+            );
+            let lines: Vec<(&str, String)> = lines
+                .into_iter()
+                .map(|(level, text)| (level.as_str(), text))
+                .collect();
+            assert_eq!(
+                lines,
+                [(
+                    "DEBUG",
+                    format!("connect to the service socket failed: {cause}")
+                )],
+                "{case} keeps its cause at debug"
+            );
+        }
+        let elapsed = tokio::time::timeout(
+            Duration::from_secs(CLIENT_CONNECT_TIMEOUT_SECS),
+            std::future::pending::<std::io::Result<()>>(),
+        )
+        .await;
+        let timed_out = connect_outcome(elapsed);
+        assert!(
+            matches!(timed_out, Err(ClientError::NoReply(secs)) if secs == CLIENT_CONNECT_TIMEOUT_SECS),
+            "a connect past its bound is no stopped service: {timed_out:?}"
+        );
+
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        drop(std::os::unix::net::UnixListener::bind(dir.path().join("lptr.sock")).unwrap());
+        let stale = connect(dir.path()).await;
+        assert!(matches!(stale, Err(ClientError::NoService)), "{stale:?}");
     }
 }

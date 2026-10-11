@@ -32,8 +32,6 @@ error-identity-signer-unavailable = berkas identitas { $path } menentukan penand
 # -- Informational messages --
 error-no-data-dir = tidak dapat menentukan direktori data
 error-unexpected-reply = balasan tak terduga
-error-accept = galat penerimaan koneksi: { $detail }
-warn-discovery-unavailable = { $detail }; penemuan tidak tersedia untuk sesi ini, layanan tetap berjalan tanpanya
 
 # -- Discovery output --
 header-point = TITIK
@@ -98,8 +96,6 @@ msg-point-removed = titik dihapus
 msg-point-removed-hint = untuk menautkan titik lagi, jalankan `lptr control request <point>` atau `lptr grant add <point>`
 msg-pick-prompt = Pilih 1, 2, atau 3:
 msg-link-denied-or-failed = tujuan menolak atau verifikasi gagal
-msg-handshake-rejections-one = 1 jabat tangan ditolak dalam detik terakhir
-msg-handshake-rejections = { $count } jabat tangan ditolak dalam detik terakhir
 error-ping-connection-failed = koneksi ke rekan gagal
 
 # -- Internal error codes --

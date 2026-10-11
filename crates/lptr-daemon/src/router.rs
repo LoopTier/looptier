@@ -1505,10 +1505,10 @@ fn apply_network(
             daemon
                 .invalidate_session(&request)
                 .map_err(crate::admission_error_to_dial)?;
-            tracing::info!(
-                network = %daemon.network_name(&live.network),
-                wanted = %daemon.network_name(wanted),
-                "closed a session with no open stream for a dial over another network"
+            lptr_log::emit!(
+                lptr_log::catalog::SESSION_CLOSED_FOR_OTHER_NETWORK,
+                network = live.network.log_name(),
+                wanted = wanted.log_name()
             );
             Ok(None)
         }
@@ -2032,12 +2032,18 @@ fn rollback_profile(daemon: &Daemon, profile_id: &str, net_dir: Option<&std::pat
     if let Ok(mut reg) = daemon.network_registry().lock()
         && let Err(e) = reg.remove_by_id(profile_id)
     {
-        tracing::warn!("rollback registry remove: {e}");
+        lptr_log::emit!(
+            lptr_log::catalog::ROLLBACK_REGISTRY_REMOVE_FAILED,
+            error = e
+        );
     }
     if let Some(dir) = net_dir
         && let Err(e) = std::fs::remove_dir_all(dir)
     {
-        tracing::warn!("rollback directory remove: {e}");
+        lptr_log::emit!(
+            lptr_log::catalog::ROLLBACK_DIRECTORY_REMOVE_FAILED,
+            error = e
+        );
     }
 }
 

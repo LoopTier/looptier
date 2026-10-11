@@ -32,8 +32,6 @@ error-identity-signer-unavailable = ID ファイル { $path } は署名者 "{ $s
 # -- Informational messages --
 error-no-data-dir = データディレクトリを特定できません
 error-unexpected-reply = 予期しない応答
-error-accept = 接続の受け入れでエラーが発生しました: { $detail }
-warn-discovery-unavailable = { $detail }。今回の実行では検出機能を利用できません。サービスは検出機能なしで続行します
 
 # -- Discovery output --
 header-point = ポイント
@@ -98,8 +96,6 @@ msg-point-removed = ポイントを削除しました
 msg-point-removed-hint = ポイントを再度リンクするには、`lptr control request <point>` または `lptr grant add <point>` を実行してください
 msg-pick-prompt = 1、2、3 のいずれかを選択してください:
 msg-link-denied-or-failed = 対象がリクエストを拒否したか、検証に失敗しました
-msg-handshake-rejections-one = 直前の1秒間に1件のハンドシェイクが拒否されました
-msg-handshake-rejections = 直前の1秒間に { $count } 件のハンドシェイクが拒否されました
 error-ping-connection-failed = 相手への接続に失敗しました
 
 # -- Internal error codes --

@@ -102,6 +102,47 @@ pub const NETWORK_CLOSE_DEADLINE: Duration = Duration::from_secs(8);
 /// time, so the bound covers all of them.
 const OVERLAY_TASK_DEADLINE: Duration = Duration::from_secs(2);
 
+/// The time bound for the rejoin task at shutdown.
+///
+/// The rejoin of the saved profiles runs on a task of its own. The stop
+/// sets the shutdown flag, and the task then ends at its next check.
+/// A blocking join has no cancel point, so the wait carries this bound.
+pub const REJOIN_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// The shared time bound for the end of the Session tasks and the stop
+/// hook at shutdown.
+///
+/// The first stop step clears the Session table. Each Session task then
+/// ends and drops its stream. The stop waits for those ends, so the
+/// discovery teardown starts after the streams close. At the bound the
+/// stop cancels each Session task that still runs. The hook of
+/// [`Daemon::shutdown_then`] then gets the rest of the same bound. The
+/// bound is the five seconds that a Service stop gives a process before
+/// `SIGKILL`.
+pub const SESSION_STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// The time bound for the drops of the cancelled Session tasks.
+///
+/// A cancel drops the future of a task, and with it its stream, when the
+/// runtime next runs the task. The stop waits for those drops before
+/// its hook. A task that blocks its thread holds the drop, so this wait
+/// carries its own bound. At the bound the stop logs the number of tasks
+/// that still run, and it goes on.
+///
+/// Tokio drives its timers on a worker thread of the runtime. This bound
+/// and [`SESSION_STOP_WAIT`] thus hold only while one worker thread is
+/// free. A Session task that blocks a worker thread is a defect. Such a
+/// task runs its blocking step with `spawn_blocking`.
+pub const SESSION_CANCEL_WAIT: Duration = Duration::from_secs(1);
+
+/// The time bound for the stop of the clipboard actor at shutdown.
+///
+/// The actor waits [`lptr_cap_clipboard::ACTOR_STOP_WAIT`] for its own
+/// thread. This value adds one second, so the step stays bounded when
+/// the blocking task itself is late.
+pub const CLIPBOARD_STOP_WAIT: Duration =
+    Duration::from_secs(lptr_cap_clipboard::ACTOR_STOP_WAIT.as_secs() + 1);
+
 /// The first wait of an overlay accept loop after a failed listen.
 ///
 /// A failed listen of an open stack can succeed on a later call. The
@@ -183,15 +224,20 @@ async fn abandon_tailscale_join(log: Arc<lptr_transport::tailscale::NodeLog>, pr
     let closer = tokio::task::spawn_blocking(move || log.abandon_join());
     match tokio::time::timeout(NETWORK_ABANDON_DEADLINE, closer).await {
         Ok(Ok(true)) => {}
-        Ok(Ok(false)) => tracing::warn!(
-            "the abandoned join of profile {profile_id} found no node to close; \
-             the join call closes it"
+        Ok(Ok(false)) => lptr_log::emit!(
+            lptr_log::catalog::ABANDONED_JOIN_NO_NODE,
+            profile = profile_id
         ),
         Ok(Err(e)) => {
-            tracing::warn!("the close of the abandoned join of profile {profile_id} stopped: {e}");
+            lptr_log::emit!(
+                lptr_log::catalog::ABANDONED_JOIN_CLOSE_STOPPED,
+                profile = profile_id,
+                error = e
+            );
         }
-        Err(_) => tracing::warn!(
-            "the abandoned join of profile {profile_id} did not close within the deadline"
+        Err(_) => lptr_log::emit!(
+            lptr_log::catalog::ABANDONED_JOIN_PAST_DEADLINE,
+            profile = profile_id
         ),
     }
 }
@@ -582,6 +628,9 @@ pub struct Daemon {
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     /// Per-peer admission and completion owners, independent of table metadata.
     session_admissions: session_lifecycle::AdmissionMap,
+    /// The count of the running Session tasks. A Service stop waits for
+    /// zero before its hook.
+    session_tasks: session_lifecycle::SessionTasks,
     /// The admission places that the candidates of each Point hold.
     ///
     /// The Service holds one candidate of each dialer of a Point in
@@ -656,6 +705,10 @@ pub struct Daemon {
     /// The armed step pauses of the Service. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     step_pauses: session_lifecycle::StepPauses,
+    /// The join results that a unit test hands the rejoin loop, by
+    /// profile ID. The loop takes a result in place of a real join.
+    #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+    rejoin_results: Mutex<HashMap<String, RejoinResult>>,
     /// The key update triggers of a new Session. Test use only.
     ///
     /// A simulation lowers the volume trigger, so a short flow crosses
@@ -1320,7 +1373,11 @@ impl StreamGate {
         match store.add_link(peer, &key, &name, lptr_trust::store::now_unix()) {
             Ok(()) => GateAnswer::GrantWritten,
             Err(error) => {
-                tracing::warn!(peer = %peer.short(), "the reverse link write failed: {error}");
+                lptr_log::emit!(
+                    lptr_log::catalog::REVERSE_LINK_WRITE_FAILED,
+                    error = lptr_log::RelText::new(store.data_dir(), &error),
+                    peer = lptr_log::ShortId::new(peer.short())
+                );
                 GateAnswer::StoreFailed
             }
         }
@@ -1964,6 +2021,7 @@ impl Daemon {
             discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
             session_channels: Arc::new(Mutex::new(HashMap::new())),
             session_admissions: Mutex::new(HashMap::new()),
+            session_tasks: session_lifecycle::SessionTasks::new(),
             admission_places: Arc::new(Mutex::new(HashMap::new())),
             connections: Arc::new(Mutex::new(HashMap::new())),
             network_registry,
@@ -2005,6 +2063,8 @@ impl Daemon {
             files_write_end_bound: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             files_input_hold: Mutex::new(None),
+            #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+            rejoin_results: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2761,10 +2821,11 @@ impl Daemon {
                         // of Tailscale retires a listener at a record
                         // of another shape. The next listen then builds
                         // a new one.
-                        tracing::warn!(
-                            "overlay accept error on profile {overlay_profile_id}: {e}; \
-                             the next listen follows in {} s",
-                            retry.as_secs()
+                        lptr_log::emit!(
+                            lptr_log::catalog::OVERLAY_ACCEPT_ERROR,
+                            profile = overlay_profile_id,
+                            error = e,
+                            seconds = retry.as_secs()
                         );
                         tokio::time::sleep(retry).await;
                         retry = (retry * 2).min(OVERLAY_LISTEN_RETRY_MAX);
@@ -2889,6 +2950,7 @@ impl Daemon {
             {
                 break;
             }
+            log_profile_name(&profile.id, &profile.display_name);
 
             // When the profile type is not compiled in, record an error
             // state and move on. The profile data stays in the registry
@@ -2907,9 +2969,10 @@ impl Daemon {
                 if let Ok(mut reg) = self.network_registry().lock() {
                     reg.set_state(&profile.id, network::NetworkState::Error, None);
                 }
-                eprintln!(
-                    "profile {} skipped: {} support is not compiled in",
-                    profile.display_name, profile.network_type
+                lptr_log::emit!(
+                    lptr_log::catalog::PROFILE_SKIPPED_NOT_COMPILED,
+                    profile = profile.id,
+                    network_type = profile.network_type
                 );
                 continue;
             }
@@ -2922,8 +2985,15 @@ impl Daemon {
                 let _ = &data_dir;
                 continue;
             }
+            // A unit test hands the loop the result of a join.
+            #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+            let injected = self.take_rejoin_result(&profile.id);
+            #[cfg(all(not(test), any(feature = "net-tailscale", feature = "net-easytier")))]
+            let injected: Option<RejoinResult> = None;
             #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
-            let result: Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> = {
+            let result: RejoinResult = if let Some(result) = injected {
+                result
+            } else {
                 let state_dir = data_dir.join("net").join(&profile.id);
                 let fp = match self.network_registry().lock() {
                     Ok(r) => r.file_profile(&profile.id).cloned(),
@@ -2945,7 +3015,11 @@ impl Daemon {
                             if let Ok(mut reg) = self.network_registry().lock() {
                                 reg.set_state(&profile.id, network::NetworkState::Error, None);
                             }
-                            eprintln!("profile {} secret read failed: {e}", profile.display_name);
+                            lptr_log::emit!(
+                                lptr_log::catalog::PROFILE_SECRET_READ_FAILED,
+                                profile = profile.id,
+                                error = e
+                            );
                             continue;
                         }
                     }
@@ -3102,13 +3176,13 @@ impl Daemon {
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Joining, None);
                     }
-                    eprintln!("rejoined profile: {}", profile.display_name);
+                    log_rejoin_outcome(&profile.id, &data_dir, Ok(()));
                 }
                 Err(e) => {
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Error, None);
                     }
-                    eprintln!("profile {} failed to rejoin: {e}", profile.display_name);
+                    log_rejoin_outcome(&profile.id, &data_dir, Err(&e));
                 }
             }
         }
@@ -3156,10 +3230,13 @@ impl Daemon {
         while let Some(closed) = closes.join_next().await {
             match closed {
                 Ok((_, true)) => {}
-                Ok((profile_id, false)) => tracing::warn!(
-                    "the overlay stack of profile {profile_id} did not close within the deadline"
+                Ok((profile_id, false)) => lptr_log::emit!(
+                    lptr_log::catalog::OVERLAY_STACK_PAST_DEADLINE,
+                    profile = profile_id
                 ),
-                Err(e) => tracing::warn!("the close of an overlay stack stopped: {e}"),
+                Err(e) => {
+                    lptr_log::emit!(lptr_log::catalog::OVERLAY_STACK_CLOSE_STOPPED, error = e)
+                }
             }
         }
         let mut joins = tokio::task::JoinSet::new();
@@ -3290,6 +3367,90 @@ impl Daemon {
         if let Ok(mut sessions) = self.sessions.lock() {
             *sessions = lptr_secure::session::SessionTable::new(self.identity.device_id().clone());
         }
+    }
+
+    /// Run the stop of this Service, in order.
+    ///
+    /// The steps are the first stop step of `service run`:
+    ///
+    /// 1. End every Session ([`Daemon::stop_sessions`]): the shutdown
+    ///    flag blocks the pending admissions, the command channels drop,
+    ///    and the Session table clears. The stop then waits for the end
+    ///    of each Session task under [`SESSION_STOP_WAIT`]. At that bound
+    ///    it cancels each task that still runs, and it waits for their
+    ///    drops under [`SESSION_CANCEL_WAIT`].
+    /// 2. Wait for the rejoin task under [`REJOIN_STOP_WAIT`]. The flag
+    ///    of step 1 stops its inserts; this wait lets it end.
+    /// 3. Close every overlay stack ([`Daemon::shutdown_overlays`]).
+    /// 4. Stop the clipboard actor under [`CLIPBOARD_STOP_WAIT`]. The
+    ///    actor gives up an owned selection and joins its thread.
+    ///
+    /// `rejoin` is the task of [`Daemon::rejoin_saved_profiles`], when
+    /// the caller started one. A simulation calls this method. The
+    /// discovery teardown and the socket removal stay with the caller:
+    /// they hold no daemon state. `service run` uses
+    /// [`Daemon::shutdown_then`] to order its discovery teardown.
+    pub async fn shutdown(&self, rejoin: Option<tokio::task::JoinHandle<()>>) {
+        self.shutdown_then(rejoin, || {}).await;
+    }
+
+    /// Run the stop of [`Daemon::shutdown`] and call `sessions_closed`
+    /// between step 1 and step 2.
+    ///
+    /// After step 1 the call waits for the end of every Session task.
+    /// One deadline, [`SESSION_STOP_WAIT`] after the start, covers that
+    /// wait and the hook. At the deadline the call cancels each task that
+    /// still runs. It waits for their drops under [`SESSION_CANCEL_WAIT`].
+    /// Each task drops its stream at its end or at its cancel. The peer
+    /// thus reads the end of the connection before the hook runs. A task
+    /// that blocks its worker thread does not see its cancel. Such a task
+    /// can still run after the cancel wait. The call then logs one `warn`
+    /// line with the count, and the hook runs all the same. The hook runs
+    /// on a blocking thread, and the call waits for it until the deadline.
+    /// A hook that blocks thus holds the later steps until the deadline at
+    /// most.
+    ///
+    /// The stop stays bounded only while one worker thread of the runtime
+    /// is free. Tokio drives its timers on a worker thread. When every
+    /// worker thread is blocked, no deadline fires, and the stop has no
+    /// bound. A Session task that blocks a worker thread is thus a defect.
+    ///
+    /// The caller starts its discovery teardown in the hook. The stop
+    /// order of the Service (Sessions closed, then the discovery
+    /// unregistration) then holds by construction. The teardown still
+    /// runs beside steps 2 to 4, so the stop takes no longer.
+    pub async fn shutdown_then(
+        &self,
+        rejoin: Option<tokio::task::JoinHandle<()>>,
+        sessions_closed: impl FnOnce() + Send + 'static,
+    ) {
+        let deadline = tokio::time::Instant::now() + SESSION_STOP_WAIT;
+        self.stop_sessions();
+        let ended = self.session_tasks.end_by(deadline).await;
+        if ended.cancelled > 0 {
+            lptr_log::emit!(
+                lptr_log::catalog::SESSION_TASKS_CANCELLED,
+                count = ended.cancelled
+            );
+        }
+        if ended.not_ended > 0 {
+            lptr_log::emit!(
+                lptr_log::catalog::SESSION_TASKS_NOT_ENDED,
+                count = ended.not_ended
+            );
+        }
+        let hook = tokio::task::spawn_blocking(sessions_closed);
+        let _ = tokio::time::timeout_at(deadline, hook).await;
+        if let Some(rejoin) = rejoin {
+            let _ = tokio::time::timeout(REJOIN_STOP_WAIT, rejoin).await;
+        }
+        self.shutdown_overlays().await;
+        let clipboard = Arc::clone(&self.clipboard);
+        let _ = tokio::time::timeout(
+            CLIPBOARD_STOP_WAIT,
+            tokio::task::spawn_blocking(move || clipboard.stop()),
+        )
+        .await;
     }
 
     /// Return the link direction of every record that holds a marker.
@@ -3647,7 +3808,7 @@ where
     S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
     if let Err(error) = policy.update_if_due(stream).await {
-        tracing::warn!("key update failed: {error}");
+        lptr_log::emit!(lptr_log::catalog::KEY_UPDATE_FAILED, error = error);
         return Err(error);
     }
     Ok(())
@@ -3659,7 +3820,10 @@ where
 pub fn log_handshake_refusal(error: &lptr_secure::SecureError) {
     match error {
         lptr_secure::SecureError::PeerRefused { reason } => {
-            tracing::warn!("inbound connection closed: {}", reason.as_str());
+            lptr_log::emit!(
+                lptr_log::catalog::INBOUND_CONNECTION_CLOSED,
+                reason = reason.as_str()
+            );
         }
         other => tracing::debug!("inbound handshake failed: {other}"),
     }
@@ -3674,9 +3838,9 @@ pub fn log_link_refusal(error: &lptr_trust::TrustError) {
         lptr_trust::TrustError::AlreadyPending
         | lptr_trust::TrustError::LinkExists
         | lptr_trust::TrustError::CooldownActive { .. } => {
-            tracing::warn!(
-                "inbound link closed: {}",
-                lptr_secure::RefusalReason::GateClosed.as_str()
+            lptr_log::emit!(
+                lptr_log::catalog::INBOUND_LINK_CLOSED,
+                reason = lptr_secure::RefusalReason::GateClosed.as_str()
             );
         }
         other => tracing::debug!("inbound link failed: {other}"),
@@ -3739,12 +3903,12 @@ impl std::fmt::Debug for LinkOnlyEnd {
 /// leaves the request in the link manager, so the call logs it.
 fn cancel_closed_flow_request(manager: &Mutex<LinkManager>, request_id: &str) {
     let Ok(mut manager) = manager.lock() else {
-        tracing::warn!("the link manager lock is poisoned; a closed flow keeps its request");
+        lptr_log::emit!(lptr_log::catalog::LINK_MANAGER_LOCK_POISONED);
         return;
     };
     match manager.cancel(request_id) {
         Ok(_) | Err(lptr_trust::TrustError::RequestNotFound { .. }) => {}
-        Err(error) => tracing::warn!("the cancel of a closed link flow failed: {error}"),
+        Err(error) => lptr_log::emit!(lptr_log::catalog::LINK_FLOW_CANCEL_FAILED, error = error),
     }
 }
 
@@ -4697,10 +4861,11 @@ where
             Ok(SendOutcome::Waiting)
         }
         Err(error) => {
-            tracing::warn!(
-                peer = %live.peer_id.short(),
-                stream = stream_id,
-                "the stream carries a body that no frame holds: {error}"
+            lptr_log::emit!(
+                lptr_log::catalog::STREAM_BODY_WITHOUT_FRAME,
+                error = error,
+                peer = lptr_log::ShortId::new(live.peer_id.short()),
+                stream = stream_id
             );
             Ok(SendOutcome::Closed)
         }
@@ -6192,6 +6357,57 @@ fn filter_candidates(
     (kept, others)
 }
 
+/// Write the `debug` line that ties a profile ID to its display name.
+///
+/// Every line at `info` or above names a profile by its ID. The display
+/// name of a person stays at `debug`.
+fn log_profile_name(profile_id: &str, display_name: &str) {
+    lptr_log::emit!(
+        lptr_log::catalog::PROFILE_DISPLAY_NAME,
+        profile = profile_id,
+        name = display_name
+    );
+}
+
+/// The result of one join of a saved profile: the stack, or the error
+/// text.
+#[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+type RejoinResult = Result<Arc<dyn lptr_transport::stack::NetworkStack>, String>;
+
+#[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+impl Daemon {
+    /// Hand the rejoin loop the result of the join of `profile_id`.
+    fn set_rejoin_result(&self, profile_id: &str, result: RejoinResult) {
+        if let Ok(mut results) = self.rejoin_results.lock() {
+            results.insert(profile_id.to_string(), result);
+        }
+    }
+
+    /// Take the result that a unit test set for `profile_id`.
+    fn take_rejoin_result(&self, profile_id: &str) -> Option<RejoinResult> {
+        self.rejoin_results.lock().ok()?.remove(profile_id)
+    }
+}
+
+/// Write the line of one rejoin of a saved profile.
+///
+/// The line names the profile by its ID. A failure names each path of
+/// its text relative to the data directory.
+#[cfg_attr(
+    not(any(feature = "net-tailscale", feature = "net-easytier")),
+    allow(dead_code)
+)]
+fn log_rejoin_outcome(profile_id: &str, data_dir: &std::path::Path, outcome: Result<(), &str>) {
+    match outcome {
+        Ok(()) => lptr_log::emit!(lptr_log::catalog::PROFILE_REJOINED, profile = profile_id),
+        Err(error) => lptr_log::emit!(
+            lptr_log::catalog::PROFILE_REJOIN_FAILED,
+            profile = profile_id,
+            error = lptr_log::RelText::new(data_dir, error)
+        ),
+    }
+}
+
 impl Daemon {
     /// The name of a network for the user: `local` or the profile name.
     ///
@@ -6370,7 +6586,7 @@ pub async fn dial_session_on(
             .record_overlay_peer(profile, peer_id, addr, dial_port)
             .await
     {
-        tracing::warn!("overlay hint save: {error}");
+        lptr_log::emit!(lptr_log::catalog::OVERLAY_HINT_SAVE_FAILED, error = error);
     }
 
     let admitted = daemon
@@ -6379,10 +6595,10 @@ pub async fn dial_session_on(
         .map_err(admission_error_to_dial)?;
     // The log names the network of the new Session and no address.
     let path = PathNetwork::from_profile(connected_profile.as_deref());
-    tracing::info!(
-        peer = %peer_id.short(),
-        network = %daemon.network_name(&path),
-        "session dialed"
+    lptr_log::emit!(
+        lptr_log::catalog::SESSION_DIALED,
+        peer = lptr_log::ShortId::new(peer_id.short()),
+        network = path.log_name()
     );
     Ok(admitted)
 }
@@ -6654,6 +6870,231 @@ mod tests {
         flood.abort();
     }
     use lptr_identity::DeviceId;
+
+    /// The profile lines name the profile by its ID at `info` and `warn`.
+    /// The display name appears at `debug` only. A rejoin error names
+    /// each path relative to the data directory.
+    ///
+    /// The case renders the real lines of the rejoin. The profile has a
+    /// display name, and the error holds a home path.
+    ///
+    /// Falsification: pass the error text as it is to
+    /// `PROFILE_REJOIN_FAILED` in `log_rejoin_outcome`. The home path then
+    /// appears at `warn`, and the test goes RED.
+    #[test]
+    fn profile_lines_name_the_profile_id_at_info_and_warn() {
+        let data_dir = std::path::Path::new("/home/alice/.local/share/looptier");
+        let id = "tailscale-0123456789abcdef";
+        let name = "Alice's Home Net";
+        let error = "tailscale up: open /home/alice/.local/share/looptier/net/tailscale-0123456789abcdef/state: denied";
+        let ((), lines) = lptr_log::capture::lines(|| {
+            log_profile_name(id, name);
+            log_rejoin_outcome(id, data_dir, Ok(()));
+            log_rejoin_outcome(id, data_dir, Err(error));
+        });
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0].0, tracing::Level::DEBUG);
+        assert!(
+            lines[0].1.contains(name) && lines[0].1.contains(id),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            (tracing::Level::INFO, format!("rejoined profile: {id}"))
+        );
+        assert_eq!(
+            lines[2],
+            (
+                tracing::Level::WARN,
+                format!("profile {id} failed to rejoin: tailscale up: open net/{id}/state: denied")
+            )
+        );
+        for (level, text) in &lines {
+            if *level <= tracing::Level::INFO {
+                assert!(!text.contains(name), "a display name at {level}: {text}");
+                assert!(!text.contains("/home/"), "a home path at {level}: {text}");
+            }
+        }
+    }
+
+    /// The rejoin loop names a saved profile by its ID at `warn`. The
+    /// display name appears in the `debug` line alone.
+    ///
+    /// An EasyTier profile with no secret file ends at the secret read.
+    /// A build without EasyTier skips the profile. Each end is a `warn`
+    /// line of the real loop.
+    ///
+    /// Falsification: pass `profile.display_name` to the secret read line
+    /// or to the skip line. The name then appears at `warn`, and the test
+    /// goes RED.
+    #[test]
+    fn the_rejoin_loop_names_a_profile_by_its_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = "easytier-00112233445566aa";
+        let name = "Alice's Home Net";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                network::NetworkType::Easytier,
+                name.to_string(),
+                None,
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ((), lines) =
+            lptr_log::capture::lines(|| runtime.block_on(daemon.rejoin_saved_profiles()));
+        let warned: Vec<&(tracing::Level, String)> = lines
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .collect();
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(
+            warned[0].1.starts_with(&format!("profile {id} ")),
+            "{warned:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(level, text)| *level == tracing::Level::DEBUG && text.contains(name)),
+            "the debug line names the profile: {lines:?}"
+        );
+        for (level, text) in &lines {
+            if *level <= tracing::Level::INFO {
+                assert!(!text.contains(name), "a display name at {level}: {text}");
+            }
+        }
+    }
+
+    /// The rejoin loop names each profile by its ID in the outcome lines
+    /// of a joined and a failed profile. The failure names each path
+    /// relative to the data directory. No line at `info` or above holds
+    /// a display name or the data directory. The `debug` lines hold the
+    /// display names.
+    ///
+    /// A test seam hands the real loop one join result for each profile:
+    /// a stack and an error text. The lines come from the call sites of
+    /// the loop.
+    ///
+    /// Falsification: pass `profile.display_name` to `log_rejoin_outcome`
+    /// at one call site of the loop. The name then appears at `info` or
+    /// `warn`, and the test goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[test]
+    fn the_rejoin_outcome_lines_name_the_profile_id() {
+        use lptr_transport::stack::{
+            AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState,
+        };
+
+        /// A joined stack that takes no connection.
+        struct ClosedStack;
+
+        impl NetworkStack for ClosedStack {
+            fn state_sync(&self) -> StackState {
+                StackState::Joined
+            }
+            fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+                Vec::new()
+            }
+            fn peers_sync(&self) -> Vec<OverlayPeer> {
+                Vec::new()
+            }
+            fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+                Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+            }
+            fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+                Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+            }
+            fn is_closed(&self) -> bool {
+                true
+            }
+            fn close(&self) -> BoxFut<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let (network_type, kind) = if cfg!(feature = "net-easytier") {
+            (network::NetworkType::Easytier, "easytier")
+        } else {
+            (network::NetworkType::Tailscale, "tailscale")
+        };
+        let joined = format!("{kind}-00112233445566aa");
+        let failed = format!("{kind}-8899aabbccddeeff");
+        let joined_name = "Alice's Home Net";
+        let failed_name = "Bob's Lab Net";
+        let data_dir = {
+            let mut registry = daemon.network_registry().lock().unwrap();
+            for (id, name) in [(&joined, joined_name), (&failed, failed_name)] {
+                registry
+                    .add(id.clone(), network_type.clone(), name.to_string(), None)
+                    .unwrap();
+            }
+            registry.data_dir().to_path_buf()
+        };
+        let folder = data_dir.display().to_string();
+        daemon.set_rejoin_result(&joined, Ok(Arc::new(ClosedStack)));
+        daemon.set_rejoin_result(
+            &failed,
+            Err(format!("join: open {folder}/net/{failed}/state: denied")),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ((), lines) =
+            lptr_log::capture::lines(|| runtime.block_on(daemon.rejoin_saved_profiles()));
+        runtime.block_on(daemon.shutdown_overlays());
+
+        let shown: Vec<&(tracing::Level, String)> = lines
+            .iter()
+            .filter(|(level, _)| *level <= tracing::Level::INFO)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                &(tracing::Level::INFO, format!("rejoined profile: {joined}")),
+                &(
+                    tracing::Level::WARN,
+                    format!(
+                        "profile {failed} failed to rejoin: join: open net/{failed}/state: denied"
+                    )
+                ),
+            ],
+            "{lines:?}"
+        );
+        for (level, text) in &shown {
+            for private in [joined_name, failed_name, folder.as_str()] {
+                assert!(!text.contains(private), "{private} at {level}: {text}");
+            }
+        }
+        for name in [joined_name, failed_name] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|(level, text)| *level == tracing::Level::DEBUG && text.contains(name)),
+                "the debug line names {name}: {lines:?}"
+            );
+        }
+    }
+
+    /// A dial line names the network by its profile ID, never by the
+    /// display name of the profile.
+    #[test]
+    fn a_network_log_name_is_local_or_the_profile_id() {
+        assert_eq!(PathNetwork::Local.log_name(), "local");
+        assert_eq!(
+            PathNetwork::Profile("easytier-00aa".to_string()).log_name(),
+            "easytier-00aa"
+        );
+    }
 
     /// A refused link dial reaches the client as the peer refusal.
     ///

@@ -16,6 +16,8 @@ workspace = true
 test-hooks = []
 
 [dependencies]
+# The line catalog and the emit macro of the service log.
+lptr-log = { path = "../lptr-log" }
 # Every message of the files stream is one CBOR body in one DATA frame.
 ciborium = "0.2.2"
 # The home of the Service user is the base of a relative path.

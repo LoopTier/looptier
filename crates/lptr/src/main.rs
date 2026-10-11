@@ -6,8 +6,10 @@ use clap::{Parser, Subcommand};
 use lptr::client::{self, ClientError};
 use lptr::defaults;
 use lptr::i18n::Catalog;
+use lptr::service_manager::logs::{LogsArgs, Since};
 use lptr_daemon::{Daemon, DaemonError};
 use lptr_ipc::*;
+use lptr_log::{LogLevel, ShortId, catalog as log_lines, emit};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -775,10 +777,68 @@ enum NetworkAddKind {
 
 #[derive(Subcommand)]
 enum ServiceAction {
-    /// Start the service in the foreground.
-    Run,
-    /// Show the service state.
-    Status,
+    /// Register the service with the service manager and start it.
+    ///
+    /// Example: `lptr service install`.
+    Install {
+        // The help text comes from the catalog (`localize_help`).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Stop the managed service and remove its registration. The data stays.
+    ///
+    /// Example: `lptr service uninstall`.
+    Uninstall {
+        // The help text comes from the catalog (`localize_help`).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Start the managed service and enable its start at boot.
+    ///
+    /// Example: `lptr service start`.
+    Start,
+    /// Stop the managed service. It stays down through a reboot.
+    ///
+    /// Example: `lptr service stop`.
+    Stop {
+        // The help text comes from the catalog (`localize_help`).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Restart the managed service.
+    ///
+    /// Example: `lptr service restart --force`.
+    Restart {
+        // The help text comes from the catalog (`localize_help`).
+        #[arg(long)]
+        force: bool,
+    },
+    // The help and the value parser of `run` come from the catalog
+    // (`localize_help`).
+    Run {
+        #[arg(long)]
+        log_level: Option<LogLevel>,
+    },
+    /// Show the service state, the manager state, and the binary.
+    ///
+    /// Example: `lptr service status --json`.
+    Status {
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    // The help of `logs` and the parser of `--since` come from the
+    // catalog (`localize_help`).
+    Logs {
+        #[arg(short = 'n', long = "lines")]
+        lines: Option<u32>,
+        #[arg(short, long)]
+        follow: bool,
+        #[arg(long, value_parser = lptr::service_manager::logs::parse_since)]
+        since: Option<Since>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -949,15 +1009,167 @@ enum CliError {
     Reported,
 }
 
+/// Parse the command line with the help texts of the catalog.
+///
+/// The parse and the error exit are those of `Cli::parse`.
+fn parse_cli(cat: &Catalog) -> Cli {
+    use clap::{CommandFactory, FromArgMatches};
+    let mut matches = localize_help(Cli::command(), cat).get_matches();
+    Cli::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|error| error.format(&mut Cli::command()).exit())
+}
+
+/// Set the help texts of the `service` rows from the catalog.
+///
+/// The `--force` help of `install`, `uninstall`, `stop`, and `restart`
+/// comes from the catalog. So does the help of `run` and `logs`. So do
+/// the usage errors of `--log-level` and `--since`. The walk visits each
+/// subcommand and each argument by name. A renamed command or flag
+/// therefore changes nothing and never panics.
+fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
+    command.mut_subcommands(|group| {
+        if group.get_name() != "service" {
+            return group;
+        }
+        group.mut_subcommands(|action| match action.get_name() {
+            "install" => set_arg_help(action, "force", cat.service_force_help_reinstall()),
+            "uninstall" | "stop" | "restart" => {
+                set_arg_help(action, "force", cat.service_force_help())
+            }
+            "run" => localize_run_help(action, cat),
+            "logs" => localize_logs_help(action, cat),
+            _ => action,
+        })
+    })
+}
+
+/// Set the help text of the argument `id` of `command`.
+fn set_arg_help(command: clap::Command, id: &str, help: String) -> clap::Command {
+    command.mut_args(|arg| {
+        if arg.get_id() == id {
+            arg.help(help.clone())
+        } else {
+            arg
+        }
+    })
+}
+
+/// Set the summary and the long help of one `service` row. The long help
+/// adds the example line.
+fn set_about(command: clap::Command, cat: &Catalog, about: String, example: &str) -> clap::Command {
+    let long = format!("{about}\n\n{}", cat.service_help_example(example));
+    command.about(about).long_about(long)
+}
+
+/// A catalog text with one value that the parser fills in at parse time.
+///
+/// The catalog renders the text once, with a mark at the place of the
+/// value. A parser of clap holds no catalog, so it puts the value at the
+/// mark.
+#[derive(Clone)]
+struct ValueText(String);
+
+impl ValueText {
+    /// The mark at the place of the value: a control character that no
+    /// catalog text holds.
+    const MARK: &'static str = "\u{1}";
+
+    /// Render the text of `render` with the mark as its value.
+    fn new(render: impl FnOnce(&str) -> String) -> Self {
+        Self(render(Self::MARK))
+    }
+
+    /// The text with `value` at the mark.
+    fn fill(&self, value: &str) -> String {
+        self.0.replace(Self::MARK, value)
+    }
+}
+
+/// The help of `service run` and the parser of `--log-level`.
+fn localize_run_help(action: clap::Command, cat: &Catalog) -> clap::Command {
+    let unknown = ValueText::new(|value| cat.service_run_log_level_unknown(value));
+    let help = cat.service_run_log_level_help();
+    set_about(
+        action,
+        cat,
+        cat.service_run_about(),
+        "`lptr service run --log-level debug`",
+    )
+    .mut_args(|arg| {
+        if arg.get_id() != "log_level" {
+            return arg;
+        }
+        let unknown = unknown.clone();
+        arg.help(help.clone())
+            .value_parser(move |value: &str| -> Result<LogLevel, String> {
+                value.parse::<LogLevel>().map_err(|_| unknown.fill(value))
+            })
+    })
+}
+
+/// The help of `service logs` and the parser of `--since`.
+fn localize_logs_help(action: clap::Command, cat: &Catalog) -> clap::Command {
+    let invalid = ValueText::new(|value| cat.service_logs_since_invalid(value));
+    let action = set_about(
+        action,
+        cat,
+        cat.service_logs_about(),
+        "`lptr service logs -n 50 --since 10m --json`",
+    );
+    let action = set_arg_help(action, "lines", cat.service_logs_lines_help());
+    let action = set_arg_help(action, "follow", cat.service_logs_follow_help());
+    let action = set_arg_help(action, "json", cat.service_logs_json_help());
+    let since = cat.service_logs_since_help();
+    action.mut_args(|arg| {
+        if arg.get_id() != "since" {
+            return arg;
+        }
+        let invalid = invalid.clone();
+        arg.help(since.clone())
+            .value_parser(move |value: &str| -> Result<Since, String> {
+                lptr::service_manager::logs::parse_since(value).map_err(|_| invalid.fill(value))
+            })
+    })
+}
+
 fn main() {
     let cat = Catalog::load(&[lptr::i18n::locale_from_env()]);
-    let cli = Cli::parse();
+    let cli = parse_cli(&cat);
     let data_dir = resolve_data_dir(&cat, cli.data_dir);
 
     let result = match cli.command {
         Command::Service { action } => match action {
-            ServiceAction::Run => cmd_service_run(&cat, &data_dir),
-            ServiceAction::Status => cmd_service_status(&cat, &data_dir),
+            ServiceAction::Run { log_level } => cmd_service_run(&data_dir, log_level),
+            ServiceAction::Install { force } => {
+                process::exit(commands::service::run_install(&cat, &data_dir, force))
+            }
+            ServiceAction::Uninstall { force } => {
+                process::exit(commands::service::run_uninstall(&cat, &data_dir, force))
+            }
+            ServiceAction::Start => process::exit(commands::service::run_start(&cat, &data_dir)),
+            ServiceAction::Stop { force } => {
+                process::exit(commands::service::run_stop(&cat, &data_dir, force))
+            }
+            ServiceAction::Restart { force } => {
+                process::exit(commands::service::run_restart(&cat, &data_dir, force))
+            }
+            ServiceAction::Status { json } => {
+                process::exit(commands::service::run_status(&cat, &data_dir, json))
+            }
+            ServiceAction::Logs {
+                lines,
+                follow,
+                since,
+                json,
+            } => {
+                let args = LogsArgs {
+                    lines,
+                    follow,
+                    since,
+                    json,
+                };
+                process::exit(commands::service::run_logs(&cat, &args))
+            }
         },
         Command::Network { action } => match action {
             NetworkAction::List => cmd_ipc_simple(&cat, &data_dir, CMD_NETWORK_LIST, |body| {
@@ -2353,6 +2565,47 @@ const STATUS_READ_TIMEOUT_SECS: u64 = 2;
 /// service.
 const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The longest wait of the discovery teardown of `service run` for its
+/// handles.
+///
+/// The hook of the daemon stop sends the handles. The hook starts by
+/// [`lptr_daemon::SESSION_STOP_WAIT`] and [`lptr_daemon::SESSION_CANCEL_WAIT`]
+/// after the start of the stop. One second more lets the hook send.
+const DISCOVERY_HAND_OVER_WAIT: std::time::Duration = std::time::Duration::from_secs(
+    lptr_daemon::SESSION_STOP_WAIT.as_secs() + lptr_daemon::SESSION_CANCEL_WAIT.as_secs() + 1,
+);
+
+/// Start the discovery teardown of `service run`.
+///
+/// The call starts the thread `lptr-stop-discovery`. The thread waits for
+/// `handles` for `bound` at most, and it drops them when they arrive.
+/// The returned hook sends the handles to the thread. When the thread
+/// is gone, the hook drops the handles itself. The thread thus ends
+/// within `bound` and the drop of the handles, also when the hook never
+/// runs.
+fn discovery_teardown<H: Send + 'static>(
+    handles: H,
+    bound: std::time::Duration,
+) -> (
+    impl FnOnce() + Send + 'static,
+    std::io::Result<std::thread::JoinHandle<()>>,
+) {
+    let (discovery_tx, discovery_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("lptr-stop-discovery".to_string())
+        .spawn(move || {
+            if let Ok(handles) = discovery_rx.recv_timeout(bound) {
+                drop(handles);
+            }
+        });
+    let hand_over = move || {
+        if let Err(std::sync::mpsc::SendError(handles)) = discovery_tx.send(handles) {
+            drop(handles);
+        }
+    };
+    (hand_over, thread)
+}
+
 /// `lptr status [--json]`: show the full status overview over IPC.
 fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
@@ -2382,48 +2635,6 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
     })
 }
 
-/// `lptr service status`: report the service state with exit codes.
-fn cmd_service_status(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
-    let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
-
-    let exit_code = rt.block_on(async {
-        let timeout = tokio::time::Duration::from_secs(CLIENT_CONNECT_TIMEOUT_SECS);
-        match tokio::time::timeout(timeout, client::call_simple(data_dir, CMD_SERVICE_INFO)).await {
-            Ok(Ok(Some(body))) => match lptr_ipc::decode_body::<ServiceInfoResult>(&body) {
-                Ok(info) => {
-                    commands::status::print_service_info(cat, &info);
-                    0
-                }
-                Err(_) => {
-                    eprintln!("{}", cat.service_status_not_responding());
-                    EXIT_CODE_ERROR
-                }
-            },
-            Ok(Ok(None)) => {
-                eprintln!("{}", cat.service_status_not_responding());
-                EXIT_CODE_ERROR
-            }
-            Ok(Err(ClientError::NoService)) => {
-                println!("{}", cat.service_status_stopped());
-                EXIT_CODE_STOPPED
-            }
-            Ok(Err(_)) => {
-                eprintln!("{}", cat.service_status_not_responding());
-                EXIT_CODE_ERROR
-            }
-            Err(_) => {
-                eprintln!("{}", cat.service_status_not_responding());
-                EXIT_CODE_ERROR
-            }
-        }
-    });
-
-    if exit_code != 0 {
-        process::exit(exit_code);
-    }
-    Ok(())
-}
-
 /// `lptr holder`: run the session holder of the data directory.
 ///
 /// The holder takes the data directory of `service run`. A second holder
@@ -2439,19 +2650,70 @@ fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `lptr service run`: start the daemon and keep it running.
-fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
-    use lptr_daemon::ipc_server;
+/// `lptr service run [--log-level <level>]`: start the daemon and keep it
+/// running.
+///
+/// The one log subscriber of the process goes in first. Every line of
+/// the Service then reaches stderr through it. Under the journal stream
+/// each line carries the `<N>` priority prefix. The level comes from
+/// `RUST_LOG`, then `log_level`, then the `log_level` key of
+/// `service.toml`, then `info`.
+///
+/// An error after the install goes through the sink as one `error`
+/// line ([`log_service_error`]). The command then returns
+/// [`CliError::Reported`], so `main` prints no second line.
+fn cmd_service_run(data_dir: &Path, log_level: Option<LogLevel>) -> Result<(), CliError> {
+    let config_level = lptr_log::read_config_level(data_dir);
+    let env_filter = std::env::var(lptr_log::level::ENV_FILTER_VARIABLE).ok();
+    let selection = lptr_log::select(env_filter.as_deref(), log_level, &config_level);
+    let installed = lptr_log::install(&selection)
+        .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+    for warning in &selection.warnings {
+        match warning {
+            lptr_log::LevelWarning::UnknownConfigValue(value) => {
+                emit!(log_lines::LOG_LEVEL_UNKNOWN, value = value);
+            }
+            lptr_log::LevelWarning::ConfigUnreadable(reason) => {
+                emit!(log_lines::LOG_CONFIG_UNREADABLE, reason = reason);
+            }
+            lptr_log::LevelWarning::EnvFilterInvalid { value, error } => {
+                emit!(log_lines::ENV_FILTER_INVALID, value = value, error = error);
+            }
+        }
+    }
+    emit!(
+        log_lines::LOG_SINK_INSTALLED,
+        level = selection.filter,
+        source = selection.source,
+        journal = installed.journal
+    );
 
-    // Install a tracing subscriber so connection errors from spawned
-    // tasks reach stdout as plain log lines.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_ansi(false)
-        .init();
+    run_service(data_dir).map_err(|error| log_service_error(data_dir, &error))
+}
+
+/// Write the error of a Service run as a line of the sink.
+///
+/// The `error` line renders the error with the English catalog and
+/// names each path relative to the data directory. A `debug` line holds
+/// the full text. The answer is [`CliError::Reported`].
+fn log_service_error(data_dir: &Path, error: &CliError) -> CliError {
+    let cat = Catalog::english();
+    let detail = match error {
+        CliError::Daemon(error) => cat.render_daemon_error(error),
+        CliError::Client(error) => cat.render_client_error(error),
+        CliError::Reported => return CliError::Reported,
+    };
+    emit!(
+        log_lines::SERVICE_STOPPED,
+        error = lptr_log::RelText::new(data_dir, &detail)
+    );
+    emit!(log_lines::SERVICE_STOPPED_DETAIL, detail = detail);
+    CliError::Reported
+}
+
+/// The body of `service run` after the install of the log sink.
+fn run_service(data_dir: &Path) -> Result<(), CliError> {
+    use lptr_daemon::ipc_server;
 
     ipc_server::ensure_dir_permissions(data_dir).map_err(CliError::Daemon)?;
 
@@ -2460,7 +2722,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     let daemon = Daemon::start(data_dir.to_path_buf()).map_err(CliError::Daemon)?;
 
     let device_id = daemon.identity().device_id().clone();
-    let short_id = device_id.short();
+    let short_id = ShortId::new(device_id.short());
     let display_name = daemon.identity().display_name().to_string();
 
     // The listener policy: the trust store answers for a linked peer, and
@@ -2478,9 +2740,11 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?,
     );
 
-    // Service log lines are English operator diagnostics, not catalog
-    // output. Use plain format strings.
-    eprintln!("service started: {short_id} ({display_name})");
+    // Service log lines are English operator diagnostics from the line
+    // catalog, not message catalog output. The display name is a
+    // `debug` line: an `info` line names the Point by its short ID only.
+    emit!(log_lines::SERVICE_STARTED, short_id = short_id);
+    emit!(log_lines::SERVICE_DISPLAY_NAME, name = display_name);
 
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
@@ -2507,7 +2771,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
-        println!("service ready: {short_id} port {port}");
+        emit!(log_lines::SERVICE_READY, short_id = short_id, port = port);
 
         // Rejoin saved profiles in the background so the IPC
         // accept loop starts immediately. Retain the handle so
@@ -2517,7 +2781,8 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             rejoin_daemon.rejoin_saved_profiles().await;
         });
 
-        // The catalog for service log lines is English (operator diagnostics).
+        // The detail texts of the transport errors are English: the
+        // Service log never follows the locale of a person.
         let svc_cat = Catalog::english();
 
         let _registration = match lptr_transport::dnssd::register(&device_id, port, true) {
@@ -2527,15 +2792,15 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             }
             Ok((handle, Some(err))) => {
                 let info = lptr_daemon::transport_error_to_info(&err);
-                let rendered = svc_cat.render_transport_error_info(&info);
-                eprintln!("{rendered}; the service will retry in the background");
+                let detail = svc_cat.render_transport_error_info(&info);
+                emit!(log_lines::DISCOVERY_REGISTER_RETRY, detail = detail);
                 daemon.set_advertising(true);
                 Some(handle)
             }
             Err(err) => {
                 let info = lptr_daemon::transport_error_to_info(&err);
-                let rendered = svc_cat.render_transport_error_info(&info);
-                eprintln!("{rendered}; discovery is unavailable for this run");
+                let detail = svc_cat.render_transport_error_info(&info);
+                emit!(log_lines::DISCOVERY_UNAVAILABLE, detail = detail);
                 None
             }
         };
@@ -2549,10 +2814,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         ) {
             Ok(handle) => Some(handle),
             Err(e) => {
-                eprintln!(
-                    "{}",
-                    cat.get1("warn-discovery-unavailable", "detail", &e.to_string())
-                );
+                emit!(log_lines::DISCOVERY_BROWSE_UNAVAILABLE, detail = e);
                 None
             }
         };
@@ -2569,7 +2831,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                             ipc_server.handle_connection(stream).await;
                         }
                         Err(e) => {
-                            eprintln!("{}", svc_cat.error_accept(&e));
+                            emit!(log_lines::ACCEPT_ERROR, detail = e);
                         }
                     }
                 }
@@ -2579,6 +2841,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                             let configs = Arc::clone(&server_configs);
                             let counter = Arc::clone(&reject_count);
                             let admission_daemon = Arc::clone(&daemon);
+                            let log_dir = data_dir.to_path_buf();
                             tokio::spawn(async move {
                                 let mut guard = Some(guard);
                                 // The preamble of the dialer selects the
@@ -2614,10 +2877,13 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                             lptr_daemon::LinkOnlyEnd::Done(_)
                                             | lptr_daemon::LinkOnlyEnd::Closed => {}
                                             lptr_daemon::LinkOnlyEnd::Failed(e) => {
-                                                eprintln!("link responder: {e}");
+                                                emit!(
+                                                    log_lines::LINK_RESPONDER_FAILED,
+                                                    error = lptr_log::RelText::new(&log_dir, &e)
+                                                );
                                             }
                                             lptr_daemon::LinkOnlyEnd::TimedOut => {
-                                                eprintln!("link responder: timed out");
+                                                emit!(log_lines::LINK_RESPONDER_TIMED_OUT);
                                             }
                                         }
                                     }
@@ -2644,14 +2910,14 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                             });
                         }
                         Err(e) => {
-                            eprintln!("{}", svc_cat.error_accept(&e));
+                            emit!(log_lines::ACCEPT_ERROR, detail = e);
                         }
                     }
                 }
                 _ = reject_interval.tick() => {
                     let n = reject_count.swap(0, Ordering::Relaxed);
                     if n > 0 {
-                        eprintln!("{}", svc_cat.msg_handshake_rejections(n));
+                        emit!(log_lines::HANDSHAKE_REJECTIONS, count = n);
                     }
                 }
                 _ = &mut ctrl_c => break,
@@ -2665,58 +2931,51 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         // process of the session holder. The close of a session ends the
         // relay of each streamed exec, and the holder then ends its child.
 
-        // 1. Block pending admissions, drop the command channels, and
-        //    close every open Session.
-        daemon.stop_sessions();
-
-        // 1b. Signal the cooperative shutdown flag so the rejoin task
-        //     stops inserting stacks, then wait for it with a bounded
-        //     timeout. JoinHandle::abort has no effect on a running
-        //     spawn_blocking task, so cooperative cancellation is used.
-        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(10), _rejoin_handle).await;
-
-        // 2. Stop the background browse and drop the discovery
+        // 1. Stop the background browse and drop the discovery
         //    registration (unregister the DNS-SD advertisement). Each
         //    handle is an Option. The drop of a handle stops its
         //    thread. It joins that thread under a bound of two
         //    seconds.
         //
-        //    The two drops run beside the close of the overlay stacks
-        //    below. They block their thread, and they need nothing
-        //    from the overlay, so a thread of their own carries them.
-        //    A close that runs to its deadline would otherwise add
-        //    its time to theirs. A spawn that fails drops the closure
-        //    at once, and the two drops then run on this thread.
-        let discovery_stop = std::thread::Builder::new()
-            .name("lptr-stop-discovery".to_string())
-            .spawn(move || {
-                drop(_browse);
-                drop(_registration);
-            });
+        //    The two drops run on a thread of their own, beside the
+        //    daemon stop below. They need nothing from the daemon. A
+        //    close that runs to its deadline would otherwise add its
+        //    time to theirs.
+        //
+        //    The handles reach that thread through a channel. The send
+        //    runs in the hook of the daemon stop, after every Session
+        //    task ended and dropped its stream. So the unregistration
+        //    never comes before the Session close. A thread that failed
+        //    to start drops its receiver, so the send fails. The hook
+        //    then drops the handles itself, still after the Session
+        //    close. One deadline of the daemon covers the Session wait
+        //    and the hook. The thread waits for the handles under
+        //    `DISCOVERY_HAND_OVER_WAIT`, so a hook that blocks cannot
+        //    hold the stop.
+        let (hand_over, discovery_stop) =
+            discovery_teardown((_browse, _registration), DISCOVERY_HAND_OVER_WAIT);
 
-        // 3. Shut down overlay stacks and join accept tasks.
-        daemon.shutdown_overlays().await;
+        // 2. The daemon stop. It blocks pending admissions, drops the
+        //    command channels, and closes every open Session. It waits
+        //    for the end of each Session task, and it cancels each task
+        //    that runs past its deadline. Then the hook hands the
+        //    discovery handles to the thread of step 1.
+        //    The stop waits for the rejoin task under its bound. It
+        //    closes the overlay stacks and joins their accept tasks. It
+        //    stops the clipboard actor. Each step carries its own bound.
+        daemon.shutdown_then(Some(_rejoin_handle), hand_over).await;
 
-        // 3a. Stop the clipboard actor. It gives up an owned selection.
-        //     The stop waits `ACTOR_STOP_WAIT` at most for its thread.
-        //     The timeout bounds this step as its neighbors are bounded.
-        let clipboard = Arc::clone(daemon.clipboard());
-        let _ = tokio::time::timeout(
-            lptr_cap_clipboard::ACTOR_STOP_WAIT + tokio::time::Duration::from_secs(1),
-            tokio::task::spawn_blocking(move || clipboard.stop()),
-        )
-        .await;
-
-        // 4. Join the discovery teardown. Both drops carry their own
-        //    bound, so this join is bounded as well.
+        // 3. Join the discovery teardown. The wait for the handles and
+        //    both drops carry their own bound, so this join is bounded
+        //    as well.
         if let Ok(handle) = discovery_stop {
             let _ = handle.join();
         }
 
-        // 5. Drop the TCP listener.
+        // 4. Drop the TCP listener.
         drop(listener);
 
-        // 6. Remove the socket file.
+        // 5. Remove the socket file.
         ipc_server::remove_socket(data_dir);
 
         Ok::<(), CliError>(())
@@ -3330,4 +3589,70 @@ fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Resu
         commands::network::print_network_add(cat, &result);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Discovery handles that report the thread of their drop.
+    struct Handles(mpsc::Sender<Option<String>>);
+
+    impl Drop for Handles {
+        fn drop(&mut self) {
+            let _ = self
+                .0
+                .send(std::thread::current().name().map(str::to_string));
+        }
+    }
+
+    /// Join `thread` on a helper thread, for 10 s at most.
+    fn join_within(thread: std::thread::JoinHandle<()>) -> Option<Duration> {
+        let started = Instant::now();
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = thread.join();
+            let _ = ended.send(());
+        });
+        end.recv_timeout(Duration::from_secs(10))
+            .ok()
+            .map(|()| started.elapsed())
+    }
+
+    /// The hook hands the handles to the teardown thread, which drops
+    /// them. When the hook never runs, the thread ends at its bound, and
+    /// a late hook drops the handles itself.
+    ///
+    /// Falsification: let the thread wait with `recv()`, with no bound.
+    /// The join then waits for the hook, and the test goes RED.
+    #[test]
+    fn the_discovery_teardown_ends_at_its_bound() {
+        let bound = Duration::from_millis(300);
+        let (dropped, drops) = mpsc::channel();
+        let (hand_over, thread) = discovery_teardown(Handles(dropped), bound);
+        hand_over();
+        assert!(join_within(thread.unwrap()).is_some(), "the thread ends");
+        assert_eq!(
+            drops.try_recv(),
+            Ok(Some("lptr-stop-discovery".to_string())),
+            "the thread drops the handles"
+        );
+
+        let (dropped, drops) = mpsc::channel();
+        let (hand_over, thread) = discovery_teardown(Handles(dropped), bound);
+        let waited = join_within(thread.unwrap()).expect("the thread ends without the hook");
+        assert!(
+            waited < bound + Duration::from_secs(2),
+            "the thread ends at its bound: {waited:?}"
+        );
+        assert!(drops.try_recv().is_err(), "no drop before the hook");
+        hand_over();
+        assert_eq!(
+            drops.try_recv(),
+            Ok(std::thread::current().name().map(str::to_string)),
+            "a late hook drops the handles itself"
+        );
+    }
 }

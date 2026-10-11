@@ -68,7 +68,8 @@ fn stale_socket_replaced() {
     // The service must be ready (the ready line was already parsed by start).
 }
 
-/// Signal shutdown removes the socket file and exits 0.
+/// Signal shutdown removes the socket file and exits 0 within the
+/// bound of the stop.
 #[test]
 fn signal_shutdown() {
     let tmp = TempDir::new().unwrap();
@@ -88,7 +89,52 @@ fn signal_shutdown() {
         status.is_some(),
         "service must exit within 5 seconds of SIGTERM"
     );
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(0),
+        "the service exits 0 on SIGTERM"
+    );
 
     // The socket file must be removed.
     assert!(!sock_path.exists(), "socket must be removed after shutdown");
+}
+
+/// The stop of `service run` is the one daemon method, not an inline
+/// copy of its steps. The source of the binary calls `shutdown_then`
+/// and holds no call of the steps that it covers. The discovery
+/// handles reach their teardown thread only through the hook of that
+/// method. No drop of them therefore comes before the Session close.
+///
+/// Falsification: call `stop_sessions` before `shutdown_then` in the
+/// stop sequence of `main.rs`. The inline-copy assertion goes RED.
+#[test]
+fn service_run_calls_the_daemon_shutdown() {
+    let source = include_str!("../src/main.rs");
+    assert!(
+        source.contains(".shutdown_then(Some(_rejoin_handle), hand_over)"),
+        "service run calls the daemon stop method with its hook"
+    );
+    assert!(
+        source.contains("discovery_teardown((_browse, _registration), DISCOVERY_HAND_OVER_WAIT)")
+            && source.contains("discovery_tx.send(handles)")
+            && source.contains("discovery_rx.recv_timeout(bound)"),
+        "the discovery handles pass through the hook of the stop"
+    );
+    for early_drop in ["drop(_browse)", "drop(_registration)"] {
+        assert!(
+            !source.contains(early_drop),
+            "main.rs drops no discovery handle outside the hook: {early_drop}"
+        );
+    }
+    for step in [
+        ".stop_sessions()",
+        ".shutdown_overlays()",
+        ".signal_shutdown()",
+        "clipboard.stop()",
+    ] {
+        assert!(
+            !source.contains(step),
+            "main.rs holds no inline copy of the step {step}"
+        );
+    }
 }

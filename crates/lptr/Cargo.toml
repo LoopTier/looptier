@@ -66,6 +66,8 @@ lptr-grid = { path = "../lptr-grid" }
 lptr-daemon = { path = "../lptr-daemon", default-features = false }
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
+# The log sink of `service run`, the level sources, and the line catalog.
+lptr-log = { path = "../lptr-log" }
 lptr-secure = { path = "../lptr-secure" }
 serde = { workspace = true }
 lptr-transport = { path = "../lptr-transport", default-features = false }
@@ -84,7 +86,6 @@ toml = "1.1.4"
 # by the columns that a character takes, not by its length.
 unicode-width = "0.2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "time", "net"] }
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 zeroize = "1.9.0"
 # The attach client rebuilds each sequence of a frame through the parser
 # of the pane grid. No byte passes unread.
@@ -101,6 +102,8 @@ lptr = { path = ".", default-features = false, features = [
 fluent-bundle = "0.16.0"
 hostname = "0.4.2"
 lptr-identity = { path = "../lptr-identity" }
+# The client tests read the `debug` line of a failed connect.
+lptr-log = { path = "../lptr-log", features = ["test-util"] }
 # The transfer tests corrupt one chunk and hold a read on the Target.
 lptr-cap-files = { path = "../lptr-cap-files", features = ["test-hooks"] }
 # The silent put case lowers the end bound of a put in the Service.
@@ -110,6 +113,8 @@ socket2 = "0.6.5"
 tempfile = "3"
 # The key tests run the release timer of the attach on paused time.
 tokio = { version = "1", features = ["test-util"] }
+# The in-process tests of the terminal cases install their own subscriber.
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }

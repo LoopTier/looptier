@@ -223,6 +223,12 @@ pub struct TrustStore {
 }
 
 impl TrustStore {
+    /// The data directory of the store. A log line names each path of an
+    /// error relative to it.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// Load or create the trust store from the given data directory.
     ///
     /// A version 1 file refuses the start. The service converts no record.
@@ -704,7 +710,7 @@ impl FailureCounter {
                 };
             }
             _ => {
-                tracing::warn!("no readable link state entry, failing closed");
+                lptr_log::emit!(lptr_log::catalog::LINK_STATE_UNREADABLE);
                 return Self::in_max_cooldown(data_dir);
             }
         };
@@ -715,7 +721,7 @@ impl FailureCounter {
                 // A corrupt cooldown file must not clear the cooldown.
                 // Set consecutive to the threshold and cooldown to the
                 // cap, then replace the file.
-                tracing::warn!("corrupt link state file, failing closed: {e}");
+                lptr_log::emit!(lptr_log::catalog::LINK_STATE_CORRUPT, error = e);
                 return Self::in_max_cooldown(data_dir);
             }
         };
@@ -754,7 +760,10 @@ impl FailureCounter {
             data_dir,
         };
         if let Err(e) = recovered.save() {
-            tracing::warn!("failed to write the link state file: {e}");
+            lptr_log::emit!(
+                lptr_log::catalog::LINK_STATE_WRITE_FAILED,
+                error = lptr_log::RelText::new(&recovered.data_dir, &e)
+            );
         }
         recovered
     }
@@ -793,6 +802,12 @@ impl FailureCounter {
             Some(deadline) => deadline.duration_since(SystemTime::now()).ok(),
             None => None,
         }
+    }
+
+    /// The data directory of the counter. A log line names each path of
+    /// an error relative to it.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     /// Return the path of the state file of the counter.
@@ -855,11 +870,11 @@ fn move_retired_state_file(data_dir: &Path) {
         return;
     }
     if let Err(e) = fs::hard_link(&retired, &current) {
-        tracing::warn!("failed to move the retired state file: {e}");
+        lptr_log::emit!(lptr_log::catalog::RETIRED_STATE_MOVE_FAILED, error = e);
         return;
     }
     if let Err(e) = fs::remove_file(&retired) {
-        tracing::warn!("failed to remove the retired state file: {e}");
+        lptr_log::emit!(lptr_log::catalog::RETIRED_STATE_REMOVE_FAILED, error = e);
     }
 }
 
@@ -886,14 +901,22 @@ fn classify_state_file(path: &Path) -> StateEntry {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StateEntry::Absent,
         Err(e) => {
-            tracing::warn!("failed to read the metadata of {}: {e}", path.display());
+            lptr_log::emit!(
+                lptr_log::catalog::STATE_METADATA_READ_FAILED,
+                rel_path = lptr_log::RelPath::file_name(path),
+                error = e
+            );
             return StateEntry::Unreadable;
         }
     }
     match fs::read_to_string(path) {
         Ok(content) => StateEntry::Readable(content),
         Err(e) => {
-            tracing::warn!("failed to read {}: {e}", path.display());
+            lptr_log::emit!(
+                lptr_log::catalog::STATE_READ_FAILED,
+                rel_path = lptr_log::RelPath::file_name(path),
+                error = e
+            );
             StateEntry::Unreadable
         }
     }
@@ -996,6 +1019,58 @@ pub fn now_unix() -> u64 {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A failed save of the counter names its file relative to the data
+    /// directory at `warn`. No line at `info` or above shows the absolute
+    /// folder, and the full path appears nowhere above `debug`.
+    ///
+    /// A corrupt state file makes the load save the maximum cooldown. The
+    /// folder allows no new file, so the save fails with the path of its
+    /// temporary file. The case needs a user that is not root.
+    ///
+    /// Falsification: pass `e` as it is to `LINK_STATE_WRITE_FAILED`. The
+    /// absolute folder then appears at `warn`, and the test goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_counter_save_logs_a_path_relative_to_the_data_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("home").join("alice").join(".local");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join(LINK_STATE_FILE), "not json").unwrap();
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = fs::File::create(data_dir.join("probe"));
+        let ((), lines) = lptr_log::capture::lines(|| {
+            FailureCounter::load(data_dir.clone());
+        });
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            probe.is_err(),
+            "this case needs a user that is not root: root ignores the folder mode"
+        );
+        let folder = data_dir.to_string_lossy().to_string();
+        let write = lines
+            .iter()
+            .find(|(_, text)| text.starts_with("failed to write the link state file"))
+            .unwrap_or_else(|| panic!("the write line: {lines:?}"));
+        assert_eq!(write.0, tracing::Level::WARN, "{write:?}");
+        assert!(
+            write.1.contains("create temp file .link-state.json."),
+            "the file relative to the data directory: {write:?}"
+        );
+        for (level, text) in &lines {
+            if *level <= tracing::Level::INFO {
+                assert!(
+                    !text.contains(&folder),
+                    "an absolute folder at {level}: {text}"
+                );
+                assert!(
+                    !text.contains("/home/alice"),
+                    "a home path at {level}: {text}"
+                );
+            }
+        }
+    }
 
     /// Build a peer key in the P-256 form and its Device ID.
     fn make_test_id(seed: u8) -> (DeviceId, SpkiDer) {

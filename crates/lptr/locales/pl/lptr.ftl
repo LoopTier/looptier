@@ -32,8 +32,6 @@ error-identity-signer-unavailable = plik tożsamości { $path } zawiera nazwę m
 # -- Informational messages --
 error-no-data-dir = nie można ustalić katalogu danych
 error-unexpected-reply = nieoczekiwana odpowiedź
-error-accept = błąd akceptacji połączenia: { $detail }
-warn-discovery-unavailable = { $detail }; wykrywanie jest niedostępne dla tego uruchomienia, usługa działa dalej bez niego
 
 # -- Discovery output --
 header-point = PUNKT
@@ -98,8 +96,6 @@ msg-point-removed = punkt usunięty
 msg-point-removed-hint = aby ponownie powiązać punkt, uruchom `lptr control request <point>` lub `lptr grant add <point>`
 msg-pick-prompt = Wybierz 1, 2 lub 3:
 msg-link-denied-or-failed = cel odrzucił żądanie lub weryfikacja nie powiodła się
-msg-handshake-rejections-one = w ciągu ostatniej sekundy odrzucono uzgodnień: 1
-msg-handshake-rejections = w ciągu ostatniej sekundy odrzucono uzgodnień: { $count }
 error-ping-connection-failed = połączenie z węzłem nie powiodło się
 
 # -- Internal error codes --

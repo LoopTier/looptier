@@ -16,6 +16,8 @@ test-util = ["tokio/rt-multi-thread"]
 workspace = true
 
 [dependencies]
+# The line catalog and the emit macro of the service log.
+lptr-log = { path = "../lptr-log" }
 # The clipboard messages ride one CBOR body per DATA frame.
 ciborium = "0.2.2"
 # The error codes of the clipboard cross the IPC surface unchanged.

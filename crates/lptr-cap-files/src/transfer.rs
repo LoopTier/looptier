@@ -680,7 +680,11 @@ async fn answer_error<S: FilesStream>(stream: &mut S, error: &FileError) -> Writ
 
 /// Log the end of one write with its count of received chunks.
 fn log_write_end(chunks: u64, outcome: &str) {
-    tracing::info!(chunks, outcome, "files write ended");
+    lptr_log::emit!(
+        lptr_log::catalog::FILES_WRITE_ENDED,
+        chunks = chunks,
+        outcome = outcome
+    );
 }
 
 /// Answer one tree read request on a stream.

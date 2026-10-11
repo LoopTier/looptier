@@ -32,8 +32,6 @@ error-identity-signer-unavailable = tệp danh tính { $path } nêu trình ký "
 # -- Informational messages --
 error-no-data-dir = không thể xác định thư mục dữ liệu
 error-unexpected-reply = phản hồi không mong đợi
-error-accept = lỗi chấp nhận kết nối: { $detail }
-warn-discovery-unavailable = { $detail }; khám phá không khả dụng cho lần chạy này, dịch vụ vẫn tiếp tục mà không có nó
 
 # -- Discovery output --
 header-point = ĐIỂM
@@ -98,8 +96,6 @@ msg-point-removed = đã xóa điểm
 msg-point-removed-hint = để liên kết lại điểm, hãy chạy `lptr control request <point>` hoặc `lptr grant add <point>`
 msg-pick-prompt = Chọn 1, 2 hoặc 3:
 msg-link-denied-or-failed = đích đã từ chối hoặc xác minh thất bại
-msg-handshake-rejections-one = đã từ chối 1 lần bắt tay trong giây vừa qua
-msg-handshake-rejections = đã từ chối { $count } lần bắt tay trong giây vừa qua
 error-ping-connection-failed = kết nối đến thiết bị ngang hàng thất bại
 
 # -- Internal error codes --

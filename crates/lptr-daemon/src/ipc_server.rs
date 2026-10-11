@@ -186,7 +186,7 @@ impl IpcServer {
         tokio::spawn(async move {
             let result = handle_one_request(&daemon, stream, timeout_secs).await;
             if let Err(e) = result {
-                tracing::warn!("IPC connection error: {e}");
+                lptr_log::emit!(lptr_log::catalog::IPC_CONNECTION_ERROR, error = e);
             }
             active.fetch_sub(1, Ordering::Relaxed);
             drop(permit);
@@ -3986,11 +3986,11 @@ async fn handle_control_request_flow(
                 read_result = tokio::io::AsyncReadExt::read(reader, &mut eof_buf) => {
                     match read_result {
                         Ok(0) | Err(_) => {
-                            tracing::warn!("IPC client disconnected during overlay link request");
+                            lptr_log::emit!(lptr_log::catalog::IPC_CLIENT_LEFT_OVERLAY_LINK);
                             break None;
                         }
                         Ok(_) => {
-                            tracing::warn!("unexpected data from IPC client during overlay link request");
+                            lptr_log::emit!(lptr_log::catalog::IPC_CLIENT_DATA_IN_OVERLAY_LINK);
                             break None;
                         }
                     }
@@ -4021,7 +4021,7 @@ async fn handle_control_request_flow(
                 .record_overlay_peer(&profile_id, &target_id, &peer_addr, port)
                 .await
         {
-            tracing::warn!("overlay hint save: {error}");
+            lptr_log::emit!(lptr_log::catalog::OVERLAY_HINT_SAVE_FAILED, error = error);
         }
 
         // Send the final result. The peer_short_id uses the Device ID
@@ -4273,11 +4273,11 @@ async fn handle_control_request_flow(
             read_result = tokio::io::AsyncReadExt::read(reader, &mut eof_buf) => {
                 match read_result {
                     Ok(0) | Err(_) => {
-                        tracing::warn!("IPC client disconnected during link request");
+                        lptr_log::emit!(lptr_log::catalog::IPC_CLIENT_LEFT_LINK);
                         break None;
                     }
                     Ok(_) => {
-                        tracing::warn!("unexpected data from IPC client during link request");
+                        lptr_log::emit!(lptr_log::catalog::IPC_CLIENT_DATA_IN_LINK);
                         break None;
                     }
                 }
@@ -4814,7 +4814,7 @@ async fn run_first_contact_grant_overlay(
             .record_overlay_peer(&candidate.profile_id, &peer, address, port)
             .await
     {
-        tracing::warn!("overlay hint save: {error}");
+        lptr_log::emit!(lptr_log::catalog::OVERLAY_HINT_SAVE_FAILED, error = error);
     }
 
     match flow {
@@ -5020,14 +5020,12 @@ where
                         if pending_pick.is_some()
                             && let Some(signal) = vanish_signal.take()
                         {
-                            tracing::warn!(
-                                "the IPC client ended the outbound link flow at the card prompt"
-                            );
+                            lptr_log::emit!(lptr_log::catalog::IPC_CLIENT_ENDED_LINK_AT_CARD);
                             let _ = signal.send(());
                             let _ = tokio::time::timeout(VANISHED_CLIENT_BOUND, &mut flow_fut).await;
                             break None;
                         }
-                        tracing::warn!("the IPC client ended the outbound link flow");
+                        lptr_log::emit!(lptr_log::catalog::IPC_CLIENT_ENDED_LINK);
                         break None;
                     }
                 }

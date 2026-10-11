@@ -193,8 +193,15 @@ fn plant_other_signer(data_dir: &Path, signer: &str) {
 /// command returns. A start that succeeds would hold the command, and the
 /// bound would end the test.
 fn run_service(data_dir: &Path, locale: &str) -> std::process::Output {
+    run_service_with(data_dir, locale, &[])
+}
+
+/// Run `service run` with extra arguments under a locale, as
+/// [`run_service`] does.
+fn run_service_with(data_dir: &Path, locale: &str, extra: &[&str]) -> std::process::Output {
     lptr_cmd(data_dir)
         .args(["service", "run"])
+        .args(extra)
         .env("LC_ALL", locale)
         .env_remove("LC_MESSAGES")
         .env_remove("LANG")
@@ -317,12 +324,17 @@ fn fresh_start_fields() {
 
 /// A version 1 identity refuses the start and names the three items.
 ///
-/// The service creates no key and converts no key. The old file stays byte
+/// The refusal is one English `error` line of the Service log. It names
+/// the three items relative to the data folder. A `debug` line carries
+/// their absolute paths, so the run uses `--log-level debug`. The
+/// service creates no key and converts no key. The old file stays byte
 /// for byte as it was.
 ///
 /// Falsification: drop the path of `trust.json` from the `IdentityV1` error
 /// of `lptr-identity`, or from the catalog message. The assertion on the
-/// three named items then goes RED.
+/// three named items then goes RED. Pass the error text to the
+/// `SERVICE_STOPPED` line as it is in `log_service_error`. The `error`
+/// line then names the absolute folder, and the test goes RED.
 #[test]
 fn v1_refused() {
     let tmp = TempDir::new().expect("the data directory must exist");
@@ -333,21 +345,48 @@ fn v1_refused() {
     let before = std::fs::read(identity_file(tmp.path())).expect("the planted file must exist");
     let files_before = identity_files(tmp.path());
 
-    let output = run_service(tmp.path(), "C");
+    let output = run_service_with(tmp.path(), "C", &["--log-level", "debug"]);
     assert!(
         !output.status.success(),
         "a version 1 identity must refuse the start"
     );
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains(" ERROR "))
+        .collect();
+    assert_eq!(errors.len(), 1, "one error line: {stderr}");
+    assert!(
+        errors[0].ends_with(
+            " ERROR service stopped: the identity is in the retired version 1 form. \
+             Move these three items away, then start the service again: \
+             identity, trust.json, paths.json. The network profiles stay. \
+             Link the devices again after the move."
+        ),
+        "the English error line names the three items relative to the data folder: {}",
+        errors[0]
+    );
+    let folder = tmp.path().display().to_string();
+    assert!(
+        !errors[0].contains(&folder),
+        "the error line holds no absolute path: {}",
+        errors[0]
+    );
+    let details: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains(" DEBUG service stopped, full error: "))
+        .collect();
+    assert_eq!(details.len(), 1, "one detail line: {stderr}");
     for item in [
         identity_dir(tmp.path()),
         tmp.path().join("trust.json"),
         tmp.path().join("paths.json"),
     ] {
         assert!(
-            stderr.contains(&item.display().to_string()),
-            "the refusal must name {}: {stderr}",
-            item.display()
+            details[0].contains(&item.display().to_string()),
+            "the debug line must name {}: {}",
+            item.display(),
+            details[0]
         );
     }
 
@@ -590,14 +629,21 @@ fn signer_unavailable() {
 // The catalog
 // ---------------------------------------------------------------------------
 
-/// The identity messages come from the catalog of the locale.
+/// The identity messages of the CLI come from the catalog of the locale.
+/// The start refusals of the Service are English lines of its log under
+/// every locale.
 ///
-/// The German catalog answers a German locale. An unsupported locale falls
-/// back to English. The case reads the residency word, the version 1
-/// refusal, and the signer refusal.
+/// The German catalog answers `point self` under a German locale. The
+/// English catalog answers it under an unsupported locale. The version 1
+/// refusal and the signer refusal are each one English `error` line. The
+/// case reads them under a German and an unsupported locale.
 ///
 /// Falsification: render the residency word with a fixed English string in
-/// `point self`. The German word assertion then goes RED.
+/// `point self`. The German word assertion then goes RED. Resolve an
+/// unsupported locale to German in `resolve_locale`. The English fallback
+/// assertion then goes RED. Render the
+/// refusal with the catalog of the locale in `log_service_error`. The
+/// German run then prints German text, and the test goes RED.
 #[test]
 fn localized() {
     // The residency word of a running service.
@@ -616,39 +662,64 @@ fn localized() {
         text.contains("Schlüsselresidenz:  Software"),
         "the German view must hold the residency line: {text}"
     );
+    // An unsupported locale falls back to the English catalog.
+    let fallback_self = lptr_cmd(fresh.path())
+        .env("LC_ALL", "fi_FI.UTF-8")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .args(["point", "self"])
+        .timeout(Duration::from_secs(20))
+        .output()
+        .expect("point self must run");
+    let text = String::from_utf8_lossy(&fallback_self.stdout).into_owned();
+    assert!(
+        fallback_self.status.success(),
+        "point self must succeed under fi_FI: {text}"
+    );
+    assert!(
+        text.contains("Key residency:  software") && !text.contains("Schlüsselresidenz"),
+        "the unsupported locale must give the English residency line: {text}"
+    );
 
-    // The version 1 refusal.
+    // The version 1 refusal and the signer refusal.
     let old = TempDir::new().expect("the data directory must exist");
     plant_v1_identity(old.path());
     plant_v1_trust(old.path());
-    let german_v1 =
-        String::from_utf8_lossy(&run_service(old.path(), "de_DE.UTF-8").stderr).into_owned();
-    assert!(
-        german_v1.contains("nicht mehr unterstützte Form der Version 1"),
-        "the German refusal must come from the catalog: {german_v1}"
-    );
-    let english_v1 =
-        String::from_utf8_lossy(&run_service(old.path(), "fi_FI.UTF-8").stderr).into_owned();
-    assert!(
-        english_v1.contains("the identity is in the retired version 1 form"),
-        "an unsupported locale must fall back to English: {english_v1}"
-    );
-
-    // The signer refusal.
     let other = TempDir::new().expect("the data directory must exist");
     plant_other_signer(other.path(), "secure-enclave");
-    let german_signer =
-        String::from_utf8_lossy(&run_service(other.path(), "de_DE.UTF-8").stderr).into_owned();
-    assert!(
-        german_signer.contains("benötigt das Programm, das sie erstellt hat"),
-        "the German signer refusal must come from the catalog: {german_signer}"
-    );
-    let english_signer =
-        String::from_utf8_lossy(&run_service(other.path(), "fi_FI.UTF-8").stderr).into_owned();
-    assert!(
-        english_signer.contains("needs the program that created it"),
-        "an unsupported locale must fall back to English: {english_signer}"
-    );
+    let cases = [
+        (
+            old.path(),
+            "ERROR service stopped: the identity is in the retired version 1 form. ",
+            "nicht mehr unterstützte Form der Version 1",
+        ),
+        (
+            other.path(),
+            "This identity needs the program that created it.",
+            "benötigt das Programm, das sie erstellt hat",
+        ),
+    ];
+    for (data_dir, english, german) in cases {
+        for locale in ["de_DE.UTF-8", "fi_FI.UTF-8"] {
+            let output = run_service(data_dir, locale);
+            assert!(!output.status.success(), "{locale}: the start is refused");
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let errors: Vec<&str> = stderr
+                .lines()
+                .filter(|line| line.contains(" ERROR service stopped: "))
+                .collect();
+            assert_eq!(errors.len(), 1, "{locale}: one error line: {stderr}");
+            assert!(
+                errors[0].contains(english),
+                "{locale}: the English refusal line: {}",
+                errors[0]
+            );
+            assert!(
+                !stderr.contains(german) && !stderr.contains("Fehler"),
+                "{locale}: no German text: {stderr}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

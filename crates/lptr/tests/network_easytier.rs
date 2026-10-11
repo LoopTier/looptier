@@ -1988,6 +1988,6 @@ fn stop_bound_with_a_slow_close() {
     assert!(
         warning.is_some(),
         "the service must warn about the abandoned close: {}",
-        svc.captured_stdout().join("\n")
+        svc.captured_stderr().join("\n")
     );
 }

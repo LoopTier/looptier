@@ -32,8 +32,6 @@ error-identity-signer-unavailable = 身份文件 { $path } 指定的签名器是
 # -- Informational messages --
 error-no-data-dir = 无法确定数据目录
 error-unexpected-reply = 意外的响应
-error-accept = 接受连接时发生错误: { $detail }
-warn-discovery-unavailable = { $detail }；本次运行无法使用发现功能，服务将在没有发现功能的情况下继续运行
 
 # -- Discovery output --
 header-point = 节点
@@ -98,8 +96,6 @@ msg-point-removed = 节点已移除
 msg-point-removed-hint = 要重新链接该节点，请执行 `lptr control request <point>` 或 `lptr grant add <point>`
 msg-pick-prompt = 请选择 1、2 或 3:
 msg-link-denied-or-failed = 目标拒绝了请求，或验证失败
-msg-handshake-rejections-one = 上一秒有 1 次握手遭拒绝
-msg-handshake-rejections = 上一秒有 { $count } 次握手遭拒绝
 error-ping-connection-failed = 连接到对方失败
 
 # -- Internal error codes --
