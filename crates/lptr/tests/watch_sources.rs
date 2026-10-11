@@ -459,7 +459,7 @@ fn within_a_second(line_at: Instant, event_at: Instant, what: &str) {
 ///
 /// The case sends a report through the sink that the Service gave the
 /// stack. A read of the node answers the last report, as a real node
-/// does. The stack counts the reads of its node, so a case sees that
+/// does. The stack counts the reads of its node. A case thus sees that
 /// the Service reads the node at the snapshot alone.
 struct ReportingStack {
     /// The sink that the Service gave the stack.
@@ -622,8 +622,10 @@ fn read_lines(watch: &mut WatchChild, count: usize) -> Vec<String> {
         .collect()
 }
 
-/// Read the change lines of a row change on a pipe: the CHANGE header
-/// when `header` is true, then the row line. Return the row line.
+/// Read the change lines of a row change on a pipe.
+///
+/// The CHANGE header comes first when `header` is true. The row line
+/// follows. The answer is the row line.
 fn read_row_line(watch: &mut WatchChild, header: bool) -> (Instant, String) {
     let cat = Catalog::english();
     if header {
@@ -914,8 +916,8 @@ async fn six_commands_form() {
     }
 }
 
-/// A change made by a second CLI and by the wire reaches the watches of
-/// a Service within one second of its event.
+/// A change of a second CLI reaches the watches of a Service. So does a
+/// change over the wire. Each line comes within one second of its event.
 ///
 /// Two Services A and B start unlinked. A watches `grant requests` and
 /// `control list`. B runs `grant add <A>`, the wire form of a link
@@ -1023,8 +1025,8 @@ async fn second_cli_changes() {
 /// write no record.
 ///
 /// The case runs the link 20 times, each with a fresh pair of Services.
-/// The dialer runs `grant add`, the wire form of a link request, so the
-/// decider gains control: its `control list` gets the entry.
+/// The dialer runs `grant add`, the wire form of a link request. The
+/// decider thus gains control, and its `control list` gets the entry.
 ///
 /// Falsification: emit the end of the request before the record write
 /// in `LinkManager::complete_link`. The order assertion goes RED.
@@ -1141,9 +1143,9 @@ async fn request_then_decision() {
 }
 
 /// A Point goes away and returns under `point paths --watch`. The
-/// snapshot dials the Point once. A change never dials: the Sessions of
-/// the Point open twice, once for the snapshot and once by the second
-/// CLI of the case.
+/// snapshot dials the Point once. A change never dials. The Sessions of
+/// the Point open twice: for the snapshot and for the second CLI of the
+/// case.
 ///
 /// Falsification: let `PathsView::apply` ignore the discovery events.
 /// The `removed` line never comes, and the case goes RED.
@@ -1154,8 +1156,8 @@ async fn paths_gone_and_back() {
     let target_id = fixture.target.device_id();
     let prefix = fixture.target_prefix();
     let clock = EventClock::start(controller.daemon(), &[Source::Sessions]);
-    // The number of Session opens of the Target: each change of the
-    // Target from no active Session to an active Session.
+    // The number of Session opens of the Target. One open is a change
+    // from no active Session to an active Session.
     let opened = || {
         let mut active = false;
         let mut opens = 0;
@@ -1240,8 +1242,8 @@ async fn paths_gone_and_back() {
 
 /// `network local --watch` follows the discovery cache and the host
 /// interface events. `network peers --watch` follows the reports of the
-/// node. Neither reads its source at an interval: each read counter
-/// stays at the reads that the snapshot and the events made.
+/// node. Neither reads its source at an interval. Each read counter
+/// stays at the reads of the snapshot and the events.
 ///
 /// Falsification: drop the publish of the registry sink in
 /// `watch::install_sinks`. The interface lines never come, and the case

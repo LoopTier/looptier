@@ -6,12 +6,12 @@
 // `network peers --watch` follows the peers of a node. The node reports
 // every change of its state and of its network map on the IPN bus. The
 // host program gives this package the write end of a pipe. A goroutine
-// watches the bus and writes one byte to the pipe per report that holds
-// a state or a network map. The host reads the node once per byte. It
+// watches the bus. It writes one byte to the pipe per report with a
+// state or a network map. The host reads the node once per byte. It
 // never reads the node at an interval.
 //
 // The goroutine owns the write end and closes it at its end. The bus
-// watch ends at the close of the node, and a write ends when the host
+// watch ends at the close of the node. A write ends when the host
 // closed its read end. The host then reads the end of the pipe.
 package main
 

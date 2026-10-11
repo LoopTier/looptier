@@ -823,8 +823,9 @@ impl ClosedWatch {
         self.wait_from(Instant::now(), bound)
     }
 
-    /// Wait for the end inside the bound from an earlier start, such as
-    /// the time of the event that ends the watch.
+    /// Wait for the end inside the bound from an earlier start.
+    ///
+    /// The start is the time of the event that ends the watch.
     fn wait_from(&mut self, start: Instant, bound: Duration) -> (ExitStatus, String) {
         let deadline = start + bound;
         let child = self.child.as_mut().expect("the watch runs");
@@ -905,8 +906,8 @@ async fn closed_pipe_then_error_final() {
 
 /// The table and line forms end quietly too when the reader closed the
 /// output before the end. A change, a Service stop, and an error final
-/// then give exit 0 and no error text, each within one second of its
-/// event: the bound of the JSON form. These forms print their lost text
+/// then give exit 0 and no error text. Each end comes within one second
+/// of its event, the bound of the JSON form. These forms print their lost text
 /// on stderr, so they probe stdout before it.
 ///
 /// Falsification: print the lost text without the stdout probe in

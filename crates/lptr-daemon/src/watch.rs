@@ -1056,8 +1056,8 @@ impl WatchView for StatusView {
 /// One row of a list watch.
 ///
 /// The key names the row across its changes. A row with a new key is
-/// `added`, a row whose key went away is `removed`, and a row whose
-/// values changed under one key is `updated`.
+/// `added`. A row whose key went away is `removed`. A row whose values
+/// changed under one key is `updated`.
 pub(crate) trait WatchRow: serde::Serialize {
     /// The values that name the row.
     type Key: PartialEq;
@@ -1398,9 +1398,9 @@ impl WatchView for GrantRequestsView {
 ///
 /// The snapshot dials the Point once, as the one-final command does. A
 /// change never dials and never sends a probe. Three sources give the
-/// lines: the discovery cache the local row, the Session table the
-/// active and draining marks and the latency, the route hints the
-/// overlay rows. The removal of the record of the Point ends the watch
+/// lines. The discovery cache gives the local row. The Session table
+/// gives the active and draining marks and the latency. The route hints
+/// give the overlay rows. The removal of the record of the Point ends the watch
 /// with `no_link`.
 struct PathsView {
     /// The params of the command, unchanged.
@@ -1685,8 +1685,8 @@ pub(crate) fn follow_peers(
 ///
 /// A node with a peer subscription gives the rows and the state at each
 /// report. Each peer is `added`, `updated`, or `removed` by its address.
-/// Without a subscription the rows stay as the snapshot read them, and
-/// the state of the registry gives the `state` line.
+/// Without a subscription the rows stay as the snapshot read them. The
+/// state of the registry then gives the `state` line.
 struct NetworkPeersView {
     /// The params of the command, unchanged.
     params: Vec<u8>,

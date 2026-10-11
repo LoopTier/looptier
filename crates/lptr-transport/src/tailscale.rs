@@ -3110,7 +3110,7 @@ impl NetworkStack for TailscaleNode {
     /// Follow the peer reports of the node.
     ///
     /// The node writes one byte per report of its IPN bus to a pipe. A
-    /// thread reads the status of the node once per batch of bytes and
+    /// thread reads the status of the node once per batch of bytes. It
     /// gives the peers and the state to the sink. The thread ends when
     /// the node closes its end of the pipe at its close.
     fn watch_peers(&self, sink: crate::stack::PeerSink) -> bool {

@@ -105,8 +105,10 @@ async fn follow(daemon: Weak<Daemon>, nudge: Arc<Notify>) {
     }
 }
 
-/// The kernel source of the interface events on Linux: a netlink route
-/// socket that joins the link, address, and route groups.
+/// The kernel source of the interface events on Linux.
+///
+/// The source is a netlink route socket. It joins the groups of the
+/// links, the addresses, and the routes.
 #[cfg(target_os = "linux")]
 mod kernel {
     use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};

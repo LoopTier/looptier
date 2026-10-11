@@ -208,8 +208,8 @@ pub fn no_field<R>(
 ///
 /// The view keeps the last result. A row change adds, replaces, or
 /// removes one row by its key. On a pipe the line of a row change holds
-/// the kind word in the first column CHANGE and then the cells of the
-/// row. The header line of the change lines comes once, before the first
+/// the kind word in the first column CHANGE. The cells of the row
+/// follow. The header line of the change lines comes once, before the first
 /// row change.
 pub struct ListWatch<R, Row> {
     /// The parts of the command.

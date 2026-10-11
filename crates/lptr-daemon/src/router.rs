@@ -625,9 +625,9 @@ impl PathsModel {
             });
         }
 
-        // When the Session took an overlay profile that has no hint
-        // (for example an inbound Session), add a row from the Session
-        // metadata so the path is visible.
+        // A Session can take an overlay profile with no hint, for
+        // example an inbound Session. The Session metadata then gives
+        // the row, so the path is visible.
         if let Some(Some(active_pid)) = session_profile {
             let already_listed = self.hints.iter().any(|hint| hint.profile == active_pid);
             if !already_listed {
