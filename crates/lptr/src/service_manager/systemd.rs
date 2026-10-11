@@ -4,7 +4,7 @@
 use super::files::{UnitFile, unit_dir};
 use super::{
     BinaryInfo, HostCondition, InstallReport, IoOperation, LastExit, LingerState, Manager,
-    ManagerError, ManagerStatus, ToolRunner, UNIT_NAME,
+    ManagerError, ManagerStatus, Preflight, ToolRunner, UNIT_NAME,
 };
 use std::fs;
 use std::io::Write;
@@ -78,18 +78,6 @@ impl Systemd {
         }
     }
 
-    /// The manager check, then the unit must exist. Every control
-    /// command starts here.
-    fn require_installed(&self) -> Result<PathBuf, ManagerError> {
-        self.check_manager()?;
-        let path = self.unit_path()?;
-        if path.is_file() {
-            Ok(path)
-        } else {
-            Err(ManagerError::NotInstalled)
-        }
-    }
-
     /// A Service that answers while the unit is not active runs outside
     /// the manager. A managed start would then fail on the lock.
     fn refuse_foreground_service(&self) -> Result<(), ManagerError> {
@@ -141,8 +129,11 @@ impl Manager for Systemd {
         self.unit.text()
     }
 
-    fn is_installed(&self) -> bool {
-        self.unit_path().is_ok_and(|path| path.is_file())
+    fn preflight(&self) -> Result<Preflight, ManagerError> {
+        self.check_manager()?;
+        let path = self.unit_path()?;
+        let installed = path.is_file();
+        Ok(Preflight { path, installed })
     }
 
     fn ends_terminal_sessions(&self) -> bool {
@@ -151,11 +142,10 @@ impl Manager for Systemd {
         true
     }
 
-    fn install(&self) -> Result<InstallReport, ManagerError> {
-        self.check_manager()?;
+    fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError> {
         self.refuse_foreground_service()?;
-        let path = self.unit_path()?;
-        let reinstalled = path.is_file();
+        let path = preflight.path().to_path_buf();
+        let reinstalled = preflight.is_installed();
         write_unit(&path, &self.unit.text())?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "daemon-reload"])?;
@@ -173,12 +163,12 @@ impl Manager for Systemd {
         })
     }
 
-    fn uninstall(&self) -> Result<(), ManagerError> {
-        let path = self.require_installed()?;
+    fn uninstall(&self, preflight: &Preflight) -> Result<(), ManagerError> {
+        let path = preflight.require_installed()?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "disable", "--now", UNIT_NAME])?;
-        fs::remove_file(&path).map_err(|source| ManagerError::Io {
-            operation: IoOperation::RemoveFile(path.clone()),
+        fs::remove_file(path).map_err(|source| ManagerError::Io {
+            operation: IoOperation::RemoveFile(path.to_path_buf()),
             source,
         })?;
         self.runner
@@ -186,23 +176,23 @@ impl Manager for Systemd {
         Ok(())
     }
 
-    fn start(&self) -> Result<(), ManagerError> {
-        self.require_installed()?;
+    fn start(&self, preflight: &Preflight) -> Result<(), ManagerError> {
+        preflight.require_installed()?;
         self.refuse_foreground_service()?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "enable", "--now", UNIT_NAME])?;
         Ok(())
     }
 
-    fn stop(&self) -> Result<(), ManagerError> {
-        self.require_installed()?;
+    fn stop(&self, preflight: &Preflight) -> Result<(), ManagerError> {
+        preflight.require_installed()?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "disable", "--now", UNIT_NAME])?;
         Ok(())
     }
 
-    fn restart(&self) -> Result<(), ManagerError> {
-        self.require_installed()?;
+    fn restart(&self, preflight: &Preflight) -> Result<(), ManagerError> {
+        preflight.require_installed()?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "enable", UNIT_NAME])?;
         self.runner

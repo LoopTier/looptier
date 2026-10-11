@@ -292,12 +292,48 @@ pub struct InstallReport {
     pub linger: Option<LingerState>,
 }
 
+/// The result of the manager check of one command.
+///
+/// The manager answers, and the unit file or the plist is at `path` or
+/// not. Only a [`Manager`] makes this value, so a manager call that
+/// takes it cannot run before the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preflight {
+    path: PathBuf,
+    installed: bool,
+}
+
+impl Preflight {
+    /// The path of the unit file or the plist.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// True when the unit file or the plist existed at the check.
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
+
+    /// The path of the file, or `not_installed` when it did not exist.
+    pub fn require_installed(&self) -> Result<&Path, ManagerError> {
+        if self.installed {
+            Ok(&self.path)
+        } else {
+            Err(ManagerError::NotInstalled)
+        }
+    }
+}
+
 /// One service manager of a platform.
 pub trait Manager {
     /// The text of the unit file or the plist for this host.
     fn file_text(&self) -> String;
-    /// True when the unit file or the plist exists.
-    fn is_installed(&self) -> bool;
+    /// Run the manager check and look for the unit file or the plist.
+    ///
+    /// Every command except `status` starts here. A command applies its
+    /// own rules, such as the terminal session rule, after this check
+    /// and before the manager call.
+    fn preflight(&self) -> Result<Preflight, ManagerError>;
     /// True when a stop, a restart, or an uninstall under this manager
     /// ends the session holder and its terminal sessions.
     ///
@@ -305,15 +341,16 @@ pub trait Manager {
     /// LaunchAgent with `AbandonProcessGroup` leaves the holder alive.
     fn ends_terminal_sessions(&self) -> bool;
     /// Write the file, register it, enable the start at boot, and start.
-    fn install(&self) -> Result<InstallReport, ManagerError>;
+    /// A file that existed at the check makes this a reinstall.
+    fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError>;
     /// Stop, disable, and remove the file. The data stays.
-    fn uninstall(&self) -> Result<(), ManagerError>;
+    fn uninstall(&self, preflight: &Preflight) -> Result<(), ManagerError>;
     /// Enable and start.
-    fn start(&self) -> Result<(), ManagerError>;
+    fn start(&self, preflight: &Preflight) -> Result<(), ManagerError>;
     /// Stop and disable, so the Service stays down through a reboot.
-    fn stop(&self) -> Result<(), ManagerError>;
+    fn stop(&self, preflight: &Preflight) -> Result<(), ManagerError>;
     /// Enable and restart.
-    fn restart(&self) -> Result<(), ManagerError>;
+    fn restart(&self, preflight: &Preflight) -> Result<(), ManagerError>;
     /// Read the state of the managed Service.
     fn status(&self) -> Result<ManagerStatus, ManagerError>;
 }

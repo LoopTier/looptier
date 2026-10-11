@@ -10,6 +10,7 @@ use lptr::i18n::Catalog;
 use lptr::service_manager::logs::{self, LogsArgs, LogsOutcome};
 use lptr::service_manager::{
     self, HostCondition, IoOperation, LastExit, LingerState, Manager, ManagerError, ManagerStatus,
+    Preflight,
 };
 use lptr_ipc::{
     CLIENT_CONNECT_TIMEOUT_SECS, CMD_SERVICE_INFO, EXIT_CODE_ERROR, EXIT_CODE_STOPPED,
@@ -18,29 +19,25 @@ use lptr_ipc::{
 use std::path::Path;
 
 /// `lptr service install [--force]`: write the unit, enable linger, and
-/// start. A reinstall restarts the Service, so it follows the terminal
-/// session rule.
+/// start. The manager check comes first. A reinstall restarts the
+/// Service, so it then follows the terminal session rule.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
         Err(code) => return code,
     };
-    if manager.is_installed()
+    let preflight = match manager.preflight() {
+        Ok(preflight) => preflight,
+        Err(error) => return install_refusal(cat, manager.as_ref(), &error),
+    };
+    if preflight.is_installed()
         && let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force)
     {
         return code;
     }
-    let report = match manager.install() {
+    let report = match manager.install(&preflight) {
         Ok(report) => report,
-        Err(error @ (ManagerError::NoUserManager(_) | ManagerError::NoRuntimeDir)) => {
-            // The refusal of a host without a reachable manager. One
-            // stderr line, then the unit text on stdout for a manual
-            // setup.
-            eprint_error(cat, &cat.service_manual_setup(&error_text(cat, &error)));
-            print!("{}", manager.file_text());
-            return EXIT_CODE_ERROR;
-        }
-        Err(error) => return report_error(cat, &error),
+        Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
     let path = report.path.to_string_lossy();
     if report.reinstalled {
@@ -74,6 +71,22 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     }
 }
 
+/// The exit code of a failed install.
+///
+/// A host without a reachable manager gets one stderr line, then the
+/// unit text on stdout for a manual setup. Every other failure gets its
+/// error line.
+fn install_refusal(cat: &Catalog, manager: &dyn Manager, error: &ManagerError) -> i32 {
+    match error {
+        ManagerError::NoUserManager(_) | ManagerError::NoRuntimeDir => {
+            eprint_error(cat, &cat.service_manual_setup(&error_text(cat, error)));
+            print!("{}", manager.file_text());
+            EXIT_CODE_ERROR
+        }
+        _ => report_error(cat, error),
+    }
+}
+
 /// The active state of the manager as `active (running)`, or `unknown`.
 fn active_state_text(cat: &Catalog, status: &ManagerStatus) -> String {
     match (&status.active_state, &status.sub_state) {
@@ -90,10 +103,14 @@ pub fn run_uninstall(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(manager) => manager,
         Err(code) => return code,
     };
+    let preflight = match preflight_installed(cat, manager.as_ref()) {
+        Ok(preflight) => preflight,
+        Err(code) => return code,
+    };
     if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
         return code;
     }
-    match manager.uninstall() {
+    match manager.uninstall(&preflight) {
         Ok(()) => {
             let path = unit_path_text();
             println!("{}", cat.service_uninstalled(&path));
@@ -109,7 +126,11 @@ pub fn run_start(cat: &Catalog, data_dir: &Path) -> i32 {
         Ok(manager) => manager,
         Err(code) => return code,
     };
-    match manager.start() {
+    let preflight = match manager.preflight() {
+        Ok(preflight) => preflight,
+        Err(error) => return report_error(cat, &error),
+    };
+    match manager.start(&preflight) {
         Ok(()) => {
             println!(
                 "{}",
@@ -127,10 +148,14 @@ pub fn run_stop(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(manager) => manager,
         Err(code) => return code,
     };
+    let preflight = match preflight_installed(cat, manager.as_ref()) {
+        Ok(preflight) => preflight,
+        Err(code) => return code,
+    };
     if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
         return code;
     }
-    match manager.stop() {
+    match manager.stop(&preflight) {
         Ok(()) => {
             println!(
                 "{}",
@@ -149,10 +174,14 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(manager) => manager,
         Err(code) => return code,
     };
+    let preflight = match preflight_installed(cat, manager.as_ref()) {
+        Ok(preflight) => preflight,
+        Err(code) => return code,
+    };
     if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
         return code;
     }
-    match manager.restart() {
+    match manager.restart(&preflight) {
         Ok(()) => {
             println!(
                 "{}",
@@ -398,6 +427,22 @@ fn refuse_open_sessions(
         return Ok(());
     }
     Err(report_error(cat, &ManagerError::SessionsOpen { count }))
+}
+
+/// The manager check and the unit check of a command that ends the
+/// Service, or the exit code of the refusal.
+///
+/// Both checks come before the terminal session rule. A host without a
+/// manager, or without a unit, then gets its own refusal, not a
+/// session refusal.
+fn preflight_installed(cat: &Catalog, manager: &dyn Manager) -> Result<Preflight, i32> {
+    let preflight = manager
+        .preflight()
+        .map_err(|error| report_error(cat, &error))?;
+    preflight
+        .require_installed()
+        .map_err(|error| report_error(cat, &error))?;
+    Ok(preflight)
 }
 
 /// The manager of this platform, or the exit code of the refusal.

@@ -413,7 +413,7 @@ fn manager_failed_names_the_tool_and_the_code() {
 /// `no_user_manager`; without `XDG_RUNTIME_DIR` each names the
 /// variable. The unit stays.
 ///
-/// Falsification: drop the `check_manager` call of `require_installed`.
+/// Falsification: drop the `check_manager` call of `Systemd::preflight`.
 /// The runtime-directory exit code assertion goes RED, because the fake
 /// tools answer and the command passes.
 #[test]

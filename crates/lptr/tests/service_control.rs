@@ -157,10 +157,10 @@ async fn restart_warns_with_sessions_and_forces() {
         "the refusal names the count and the flag: {}",
         output.stderr
     );
-    assert!(
-        tools.records().is_empty(),
-        "no manager call without --force: {:?}",
-        tools.records()
+    assert_eq!(
+        tools.records(),
+        [MANAGER_CHECK],
+        "the manager check alone without --force"
     );
     assert_eq!(
         holder_and_parent(data_dir),
@@ -168,12 +168,13 @@ async fn restart_warns_with_sessions_and_forces() {
         "the holder stays the child of the Service after the refusal"
     );
 
+    let before = tools.records().len();
     let mut cmd = folders.cmd(&tools, data_dir);
     cmd.args(["service", "restart", "--force"]);
     let output = run(cmd).await;
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert_eq!(
-        tools.records(),
+        new_records(&tools, before),
         [
             "systemctl --user is-system-running",
             "systemctl --user enable lptr.service",
@@ -211,6 +212,7 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
         ["service", "uninstall"],
         ["service", "install"],
     ] {
+        let before = tools.records().len();
         let mut cmd = folders.cmd(&tools, data_dir);
         cmd.args(args);
         let output = run(cmd).await;
@@ -220,10 +222,10 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
             "{args:?}: the refusal names the count: {}",
             output.stderr
         );
-        assert!(
-            tools.records().is_empty(),
-            "{args:?}: no manager call: {:?}",
-            tools.records()
+        assert_eq!(
+            new_records(&tools, before),
+            [MANAGER_CHECK],
+            "{args:?}: the manager check alone"
         );
         assert_eq!(
             fs::read_to_string(folders.unit_path()).unwrap(),
@@ -232,12 +234,13 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
         );
     }
 
+    let before = tools.records().len();
     let mut cmd = folders.cmd(&tools, data_dir);
     cmd.args(["service", "uninstall", "--force"]);
     let output = run(cmd).await;
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert_eq!(
-        tools.records(),
+        new_records(&tools, before),
         [
             "systemctl --user is-system-running",
             "systemctl --user disable --now lptr.service",
@@ -265,6 +268,71 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
         tools.records()
     );
 }
+
+/// The manager check and the unit check come before the session rule.
+/// With sessions open and no unit file, `stop`, `restart`, and
+/// `uninstall` each report `not_installed`, not `sessions_open`. Without
+/// `XDG_RUNTIME_DIR` the restart names the variable. The holder stays.
+///
+/// Falsification: drop the `require_installed` call of
+/// `preflight_installed` in `commands/service.rs`. The session rule then
+/// answers first, and the stderr assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_unit_with_sessions_reports_not_installed() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    open_two_sessions(&fixture).await;
+    let data_dir = fixture.target.dir();
+    let folders = Folders::new();
+    let tools = FakeTools::builder().write();
+    let holder = holder_and_parent(data_dir);
+
+    for action in ["stop", "restart", "uninstall"] {
+        let before = tools.records().len();
+        let mut cmd = folders.cmd(&tools, data_dir);
+        cmd.args(["service", action]);
+        let output = run(cmd).await;
+        assert_eq!(output.code, 1, "{action}: stderr: {}", output.stderr);
+        assert_eq!(
+            output.stderr, "error: the service is not installed; run: lptr service install\n",
+            "{action}: the unit refusal comes first"
+        );
+        assert_eq!(
+            new_records(&tools, before),
+            [MANAGER_CHECK],
+            "{action}: the manager check alone"
+        );
+    }
+
+    let mut cmd = folders.cmd(&tools, data_dir);
+    cmd.env_remove("XDG_RUNTIME_DIR")
+        .args(["service", "restart"]);
+    let before = tools.records().len();
+    let output = run(cmd).await;
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .starts_with("error: XDG_RUNTIME_DIR is not set"),
+        "the manager refusal comes first: {}",
+        output.stderr
+    );
+    assert!(
+        new_records(&tools, before).is_empty(),
+        "no tool runs without the runtime directory: {:?}",
+        tools.records()
+    );
+    assert_eq!(
+        holder_and_parent(data_dir),
+        holder,
+        "the holder stays the child of the Service"
+    );
+}
+
+/// The record of the manager check, the first call of each command.
+const MANAGER_CHECK: &str = "systemctl --user is-system-running";
 
 /// The refusal text of an uncertain session count.
 const SESSIONS_UNKNOWN: &str = "error: the service gave no terminal session count within 2 seconds; \
@@ -307,10 +375,10 @@ fn an_uncertain_session_count_refuses_without_force() {
             elapsed < std::time::Duration::from_secs(3),
             "{action}: the refusal comes inside 3 s: {elapsed:?}"
         );
-        assert!(
-            new_records(&tools, before).is_empty(),
-            "{action}: no manager call: {:?}",
-            tools.records()
+        assert_eq!(
+            new_records(&tools, before),
+            [MANAGER_CHECK],
+            "{action}: the manager check alone"
         );
         assert_eq!(
             fs::read_to_string(folders.unit_path()).unwrap(),
