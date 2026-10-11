@@ -33,7 +33,7 @@ use lptr_identity::keystore::{
 use lptr_identity::{DeviceId, DeviceSigner};
 use lptr_ipc::{
     IpcError, LinkDirection, ProcessEnd, ProcessInfo, SelfInfo, ServiceInfoResult, StatusDiscovery,
-    StatusLinks, StatusPoint, StatusRequests, StatusResult, StatusService, TransportErrorInfo,
+    StatusPoint, StatusRequests, StatusResult, StatusService, TransportErrorInfo,
     TransportErrorKind,
 };
 use lptr_transport::TransportError;
@@ -1893,7 +1893,7 @@ impl Daemon {
     /// Every constructor ends here. The identity decides the Device ID of
     /// the link manager and of the session table.
     fn with_identity(data_dir: PathBuf, identity: DeviceIdentity) -> Result<Self, DaemonError> {
-        let changes = Arc::new(watch::ChangeHub::new());
+        let changes = Arc::new(watch::service_hub());
         let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
         let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
         let link_manager = Arc::new(Mutex::new(LinkManager::new(
@@ -1905,6 +1905,8 @@ impl Daemon {
         let sessions = Arc::new(Mutex::new(lptr_secure::session::SessionTable::new(
             identity.device_id().clone(),
         )));
+        let discovery_cache = Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new()));
+        watch::install_sinks(&changes, &trust_store, &link_manager, &discovery_cache);
 
         let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(
             data_dir.clone(),
@@ -1914,6 +1916,7 @@ impl Daemon {
         // The registry of the providers holds it. The stream gate then
         // admits a terminal stream of a peer that holds a grant.
         let processes = Arc::new(ProcessRegistry::new());
+        processes.set_changes(Arc::clone(&changes));
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
         // The clipboard capability starts its platform actor here. The
         // trusted Point records resolve the short ID of an origin mark.
@@ -1952,7 +1955,7 @@ impl Daemon {
             sessions,
             decision_registry: Arc::new(InboundDecisionRegistry::new()),
             outbound_cancel_registry: Arc::new(OutboundCancelRegistry::new()),
-            discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
+            discovery_cache,
             session_channels: Arc::new(Mutex::new(HashMap::new())),
             session_admissions: Mutex::new(HashMap::new()),
             admission_places: Arc::new(Mutex::new(HashMap::new())),
@@ -3152,6 +3155,7 @@ impl Daemon {
     pub fn set_advertising(&self, active: bool) {
         if let Ok(mut v) = self.advertising.lock() {
             *v = active;
+            self.changes.publish(watch::Change::Advertising(active));
         }
     }
 
@@ -3259,7 +3263,15 @@ impl Daemon {
             channels.clear();
         }
         if let Ok(mut sessions) = self.sessions.lock() {
+            let peers: Vec<DeviceId> = sessions
+                .iter()
+                .chain(sessions.iter_draining())
+                .map(|session| session.peer().clone())
+                .collect();
             *sessions = lptr_secure::session::SessionTable::new(self.identity.device_id().clone());
+            for peer in peers {
+                self.changes.publish_session(&sessions, &peer);
+            }
         }
     }
 
@@ -3310,17 +3322,16 @@ impl Daemon {
     /// The process count is the number of rows of `process list`. The
     /// caller brings the mirror of the holder up to date first.
     pub fn status_result(&self) -> StatusResult {
+        self.status_from(&watch::StatusSets::read(self))
+    }
+
+    /// Build the status overview from the sets behind its counts.
+    ///
+    /// The one-shot `status` and the snapshot of a `status` watch both
+    /// build their reply here. The two forms therefore count alike.
+    pub fn status_from(&self, sets: &watch::StatusSets) -> StatusResult {
         let info = self.self_info();
         let uptime = self.started_at.elapsed().as_secs();
-        let links = self.link_counts();
-        let pending = self
-            .link_manager
-            .lock()
-            .map(|manager| manager.open_requests())
-            .unwrap_or(0);
-        let sessions = self.sessions.lock().map(|table| table.len()).unwrap_or(0);
-        let advertising = self.advertising.lock().map(|v| *v).unwrap_or(false);
-
         StatusResult {
             point: StatusPoint {
                 id: info.device_id.clone(),
@@ -3334,11 +3345,15 @@ impl Daemon {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 uptime_seconds: uptime,
             },
-            links,
-            requests: StatusRequests { pending },
-            sessions,
-            processes: self.processes.row_count(),
-            discovery: StatusDiscovery { advertising },
+            links: sets.links(),
+            requests: StatusRequests {
+                pending: sets.pending(),
+            },
+            sessions: sets.sessions(),
+            processes: sets.processes(),
+            discovery: StatusDiscovery {
+                advertising: sets.advertising(),
+            },
         }
     }
 
@@ -3355,31 +3370,9 @@ impl Daemon {
     ///
     /// A Point with both markers counts in both directions. A linked
     /// Point is online when [`Daemon::is_peer_online`] says so.
-    fn link_counts(&self) -> StatusLinks {
-        let Ok(store) = self.trust_store.lock() else {
-            return StatusLinks {
-                control: 0,
-                grant: 0,
-                online: 0,
-            };
-        };
-        let mut counts = StatusLinks {
-            control: 0,
-            grant: 0,
-            online: 0,
-        };
-        for record in store.peers() {
-            if record.control_link.is_some() {
-                counts.control += 1;
-            }
-            if record.control_grant.is_some() {
-                counts.grant += 1;
-            }
-            if self.is_peer_online(&record.device_id) {
-                counts.online += 1;
-            }
-        }
-        counts
+    #[cfg(test)]
+    fn link_counts(&self) -> lptr_ipc::StatusLinks {
+        watch::StatusSets::read(self).links()
     }
 
     /// Return true when a linked peer is online (has a session or is in
@@ -3967,6 +3960,11 @@ struct SessionTaskContext {
     /// simulation lowers the bound, so a case reads a stalled peer
     /// without a long wait.
     write_stall: Duration,
+    /// The change hub of the Service that admitted this Session.
+    ///
+    /// The loop publishes the removal of its table entry there. Only a
+    /// test entry point of the loop builds a Session without a hub.
+    changes: Option<Arc<watch::ChangeHub>>,
 }
 
 impl SessionTaskContext {
@@ -4011,6 +4009,7 @@ impl SessionTaskContext {
             cancel: None,
             peer_close: None,
             write_stall: Duration::from_secs(SESSION_WRITE_STALL_SECS),
+            changes: None,
         }
     }
 }
@@ -4801,6 +4800,7 @@ where
         cancel,
         peer_close,
         write_stall,
+        changes,
     } = context;
     // A revocation reaches the end arm of the loop first. That arm
     // ends a Session with no stream of this end at once, so a held
@@ -5701,8 +5701,11 @@ where
     }
     // Table removal requests closure; it does not own or drop the TLS stream.
     let table_cleanup_complete = if let Ok(mut st) = sessions.lock() {
-        if let Some(id) = session_id {
-            st.remove_if_id(&peer_id, id);
+        if let Some(id) = session_id
+            && st.remove_if_id(&peer_id, id)
+            && let Some(changes) = &changes
+        {
+            changes.publish_session(&st, &peer_id);
         }
         true
     } else {

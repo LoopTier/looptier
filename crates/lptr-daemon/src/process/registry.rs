@@ -6,11 +6,12 @@
 //! them, so no revoke and no stop of the Service reaches them. Only
 //! `process stop` does, through the holder.
 
+use crate::watch::{Change, ChangeHub};
 use lptr_ipc::{ProcessEnd, ProcessInfo};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 
 /// What one registered process serves.
@@ -219,6 +220,8 @@ pub struct ProcessRegistry {
     mirror_changed: Notify,
     /// The IDs of the mirror that a stop ends now.
     stopping: Mutex<HashSet<String>>,
+    /// The change hub of the watches, once the Service sets it.
+    changes: std::sync::OnceLock<Arc<ChangeHub>>,
 }
 
 /// The mark of one mirror row under a stop.
@@ -245,6 +248,21 @@ impl ProcessRegistry {
     /// Build an empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Publish every later change of the mirror into `hub`.
+    ///
+    /// The Service sets the hub once at its start. A second call keeps
+    /// the first hub.
+    pub fn set_changes(&self, hub: Arc<ChangeHub>) {
+        let _ = self.changes.set(hub);
+    }
+
+    /// Publish one change of the mirror, while the caller holds its lock.
+    fn publish(&self, change: Change) {
+        if let Some(hub) = self.changes.get() {
+            hub.publish(change);
+        }
     }
 
     /// Take the mirror of the holder.
@@ -331,7 +349,11 @@ impl ProcessRegistry {
                     .unwrap_or_else(|| self.next_rank.fetch_add(1, Ordering::SeqCst));
                 next.insert(entry.id.clone(), Ranked { rank, entry });
             }
+            let mut ranked: Vec<&Ranked<HolderEntry>> = next.values().collect();
+            ranked.sort_by_key(|ranked| ranked.rank);
+            let entries = ranked.into_iter().map(|r| r.entry.clone()).collect();
             *mirror = next;
+            self.publish(Change::MirrorReplaced(entries));
         }
         self.mirror_changed.notify_waiters();
     }
@@ -346,6 +368,7 @@ impl ProcessRegistry {
                 .get(&entry.id)
                 .map(|ranked| ranked.rank)
                 .unwrap_or_else(|| self.next_rank.fetch_add(1, Ordering::SeqCst));
+            self.publish(Change::MirrorAdded(entry.clone()));
             mirror.insert(entry.id.clone(), Ranked { rank, entry });
         }
         self.mirror_changed.notify_waiters();
@@ -355,7 +378,14 @@ impl ProcessRegistry {
     ///
     /// The answer is true when the mirror held the entry.
     pub fn mirror_remove(&self, id: &str) -> bool {
-        let removed = self.mirror().remove(id).is_some();
+        let removed = {
+            let mut mirror = self.mirror();
+            let removed = mirror.remove(id).is_some();
+            if removed {
+                self.publish(Change::MirrorRemoved(id.to_string()));
+            }
+            removed
+        };
         self.mirror_changed.notify_waiters();
         removed
     }
@@ -365,7 +395,11 @@ impl ProcessRegistry {
     /// The Service calls this when no holder runs, and when its feed
     /// ends. A holder that ended took its sessions with it.
     pub fn mirror_clear(&self) {
-        self.mirror().clear();
+        {
+            let mut mirror = self.mirror();
+            mirror.clear();
+            self.publish(Change::MirrorReplaced(Vec::new()));
+        }
         self.mirror_changed.notify_waiters();
     }
 
@@ -402,6 +436,14 @@ impl ProcessRegistry {
                 return self.mirror().contains_key(id) == present;
             }
         }
+    }
+
+    /// Return the IDs of the rows of every kind.
+    ///
+    /// The list holds [`ProcessRegistry::row_count`] IDs in no fixed
+    /// order. A watch reads it for its snapshot.
+    pub fn row_ids(&self) -> Vec<String> {
+        self.mirror().keys().cloned().collect()
     }
 
     /// Return the number of rows of every kind.

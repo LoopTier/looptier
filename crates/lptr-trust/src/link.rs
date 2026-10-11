@@ -176,6 +176,74 @@ impl std::fmt::Debug for LinkRequest {
     }
 }
 
+/// The public facts of one link request.
+///
+/// The facts carry no verification material: no triple, no card, and no
+/// handshake outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestFacts {
+    /// The request ID as 8 hex characters.
+    pub id: String,
+    /// The Device ID of the peer.
+    pub peer: DeviceId,
+    /// The display name that the peer claims, sanitized.
+    pub peer_name: String,
+    /// The direction of the request.
+    pub direction: Direction,
+    /// The kind of the flow.
+    pub kind: LinkKind,
+    /// The state of the request after the change.
+    pub state: RequestState,
+    /// The seconds left in the current window at the change.
+    pub remaining_secs: u64,
+}
+
+impl RequestFacts {
+    /// Read the public facts of one request.
+    pub fn of(request: &LinkRequest) -> Self {
+        Self {
+            id: request.id_hex(),
+            peer: request.peer.clone(),
+            peer_name: request.claimed_name.clone(),
+            direction: request.direction,
+            kind: request.kind,
+            state: request.state,
+            remaining_secs: request.remaining().as_secs(),
+        }
+    }
+
+    /// Whether the request waits for an answer or runs the verification.
+    pub fn is_open(&self) -> bool {
+        self.state.is_open()
+    }
+}
+
+/// One change of a request slot of the link manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkEvent {
+    /// A new request took a slot.
+    Added(RequestFacts),
+    /// An open request changed and keeps its slot.
+    Updated(RequestFacts),
+    /// A request left its slot with a terminal state.
+    Removed(RequestFacts),
+}
+
+/// The receiver of the changes of the link manager.
+///
+/// The manager calls it once per change, while the caller holds the lock
+/// of the manager. The call must not block and must not take the lock of
+/// the manager.
+#[derive(Clone)]
+pub struct LinkSink(Arc<dyn Fn(LinkEvent) + Send + Sync>);
+
+impl LinkSink {
+    /// Wrap one change receiver.
+    pub fn new(sink: impl Fn(LinkEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(sink))
+    }
+}
+
 /// The link manager. Holds in-memory link state and references to
 /// the trust store and failure counter.
 pub struct LinkManager {
@@ -198,6 +266,8 @@ pub struct LinkManager {
     /// The pause of the next commit. Test use only.
     #[cfg(feature = "test-util")]
     commit_pause: Option<Arc<CommitPause>>,
+    /// The receiver of the request changes, when one is set.
+    sink: Option<LinkSink>,
 }
 
 /// The bound of one commit pause.
@@ -290,7 +360,17 @@ impl LinkManager {
             verification_window: Duration::from_secs(VERIFICATION_WINDOW_SECS),
             #[cfg(feature = "test-util")]
             commit_pause: None,
+            sink: None,
         }
+    }
+
+    /// Send every later change of a request slot to `sink`.
+    ///
+    /// The manager calls the sink under its own lock, in the order of the
+    /// changes. A new request gives `Added`. A new state of an open
+    /// request gives `Updated`. The end of a request gives `Removed`.
+    pub fn set_sink(&mut self, sink: LinkSink) {
+        self.sink = Some(sink);
     }
 
     /// Override the verification window duration. This method exists
@@ -398,7 +478,9 @@ impl LinkManager {
             cards: None,
         };
         let id_hex = req.id_hex();
+        let facts = RequestFacts::of(&req);
         self.outbound = Some(req);
+        self.emit(LinkEvent::Added(facts));
         Ok(id_hex)
     }
 
@@ -496,7 +578,9 @@ impl LinkManager {
             cards: None,
         };
         let id_hex = req.id_hex();
+        let facts = RequestFacts::of(&req);
         self.inbound = Some(req);
+        self.emit(LinkEvent::Added(facts));
         Ok(id_hex)
     }
 
@@ -507,6 +591,8 @@ impl LinkManager {
             let peer_id = req.peer.clone();
             req.claimed_name =
                 sanitize::sanitize_display_name(name).unwrap_or_else(|| peer_id.short());
+            let facts = RequestFacts::of(req);
+            self.emit(LinkEvent::Updated(facts));
         }
     }
 
@@ -566,6 +652,8 @@ impl LinkManager {
         req.deadline = Instant::now() + window;
         req.triple = Some(triple);
         req.cards = Some((cards, true_index));
+        let facts = RequestFacts::of(req);
+        self.emit(LinkEvent::Updated(facts));
 
         Ok((triple, cards, true_index))
     }
@@ -613,6 +701,8 @@ impl LinkManager {
         req.state = RequestState::Verifying;
         req.deadline = Instant::now() + window;
         req.triple = Some(triple);
+        let facts = RequestFacts::of(req);
+        self.emit(LinkEvent::Updated(facts));
 
         Ok(triple)
     }
@@ -657,6 +747,8 @@ impl LinkManager {
         req.state = RequestState::Verifying;
         req.deadline = Instant::now() + window;
         req.triple = Some(triple);
+        let facts = RequestFacts::of(req);
+        self.emit(LinkEvent::Updated(facts));
 
         Ok(triple)
     }
@@ -714,6 +806,8 @@ impl LinkManager {
         req.deadline = Instant::now() + window;
         req.triple = Some(triple);
         req.cards = Some((cards, true_index));
+        let facts = RequestFacts::of(req);
+        self.emit(LinkEvent::Updated(facts));
 
         Ok((triple, cards, true_index))
     }
@@ -1095,6 +1189,19 @@ impl LinkManager {
             .count()
     }
 
+    /// Read the facts of every open request of both directions.
+    ///
+    /// The list holds the requests that [`LinkManager::open_requests`]
+    /// counts. A watch reads it for its snapshot.
+    pub fn open_request_facts(&self) -> Vec<RequestFacts> {
+        [self.outbound.as_ref(), self.inbound.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|request| request.state.is_open())
+            .map(RequestFacts::of)
+            .collect()
+    }
+
     /// List all inbound pending requests (for `grant requests`).
     pub fn inbound_requests(&self) -> Vec<&LinkRequest> {
         let mut result = Vec::new();
@@ -1129,7 +1236,16 @@ impl LinkManager {
     fn archive(&mut self, finished: Option<LinkRequest>) {
         if let Some(mut req) = finished {
             req.clear_secrets();
+            let facts = RequestFacts::of(&req);
             self.last_terminal = Some(req);
+            self.emit(LinkEvent::Removed(facts));
+        }
+    }
+
+    /// Send one change to the sink, when one is set.
+    fn emit(&self, event: LinkEvent) {
+        if let Some(sink) = &self.sink {
+            (sink.0)(event);
         }
     }
 
@@ -1302,6 +1418,56 @@ mod tests {
             Some([seed; 32]),
         );
         (peer_id, outcome)
+    }
+
+    /// The sink of the manager gets one event per slot change. The new
+    /// request, its move to the verification, and its end each send one. The events
+    /// carry the public facts only, and the open list follows them.
+    ///
+    /// Falsification: drop the `emit` call of `archive`. The event list
+    /// assertion goes RED.
+    #[test]
+    fn sink_reports_every_slot_change() {
+        let (local_id, ts, fc, _tmp) = make_test_env();
+        let mut mgr = LinkManager::new(local_id, ts, fc);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        mgr.set_sink(LinkSink::new(move |event| {
+            seen.lock().expect("the event list").push(event);
+        }));
+        let (peer_id, outcome) = make_outcome(20);
+        let id = mgr
+            .create_inbound(&peer_id, outcome, "peer", LinkKind::Control)
+            .expect("the request");
+        assert_eq!(mgr.open_request_facts().len(), 1, "one open request");
+        mgr.allow(&id).expect("the allow");
+        mgr.expire(&id).expect("the expiry");
+        assert!(mgr.open_request_facts().is_empty(), "no open request");
+        let taken = events.lock().expect("the event list").clone();
+        let words: Vec<(&str, RequestState)> = taken
+            .iter()
+            .map(|event| match event {
+                LinkEvent::Added(facts) => ("added", facts.state),
+                LinkEvent::Updated(facts) => ("updated", facts.state),
+                LinkEvent::Removed(facts) => ("removed", facts.state),
+            })
+            .collect();
+        assert_eq!(
+            words,
+            [
+                ("added", RequestState::Pending),
+                ("updated", RequestState::Verifying),
+                ("removed", RequestState::Expired),
+            ]
+        );
+        let LinkEvent::Added(facts) = &taken[0] else {
+            panic!("the first event adds the request");
+        };
+        assert_eq!(facts.id, id);
+        assert_eq!(facts.peer, peer_id);
+        assert_eq!(facts.peer_name, "peer");
+        assert_eq!(facts.direction, Direction::Inbound);
+        assert!(facts.is_open());
     }
 
     #[test]

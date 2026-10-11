@@ -1490,10 +1490,7 @@ fn main() {
             CMD_STATUS,
             Vec::new(),
             json,
-            &mut SnapshotView::new(
-                commands::status::status_json,
-                commands::status::status_table,
-            ),
+            &mut commands::status::StatusWatch::default(),
         ),
         Command::Status { json, watch: false } => cmd_status(&cat, &data_dir, json),
         Command::Point { action } => match action {

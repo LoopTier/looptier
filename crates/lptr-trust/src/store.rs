@@ -212,6 +212,33 @@ impl std::fmt::Debug for TrustVersion {
     }
 }
 
+/// One change of the trust store.
+///
+/// The event carries the public fields of a record only. A record holds
+/// no secret: the key is the public key of the peer.
+#[derive(Debug, Clone)]
+pub enum StoreEvent {
+    /// The store wrote this record.
+    Written(PeerRecord),
+    /// The store removed the record of this Point.
+    Removed(DeviceId),
+}
+
+/// The receiver of the changes of the trust store.
+///
+/// The store calls it once per saved change, while the caller holds the
+/// lock of the store. The call must not block and must not take the lock
+/// of the store.
+#[derive(Clone)]
+pub struct StoreSink(Arc<dyn Fn(StoreEvent) + Send + Sync>);
+
+impl StoreSink {
+    /// Wrap one change receiver.
+    pub fn new(sink: impl Fn(StoreEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(sink))
+    }
+}
+
 /// The in-memory trust store.
 pub struct TrustStore {
     /// Linked peers indexed by Device ID.
@@ -220,6 +247,8 @@ pub struct TrustStore {
     versions: HashMap<DeviceId, TrustVersion>,
     /// Path to the data directory.
     data_dir: PathBuf,
+    /// The receiver of the saved changes, when one is set.
+    sink: Option<StoreSink>,
 }
 
 impl TrustStore {
@@ -383,6 +412,7 @@ impl TrustStore {
             peers,
             versions,
             data_dir,
+            sink: None,
         })
     }
 
@@ -421,6 +451,21 @@ impl TrustStore {
         atomic_write(&content, &path, &self.data_dir)
     }
 
+    /// Send every later saved change to `sink`.
+    ///
+    /// The store calls the sink under its own lock, after the save, in
+    /// the order of the changes.
+    pub fn set_sink(&mut self, sink: StoreSink) {
+        self.sink = Some(sink);
+    }
+
+    /// Send one change to the sink, when one is set.
+    fn emit(&self, event: StoreEvent) {
+        if let Some(sink) = &self.sink {
+            (sink.0)(event);
+        }
+    }
+
     /// Look up a peer by Device ID.
     pub fn get(&self, id: &DeviceId) -> Option<&PeerRecord> {
         self.peers.get(id)
@@ -448,6 +493,7 @@ impl TrustStore {
             self.remove(&id)?;
             return Ok(());
         }
+        let written = self.sink.as_ref().map(|_| record.clone());
         let mut trial = self.peers.clone();
         trial.insert(id.clone(), record);
         let old = std::mem::replace(&mut self.peers, trial);
@@ -456,6 +502,9 @@ impl TrustStore {
             return Err(e);
         }
         self.versions.insert(id, TrustVersion(Arc::new(())));
+        if let Some(record) = written {
+            self.emit(StoreEvent::Written(record));
+        }
         Ok(())
     }
 
@@ -587,6 +636,7 @@ impl TrustStore {
                 return Err(e);
             }
             self.versions.remove(id);
+            self.emit(StoreEvent::Removed(id.clone()));
         }
         Ok(removed)
     }
@@ -1087,6 +1137,49 @@ mod tests {
     ///
     /// Falsification: write the file at the end of `TrustStore::load`.
     /// The byte comparison after the load then goes RED.
+    /// The sink of the store gets one event per saved change. Each marker
+    /// write sends the record, and the removal sends the Device ID. A change
+    /// that saves nothing sends nothing.
+    ///
+    /// Falsification: drop the `emit` call of `remove`. The event list
+    /// assertion goes RED.
+    #[test]
+    fn sink_reports_every_saved_change() {
+        let tmp = TempDir::new().expect("a data directory");
+        let mut store = TrustStore::load(tmp.path().to_path_buf()).expect("the store");
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        store.set_sink(StoreSink::new(move |event| {
+            let word = match event {
+                StoreEvent::Written(record) => format!(
+                    "written {} {}",
+                    record.control_link.is_some(),
+                    record.control_grant.is_some()
+                ),
+                StoreEvent::Removed(_) => "removed".to_string(),
+            };
+            seen.lock().expect("the event list").push(word);
+        }));
+        let (id, key) = make_test_id(5);
+        store.add_link(&id, &key, "peer", 1).expect("the link");
+        store.add_grant(&id, &key, "peer", 2).expect("the grant");
+        store.remove_link(&id).expect("the link removal");
+        assert!(!store.remove_link(&id).expect("a second removal"));
+        store.remove_grant(&id).expect("the grant removal");
+        store.remove(&id).expect("a removal of nothing");
+        let taken = events.lock().expect("the event list").clone();
+        assert_eq!(
+            taken,
+            [
+                "written true false",
+                "written true true",
+                "written false true",
+                "removed",
+            ],
+            "one event per saved change, in order"
+        );
+    }
+
     #[test]
     fn schema_two_reads_as_three() {
         let tmp = TempDir::new().unwrap();

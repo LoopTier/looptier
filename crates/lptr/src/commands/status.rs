@@ -1,7 +1,12 @@
 //! Handlers for `lptr status` and `lptr service status`.
 
+use lptr::client::ClientError;
 use lptr::i18n::Catalog;
-use lptr_ipc::{ServiceInfoResult, StatusResult};
+use lptr::watch::WatchView;
+use lptr_ipc::{
+    ChangeBody, ServiceInfoResult, StatusDiscovery, StatusLinks, StatusRequests, StatusResult,
+    decode_body,
+};
 use std::fmt::Write;
 
 /// Print the full status overview to stdout.
@@ -102,4 +107,211 @@ pub fn print_service_info(cat: &Catalog, result: &ServiceInfoResult) {
         "{}",
         cat.status_service_line(&result.state, &result.version, result.uptime_seconds)
     );
+}
+
+/// The view of `status --watch`.
+///
+/// The view keeps the last status. A field change replaces one key of
+/// it. The view then names the line that the one-shot form prints for
+/// that key.
+#[derive(Debug, Default)]
+pub struct StatusWatch {
+    /// The status after the last change.
+    result: Option<StatusResult>,
+}
+
+/// Decode one embedded value of a watch update.
+fn decoded<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ClientError> {
+    decode_body(body).map_err(|error| ClientError::Protocol(error.to_string()))
+}
+
+impl WatchView for StatusWatch {
+    fn snapshot(&mut self, body: &[u8]) -> Result<serde_json::Value, ClientError> {
+        let result: StatusResult = decoded(body)?;
+        let value = status_json(&result);
+        self.result = Some(result);
+        Ok(value)
+    }
+
+    fn change(&mut self, cat: &Catalog, change: &ChangeBody) -> Result<Vec<String>, ClientError> {
+        let ChangeBody::Field { field, value } = change else {
+            return Ok(Vec::new());
+        };
+        let Some(result) = self.result.as_mut() else {
+            return Err(ClientError::Protocol(
+                "a change came before the snapshot".to_string(),
+            ));
+        };
+        let line = match field.as_str() {
+            "links" => {
+                result.links = decoded::<StatusLinks>(value)?;
+                cat.status_links_line(
+                    result.links.control,
+                    result.links.grant,
+                    result.links.online,
+                )
+            }
+            "requests" => {
+                result.requests = decoded::<StatusRequests>(value)?;
+                cat.status_requests_line(result.requests.pending)
+            }
+            "sessions" => {
+                result.sessions = decoded(value)?;
+                cat.status_sessions_line(result.sessions)
+            }
+            "processes" => {
+                result.processes = decoded(value)?;
+                cat.status_processes_line(result.processes)
+            }
+            "discovery" => {
+                result.discovery = decoded::<StatusDiscovery>(value)?;
+                let adv = cat.format_bool(result.discovery.advertising);
+                cat.status_discovery_line(&adv)
+            }
+            // A key of a later Service has no line here yet.
+            _ => return Ok(Vec::new()),
+        };
+        Ok(vec![line])
+    }
+
+    fn write_table(&self, cat: &Catalog, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        match &self.result {
+            Some(result) => out.write_all(status_table(cat, result).as_bytes()),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lptr::watch::{Feed, Form};
+    use lptr_ipc::{StatusPoint, StatusService, WatchUpdate, encode_body};
+
+    /// One status with every count at zero.
+    fn status() -> StatusResult {
+        StatusResult {
+            point: StatusPoint {
+                id: "a".repeat(52),
+                short_id: "a".repeat(12),
+                name: "desk".to_string(),
+                can_control: true,
+                can_be_controlled: true,
+            },
+            service: StatusService {
+                state: "running".to_string(),
+                version: "0.1.0".to_string(),
+                uptime_seconds: 5,
+            },
+            links: StatusLinks {
+                control: 0,
+                grant: 0,
+                online: 0,
+            },
+            requests: StatusRequests { pending: 0 },
+            sessions: 0,
+            processes: 0,
+            discovery: StatusDiscovery { advertising: false },
+        }
+    }
+
+    /// The update bodies of the snapshot and of three field changes.
+    fn updates() -> Vec<Vec<u8>> {
+        let field = |name: &str, value: Vec<u8>| {
+            encode_body(&WatchUpdate::Change(ChangeBody::Field {
+                field: name.to_string(),
+                value,
+            }))
+            .expect("a change")
+        };
+        vec![
+            encode_body(&WatchUpdate::Snapshot(
+                encode_body(&status()).expect("a body"),
+            ))
+            .expect("a snapshot"),
+            field("processes", encode_body(&1usize).expect("a value")),
+            field(
+                "links",
+                encode_body(&StatusLinks {
+                    control: 1,
+                    grant: 0,
+                    online: 1,
+                })
+                .expect("a value"),
+            ),
+            field(
+                "discovery",
+                encode_body(&StatusDiscovery { advertising: true }).expect("a value"),
+            ),
+        ]
+    }
+
+    /// Run the updates through one form and return the output.
+    fn run(form: Form) -> String {
+        let cat = Catalog::english();
+        let mut view = StatusWatch::default();
+        let mut out = Vec::new();
+        {
+            let mut feed = Feed::new(&cat, form, &mut view, &mut out);
+            for update in updates() {
+                feed.take(&update).expect("the update prints");
+            }
+        }
+        String::from_utf8(out).expect("utf-8")
+    }
+
+    /// The pipe form prints the table once and then the changed line of
+    /// the table per field. The JSON form keeps the keys of the one-shot
+    /// JSON. The terminal form redraws the whole table with the new
+    /// values.
+    ///
+    /// Falsification: return the sessions line for the `processes` field
+    /// in `StatusWatch::change`. The pipe assertion goes RED.
+    #[test]
+    fn status_watch_forms() {
+        let cat = Catalog::english();
+        let table = status_table(&cat, &status());
+        let pipe = run(Form::Pipe);
+        let expected = format!(
+            "{table}processes: 1\nlinks: 1 control, 0 grant, 1 online\ndiscovery: advertising {}\n",
+            cat.format_bool(true)
+        );
+        assert_eq!(pipe, expected, "the table once, then one line per change");
+
+        let json = run(Form::Json);
+        let lines: Vec<&str> = json.lines().collect();
+        assert_eq!(lines.len(), 4, "{json}");
+        let snapshot: serde_json::Value = serde_json::from_str(lines[0]).expect("json");
+        let mut expected = status_json(&status());
+        expected["event"] = serde_json::json!("snapshot");
+        assert_eq!(
+            snapshot, expected,
+            "the snapshot keys equal the one-shot JSON"
+        );
+        assert!(
+            lines[0].starts_with("{\"event\":\"snapshot\","),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[1],
+            "{\"event\":\"change\",\"field\":\"processes\",\"value\":1}"
+        );
+        assert_eq!(
+            lines[2],
+            "{\"event\":\"change\",\"field\":\"links\",\"value\":{\"control\":1,\"grant\":0,\"online\":1}}"
+        );
+
+        let terminal = run(Form::Terminal);
+        let frames: Vec<&str> = terminal.split("\x1b[H\x1b[2J").collect();
+        assert_eq!(frames.len(), 5, "one redraw per update: {terminal:?}");
+        assert!(frames[0].is_empty(), "the redraw comes first");
+        assert!(frames[4].contains("processes: 1"), "{}", frames[4]);
+        assert!(
+            frames[4].contains("links: 1 control, 0 grant, 1 online"),
+            "{}",
+            frames[4]
+        );
+        assert!(!terminal.contains("added"), "no kind word on a terminal");
+    }
 }

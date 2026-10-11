@@ -16,9 +16,10 @@ use crate::process::registry::HolderEntry;
 use crate::{Daemon, router};
 use lptr_identity::DeviceId;
 use lptr_ipc::*;
+use lptr_secure::session::SessionTable;
 use lptr_transport::DiscoveredPoint;
 use lptr_trust::store::PeerRecord;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -78,29 +79,8 @@ impl Source {
     }
 }
 
-/// The facts of one link request that an event carries.
-///
-/// The event carries no verification material: no triple, no card, and
-/// no handshake outcome.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequestFacts {
-    /// The request ID as 8 hex characters.
-    pub id: String,
-    /// The Device ID of the peer.
-    pub peer: DeviceId,
-    /// The claimed display name of the peer.
-    pub peer_name: String,
-    /// Whether the peer sent the request.
-    pub inbound: bool,
-    /// The kind word: `control` or `grant`.
-    pub kind: String,
-    /// The state word, such as `pending`.
-    pub state: String,
-    /// Whether the request waits for an answer or runs the verification.
-    pub open: bool,
-    /// The seconds left in the current window.
-    pub remaining_secs: u64,
-}
+/// The public facts of one link request that an event carries.
+pub use lptr_trust::link::RequestFacts;
 
 /// One change of one state source.
 ///
@@ -191,6 +171,15 @@ pub struct ChangeHub {
     open_watches: AtomicUsize,
 }
 
+impl std::fmt::Debug for ChangeHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeHub")
+            .field("seq", &self.sequence())
+            .field("open_watches", &self.open_watches())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for ChangeHub {
     fn default() -> Self {
         Self::new()
@@ -230,6 +219,18 @@ impl ChangeHub {
         // goes nowhere, which is right.
         let _ = self.senders[index].send(ChangeEvent { seq, change });
         seq
+    }
+
+    /// Publish the slots of one peer in the Session table.
+    ///
+    /// The caller holds the lock of the table and calls this after each
+    /// change of the slots of `peer`.
+    pub fn publish_session(&self, table: &SessionTable, peer: &DeviceId) -> u64 {
+        self.publish(Change::Session {
+            peer: peer.clone(),
+            active: table.get(peer).is_some(),
+            draining: table.draining(peer).is_some(),
+        })
     }
 
     /// The last sequence number given.
@@ -308,14 +309,25 @@ impl Subscription {
     /// already waits in a channel. It sorts the batch by sequence number.
     /// The hub sends in number order. An event that arrives later thus
     /// carries a higher number than every event of the batch.
+    ///
+    /// The hub drops every channel at once. A closed channel thus means
+    /// that the Service stops. The call then still gives every event that
+    /// waits in another channel, in order, and ends after the last one.
     pub async fn next(&mut self) -> Result<ChangeEvent, SubscriptionEnd> {
         loop {
             if let Some(event) = self.ready.pop_front() {
                 return Ok(event);
             }
-            let first = self.wait_any().await?;
-            let mut batch = vec![first];
+            let mut batch = match self.wait_any().await {
+                Ok(first) => vec![first],
+                Err(SubscriptionEnd::Closed) => Vec::new(),
+                Err(SubscriptionEnd::Lagged) => return Err(SubscriptionEnd::Lagged),
+            };
+            let closed = batch.is_empty();
             self.drain_into(&mut batch)?;
+            if closed && batch.is_empty() {
+                return Err(SubscriptionEnd::Closed);
+            }
             batch.sort_by_key(|event| event.seq);
             self.ready.extend(batch);
         }
@@ -364,6 +376,79 @@ async fn recv_slot(
     match slot {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sinks of the sources
+// ---------------------------------------------------------------------------
+
+/// The variable of a test build that lowers the queue bound of a watch.
+///
+/// A release build never reads it.
+#[cfg(any(test, feature = "test-util"))]
+pub const QUEUE_EVENTS_VAR: &str = "LPTR_TEST_WATCH_QUEUE_EVENTS";
+
+/// Build the change hub of one Service.
+///
+/// A test build reads [`QUEUE_EVENTS_VAR`] for a lower queue bound.
+pub(crate) fn service_hub() -> ChangeHub {
+    #[cfg(any(test, feature = "test-util"))]
+    if let Some(events) = std::env::var(QUEUE_EVENTS_VAR)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        return ChangeHub::with_queue(events);
+    }
+    ChangeHub::new()
+}
+
+/// Connect the trust store, the link manager, and the discovery cache to
+/// the hub.
+///
+/// Each source then publishes one change per mutation under its own
+/// lock. A poisoned lock leaves its source without a sink: that source
+/// serves no request any more.
+pub(crate) fn install_sinks(
+    hub: &Arc<ChangeHub>,
+    trust: &Mutex<lptr_trust::store::TrustStore>,
+    links: &Mutex<lptr_trust::link::LinkManager>,
+    cache: &Mutex<lptr_transport::dnssd::DiscoveryCache>,
+) {
+    use lptr_trust::link::{LinkEvent, LinkSink};
+    use lptr_trust::store::{StoreEvent, StoreSink};
+    if let Ok(mut store) = trust.lock() {
+        let hub = Arc::clone(hub);
+        store.set_sink(StoreSink::new(move |event| {
+            hub.publish(match event {
+                StoreEvent::Written(record) => Change::RecordWritten(record),
+                StoreEvent::Removed(id) => Change::RecordRemoved(id),
+            });
+        }));
+    }
+    if let Ok(mut manager) = links.lock() {
+        let hub = Arc::clone(hub);
+        manager.set_sink(LinkSink::new(move |event| {
+            hub.publish(match event {
+                LinkEvent::Added(facts) => Change::RequestAdded(facts),
+                LinkEvent::Updated(facts) => Change::RequestUpdated(facts),
+                LinkEvent::Removed(facts) => Change::RequestRemoved(facts),
+            });
+        }));
+    }
+    if let Ok(mut cache) = cache.lock() {
+        let hub = Arc::clone(hub);
+        cache.set_sink(lptr_transport::dnssd::CacheSink::new(
+            move |event| match event {
+                lptr_transport::DiscoveryEvent::Found(point) => {
+                    hub.publish(Change::PointSeen(point));
+                }
+                lptr_transport::DiscoveryEvent::Lost(id) => {
+                    hub.publish(Change::PointGone(id));
+                }
+                lptr_transport::DiscoveryEvent::BackendError(_) => {}
+            },
+        ));
     }
 }
 
@@ -436,10 +521,289 @@ impl WatchView for OneShotView {
     }
 }
 
+/// The sets behind the counts of the status overview.
+///
+/// The one-shot `status` and the `status` watch read the same sets. A
+/// count of the overview is a function of the sets alone. An event
+/// changes one set. The counts of a watch thus follow every mutation. An
+/// event applied twice changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusSets {
+    /// The linked Points with their markers: control link, grant.
+    records: HashMap<DeviceId, (bool, bool)>,
+    /// The Points with an active Session.
+    sessions: HashSet<DeviceId>,
+    /// The Points in the discovery cache.
+    discovered: HashSet<DeviceId>,
+    /// The open link requests, keyed by inbound flag and ID.
+    requests: HashSet<(bool, String)>,
+    /// The IDs of the rows of `process list`.
+    processes: HashSet<String>,
+    /// Whether the Service advertises its presence.
+    advertising: bool,
+}
+
+/// The counts of the status overview that a watch reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatusCounts {
+    /// The link counts: control, grant, online.
+    links: (usize, usize, usize),
+    /// The open link requests.
+    pending: usize,
+    /// The active Sessions.
+    sessions: usize,
+    /// The rows of `process list`.
+    processes: usize,
+    /// The advertising flag.
+    advertising: bool,
+}
+
+impl StatusSets {
+    /// Read the sets from the sources of the Service.
+    ///
+    /// The read takes one source lock at a time. A poisoned lock gives an
+    /// empty set, as the one-shot counts did before.
+    pub fn read(daemon: &Daemon) -> Self {
+        let mut sets = Self::default();
+        if let Ok(store) = daemon.trust_store().lock() {
+            sets.records = store
+                .peers()
+                .map(|record| {
+                    let markers = (
+                        record.control_link.is_some(),
+                        record.control_grant.is_some(),
+                    );
+                    (record.device_id.clone(), markers)
+                })
+                .collect();
+        }
+        if let Ok(table) = daemon.sessions().lock() {
+            sets.sessions = table.iter().map(|session| session.peer().clone()).collect();
+        }
+        if let Ok(cache) = daemon.discovery_cache().lock() {
+            sets.discovered = cache
+                .all()
+                .into_iter()
+                .map(|point| point.device_id)
+                .collect();
+        }
+        if let Ok(manager) = daemon.link_manager().lock() {
+            sets.requests = manager
+                .open_request_facts()
+                .into_iter()
+                .map(|facts| request_key(&facts))
+                .collect();
+        }
+        sets.processes = daemon.processes().row_ids().into_iter().collect();
+        sets.advertising = daemon.advertising().lock().map(|v| *v).unwrap_or(false);
+        sets
+    }
+
+    /// The link counts per direction and the online Points.
+    ///
+    /// A Point with both markers counts in both directions. A linked
+    /// Point is online with an active Session or a discovery entry.
+    pub fn links(&self) -> StatusLinks {
+        let mut links = StatusLinks {
+            control: 0,
+            grant: 0,
+            online: 0,
+        };
+        for (id, (control, grant)) in &self.records {
+            links.control += usize::from(*control);
+            links.grant += usize::from(*grant);
+            if self.sessions.contains(id) || self.discovered.contains(id) {
+                links.online += 1;
+            }
+        }
+        links
+    }
+
+    /// The number of open link requests of both directions.
+    pub fn pending(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// The number of active Sessions.
+    pub fn sessions(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// The number of rows of `process list`.
+    pub fn processes(&self) -> usize {
+        self.processes.len()
+    }
+
+    /// Whether the Service advertises its presence.
+    pub fn advertising(&self) -> bool {
+        self.advertising
+    }
+
+    /// The counts that a watch compares.
+    fn counts(&self) -> StatusCounts {
+        let links = self.links();
+        StatusCounts {
+            links: (links.control, links.grant, links.online),
+            pending: self.pending(),
+            sessions: self.sessions(),
+            processes: self.processes(),
+            advertising: self.advertising,
+        }
+    }
+
+    /// Apply one change to the sets.
+    pub fn apply(&mut self, change: &Change) {
+        match change {
+            Change::Session { peer, active, .. } => {
+                if *active {
+                    self.sessions.insert(peer.clone());
+                } else {
+                    self.sessions.remove(peer);
+                }
+            }
+            Change::RequestAdded(facts) | Change::RequestUpdated(facts) => {
+                if facts.is_open() {
+                    self.requests.insert(request_key(facts));
+                } else {
+                    self.requests.remove(&request_key(facts));
+                }
+            }
+            Change::RequestRemoved(facts) => {
+                self.requests.remove(&request_key(facts));
+            }
+            Change::RecordWritten(record) => {
+                let markers = (
+                    record.control_link.is_some(),
+                    record.control_grant.is_some(),
+                );
+                self.records.insert(record.device_id.clone(), markers);
+            }
+            Change::RecordRemoved(id) => {
+                self.records.remove(id);
+            }
+            Change::PointSeen(point) => {
+                self.discovered.insert(point.device_id.clone());
+            }
+            Change::PointGone(id) => {
+                self.discovered.remove(id);
+            }
+            Change::Advertising(on) => self.advertising = *on,
+            Change::MirrorAdded(entry) => {
+                self.processes.insert(entry.id.clone());
+            }
+            Change::MirrorRemoved(id) => {
+                self.processes.remove(id);
+            }
+            Change::MirrorReplaced(entries) => {
+                self.processes = entries.iter().map(|entry| entry.id.clone()).collect();
+            }
+        }
+    }
+}
+
+/// The key of one request in the status sets.
+fn request_key(facts: &RequestFacts) -> (bool, String) {
+    (
+        facts.direction == lptr_trust::link::Direction::Inbound,
+        facts.id.clone(),
+    )
+}
+
+/// The view of `status`: the sets behind the counts and the field diff.
+///
+/// The view reports the five fields that follow a source: `links`,
+/// `requests`, `sessions`, `processes`, and `discovery`. `point` and
+/// `service` change no line. The identity stays for the life of the
+/// Service, and the uptime is a clock.
+#[derive(Debug, Default)]
+pub struct StatusView {
+    /// The sets of the last applied state.
+    sets: StatusSets,
+}
+
+impl StatusView {
+    /// The field lines between two counts, in the key order of the
+    /// snapshot.
+    fn diff(before: StatusCounts, after: StatusCounts, sets: &StatusSets) -> Vec<ChangeBody> {
+        let mut lines = Vec::new();
+        if before.links != after.links {
+            lines.extend(field("links", &sets.links()));
+        }
+        if before.pending != after.pending {
+            let requests = StatusRequests {
+                pending: after.pending,
+            };
+            lines.extend(field("requests", &requests));
+        }
+        if before.sessions != after.sessions {
+            lines.extend(field("sessions", &after.sessions));
+        }
+        if before.processes != after.processes {
+            lines.extend(field("processes", &after.processes));
+        }
+        if before.advertising != after.advertising {
+            let discovery = StatusDiscovery {
+                advertising: after.advertising,
+            };
+            lines.extend(field("discovery", &discovery));
+        }
+        lines
+    }
+}
+
+/// One field change body, or nothing when the value does not encode.
+fn field<T: serde::Serialize>(name: &str, value: &T) -> Option<ChangeBody> {
+    match encode_body(value) {
+        Ok(value) => Some(ChangeBody::Field {
+            field: name.to_string(),
+            value,
+        }),
+        Err(error) => {
+            tracing::warn!(field = name, %error, "a watch field does not encode");
+            None
+        }
+    }
+}
+
+impl WatchView for StatusView {
+    fn sources(&self) -> &'static [Source] {
+        &[
+            Source::Sessions,
+            Source::Links,
+            Source::Trust,
+            Source::Discovery,
+            Source::Mirror,
+        ]
+    }
+
+    fn refresh_mirror_first(&self) -> bool {
+        true
+    }
+
+    fn snapshot<'a>(&'a mut self, daemon: &'a Arc<Daemon>) -> SnapshotFuture<'a> {
+        Box::pin(async move {
+            self.sets = StatusSets::read(daemon);
+            let result = daemon.status_from(&self.sets);
+            encode_body(&result)
+                .map_err(|error| ServerMsg::err(router::internal_ipc_error(&error.to_string())))
+        })
+    }
+
+    fn apply(&mut self, change: &Change) -> Vec<ChangeBody> {
+        let before = self.sets.counts();
+        self.sets.apply(change);
+        let after = self.sets.counts();
+        Self::diff(before, after, &self.sets)
+    }
+}
+
 /// The view of one command name, or `None` outside the nine.
 fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
     if !WATCH_COMMANDS.contains(&cmd) {
         return None;
+    }
+    if cmd == CMD_STATUS {
+        return Some(Box::<StatusView>::default());
     }
     Some(Box::new(OneShotView {
         cmd: cmd.to_string(),
@@ -718,6 +1082,244 @@ mod tests {
         assert!(view_of(CMD_STATUS, Vec::new()).is_some());
     }
 
+    /// One mirror entry of a terminal session.
+    fn mirror_entry(id: &str) -> HolderEntry {
+        let controller = peer(9);
+        HolderEntry {
+            id: id.to_string(),
+            controller_id: controller.full(),
+            controller_short_id: controller.short(),
+            controller_name: "desk".to_string(),
+            started_at: 1_700_000_000,
+            cwd: "/tmp".to_string(),
+            command: "/bin/sh".to_string(),
+            pid: 4242,
+            session: None,
+            child: false,
+            handle: None,
+        }
+    }
+
+    /// One record of a linked Point with the control-link marker.
+    fn linked_record(n: u8) -> PeerRecord {
+        PeerRecord {
+            device_id: peer(n),
+            public_key_spki: lptr_identity::SpkiDer::from(vec![n; 16]),
+            display_name: "peer".to_string(),
+            linked_at: 1,
+            last_seen: 1,
+            control_grant: None,
+            control_link: Some(lptr_trust::store::ControlLink { since: 1 }),
+        }
+    }
+
+    /// The facts of one inbound request in a state.
+    fn request(id: &str, state: lptr_trust::link::RequestState) -> RequestFacts {
+        RequestFacts {
+            id: id.to_string(),
+            peer: peer(7),
+            peer_name: "peer".to_string(),
+            direction: lptr_trust::link::Direction::Inbound,
+            kind: lptr_trust::link::LinkKind::Control,
+            state,
+            remaining_secs: 100,
+        }
+    }
+
+    /// The field name and the decoded value of each line.
+    fn fields(lines: Vec<ChangeBody>) -> Vec<(String, ciborium::Value)> {
+        lines
+            .into_iter()
+            .map(|line| match line {
+                ChangeBody::Field { field, value } => {
+                    let value = ciborium::de::from_reader(&value[..]).expect("a cbor value");
+                    (field, value)
+                }
+                ChangeBody::Row { .. } => panic!("status gives the field form"),
+            })
+            .collect()
+    }
+
+    /// The text form of one CBOR value, for a short assertion.
+    fn text(value: &ciborium::Value) -> String {
+        match value {
+            ciborium::Value::Integer(n) => i128::from(*n).to_string(),
+            ciborium::Value::Bool(b) => b.to_string(),
+            ciborium::Value::Map(entries) => entries
+                .iter()
+                .map(|(k, v)| format!("{}={}", k.as_text().unwrap_or("?"), text(v)))
+                .collect::<Vec<_>>()
+                .join(","),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// The status view gives one field line per changed count, in the key
+    /// order of the snapshot. An event that changes no count gives no
+    /// line, and an event applied twice gives one line.
+    ///
+    /// Falsification: compare `before.sessions` with `after.processes` in
+    /// `StatusView::diff`. The sessions assertion goes RED.
+    #[test]
+    fn status_view_field_diff() {
+        use lptr_trust::link::RequestState;
+        let mut view = StatusView::default();
+        let lines = |view: &mut StatusView, change: Change| -> Vec<(String, String)> {
+            fields(view.apply(&change))
+                .into_iter()
+                .map(|(field, value)| (field, text(&value)))
+                .collect()
+        };
+        let line_of = |field: &str, value: &str| (field.to_string(), value.to_string());
+
+        assert_eq!(
+            lines(&mut view, Change::RecordWritten(linked_record(3))),
+            [line_of("links", "control=1,grant=0,online=0")]
+        );
+        assert!(
+            lines(&mut view, Change::RecordWritten(linked_record(3))).is_empty(),
+            "the same record twice changes no count"
+        );
+        assert_eq!(
+            lines(&mut view, session_change(3)),
+            [
+                line_of("links", "control=1,grant=0,online=1"),
+                line_of("sessions", "1"),
+            ],
+            "a Session of a linked Point changes two counts"
+        );
+        assert_eq!(
+            lines(
+                &mut view,
+                Change::RequestAdded(request("0a0b0c0d", RequestState::Pending))
+            ),
+            [line_of("requests", "pending=1")]
+        );
+        assert!(
+            lines(
+                &mut view,
+                Change::RequestUpdated(request("0a0b0c0d", RequestState::Verifying))
+            )
+            .is_empty(),
+            "a verifying request stays open"
+        );
+        assert_eq!(
+            lines(
+                &mut view,
+                Change::RequestRemoved(request("0a0b0c0d", RequestState::Denied))
+            ),
+            [line_of("requests", "pending=0")]
+        );
+        assert_eq!(
+            lines(&mut view, Change::MirrorAdded(mirror_entry("5e55b001"))),
+            [line_of("processes", "1")]
+        );
+        assert_eq!(
+            lines(&mut view, Change::MirrorReplaced(Vec::new())),
+            [line_of("processes", "0")]
+        );
+        assert_eq!(
+            lines(&mut view, Change::Advertising(true)),
+            [line_of("discovery", "advertising=true")]
+        );
+        assert!(
+            lines(&mut view, Change::PointGone(peer(8))).is_empty(),
+            "an unlinked Point changes no count"
+        );
+        assert_eq!(
+            lines(
+                &mut view,
+                Change::Session {
+                    peer: peer(3),
+                    active: false,
+                    draining: true,
+                }
+            ),
+            [
+                line_of("links", "control=1,grant=0,online=0"),
+                line_of("sessions", "0"),
+            ],
+            "a draining Session is no active Session"
+        );
+        assert_eq!(
+            lines(&mut view, Change::RecordRemoved(peer(3))),
+            [line_of("links", "control=0,grant=0,online=0")]
+        );
+    }
+
+    /// The `status` watch on the socket follows its sources. The case
+    /// writes the trust store, a discovery entry, the advertising flag,
+    /// and a mirror entry. Each gives its field line, in order. The snapshot carries the counts after the refresh of
+    /// the mirror.
+    ///
+    /// Falsification: drop the `install_sinks` call in `with_identity`.
+    /// The first change read goes RED.
+    #[tokio::test]
+    async fn status_watch_follows_the_sources() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        // SAFETY: `getuid` reads the real user of this process. It takes
+        // no argument and touches no memory.
+        let uid = unsafe { libc::getuid() };
+        let server = crate::ipc_server::IpcServer::new(Arc::clone(&daemon), uid);
+        let path = tmp.path().join("watch.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("the socket binds");
+
+        let mut client = Client::connect(&server, &listener, &path).await;
+        client.watch(CMD_STATUS).await;
+        let status: StatusResult = decode_body(&client.snapshot().await).expect("the status");
+        assert_eq!(
+            status.processes, 0,
+            "no holder runs, so the mirror is empty"
+        );
+        assert_eq!(status.links.control, 0);
+
+        let linked = peer(3);
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store")
+            .add_link(
+                &linked,
+                &lptr_identity::SpkiDer::from(vec![3; 16]),
+                "peer",
+                1,
+            )
+            .expect("the link");
+        daemon
+            .discovery_cache()
+            .lock()
+            .expect("the cache")
+            .insert(DiscoveredPoint {
+                device_id: linked.clone(),
+                addrs: vec!["192.0.2.7".parse().expect("an address")],
+                port: 47100,
+                target_capable: true,
+                seen_at: std::time::Instant::now(),
+            });
+        daemon.set_advertising(true);
+        daemon.processes().mirror_add(mirror_entry("5e55b001"));
+
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let line = client.change().await;
+            let [(field, value)] =
+                <[(String, ciborium::Value); 1]>::try_from(fields(vec![line])).expect("one field");
+            seen.push((field, text(&value)));
+        }
+        let line_of = |field: &str, value: &str| (field.to_string(), value.to_string());
+        assert_eq!(
+            seen,
+            [
+                line_of("links", "control=1,grant=0,online=0"),
+                line_of("links", "control=1,grant=0,online=1"),
+                line_of("discovery", "advertising=true"),
+                line_of("processes", "1"),
+            ],
+            "one line per mutation, in order"
+        );
+    }
+
     /// One client connection to an in-process Service on a socket.
     struct Client {
         /// The connection of the client.
@@ -759,6 +1361,30 @@ mod tests {
             })
             .expect("the params encode");
             self.request(CMD_WATCH, &params).await;
+        }
+
+        /// Read the snapshot update.
+        async fn snapshot(&mut self) -> Vec<u8> {
+            let message = self.read().await.expect("the snapshot message");
+            let ServerMsg::Update { body } = message else {
+                panic!("the snapshot is an update: {message:?}");
+            };
+            match decode_body(&body).expect("a watch update") {
+                WatchUpdate::Snapshot(snapshot) => snapshot,
+                other => panic!("the first update is the snapshot: {other:?}"),
+            }
+        }
+
+        /// Read one change update.
+        async fn change(&mut self) -> ChangeBody {
+            let message = self.read().await.expect("the change message");
+            let ServerMsg::Update { body } = message else {
+                panic!("a change is an update: {message:?}");
+            };
+            match decode_body(&body).expect("a watch update") {
+                WatchUpdate::Change(change) => change,
+                other => panic!("a later update is a change: {other:?}"),
+            }
         }
 
         /// Read one server message inside the bound.
