@@ -469,8 +469,8 @@ async fn stream_with<F>(
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
-    mut on_update: F,
-    mut stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    on_update: F,
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
     first_bound: Option<u64>,
     after_stop: Option<Duration>,
 ) -> Result<StoppableEnd, ClientError>
@@ -480,14 +480,39 @@ where
     let stream = connect(data_dir).await?;
     let (mut reader, mut writer) = stream.into_split();
     send_request(&mut writer, cmd, params).await?;
+    read_stream(
+        &mut reader,
+        &mut writer,
+        on_update,
+        stop,
+        first_bound,
+        after_stop,
+    )
+    .await
+}
 
+/// Read the stream of a sent request (see [`stream_with`]).
+///
+/// The reader is any byte source, so a test can watch the progress of
+/// a read. The stop input goes out on `writer`.
+async fn read_stream<F>(
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    mut on_update: F,
+    mut stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    first_bound: Option<u64>,
+    after_stop: Option<Duration>,
+) -> Result<StoppableEnd, ClientError>
+where
+    F: FnMut(&[u8]) -> Result<(), ClientError>,
+{
     let mut bound = first_bound;
     let mut stop_deadline = None;
     let mut stop_sent = false;
     loop {
         // One read per message. The stop below keeps this read, so a
         // frame that the stop cut in half reads on.
-        let read = read_reply(&mut reader, bound);
+        let read = read_reply(reader, bound);
         tokio::pin!(read);
         let message = loop {
             match (stop.as_mut(), stop_deadline) {
@@ -495,7 +520,7 @@ where
                     tokio::select! {
                         biased;
                         _ = &mut *asked => {
-                            send_stop_input(&mut writer).await?;
+                            send_stop_input(writer).await?;
                             stop_sent = true;
                             let Some(after_stop) = after_stop else {
                                 return Ok(StoppableEnd {
@@ -558,7 +583,7 @@ async fn send_stop_input(writer: &mut tokio::net::unix::OwnedWriteHalf) -> Resul
 /// The first message carries the deadline `bound` in seconds. Every
 /// later message carries none, so the caller passes nothing.
 async fn read_reply(
-    reader: &mut tokio::net::unix::OwnedReadHalf,
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
     bound: Option<u64>,
 ) -> Result<ServerMsg, ClientError> {
     let Some(secs) = bound else {
@@ -1522,18 +1547,54 @@ mod tests {
         service.await.expect("the service task must finish");
     }
 
+    /// A byte source that reports when its reads passed a mark.
+    ///
+    /// The wrapper counts the bytes that the reads of the client took.
+    /// It sends its signal in the poll that reaches the mark. The signal
+    /// thus proves that the read future holds those bytes.
+    struct ReadProgress<R> {
+        /// The real reader.
+        inner: R,
+        /// The bytes that the reads took so far.
+        seen: usize,
+        /// The count that sends the signal.
+        mark: usize,
+        /// The signal; it goes once.
+        reached: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ReadProgress<R> {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let before = buf.filled().len();
+            let polled = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+            this.seen += buf.filled().len() - before;
+            if this.seen >= this.mark
+                && let Some(reached) = this.reached.take()
+            {
+                let _ = reached.send(());
+            }
+            polled
+        }
+    }
+
     /// A stop between the length and the payload of a frame keeps the
     /// frame.
     ///
-    /// The service writes the first two bytes of the final and waits.
-    /// The stop lands in that wait, and the client sends the stop input.
-    /// The service writes the rest of the frame only after it read that
-    /// input. The client reads on, so the final arrives whole. The
-    /// end is the final with the stop sent. The case runs on the real
-    /// clock, because the paused clock jumps while a read waits on the
-    /// socket.
+    /// The service sends the first update, then the first two bytes of
+    /// the final, and waits. The reader of the client signals when its
+    /// reads took those two bytes. The stop comes only after that
+    /// signal, so it always lands inside the frame. The client sends the
+    /// stop input. The service writes the rest of the frame only after
+    /// it read that input. The client reads on, so the final arrives
+    /// whole. The end is the final with the stop sent. No fixed sleep
+    /// orders the case.
     ///
-    /// Falsification: in `stream_with`, create a new read after the stop
+    /// Falsification: in `read_stream`, create a new read after the stop
     /// input, as before. The new read then takes the payload bytes as a
     /// length, the final never decodes, and the assertion goes RED.
     #[tokio::test]
@@ -1564,21 +1625,45 @@ mod tests {
             // read. The end of the connection thus never ends the call.
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
+        // The mark is the whole first update and two bytes of the final.
+        let update = ServerMsg::Update {
+            body: encode_body(&"started").expect("the update must encode"),
+        };
+        let mark = encode_frame(&update).expect("the update must encode").len() + 2;
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            // The client consumes the first part in this time.
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let _ = stop_tx.send(());
+            if reached_rx.await.is_ok() {
+                let _ = stop_tx.send(());
+            }
         });
-        let end = call_stream_stoppable(
-            dir.path(),
-            CMD_FILE_RM,
-            &[],
+        let (reader, mut writer) = open_connection(dir.path())
+            .await
+            .expect("the client must connect");
+        send_request(&mut writer, CMD_FILE_RM, &[])
+            .await
+            .expect("the request must go out");
+        let mut reader = ReadProgress {
+            inner: reader,
+            seen: 0,
+            mark,
+            reached: Some(reached_tx),
+        };
+        let end = read_stream(
+            &mut reader,
+            &mut writer,
             |_| Ok(()),
-            stop_rx,
-            Duration::from_secs(10),
+            Some(stop_rx),
+            first_reply_deadline(CMD_FILE_RM),
+            Some(Duration::from_secs(10)),
         )
         .await;
+        // The stop goes only after the signal, so a sent stop proves the
+        // order.
+        assert!(
+            reader.reached.is_none(),
+            "the reads took two bytes of the final before the stop"
+        );
         assert!(
             matches!(
                 end,
