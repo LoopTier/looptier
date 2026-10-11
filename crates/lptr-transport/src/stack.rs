@@ -251,9 +251,15 @@ pub trait NetworkStack: Send + Sync {
     /// Subscribe to the peer changes of the node.
     ///
     /// A stack whose node reports its peer changes keeps the sink and
-    /// answers true. It then calls the sink with the current peers, and
-    /// once per change after that, until the node closes. The stack
-    /// reads its node at each reported change and never at an interval.
+    /// answers true. Each report of the node carries the state and the
+    /// peers after its change. The stack builds one update from that
+    /// report alone. A Tailscale node writes one frame per IPN bus
+    /// message (see [`follow_frames`]). An EasyTier node gives one route
+    /// notice per route-table rebuild, with a copy of the route list. The
+    /// first report holds the current peers. A thread of the stack calls
+    /// the sink once per report, in order, until the node closes. The
+    /// stack never reads its node for an update, and never at an
+    /// interval.
     ///
     /// The default answers false: the node reports no peer change. A
     /// caller then reads the peers with [`NetworkStack::peers_sync`].
