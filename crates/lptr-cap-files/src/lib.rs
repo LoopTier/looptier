@@ -362,6 +362,12 @@ impl FilesService {
     }
 
     /// Read the one request of a stream and answer it.
+    ///
+    /// A valid request kind that this build does not serve breaks the
+    /// protocol, as a malformed body does. The Session closes with all
+    /// its streams. No answer names the kind. Every Point updates
+    /// together before the release, so a Controller never sends a kind
+    /// that the Target lacks. That is a stated limit of the protocol.
     async fn run<S: FilesStream>(self: Arc<Self>, mut stream: S) {
         let Some(body) = stream.recv().await else {
             return;

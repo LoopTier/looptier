@@ -303,13 +303,8 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
     // Get or create a session command channel behind the dial gate.
     // The probes open no stream, so the gate opens before them.
-    let (opened, hold) = gated_session(
-        daemon,
-        &peer_id,
-        network.as_ref(),
-        crate::PING_DIAL_GATE_WAIT,
-    )
-    .await;
+    let (opened, hold) =
+        gated_session(daemon, &peer_id, network.as_ref(), crate::DIAL_GATE_WAIT).await;
     drop(hold);
     let cmd_tx = match opened {
         Ok(streams) => streams,
@@ -448,7 +443,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     // Get or create a session behind the dial gate. The path list takes
     // no network: it shows the paths of every network. The probe opens
     // no stream, so the gate opens before it.
-    let (opened, hold) = gated_session(daemon, &peer_id, None, crate::PING_DIAL_GATE_WAIT).await;
+    let (opened, hold) = gated_session(daemon, &peer_id, None, crate::DIAL_GATE_WAIT).await;
     drop(hold);
     let cmd_tx = match opened {
         Ok(streams) => streams,
@@ -1266,6 +1261,11 @@ pub(crate) fn internal_ipc_error(detail: &str) -> IpcError {
 ///    with [`DialError::SessionOnOtherNetwork`].
 ///
 /// The Session of a dial passes the same check (see [`dial_named`]).
+/// The close of step 3 comes before the dial, because admission admits
+/// one Session per peer. A dial that fails then leaves no Session. The
+/// caller holds the dial gate of the Point (see [`dial_under_gate`]).
+/// No other command thus has a stream open in flight on the Session
+/// that closes.
 pub(crate) async fn get_or_dial(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
@@ -1356,7 +1356,23 @@ pub(crate) async fn dial_under_gate(
     network: Option<&PathNetwork>,
     wait: Duration,
 ) -> Option<(Result<SessionRequest, DialError>, GateHold)> {
+    dial_under_gate_with(daemon, peer_id, network, wait, || {}).await
+}
+
+/// [`dial_under_gate`] with a call at the take of the hold.
+///
+/// `held` runs once, after the gate opened for this command and before
+/// the take or the dial of the Session. A caller marks its step with
+/// it. A wait that runs out never runs it.
+pub(crate) async fn dial_under_gate_with(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+    network: Option<&PathNetwork>,
+    wait: Duration,
+    held: impl FnOnce(),
+) -> Option<(Result<SessionRequest, DialError>, GateHold)> {
     let hold = take_dial_gate(daemon, peer_id, wait).await?;
+    held();
     Some((get_or_dial(daemon, peer_id, network).await, hold))
 }
 
@@ -3761,7 +3777,7 @@ mod tests {
             "the detail names the gate"
         );
         assert!(
-            started.elapsed() >= crate::PING_DIAL_GATE_WAIT,
+            started.elapsed() >= crate::DIAL_GATE_WAIT,
             "the ping waits the whole bound"
         );
         assert_eq!(
@@ -3793,7 +3809,7 @@ mod tests {
         let overlay = PathNetwork::Profile("et-x".to_string());
         let gate = daemon.dial_gate(&peer);
         let _held = gate.lock().await;
-        let wait = crate::PING_DIAL_GATE_WAIT;
+        let wait = crate::DIAL_GATE_WAIT;
 
         let (none, hold) = gated_session(&daemon, &peer, None, wait).await;
         assert!(hold.is_none(), "the command holds no gate");

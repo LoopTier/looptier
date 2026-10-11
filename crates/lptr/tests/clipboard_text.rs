@@ -651,89 +651,313 @@ async fn gate_errors() {
     assert_eq!(refused_code(answer), "no_provider");
 }
 
-/// The save and the restore of the general pasteboard around the live
-/// case, through the pasteboard seam of the platform.
-#[cfg(target_os = "macos")]
-mod pasteboard {
-    use lptr_cap_clipboard::platform::macos::{GeneralPasteboard, Pasteboard};
+/// The save and the restore of the general pasteboard around a live
+/// case, item by item.
+///
+/// A pasteboard holds items, and each item holds types with data. A
+/// snapshot that keeps one value per type over every item is lossy. It
+/// restores a pasteboard with two items, or with two values of one
+/// type, with a loss. The guard therefore saves each item on its own.
+/// It restores one pasteboard item per saved item. A snapshot with a
+/// type that gives no data is incomplete. The save then fails, so the
+/// case stops before its first write. The calls of the pasteboard sit
+/// behind [`pasteboard_guard::Board`]. The rules thus compile and run
+/// on every platform with a board in memory.
+mod pasteboard_guard {
+    /// One item of the pasteboard: each of its types with the data.
+    pub type Item = Vec<(String, Vec<u8>)>;
 
-    /// The types of the pasteboard content, each with its data.
-    pub type Items = Vec<(String, Vec<u8>)>;
+    /// The items of the pasteboard, in their order.
+    pub type Items = Vec<Item>;
 
-    /// Read every type with its data, from the first item that holds it.
-    pub fn save() -> Result<Items, String> {
-        let board = GeneralPasteboard;
-        let types = board
-            .types()
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
+    /// The calls of a pasteboard that the guard makes.
+    pub trait Board {
+        /// The types of each item, in the order of the items.
+        fn item_types(&self) -> Result<Vec<Vec<String>>, String>;
+
+        /// The data of one type of one item, or nothing when the item
+        /// gives none.
+        fn item_data(&self, index: usize, kind: &str) -> Result<Option<Vec<u8>>, String>;
+
+        /// Replace the content with these items, one pasteboard item for
+        /// each one.
+        fn write_items(&self, items: &Items) -> Result<(), String>;
+    }
+
+    /// Read every item with each of its types, in their order.
+    ///
+    /// A type whose data the pasteboard does not give ends the save
+    /// with an error. A restore of such a snapshot would lose that
+    /// type, so a case writes nothing after a failed save.
+    pub fn save(board: &dyn Board) -> Result<Items, String> {
         let mut items = Vec::new();
-        for kind in types {
-            if let Some(data) = board
-                .data_for_type(&kind)
-                .map_err(|error| error.to_string())?
-            {
-                items.push((kind, data));
+        for (index, types) in board.item_types()?.into_iter().enumerate() {
+            let mut item = Vec::with_capacity(types.len());
+            for kind in types {
+                let data = board
+                    .item_data(index, &kind)?
+                    .ok_or_else(|| format!("item {index} gives no data for {kind}"))?;
+                item.push((kind, data));
             }
+            items.push(item);
         }
         Ok(items)
     }
 
-    /// Put the saved content back, as one new content of the pasteboard.
-    pub fn restore(items: &Items) -> Result<(), String> {
-        let board = GeneralPasteboard;
-        board
-            .prepare_for_new_contents()
-            .map_err(|error| error.to_string())?;
-        let mut refused = Vec::new();
-        for (kind, data) in items {
-            if !board
-                .set_data(data, kind)
-                .map_err(|error| error.to_string())?
-            {
-                refused.push(kind.as_str());
-            }
+    /// Put the saved items back, one pasteboard item per saved item.
+    pub fn restore(board: &dyn Board, items: &Items) -> Result<(), String> {
+        board.write_items(items)
+    }
+}
+
+/// One item of a board in memory: each type with its data. A type that
+/// the board cannot give holds no data.
+type StoredItem = Vec<(String, Option<Vec<u8>>)>;
+
+/// One item of a board in memory, as a case writes it.
+type GivenItem<'a> = Vec<(&'a str, Option<&'a [u8]>)>;
+
+/// A pasteboard in memory, for the cases of the guard on every platform.
+#[derive(Default)]
+struct MemoryBoard {
+    /// The items, in their order.
+    items: std::sync::Mutex<Vec<StoredItem>>,
+}
+
+impl MemoryBoard {
+    /// A board with these items.
+    fn with(items: Vec<GivenItem<'_>>) -> Self {
+        let items = items
+            .into_iter()
+            .map(|item| {
+                item.into_iter()
+                    .map(|(kind, data)| (kind.to_string(), data.map(<[u8]>::to_vec)))
+                    .collect()
+            })
+            .collect();
+        Self {
+            items: std::sync::Mutex::new(items),
         }
-        if refused.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("the pasteboard refused {}", refused.join(", ")))
+    }
+
+    /// The items of the board now.
+    fn items(&self) -> Vec<StoredItem> {
+        self.items.lock().expect("the board lock must hold").clone()
+    }
+}
+
+impl pasteboard_guard::Board for MemoryBoard {
+    fn item_types(&self) -> Result<Vec<Vec<String>>, String> {
+        Ok(self
+            .items()
+            .iter()
+            .map(|item| item.iter().map(|(kind, _)| kind.clone()).collect())
+            .collect())
+    }
+
+    fn item_data(&self, index: usize, kind: &str) -> Result<Option<Vec<u8>>, String> {
+        let items = self.items();
+        let item = items
+            .get(index)
+            .ok_or_else(|| format!("the board holds no item {index}"))?;
+        Ok(item
+            .iter()
+            .find(|(held, _)| held == kind)
+            .and_then(|(_, data)| data.clone()))
+    }
+
+    fn write_items(&self, items: &pasteboard_guard::Items) -> Result<(), String> {
+        let written = items
+            .iter()
+            .map(|item| {
+                item.iter()
+                    .map(|(kind, data)| (kind.clone(), Some(data.clone())))
+                    .collect()
+            })
+            .collect();
+        *self.items.lock().expect("the board lock must hold") = written;
+        Ok(())
+    }
+}
+
+/// The guard restores a pasteboard of two items item by item.
+///
+/// The board holds two items. The second one holds two types. The save
+/// keeps both items with every type. A write replaces the content. The
+/// restore then puts the two saved items back as two items, in their
+/// order, with every type of each.
+///
+/// Falsification: let `save` keep one value per type over every item,
+/// as the earlier guard did. The restore then writes one item, and the
+/// assertion on the item count goes RED.
+#[test]
+fn the_guard_restores_two_items_item_by_item() {
+    let board = MemoryBoard::with(vec![
+        vec![("public.utf8-plain-text", Some(b"one".as_slice()))],
+        vec![
+            ("public.utf8-plain-text", Some(b"two".as_slice())),
+            ("public.png", Some([1u8, 2, 3].as_slice())),
+        ],
+    ]);
+    let before = board.items();
+    let saved = pasteboard_guard::save(&board).expect("the save must pass");
+    assert_eq!(saved.len(), 2, "the save keeps each item");
+    assert_eq!(saved[1].len(), 2, "the save keeps each type of an item");
+    pasteboard_guard::restore(&board, &vec![vec![("other".to_string(), b"x".to_vec())]])
+        .expect("the write must pass");
+    assert_eq!(board.items().len(), 1, "the write replaced the content");
+    pasteboard_guard::restore(&board, &saved).expect("the restore must pass");
+    assert_eq!(
+        board.items(),
+        before,
+        "the restore gives the two items back"
+    );
+}
+
+/// An incomplete snapshot fails the save, and the board stays as it is.
+///
+/// One type of one item gives no data. The save ends with an error
+/// that names the item and the type. The case then has no snapshot to
+/// restore, so it writes nothing, and the board keeps its content.
+///
+/// Falsification: let `save` skip a type with no data. The save then
+/// passes with a lossy snapshot, and the error assertion goes RED.
+#[test]
+fn an_incomplete_snapshot_fails_the_save() {
+    let board = MemoryBoard::with(vec![
+        vec![("public.utf8-plain-text", Some(b"one".as_slice()))],
+        vec![("public.png", None), ("public.tiff", Some(b"t".as_slice()))],
+    ]);
+    let before = board.items();
+    let error = pasteboard_guard::save(&board).expect_err("the save must fail");
+    assert!(
+        error.contains("item 1") && error.contains("public.png"),
+        "the error names the item and the type: {error}"
+    );
+    assert_eq!(board.items(), before, "the board keeps its content");
+}
+
+/// The general pasteboard of the login session, item by item.
+///
+/// The calls run on the real pasteboard through the AppKit bindings.
+/// They run in a Mac window only, and their compile is part of the
+/// macOS gate of the Mac phase.
+#[cfg(target_os = "macos")]
+mod pasteboard {
+    use super::pasteboard_guard::{Board, Items};
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
+    use objc2_foundation::{NSArray, NSData, NSString};
+
+    /// The general pasteboard of this login session.
+    pub struct General;
+
+    /// The board of this platform.
+    pub fn board() -> Box<dyn Board> {
+        Box::new(General)
+    }
+
+    impl Board for General {
+        fn item_types(&self) -> Result<Vec<Vec<String>>, String> {
+            autoreleasepool(|_| {
+                let board = NSPasteboard::generalPasteboard();
+                let items = board
+                    .pasteboardItems()
+                    .ok_or_else(|| "the pasteboard gave no item list".to_string())?;
+                Ok(items
+                    .iter()
+                    .map(|item| item.types().iter().map(|kind| kind.to_string()).collect())
+                    .collect())
+            })
+        }
+
+        fn item_data(&self, index: usize, kind: &str) -> Result<Option<Vec<u8>>, String> {
+            autoreleasepool(|_| {
+                let board = NSPasteboard::generalPasteboard();
+                let items = board
+                    .pasteboardItems()
+                    .ok_or_else(|| "the pasteboard gave no item list".to_string())?;
+                if index >= items.len() {
+                    return Err(format!("the pasteboard holds no item {index}"));
+                }
+                let item = items.objectAtIndex(index);
+                Ok(item
+                    .dataForType(&NSString::from_str(kind))
+                    .map(|data| data.to_vec()))
+            })
+        }
+
+        fn write_items(&self, items: &Items) -> Result<(), String> {
+            autoreleasepool(|_| {
+                let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                    Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let object = NSPasteboardItem::new();
+                    for (kind, data) in item {
+                        let taken = object
+                            .setData_forType(&NSData::with_bytes(data), &NSString::from_str(kind));
+                        if !taken {
+                            return Err(format!("item {index} refused {kind}"));
+                        }
+                    }
+                    objects.push(ProtocolObject::from_retained(object));
+                }
+                let board = NSPasteboard::generalPasteboard();
+                board.clearContents();
+                if board.writeObjects(&NSArray::from_retained_slice(&objects)) {
+                    Ok(())
+                } else {
+                    Err("the pasteboard refused the items".to_string())
+                }
+            })
         }
     }
 }
 
-/// The platform has no general pasteboard. The live case returns before
+/// The platform has no general pasteboard. A live case returns before
 /// it calls this module.
 #[cfg(not(target_os = "macos"))]
 mod pasteboard {
-    /// The types of the pasteboard content, each with its data.
-    pub type Items = Vec<(String, Vec<u8>)>;
+    use super::pasteboard_guard::{Board, Items};
 
     /// No general pasteboard exists on this platform.
-    pub fn save() -> Result<Items, String> {
-        Err("no general pasteboard on this platform".to_string())
+    pub struct NoBoard;
+
+    /// The board of this platform.
+    pub fn board() -> Box<dyn Board> {
+        Box::new(NoBoard)
     }
 
-    /// No general pasteboard exists on this platform.
-    pub fn restore(_items: &Items) -> Result<(), String> {
-        Err("no general pasteboard on this platform".to_string())
+    impl Board for NoBoard {
+        fn item_types(&self) -> Result<Vec<Vec<String>>, String> {
+            Err("no general pasteboard on this platform".to_string())
+        }
+
+        fn item_data(&self, _index: usize, _kind: &str) -> Result<Option<Vec<u8>>, String> {
+            Err("no general pasteboard on this platform".to_string())
+        }
+
+        fn write_items(&self, _items: &Items) -> Result<(), String> {
+            Err("no general pasteboard on this platform".to_string())
+        }
     }
 }
 
-/// Put the saved pasteboard content back at the end of the live case.
+/// Put the saved pasteboard items back at the end of a live case.
 ///
 /// The drop runs on every exit path of the case, also on the unwind of
 /// a failed assertion. It prints its result and never panics.
-struct RestorePasteboard(pasteboard::Items);
+struct RestorePasteboard(pasteboard_guard::Items);
 
 impl Drop for RestorePasteboard {
     fn drop(&mut self) {
-        match pasteboard::restore(&self.0) {
+        match pasteboard_guard::restore(pasteboard::board().as_ref(), &self.0) {
             Ok(()) => eprintln!(
-                "macos_paths: the pasteboard content is restored ({} types)",
+                "the pasteboard content is restored ({} items)",
                 self.0.len()
             ),
-            Err(error) => eprintln!("macos_paths: the restore of the pasteboard failed: {error}"),
+            Err(error) => eprintln!("the restore of the pasteboard failed: {error}"),
         }
     }
 }
@@ -798,9 +1022,10 @@ fn pasteboard_tool(tool: &str, input: Option<&str>) -> Option<String> {
 /// and `pbpaste` shows the text. A local copy with `pbcopy` reaches a
 /// get as an item of the Target. A refused read names the "Paste from
 /// Other Apps" setting. The case passes on both outcomes and prints
-/// which one it saw. The case saves the pasteboard content before its
-/// first write and puts it back at its end, on every exit path. On
-/// another platform the case returns at once.
+/// which one it saw. The case saves the pasteboard content item by
+/// item before its first write. It puts the content back at its end,
+/// on every exit path. An incomplete snapshot stops the case before
+/// the first write. On another platform the case returns at once.
 ///
 /// Falsification: drop the origin mark from the write in
 /// `platform/macos.rs`. The origin assertion of the first get goes RED.
@@ -811,8 +1036,10 @@ async fn macos_paths() {
         eprintln!("macos_paths: no general pasteboard on this platform; nothing to observe");
         return;
     }
-    let saved = pasteboard::save().expect("the pasteboard content before the case");
-    eprintln!("macos_paths: saved {} types of the pasteboard", saved.len());
+    // A failed save stops the case here, before its first write.
+    let saved = pasteboard_guard::save(pasteboard::board().as_ref())
+        .expect("the pasteboard content before the case must save in full");
+    eprintln!("macos_paths: saved {} items of the pasteboard", saved.len());
     let _restore = RestorePasteboard(saved);
     let fixture = Fixture::start(1).await;
     let controller = &fixture.controllers[0];
@@ -884,4 +1111,65 @@ async fn macos_paths() {
             get.stderr
         );
     }
+}
+
+/// The guard gives a pasteboard of two items back after a panic.
+///
+/// The case saves the content of the operator. It then writes two
+/// items, one with two types, and saves them as the inner snapshot. A
+/// scope with a guard of that snapshot panics. The unwind restores the
+/// two items as two items, and the read after it matches the snapshot.
+/// The outer guard then gives the content of the operator back. On
+/// another platform the case returns at once.
+///
+/// Falsification: let the restore write every type on one item, as the
+/// earlier guard did. The read after the panic then holds one item,
+/// and the assertion goes RED.
+#[test]
+#[ignore = "runs in a Mac window only; it writes the general pasteboard of the login session"]
+fn macos_restore_after_a_panic() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("macos_restore_after_a_panic: no general pasteboard on this platform");
+        return;
+    }
+    let board = pasteboard::board();
+    let saved = pasteboard_guard::save(board.as_ref())
+        .expect("the pasteboard content before the case must save in full");
+    let _restore = RestorePasteboard(saved);
+    let probe = format!("looptier probe {}", std::process::id());
+    let two: pasteboard_guard::Items = vec![
+        vec![(
+            "public.utf8-plain-text".to_string(),
+            probe.clone().into_bytes(),
+        )],
+        vec![
+            ("public.utf8-plain-text".to_string(), b"second".to_vec()),
+            ("org.looptier.probe".to_string(), b"mark".to_vec()),
+        ],
+    ];
+    pasteboard_guard::restore(board.as_ref(), &two).expect("the two items must write");
+    let inner = pasteboard_guard::save(board.as_ref()).expect("the two items must save");
+    assert_eq!(
+        inner.len(),
+        2,
+        "the pasteboard holds the two items: {inner:?}"
+    );
+    let unwound = std::panic::catch_unwind(|| {
+        let _inner_guard = RestorePasteboard(inner.clone());
+        pasteboard_guard::restore(
+            pasteboard::board().as_ref(),
+            &vec![vec![(
+                "public.utf8-plain-text".to_string(),
+                b"a write under the guard".to_vec(),
+            )]],
+        )
+        .expect("the write under the guard must pass");
+        panic!("the case fails under the guard");
+    });
+    assert!(unwound.is_err(), "the scope must panic");
+    let after = pasteboard_guard::save(board.as_ref()).expect("the restored items must save");
+    assert_eq!(
+        after, inner,
+        "the unwind gives the two items back item by item"
+    );
 }

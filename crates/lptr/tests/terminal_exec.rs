@@ -2111,6 +2111,9 @@ async fn lan_service_stop_on_target_ends_process() {
 /// user of the system meets that refusal as well. A directory of mode
 /// 000 refuses every other user, so that step runs for them.
 ///
+/// The case gives the closed directory its mode back at its end. The
+/// test directory then leaves the temporary directory of the host.
+///
 /// Falsification: let `classify_cwd` answer `Missing` for every
 /// failure (`lptr-cap-terminal/src/spawn.rs`), the check that the holder
 /// runs. The Target then names
@@ -2163,6 +2166,10 @@ async fn lan_cwd_unreadable_exits_one() {
             .permissions();
         mode.set_mode(0o000);
         std::fs::set_permissions(&closed, mode).expect("the mode must apply");
+        // A directory of mode 000 blocks the removal of the test
+        // directory. The guard opens it again at the end of the case,
+        // also after a failed assertion.
+        let _reopen = ReopenDir(closed.clone());
 
         let closed_output = linked
             .exec(&["--cwd", &closed.to_string_lossy(), "--", "pwd"])
@@ -2189,5 +2196,15 @@ async fn lan_cwd_unreadable_exits_one() {
             0,
             "the refusal starts no process on the Target"
         );
+    }
+}
+
+/// A directory that gets mode 700 back at the drop.
+struct ReopenDir(std::path::PathBuf);
+
+impl Drop for ReopenDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
     }
 }

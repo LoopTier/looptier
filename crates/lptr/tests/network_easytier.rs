@@ -27,6 +27,12 @@ const JOIN_ADDR: &str = "198.51.100.2";
 /// The value matches the listener port of the embedded stack. It is
 /// not the EasyTier default port 11010, which a local EasyTier tool
 /// can already own on a validation host.
+///
+/// One process owns the port at a time. The test runner gives each
+/// case its own process, so no two cases of this file share the port.
+/// A run of this file in one process, as `cargo test` does, meets a
+/// port in use. The log capture of `common::log_sink` makes the same
+/// assumption.
 const SEED_PORT: u16 = 21010;
 
 /// A synthetic credential with escaped and non-ASCII characters.

@@ -184,8 +184,8 @@ pub const NAMED_DIAL_DEADLINE: Duration =
 ///
 /// The client reads the first reply of a terminal command with its own
 /// deadline (`TERMINAL_FIRST_READ_TIMEOUT_SECS` in the `lptr` crate).
-/// That deadline covers this bound and two [`EXEC_ACK_BOUND`] waits, so
-/// the constant is public.
+/// That deadline covers this bound and three [`EXEC_ACK_BOUND`] waits,
+/// so the constant is public.
 pub const TERMINAL_SETTLE_DEADLINE: Duration = Duration::from_secs(120);
 
 /// How long the Service waits for one answer of a terminal stream open.
@@ -194,8 +194,11 @@ pub const TERMINAL_SETTLE_DEADLINE: Duration = Duration::from_secs(120);
 /// the stream open. It then waits this long again for the answer of the
 /// gate of the Target. The gate answers from its own state, so the
 /// answer comes at once. The bound covers a Target that stops under the
-/// request. The client deadline of a terminal command covers both
-/// waits, so the constant is public.
+/// request. An exec then waits this long again for the first answer of
+/// the Target: `exec_started`, `exec_queued`, or an error. A files
+/// command waits this long for each message of the Target. The client
+/// deadline of such a command covers these waits, so the constant is
+/// public.
 pub const EXEC_ACK_BOUND: Duration = Duration::from_secs(10);
 
 /// Close the node of a Tailscale join that the service gave up.
@@ -426,8 +429,14 @@ impl InboundDecisionRegistry {
 
     /// Register a new rendezvous entry for the given request ID.
     ///
-    /// The wire task calls this from the `on_request_created` callback
-    /// right after `create_inbound` in the link manager.
+    /// The wire task calls this from the `on_request_created` callback,
+    /// under the lock of the link manager that created the request. The
+    /// lock of the registry therefore nests inside the lock of the link
+    /// manager. No call of the registry takes the link manager.
+    ///
+    /// A poisoned registry gives [`RegistryError::Poisoned`]. The wire
+    /// task then cancels the request, because no `grant allow` could
+    /// reach it.
     pub fn register(
         &self,
         request_id: &str,
@@ -435,18 +444,18 @@ impl InboundDecisionRegistry {
         view_rx: tokio::sync::mpsc::Receiver<AllowView>,
         pick_tx: tokio::sync::oneshot::Sender<usize>,
         result_rx: tokio::sync::oneshot::Receiver<ResponderOutcome>,
-    ) {
-        if let Ok(mut map) = self.entries.lock() {
-            map.insert(
-                request_id.to_string(),
-                RendezvousEntry {
-                    decision_tx: Some(decision_tx),
-                    view_rx: Some(view_rx),
-                    pick_tx: Some(pick_tx),
-                    result_rx: Some(result_rx),
-                },
-            );
-        }
+    ) -> Result<(), RegistryError> {
+        let mut map = self.entries.lock().map_err(|_| RegistryError::Poisoned)?;
+        map.insert(
+            request_id.to_string(),
+            RendezvousEntry {
+                decision_tx: Some(decision_tx),
+                view_rx: Some(view_rx),
+                pick_tx: Some(pick_tx),
+                result_rx: Some(result_rx),
+            },
+        );
+        Ok(())
     }
 
     /// Send `Allow` to the wire responder and return the card/pick/result
@@ -723,6 +732,13 @@ pub struct Daemon {
     /// the close of the stream then surely come before that send.
     #[cfg(any(test, feature = "test-util"))]
     files_input_hold: Mutex<Option<Arc<FilesInputHold>>>,
+    /// The hold of the dialer before each credit frame. Test use only.
+    ///
+    /// A case holds the credit write of the Controller end. The last
+    /// frames of a drained Session then surely reach the socket of the
+    /// Controller before that write.
+    #[cfg(any(test, feature = "test-util"))]
+    dialer_credit_hold: Mutex<Option<Duration>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2036,6 +2052,8 @@ impl Daemon {
             #[cfg(any(test, feature = "test-util"))]
             session_write_stall: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
+            dialer_credit_hold: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
             files_write_end_bound: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             files_input_hold: Mutex::new(None),
@@ -2173,6 +2191,25 @@ impl Daemon {
         if let Ok(mut bound) = self.session_write_stall.lock() {
             *bound = Some(stall);
         }
+    }
+
+    /// Hold the dialer of every new Session before each credit frame.
+    /// Test use only.
+    ///
+    /// A case with a drained peer then reads the last frames of that
+    /// peer before the credit write. Without the half-close it reads the
+    /// reset of the peer there.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_dialer_credit_hold_for_test(&self, hold: Duration) {
+        if let Ok(mut held) = self.dialer_credit_hold.lock() {
+            *held = Some(hold);
+        }
+    }
+
+    /// The hold of the dialer before each credit frame. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn dialer_credit_hold(&self) -> Option<Duration> {
+        self.dialer_credit_hold.lock().ok().and_then(|held| *held)
     }
 
     /// Set the end bound of every later `file put`. Test use only.
@@ -2558,7 +2595,12 @@ impl Daemon {
             if let Ok(mut holder) = holder_for_callback.lock() {
                 *holder = Some(request_id.to_string());
             }
-            registry_for_callback.register(request_id, decision_tx, view_rx, pick_tx, result_rx);
+            registry_for_callback
+                .register(request_id, decision_tx, view_rx, pick_tx, result_rx)
+                .map_err(|error| lptr_trust::TrustError::Io {
+                    context: "register the decision entry".to_string(),
+                    source: std::io::Error::other(error.to_string()),
+                })
         };
 
         let decision_fut = async move {
@@ -3541,14 +3583,14 @@ impl Daemon {
 /// the constant is public.
 pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 
-/// How long a ping waits at the dial gate of its Point.
+/// How long a simple command waits at the dial gate of its Point.
 ///
-/// Another command of the Point can dial at the same time. The ping
-/// waits for the end of that dial, so the two dials never overlap. A
-/// path list and the reverse path of `grant add` wait the same time.
-/// The client reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr`
-/// crate) covers this wait, so the constant is public.
-pub const PING_DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
+/// Another command of the Point can dial at the same time. A ping, a
+/// path list, and the reverse path of `grant add` wait this long for
+/// the end of that dial. The two dials thus never overlap. The client
+/// reply deadline (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr` crate)
+/// covers this wait, so the constant is public.
+pub const DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
 
 /// The bound of one write of a session, in seconds.
 ///
@@ -3562,6 +3604,15 @@ pub const PING_DIAL_GATE_WAIT: Duration = Duration::from_secs(10);
 /// closes the session at the bound, and every owner of a stream of
 /// that session reads the close.
 const SESSION_WRITE_STALL_SECS: u64 = 30;
+
+/// The wait of a drained Session for the close of its peer.
+///
+/// A loser that carried a stream of its own end drains. It closes on
+/// the wire when the second end closes it. The loop therefore ends its
+/// write half first and reads the last frames of the peer until the
+/// peer closes. A peer that holds the connection open longer than this
+/// bound gets the drop of the socket.
+const DRAIN_CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// The silence after which a linked Session probes its peer.
 ///
@@ -4098,6 +4149,9 @@ struct SessionTaskContext {
     /// simulation lowers the bound, so a case reads a stalled peer
     /// without a long wait.
     write_stall: Duration,
+    /// The hold of the dialer before each credit frame. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    credit_hold: Option<Duration>,
 }
 
 impl SessionTaskContext {
@@ -4142,6 +4196,8 @@ impl SessionTaskContext {
             cancel: None,
             peer_close: None,
             write_stall: Duration::from_secs(SESSION_WRITE_STALL_SECS),
+            #[cfg(any(test, feature = "test-util"))]
+            credit_hold: None,
         }
     }
 }
@@ -4484,6 +4540,37 @@ where
         Err(_) => return Err(SessionCloseReason::WriteStalled),
     }
     refresh_traffic_keys_by(key_update, stream, deadline).await
+}
+
+/// End a drained Session on the wire.
+///
+/// A loser that carries a stream of its own end drains. It closes on
+/// the wire when the second end closes it. At the end of the drain the
+/// last frames of this end are in the socket. The peer can still write
+/// a credit frame for them. A drop of the socket at that point resets
+/// the connection. The peer then loses the frames it did not read.
+///
+/// The call ends the write half, with the close alert of the
+/// transport. It then reads the frames of the peer until the peer
+/// closes. The wait ends at [`DRAIN_CLOSE_WAIT`]. A peer that holds the
+/// connection open longer gets the drop.
+async fn half_close_drained<S>(stream: &mut S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let close = async {
+        if stream.shutdown().await.is_err() {
+            return;
+        }
+        let mut sink = [0u8; 4096];
+        while let Ok(read) = stream.read(&mut sink).await {
+            if read == 0 {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_CLOSE_WAIT, close).await;
 }
 
 /// Refresh the traffic keys of one session inside a deadline.
@@ -4933,6 +5020,8 @@ where
         cancel,
         peer_close,
         write_stall,
+        #[cfg(any(test, feature = "test-util"))]
+        credit_hold,
     } = context;
     // A revocation reaches the end arm of the loop first. That arm
     // ends a Session with no stream of this end at once, so a held
@@ -5707,6 +5796,12 @@ where
                                     // The peer may send that frame
                                     // again, with the charge of a frame.
                                     let granted = lptr_secure::mux::data_charge(bytes as usize);
+                                    // A case holds the credit write of
+                                    // the dialer here.
+                                    #[cfg(any(test, feature = "test-util"))]
+                                    if is_dialer && let Some(hold) = credit_hold {
+                                        tokio::time::sleep(hold).await;
+                                    }
                                     let built = match with_mux(&live, |mux| {
                                         mux.build_credit(stream_id, granted)
                                     }) {
@@ -5854,6 +5949,9 @@ where
         false
     };
     drop(reader);
+    if matches!(reason, SessionCloseReason::Drained) {
+        half_close_drained(&mut stream).await;
+    }
     drop(stream);
     if let Some(terminal) = &terminal {
         terminal.finish(dial_failure.clone());
@@ -5947,6 +6045,9 @@ pub enum DialError {
         /// The name of the network of the command.
         network: String,
         /// The names of the other networks that have a candidate.
+        ///
+        /// A candidate is a known address of the peer on that network,
+        /// not a live path. The dial of that network can still fail.
         available: Vec<String>,
     },
     /// The live Session runs over another network and carries a stream.
@@ -6097,8 +6198,7 @@ async fn open_grant_stream(
     // The dial gate of the Point stays held to the answer of the peer.
     // The grant stream has no local open reply, so only that answer
     // proves the stream. A command that waits at the gate then reads it.
-    let Some((opened, hold)) =
-        router::dial_under_gate(daemon, peer, None, PING_DIAL_GATE_WAIT).await
+    let Some((opened, hold)) = router::dial_under_gate(daemon, peer, None, DIAL_GATE_WAIT).await
     else {
         return Err(ReverseGrantError::Dial(DialError::GateBusy));
     };
@@ -6698,6 +6798,57 @@ fn platform_can_be_controlled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The half-close of a drained Session ends at its bound with a peer
+    /// that never closes.
+    ///
+    /// The peer keeps its end open and writes nothing. The call ends its
+    /// write half, reads nothing, and returns at `DRAIN_CLOSE_WAIT`. The
+    /// clock of the test is paused, so the test takes no real time.
+    ///
+    /// Falsification: drop the timeout of `half_close_drained`. The call
+    /// then never returns, the outer bound ends the wait, and the
+    /// assertion goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_half_close_ends_at_the_bound_with_a_silent_peer() {
+        let (mut ours, _theirs) = tokio::io::duplex(64);
+        let started = tokio::time::Instant::now();
+        let ended = tokio::time::timeout(DRAIN_CLOSE_WAIT * 3, half_close_drained(&mut ours)).await;
+        assert!(ended.is_ok(), "the half-close must end at its bound");
+        let waited = started.elapsed();
+        assert!(
+            waited >= DRAIN_CLOSE_WAIT && waited < DRAIN_CLOSE_WAIT + Duration::from_secs(1),
+            "the half-close waits the bound alone: {waited:?}"
+        );
+    }
+
+    /// The half-close of a drained Session ends at its bound with a peer
+    /// that floods it.
+    ///
+    /// The peer writes without an end. The reads of the call never give
+    /// zero, and the call returns at `DRAIN_CLOSE_WAIT` on the real
+    /// clock.
+    ///
+    /// Falsification: drop the timeout of `half_close_drained`. The call
+    /// then reads for ever, the outer bound ends the wait, and the
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_half_close_ends_at_the_bound_with_a_flooding_peer() {
+        use tokio::io::AsyncWriteExt;
+        let (mut ours, mut theirs) = tokio::io::duplex(64);
+        let flood =
+            tokio::spawn(async move { while theirs.write_all(&[7u8; 64]).await.is_ok() {} });
+        let started = std::time::Instant::now();
+        let ended = tokio::time::timeout(DRAIN_CLOSE_WAIT * 3, half_close_drained(&mut ours)).await;
+        assert!(ended.is_ok(), "the half-close must end at its bound");
+        let waited = started.elapsed();
+        assert!(
+            waited >= DRAIN_CLOSE_WAIT && waited < DRAIN_CLOSE_WAIT * 2,
+            "the half-close waits the bound alone: {waited:?}"
+        );
+        drop(ours);
+        flood.abort();
+    }
     use lptr_identity::DeviceId;
 
     /// The profile lines name the profile by its ID at `info` and `warn`.

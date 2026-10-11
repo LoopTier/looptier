@@ -231,6 +231,64 @@ enum Place {
     Ephemeral,
 }
 
+/// A place of the table that a start holds while its child starts.
+///
+/// The start reserves its IDs and its name under the table lock. It
+/// starts the child with no lock, and registers the entry under the
+/// lock again. The guard keeps the IDs and the name from every other
+/// start in between. An asynchronous child also holds the place of its
+/// session name in the table of the handle counters. A drop of the
+/// guard before the registration gives every place back. That drop
+/// takes the table lock, so a start never drops the guard while it
+/// holds the lock.
+struct Reserved<'a> {
+    /// The holder whose table holds the reservation.
+    holder: &'a Holder,
+    /// The reserved IDs.
+    ids: Vec<String>,
+    /// The reserved name.
+    name: Option<String>,
+    /// The session name whose handle place the start holds.
+    handle: Option<String>,
+    /// Whether the entry registered. The drop then gives nothing back.
+    registered: bool,
+}
+
+impl<'a> Reserved<'a> {
+    /// Hold IDs and a name that the table reserved.
+    fn hold(holder: &'a Holder, ids: Vec<String>, name: Option<String>) -> Self {
+        Self {
+            holder,
+            ids,
+            name,
+            handle: None,
+            registered: false,
+        }
+    }
+
+    /// Give every reserved place back.
+    fn give_back(&self, table: &mut SessionTable) {
+        table.release(&self.ids, self.name.as_deref());
+        if let Some(name) = &self.handle {
+            table.release_handle_room(name);
+        }
+    }
+
+    /// End the reservation under the lock that registered the entry.
+    fn registered(mut self, table: &mut SessionTable) {
+        self.give_back(table);
+        self.registered = true;
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        if !self.registered {
+            self.give_back(&mut self.holder.table());
+        }
+    }
+}
+
 /// An exec child that passed its first checks and waits for its admission.
 #[derive(Debug)]
 struct PreparedChild {
@@ -353,26 +411,58 @@ impl Holder {
     /// task. With `attach`, the entry goes into the table with one
     /// attached client, in the same lock. The creator then holds the
     /// channels of the pane before any answer goes out.
+    ///
+    /// The name check runs under a short table lock. The directory
+    /// check then reads the file system with no lock, so a hung file
+    /// system holds this start alone. The start then reserves the name
+    /// and the ID under the lock again. A name taken in between gives
+    /// `name_in_use` there. The shell starts with no lock, so a slow
+    /// fork or exec holds no other request of the holder. The entry
+    /// registers under the lock again, and the reservation ends in that
+    /// same lock.
     fn start_session(
         self: &Arc<Self>,
         request: NewSession,
         attach: bool,
     ) -> Result<(Started, Option<Registration>), &'static str> {
         check_pane_size(request.cols, request.rows).map_err(|refused| refused.code())?;
-        let mut table = self.table();
-        let name = table.pick_name(request.name.as_deref())?;
+        // The name check comes before the directory check. A taken name
+        // thus fails before any read of the file system.
+        self.table().pick_name(request.name.as_deref())?;
+        // A test holds the directory check here, with no lock of the
+        // table.
+        #[cfg(test)]
+        tests::pause_before_dir_check_blocking(request.cwd.as_deref());
         let cwd = match &request.cwd {
             Some(cwd) => check_cwd(cwd).map_err(|error| error.code())?,
             None => check_cwd(&self.user.home.to_string_lossy()).map_err(|error| error.code())?,
         };
+        let (name, ids, pane_id) = {
+            let mut table = self.table();
+            // The reservation comes after both checks. A failed check
+            // thus leaves nothing to give back.
+            let name = table.reserve_name(request.name.as_deref())?;
+            let ids = match table.reserve_ids(1) {
+                Ok(ids) => ids,
+                Err(code) => {
+                    table.release(&[], Some(&name));
+                    return Err(code);
+                }
+            };
+            let pane_id = table.next_pane_id();
+            (name, ids, pane_id)
+        };
+        let reserved = Reserved::hold(self, ids, Some(name.clone()));
+        let id = reserved.ids[0].clone();
         let shell = request
             .shell
             .as_ref()
             .map_or_else(|| self.user.shell.clone(), PathBuf::from);
-        let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
+        // A test holds the start here, with no lock of the table.
+        #[cfg(test)]
+        tests::pause_before_start_blocking(&name);
         let pane =
             Pane::start(&shell, &cwd, request.cols, request.rows).map_err(|error| error.code())?;
-        let pane_id = table.next_pane_id();
         let created = now_millis();
         let summary = SessionSummary {
             id: id.clone(),
@@ -404,7 +494,9 @@ impl Holder {
             });
             (client, entry.pane.clone())
         });
+        let mut table = self.table();
         table.insert(entry);
+        reserved.registered(&mut table);
         drop(table);
         // The creator counts in the entry above. The guard takes it out
         // again, so it comes after the lock.
@@ -592,23 +684,36 @@ impl Holder {
 
     /// Admit one exec child that passed its first checks.
     ///
-    /// The admission is one step under one lock of the table. The step
-    /// checks the bound of the end records again, finds the session again,
-    /// and checks the bound of the handle names. It then starts the child
-    /// and registers it. The end of a child records its
-    /// end record under the same lock. An end record thus comes before or
-    /// after the whole step. A child that passes the check thus runs, and
-    /// the table lists it, before the next end record.
+    /// The admission takes three steps. The first step runs under one
+    /// lock of the table. It checks the bound of the end records again
+    /// and finds the session again. It reserves the place of the session
+    /// name among the handle counters. It also reserves the ID of the
+    /// child and the ID of the session. The second step starts the child
+    /// with no lock.
+    /// The spawn of the standard library reads the exec result through
+    /// a close-on-exec pipe. A shell or a directory on a hung file
+    /// system thus holds that one start alone. The third step runs under
+    /// the lock again. It finds the session again and takes the handle
+    /// number. It registers the child and ends the reservation. The
+    /// start of a pane shell reserves and registers in the same way.
+    /// Its directory check runs with no lock before the reservation.
     ///
-    /// The step waits under the table lock for the exec of the child. The
-    /// spawn of the standard library reads the exec result through a
-    /// close-on-exec pipe. A shell or a directory on a hung file system
-    /// thus holds every session of the holder. This is a known limit. The
-    /// start of a pane shell has the same limit.
+    /// The reservations of the first step hold the bounds for the second
+    /// step. Two starts of new names at the bound of the handle counters
+    /// thus never both start a process. The second one gets
+    /// `resource_exhausted` at the first step. Each start holds the ID of
+    /// its session, and the table counts the holds of each ID. A session
+    /// that ends during the second step thus keeps its ID out of the
+    /// draws of a new session. The ID stays held until the last start
+    /// that holds it registers or fails. The third step of each start
+    /// thus never finds a new session under the selected ID.
     ///
-    /// A session that ended after the first checks gives
-    /// `session_not_found`, and no child starts. The child enters its
-    /// session, or a new ephemeral session, with a new ID.
+    /// An end record can come between the first step and the third. The
+    /// bound of the end records holds at the first step, as it holds for
+    /// a child that already runs. A session that ended between the steps
+    /// gives `session_not_found`; the drop of the job then ends its
+    /// group. The child enters its session, or a new ephemeral session,
+    /// with a new ID.
     async fn admit(&self, prepared: PreparedChild) -> Result<StartedChild, &'static str> {
         // A test holds the start here, after its first check.
         #[cfg(test)]
@@ -620,50 +725,89 @@ impl Holder {
             command,
             controller,
         } = prepared;
-        let mut table = self.table();
-        // An end can fill the bound after the first check. At the bound no
-        // child starts, and no end record goes.
-        if table.end_records_full() {
-            return Err(ERR_RESOURCE_EXHAUSTED);
-        }
-        let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
-        let (session, handle, job, ephemeral) = match place {
-            Place::Session { id: session, shell } => {
-                let name = table
-                    .get_mut(&session)
-                    .map(|entry| entry.summary.name.clone())
-                    .ok_or(ERR_SESSION_NOT_FOUND)?;
-                // A new name needs a place in the table of the handle
-                // counters. At its bound no child starts, and every counter
-                // stays.
-                if run_async && !table.handle_room(&name) {
-                    return Err(ERR_RESOURCE_EXHAUSTED);
+        // The first step: the checks, then the reservation, under one
+        // lock. A failed check leaves nothing to give back.
+        let (reserved, session, shell, name, ephemeral) = {
+            let mut table = self.table();
+            // An end can fill the bound after the first check. At the
+            // bound no child starts, and no end record goes.
+            if table.end_records_full() {
+                return Err(ERR_RESOURCE_EXHAUSTED);
+            }
+            match place {
+                Place::Session { id: session, shell } => {
+                    let name = table
+                        .get_mut(&session)
+                        .map(|entry| entry.summary.name.clone())
+                        .ok_or(ERR_SESSION_NOT_FOUND)?;
+                    // A new name needs a place in the table of the handle
+                    // counters. At its bound no child starts, and every
+                    // counter stays. The place stays reserved until the
+                    // child registers.
+                    let handle = if run_async {
+                        if !table.reserve_handle_room(&name) {
+                            return Err(ERR_RESOURCE_EXHAUSTED);
+                        }
+                        Some(name.clone())
+                    } else {
+                        None
+                    };
+                    let mut ids = match table.reserve_ids(1) {
+                        Ok(ids) => ids,
+                        Err(code) => {
+                            if let Some(name) = &handle {
+                                table.release_handle_room(name);
+                            }
+                            return Err(code);
+                        }
+                    };
+                    // The child ID, then the ID of the selected session.
+                    table.hold_id(&session);
+                    ids.push(session.clone());
+                    let mut reserved = Reserved::hold(self, ids, None);
+                    reserved.handle = handle;
+                    (reserved, session, shell, Some(name), false)
                 }
-                // The shell of the session reads the command, as it reads
-                // the keys of the pane. It is the `--shell` of the session,
-                // or else the login shell.
-                let job = Job::start(&shell, &cwd, &command, JobEnv::Pane)
-                    .map_err(|error| error.code())?;
-                // Only a child that started takes a handle number. The
-                // check above holds under this lock, so a number comes. A
-                // refusal here drops the job, and the drop ends its group.
-                let handle = if run_async {
-                    let number = table.next_handle(&name).ok_or(ERR_RESOURCE_EXHAUSTED)?;
+                Place::Ephemeral => {
+                    // The child ID, then the session ID.
+                    let ids = table.reserve_ids(2)?;
+                    let session = ids[1].clone();
+                    let reserved = Reserved::hold(self, ids, None);
+                    (reserved, session, self.user.shell.clone(), None, true)
+                }
+            }
+        };
+        let id = reserved.ids[0].clone();
+        // A test holds the start here, with no lock of the table.
+        #[cfg(test)]
+        tests::pause_before_start(&command).await;
+        // The second step. The shell of a session reads the command, as
+        // it reads the keys of the pane. It is the `--shell` of the
+        // session, or else the login shell. An ephemeral child runs in
+        // the login shell of the holder user.
+        let env = if ephemeral {
+            JobEnv::Login(&self.user)
+        } else {
+            JobEnv::Pane
+        };
+        let job = Job::start(&shell, &cwd, &command, env).map_err(|error| error.code())?;
+        // The third step. A refusal here drops the job, and the drop ends
+        // its group.
+        let mut table = self.table();
+        let handle = match &name {
+            Some(name) => {
+                if table.get_mut(&session).is_none() {
+                    return Err(ERR_SESSION_NOT_FOUND);
+                }
+                // Only a child that started takes a handle number.
+                if run_async {
+                    let number = table.next_handle(name).ok_or(ERR_RESOURCE_EXHAUSTED)?;
                     Some(format!("{name}:{number}"))
                 } else {
                     None
-                };
-                (session, handle, job, false)
+                }
             }
-            Place::Ephemeral => {
-                let session = table
-                    .free_id()
-                    .filter(|session| *session != id)
-                    .ok_or(ERR_RESOURCE_EXHAUSTED)?;
-                let job = Job::start(&self.user.shell, &cwd, &command, JobEnv::Login(&self.user))
-                    .map_err(|error| error.code())?;
-                (session, None, job, true)
-            }
+            None => None,
         };
         let stop = StopSignal::new();
         let ended = EndCell::new();
@@ -693,6 +837,8 @@ impl Holder {
             // run. The drop of the job would end its group.
             return Err(ERR_SESSION_NOT_FOUND);
         }
+        reserved.registered(&mut table);
+        drop(table);
         Ok(StartedChild {
             session,
             id,
@@ -1688,6 +1834,441 @@ mod tests {
         let mut open = pause.open.subscribe();
         pause.waiting.send_modify(|count| *count += 1);
         let _ = tokio::time::timeout(Duration::from_secs(30), open.wait_for(|open| *open)).await;
+    }
+
+    /// The starts that wait before their child starts, with no lock.
+    ///
+    /// Each test runs in a process of its own under the test runner. A
+    /// run of every test in one process only holds the starts of the key
+    /// of [`CheckPause`]. The key is the name of a session, or the
+    /// command text of an exec child.
+    static START_PAUSE: Mutex<Option<CheckPause>> = Mutex::new(None);
+
+    /// Arm the hold of the starts of one key.
+    ///
+    /// The answer is the count of the starts that wait and the switch
+    /// that lets them go on.
+    fn arm_start_pause(
+        key: &str,
+    ) -> (
+        Arc<tokio::sync::watch::Sender<usize>>,
+        Arc<tokio::sync::watch::Sender<bool>>,
+    ) {
+        let waiting = Arc::new(tokio::sync::watch::channel(0usize).0);
+        let open = Arc::new(tokio::sync::watch::channel(false).0);
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = Some(CheckPause {
+            command: key.to_string(),
+            waiting: Arc::clone(&waiting),
+            open: Arc::clone(&open),
+        });
+        (waiting, open)
+    }
+
+    /// The armed hold of one key, when a test armed it.
+    fn start_pause_of(key: &str) -> Option<CheckPause> {
+        START_PAUSE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .filter(|pause| pause.command == key)
+    }
+
+    /// Hold one exec start before its child starts, until the test opens
+    /// the hold. The wait has a bound, so a test that fails never stops
+    /// the start.
+    pub(super) async fn pause_before_start(command: &str) {
+        let Some(pause) = start_pause_of(command) else {
+            return;
+        };
+        let mut open = pause.open.subscribe();
+        pause.waiting.send_modify(|count| *count += 1);
+        let _ = tokio::time::timeout(Duration::from_secs(30), open.wait_for(|open| *open)).await;
+    }
+
+    /// Hold one session start before its shell starts, until the test
+    /// opens the hold. The wait blocks the thread, as a slow fork does,
+    /// and it has a bound.
+    pub(super) fn pause_before_start_blocking(name: &str) {
+        block_at_pause(name);
+    }
+
+    /// Hold one session start before its directory check, until the
+    /// test opens the hold. The key is the requested directory. The wait
+    /// blocks the thread, as a hung file system does, and it has a
+    /// bound.
+    pub(super) fn pause_before_dir_check_blocking(cwd: Option<&str>) {
+        if let Some(cwd) = cwd {
+            block_at_pause(cwd);
+        }
+    }
+
+    /// Block the thread at the armed hold of one key, with a bound.
+    fn block_at_pause(key: &str) {
+        let Some(pause) = start_pause_of(key) else {
+            return;
+        };
+        pause.waiting.send_modify(|count| *count += 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !*pause.open.borrow() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait until one start waits at its hold.
+    async fn wait_for_a_held_start(waiting: &tokio::sync::watch::Sender<usize>) {
+        let mut waiting = waiting.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            waiting.wait_for(|count| *count == 1),
+        )
+        .await
+        .expect("the held start must reach its hold")
+        .expect("the hold must stay armed");
+    }
+
+    /// A slow start of a pane shell holds no other session start.
+    ///
+    /// The start of a session reserves its name and its ID under the
+    /// table lock. It starts the shell with no lock. It then registers
+    /// the session under the lock again. The case holds the first start at
+    /// its shell start. A second `terminal new` passes in that time. A
+    /// third start with the held name gets `name_in_use`, because the
+    /// reservation holds the name. The first start passes after its
+    /// release with its own name, and the holder lists both sessions.
+    ///
+    /// Falsification: in `start_session`, take the table lock before the
+    /// hold and keep it over `Pane::start`. The second start then waits
+    /// for the hold, the bound of the case passes, and the case goes RED.
+    /// Let `name_in_use` read the sessions alone, not the reserved
+    /// names. The third start then passes, and its assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_shell_start_holds_no_other_session_start() {
+        let holder = Holder::for_tests();
+        let (waiting, open) = arm_start_pause("slow");
+        let slow = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("slow")))
+        });
+        wait_for_a_held_start(&waiting).await;
+        let quick = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("quick")))
+        });
+        let quick = tokio::time::timeout(Duration::from_secs(2), quick)
+            .await
+            .expect("the second start passes while the first one starts its shell")
+            .expect("the second start must run")
+            .expect("the second session must start");
+        assert_eq!(quick.name, "quick");
+        assert!(
+            holder.table().find_mut("slow").is_none(),
+            "the held start has no entry before its shell started"
+        );
+        let taken = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("slow")))
+        })
+        .await
+        .expect("the third start must run");
+        assert_eq!(
+            taken.err(),
+            Some(crate::session_msg::ERR_NAME_IN_USE),
+            "a reserved name refuses a third start"
+        );
+        open.send_replace(true);
+        let slow = slow
+            .await
+            .expect("the first start must run")
+            .expect("the first session must start");
+        assert_eq!(slow.name, "slow");
+        assert_ne!(slow.session, quick.session, "each session has its own ID");
+        assert_eq!(holder.session_count(), 2, "the holder lists both sessions");
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// A slow directory check of a session start holds no other start.
+    ///
+    /// The start of a session reads its directory with no table lock.
+    /// The case holds the first start at that check, as a hung file
+    /// system does. A second `terminal new` passes in that time. The
+    /// first start passes after its release.
+    ///
+    /// Falsification: in `start_session`, run `check_cwd` under the
+    /// table lock, as before. The second start then waits for the hold,
+    /// the bound of the case passes, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_directory_check_holds_no_other_session_start() {
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let slow_dir = dir.path().display().to_string();
+        let (waiting, open) = arm_start_pause(&slow_dir);
+        let slow = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            let slow_dir = slow_dir.clone();
+            move || {
+                let mut request = NewSession::for_tests(Some("slow"));
+                request.cwd = Some(slow_dir);
+                holder.create_session(request)
+            }
+        });
+        wait_for_a_held_start(&waiting).await;
+        let quick = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("quick")))
+        });
+        let quick = tokio::time::timeout(Duration::from_secs(2), quick)
+            .await
+            .expect("the second start passes while the first one reads its directory")
+            .expect("the second start must run")
+            .expect("the second session must start");
+        assert_eq!(quick.name, "quick");
+        open.send_replace(true);
+        let slow = slow
+            .await
+            .expect("the first start must run")
+            .expect("the first session must start");
+        assert_eq!(slow.name, "slow");
+        assert_eq!(holder.session_count(), 2, "the holder lists both sessions");
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// A slow start of an exec child holds no session start.
+    ///
+    /// The admission of a child reserves its ID under the table lock. It
+    /// starts the child with no lock. It then registers the child under
+    /// the lock again. The case holds one exec start at its child start. A
+    /// `terminal new` passes in that time. The child passes after its
+    /// release, with its output and its exit.
+    ///
+    /// Falsification: in `admit`, take the table lock before the hold and
+    /// keep it over `Job::start`. The session start then waits for the
+    /// hold, the bound of the case passes, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_child_start_holds_no_session_start() {
+        const HELD: &str = "echo held";
+        let holder = Holder::for_tests();
+        start(&holder, "work");
+        let (waiting, open) = arm_start_pause(HELD);
+        let child = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec(&holder, "work", false, HELD).await }
+        });
+        wait_for_a_held_start(&waiting).await;
+        let quick = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("quick")))
+        });
+        let quick = tokio::time::timeout(Duration::from_secs(2), quick)
+            .await
+            .expect("the session start passes while the child starts")
+            .expect("the session start must run")
+            .expect("the session must start");
+        assert_eq!(quick.name, "quick");
+        assert!(
+            children_of(&holder, "work").await.is_empty(),
+            "the held child has no entry before it started"
+        );
+        open.send_replace(true);
+        let answers = child.await.expect("the exec must run");
+        let (out, _) = outputs(&answers);
+        assert_eq!(out, b"held\n", "the child passes after the release");
+        assert!(
+            answers
+                .iter()
+                .any(|answer| matches!(answer, SessionMsg::ExecExit { code: Some(0), .. })),
+            "the child exits with 0: {answers:?}"
+        );
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Two starts of new names at the bound of the handle counters never
+    /// both start a process.
+    ///
+    /// The table holds all but one of its handle counters. A start of a
+    /// new name reserves the last place and waits before its child
+    /// starts. A start of another new name then gets `resource_exhausted`
+    /// at once and forks no process. The held start passes after its
+    /// release with the first handle of its name, and the table is full.
+    ///
+    /// Falsification: in `admit`, check `handle_room` without a
+    /// reservation, as before. The second start then passes the check
+    /// and queues its child, and the assertion on its answer goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_start_keeps_the_last_handle_place() {
+        const HELD: &str = "true";
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        start(&holder, "first");
+        start(&holder, "second");
+        for index in 1..table::HANDLE_NAME_LIMIT {
+            let number = holder.table().next_handle(&format!("gone-{index}"));
+            assert_eq!(number, Some(1), "the ended name {index} takes a counter");
+        }
+        let (waiting, open) = arm_start_pause(HELD);
+        let held = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec(&holder, "first", true, HELD).await }
+        });
+        wait_for_a_held_start(&waiting).await;
+        let marker = dir.path().join("second-ran");
+        let refused = format!("touch {}", marker.display());
+        assert_eq!(
+            exec(&holder, "second", true, &refused).await,
+            vec![error(ERR_RESOURCE_EXHAUSTED)],
+            "the second new name is refused while the held start keeps the last place"
+        );
+        assert_eq!(
+            job::tests::start_count(&refused),
+            0,
+            "the refused start forks no process"
+        );
+        open.send_replace(true);
+        let answers = held.await.expect("the exec must run");
+        match answers.first() {
+            Some(SessionMsg::ExecQueued { handle, .. }) => {
+                assert_eq!(handle, "first:1", "the held start takes the last place");
+            }
+            other => panic!("the held child must queue: {other:?}"),
+        }
+        assert_eq!(
+            holder.table().handle_name_count(),
+            table::HANDLE_NAME_LIMIT,
+            "the table is full"
+        );
+        assert!(!marker.exists(), "the refused command never runs");
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        holder.close_all().await;
+    }
+
+    /// A session that ends during a child start keeps its ID.
+    ///
+    /// A child start selects its session and waits before its child
+    /// starts. The session ends in that time. A new session then draws
+    /// its ID, and the table offers it the ID of the ended session first.
+    /// The new session gets another ID, because the held start keeps the
+    /// selected one. The held start passes after its release and gets
+    /// `session_not_found`. No child enters the new session.
+    ///
+    /// Falsification: in `admit`, drop the `hold_id` of the selected
+    /// session. The new session then takes the ID, and the assertion on
+    /// its ID goes RED. The child would enter the wrong session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_start_keeps_the_id_of_its_ended_session() {
+        const HELD: &str = "echo held";
+        let holder = Holder::for_tests();
+        let gone = start(&holder, "gone");
+        let (waiting, open) = arm_start_pause(HELD);
+        let held = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec(&holder, "gone", false, HELD).await }
+        });
+        wait_for_a_held_start(&waiting).await;
+        holder
+            .stop_session("gone")
+            .await
+            .expect("the session must stop");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while holder.table().find_mut("gone").is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the ended session must leave the table"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        holder.table().set_id_hint(&gone);
+        let again = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("again")))
+        })
+        .await
+        .expect("the session start must run")
+        .expect("the new session must start");
+        assert_ne!(
+            again.session, gone,
+            "a new session never takes the ID of an ended session while a start holds it"
+        );
+        open.send_replace(true);
+        let answers = held.await.expect("the exec must run");
+        assert_eq!(
+            answers,
+            vec![error(ERR_SESSION_NOT_FOUND)],
+            "the held start finds its session gone"
+        );
+        assert!(
+            children_of(&holder, "again").await.is_empty(),
+            "no child enters the new session"
+        );
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        holder.close_all().await;
+    }
+
+    /// Two child starts on one session hold its ID twice.
+    ///
+    /// One child start selects its session and waits before its child
+    /// starts. A second start on the same session passes and registers,
+    /// so it gives its hold of the session ID back. The session then
+    /// ends, and a new session draws its ID with the ID of the ended
+    /// session offered first. The new session gets another ID, because
+    /// the held start still holds the selected one. The held start then
+    /// passes and gets `session_not_found`. Its command never runs in
+    /// the new session.
+    ///
+    /// Falsification: in `SessionTable`, hold the IDs in a set with no
+    /// count. The second start then gives the ID back for both starts.
+    /// The new session takes it, and the assertion on its ID goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_starts_on_one_session_each_hold_its_id() {
+        const HELD: &str = "echo held";
+        let holder = Holder::for_tests();
+        let gone = start(&holder, "gone");
+        let (waiting, open) = arm_start_pause(HELD);
+        let held = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec(&holder, "gone", false, HELD).await }
+        });
+        wait_for_a_held_start(&waiting).await;
+        let passed = exec(&holder, "gone", false, "echo passed").await;
+        assert!(
+            matches!(passed.first(), Some(SessionMsg::ExecStarted { .. })),
+            "the second start passes while the first one waits: {passed:?}"
+        );
+        holder
+            .stop_session("gone")
+            .await
+            .expect("the session must stop");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while holder.table().find_mut("gone").is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the ended session must leave the table"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        holder.table().set_id_hint(&gone);
+        let again = tokio::task::spawn_blocking({
+            let holder = Arc::clone(&holder);
+            move || holder.create_session(NewSession::for_tests(Some("again")))
+        })
+        .await
+        .expect("the session start must run")
+        .expect("the new session must start");
+        assert_ne!(
+            again.session, gone,
+            "a new session never takes the ID while the first start still holds it"
+        );
+        open.send_replace(true);
+        let answers = held.await.expect("the exec must run");
+        assert_eq!(
+            answers,
+            vec![error(ERR_SESSION_NOT_FOUND)],
+            "the held start finds its session gone and sends no output"
+        );
+        assert!(
+            children_of(&holder, "again").await.is_empty(),
+            "no child enters the new session"
+        );
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        holder.close_all().await;
     }
 
     /// The number of attached clients of one session in the list.

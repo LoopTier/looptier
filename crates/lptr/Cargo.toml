@@ -123,3 +123,9 @@ zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 # the service process. macOS gives them through libproc.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libproc = "0.14"
+# The pasteboard guard of the hand-run clipboard case reads and writes
+# the general pasteboard item by item. The pins match the clipboard crate.
+# `NSArray::iter` needs the `NSEnumerator` feature.
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSObject", "NSString"] }

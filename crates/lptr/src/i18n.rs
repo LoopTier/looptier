@@ -1293,6 +1293,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-io-remove-file",
     "error-service-tool-missing",
     "error-service-busy",
+    "error-service-older",
 ];
 
 /// Collect the message keys of one Fluent catalog.

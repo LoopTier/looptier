@@ -3450,7 +3450,9 @@ mod tests {
     /// either: the Session closes, no answer comes, and the child runs on.
     /// Q may stop the
     /// session of another Controller, since a session belongs to the Target.
-    /// The stop answers signal 1, and P gets the end of the session with the
+    /// The stop hangs the pty up. The shell then ends by SIGHUP. Under
+    /// load the signal can come late, and the shell exits on its own at
+    /// the end of its input. P gets the end of the session with the
     /// reason `stopped`.
     ///
     /// Falsification: let the relay pass the `controller` field of the
@@ -3618,7 +3620,16 @@ mod tests {
             .expect("the request must reach the relay");
         match read_until(&mut stopping, "session_stopped").await {
             SessionMsg::SessionStopped { shell_end, .. } => {
-                assert_eq!(shell_end, ShellEnd::Signal(libc::SIGHUP));
+                // The hangup of the pty ends the shell by SIGHUP. Under
+                // load the shell can read the end of its input first and
+                // exit on its own. Both are the end of a stopped session.
+                assert!(
+                    matches!(
+                        shell_end,
+                        ShellEnd::Signal(libc::SIGHUP) | ShellEnd::Code(0)
+                    ),
+                    "the stop ends the shell: {shell_end:?}"
+                );
             }
             other => panic!("the stop must answer: {other:?}"),
         }
