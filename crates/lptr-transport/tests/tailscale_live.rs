@@ -177,6 +177,10 @@ struct ControlFixture {
     url: String,
     key1: String,
     key2: String,
+    /// The binary of the control server.
+    bin: std::path::PathBuf,
+    /// The configuration file of the control server.
+    cfg: std::path::PathBuf,
     _dir: tempfile::TempDir,
     /// The facts of the server for the fixture log.
     tracked: Tracked,
@@ -320,6 +324,8 @@ impl ControlFixture {
             url,
             key1,
             key2,
+            bin,
+            cfg: cfg_path,
             _dir: dir,
             tracked,
         })
@@ -336,6 +342,50 @@ impl ControlFixture {
             .output()
             .expect("the user must enter the control server");
         Ok((create_key(bin, cfg)?, create_key(bin, cfg)?))
+    }
+}
+
+impl ControlFixture {
+    /// Delete the named node from the tailnet.
+    ///
+    /// The control server then drops the node from the network map of
+    /// every other node.
+    fn delete_node(&self, name: &str) {
+        let cfg = self.cfg.to_str().expect("the path must be text");
+        let listed = Command::new(&self.bin)
+            .args(["--config", cfg, "nodes", "list", "--output", "json"])
+            .output()
+            .expect("the node list must come from the control server");
+        let nodes: serde_json::Value =
+            serde_json::from_slice(&listed.stdout).expect("the node list is JSON");
+        let id = nodes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|node| node["given_name"] == name || node["name"] == name)
+            .and_then(|node| match &node["id"] {
+                serde_json::Value::Number(id) => id.as_u64(),
+                serde_json::Value::String(id) => id.parse().ok(),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the control server lists the node {name}: {nodes}"));
+        let deleted = Command::new(&self.bin)
+            .args([
+                "--config",
+                cfg,
+                "nodes",
+                "delete",
+                "--identifier",
+                &id.to_string(),
+                "--force",
+            ])
+            .output()
+            .expect("the delete must run");
+        assert!(
+            deleted.status.success(),
+            "the control server deletes the node {name}: {}",
+            String::from_utf8_lossy(&deleted.stderr)
+        );
     }
 }
 
@@ -1415,4 +1465,72 @@ fn lan_a_watched_node_closes_as_fast_as_a_plain_node() {
         watched_close < plain_close + WATCHED_CLOSE_MARGIN,
         "the peer watch holds no close: watched {watched_close:?}, plain {plain_close:?}"
     );
+}
+
+/// Wait for an update of the watch that `found` accepts, inside
+/// [`PEER_WAIT`]. Every update so far reaches the panic message.
+fn wait_for_update(
+    updates: &std::sync::mpsc::Receiver<Vec<String>>,
+    what: &str,
+    found: impl Fn(&[String]) -> bool,
+) {
+    let deadline = Instant::now() + PEER_WAIT;
+    let mut seen = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let addresses = updates
+            .recv_timeout(left)
+            .unwrap_or_else(|error| panic!("the watch reports {what} ({error}); seen {seen:?}"));
+        let done = found(&addresses);
+        seen.push(addresses);
+        if done {
+            return;
+        }
+    }
+}
+
+/// The peer watch of a node follows the tailnet through the IPN bus of
+/// the node. A peer that joins appears in an update, a peer that the
+/// control server deletes leaves the next one, and the close of the node
+/// ends the reader thread.
+///
+/// Falsification: let the goroutine of `TsnetWatchPeers` skip the write
+/// of each frame. The watch then reports nothing, and the case goes RED.
+#[test]
+fn lan_the_peer_watch_follows_a_join_a_removal_and_the_close() {
+    let control = ControlFixture::start();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let watched = TailscaleNode::join(
+        dir.path().join("watching-node"),
+        &control.url,
+        &control.key1,
+        "watching-node",
+    )
+    .expect("the watching node must join the fixture tailnet");
+    let updates = watch_addresses(&watched);
+    let peer = TailscaleNode::join(
+        dir.path().join("peer-node"),
+        &control.url,
+        &control.key2,
+        "peer-node",
+    )
+    .expect("the peer node must join the fixture tailnet");
+    let address = node_address(&peer);
+    wait_for_update(&updates, "the added peer", |addresses| {
+        addresses.contains(&address)
+    });
+
+    control.delete_node("peer-node");
+    wait_for_update(&updates, "the removed peer", |addresses| {
+        !addresses.contains(&address)
+    });
+
+    let runtime = test_runtime();
+    runtime.block_on(watched.close());
+    let ended = watch_ends(&updates, WATCH_END_WAIT);
+    runtime.block_on(peer.close());
+    drop(watched);
+    drop(peer);
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+    assert!(ended, "the reader thread of the watch ends with its node");
 }
