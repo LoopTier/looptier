@@ -142,11 +142,9 @@ mod tests {
             tracing::info!(target: "lptr::easytier", "a catalog line of the overlay");
             tracing::info!(target: "lptr", "a line of the binary");
         });
-        let targets = seen
-            .lock()
+        seen.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        targets
+            .clone()
     }
 
     /// Under the flag, the key, or the default, an `info` event of another
