@@ -299,6 +299,12 @@ pub const PROFILE_SKIPPED_NOT_COMPILED: Line = Line::new(
 /// The secret of a saved profile could not be read.
 pub const PROFILE_SECRET_READ_FAILED: Line =
     Line::new(Level::WARN, "profile {profile} secret read failed: {error}");
+/// The display name of a saved profile, for the reader of a `debug`
+/// log. Every other line names the profile by its ID.
+pub const PROFILE_DISPLAY_NAME: Line = Line::new(
+    Level::DEBUG,
+    "profile {profile} has the display name {name}",
+);
 /// A saved profile rejoined its network.
 pub const PROFILE_REJOINED: Line = Line::new(Level::INFO, "rejoined profile: {profile}");
 /// A saved profile failed to rejoin.
@@ -503,6 +509,7 @@ pub const LINES: &[&Line] = &[
     &OVERLAY_ACCEPT_ERROR,
     &PROFILE_SKIPPED_NOT_COMPILED,
     &PROFILE_SECRET_READ_FAILED,
+    &PROFILE_DISPLAY_NAME,
     &PROFILE_REJOINED,
     &PROFILE_REJOIN_FAILED,
     &OVERLAY_STACK_PAST_DEADLINE,
@@ -697,56 +704,11 @@ mod tests {
     /// The emit macro renders the line at the level of the catalog.
     #[test]
     fn emit_uses_the_level_of_the_line() {
-        use std::sync::{Arc, Mutex};
-        use tracing::Subscriber;
-        use tracing::span::{Attributes, Id, Record};
-
-        #[derive(Clone, Default)]
-        struct Seen(Arc<Mutex<Vec<(Level, String)>>>);
-
-        struct Collect(Seen);
-
-        impl Subscriber for Collect {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, _: &Attributes<'_>) -> Id {
-                Id::from_u64(1)
-            }
-            fn record(&self, _: &Id, _: &Record<'_>) {}
-            fn record_follows_from(&self, _: &Id, _: &Id) {}
-            fn event(&self, event: &tracing::Event<'_>) {
-                struct Message(String);
-                impl tracing::field::Visit for Message {
-                    fn record_debug(
-                        &mut self,
-                        field: &tracing::field::Field,
-                        value: &dyn fmt::Debug,
-                    ) {
-                        if field.name() == "message" {
-                            self.0 = format!("{value:?}");
-                        }
-                    }
-                }
-                let mut message = Message(String::new());
-                event.record(&mut message);
-                self.0
-                    .0
-                    .lock()
-                    .expect("the lock")
-                    .push((*event.metadata().level(), message.0));
-            }
-            fn enter(&self, _: &Id) {}
-            fn exit(&self, _: &Id) {}
-        }
-
-        let seen = Seen::default();
-        tracing::subscriber::with_default(Collect(seen.clone()), || {
+        let ((), events) = crate::capture::lines(|| {
             crate::emit!(SERVICE_READY, short_id = ShortId::new("abc"), port = 7);
             crate::emit!(SERVICE_DISPLAY_NAME, name = "Kimi's Laptop");
             crate::emit!(target: "tsnet", DISCOVERY_RESTORED);
         });
-        let events = seen.0.lock().expect("the lock").clone();
         assert_eq!(
             events,
             vec![

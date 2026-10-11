@@ -31,6 +31,8 @@ tracing = "0.1"
 zeroize = "1.9.0"
 
 [dev-dependencies]
+# The line capture reads the log lines of a production site.
+lptr-log = { path = "../lptr-log", features = ["test-util"] }
 lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
 tokio-rustls = { workspace = true }
 lptr-trust = { path = ".", features = ["test-util"] }

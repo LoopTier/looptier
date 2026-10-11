@@ -59,6 +59,8 @@ tokio = { version = "1", features = ["net", "rt", "macros", "io-util", "time", "
 tracing = "0.1"
 
 [dev-dependencies]
+# The line capture reads the log lines of a production site.
+lptr-log = { path = "../lptr-log", features = ["test-util"] }
 # The external signer of the tests builds its key with the crypto
 # provider of the workspace. It stands outside the identity crate.
 aws-lc-rs = { workspace = true }

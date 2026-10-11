@@ -2087,6 +2087,17 @@ impl PathNetwork {
             None => Self::Local,
         }
     }
+
+    /// The name of the network in a log line: `local` or the profile ID.
+    ///
+    /// A line at `info` or above never names a profile by its display
+    /// name.
+    pub fn log_name(&self) -> &str {
+        match self {
+            Self::Local => "local",
+            Self::Profile(id) => id,
+        }
+    }
 }
 
 /// The path of one live Session and the count of its open streams.

@@ -2727,6 +2727,7 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
                             let configs = Arc::clone(&server_configs);
                             let counter = Arc::clone(&reject_count);
                             let admission_daemon = Arc::clone(&daemon);
+                            let log_dir = data_dir.to_path_buf();
                             tokio::spawn(async move {
                                 let mut guard = Some(guard);
                                 // The preamble of the dialer selects the
@@ -2762,7 +2763,10 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
                                             lptr_daemon::LinkOnlyEnd::Done(_)
                                             | lptr_daemon::LinkOnlyEnd::Closed => {}
                                             lptr_daemon::LinkOnlyEnd::Failed(e) => {
-                                                emit!(log_lines::LINK_RESPONDER_FAILED, error = e);
+                                                emit!(
+                                                    log_lines::LINK_RESPONDER_FAILED,
+                                                    error = lptr_log::RelText::new(&log_dir, &e)
+                                                );
                                             }
                                             lptr_daemon::LinkOnlyEnd::TimedOut => {
                                                 emit!(log_lines::LINK_RESPONDER_TIMED_OUT);

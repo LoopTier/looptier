@@ -858,7 +858,10 @@ impl LinkManager {
         if let Ok(mut fc) = self.failure_counter.lock()
             && let Err(e) = fc.reset()
         {
-            lptr_log::emit!(lptr_log::catalog::FAILURE_COUNTER_RESET_FAILED, error = e);
+            lptr_log::emit!(
+                lptr_log::catalog::FAILURE_COUNTER_RESET_FAILED,
+                error = lptr_log::RelText::new(fc.data_dir(), &e)
+            );
         }
 
         // Move the request to the terminal archive.
@@ -1211,7 +1214,7 @@ fn count_failure(counter: &Mutex<FailureCounter>) {
     if let Err(error) = counter.record_failure() {
         lptr_log::emit!(
             lptr_log::catalog::FAILURE_COUNTER_SAVE_FAILED,
-            error = error,
+            error = lptr_log::RelText::new(counter.data_dir(), &error),
             rel_path = lptr_log::RelPath::file_name(&counter.state_file())
         );
     }

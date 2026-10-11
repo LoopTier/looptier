@@ -10,6 +10,8 @@
 //! test over that table checks that no such line names a person or a home
 //! path.
 
+#[cfg(any(test, feature = "test-util"))]
+pub mod capture;
 pub mod catalog;
 pub mod level;
 pub mod prefix;

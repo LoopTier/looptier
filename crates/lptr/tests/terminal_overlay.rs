@@ -998,7 +998,8 @@ const REPLACED: &str = "closed a session with no open stream";
 /// `--network` opens the Session over the named overlay with Local up.
 ///
 /// No Session exists. `terminal list --network et-a` dials over the
-/// overlay, and the log of the Controller names `et-a`. The path list
+/// overlay, and the log of the Controller names the profile ID of
+/// `et-a`, not its display name. The path list
 /// then marks the overlay row active, in the table and in the JSON. A
 /// ping with `--network et-a` then gets each probe answer over that
 /// Session, with no new dial.
@@ -1024,8 +1025,8 @@ async fn lan_network_flag_picks_the_overlay() {
     let dials = log.lines_with(DIALED);
     assert_eq!(dials.len(), 1, "one dial: {dials:?}");
     assert!(
-        dials[0].contains("network=et-a"),
-        "the log names the overlay: {dials:?}"
+        dials[0].contains(&format!("network {})", ends.profile)),
+        "the log names the overlay by its profile ID: {dials:?}"
     );
     assert_eq!(
         ends.session().and_then(|(_, profile)| profile),
@@ -1186,8 +1187,8 @@ async fn lan_unused_session_is_replaced() {
     let closed = log.lines_with(REPLACED);
     assert_eq!(closed.len(), 1, "one close: {closed:?}");
     assert!(
-        closed[0].contains("network=local") && closed[0].contains("wanted=et-a"),
-        "the log names both networks: {closed:?}"
+        closed[0].contains(&format!("(network local, wanted {})", ends.profile)),
+        "the log names both networks, the overlay by its profile ID: {closed:?}"
     );
 
     let rows = ends.paths().await;

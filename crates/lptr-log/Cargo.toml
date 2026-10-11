@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 description = "LoopTier service log: one tracing sink, the level sources, and the line catalog."
 
+[features]
+# The line capture of `capture`. A test of another crate turns it on to
+# read the lines that a production site emits.
+test-util = []
+
 [lints]
 workspace = true
 

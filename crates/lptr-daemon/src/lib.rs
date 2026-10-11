@@ -1344,7 +1344,7 @@ impl StreamGate {
             Err(error) => {
                 lptr_log::emit!(
                     lptr_log::catalog::REVERSE_LINK_WRITE_FAILED,
-                    error = error,
+                    error = lptr_log::RelText::new(store.data_dir(), &error),
                     peer = lptr_log::ShortId::new(peer.short())
                 );
                 GateAnswer::StoreFailed
@@ -2891,6 +2891,7 @@ impl Daemon {
             {
                 break;
             }
+            log_profile_name(&profile.id, &profile.display_name);
 
             // When the profile type is not compiled in, record an error
             // state and move on. The profile data stays in the registry
@@ -2911,7 +2912,7 @@ impl Daemon {
                 }
                 lptr_log::emit!(
                     lptr_log::catalog::PROFILE_SKIPPED_NOT_COMPILED,
-                    profile = profile.display_name,
+                    profile = profile.id,
                     network_type = profile.network_type
                 );
                 continue;
@@ -2950,7 +2951,7 @@ impl Daemon {
                             }
                             lptr_log::emit!(
                                 lptr_log::catalog::PROFILE_SECRET_READ_FAILED,
-                                profile = profile.display_name,
+                                profile = profile.id,
                                 error = e
                             );
                             continue;
@@ -3109,20 +3110,13 @@ impl Daemon {
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Joining, None);
                     }
-                    lptr_log::emit!(
-                        lptr_log::catalog::PROFILE_REJOINED,
-                        profile = profile.display_name
-                    );
+                    log_rejoin_outcome(&profile.id, &data_dir, Ok(()));
                 }
                 Err(e) => {
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Error, None);
                     }
-                    lptr_log::emit!(
-                        lptr_log::catalog::PROFILE_REJOIN_FAILED,
-                        profile = profile.display_name,
-                        error = e
-                    );
+                    log_rejoin_outcome(&profile.id, &data_dir, Err(&e));
                 }
             }
         }
@@ -6212,6 +6206,37 @@ fn filter_candidates(
     (kept, others)
 }
 
+/// Write the `debug` line that ties a profile ID to its display name.
+///
+/// Every line at `info` or above names a profile by its ID. The display
+/// name of a person stays at `debug`.
+fn log_profile_name(profile_id: &str, display_name: &str) {
+    lptr_log::emit!(
+        lptr_log::catalog::PROFILE_DISPLAY_NAME,
+        profile = profile_id,
+        name = display_name
+    );
+}
+
+/// Write the line of one rejoin of a saved profile.
+///
+/// The line names the profile by its ID. A failure names each path of
+/// its text relative to the data directory.
+#[cfg_attr(
+    not(any(feature = "net-tailscale", feature = "net-easytier")),
+    allow(dead_code)
+)]
+fn log_rejoin_outcome(profile_id: &str, data_dir: &std::path::Path, outcome: Result<(), &str>) {
+    match outcome {
+        Ok(()) => lptr_log::emit!(lptr_log::catalog::PROFILE_REJOINED, profile = profile_id),
+        Err(error) => lptr_log::emit!(
+            lptr_log::catalog::PROFILE_REJOIN_FAILED,
+            profile = profile_id,
+            error = lptr_log::RelText::new(data_dir, error)
+        ),
+    }
+}
+
 impl Daemon {
     /// The name of a network for the user: `local` or the profile name.
     ///
@@ -6402,7 +6427,7 @@ pub async fn dial_session_on(
     lptr_log::emit!(
         lptr_log::catalog::SESSION_DIALED,
         peer = lptr_log::ShortId::new(peer_id.short()),
-        network = daemon.network_name(&path)
+        network = path.log_name()
     );
     Ok(admitted)
 }
@@ -6623,6 +6648,63 @@ fn platform_can_be_controlled() -> bool {
 mod tests {
     use super::*;
     use lptr_identity::DeviceId;
+
+    /// The profile lines name the profile by its ID at `info` and `warn`.
+    /// The display name appears at `debug` only. A rejoin error names
+    /// each path relative to the data directory.
+    ///
+    /// The case renders the real lines of the rejoin with a display name
+    /// and an error that holds a home path.
+    ///
+    /// Falsification: pass the display name to `PROFILE_REJOINED` in
+    /// `log_rejoin_outcome`. The name then appears at `info`, and the
+    /// test goes RED.
+    #[test]
+    fn profile_lines_name_the_profile_id_at_info_and_warn() {
+        let data_dir = std::path::Path::new("/home/alice/.local/share/looptier");
+        let id = "tailscale-0123456789abcdef";
+        let name = "Alice's Home Net";
+        let error = "tailscale up: open /home/alice/.local/share/looptier/net/tailscale-0123456789abcdef/state: denied";
+        let ((), lines) = lptr_log::capture::lines(|| {
+            log_profile_name(id, name);
+            log_rejoin_outcome(id, data_dir, Ok(()));
+            log_rejoin_outcome(id, data_dir, Err(error));
+        });
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0].0, tracing::Level::DEBUG);
+        assert!(
+            lines[0].1.contains(name) && lines[0].1.contains(id),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            (tracing::Level::INFO, format!("rejoined profile: {id}"))
+        );
+        assert_eq!(
+            lines[2],
+            (
+                tracing::Level::WARN,
+                format!("profile {id} failed to rejoin: tailscale up: open net/{id}/state: denied")
+            )
+        );
+        for (level, text) in &lines {
+            if *level <= tracing::Level::INFO {
+                assert!(!text.contains(name), "a display name at {level}: {text}");
+                assert!(!text.contains("/home/"), "a home path at {level}: {text}");
+            }
+        }
+    }
+
+    /// A dial line names the network by its profile ID, never by the
+    /// display name of the profile.
+    #[test]
+    fn a_network_log_name_is_local_or_the_profile_id() {
+        assert_eq!(PathNetwork::Local.log_name(), "local");
+        assert_eq!(
+            PathNetwork::Profile("easytier-00aa".to_string()).log_name(),
+            "easytier-00aa"
+        );
+    }
 
     /// A refused link dial reaches the client as the peer refusal.
     ///

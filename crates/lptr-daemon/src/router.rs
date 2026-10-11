@@ -1491,8 +1491,8 @@ fn apply_network(
                 .map_err(crate::admission_error_to_dial)?;
             lptr_log::emit!(
                 lptr_log::catalog::SESSION_CLOSED_FOR_OTHER_NETWORK,
-                network = daemon.network_name(&live.network),
-                wanted = daemon.network_name(wanted)
+                network = live.network.log_name(),
+                wanted = wanted.log_name()
             );
             Ok(None)
         }
