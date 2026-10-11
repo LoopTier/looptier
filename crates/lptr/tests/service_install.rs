@@ -250,8 +250,8 @@ fn install_without_an_answer_fails_after_the_wait() {
 
 /// An IO failure names the operation and the error of the operating
 /// system. The sample is an uninstall whose unit folder refuses the removal.
-/// Root ignores the folder mode, so under root the case fails with a
-/// clear message instead of a pass that tests nothing.
+/// Root ignores the folder mode. Under root the case therefore fails
+/// with a clear message, not with a pass that tests nothing.
 ///
 /// Falsification: print the IO error through `to_string()` in
 /// `error_text`. The stderr assertion goes RED.

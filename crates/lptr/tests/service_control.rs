@@ -197,7 +197,7 @@ async fn restart_warns_with_sessions_and_forces() {
 
 /// With sessions open, `stop`, `uninstall`, and a reinstall refuse in
 /// the same way and change nothing. With `--force` each runs its manager
-/// calls: the stop disables, the reinstall rewrites and restarts, and
+/// calls. The stop disables, the reinstall rewrites and restarts, and
 /// the uninstall removes the unit. A first install with sessions open
 /// does not warn.
 ///

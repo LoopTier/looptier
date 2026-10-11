@@ -103,7 +103,7 @@ fn signal_shutdown() {
 /// copy of its steps. The source of the binary calls `shutdown_then`
 /// and holds no call of the steps that it covers. The discovery
 /// handles reach their teardown thread only through the hook of that
-/// method, so no drop of them comes before the Session close.
+/// method. No drop of them therefore comes before the Session close.
 ///
 /// Falsification: call `stop_sessions` before `shutdown_then` in the
 /// stop sequence of `main.rs`. The inline-copy assertion goes RED.

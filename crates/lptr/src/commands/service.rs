@@ -429,8 +429,8 @@ fn refuse_open_sessions(
     Err(report_error(cat, &ManagerError::SessionsOpen { count }))
 }
 
-/// The manager check and the unit check of a command that ends the
-/// Service, or the exit code of the refusal.
+/// Run the manager check and the unit check of a command that ends the
+/// Service. A failed check gives the exit code of its refusal.
 ///
 /// Both checks come before the terminal session rule. A host without a
 /// manager, or without a unit, then gets its own refusal, not a

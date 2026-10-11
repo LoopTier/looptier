@@ -1035,8 +1035,8 @@ fn parse_cli(cat: &Catalog) -> Cli {
 
 /// Set the help text of each `service` `--force` flag from the catalog.
 ///
-/// The walk visits each subcommand and each argument by name, so a
-/// renamed command or flag changes nothing and never panics.
+/// The walk visits each subcommand and each argument by name. A
+/// renamed command or flag therefore changes nothing and never panics.
 fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
     command.mut_subcommands(|group| {
         if group.get_name() != "service" {
@@ -2799,7 +2799,7 @@ fn cmd_service_run(data_dir: &Path, log_level: Option<LogLevel>) -> Result<(), C
         //    runs in the hook of the daemon stop, after every Session
         //    ended. So the unregistration never comes before the
         //    Session close. A thread that failed to start drops its
-        //    receiver; the send then fails, and the hook drops the
+        //    receiver, so the send fails. The hook then drops the
         //    handles on this thread, still after the Session close.
         let (discovery_tx, discovery_rx) = std::sync::mpsc::channel();
         let discovery_stop = std::thread::Builder::new()
