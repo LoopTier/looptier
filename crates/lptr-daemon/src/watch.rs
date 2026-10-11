@@ -1395,6 +1395,78 @@ mod tests {
         }
     }
 
+    /// An opposite pair of changes during the snapshot read gives no line.
+    ///
+    /// The pair lands after the subscribe and before the state read of its
+    /// source. The snapshot shows the state after the pair. The relay
+    /// skips both events by the mark of the source. A later change gives
+    /// exactly one line.
+    ///
+    /// Falsification: change `<=` to `<` in `SnapshotMarks::covers`, or
+    /// delete the skip in `relay`. A line of the pair then reaches the
+    /// watch, and the case goes RED.
+    #[tokio::test]
+    async fn an_opposite_pair_in_the_read_gives_no_line() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let mut client = serve_on_socket(&daemon, tmp.path(), Box::new(PairBeforeRead)).await;
+        let snapshot: bool = decode_body(&client.snapshot().await).expect("the flag");
+        assert!(!snapshot, "the snapshot shows the state after the pair");
+        let lines = client.lines_for(Duration::from_millis(300)).await;
+        assert!(
+            lines.is_empty(),
+            "no line for the pair before the read: {:?}",
+            fields(lines)
+        );
+        daemon.set_advertising(true);
+        let lines = client.lines_for(Duration::from_millis(300)).await;
+        assert_eq!(
+            fields(lines)
+                .into_iter()
+                .map(|(field, value)| (field, text(&value)))
+                .collect::<Vec<_>>(),
+            [("advertising".to_string(), "true".to_string())],
+            "the change after the snapshot gives one line"
+        );
+    }
+
+    /// A view of the advertising flag whose read follows an opposite pair.
+    ///
+    /// The read sets the flag and clears it again. Then it reads the flag
+    /// and records the mark. Every event gives one line with its value.
+    /// An event that the relay does not skip thus shows as a line.
+    struct PairBeforeRead;
+
+    impl WatchView for PairBeforeRead {
+        fn sources(&self) -> &'static [Source] {
+            &[Source::Advertising]
+        }
+
+        fn snapshot<'a>(
+            &'a mut self,
+            daemon: &'a Arc<Daemon>,
+            marks: &'a mut SnapshotMarks,
+        ) -> SnapshotFuture<'a> {
+            Box::pin(async move {
+                daemon.set_advertising(true);
+                daemon.set_advertising(false);
+                let seen = {
+                    let flag = daemon.advertising().lock().expect("the flag");
+                    marks.record(daemon.changes(), Source::Advertising);
+                    *flag
+                };
+                encode_body(&seen).map_err(|_| invalid_params())
+            })
+        }
+
+        fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+            Ok(match change {
+                Change::Advertising(on) => field("advertising", on).into_iter().collect(),
+                _ => Vec::new(),
+            })
+        }
+    }
+
     /// The status view after two opposite changes of the flag.
     ///
     /// The changes land after the subscribe and before the state read of
