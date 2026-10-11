@@ -1472,6 +1472,21 @@ async fn file_keys_in_every_locale() {
     );
 }
 
+/// Every catalog file ends with a newline. A key that a later change
+/// appends then starts on a line of its own.
+///
+/// Falsification: drop the last newline of the English catalog. The
+/// assertion goes RED and names the file.
+#[test]
+fn every_catalog_ends_with_a_newline() {
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        let path = locales_dir.join(locale).join("lptr.ftl");
+        let content = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+        assert_eq!(content.last(), Some(&b'\n'), "{path:?} ends with a newline");
+    }
+}
+
 /// The catalog keys of the service manager commands.
 const SERVICE_KEYS: &[&str] = &[
     "service-unit-written",
