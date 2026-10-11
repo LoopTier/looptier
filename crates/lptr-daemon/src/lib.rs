@@ -690,6 +690,10 @@ pub struct Daemon {
     /// The armed step pauses of the Service. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     step_pauses: session_lifecycle::StepPauses,
+    /// The join results that a unit test hands the rejoin loop, by
+    /// profile ID. The loop takes a result in place of a real join.
+    #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+    rejoin_results: Mutex<HashMap<String, RejoinResult>>,
     /// The key update triggers of a new Session. Test use only.
     ///
     /// A simulation lowers the volume trigger, so a short flow crosses
@@ -2035,6 +2039,8 @@ impl Daemon {
             files_write_end_bound: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             files_input_hold: Mutex::new(None),
+            #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+            rejoin_results: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2931,8 +2937,15 @@ impl Daemon {
                 let _ = &data_dir;
                 continue;
             }
+            // A unit test hands the loop the result of a join.
+            #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+            let injected = self.take_rejoin_result(&profile.id);
+            #[cfg(all(not(test), any(feature = "net-tailscale", feature = "net-easytier")))]
+            let injected: Option<RejoinResult> = None;
             #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
-            let result: Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> = {
+            let result: RejoinResult = if let Some(result) = injected {
+                result
+            } else {
                 let state_dir = data_dir.join("net").join(&profile.id);
                 let fp = match self.network_registry().lock() {
                     Ok(r) => r.file_profile(&profile.id).cloned(),
@@ -6236,6 +6249,26 @@ fn log_profile_name(profile_id: &str, display_name: &str) {
     );
 }
 
+/// The result of one join of a saved profile: the stack, or the error
+/// text.
+#[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+type RejoinResult = Result<Arc<dyn lptr_transport::stack::NetworkStack>, String>;
+
+#[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+impl Daemon {
+    /// Hand the rejoin loop the result of the join of `profile_id`.
+    fn set_rejoin_result(&self, profile_id: &str, result: RejoinResult) {
+        if let Ok(mut results) = self.rejoin_results.lock() {
+            results.insert(profile_id.to_string(), result);
+        }
+    }
+
+    /// Take the result that a unit test set for `profile_id`.
+    fn take_rejoin_result(&self, profile_id: &str) -> Option<RejoinResult> {
+        self.rejoin_results.lock().ok()?.remove(profile_id)
+    }
+}
+
 /// Write the line of one rejoin of a saved profile.
 ///
 /// The line names the profile by its ID. A failure names each path of
@@ -6765,6 +6798,119 @@ mod tests {
             if *level <= tracing::Level::INFO {
                 assert!(!text.contains(name), "a display name at {level}: {text}");
             }
+        }
+    }
+
+    /// The rejoin loop names each profile by its ID in the outcome lines
+    /// of a joined and a failed profile. The failure names each path
+    /// relative to the data directory. No line at `info` or above holds
+    /// a display name or the data directory. The `debug` lines hold the
+    /// display names.
+    ///
+    /// A test seam hands the real loop one join result for each profile:
+    /// a stack and an error text. The lines come from the call sites of
+    /// the loop.
+    ///
+    /// Falsification: pass `profile.display_name` to `log_rejoin_outcome`
+    /// at one call site of the loop. The name then appears at `info` or
+    /// `warn`, and the test goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[test]
+    fn the_rejoin_outcome_lines_name_the_profile_id() {
+        use lptr_transport::stack::{
+            AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState,
+        };
+
+        /// A joined stack that takes no connection.
+        struct ClosedStack;
+
+        impl NetworkStack for ClosedStack {
+            fn state_sync(&self) -> StackState {
+                StackState::Joined
+            }
+            fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+                Vec::new()
+            }
+            fn peers_sync(&self) -> Vec<OverlayPeer> {
+                Vec::new()
+            }
+            fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+                Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+            }
+            fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+                Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+            }
+            fn is_closed(&self) -> bool {
+                true
+            }
+            fn close(&self) -> BoxFut<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let (network_type, kind) = if cfg!(feature = "net-easytier") {
+            (network::NetworkType::Easytier, "easytier")
+        } else {
+            (network::NetworkType::Tailscale, "tailscale")
+        };
+        let joined = format!("{kind}-00112233445566aa");
+        let failed = format!("{kind}-8899aabbccddeeff");
+        let joined_name = "Alice's Home Net";
+        let failed_name = "Bob's Lab Net";
+        let data_dir = {
+            let mut registry = daemon.network_registry().lock().unwrap();
+            for (id, name) in [(&joined, joined_name), (&failed, failed_name)] {
+                registry
+                    .add(id.clone(), network_type.clone(), name.to_string(), None)
+                    .unwrap();
+            }
+            registry.data_dir().to_path_buf()
+        };
+        let folder = data_dir.display().to_string();
+        daemon.set_rejoin_result(&joined, Ok(Arc::new(ClosedStack)));
+        daemon.set_rejoin_result(
+            &failed,
+            Err(format!("join: open {folder}/net/{failed}/state: denied")),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ((), lines) =
+            lptr_log::capture::lines(|| runtime.block_on(daemon.rejoin_saved_profiles()));
+        runtime.block_on(daemon.shutdown_overlays());
+
+        let shown: Vec<&(tracing::Level, String)> = lines
+            .iter()
+            .filter(|(level, _)| *level <= tracing::Level::INFO)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                &(tracing::Level::INFO, format!("rejoined profile: {joined}")),
+                &(
+                    tracing::Level::WARN,
+                    format!(
+                        "profile {failed} failed to rejoin: join: open net/{failed}/state: denied"
+                    )
+                ),
+            ],
+            "{lines:?}"
+        );
+        for (level, text) in &shown {
+            for private in [joined_name, failed_name, folder.as_str()] {
+                assert!(!text.contains(private), "{private} at {level}: {text}");
+            }
+        }
+        for name in [joined_name, failed_name] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|(level, text)| *level == tracing::Level::DEBUG && text.contains(name)),
+                "the debug line names {name}: {lines:?}"
+            );
         }
     }
 
