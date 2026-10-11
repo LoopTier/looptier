@@ -1155,15 +1155,15 @@ where
 ///
 /// The recovery is one-sided. The steps of [`respond`] and the request
 /// guard recover. Every other holder of the lock refuses a poisoned
-/// lock. These holders are the gate of the Service, the grant steps of
-/// the responder, the initiator flows, and the list and cancel commands
-/// of the Service. After a poison the gate thus admits no new link. A
-/// grant flow that passed the gate ends with an error at its first
-/// lock. A control flow goes on, but `grant requests` cannot list its
-/// request, so it usually expires. No code checks every rule of the
-/// manager after an unknown panic, so these holders stay closed. A
-/// panic of the decision callback does not poison the lock (see
-/// [`respond`]).
+/// lock. The gate of the Service refuses it, and so do the initiator
+/// flows. The grant steps of the responder and the list and cancel
+/// commands of the Service refuse it too. After a poison the gate thus
+/// admits no new link. A grant flow that passed the gate ends with an
+/// error at its first lock. A control flow goes on, but
+/// `grant requests` cannot list its request, so it usually expires. No
+/// code checks every rule of the manager after an unknown panic, so
+/// these holders stay closed. A panic of the decision callback does
+/// not poison the lock (see [`respond`]).
 fn lock_manager(manager: &Mutex<LinkManager>) -> std::sync::MutexGuard<'_, LinkManager> {
     manager
         .lock()
