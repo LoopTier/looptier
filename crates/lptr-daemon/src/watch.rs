@@ -318,6 +318,20 @@ impl ChangeHub {
         Subscription { queue }
     }
 
+    /// The number of subscriptions that live now.
+    ///
+    /// A watch task holds its subscription until the task ends. A closed
+    /// connection ends the task, so its subscription goes with it.
+    pub fn subscriptions(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .queues
+            .iter()
+            .filter(|queue| queue.strong_count() > 0)
+            .count()
+    }
+
     /// The number of watches that run now.
     pub fn open_watches(&self) -> usize {
         self.open_watches.load(Ordering::SeqCst)
@@ -2154,10 +2168,12 @@ mod tests {
     /// The watch flow on the socket. The snapshot is the first update.
     /// `self` and a name outside the nine get the unknown-command error
     /// that names the command. An input message ends the watch like a
-    /// close, with no final.
+    /// close, with no final. Both ends drop the subscription of the watch.
     ///
     /// Falsification: send a `ready` update before the snapshot in
-    /// `handle_watch_flow`. The first assertion goes RED.
+    /// `handle_watch_flow`. The first assertion goes RED. Keep the
+    /// subscription alive after the relay in `serve_view`. The drop
+    /// assertion goes RED.
     #[tokio::test]
     async fn watch_flow_forms() {
         let tmp = tempfile::TempDir::new().expect("a data directory");
@@ -2182,6 +2198,11 @@ mod tests {
         let status: StatusResult = decode_body(&snapshot).expect("the status body");
         assert_eq!(status.point.short_id, daemon.identity().device_id().short());
         assert_eq!(daemon.changes().open_watches(), 1, "one watch runs");
+        assert_eq!(
+            daemon.changes().subscriptions(),
+            1,
+            "the watch holds one subscription"
+        );
 
         // An input message ends the watch like a close: no final comes.
         let input = ClientMsg::Input { body: vec![0xa0] };
@@ -2197,6 +2218,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(daemon.changes().open_watches(), 0, "the watch is released");
+        wait_subscriptions(&daemon, 0).await;
 
         for name in [CMD_SELF, "no_such_command"] {
             let mut client = Client::connect(&server, &listener, &path).await;
@@ -2218,6 +2240,7 @@ mod tests {
         let mut client = Client::connect(&server, &listener, &path).await;
         client.watch(CMD_STATUS).await;
         assert!(client.read().await.is_ok(), "the snapshot arrives");
+        assert_eq!(daemon.changes().subscriptions(), 1);
         drop(client);
         let deadline = std::time::Instant::now() + BOUND;
         while daemon.changes().open_watches() != 0 && std::time::Instant::now() < deadline {
@@ -2227,6 +2250,20 @@ mod tests {
             daemon.changes().open_watches(),
             0,
             "the close releases the watch"
+        );
+        wait_subscriptions(&daemon, 0).await;
+    }
+
+    /// Wait until the hub holds `count` subscriptions, inside the bound.
+    async fn wait_subscriptions(daemon: &Daemon, count: usize) {
+        let deadline = std::time::Instant::now() + BOUND;
+        while daemon.changes().subscriptions() != count && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            daemon.changes().subscriptions(),
+            count,
+            "the end of the watch drops its subscription"
         );
     }
 }
