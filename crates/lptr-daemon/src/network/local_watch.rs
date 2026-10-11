@@ -220,45 +220,56 @@ async fn open_kernel(_reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source
 /// A lost message ends every open `network local` watch. The follower
 /// then reads the host again and publishes that reading. The gate stays
 /// held from the end of the watches through that publish. A new snapshot
-/// thus shows the fresh reading. A failed kernel source ends the
-/// task. The task logs the failure once.
+/// thus shows the fresh reading. A failed source ends the task. The task
+/// then forgets its reading under the gate, so a one-shot read reads the
+/// host itself. The task logs the failure once.
 async fn follow(daemon: Weak<Daemon>, mut source: Source, reading: Arc<Mutex<Option<LocalProbe>>>) {
+    let Err(error) = follow_source(&daemon, &mut source, &reading).await else {
+        return;
+    };
+    tracing::warn!(%error, "the host interface events stopped");
+    let daemon = daemon.upgrade();
+    let _gate = match &daemon {
+        Some(daemon) => Some(daemon.local_gate().lock().await),
+        None => None,
+    };
+    *reading.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Follow the source until it ends or fails.
+async fn follow_source(
+    daemon: &Weak<Daemon>,
+    source: &mut Source,
+    reading: &Mutex<Option<LocalProbe>>,
+) -> std::io::Result<()> {
     loop {
-        let (readings, lost) = match &mut source {
+        let (readings, lost) = match source {
             #[cfg(target_os = "linux")]
-            Source::Kernel(events, model) => match events.next(model).await {
-                Ok(batch) => (batch.readings, batch.lost),
-                Err(error) => {
-                    tracing::warn!(%error, "the kernel interface events stopped");
-                    return;
-                }
-            },
+            Source::Kernel(events, model) => {
+                let batch = events.next(model).await?;
+                (batch.readings, batch.lost)
+            }
             Source::Injected(receiver) => match receiver.recv().await {
                 Some(Injected::Reading(reading)) => (vec![reading], false),
                 Some(Injected::Lost) => (Vec::new(), true),
-                None => return,
+                None => return Ok(()),
             },
         };
         let Some(daemon) = daemon.upgrade() else {
-            return;
+            return Ok(());
         };
         // The gate keeps the readings of all readers of the host in the
         // order of their reads.
         let _gate = daemon.local_gate().lock().await;
         for next in readings {
-            publish(&daemon, &reading, next);
+            publish(&daemon, reading, next);
         }
         if !lost {
             continue;
         }
         daemon.changes().publish(Change::LocalLagged);
-        match read_again(&daemon, &mut source).await {
-            Ok(fresh) => publish(&daemon, &reading, fresh),
-            Err(error) => {
-                tracing::warn!(%error, "no fresh reading after lost kernel messages");
-                return;
-            }
-        }
+        let fresh = read_again(&daemon, source).await?;
+        publish(&daemon, reading, fresh);
     }
 }
 

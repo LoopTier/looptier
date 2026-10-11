@@ -3359,6 +3359,68 @@ mod tests {
         drop(follower);
     }
 
+    /// A follower that ends on an error forgets its reading. A one-shot
+    /// read then reads the host itself and never gets a stale reading.
+    /// Here the fresh read after a loss fails.
+    ///
+    /// Falsification: drop the clear of the reading in
+    /// `local_watch::follow`. The stale reading stays, and the case goes
+    /// RED.
+    #[tokio::test]
+    async fn a_failed_follower_forgets_its_reading() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let start = LocalProbe {
+            primary_ip: Some("192.0.2.1".to_string()),
+            interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
+        };
+        let first = start.clone();
+        daemon.set_local_probe(Arc::new(move || {
+            // The start read works. The read after the loss fails.
+            assert!(
+                counted.fetch_add(1, Ordering::SeqCst) == 0,
+                "the stand-in host read fails"
+            );
+            first.clone()
+        }));
+        let mut subscription = daemon.changes().subscribe(&[Source::Network]);
+        let follower = {
+            let _gate = daemon.local_gate().lock().await;
+            daemon.follow_local_interfaces().await
+        };
+        assert_eq!(
+            daemon.followed_local_reading(),
+            Some(start),
+            "the start reading"
+        );
+        assert!(
+            daemon.lose_local_interface_messages(),
+            "the follower takes the loss"
+        );
+        let event = next_of(&mut subscription).await.expect("the lag change");
+        assert!(
+            matches!(event.change, Change::LocalLagged),
+            "the loss ends the watches: {:?}",
+            event.change
+        );
+        let deadline = std::time::Instant::now() + BOUND;
+        while daemon.followed_local_reading().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the failed follower forgets its reading"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(follower.reading(), None, "no stale reading");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "the start read and the failed read"
+        );
+    }
+
     /// A route record publishes the hints of its Point after the save.
     ///
     /// Falsification: drop the publish in `Daemon::record_overlay_peer`.
