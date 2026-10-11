@@ -173,14 +173,15 @@ mod tests {
         );
     }
 
-    /// The production text of one source file: every line before a
-    /// `#[cfg(test)]` module, without the comment lines.
+    /// The production text of one source file: every line before an
+    /// inline `#[cfg(test)]` module, without the comment lines. A test
+    /// module in a file of its own does not end the scan.
     fn production_lines(source: &str) -> Vec<&str> {
         let lines: Vec<&str> = source.lines().collect();
         let mut kept = Vec::new();
         for (at, line) in lines.iter().enumerate() {
             let next = lines.get(at + 1).map_or("", |next| next.trim_start());
-            if line.trim() == "#[cfg(test)]" && next.starts_with("mod ") {
+            if line.trim() == "#[cfg(test)]" && next.starts_with("mod ") && next.ends_with('{') {
                 break;
             }
             if !line.trim_start().starts_with("//") {
@@ -238,7 +239,7 @@ mod tests {
             }
         }
         assert!(
-            targets.iter().any(|(_, target)| target == "lptr::easytier"),
+            targets.iter().any(|(_, target)| target == "lptr::tsnet"),
             "the scan finds the known targets: {targets:?}"
         );
         let foreign: Vec<&(String, String)> = targets
