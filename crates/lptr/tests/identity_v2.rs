@@ -634,11 +634,14 @@ fn signer_unavailable() {
 /// every locale.
 ///
 /// The German catalog answers `point self` under a German locale. The
-/// version 1 refusal and the signer refusal are each one English `error`
-/// line. The case reads them under a German and an unsupported locale.
+/// English catalog answers it under an unsupported locale. The version 1
+/// refusal and the signer refusal are each one English `error` line. The
+/// case reads them under a German and an unsupported locale.
 ///
 /// Falsification: render the residency word with a fixed English string in
-/// `point self`. The German word assertion then goes RED. Render the
+/// `point self`. The German word assertion then goes RED. Resolve an
+/// unsupported locale to German in `resolve_locale`. The English fallback
+/// assertion then goes RED. Render the
 /// refusal with the catalog of the locale in `log_service_error`. The
 /// German run then prints German text, and the test goes RED.
 #[test]
@@ -658,6 +661,24 @@ fn localized() {
     assert!(
         text.contains("Schlüsselresidenz:  Software"),
         "the German view must hold the residency line: {text}"
+    );
+    // An unsupported locale falls back to the English catalog.
+    let fallback_self = lptr_cmd(fresh.path())
+        .env("LC_ALL", "fi_FI.UTF-8")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .args(["point", "self"])
+        .timeout(Duration::from_secs(20))
+        .output()
+        .expect("point self must run");
+    let text = String::from_utf8_lossy(&fallback_self.stdout).into_owned();
+    assert!(
+        fallback_self.status.success(),
+        "point self must succeed under fi_FI: {text}"
+    );
+    assert!(
+        text.contains("Key residency:  software") && !text.contains("Schlüsselresidenz"),
+        "the unsupported locale must give the English residency line: {text}"
     );
 
     // The version 1 refusal and the signer refusal.
