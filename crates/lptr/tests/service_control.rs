@@ -397,8 +397,10 @@ fn new_records(tools: &FakeTools, before: usize) -> Vec<String> {
 /// A Service that accepts the connection and never answers gives no
 /// session count. `service restart` and `service stop` then refuse with
 /// `sessions_unknown` within 3 s and change nothing. With `--force` each
-/// runs its manager calls. A Service with a full backlog fails the
-/// connect with `EAGAIN`; the count is uncertain as well. A refused
+/// runs its manager calls. A Service that closes the connection at once
+/// (an IPC error), a Service that answers a body of another type (a
+/// decode error), and a Service with a full backlog (`EAGAIN` at the
+/// connect) each give an uncertain count as well. A refused
 /// connection and a missing socket each count as zero sessions, and the
 /// restart runs. A connect past its bound is the unit test
 /// `client::tests::only_a_missing_or_refused_socket_reads_as_no_service`:
@@ -408,7 +410,9 @@ fn new_records(tools: &FakeTools, before: usize) -> Vec<String> {
 /// Falsification: give 0 for a read that times out in
 /// `terminal_session_count`. The first exit code assertion goes RED.
 /// Map every connect error to `NoService` in `connect_outcome`. The
-/// full backlog assertion goes RED.
+/// full backlog assertion goes RED. Give 0 for an IPC error or for a
+/// decode error in `terminal_session_count`. The assertion of that case
+/// goes RED.
 #[test]
 fn an_uncertain_session_count_refuses_without_force() {
     let data = TempDir::new().unwrap();
@@ -482,9 +486,47 @@ fn an_uncertain_session_count_refuses_without_force() {
         );
     }
 
+    // A Service that closes the connection at once gives an IPC error,
+    // and a Service that answers a body of another type gives a decode
+    // error. Each count is uncertain.
+    drop(silent);
+    let undecodable = lptr_ipc::encode_frame(&lptr_ipc::ServerMsg::Final {
+        ok: true,
+        result: Some(lptr_ipc::encode_body(&"no process list").unwrap()),
+        error: None,
+    })
+    .unwrap();
+    for case in ["an IPC error", "a decode error"] {
+        let service = if case == "an IPC error" {
+            SilentService::closing(data.path())
+        } else {
+            SilentService::answering(data.path(), undecodable.clone())
+        };
+        assert_eq!(
+            lptr::service_manager::terminal_session_count(data.path())
+                .map_err(|error| error.code()),
+            Err("sessions_unknown"),
+            "{case} gives the code sessions_unknown"
+        );
+        let before = tools.records().len();
+        let output = folders
+            .cmd(&tools, data.path())
+            .args(["service", "stop"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
+        assert_eq!(stderr, SESSIONS_UNKNOWN, "{case}: the refusal text");
+        assert_eq!(
+            new_records(&tools, before),
+            [MANAGER_CHECK],
+            "{case}: the manager check alone"
+        );
+        drop(service);
+    }
+
     // A Service with a full backlog fails the connect at once with
     // `EAGAIN`. It is reachable, so the count is uncertain.
-    drop(silent);
     let busy = FullBacklogService::listen(data.path());
     assert_eq!(
         lptr::service_manager::terminal_session_count(data.path()).map_err(|error| error.code()),

@@ -1173,6 +1173,9 @@ pub fn holds_local_row(paths_out: &str) -> bool {
 
 /// A socket at the place of the Service that accepts each connection
 /// and never answers.
+///
+/// [`SilentService::closing`] closes each connection at once instead.
+/// [`SilentService::answering`] reads one request and writes one frame.
 #[allow(dead_code)]
 pub struct SilentService {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1180,10 +1183,37 @@ pub struct SilentService {
     path: std::path::PathBuf,
 }
 
+/// What the socket of a [`SilentService`] does with a connection.
+#[derive(Clone)]
+enum SilentMode {
+    /// Hold the connection and send nothing.
+    Hold,
+    /// Close the connection at once.
+    Close,
+    /// Read one request, write these bytes, and hold the connection.
+    Answer(Vec<u8>),
+}
+
 #[allow(dead_code)]
 impl SilentService {
     /// Bind the socket of `data_dir` and accept on a thread of its own.
     pub fn listen(data_dir: &Path) -> Self {
+        Self::start(data_dir, SilentMode::Hold)
+    }
+
+    /// Bind the socket of `data_dir` and close each connection at once.
+    pub fn closing(data_dir: &Path) -> Self {
+        Self::start(data_dir, SilentMode::Close)
+    }
+
+    /// Bind the socket of `data_dir`, read one request of each
+    /// connection, and answer with the frame `frame`.
+    pub fn answering(data_dir: &Path, frame: Vec<u8>) -> Self {
+        Self::start(data_dir, SilentMode::Answer(frame))
+    }
+
+    fn start(data_dir: &Path, mode: SilentMode) -> Self {
+        use std::io::{Read, Write};
         use std::sync::atomic::{AtomicBool, Ordering};
         let path = data_dir.join("lptr.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
@@ -1193,9 +1223,25 @@ impl SilentService {
         let thread = std::thread::spawn(move || {
             let mut held = Vec::new();
             while !flag.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => held.push(stream),
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                };
+                match &mode {
+                    SilentMode::Hold => held.push(stream),
+                    SilentMode::Close => drop(stream),
+                    SilentMode::Answer(frame) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut length = [0u8; 4];
+                        if stream.read_exact(&mut length).is_ok() {
+                            let mut request = vec![0u8; u32::from_be_bytes(length) as usize];
+                            if stream.read_exact(&mut request).is_ok() {
+                                let _ = stream.write_all(frame);
+                            }
+                        }
+                        held.push(stream);
+                    }
                 }
             }
         });
