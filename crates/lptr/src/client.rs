@@ -1427,8 +1427,10 @@ mod tests {
     /// Each files command of the IPC surface has its listed deadline.
     ///
     /// A files command opens its stream on the open path of a terminal
-    /// command. Its first reply therefore waits 150 seconds. A files
-    /// command that the surface adds must enter this list.
+    /// command. Its first reply therefore waits 180 seconds. The bounds
+    /// of the Service take 150 seconds of that, and 30 seconds are the
+    /// margin. A files command that the surface adds must enter this
+    /// list.
     ///
     /// Falsification: drop `CMD_FILE_STAT` from the files arm of
     /// `first_reply_deadline`. The assertion then goes RED.
