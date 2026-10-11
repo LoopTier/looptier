@@ -873,3 +873,110 @@ async fn closed_pipe_exit_zero() {
     assert!(stderr.is_empty(), "no error text: {stderr}");
     wait_watches(&daemon, 0, LINE_BOUND).await;
 }
+
+/// One JSON watch whose reader closes the output after the snapshot.
+///
+/// The drop kills and reaps the child, so no watch outlives its case.
+struct ClosedWatch {
+    /// The child, until the case reaps it.
+    child: Option<Child>,
+}
+
+impl ClosedWatch {
+    /// Start `lptr <args>`, read the snapshot line, and close the output.
+    fn spawn(data_dir: &Path, args: &[&str]) -> Self {
+        let mut child = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+            .env("LPTR_DATA_DIR", data_dir)
+            .env("LC_ALL", "C")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the watch must start");
+        let mut reader = BufReader::new(child.stdout.take().expect("a piped output"));
+        let mut first = String::new();
+        reader.read_line(&mut first).expect("the snapshot line");
+        assert!(first.starts_with("{\"event\":\"snapshot\","), "{first}");
+        drop(reader);
+        Self { child: Some(child) }
+    }
+
+    /// Wait for the end inside the bound. Return the status and the
+    /// error output.
+    fn wait(&mut self, bound: Duration) -> (ExitStatus, String) {
+        let deadline = Instant::now() + bound;
+        let child = self.child.as_mut().expect("the watch runs");
+        let status = loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the watch ends inside {bound:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            pipe.read_to_string(&mut stderr).expect("the error output");
+        }
+        self.child = None;
+        (status, stderr)
+    }
+}
+
+impl Drop for ClosedWatch {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// A reader that closed the output before the Service stops gets no
+/// lost line. The lost write finds the closed output, and the watch
+/// exits 0 with no error text.
+///
+/// Falsification: return `code` without the check of `feed.closed`
+/// after the lost line in `lptr::watch::run`. The watch then exits 3,
+/// and the exit code assertion goes RED.
+#[test]
+fn closed_pipe_then_service_stops() {
+    let tmp = tempfile::TempDir::new().expect("a data directory");
+    let mut service = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let mut watch = ClosedWatch::spawn(tmp.path(), &["status", "--watch", "--json"]);
+    send_signal(service.pid(), libc::SIGKILL);
+    assert!(
+        service.wait(Duration::from_secs(5)).is_some(),
+        "the Service ends"
+    );
+    let (status, stderr) = watch.wait(START_BOUND);
+    assert_eq!(status.code(), Some(0), "a closed output ends with 0");
+    assert!(stderr.is_empty(), "no error text: {stderr}");
+}
+
+/// A reader that closed the output before an error final gets no lost
+/// line either. The watch exits 0 with no error text. The Service
+/// releases the watch.
+///
+/// Falsification: return `code` without the check of `feed.closed`
+/// after the lost line in `lptr::watch::run`. The watch then exits 1,
+/// and the exit code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closed_pipe_then_error_final() {
+    let fixture = Fixture::start(1).await;
+    let controller = fixture.controllers[0].dir();
+    let daemon = Arc::clone(fixture.controllers[0].daemon());
+    let prefix = fixture.target_prefix();
+    let mut watch = ClosedWatch::spawn(
+        controller,
+        &["point", "paths", &prefix, "--watch", "--json"],
+    );
+    wait_watches(&daemon, 1, START_BOUND).await;
+    run_ok(controller, &["point", "remove", &prefix]).await;
+    let (status, stderr) = watch.wait(START_BOUND);
+    assert_eq!(status.code(), Some(0), "a closed output ends with 0");
+    assert!(stderr.is_empty(), "no error text: {stderr}");
+    wait_watches(&daemon, 0, LINE_BOUND).await;
+}

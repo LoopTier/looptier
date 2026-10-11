@@ -177,7 +177,7 @@ pub async fn run(
     if feed.closed {
         return 0;
     }
-    match end {
+    let code = match end {
         Ok(StreamEnd::Final(_)) => 0,
         Ok(StreamEnd::Stopped) => EXIT_CODE_ERROR,
         Err(ClientError::ServiceStopped) => {
@@ -190,7 +190,10 @@ pub async fn run(
             EXIT_CODE_ERROR
         }
         Err(error) => report(cat, &error),
-    }
+    };
+    // The lost line can find the closed output too. The watch then ends
+    // quietly, as at a change line.
+    if feed.closed { 0 } else { code }
 }
 
 /// Print one failure that ended the watch before its stream, and
@@ -270,8 +273,10 @@ impl<'a, W: Write> Feed<'a, W> {
 
     /// Print the end of a watch that the person did not ask for.
     ///
-    /// The JSON form prints one `lost` object with the reason. The other
-    /// forms print the catalog line of the reason on the standard error.
+    /// The JSON form prints one `lost` object with the reason. A reader
+    /// that went away marks the feed as closed, and nothing else prints.
+    /// The other forms print the catalog line of the reason on the
+    /// standard error.
     pub fn lost(&mut self, reason: &str, text: &str) {
         match self.form {
             Form::Json => {
@@ -526,6 +531,11 @@ mod tests {
         let mut feed = Feed::new(&cat, Form::Json, &mut view, ClosedPipe);
         assert!(feed.take(&snapshot).is_err(), "the write fails");
         assert!(feed.closed, "the feed is closed");
+
+        let mut view = TestView { rows: Vec::new() };
+        let mut feed = Feed::new(&cat, Form::Json, &mut view, ClosedPipe);
+        feed.lost(REASON_SERVICE_STOPPED, "unused");
+        assert!(feed.closed, "the lost line finds the closed output too");
     }
 
     /// The kind words and the header come from the catalog.
