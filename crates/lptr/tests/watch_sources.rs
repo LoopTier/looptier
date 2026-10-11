@@ -1024,7 +1024,7 @@ async fn second_cli_changes() {
 /// before the entry. The expiry and the deny remove the request and
 /// write no record.
 ///
-/// The case runs the link 20 times, each with a fresh pair of Services.
+/// The case runs the link 20 times, each time with two fresh Services.
 /// The dialer runs `grant add`, the wire form of a link request. The
 /// decider thus gains control, and its `control list` gets the entry.
 ///
