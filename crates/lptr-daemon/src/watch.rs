@@ -3203,7 +3203,7 @@ mod tests {
     }
 
     /// The follower of the host interfaces takes one reading at its start
-    /// and one per event, and gives each event reading to the registry.
+    /// and one per event. It gives each event reading to the registry.
     /// The registry publishes it. A burst keeps every reading. The
     /// follower ends with its last holder.
     ///

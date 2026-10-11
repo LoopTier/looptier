@@ -2170,10 +2170,11 @@ pub(crate) async fn probe_local_network(
 /// Read the host interfaces for one command and give the reading to the
 /// registry.
 ///
-/// The call holds the source gate from the read through the publish, so
-/// the registry publishes the readings in the order of the reads. While
-/// a follower of the interface events runs, its last reading is the
-/// state of the host: the call answers it and reads the host no more.
+/// The call holds the source gate from the read through the publish.
+/// The registry therefore publishes the readings in the order of the
+/// reads. While a follower of the interface events runs, its last
+/// reading is the state of the host. The call then answers that reading
+/// and reads the host no more.
 pub(crate) async fn read_local_network(
     daemon: &Daemon,
 ) -> Result<crate::network::local_status::LocalProbe, ServerMsg> {

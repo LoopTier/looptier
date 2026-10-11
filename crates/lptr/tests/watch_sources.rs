@@ -1181,8 +1181,8 @@ async fn request_then_decision() {
 
 /// A Point goes away and returns under `point paths --watch`. The
 /// snapshot dials the Point once. A change never dials and never
-/// probes. The dial and probe counters of the Service rise for the
-/// snapshot and for the second CLI of the case, and for nothing else.
+/// probes. The dial and probe counters of the Service rise for two
+/// commands only. They are the snapshot and the second CLI.
 /// The Sessions of the Point open twice, for the same two commands.
 ///
 /// Falsification: let `PathsView::apply` ignore the discovery events.
@@ -1407,7 +1407,7 @@ async fn network_local_changes() {
 ///
 /// Falsification: let the follower publish without the source gate in
 /// `local_watch::follow`. The follower then publishes the Wi-Fi reading
-/// first, the snapshot publishes its older reading with a later mark,
+/// first. The snapshot publishes its older reading with a later mark,
 /// and the watch never shows Wi-Fi.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_local_snapshot_holds_the_follower() {

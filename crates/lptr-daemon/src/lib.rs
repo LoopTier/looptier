@@ -673,10 +673,10 @@ pub struct Daemon {
     /// The source gate of the host interface readings.
     ///
     /// Every reader of the host holds it from the read through the
-    /// publish in the registry: the follower, the snapshot of a `network
-    /// local` watch through its mark, and each one-shot command. The
-    /// registry therefore publishes the readings in the order of the
-    /// reads.
+    /// publish in the registry. The readers are the follower, the
+    /// snapshot of a `network local` watch, and each one-shot command.
+    /// The snapshot holds it through its mark as well. The registry
+    /// therefore publishes the readings in the order of the reads.
     local_gate: tokio::sync::Mutex<()>,
     /// The count of the Session requests of the commands: each take or
     /// dial of a Session of a Point.
@@ -2515,8 +2515,8 @@ impl Daemon {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The count of the Session requests of the commands so far: each
-    /// take or dial of a Session of a Point. Test use only.
+    /// The count of the Session requests of the commands so far. Each
+    /// take or dial of a Session of a Point counts. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     pub fn dial_count(&self) -> u64 {
         self.dial_count.load(std::sync::atomic::Ordering::SeqCst)
@@ -2535,7 +2535,7 @@ impl Daemon {
     }
 
     /// The last reading of the running follower of the host interface
-    /// events, or `None` when no follower with a source runs.
+    /// events. `None` means that no follower with a source runs.
     pub(crate) fn followed_local_reading(&self) -> Option<network::local_status::LocalProbe> {
         let running = self
             .local_watch

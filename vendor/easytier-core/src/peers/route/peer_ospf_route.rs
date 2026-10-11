@@ -5536,8 +5536,8 @@ mod tests {
     }
 
     /// LoopTier patch: a route notice carries a copy of the new route
-    /// list. A later observer gets the last list of each running route
-    /// service first, and no list of a service that ended.
+    /// list. A later observer first gets the last list of each running
+    /// route service. It gets no list of a service that ended.
     #[test]
     fn a_route_notice_carries_the_list_and_a_new_observer_gets_it_first() {
         let identity = CoreNetworkIdentity::new(

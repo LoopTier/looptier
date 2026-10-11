@@ -1380,8 +1380,8 @@ const WATCH_END_WAIT: Duration = Duration::from_secs(20);
 
 /// The margin of the close of a watched node over a plain close.
 ///
-/// A watch that held the local API server of its node made the close
-/// wait for the shutdown bound of that server: five seconds.
+/// A watch that held the local API server of its node held the close.
+/// The close then waited five seconds, the shutdown bound of that server.
 const WATCHED_CLOSE_MARGIN: Duration = Duration::from_secs(2);
 
 /// Start a peer watch of `node` whose updates arrive on the receiver.
@@ -1421,7 +1421,7 @@ fn watch_ends(updates: &std::sync::mpsc::Receiver<Vec<String>>, bound: Duration)
 ///
 /// Falsification: drop the call of `endPeerWatches` in
 /// `TsnetCloseAlways`. The bus watch then holds the local API server of
-/// the node, the close waits five seconds, and the thread never ends.
+/// the node. The close waits five seconds, and the thread never ends.
 #[test]
 fn lan_a_watched_node_closes_as_fast_as_a_plain_node() {
     let control = ControlFixture::start();
@@ -1490,8 +1490,8 @@ fn wait_for_update(
 }
 
 /// The peer watch of a node follows the tailnet through the IPN bus of
-/// the node. A peer that joins appears in an update, a peer that the
-/// control server deletes leaves the next one, and the close of the node
+/// the node. A peer that joins appears in an update. A peer that the
+/// control server deletes leaves the next one. The close of the node
 /// ends the reader thread.
 ///
 /// Falsification: let the goroutine of `TsnetWatchPeers` skip the write

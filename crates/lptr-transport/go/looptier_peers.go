@@ -16,8 +16,8 @@
 // The goroutine owns the write end and closes it at its end. The close
 // path of the node cancels every bus watch of the node before it closes
 // the tsnet server. The bus handler holds the local API server of the
-// node, and the tsnet close waits for that server, so a watch that ran
-// on would hold the close. A write also ends the goroutine when the host
+// node, and the tsnet close waits for that server. A watch that ran on
+// would therefore hold the close. A write also ends the goroutine when the host
 // closed its read end. The host then reads the end of the pipe.
 package main
 
@@ -48,8 +48,8 @@ var peerWatches struct {
 //
 // It answers false when the server of sd is gone: the node closed. The
 // caller then ends the watch itself. The lock of the watches stays held
-// through the server lookup, so a close that ends the watches of sd
-// either sees this cancel or runs before the lookup.
+// through the server lookup. A close that ends the watches of sd thus
+// sees this cancel, or it runs before the lookup.
 func addPeerWatch(sd C.int, cancel context.CancelFunc) bool {
 	peerWatches.mu.Lock()
 	defer peerWatches.mu.Unlock()

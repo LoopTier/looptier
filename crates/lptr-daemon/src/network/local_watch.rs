@@ -208,8 +208,8 @@ async fn follow(daemon: Weak<Daemon>, mut source: Source, reading: Arc<Mutex<Opt
         let Some(daemon) = daemon.upgrade() else {
             return;
         };
-        // The gate keeps the readings of the follower, of a snapshot,
-        // and of a one-shot command in the order of their reads.
+        // The gate keeps the readings of all readers of the host in the
+        // order of their reads.
         let _gate = daemon.local_gate().lock().await;
         for next in readings {
             publish(&daemon, &reading, next);
@@ -499,9 +499,9 @@ mod kernel {
 
     /// The model messages of one datagram, in order.
     ///
-    /// The parser skips a message that the model does not need: another
-    /// type, an IPv6 body, a route outside the main table, or a route
-    /// with a destination.
+    /// The parser skips a message that the model does not need. Such a
+    /// message has another type or an IPv6 body. A route outside the
+    /// main table and a route with a destination are skipped too.
     fn parse(bytes: &[u8]) -> Vec<Message> {
         let mut messages = Vec::new();
         let mut at = 0;
@@ -890,8 +890,8 @@ mod kernel {
             assert_eq!(model.reading(), nothing());
         }
 
-        /// The dump of the host gives a model, and its reading names a
-        /// link of the host when the host has a default route.
+        /// The dump of the host gives a model. When the host has a default
+        /// route, the reading names a link of the host.
         #[test]
         fn the_dump_reads_the_host() {
             let model = dump(sysfs_wireless).expect("the dump of the host");
