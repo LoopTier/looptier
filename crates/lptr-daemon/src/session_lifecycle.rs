@@ -2368,6 +2368,46 @@ mod tests {
         assert!(tasks.wait_until_none(Duration::ZERO).await);
     }
 
+    /// The future of a Session task drops before its mark. The count
+    /// thus still holds the task while its stream drops. A stop that
+    /// reads a count of zero then finds every stream closed. A guard in
+    /// the future reads the count at its drop.
+    ///
+    /// Falsification: swap the two fields of `TrackedTask`. The mark
+    /// then drops first, the guard reads zero, and the test goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_task_drops_its_future_before_its_mark() {
+        struct CountAtDrop {
+            count: watch::Receiver<usize>,
+            seen: Arc<Mutex<Option<usize>>>,
+        }
+        impl Drop for CountAtDrop {
+            fn drop(&mut self) {
+                *self.seen.lock().unwrap() = Some(*self.count.borrow());
+            }
+        }
+        let tasks = SessionTasks::new();
+        let seen = Arc::new(Mutex::new(None));
+        let guard = CountAtDrop {
+            count: tasks.count.subscribe(),
+            seen: Arc::clone(&seen),
+        };
+        let task = tasks.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), None, "the task runs");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(1),
+            "the future drops while the mark still counts the task"
+        );
+        assert!(tasks.wait_until_none(Duration::ZERO).await);
+    }
+
     /// A cancelled Session task that blocks its worker thread does not
     /// end within the cancel wait. The stop then logs one `warn` line
     /// with the count, and the hook still runs. The hook starts at the
