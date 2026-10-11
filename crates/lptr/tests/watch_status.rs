@@ -820,7 +820,13 @@ impl ClosedWatch {
     /// Wait for the end inside the bound. Return the status and the
     /// error output.
     fn wait(&mut self, bound: Duration) -> (ExitStatus, String) {
-        let deadline = Instant::now() + bound;
+        self.wait_from(Instant::now(), bound)
+    }
+
+    /// Wait for the end inside the bound from an earlier start, such as
+    /// the time of the event that ends the watch.
+    fn wait_from(&mut self, start: Instant, bound: Duration) -> (ExitStatus, String) {
+        let deadline = start + bound;
         let child = self.child.as_mut().expect("the watch runs");
         let status = loop {
             if let Ok(Some(status)) = child.try_wait() {
@@ -898,9 +904,10 @@ async fn closed_pipe_then_error_final() {
 }
 
 /// The table and line forms end quietly too when the reader closed the
-/// output before the end. A Service stop and an error final then give
-/// exit 0 and no error text. These forms print their lost text on
-/// stderr, so they probe stdout before it.
+/// output before the end. A change, a Service stop, and an error final
+/// then give exit 0 and no error text, each within one second of its
+/// event: the bound of the JSON form. These forms print their lost text
+/// on stderr, so they probe stdout before it.
 ///
 /// Falsification: print the lost text without the stdout probe in
 /// `lost_unless_closed` (`crates/lptr/src/watch.rs`). The Service stop
@@ -914,23 +921,41 @@ async fn closed_pipe_plain_forms() {
     let mut watch = ClosedWatch::spawn(tmp.path(), &["status", "--watch"], |line| {
         line.starts_with("Point ID:")
     });
+    let killed = Instant::now();
     send_signal(service.pid(), libc::SIGKILL);
-    assert!(
-        service.wait(Duration::from_secs(5)).is_some(),
-        "the Service ends"
-    );
-    let (status, stderr) = watch.wait(START_BOUND);
+    let (status, stderr) = watch.wait_from(killed, LINE_BOUND);
     assert_eq!(
         status.code(),
         Some(0),
         "a closed output ends with 0 at a Service stop"
     );
     assert!(stderr.is_empty(), "no error text: {stderr}");
+    assert!(
+        service.wait(Duration::from_secs(5)).is_some(),
+        "the Service ends"
+    );
 
     let fixture = Fixture::start(1).await;
     let controller = fixture.controllers[0].dir();
     let daemon = Arc::clone(fixture.controllers[0].daemon());
     let prefix = fixture.target_prefix();
+
+    // A change line finds the closed output.
+    let mut watch = ClosedWatch::spawn(controller, &["status", "--watch"], |line| {
+        line.starts_with("Point ID:")
+    });
+    wait_watches(&daemon, 1, START_BOUND).await;
+    let changed = Instant::now();
+    daemon.set_advertising(true);
+    let (status, stderr) = watch.wait_from(changed, LINE_BOUND);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "a closed output ends with 0 at a change"
+    );
+    assert!(stderr.is_empty(), "no error text: {stderr}");
+    wait_watches(&daemon, 0, LINE_BOUND).await;
+
     let mut watch = ClosedWatch::spawn(
         controller,
         &["point", "paths", &prefix, "--watch"],
@@ -938,7 +963,8 @@ async fn closed_pipe_plain_forms() {
     );
     wait_watches(&daemon, 1, START_BOUND).await;
     run_ok(controller, &["point", "remove", &prefix]).await;
-    let (status, stderr) = watch.wait(START_BOUND);
+    let removed = Instant::now();
+    let (status, stderr) = watch.wait_from(removed, LINE_BOUND);
     assert_eq!(
         status.code(),
         Some(0),
