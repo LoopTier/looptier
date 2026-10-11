@@ -42,7 +42,7 @@ use lptr_trust::store::{FailureCounter, TrustStore};
 use lptr_trust::wire::ResponderDecision;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 // Re-export KeyStoreError so the CLI can match on error variants.
@@ -659,6 +659,21 @@ pub struct Daemon {
     /// file. The lock holds that transaction, so two records of one
     /// Service never drop each other.
     route_write: Arc<tokio::sync::Mutex<()>>,
+    /// The reader of the host interfaces.
+    ///
+    /// Production reads the host with `local_status::probe_local`. A
+    /// test replaces the reader, so a case sets the interface state that
+    /// the Service reads.
+    local_probe: Mutex<network::local_watch::ProbeFn>,
+    /// The follower of the host interface events, while a watch holds
+    /// it.
+    local_watch: Mutex<std::sync::Weak<network::local_watch::LocalWatch>>,
+    /// The peers and the state that each overlay node reported last,
+    /// keyed by profile ID.
+    ///
+    /// A node with a peer subscription fills its entry. The lock guards
+    /// the entry and the publish of its change event.
+    overlay_peers: Arc<Mutex<HashMap<String, watch::PeerSet>>>,
     /// The armed step pauses of the Service. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     step_pauses: session_lifecycle::StepPauses,
@@ -2030,6 +2045,9 @@ impl Daemon {
             changes,
             dial_gates: Mutex::new(HashMap::new()),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
+            local_probe: Mutex::new(Arc::new(network::local_status::probe_local)),
+            local_watch: Mutex::new(std::sync::Weak::new()),
+            overlay_peers: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(test, feature = "test-util"))]
             step_pauses: session_lifecycle::StepPauses::default(),
             #[cfg(any(test, feature = "test-util"))]
@@ -2430,6 +2448,89 @@ impl Daemon {
     /// The change hub of the watches.
     pub fn changes(&self) -> &Arc<watch::ChangeHub> {
         &self.changes
+    }
+
+    /// The reader of the host interfaces.
+    pub fn local_probe(&self) -> network::local_watch::ProbeFn {
+        let probe = self
+            .local_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&probe)
+    }
+
+    /// Replace the reader of the host interfaces. Test use only.
+    ///
+    /// A case then sets the interface state that the Service reads, and
+    /// it counts the reads.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_local_probe(&self, probe: network::local_watch::ProbeFn) {
+        *self
+            .local_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = probe;
+    }
+
+    /// Hold the follower of the host interface events.
+    ///
+    /// The first holder starts the follower. Every later holder shares
+    /// it. The drop of the last holder ends it.
+    pub(crate) fn follow_local_interfaces(
+        self: &Arc<Self>,
+    ) -> Arc<network::local_watch::LocalWatch> {
+        let mut slot = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = slot.upgrade() {
+            return running;
+        }
+        let started = network::local_watch::LocalWatch::start(Arc::downgrade(self));
+        *slot = Arc::downgrade(&started);
+        started
+    }
+
+    /// Report one host interface event to the running follower. Test use
+    /// only.
+    ///
+    /// The event stands for a kernel report. The answer is whether a
+    /// follower runs.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn nudge_local_interfaces(&self) -> bool {
+        let slot = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match slot.upgrade() {
+            Some(running) => {
+                running.nudge();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The peers and the state that each overlay node reported last.
+    pub(crate) fn overlay_peers(&self) -> &Arc<Mutex<HashMap<String, watch::PeerSet>>> {
+        &self.overlay_peers
+    }
+
+    /// Follow the peer changes of one overlay node.
+    ///
+    /// A node with a peer subscription then fills the entry of its
+    /// profile and publishes one change event per report. A node
+    /// without a subscription leaves no entry.
+    pub(crate) fn follow_peers(
+        &self,
+        profile_id: &str,
+        stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    ) {
+        watch::follow_peers(
+            &self.changes,
+            &self.overlay_peers,
+            profile_id,
+            stack.as_ref(),
+        );
     }
 
     /// The lock of the route records.
@@ -3152,7 +3253,7 @@ impl Daemon {
                         } else {
                             let handle =
                                 self.spawn_overlay_accept(Arc::clone(&stack), profile.id.clone());
-                            os.stacks.insert(profile.id.clone(), stack);
+                            os.stacks.insert(profile.id.clone(), Arc::clone(&stack));
                             if let Some(h) = handle {
                                 os.tasks.push(h);
                             }
@@ -3164,6 +3265,7 @@ impl Daemon {
                     if !inserted {
                         break;
                     }
+                    self.follow_peers(&profile.id, &stack);
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Joining, None);
                     }
@@ -3278,7 +3380,8 @@ impl Daemon {
     ///
     /// Checks the shutdown flag under the same lock acquisition so
     /// tests respect the shutdown invariant. Returns `true` when the
-    /// stack was inserted.
+    /// stack was inserted. A stack with a peer subscription then reports
+    /// its peers to the Service, as a stack of `network add` does.
     #[cfg(any(test, feature = "test-util"))]
     pub fn insert_test_stack(
         &self,
@@ -3289,11 +3392,12 @@ impl Daemon {
             if os.shutting_down {
                 return false;
             }
-            os.stacks.insert(profile_id, stack);
-            true
+            os.stacks.insert(profile_id.clone(), Arc::clone(&stack));
         } else {
-            false
+            return false;
         }
+        self.follow_peers(&profile_id, &stack);
+        true
     }
 
     /// Push one accept task into the overlay state (test path).

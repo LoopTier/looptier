@@ -19,6 +19,7 @@ use lptr_identity::DeviceId;
 use lptr_ipc::*;
 use lptr_secure::session::SessionTable;
 use lptr_transport::DiscoveredPoint;
+use lptr_transport::stack::OverlayPeer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -32,7 +33,7 @@ use tokio::sync::Notify;
 // ---------------------------------------------------------------------------
 
 /// The number of state sources.
-const SOURCE_COUNT: usize = 8;
+const SOURCE_COUNT: usize = 9;
 
 /// One state source of the Service.
 ///
@@ -58,6 +59,8 @@ pub enum Source {
     Network,
     /// The address hints of the overlay paths.
     Hints,
+    /// The peers that the overlay nodes report.
+    Peers,
 }
 
 impl Source {
@@ -71,6 +74,7 @@ impl Source {
         Source::Mirror,
         Source::Network,
         Source::Hints,
+        Source::Peers,
     ];
 
     /// The index of this source in the per-source arrays.
@@ -84,6 +88,7 @@ impl Source {
             Source::Mirror => 5,
             Source::Network => 6,
             Source::Hints => 7,
+            Source::Peers => 8,
         }
     }
 }
@@ -184,6 +189,15 @@ pub enum Change {
         /// Every hint of the Point.
         hints: Vec<HintRow>,
     },
+    /// The node of one overlay profile reported its peers and its state.
+    OverlayPeers {
+        /// The profile ID.
+        profile: String,
+        /// The state word of the node.
+        state: String,
+        /// The peers of the node.
+        peers: Vec<OverlayPeer>,
+    },
 }
 
 impl Change {
@@ -202,6 +216,7 @@ impl Change {
             }
             Change::ProfileState { .. } | Change::LocalInterface(_) => Source::Network,
             Change::Hints { .. } => Source::Hints,
+            Change::OverlayPeers { .. } => Source::Peers,
         }
     }
 }
@@ -925,7 +940,10 @@ impl StatusSets {
                 self.processes = entries.iter().map(|entry| entry.id.clone()).collect();
             }
             // The overview counts no network state and no route hint.
-            Change::ProfileState { .. } | Change::LocalInterface(_) | Change::Hints { .. } => {}
+            Change::ProfileState { .. }
+            | Change::LocalInterface(_)
+            | Change::Hints { .. }
+            | Change::OverlayPeers { .. } => {}
         }
     }
 }
@@ -1518,11 +1536,13 @@ fn no_link() -> ServerMsg {
 /// The view of `network local`: the host interfaces and the number of
 /// discovered Points.
 ///
-/// Each reading of the host that reaches the network registry gives the
-/// field lines of the keys that changed. Each discovery event changes
-/// `discovered_count`.
+/// The view holds the follower of the host interface events while it
+/// lives. Each reading of the host gives the field lines of the keys
+/// that changed. Each discovery event changes `discovered_count`.
 #[derive(Default)]
 struct NetworkLocalView {
+    /// The follower of the host interface events.
+    follower: Option<Arc<crate::network::local_watch::LocalWatch>>,
     /// The last reading of the host interfaces.
     probe: Option<LocalProbe>,
     /// The Points in the discovery cache.
@@ -1570,7 +1590,10 @@ impl WatchView for NetworkLocalView {
         marks: &'a mut SnapshotMarks,
     ) -> SnapshotFuture<'a> {
         Box::pin(async move {
-            let probe = router::probe_local_network().await?;
+            // The follower starts before the reading, so an interface
+            // event during the reading gives a later reading.
+            self.follower = Some(daemon.follow_local_interfaces());
+            let probe = router::probe_local_network(daemon).await?;
             {
                 let mut registry = daemon.network_registry().lock().map_err(|_| poisoned())?;
                 registry.refresh_local(&probe);
@@ -1613,18 +1636,68 @@ impl WatchView for NetworkLocalView {
     }
 }
 
+/// The peers and the state that one overlay node reported last.
+#[derive(Debug, Clone, Default)]
+pub struct PeerSet {
+    /// The state word of the node.
+    pub state: String,
+    /// The peers of the node.
+    pub peers: Vec<OverlayPeer>,
+}
+
+/// Follow the peer changes of one overlay node.
+///
+/// The sink stores each report of the node in `sets` and publishes it
+/// under the lock of `sets`. A node without a peer subscription keeps no
+/// sink, and its profile gets no entry.
+pub(crate) fn follow_peers(
+    hub: &Arc<ChangeHub>,
+    sets: &Arc<Mutex<HashMap<String, PeerSet>>>,
+    profile: &str,
+    stack: &dyn lptr_transport::stack::NetworkStack,
+) {
+    let hub = Arc::clone(hub);
+    let store = Arc::clone(sets);
+    let profile_id = profile.to_string();
+    let followed = stack.watch_peers(lptr_transport::stack::PeerSink::new(move |update| {
+        let state = update.state.to_string();
+        let mut sets = store.lock().unwrap_or_else(PoisonError::into_inner);
+        sets.insert(
+            profile_id.clone(),
+            PeerSet {
+                state: state.clone(),
+                peers: update.peers.clone(),
+            },
+        );
+        hub.publish(Change::OverlayPeers {
+            profile: profile_id.clone(),
+            state,
+            peers: update.peers,
+        });
+    }));
+    if !followed {
+        tracing::debug!(profile, "the node of the profile reports no peer change");
+    }
+}
+
 /// The view of `network peers`: the peers of one overlay profile and
 /// its state.
 ///
-/// The rows stay as the snapshot read them. The state of the registry
-/// gives the `state` line.
+/// A node with a peer subscription gives the rows and the state at each
+/// report. Each peer is `added`, `updated`, or `removed` by its address.
+/// Without a subscription the rows stay as the snapshot read them, and
+/// the state of the registry gives the `state` line.
 struct NetworkPeersView {
     /// The params of the command, unchanged.
     params: Vec<u8>,
     /// The profile ID, after the snapshot.
     profile: Option<String>,
+    /// Whether the node of the profile reports its peers.
+    reported: bool,
     /// The state of the last state.
     state: String,
+    /// The rows of the last state.
+    rows: Vec<NetworkPeerRow>,
 }
 
 impl NetworkPeersView {
@@ -1633,7 +1706,9 @@ impl NetworkPeersView {
         Self {
             params,
             profile: None,
+            reported: false,
             state: String::new(),
+            rows: Vec::new(),
         }
     }
 
@@ -1649,7 +1724,7 @@ impl NetworkPeersView {
 
 impl WatchView for NetworkPeersView {
     fn sources(&self) -> &'static [Source] {
-        &[Source::Network]
+        &[Source::Network, Source::Peers]
     }
 
     fn snapshot<'a>(
@@ -1661,9 +1736,24 @@ impl WatchView for NetworkPeersView {
             let params: NetworkPeersParams =
                 decode_body(&self.params).map_err(|_| invalid_params())?;
             let profile = router::peers_profile(daemon, &params.network, marks)?;
-            let result = router::peers_of_profile(daemon, &profile).await;
+            let reported = {
+                let sets = daemon.overlay_peers().lock().map_err(|_| poisoned())?;
+                marks.record(daemon.changes(), Source::Peers);
+                sets.get(&profile.id).cloned()
+            };
+            let result = match reported {
+                Some(set) => {
+                    self.reported = true;
+                    NetworkPeersResult {
+                        peers: router::peer_rows(set.peers),
+                        state: set.state,
+                    }
+                }
+                None => router::peers_of_profile(daemon, &profile).await,
+            };
             self.profile = Some(profile.id);
             self.state = result.state.clone();
+            self.rows = result.peers.clone();
             snapshot_body(&result)
         })
     }
@@ -1673,8 +1763,22 @@ impl WatchView for NetworkPeersView {
             return Ok(Vec::new());
         };
         match change {
-            Change::ProfileState { id: changed, state } if *changed == id => {
+            // The node reports its own state. The registry state then
+            // gives no line.
+            Change::ProfileState { id: changed, state } if *changed == id && !self.reported => {
                 Ok(self.state_line(state))
+            }
+            Change::OverlayPeers {
+                profile,
+                state,
+                peers,
+            } if *profile == id => {
+                self.reported = true;
+                let rows = router::peer_rows(peers.clone());
+                let mut lines = row_lines(&self.rows, &rows);
+                self.rows = rows;
+                lines.extend(self.state_line(state));
+                Ok(lines)
             }
             _ => Ok(Vec::new()),
         }
@@ -2979,6 +3083,150 @@ mod tests {
         assert!(
             row_lines(&[request(90)], &[request(30)]).is_empty(),
             "the seconds left change no line"
+        );
+    }
+
+    /// A stack whose node reports its peers gives the Service one change
+    /// per report. The peer table of the Service holds the last report.
+    pub(crate) struct ReportingStack {
+        /// The sink that the Service gave the stack.
+        pub(crate) sink: Mutex<Option<lptr_transport::stack::PeerSink>>,
+    }
+
+    impl ReportingStack {
+        /// Send one report of the node.
+        pub(crate) fn report(&self, state: lptr_transport::stack::StackState, addresses: &[&str]) {
+            let peers = addresses
+                .iter()
+                .map(|address| OverlayPeer {
+                    name: format!("node-{address}"),
+                    address: (*address).to_string(),
+                    presence: "online".to_string(),
+                })
+                .collect();
+            let sink = self.sink.lock().expect("the sink");
+            sink.as_ref()
+                .expect("the Service follows the stack")
+                .send(lptr_transport::stack::PeerUpdate { state, peers });
+        }
+    }
+
+    impl lptr_transport::stack::NetworkStack for ReportingStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joining
+        }
+
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+
+        fn peers_sync(&self) -> Vec<OverlayPeer> {
+            Vec::new()
+        }
+
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async {
+                Err(lptr_transport::TransportError::Io {
+                    context: "dial".into(),
+                    source: std::io::Error::other("no dial in this stack"),
+                })
+            })
+        }
+
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(std::future::pending())
+        }
+
+        fn watch_peers(&self, sink: lptr_transport::stack::PeerSink) -> bool {
+            *self.sink.lock().expect("the sink") = Some(sink);
+            true
+        }
+
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// The peer subscription of a stack publishes each report under the
+    /// lock of the peer table. The table holds the last report.
+    ///
+    /// Falsification: drop the publish in the sink of `follow_peers`.
+    /// The event assertion goes RED.
+    #[tokio::test]
+    async fn a_peer_report_publishes_one_change() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let mut subscription = daemon.changes().subscribe(&[Source::Peers]);
+        let stack = Arc::new(ReportingStack {
+            sink: Mutex::new(None),
+        });
+        assert!(daemon.insert_test_stack("et-x".to_string(), stack.clone()));
+        stack.report(lptr_transport::stack::StackState::Joined, &["100.64.0.7"]);
+        let event = next_of(&mut subscription).await.expect("the report event");
+        let Change::OverlayPeers {
+            profile,
+            state,
+            peers,
+        } = event.change
+        else {
+            panic!("a peer change: {:?}", event.change);
+        };
+        assert_eq!(profile, "et-x");
+        assert_eq!(state, "joined");
+        assert_eq!(
+            peers
+                .iter()
+                .map(|peer| peer.address.as_str())
+                .collect::<Vec<_>>(),
+            ["100.64.0.7"]
+        );
+        let table = daemon.overlay_peers().lock().expect("the peer table");
+        assert_eq!(
+            table.get("et-x").map(|set| set.peers.len()),
+            Some(1),
+            "the table holds the last report"
+        );
+    }
+
+    /// The follower of the host interfaces reads the host once per event
+    /// and gives the reading to the registry. The registry publishes it.
+    /// The follower ends with its last holder.
+    ///
+    /// Falsification: drop the `emit` call in `Registry::refresh_local`.
+    /// The event assertion goes RED.
+    #[tokio::test]
+    async fn an_interface_event_publishes_one_reading() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        daemon.set_local_probe(Arc::new(move || {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            LocalProbe {
+                primary_ip: Some(format!("192.0.2.{}", n + 1)),
+                interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
+            }
+        }));
+        let mut subscription = daemon.changes().subscribe(&[Source::Network]);
+        let follower = daemon.follow_local_interfaces();
+        assert!(daemon.nudge_local_interfaces(), "the follower runs");
+        let event = next_of(&mut subscription).await.expect("the reading");
+        let Change::LocalInterface(probe) = event.change else {
+            panic!("a reading of the host: {:?}", event.change);
+        };
+        assert_eq!(probe.primary_ip.as_deref(), Some("192.0.2.1"));
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "one read per event");
+        drop(follower);
+        assert!(
+            !daemon.nudge_local_interfaces(),
+            "the follower ends with its last holder"
         );
     }
 

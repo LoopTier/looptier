@@ -2063,7 +2063,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 } else {
                     let handle =
                         daemon.spawn_overlay_accept(Arc::clone(&stack), profile_id.clone());
-                    os.stacks.insert(profile_id.clone(), stack);
+                    os.stacks.insert(profile_id.clone(), Arc::clone(&stack));
                     if let Some(h) = handle {
                         os.tasks.push(h);
                     }
@@ -2077,6 +2077,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 rollback_profile(daemon, &profile_id, nd.as_deref());
                 return ServerMsg::err(IpcError::simple("shutdown_in_progress", "error-internal"));
             }
+            daemon.follow_peers(&profile_id, &stack);
             if let Ok(mut reg) = daemon.network_registry().lock() {
                 reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
             }
@@ -2152,16 +2153,20 @@ fn rollback_profile(daemon: &Daemon, profile_id: &str, net_dir: Option<&std::pat
 /// not block, so the probe runs through `spawn_blocking`. The caller
 /// probes once, outside the registry lock, and feeds the one reading
 /// to every consumer.
-pub(crate) async fn probe_local_network()
--> Result<crate::network::local_status::LocalProbe, ServerMsg> {
-    tokio::task::spawn_blocking(crate::network::local_status::probe_local)
+/// The probe is the reader of the host interfaces that the Service
+/// holds: a test can replace it.
+pub(crate) async fn probe_local_network(
+    daemon: &Daemon,
+) -> Result<crate::network::local_status::LocalProbe, ServerMsg> {
+    let probe = daemon.local_probe();
+    tokio::task::spawn_blocking(move || probe())
         .await
         .map_err(|e| internal_error(&format!("local network probe: {e}")))
 }
 
 /// Handle the `network_list` command.
 async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
-    let probe = match probe_local_network().await {
+    let probe = match probe_local_network(daemon).await {
         Ok(p) => p,
         Err(msg) => return msg,
     };
@@ -2226,7 +2231,7 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
 async fn handle_network_local(daemon: &Daemon) -> ServerMsg {
     // Probe once, outside the lock. The reading updates the registry
     // state and builds the rendered view.
-    let probe = match probe_local_network().await {
+    let probe = match probe_local_network(daemon).await {
         Ok(p) => p,
         Err(msg) => return msg,
     };
@@ -2277,7 +2282,7 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Err(msg) => return msg,
     };
 
-    let probe = match probe_local_network().await {
+    let probe = match probe_local_network(daemon).await {
         Ok(p) => p,
         Err(msg) => return msg,
     };

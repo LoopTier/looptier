@@ -175,6 +175,14 @@ unsafe extern "C" {
     #[link_name = "TsnetListenerCloseTracked"]
     fn tailscale_listener_close_tracked(listener: TailscaleListener) -> c_int;
     fn tailscale_status_json(sd: TailscaleHandle, json_out: *mut *mut c_char) -> c_int;
+    /// The peer subscription from the overlay file
+    /// `go/looptier_peers.go`.
+    ///
+    /// The call takes the write end of a pipe in every case. On success
+    /// a goroutine writes one byte per report of the node and closes the
+    /// descriptor at its end. An error closes the descriptor at once.
+    #[link_name = "TsnetWatchPeers"]
+    fn tailscale_watch_peers(sd: TailscaleHandle, fd: c_int) -> c_int;
     fn tailscale_errmsg(sd: TailscaleHandle, buf: *mut c_char, buflen: usize) -> c_int;
 }
 
@@ -3081,19 +3089,60 @@ impl TailscaleNode {
 
     /// Return the status JSON from the embedded node.
     pub fn status_json(&self) -> Option<serde_json::Value> {
-        let mut json_ptr: *mut c_char = std::ptr::null_mut();
-        let rc = unsafe { tailscale_status_json(self.sd, &mut json_ptr) };
-        if rc != 0 || json_ptr.is_null() {
-            return None;
-        }
-        let c_str = unsafe { CStr::from_ptr(json_ptr) };
-        let value = serde_json::from_str(&c_str.to_string_lossy()).ok();
-        unsafe { libc_free(json_ptr as *mut std::ffi::c_void) };
-        value
+        status_json_of(self.sd)
     }
 }
 
+/// Return the status JSON of one embedded node.
+fn status_json_of(sd: TailscaleHandle) -> Option<serde_json::Value> {
+    let mut json_ptr: *mut c_char = std::ptr::null_mut();
+    let rc = unsafe { tailscale_status_json(sd, &mut json_ptr) };
+    if rc != 0 || json_ptr.is_null() {
+        return None;
+    }
+    let c_str = unsafe { CStr::from_ptr(json_ptr) };
+    let value = serde_json::from_str(&c_str.to_string_lossy()).ok();
+    unsafe { libc_free(json_ptr as *mut std::ffi::c_void) };
+    value
+}
+
 impl NetworkStack for TailscaleNode {
+    /// Follow the peer reports of the node.
+    ///
+    /// The node writes one byte per report of its IPN bus to a pipe. A
+    /// thread reads the status of the node once per batch of bytes and
+    /// gives the peers and the state to the sink. The thread ends when
+    /// the node closes its end of the pipe at its close.
+    fn watch_peers(&self, sink: crate::stack::PeerSink) -> bool {
+        use std::os::fd::IntoRawFd;
+        let Ok((reader, writer)) = std::io::pipe() else {
+            return false;
+        };
+        let fd = writer.into_raw_fd();
+        // SAFETY: the call takes the descriptor in every case, so this
+        // side never closes it. The handle names a node of this stack.
+        let rc = unsafe { tailscale_watch_peers(self.sd, fd) };
+        if rc != 0 {
+            return false;
+        }
+        let sd = self.sd;
+        std::thread::Builder::new()
+            .name("tsnet-peers".into())
+            .spawn(move || {
+                crate::stack::follow_reports(
+                    reader,
+                    || {
+                        status_json_of(sd).map(|status| crate::stack::PeerUpdate {
+                            state: state_from_status(&status),
+                            peers: peers_from_status(&status),
+                        })
+                    },
+                    &sink,
+                );
+            })
+            .is_ok()
+    }
+
     fn state_sync(&self) -> StackState {
         match self.status_json() {
             Some(json) => state_from_status(&json),
