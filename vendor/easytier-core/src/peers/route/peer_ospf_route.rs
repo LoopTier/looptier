@@ -2723,8 +2723,8 @@ impl PeerRouteServiceImpl {
 
     /// LoopTier patch: give one peer notice when the route list changed.
     ///
-    /// The route of a new peer arrives after its peer event, and the
-    /// route of a lost peer leaves after it. A host that reads the routes
+    /// The route of a new peer arrives after its peer event. The route
+    /// of a lost peer leaves after its peer event. A host that reads the routes
     /// at a peer event therefore needs this notice too. A rebuild that
     /// leaves the route list as it was gives no notice.
     fn notify_route_change(&self) {

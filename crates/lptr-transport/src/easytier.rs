@@ -604,8 +604,8 @@ fn state_from_info(info: &serde_json::Value, secret: &str) -> StackState {
     }
     // The stack adds a route for every reachable peer. An empty route
     // table means the node still looks for the network. A node that is
-    // not running yet reports no route either, so the run flag needs no
-    // branch of its own.
+    // not running yet reports no route either. The run flag therefore
+    // needs no branch of its own.
     let routed = info
         .get("routes")
         .and_then(|v| v.as_array())
