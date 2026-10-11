@@ -2164,19 +2164,41 @@ pub(crate) async fn probe_local_network(
         .map_err(|e| internal_error(&format!("local network probe: {e}")))
 }
 
+/// Read the host interfaces for one command and give the reading to the
+/// registry.
+///
+/// The call holds the source gate from the read through the publish, so
+/// the registry publishes the readings in the order of the reads. While
+/// a follower of the interface events runs, its last reading is the
+/// state of the host: the call answers it and reads the host no more.
+pub(crate) async fn read_local_network(
+    daemon: &Daemon,
+) -> Result<crate::network::local_status::LocalProbe, ServerMsg> {
+    let _gate = daemon.local_gate().lock().await;
+    if let Some(reading) = daemon.followed_local_reading() {
+        return Ok(reading);
+    }
+    let probe = probe_local_network(daemon).await?;
+    daemon
+        .network_registry()
+        .lock()
+        .map_err(|_| internal_error("lock poisoned"))?
+        .refresh_local(&probe);
+    Ok(probe)
+}
+
 /// Handle the `network_list` command.
 async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
-    let probe = match probe_local_network(daemon).await {
-        Ok(p) => p,
-        Err(msg) => return msg,
-    };
+    // The reading updates the Local profile state in the registry.
+    if let Err(msg) = read_local_network(daemon).await {
+        return msg;
+    }
     // Collect all data under the lock, then drop the guard before await.
     let (profiles, stack_map) = {
-        let mut reg = match daemon.network_registry().lock() {
+        let reg = match daemon.network_registry().lock() {
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
-        reg.refresh_local(&probe);
         let profiles = reg.profiles();
         let overlay = daemon.overlay_state().lock().ok();
         let smap: Vec<(usize, Arc<dyn lptr_transport::stack::NetworkStack>)> = profiles
@@ -2229,19 +2251,12 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
 
 /// Handle the `network_local` command.
 async fn handle_network_local(daemon: &Daemon) -> ServerMsg {
-    // Probe once, outside the lock. The reading updates the registry
-    // state and builds the rendered view.
-    let probe = match probe_local_network(daemon).await {
+    // One reading updates the registry state and builds the rendered
+    // view.
+    let probe = match read_local_network(daemon).await {
         Ok(p) => p,
         Err(msg) => return msg,
     };
-    {
-        let mut reg = match daemon.network_registry().lock() {
-            Ok(g) => g,
-            Err(_) => return internal_error("lock poisoned"),
-        };
-        reg.refresh_local(&probe);
-    }
     let discovered = daemon
         .discovery_cache()
         .lock()
@@ -2282,18 +2297,17 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Err(msg) => return msg,
     };
 
-    let probe = match probe_local_network(daemon).await {
+    let probe = match read_local_network(daemon).await {
         Ok(p) => p,
         Err(msg) => return msg,
     };
     // Clone the profile data under the lock, then drop the guard
     // before any .await point.
     let (profile, file_profile_params) = {
-        let mut reg = match daemon.network_registry().lock() {
+        let reg = match daemon.network_registry().lock() {
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
-        reg.refresh_local(&probe);
         match reg.find_by_name(&sp.network) {
             Some(p) => {
                 let fp_params = reg.file_profile(&p.id).and_then(|fp| fp.params.clone());

@@ -68,32 +68,47 @@ enum Source {
 impl LocalWatch {
     /// Start the follower of one Service and take its first reading.
     ///
-    /// The caller runs inside a Tokio runtime. With a test reader the
-    /// first reading comes from that reader. On Linux it comes from a
-    /// netlink dump, taken after the socket joined the report groups.
-    /// The follower then applies every message that waits before it
-    /// derives the first reading. Without a source the follower holds no
-    /// reading and runs no task. The task holds the Service only while it
-    /// handles one event.
-    pub(crate) async fn start(daemon: &Arc<Daemon>) -> Arc<Self> {
+    /// The caller runs inside a Tokio runtime and holds the source gate.
+    /// `register` gets the follower before its first reading, so a test
+    /// event during that reading reaches it. With a test reader the first
+    /// reading comes from that reader. On Linux it comes from a netlink
+    /// dump, taken after the socket joined the report groups. The
+    /// follower then applies every message that waits before it derives
+    /// the first reading. Without a source the follower holds no reading
+    /// and runs no task. The task holds the Service only while it handles
+    /// one event.
+    pub(crate) async fn start(
+        daemon: &Arc<Daemon>,
+        register: impl FnOnce(&Arc<Self>),
+    ) -> Arc<Self> {
         let reading = Arc::new(Mutex::new(None));
-        let (source, injected) = if daemon.local_reader_injected() {
+        if daemon.local_reader_injected() {
             let (sender, receiver) = unbounded_channel();
+            let watch = Arc::new(Self {
+                task: Some(tokio::spawn(follow(
+                    Arc::downgrade(daemon),
+                    Source::Injected(receiver),
+                    Arc::clone(&reading),
+                ))),
+                injected: Some(sender),
+                reading: Arc::clone(&reading),
+            });
+            register(&watch);
             let probe = daemon.local_probe();
             let first = tokio::task::spawn_blocking(move || probe()).await.ok();
             *reading.lock().unwrap_or_else(PoisonError::into_inner) = first;
-            (Some(Source::Injected(receiver)), Some(sender))
-        } else {
-            (open_kernel(&reading).await, None)
-        };
-        let task = source.map(|source| {
-            tokio::spawn(follow(Arc::downgrade(daemon), source, Arc::clone(&reading)))
-        });
-        Arc::new(Self {
-            task,
-            injected,
+            return watch;
+        }
+        let source = open_kernel(&reading).await;
+        let watch = Arc::new(Self {
+            task: source.map(|source| {
+                tokio::spawn(follow(Arc::downgrade(daemon), source, Arc::clone(&reading)))
+            }),
+            injected: None,
             reading,
-        })
+        });
+        register(&watch);
+        watch
     }
 
     /// The last reading that the follower derived.
@@ -193,6 +208,9 @@ async fn follow(daemon: Weak<Daemon>, mut source: Source, reading: Arc<Mutex<Opt
         let Some(daemon) = daemon.upgrade() else {
             return;
         };
+        // The gate keeps the readings of the follower, of a snapshot,
+        // and of a one-shot command in the order of their reads.
+        let _gate = daemon.local_gate().lock().await;
         for next in readings {
             publish(&daemon, &reading, next);
         }
@@ -201,7 +219,8 @@ async fn follow(daemon: Weak<Daemon>, mut source: Source, reading: Arc<Mutex<Opt
 
 /// Keep one reading of the follower and give it to the registry.
 ///
-/// The registry publishes the reading under its lock.
+/// The caller holds the source gate. The registry publishes the reading
+/// under its lock.
 fn publish(daemon: &Daemon, slot: &Mutex<Option<LocalProbe>>, reading: LocalProbe) {
     if let Ok(mut registry) = daemon.network_registry().lock() {
         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading.clone());

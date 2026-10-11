@@ -1348,6 +1348,79 @@ async fn network_local_changes() {
     }
 }
 
+/// A kernel message during the snapshot read of a `network local` watch
+/// gives its lines after the snapshot. The snapshot and the follower
+/// share one source gate through the read, the publish, and the mark. A
+/// one-shot read then answers the reading of the follower.
+///
+/// Falsification: let the follower publish without the source gate in
+/// `local_watch::follow`. The follower then publishes the Wi-Fi reading
+/// first, the snapshot publishes its older reading with a later mark,
+/// and the watch never shows Wi-Fi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_local_snapshot_holds_the_follower() {
+    let mut service = Service::start();
+    service.serve_ipc();
+    let daemon = service.daemon();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let counted = Arc::clone(&reads);
+    daemon.set_local_probe(Arc::new(move || {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            // The snapshot read waits until the case releases it.
+            let _ = released
+                .lock()
+                .expect("the release")
+                .recv_timeout(START_BOUND);
+        }
+        wired()
+    }));
+    let mut watch = WatchChild::spawn(
+        service.dir(),
+        &["network", "local", "--watch", "--json"],
+        "C",
+    );
+    let deadline = Instant::now() + START_BOUND;
+    while reads.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the snapshot read starts");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // One kernel message while the snapshot read runs: the host is on
+    // Wi-Fi now.
+    assert!(
+        daemon.nudge_local_interfaces(wireless()),
+        "the follower takes the message during the snapshot read"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release.send(()).expect("the release");
+
+    let snapshot = json(&watch.next(START_BOUND).1);
+    assert_eq!(snapshot["state"], "ethernet", "{snapshot}");
+    let mut state = String::new();
+    while let Some((_, line)) = watch.try_next(Duration::from_secs(2)) {
+        let change = check_change_line(&line);
+        if change["field"] == "state" {
+            state = change["value"].as_str().unwrap_or_default().to_string();
+        }
+    }
+    assert_eq!(
+        state, "wifi",
+        "the watch ends at the host state of the last message; seen {:?}",
+        watch.seen
+    );
+    let one = json(&run_ok(service.dir(), &["network", "local", "--json"]).await);
+    assert_eq!(
+        one["state"], "wifi",
+        "the one-shot answers the follower: {one}"
+    );
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "one read of the host: the snapshot; the one-shot takes the reading of the follower"
+    );
+}
+
 /// `network peers --watch` shows each reported peer `added` and
 /// `removed` by its address and the `state` field line. The Service
 /// reads the node at the snapshot alone.

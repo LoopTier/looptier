@@ -670,6 +670,14 @@ pub struct Daemon {
     /// The follower then takes its readings from the test, not from the
     /// kernel.
     local_injected: std::sync::atomic::AtomicBool,
+    /// The source gate of the host interface readings.
+    ///
+    /// Every reader of the host holds it from the read through the
+    /// publish in the registry: the follower, the snapshot of a `network
+    /// local` watch through its mark, and each one-shot command. The
+    /// registry therefore publishes the readings in the order of the
+    /// reads.
+    local_gate: tokio::sync::Mutex<()>,
     /// The follower of the host interface events, while a watch holds
     /// it.
     local_watch: Mutex<std::sync::Weak<network::local_watch::LocalWatch>>,
@@ -2052,6 +2060,7 @@ impl Daemon {
             route_write: Arc::new(tokio::sync::Mutex::new(())),
             local_probe: Mutex::new(Arc::new(network::local_status::probe_local)),
             local_injected: std::sync::atomic::AtomicBool::new(false),
+            local_gate: tokio::sync::Mutex::new(()),
             local_watch: Mutex::new(std::sync::Weak::new()),
             overlay_peers: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(test, feature = "test-util"))]
@@ -2487,11 +2496,28 @@ impl Daemon {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The source gate of the host interface readings.
+    pub(crate) fn local_gate(&self) -> &tokio::sync::Mutex<()> {
+        &self.local_gate
+    }
+
+    /// The last reading of the running follower of the host interface
+    /// events, or `None` when no follower with a source runs.
+    pub(crate) fn followed_local_reading(&self) -> Option<network::local_status::LocalProbe> {
+        let running = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        running.and_then(|running| running.reading())
+    }
+
     /// Hold the follower of the host interface events.
     ///
     /// The first holder starts the follower and waits for its first
     /// reading. Every later holder shares it. The drop of the last holder
-    /// ends it.
+    /// ends it. The caller holds the source gate, so two first holders
+    /// never start two followers.
     pub(crate) async fn follow_local_interfaces(
         self: &Arc<Self>,
     ) -> Arc<network::local_watch::LocalWatch> {
@@ -2503,12 +2529,13 @@ impl Daemon {
         if let Some(running) = running {
             return running;
         }
-        let started = network::local_watch::LocalWatch::start(self).await;
-        *self
-            .local_watch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&started);
-        started
+        network::local_watch::LocalWatch::start(self, |started| {
+            *self
+                .local_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(started);
+        })
+        .await
     }
 
     /// Report one host interface event to the running follower. Test use

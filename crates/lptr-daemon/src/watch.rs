@@ -1590,9 +1590,10 @@ impl WatchView for NetworkLocalView {
         marks: &'a mut SnapshotMarks,
     ) -> SnapshotFuture<'a> {
         Box::pin(async move {
-            // The follower starts before the reading. With a source it
-            // holds the reading of its start, and each later message
-            // gives a later reading.
+            // The source gate holds every other reader of the host from
+            // the start of the follower through the mark. A message
+            // during the start reading then gives a later reading.
+            let gate = daemon.local_gate().lock().await;
             let follower = daemon.follow_local_interfaces().await;
             let probe = match follower.reading() {
                 Some(reading) => reading,
@@ -1604,6 +1605,7 @@ impl WatchView for NetworkLocalView {
                 registry.refresh_local(&probe);
                 marks.record(daemon.changes(), Source::Network);
             }
+            drop(gate);
             if let Ok(cache) = daemon.discovery_cache().lock() {
                 self.discovered = cache
                     .all()
@@ -3222,7 +3224,10 @@ mod tests {
             reading(1)
         }));
         let mut subscription = daemon.changes().subscribe(&[Source::Network]);
-        let follower = daemon.follow_local_interfaces().await;
+        let follower = {
+            let _gate = daemon.local_gate().lock().await;
+            daemon.follow_local_interfaces().await
+        };
         assert_eq!(follower.reading(), Some(reading(1)), "the start reading");
         assert!(
             daemon.nudge_local_interfaces(reading(2)),
