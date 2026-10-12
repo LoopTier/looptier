@@ -51,7 +51,7 @@
 //!   address the notifier removes the routes of the link.
 //! - `net/ipv4/fib_frontend.c:1662-1663`: the route dump runs without the
 //!   lock.
-//! - `net/ipv4/nexthop.c:4052`, `:2146-2156`, and `:2106-2117`: the
+//! - `net/ipv4/nexthop.c:4052`, `:2146-2158`, and `:2106-2117`: the
 //!   nexthop delete runs under the lock. It sends `RTM_DELNEXTHOP`, and
 //!   then it removes the routes of the nexthop.
 //!
@@ -114,11 +114,27 @@ impl Drop for LocalWatch {
     }
 }
 
+/// The fresh read of the host at one kernel notice.
+#[cfg(target_os = "linux")]
+type ReadFn = Box<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<LocalProbe>> + Send>,
+        > + Send
+        + Sync,
+>;
+
 /// The source of the notices of one follower.
 enum Source {
-    /// The kernel messages.
+    /// The kernel messages, and the read of the host at each notice. The
+    /// Service reads with `kernel::read_fresh`. A test can count the
+    /// reads.
     #[cfg(target_os = "linux")]
-    Kernel(kernel::Events),
+    Kernel {
+        /// The socket of the kernel reports.
+        events: kernel::Events,
+        /// The fresh read of the host.
+        read: ReadFn,
+    },
     /// The events of a test, one per stand-in notice.
     Injected(UnboundedReceiver<Injected>),
 }
@@ -301,7 +317,10 @@ async fn open_kernel(daemon: &Daemon, reading: &Arc<Mutex<Option<LocalProbe>>>) 
     match opened {
         Ok(Ok((events, first))) => {
             *reading.lock().unwrap_or_else(PoisonError::into_inner) = Some(first);
-            Some(Source::Kernel(events))
+            Some(Source::Kernel {
+                events,
+                read: Box::new(|| Box::pin(kernel::read_fresh())),
+            })
         }
         Ok(Err(error)) => {
             tracing::warn!(%error, "no kernel interface events");
@@ -365,7 +384,7 @@ async fn follow_source(
     loop {
         let notice = match source {
             #[cfg(target_os = "linux")]
-            Source::Kernel(events) => {
+            Source::Kernel { events, .. } => {
                 let batch = events.next().await?;
                 if batch.lost {
                     tracing::debug!("the kernel lost interface messages; the host is read again");
@@ -391,7 +410,10 @@ async fn follow_source(
         match notice {
             #[cfg(target_os = "linux")]
             Notice::Read { settle } => {
-                read_at_notice(&daemon, reading, settle, kernel::read_fresh).await?;
+                // Only the kernel source gives this notice.
+                if let Source::Kernel { read, .. } = &*source {
+                    read_at_notice(&daemon, reading, settle, read).await?;
+                }
             }
             Notice::Reading(next) => publish(&daemon, reading, next),
         }
@@ -738,9 +760,11 @@ mod kernel {
     /// with its own attributes after it. The choice is the first nexthop
     /// without the dead mark. A nexthop whose link has no carrier stays a
     /// choice without the dead mark. The kernel still uses it. When
-    /// every nexthop is dead, the choice is the first one.
+    /// every nexthop is dead, there is no choice. The route then keeps no
+    /// link, and the reading skips it, as the kernel lookup does. The
+    /// route flags do not show this case: a carrier loss marks each
+    /// nexthop dead, but not the route.
     fn multipath_link(value: &[u8]) -> Option<u32> {
-        let mut first = None;
         let mut at = 0;
         while let (Some(length), Some(flags), Some(index)) =
             (u16_at(value, at), value.get(at + 2), u32_at(value, at + 4))
@@ -752,10 +776,9 @@ mod kernel {
             if flags & RTNH_F_DEAD == 0 {
                 return Some(index);
             }
-            first.get_or_insert(index);
             at += (length + 3) & !3;
         }
-        first
+        None
     }
 
     /// An IPv4 address from a four-byte attribute value.
@@ -1188,13 +1211,16 @@ mod kernel {
         /// reading names its first nexthop without the dead mark. A
         /// nexthop whose link has no carrier and no dead mark stays the
         /// choice, as the kernel still uses it. With every nexthop dead
-        /// the reading names the first one. A dump keeps a multipath route
+        /// the route has no link, and the reading skips it. A fallback
+        /// route then gives the reading. A dump keeps a multipath route
         /// whose first link is down, as the kernel keeps it.
         ///
         /// Falsification: let `multipath_link` ignore the nexthop flags.
         /// The dead first nexthop then names eth8, and the case goes RED.
         /// Let it skip a nexthop without a carrier too. The link-down
-        /// first nexthop then names eth9, and the case goes RED.
+        /// first nexthop then names eth9, and the case goes RED. Let it
+        /// give the first nexthop when every nexthop is dead. The
+        /// all-dead route then names eth8, and the case goes RED.
         #[test]
         fn a_multipath_default_route_names_its_first_live_nexthop() {
             let with = |nexthops: &[(u32, u8)]| {
@@ -1216,7 +1242,15 @@ mod kernel {
                 eth9,
                 "no carrier and the dead mark"
             );
-            assert_eq!(with(&[(4, 0x11), (2, 0x11)]), eth8, "no live nexthop");
+            assert_eq!(with(&[(4, 0x11), (2, 0x11)]), nothing(), "no live nexthop");
+            let mut fallback = two_links();
+            fallback.extend(multipath(&[(4, 0x11), (2, 0x11)]));
+            fallback.extend(route(2, 100));
+            assert_eq!(
+                reading_of(&fallback),
+                eth9,
+                "a fallback route after a route with no live nexthop"
+            );
 
             let mut down = multipath(&[(4, 0x11), (2, 0)]);
             down.extend(link_state(4, "eth8", false, false));
@@ -1813,6 +1847,7 @@ mod kernel {
             drop(follower);
 
             overflow(&daemon, &mut watch, &on_ltv0, &on_ltv2).await;
+            settle_wiring(&daemon).await;
         }
 
         /// The sysctl that makes the kernel skip a nexthop whose link has
@@ -1844,8 +1879,11 @@ mod kernel {
         /// - L4: single-path routes, the default sysctl. The kernel routes
         ///   through the link-down `ltv0`, and the reading names it.
         ///
-        /// L2 and L3 run only when the namespace takes the sysctl write.
-        /// The case prints the steps that ran.
+        /// - L5: the multipath route of L2, the sysctl set, and a carrier
+        ///   loss on both nexthops (`no_live_nexthop`).
+        ///
+        /// L2, L3, and L5 run only when the namespace takes the sysctl
+        /// write. The case prints the steps that ran.
         async fn link_down_steps(watch: &mut Watch, on_ltv0: &LocalProbe, on_ltv2: &LocalProbe) {
             let down_ltv0 = LocalProbe {
                 primary_ip: Some("192.0.2.5".to_string()),
@@ -1882,6 +1920,8 @@ mod kernel {
                     .settle_multipath("L2: a dead link-down nexthop", on_ltv2, true)
                     .await;
                 ran.push("L2");
+                no_live_nexthop(watch, on_ltv2).await;
+                ran.push("L5");
             }
 
             ip("link set ltv1 up");
@@ -1919,6 +1959,116 @@ mod kernel {
             ip("route del default via 192.0.2.1 dev ltv0 metric 50");
             ip("route del default via 198.51.100.1 dev ltv2 metric 100");
             assert_eq!(watch.settle("after the link-down steps").await, *on_ltv0);
+        }
+
+        /// The step L5: the sysctl set and a multipath route whose two
+        /// nexthops lose their carrier. Each nexthop is then dead, but the
+        /// route flags show no dead mark.
+        ///
+        /// With no other usable route the kernel finds no route, and the
+        /// reading holds no address. A fallback route through a third link
+        /// then carries every flow, and the reading names that link. The
+        /// step ends with the carrier of `ltv2` back and the third link
+        /// gone.
+        ///
+        /// Falsification: let `multipath_link` give the first nexthop when
+        /// every nexthop is dead. The reading then names the address of
+        /// `ltv0` with no interface, and the step goes RED.
+        async fn no_live_nexthop(watch: &mut Watch, on_ltv2: &LocalProbe) {
+            ip("link add ltv4 type veth peer name ltv5");
+            ip("link set ltv5 up");
+            ip("link set ltv4 up");
+            ip("addr add 100.64.0.5/24 dev ltv4");
+            wait_oper_up("ltv4");
+            ip("link set ltv3 down");
+            wait_oper_down("ltv2");
+            assert_eq!(
+                watch.settle("L5: no live nexthop").await,
+                nothing(),
+                "the kernel and the reading find no route"
+            );
+            ip("route add default via 100.64.0.1 dev ltv4 metric 400");
+            let on_ltv4 = reading("100.64.0.5", "Ethernet", "ltv4");
+            assert!(
+                kernel_flows().iter().all(|flow| *flow == on_ltv4),
+                "the kernel sends every flow through the fallback route"
+            );
+            assert_eq!(
+                watch.settle("L5: a fallback route").await,
+                on_ltv4,
+                "the reading skips the route with no live nexthop"
+            );
+            ip("link set ltv3 up");
+            wait_oper_up("ltv2");
+            ip("link del ltv4");
+            watch
+                .settle_multipath("L5: the carrier of ltv2 back", on_ltv2, true)
+                .await;
+        }
+
+        /// The step of the settle read: a follower on the kernel source with
+        /// a read that counts. A drained batch with an address delete or a
+        /// nexthop delete reads the host twice. A batch with no delete
+        /// reads it once.
+        ///
+        /// The runtime has one thread, and `ip` blocks it. The kernel
+        /// queues every message of one `ip` call before the follower runs.
+        /// One call thus gives one drained batch.
+        ///
+        /// Falsification: let the follower drop `settles` of the batch.
+        /// The delete then reads once, and the step goes RED.
+        async fn settle_wiring(daemon: &Arc<crate::Daemon>) {
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&reads);
+            let read: super::super::ReadFn = Box::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(read_fresh())
+            });
+            let slot = Arc::new(Mutex::new(Some(read_fresh().await.expect("a read"))));
+            let task = tokio::spawn(super::super::follow(
+                Arc::downgrade(daemon),
+                super::super::Source::Kernel {
+                    events: Events::open().expect("the socket of the follower"),
+                    read,
+                },
+                slot,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ));
+            let steps = [
+                ("addr add 203.0.113.5/24 dev ltv2", 1, "an address add"),
+                ("addr del 203.0.113.5/24 dev ltv2", 2, "an address delete"),
+                (
+                    "nexthop add id 11 via 198.51.100.1 dev ltv2",
+                    1,
+                    "a nexthop add",
+                ),
+                ("nexthop del id 11", 2, "a nexthop delete"),
+            ];
+            let mut before = 0;
+            for (command, expected, step) in steps {
+                ip(command);
+                let after = quiet_reads(&reads, before).await;
+                assert_eq!(after - before, expected, "{step}: the reads of one batch");
+                println!("{step}: {expected} reads");
+                before = after;
+            }
+            task.abort();
+        }
+
+        /// The count of reads after the follower took every batch. The
+        /// count is at least one more than `before`.
+        async fn quiet_reads(reads: &std::sync::atomic::AtomicUsize, before: usize) -> usize {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut last = reads.load(std::sync::atomic::Ordering::SeqCst);
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let now = reads.load(std::sync::atomic::Ordering::SeqCst);
+                if now == last && now > before {
+                    return now;
+                }
+                assert!(Instant::now() < deadline, "the reads of the follower end");
+                last = now;
+            }
         }
 
         /// A full socket buffer of the follower. The kernel loses
@@ -1959,7 +2109,10 @@ mod kernel {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(start);
             let task = tokio::spawn(super::super::follow(
                 Arc::downgrade(daemon),
-                super::super::Source::Kernel(events),
+                super::super::Source::Kernel {
+                    events,
+                    read: Box::new(|| Box::pin(read_fresh())),
+                },
                 Arc::clone(&watch.slot),
                 Arc::clone(&failed),
             ));
