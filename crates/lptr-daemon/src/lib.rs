@@ -2534,8 +2534,25 @@ impl Daemon {
         &self.local_gate
     }
 
+    /// Give a one-shot reading of the host to the running follower of the
+    /// host interface events.
+    ///
+    /// The caller holds the source gate. The follower keeps the reading
+    /// and publishes it when it changed. The answer is false when no
+    /// follower with a source runs: the caller then gives the reading to
+    /// the registry itself.
+    pub(crate) fn give_local_reading(&self, reading: &network::local_status::LocalProbe) -> bool {
+        let running = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        running.is_some_and(|running| running.take_reading(self, reading))
+    }
+
     /// The last reading of the running follower of the host interface
     /// events. `None` means that no follower with a source runs.
+    #[cfg(test)]
     pub(crate) fn followed_local_reading(&self) -> Option<network::local_status::LocalProbe> {
         let running = self
             .local_watch

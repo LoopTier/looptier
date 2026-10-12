@@ -2172,17 +2172,18 @@ pub(crate) async fn probe_local_network(
 ///
 /// The call holds the source gate from the read through the publish.
 /// The registry therefore publishes the readings in the order of the
-/// reads. While a follower of the interface events runs, its last
-/// reading is the state of the host. The call then answers that reading
-/// and reads the host no more.
+/// reads. The call reads the host fresh, also while a follower of the
+/// interface events runs. A kernel notice can wait behind the gate, so
+/// the last reading of the follower can be old. The follower then keeps
+/// the fresh reading and publishes it when it changed.
 pub(crate) async fn read_local_network(
     daemon: &Daemon,
 ) -> Result<crate::network::local_status::LocalProbe, ServerMsg> {
     let _gate = daemon.local_gate().lock().await;
-    if let Some(reading) = daemon.followed_local_reading() {
-        return Ok(reading);
-    }
     let probe = probe_local_network(daemon).await?;
+    if daemon.give_local_reading(&probe) {
+        return Ok(probe);
+    }
     daemon
         .network_registry()
         .lock()

@@ -1403,7 +1403,7 @@ async fn network_local_changes() {
 /// A kernel message during the snapshot read of a `network local` watch
 /// gives its lines after the snapshot. The snapshot and the follower
 /// share one source gate through the read, the publish, and the mark. A
-/// one-shot read then answers the reading of the follower.
+/// one-shot read then reads the host fresh and shows the same state.
 ///
 /// Falsification: let the follower publish without the source gate in
 /// `local_watch::follow_source`. The follower then publishes the Wi-Fi
@@ -1420,13 +1420,16 @@ async fn network_local_snapshot_holds_the_follower() {
     let counted = Arc::clone(&reads);
     daemon.set_local_probe(Arc::new(move || {
         if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-            // The snapshot read waits until the case releases it.
+            // The snapshot read waits until the case releases it. It read
+            // the host before the move to Wi-Fi.
             let _ = released
                 .lock()
                 .expect("the release")
                 .recv_timeout(START_BOUND);
+            return wired();
         }
-        wired()
+        // The host is on Wi-Fi after the kernel message.
+        wireless()
     }));
     let mut watch = WatchChild::spawn(
         service.dir(),
@@ -1462,14 +1465,11 @@ async fn network_local_snapshot_holds_the_follower() {
         watch.seen
     );
     let one = json(&run_ok(service.dir(), &["network", "local", "--json"]).await);
-    assert_eq!(
-        one["state"], "wifi",
-        "the one-shot answers the follower: {one}"
-    );
+    assert_eq!(one["state"], "wifi", "the one-shot reads the host: {one}");
     assert_eq!(
         reads.load(Ordering::SeqCst),
-        1,
-        "one read of the host: the snapshot; the one-shot takes the reading of the follower"
+        2,
+        "two reads of the host: the snapshot and the one-shot"
     );
 }
 

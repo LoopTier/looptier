@@ -63,6 +63,10 @@
 //! profile state of the registry is then the source: every command that
 //! reads the host gives its reading to the registry.
 //!
+//! A one-shot command reads the host with the same read under the source
+//! gate, also while a follower runs. The follower then keeps that reading
+//! and publishes it when it changed.
+//!
 //! A test replaces the reader of the host. The follower then takes its
 //! readings from the test instead of the kernel: each reading stands for
 //! the fresh read at one notice. A test can also make the follower fail.
@@ -202,6 +206,20 @@ impl LocalWatch {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Take the reading of a one-shot read of the host.
+    ///
+    /// The caller holds the source gate and read the host with the shared
+    /// read. The follower keeps the reading as its last one. It publishes
+    /// the reading when it changed. The answer is false when the follower
+    /// has no source or ended.
+    pub(crate) fn take_reading(&self, daemon: &Daemon, reading: &LocalProbe) -> bool {
+        if self.ended() || self.reading().is_none() {
+            return false;
+        }
+        publish(daemon, &self.reading, reading.clone());
+        true
     }
 
     /// Whether the follower ended on an error or its task finished.

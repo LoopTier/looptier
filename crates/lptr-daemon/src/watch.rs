@@ -3386,6 +3386,94 @@ mod tests {
         drop((follower, fresh));
     }
 
+    /// A one-shot `network local` reads the host under the source gate,
+    /// also while a follower runs. A kernel notice that comes during that
+    /// read waits behind the gate. The one-shot answers the fresh reading.
+    /// The follower keeps it and publishes it, and then the notice gives
+    /// its own reading. A one-shot reading equal to the last one gives no
+    /// change.
+    ///
+    /// Falsification: let `router::read_local_network` answer the reading
+    /// of the follower again. The one-shot then names the old address,
+    /// and the case goes RED.
+    #[tokio::test]
+    async fn a_one_shot_reads_the_host_while_a_notice_waits() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let reading = |last: u8| LocalProbe {
+            primary_ip: Some(format!("192.0.2.{last}")),
+            interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
+        };
+        let host = Arc::new(Mutex::new(reading(1)));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (state, counted) = (Arc::clone(&host), Arc::clone(&reads));
+        let service = Arc::downgrade(&daemon);
+        daemon.set_local_probe(Arc::new(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 1 {
+                // A kernel notice comes while the one-shot reads the host.
+                let nudged = service
+                    .upgrade()
+                    .is_some_and(|daemon| daemon.nudge_local_interfaces(reading(9)));
+                assert!(nudged, "the follower takes the notice");
+            }
+            state.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }));
+        let mut subscription = daemon.changes().subscribe(&[Source::Network]);
+        let follower = {
+            let _gate = daemon.local_gate().lock().await;
+            daemon.follow_local_interfaces().await
+        };
+        assert_eq!(follower.reading(), Some(reading(1)), "the start reading");
+        let one_shot = || async {
+            let reply = router::route(&daemon, CMD_NETWORK_LOCAL, &[]).await;
+            let ServerMsg::Final {
+                ok: true,
+                result: Some(body),
+                ..
+            } = reply
+            else {
+                panic!("a result final: {reply:?}");
+            };
+            decode_body::<NetworkLocalResult>(&body).expect("the local result")
+        };
+
+        *host.lock().unwrap_or_else(PoisonError::into_inner) = reading(2);
+        let result = one_shot().await;
+        assert_eq!(
+            result.local_ip.as_deref(),
+            Some("192.0.2.2"),
+            "the one-shot answers the fresh read, not the follower"
+        );
+        for (last, what) in [(2, "the one-shot reading"), (9, "then the notice")] {
+            let event = next_of(&mut subscription).await.expect("a reading");
+            let Change::LocalInterface(probe) = event.change else {
+                panic!("a reading of the host: {:?}", event.change);
+            };
+            assert_eq!(probe, reading(last), "{what}");
+        }
+        assert_eq!(
+            follower.reading(),
+            Some(reading(9)),
+            "the follower keeps the reading of the notice"
+        );
+
+        *host.lock().unwrap_or_else(PoisonError::into_inner) = reading(9);
+        let result = one_shot().await;
+        assert_eq!(result.local_ip.as_deref(), Some("192.0.2.9"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), subscription.next())
+                .await
+                .is_err(),
+            "an equal one-shot reading gives no change"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "the start and two one-shot reads"
+        );
+        drop(follower);
+    }
+
     /// A route record publishes the hints of its Point after the save.
     ///
     /// Falsification: drop the publish in `Daemon::record_overlay_peer`.
