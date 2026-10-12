@@ -168,8 +168,8 @@ impl LocalWatch {
     /// Whether the follower ended on an error or its task finished.
     ///
     /// A holder never gets such a follower: it starts a fresh one. The
-    /// task sets the mark under the source gate, so a holder that takes
-    /// the gate after the failure sees it.
+    /// task sets the mark under the source gate. A holder that takes the
+    /// gate after the failure thus sees it.
     pub(crate) fn ended(&self) -> bool {
         self.failed.load(Ordering::SeqCst)
             || self
@@ -252,9 +252,9 @@ async fn open_kernel(_reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source
 
 /// Give the reading of each notice to the registry, in order.
 ///
-/// A failed source ends the task. Under the source gate the task then
-/// marks the follower as failed, forgets its reading, and publishes the
-/// lag change once. Every open `network local` watch ends with the lag
+/// A failed source ends the task. The task then takes the source gate.
+/// It marks the follower as failed, forgets its reading, and publishes
+/// the lag change once. Every open `network local` watch ends with the lag
 /// end, and a one-shot read reads the host itself. The next holder
 /// starts a fresh follower. The task logs the failure once.
 async fn follow(
@@ -339,8 +339,8 @@ fn publish(daemon: &Daemon, slot: &Mutex<Option<LocalProbe>>, reading: LocalProb
 /// The source is a netlink route socket. It joins the groups of the
 /// links, the IPv4 addresses, the IPv4 routes, and the nexthop objects.
 /// A message of these groups is a notice. A dump on a socket of its own
-/// reads the tables that the reading needs: each link, each IPv4
-/// address, and each IPv4 default route of the main table.
+/// reads the tables that the reading needs. These are each link, each
+/// IPv4 address, and each IPv4 default route of the main table.
 #[cfg(target_os = "linux")]
 mod kernel {
     use super::LocalProbe;
@@ -1268,12 +1268,12 @@ mod kernel {
         ///
         /// Two veth links carry a default route each. After each step the
         /// case compares the watch reading, the reading of the follower,
-        /// and a one-shot read with `ip route get`. The steps are a route
-        /// delete and add burst, an admin down and up of the default-route
-        /// link, a route replace, and a multipath route with a dead first
-        /// nexthop. Then come a flush of the last address of the
-        /// default-route link, a nexthop object delete, and a full socket
-        /// buffer. The overflow ends no watch, and a later change still
+        /// and a one-shot read with `ip route get`. The first step is a
+        /// burst of a route delete and add. The default-route link then goes
+        /// admin down and up. A route replace and a multipath route with a
+        /// dead first nexthop come next. Then the address of the
+        /// default-route link goes, and a nexthop object goes. The last
+        /// step fills the socket buffer. The overflow ends no watch, and a later change still
         /// reaches the follower.
         ///
         /// Falsification: let `follow_source` keep the last reading at a

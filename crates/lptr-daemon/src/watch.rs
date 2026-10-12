@@ -3273,7 +3273,7 @@ mod tests {
 
     /// A follower that fails ends every open `network local` watch. Under
     /// the source gate it publishes the lag change once and forgets its
-    /// reading, so a one-shot read reads the host itself. The view of a
+    /// reading. A one-shot read then reads the host itself. The view of a
     /// watch ends with the lag final at the lag change. The next holder
     /// gets a fresh follower, which reads the host and takes later
     /// events.
