@@ -474,9 +474,12 @@ mod kernel {
     const RTA_MULTIPATH: u16 = 9;
     /// The size of one `rtnexthop` before its attributes.
     const NEXTHOP_BYTES: usize = 8;
-    /// The nexthop is dead or its link has no carrier (`RTNH_F_DEAD`,
-    /// `RTNH_F_LINKDOWN`).
-    const NEXTHOP_DOWN: u8 = 0x01 | 0x10;
+    /// The kernel skips the nexthop (`RTNH_F_DEAD`). A link without a
+    /// carrier gives its nexthop this mark only when
+    /// `ignore_routes_with_linkdown` makes the kernel skip it. Else the
+    /// kernel still uses the nexthop. See `net/ipv4/fib_semantics.c:1636-1652`
+    /// at v6.12.
+    const RTNH_F_DEAD: u8 = 0x01;
     const RTA_TABLE: u16 = 15;
     const RTN_UNICAST: u8 = 1;
     const RT_TABLE_MAIN: u32 = 254;
@@ -716,8 +719,9 @@ mod kernel {
     ///
     /// Each nexthop is an `rtnexthop` (length, flags, hops, link index)
     /// with its own attributes after it. The choice is the first nexthop
-    /// that is not dead and has a carrier. When no nexthop is up, the
-    /// choice is the first one.
+    /// without the dead mark. A nexthop whose link has no carrier stays a
+    /// choice when it has no dead mark, as the kernel still uses it. When
+    /// every nexthop is dead, the choice is the first one.
     fn multipath_link(value: &[u8]) -> Option<u32> {
         let mut first = None;
         let mut at = 0;
@@ -728,7 +732,7 @@ mod kernel {
             if length < NEXTHOP_BYTES {
                 break;
             }
-            if flags & NEXTHOP_DOWN == 0 {
+            if flags & RTNH_F_DEAD == 0 {
                 return Some(index);
             }
             first.get_or_insert(index);
@@ -747,7 +751,9 @@ mod kernel {
     ///
     /// The parser skips a message that the reading does not need. Such a
     /// message has another type or an IPv6 body. A route outside the
-    /// main table and a route with a destination are skipped too.
+    /// main table and a route with a destination are skipped too. So is a
+    /// single-path route with the dead mark in its flags: the kernel
+    /// skips it.
     fn parse(bytes: &[u8]) -> Vec<Entry> {
         let mut entries = Vec::new();
         let mut at = 0;
@@ -821,6 +827,8 @@ mod kernel {
                     return None;
                 }
                 let mut table = u32::from(*body.get(4)?);
+                // The route flags (`rtm_flags`) follow the type byte.
+                let dead = u32_at(body, 8)? & u32::from(RTNH_F_DEAD) != 0;
                 let mut route = Route {
                     priority: 0,
                     oif: None,
@@ -843,6 +851,9 @@ mod kernel {
                 if let (None, Some(index)) = (route.oif, chosen) {
                     route.oif = Some(index);
                     route.multipath = true;
+                }
+                if dead && !route.multipath {
+                    return None;
                 }
                 (table == RT_TABLE_MAIN).then_some(Entry::Route(route))
             }
@@ -1042,7 +1053,14 @@ mod kernel {
 
         /// An IPv4 default route entry of the main table.
         fn route(oif: u32, priority: u32) -> Vec<u8> {
-            let body = [AF_INET, 0, 0, 0, 254, 3, 0, RTN_UNICAST, 0, 0, 0, 0];
+            route_flags(oif, priority, 0)
+        }
+
+        /// An IPv4 default route entry of the main table with route
+        /// flags (`rtm_flags`).
+        fn route_flags(oif: u32, priority: u32, flags: u32) -> Vec<u8> {
+            let mut body = vec![AF_INET, 0, 0, 0, 254, 3, 0, RTN_UNICAST];
+            body.extend_from_slice(&flags.to_ne_bytes());
             message(
                 RTM_NEWROUTE,
                 &body,
@@ -1150,13 +1168,16 @@ mod kernel {
         }
 
         /// A multipath default route has no output-link attribute. The
-        /// reading names its first nexthop that is not dead and has a
-        /// carrier. With no such nexthop it names the first one. A dump
-        /// keeps a multipath route whose first link is down, as the
-        /// kernel keeps it.
+        /// reading names its first nexthop without the dead mark. A
+        /// nexthop whose link has no carrier and no dead mark stays the
+        /// choice, as the kernel still uses it. With every nexthop dead
+        /// the reading names the first one. A dump keeps a multipath route
+        /// whose first link is down, as the kernel keeps it.
         ///
         /// Falsification: let `multipath_link` ignore the nexthop flags.
         /// The dead first nexthop then names eth8, and the case goes RED.
+        /// Let it skip a nexthop without a carrier too. The link-down
+        /// first nexthop then names eth9, and the case goes RED.
         #[test]
         fn a_multipath_default_route_names_its_first_live_nexthop() {
             let with = |nexthops: &[(u32, u8)]| {
@@ -1168,7 +1189,16 @@ mod kernel {
             let eth9 = reading("192.0.2.10", "Ethernet", "eth9");
             assert_eq!(with(&[(4, 0), (2, 0)]), eth8, "the first nexthop");
             assert_eq!(with(&[(4, 0x01), (2, 0)]), eth9, "a dead first nexthop");
-            assert_eq!(with(&[(4, 0x10), (2, 0)]), eth9, "no carrier on the first");
+            assert_eq!(
+                with(&[(4, 0x10), (2, 0)]),
+                eth8,
+                "no carrier on the first, and no dead mark"
+            );
+            assert_eq!(
+                with(&[(4, 0x11), (2, 0)]),
+                eth9,
+                "no carrier and the dead mark"
+            );
             assert_eq!(with(&[(4, 0x11), (2, 0x11)]), eth8, "no live nexthop");
 
             let mut down = multipath(&[(4, 0x11), (2, 0)]);
@@ -1178,6 +1208,32 @@ mod kernel {
                 tables.routes.len(),
                 1,
                 "a dump keeps the multipath route of a down first link"
+            );
+        }
+
+        /// A dump drops a single-path route with the dead mark in its
+        /// flags. A route whose link has no carrier and no dead mark stays,
+        /// as the kernel still uses it.
+        ///
+        /// Falsification: let the parse ignore the route flags. The dead
+        /// route then names eth9, and the case goes RED.
+        #[test]
+        fn a_dump_drops_a_single_path_route_with_the_dead_mark() {
+            let mut reply = two_links();
+            reply.extend(route_flags(2, 50, 0x11));
+            reply.extend(route(4, 100));
+            assert_eq!(
+                reading_of(&reply),
+                reading("198.51.100.7", "Ethernet", "eth8"),
+                "the dead route goes"
+            );
+            let mut linkdown = two_links();
+            linkdown.extend(route_flags(2, 50, 0x10));
+            linkdown.extend(route(4, 100));
+            assert_eq!(
+                reading_of(&linkdown),
+                reading("192.0.2.10", "Ethernet", "eth9"),
+                "a route without a carrier and without the dead mark stays"
             );
         }
 
@@ -1435,10 +1491,33 @@ mod kernel {
             }
         }
 
+        /// Wait until the kernel no longer shows the link as
+        /// operationally up.
+        fn wait_oper_down(name: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while oper_up(name) {
+                assert!(Instant::now() < deadline, "{name} loses its carrier");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
         /// The reading of the kernel routes: the link and the source
         /// address of the route to a far address (`ip route get`).
         fn kernel_reading() -> LocalProbe {
-            let route = ip_out(&["-4", "route", "get", "203.0.113.9"]);
+            kernel_reading_to("203.0.113.9")
+        }
+
+        /// The kernel readings of the routes to 64 far addresses. The
+        /// kernel picks a nexthop of a multipath route per flow.
+        fn kernel_flows() -> Vec<LocalProbe> {
+            (1..=64)
+                .map(|last| kernel_reading_to(&format!("203.0.113.{last}")))
+                .collect()
+        }
+
+        /// The reading of the kernel route to one address.
+        fn kernel_reading_to(destination: &str) -> LocalProbe {
+            let route = ip_out(&["-4", "route", "get", destination]);
             let word = |key: &str| {
                 route
                     .split_whitespace()
@@ -1506,6 +1585,40 @@ mod kernel {
             }
 
             /// Take the changes until the watch reading, the reading of
+            /// the follower, and a one-shot read all show `expected` under
+            /// a multipath route. The kernel must use that nexthop for
+            /// some flows. With `only`, it must use it for every flow.
+            async fn settle_multipath(&mut self, step: &str, expected: &LocalProbe, only: bool) {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    self.quiet(step).await;
+                    let flows = kernel_flows();
+                    let used = if only {
+                        flows.iter().all(|flow| flow == expected)
+                    } else {
+                        flows.contains(expected)
+                    };
+                    let (followed, current, one_shot) = self.readings();
+                    if used
+                        && current == *expected
+                        && followed.as_ref() == Some(expected)
+                        && one_shot.as_ref() == Some(expected)
+                    {
+                        println!(
+                            "{step}: the watch, the one-shot, and the kernel flows show {expected:?}"
+                        );
+                        return;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{step}: the watch {current:?}, the follower {followed:?}, and the \
+                         one-shot {one_shot:?} show {expected:?}; the kernel uses it \
+                         (every flow: {only}): {used}; flows {flows:?}"
+                    );
+                }
+            }
+
+            /// Take the changes until the watch reading, the reading of
             /// the follower, and a one-shot read all match the kernel.
             /// The answer is that reading.
             async fn settle(&mut self, step: &str) -> LocalProbe {
@@ -1539,15 +1652,18 @@ mod kernel {
         /// burst of a route delete and add. The default-route link then goes
         /// admin down and up. A route replace and a multipath route with a
         /// dead first nexthop come next. Then the address of the
-        /// default-route link goes, and a nexthop object goes. The last
-        /// step fills the socket buffer. The overflow ends no watch, and a later change still
+        /// default-route link goes, and a nexthop object goes. The
+        /// carrier-loss steps L1 to L4 follow. The last step fills the
+        /// socket buffer. The overflow ends no watch, and a later change still
         /// reaches the follower.
         ///
         /// Falsification: let `follow_source` keep the last reading at a
         /// kernel notice. The admin down then gives no reading, and the
         /// case goes RED. Let `read_host` answer `None`, so the one-shot
         /// read takes the generic probe. The one-shot then names another
-        /// link, and the case goes RED.
+        /// link, and the case goes RED. Let `multipath_link` skip a
+        /// nexthop without a carrier, and L1 goes RED. Let the parse
+        /// ignore the route flags, and L3 goes RED.
         #[test]
         fn the_follower_reads_the_kernel_at_each_notice_in_a_namespace() {
             in_namespace(
@@ -1674,9 +1790,117 @@ mod kernel {
             assert_eq!(watch.settle("the nexthop route").await, on_ltv2);
             ip("nexthop del id 10");
             assert_eq!(watch.settle("the nexthop delete").await, on_ltv0);
+
+            link_down_steps(&mut watch, &on_ltv0, &on_ltv2).await;
             drop(follower);
 
             overflow(&daemon, &mut watch, &on_ltv0, &on_ltv2).await;
+        }
+
+        /// The sysctl that makes the kernel skip a nexthop whose link has
+        /// no carrier.
+        const IGNORE_LINKDOWN: &str = "/proc/sys/net/ipv4/conf/all/ignore_routes_with_linkdown";
+
+        /// Set the link-down sysctl of the namespace. The answer is false
+        /// when the namespace refuses the write.
+        fn set_ignore_linkdown(value: &str) -> bool {
+            match std::fs::write(IGNORE_LINKDOWN, value) {
+                Ok(()) => true,
+                Err(error) => {
+                    println!("the link-down sysctl cannot change: {error}");
+                    false
+                }
+            }
+        }
+
+        /// The carrier-loss steps L1 to L4. A carrier loss on `ltv0` comes
+        /// from its peer `ltv1` going down. Each step compares the watch,
+        /// the follower, and a one-shot read with `ip route get`.
+        ///
+        /// - L1: a multipath route, the default sysctl. The kernel still
+        ///   uses the link-down first nexthop, and the reading names it.
+        /// - L2: the sysctl set, a carrier bounce. The kernel marks the
+        ///   nexthop dead, and every flow and the reading take `ltv2`.
+        /// - L3: single-path routes, the sysctl set. The kernel marks the
+        ///   `ltv0` route dead and routes through `ltv2`.
+        /// - L4: single-path routes, the default sysctl. The kernel routes
+        ///   through the link-down `ltv0`, and the reading names it.
+        ///
+        /// L2 and L3 run only when the namespace takes the sysctl write.
+        /// The case prints the steps that ran.
+        async fn link_down_steps(watch: &mut Watch, on_ltv0: &LocalProbe, on_ltv2: &LocalProbe) {
+            let down_ltv0 = LocalProbe {
+                primary_ip: Some("192.0.2.5".to_string()),
+                interface: (None, None),
+            };
+            let start = std::fs::read_to_string(IGNORE_LINKDOWN).expect("the link-down sysctl");
+            assert_eq!(start.trim(), "0", "the default link-down sysctl");
+            let mut ran = Vec::new();
+            ip(
+                "route add default metric 50 nexthop via 192.0.2.1 dev ltv0 \
+                nexthop via 198.51.100.1 dev ltv2",
+            );
+            watch
+                .settle_multipath("the multipath route before L1", on_ltv0, false)
+                .await;
+
+            ip("link set ltv1 down");
+            wait_oper_down("ltv0");
+            watch
+                .settle_multipath("L1: a link-down first nexthop", &down_ltv0, false)
+                .await;
+            ran.push("L1");
+
+            let changed = set_ignore_linkdown("1");
+            if changed {
+                ip("link set ltv1 up");
+                wait_oper_up("ltv0");
+                watch
+                    .settle_multipath("L2: the carrier back", on_ltv0, false)
+                    .await;
+                ip("link set ltv1 down");
+                wait_oper_down("ltv0");
+                watch
+                    .settle_multipath("L2: a dead link-down nexthop", on_ltv2, true)
+                    .await;
+                ran.push("L2");
+            }
+
+            ip("link set ltv1 up");
+            wait_oper_up("ltv0");
+            ip("route del default metric 50");
+            ip("route add default via 192.0.2.1 dev ltv0 metric 50");
+            ip("route add default via 198.51.100.1 dev ltv2 metric 100");
+            assert_eq!(watch.settle("the single-path routes").await, *on_ltv0);
+            if changed {
+                ip("link set ltv1 down");
+                wait_oper_down("ltv0");
+                assert_eq!(
+                    watch.settle("L3: a dead link-down route").await,
+                    *on_ltv2,
+                    "the kernel and the reading skip the dead route"
+                );
+                ran.push("L3");
+                assert!(set_ignore_linkdown("0"), "the sysctl goes back");
+                ip("link set ltv1 up");
+                wait_oper_up("ltv0");
+                assert_eq!(watch.settle("L4: the carrier back").await, *on_ltv0);
+            }
+            ip("link set ltv1 down");
+            wait_oper_down("ltv0");
+            assert_eq!(
+                watch.settle("L4: a link-down route").await,
+                down_ltv0,
+                "the kernel and the reading keep the link-down route"
+            );
+            ran.push("L4");
+            println!("the link-down steps that ran: {}", ran.join(" "));
+
+            ip("link set ltv1 up");
+            wait_oper_up("ltv0");
+            ip("route del default via 192.0.2.1 dev ltv0 metric 50");
+            ip("route del default via 198.51.100.1 dev ltv2 metric 100");
+            assert_eq!(watch.settle("after the link-down steps").await, *on_ltv0);
         }
 
         /// A full socket buffer of the follower. The kernel loses
