@@ -370,7 +370,7 @@ async fn open_feed(
 ///
 /// A holder that closes the feed after the first part ended:
 /// [`FeedError::Ended`]. A close before the first part is a failure of the
-/// feed, as a holder whose watch fails closes there too.
+/// feed. A holder whose watch fails closes there too.
 async fn read_list(connection: &mut HolderConnection) -> Result<FeedList, FeedError> {
     let mut list = FeedList::default();
     let mut first = true;
@@ -1307,7 +1307,7 @@ mod tests {
     /// holder.
     ///
     /// After a feed break the mirror holds session 1. The next feed sends a
-    /// complete list with session 2 and one end record, and the holder then
+    /// complete list with session 2 and one end record. The holder then
     /// closes the feed. The test runs on one thread, so the close comes
     /// before the Service reads the list. The list replaces the rows. The
     /// confirmation of the end line then fails on the closed connection,
