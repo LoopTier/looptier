@@ -1,0 +1,605 @@
+//! Command-line tests of the watches that follow the holder mirror:
+//! `process list --watch` and `terminal list --watch`.
+//!
+//! A watch runs as a child `lptr` process with a piped output against the
+//! data directory of the Target. The Target starts its session holder
+//! from the `lptr` binary of this build. A Controller makes the changes:
+//! terminal sessions and exec children on the Target. The restart case
+//! runs the Target as its own process and stops it.
+
+mod common;
+
+use common::ServiceProcess;
+use common::holders::{HolderGuard, alive, holder_pids, send_signal, wait_until};
+use common::seeded::{Markers, write_trust};
+use common::services::{Fixture, Guard, Output, Service, wait_for_output};
+use common::watch::WatchChild;
+use common::write_identity;
+use lptr::i18n::Catalog;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The bound of a change line after its event (PRD SC-6).
+const LINE_BOUND: Duration = Duration::from_secs(1);
+
+/// The bound of a snapshot and of one command of a case.
+const START_BOUND: Duration = Duration::from_secs(30);
+
+/// The bound of a line that a case waits for after a slow step.
+const STEP_BOUND: Duration = Duration::from_secs(10);
+
+/// The bound in which no further line may come.
+const QUIET: Duration = Duration::from_millis(400);
+
+/// One line of a JSON watch as a value.
+fn json(line: &str) -> serde_json::Value {
+    serde_json::from_str(line).unwrap_or_else(|error| panic!("a JSON line: {line:?}: {error}"))
+}
+
+/// The kind word and the row of one row line, or a panic.
+fn row_of(line: &str) -> (String, serde_json::Value) {
+    let value = json(line);
+    assert_eq!(value["event"], "change", "a change line: {line}");
+    let kind = value["kind"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a row line: {line}"))
+        .to_string();
+    (kind, value["row"].clone())
+}
+
+/// The sorted keys of one JSON object.
+fn keys_of(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+/// A text with each run of spaces as one space.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Run one `terminal` command of the first Controller on the Target and
+/// require success.
+async fn terminal(fixture: &Fixture, arguments: &[&str]) -> Output {
+    let prefix = fixture.target_prefix();
+    let mut all = vec!["terminal", arguments[0], prefix.as_str()];
+    all.extend_from_slice(&arguments[1..]);
+    let output = fixture.controller_run(0, &all).await;
+    assert_eq!(output.code, 0, "{arguments:?}: {}", output.stderr);
+    output
+}
+
+/// Create a detached session of `/bin/sh` with a name.
+async fn new_session(fixture: &Fixture, name: &str) {
+    terminal(
+        fixture,
+        &["new", "-d", "--name", name, "--shell", "/bin/sh"],
+    )
+    .await;
+}
+
+/// Wait until the Service holds a number of watches.
+async fn wait_watches(daemon: &lptr_daemon::Daemon, count: usize) {
+    let deadline = Instant::now() + START_BOUND;
+    while daemon.changes().open_watches() != count {
+        assert!(Instant::now() < deadline, "{count} watches run");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Read the snapshot of a JSON watch.
+fn snapshot(watch: &mut WatchChild) -> serde_json::Value {
+    let (_, line) = watch.next(START_BOUND);
+    let value = json(&line);
+    assert_eq!(value["event"], "snapshot", "the snapshot first: {line}");
+    value
+}
+
+/// Check that a line came within the bound of an event.
+fn in_time(at: Instant, event: Instant, what: &str) {
+    let late = at.saturating_duration_since(event);
+    assert!(
+        late <= LINE_BOUND,
+        "{what}: the line came {late:?} after its event"
+    );
+}
+
+/// `process list --watch --json` and `terminal list --watch --json` follow
+/// the holder mirror of the Target.
+///
+/// No holder runs at the start, so the terminal snapshot names the holder
+/// `absent`. A new session starts the holder. The terminal watch then
+/// prints the `holder` line `running` and the session `added`. The
+/// process watch prints the session `added`. An exec child in the session
+/// gives `added` and, at its end, `removed` on the process watch alone. The
+/// stop of the session gives `removed` on both. Each line comes within one
+/// second of its event. The rows of the process watch carry the keys of
+/// the one-shot `process list --json` rows.
+///
+/// A process row has no field for the end of its process. The `removed`
+/// line thus marks the end of the child.
+///
+/// Falsification: let `ProcessListView::apply` keep a removed row. The
+/// child `removed` assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holder_changes() {
+    let fixture = Fixture::start(1).await;
+    let target = fixture.target.dir();
+    let daemon = Arc::clone(fixture.target.daemon());
+    let mut processes = WatchChild::spawn(target, &["process", "list", "--watch", "--json"], "C");
+    let mut sessions = WatchChild::spawn(target, &["terminal", "list", "--watch", "--json"], "C");
+    assert_eq!(snapshot(&mut processes)["processes"], serde_json::json!([]));
+    let first = snapshot(&mut sessions);
+    assert_eq!(first["holder"], "absent", "no holder runs yet: {first}");
+    assert_eq!(first["sessions"], serde_json::json!([]));
+    wait_watches(&daemon, 2).await;
+
+    new_session(&fixture, "w").await;
+    let started = Instant::now();
+    let (at, line) = sessions.next(STEP_BOUND);
+    assert_eq!(
+        line, "{\"event\":\"change\",\"field\":\"holder\",\"value\":\"running\"}\n",
+        "the holder line first"
+    );
+    in_time(at, started, "the holder line");
+    let (at, line) = sessions.next(STEP_BOUND);
+    let (kind, session_row) = row_of(&line);
+    assert_eq!(
+        (kind.as_str(), &session_row["name"]),
+        ("added", &serde_json::json!("w"))
+    );
+    in_time(at, started, "the terminal session line");
+    let session_id = session_row["id"]
+        .as_str()
+        .expect("a session ID")
+        .to_string();
+    let (at, line) = processes.next(STEP_BOUND);
+    let (kind, process_row) = row_of(&line);
+    assert_eq!(
+        (kind.as_str(), process_row["id"].as_str()),
+        ("added", Some(session_id.as_str()))
+    );
+    in_time(at, started, "the process session line");
+
+    let one_shot = fixture.target_run(&["process", "list", "--json"]).await;
+    assert_eq!(one_shot.code, 0, "{}", one_shot.stderr);
+    let one_shot: serde_json::Value =
+        serde_json::from_slice(&one_shot.stdout).expect("the one-shot JSON");
+    assert_eq!(
+        keys_of(&process_row),
+        keys_of(&one_shot["processes"][0]),
+        "the process row keys"
+    );
+    assert_eq!(process_row, one_shot["processes"][0], "the row values");
+
+    terminal(
+        &fixture,
+        &["exec", "--session", "w", "--async", "--", "sleep", "0.5"],
+    )
+    .await;
+    let begun = Instant::now();
+    let (at, line) = processes.next(STEP_BOUND);
+    let (kind, child_row) = row_of(&line);
+    assert_eq!(kind, "added", "the child starts: {line}");
+    assert_eq!(
+        child_row["session"],
+        session_id.as_str(),
+        "the child names its session"
+    );
+    let mut child_keys = keys_of(&process_row);
+    child_keys.push("session".to_string());
+    child_keys.sort();
+    assert_eq!(keys_of(&child_row), child_keys, "the child row keys");
+    in_time(at, begun, "the child line");
+    let (at, line) = processes.next(STEP_BOUND);
+    let (kind, ended) = row_of(&line);
+    assert_eq!(
+        (kind.as_str(), &ended["id"]),
+        ("removed", &child_row["id"]),
+        "the child ends"
+    );
+    let end = begun + Duration::from_millis(500);
+    in_time(at, end, "the end of the child");
+
+    terminal(&fixture, &["stop", "w"]).await;
+    let stopped = Instant::now();
+    for (watch, label) in [(&mut processes, "process"), (&mut sessions, "terminal")] {
+        let (at, line) = watch.next(STEP_BOUND);
+        let (kind, row) = row_of(&line);
+        assert_eq!(
+            (kind.as_str(), row["id"].as_str()),
+            ("removed", Some(session_id.as_str())),
+            "{label}: the session ends"
+        );
+        in_time(at, stopped, label);
+        assert!(
+            watch.try_next(QUIET).is_none(),
+            "{label}: one line per change: {:?}",
+            watch.seen
+        );
+    }
+    assert_eq!(
+        sessions.seen.len(),
+        4,
+        "the terminal watch saw no child: {:?}",
+        sessions.seen
+    );
+}
+
+/// The count of the next `processes` line of a status watch.
+///
+/// The commands of the Controller open a Session to the Target. The
+/// status watch thus also prints the lines of the Session fields. The
+/// call passes over them.
+fn next_processes(status: &mut WatchChild) -> u64 {
+    loop {
+        let (_, line) = status.next(STEP_BOUND);
+        let value = json(&line);
+        if value["field"] == "processes" {
+            return value["value"].as_u64().expect("a count");
+        }
+    }
+}
+
+/// Ten exec children that end at once give ten `removed` lines in order.
+///
+/// Two process watches and one status watch run. Ten asynchronous
+/// children start one after another, and each one waits for one file. The
+/// case creates the file, so all ten end at once. Each process watch
+/// prints ten `added` lines and ten `removed` lines, one per child, none
+/// merged. Both process watches print the same order: the order of the
+/// holder events. The status watch prints the counts 2 to 11 and then 10
+/// down to 1, one line per event.
+///
+/// Falsification: let the relay of a watch pass over an event that
+/// waits behind the event that it sends. Two events then make one line,
+/// and the count assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burst_in_order() {
+    let fixture = Fixture::start(1).await;
+    let target = fixture.target.dir();
+    let daemon = Arc::clone(fixture.target.daemon());
+    new_session(&fixture, "w").await;
+    let mut first = WatchChild::spawn(target, &["process", "list", "--watch", "--json"], "C");
+    let mut second = WatchChild::spawn(target, &["process", "list", "--watch", "--json"], "C");
+    let mut status = WatchChild::spawn(target, &["status", "--watch", "--json"], "C");
+    for watch in [&mut first, &mut second] {
+        let rows = snapshot(watch)["processes"].as_array().map_or(0, Vec::len);
+        assert_eq!(rows, 1, "the session alone");
+    }
+    assert_eq!(snapshot(&mut status)["processes"], 1);
+    wait_watches(&daemon, 3).await;
+
+    let work = tempfile::TempDir::new().expect("a work directory");
+    let go = work.path().join("go");
+    let go_text = go.display().to_string();
+    for _ in 0..10 {
+        terminal(
+            &fixture,
+            &[
+                "exec",
+                "--session",
+                "w",
+                "--async",
+                "--",
+                "while",
+                "[",
+                "!",
+                "-e",
+                &go_text,
+                "];",
+                "do",
+                "sleep",
+                "0.05;",
+                "done",
+            ],
+        )
+        .await;
+    }
+    let mut added = Vec::new();
+    for watch in [&mut first, &mut second] {
+        let ids: Vec<String> = (0..10)
+            .map(|_| {
+                let (kind, row) = row_of(&watch.next(STEP_BOUND).1);
+                assert_eq!(kind, "added");
+                row["id"].as_str().expect("an ID").to_string()
+            })
+            .collect();
+        added.push(ids);
+    }
+    assert_eq!(
+        added[0], added[1],
+        "both watches show the starts in one order"
+    );
+    let counts: Vec<u64> = (0..10).map(|_| next_processes(&mut status)).collect();
+    assert_eq!(
+        counts,
+        (2..=11).collect::<Vec<u64>>(),
+        "one count per start"
+    );
+
+    std::fs::write(&go, b"").expect("the file must be written");
+    let mut removed = Vec::new();
+    for watch in [&mut first, &mut second] {
+        let ids: Vec<String> = (0..10)
+            .map(|_| {
+                let (kind, row) = row_of(&watch.next(STEP_BOUND).1);
+                assert_eq!(kind, "removed");
+                row["id"].as_str().expect("an ID").to_string()
+            })
+            .collect();
+        assert!(
+            watch.try_next(QUIET).is_none(),
+            "ten lines, none merged: {:?}",
+            watch.seen
+        );
+        removed.push(ids);
+    }
+    assert_eq!(
+        removed[0], removed[1],
+        "both watches show the ends in one order"
+    );
+    let mut ended = removed[0].clone();
+    ended.sort();
+    let mut started = added[0].clone();
+    started.sort();
+    assert_eq!(ended, started, "one removed line per child");
+    let counts: Vec<u64> = (0..10).map(|_| next_processes(&mut status)).collect();
+    assert_eq!(
+        counts,
+        (1..=10).rev().collect::<Vec<u64>>(),
+        "one count per end"
+    );
+    while let Some((_, line)) = status.try_next(QUIET) {
+        assert_ne!(
+            json(&line)["field"],
+            "processes",
+            "no further count: {line}"
+        );
+    }
+    terminal(&fixture, &["stop", "w"]).await;
+}
+
+/// The pipe form of `process list --watch`: the table once, then one row
+/// line per change.
+///
+/// The table is the table of the one-shot command, with its header and
+/// no CHANGE column. An exec child then gives the header of the change
+/// lines once and the row line `added`. Its end gives the row line
+/// `removed`. Each row line holds the kind word first and then the cells
+/// of the one-shot row. The words come from the catalog of the locale:
+/// the case runs a second watch under `de_DE.UTF-8`.
+///
+/// Falsification: let `change_lines` print its header before every row
+/// line. The line after `added` is then the header, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipe_rows() {
+    let fixture = Fixture::start(1).await;
+    let target = fixture.target.dir();
+    let daemon = Arc::clone(fixture.target.daemon());
+    new_session(&fixture, "w").await;
+    let table = fixture.target_run(&["process", "list"]).await;
+    assert_eq!(table.code, 0, "{}", table.stderr);
+    let table = table.lines();
+    assert_eq!(table.len(), 2, "a header and the session: {table:?}");
+
+    let mut english = WatchChild::spawn(target, &["process", "list", "--watch"], "C");
+    let mut german = WatchChild::spawn(target, &["process", "list", "--watch"], "de_DE.UTF-8");
+    let de = Catalog::load(&["de".parse().expect("a language tag")]);
+    let en = Catalog::english();
+    let german_table = fixture
+        .target_run_in_locale("de_DE.UTF-8", &["process", "list"])
+        .await
+        .lines();
+    for (watch, expected, cat) in [
+        (&mut english, &table, &en),
+        (&mut german, &german_table, &de),
+    ] {
+        let printed: Vec<String> = (0..expected.len())
+            .map(|_| watch.next(START_BOUND).1.trim_end().to_string())
+            .collect();
+        assert_eq!(&printed, expected, "the table once");
+        let change = cat.get("header-change");
+        assert!(
+            !printed[0].contains(&change),
+            "no CHANGE column in the table"
+        );
+    }
+    wait_watches(&daemon, 2).await;
+
+    let mut running = fixture.start_exec(0, &["--", "sleep", "30"]);
+    fixture.wait_entries(2).await;
+    let one_shot = fixture.target_run(&["process", "list"]).await.lines();
+    let german_one_shot = fixture
+        .target_run_in_locale("de_DE.UTF-8", &["process", "list"])
+        .await
+        .lines();
+    // The end of the client ends the child. The session stays.
+    running.end();
+    fixture.wait_entries(1).await;
+    for (watch, rows, cat) in [
+        (&mut english, &one_shot, &en),
+        (&mut german, &german_one_shot, &de),
+    ] {
+        let child_row = squash(&rows[2]);
+        let header = squash(&format!("{} {}", cat.get("header-change"), rows[0]));
+        let (_, line) = watch.next(STEP_BOUND);
+        assert_eq!(squash(&line), header, "the header of the change lines");
+        for key in ["kind-change-added", "kind-change-removed"] {
+            let (_, line) = watch.next(STEP_BOUND);
+            assert_eq!(
+                squash(&line),
+                format!("{} {child_row}", cat.get(key)),
+                "the row line {key}"
+            );
+        }
+        assert!(
+            watch.try_next(QUIET).is_none(),
+            "one line per change: {:?}",
+            watch.seen
+        );
+    }
+}
+
+/// Start the Target as its own process with the grant of the Controller.
+fn start_target(target_dir: &Path, controller: &Service) -> ServiceProcess {
+    let target = ServiceProcess::builder(target_dir)
+        .without_local_discovery()
+        .start();
+    controller.seed_peer_process(target_dir, "target", target.port);
+    target
+}
+
+/// Run one `lptr` command of the Controller and require success.
+async fn controller_run(controller: &Service, arguments: &[&str]) {
+    let mut command = Fixture::command(controller.dir(), "C");
+    command.args(arguments);
+    let output = wait_for_output(Guard::new(command.spawn().expect("lptr must start"))).await;
+    assert_eq!(output.code, 0, "{arguments:?}: {}", output.stderr);
+}
+
+/// The session IDs of one snapshot, sorted.
+fn ids_of(rows: &serde_json::Value) -> Vec<String> {
+    let mut ids: Vec<String> = rows
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+/// A Service restart, and a new watch after it.
+///
+/// The Target runs as its own process with two sessions. The SIGTERM of
+/// the Service ends the open watch with one `lost` line and exit code 3.
+/// The watch ends for good. A new Service then starts. Its new watches
+/// list the two sessions of the holder in their snapshots. The Service
+/// rebuilds the mirror before the snapshot. On Linux the case then also
+/// ends the holder before a restart. The snapshots then list no session,
+/// and the `holder` field reads `absent`.
+///
+/// Falsification: skip the mirror refresh before the snapshot of the two
+/// views (`refresh_mirror_first` gives false). The new snapshot then
+/// lists no session, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_after_restart() {
+    let mut controller = Service::start();
+    controller.serve_ipc();
+    let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let _guard = HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
+    write_identity(target_dir.path());
+    write_trust(
+        target_dir.path(),
+        &[(
+            controller.dir(),
+            Markers {
+                grant: Some(1_789_000_000),
+                link: None,
+            },
+        )],
+    );
+    let mut target = start_target(target_dir.path(), &controller);
+    let (target_id, _) = common::seeded::identity_id(target_dir.path());
+    let prefix = target_id[..12].to_string();
+    for name in ["a", "b"] {
+        controller_run(
+            &controller,
+            &[
+                "terminal", "new", &prefix, "-d", "--name", name, "--shell", "/bin/sh",
+            ],
+        )
+        .await;
+    }
+    let mut old = WatchChild::spawn(
+        target_dir.path(),
+        &["process", "list", "--watch", "--json"],
+        "C",
+    );
+    let before = ids_of(&snapshot(&mut old)["processes"]);
+    assert_eq!(before.len(), 2, "two sessions: {before:?}");
+
+    send_signal(target.pid(), libc::SIGTERM);
+    assert!(target.wait(STEP_BOUND).is_some(), "the Service stops");
+    let (_, lost) = old.next(STEP_BOUND);
+    assert_eq!(
+        lost,
+        "{\"event\":\"lost\",\"reason\":\"service_stopped\"}\n"
+    );
+    assert_eq!(
+        old.wait(STEP_BOUND).code(),
+        Some(3),
+        "the stopped Service code"
+    );
+    let holders = holder_pids(target_dir.path());
+    assert_eq!(holders.len(), 1, "the holder runs on");
+
+    let target = start_target(target_dir.path(), &controller);
+    let mut processes = WatchChild::spawn(
+        target_dir.path(),
+        &["process", "list", "--watch", "--json"],
+        "C",
+    );
+    let mut sessions = WatchChild::spawn(
+        target_dir.path(),
+        &["terminal", "list", "--watch", "--json"],
+        "C",
+    );
+    assert_eq!(
+        ids_of(&snapshot(&mut processes)["processes"]),
+        before,
+        "the process snapshot"
+    );
+    let listed = snapshot(&mut sessions);
+    assert_eq!(ids_of(&listed["sessions"]), before, "the terminal snapshot");
+    assert_eq!(listed["holder"], "running");
+    assert!(
+        old.try_next(QUIET).is_none(),
+        "the old watch does not connect again"
+    );
+    drop(processes);
+    drop(sessions);
+
+    if cfg!(target_os = "linux") {
+        let mut target = target;
+        send_signal(target.pid(), libc::SIGTERM);
+        assert!(target.wait(STEP_BOUND).is_some(), "the Service stops");
+        for pid in &holders {
+            send_signal(*pid, libc::SIGTERM);
+        }
+        assert!(
+            wait_until(STEP_BOUND, || holders.iter().all(|pid| !alive(*pid))),
+            "the holder ends"
+        );
+        let _target = start_target(target_dir.path(), &controller);
+        let mut processes = WatchChild::spawn(
+            target_dir.path(),
+            &["process", "list", "--watch", "--json"],
+            "C",
+        );
+        let mut sessions = WatchChild::spawn(
+            target_dir.path(),
+            &["terminal", "list", "--watch", "--json"],
+            "C",
+        );
+        assert_eq!(snapshot(&mut processes)["processes"], serde_json::json!([]));
+        let listed = snapshot(&mut sessions);
+        assert_eq!(
+            listed["sessions"],
+            serde_json::json!([]),
+            "no session: {listed}"
+        );
+        assert_eq!(listed["holder"], "absent", "no holder: {listed}");
+    }
+}
