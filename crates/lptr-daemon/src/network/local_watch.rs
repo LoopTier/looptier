@@ -310,12 +310,13 @@ async fn follow_source(
             return Ok(());
         };
         let _gate = daemon.local_gate().lock().await;
-        let next = match notice {
+        // Each arm publishes. Off Linux the match has one arm, and a
+        // match that only gives back its binding fails clippy there.
+        match notice {
             #[cfg(target_os = "linux")]
-            Notice::Read => kernel::read_fresh().await?,
-            Notice::Reading(reading) => reading,
-        };
-        publish(&daemon, reading, next);
+            Notice::Read => publish(&daemon, reading, kernel::read_fresh().await?),
+            Notice::Reading(next) => publish(&daemon, reading, next),
+        }
     }
 }
 
