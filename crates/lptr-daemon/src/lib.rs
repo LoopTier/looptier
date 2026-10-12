@@ -2545,7 +2545,7 @@ impl Daemon {
     ///
     /// The caller holds the source gate. The follower keeps the reading
     /// and publishes it when it changed. The answer is false when no
-    /// follower with a source runs: the caller then gives the reading to
+    /// follower with a source runs. The caller then gives the reading to
     /// the registry itself.
     pub(crate) fn give_local_reading(&self, reading: &network::local_status::LocalProbe) -> bool {
         let running = self

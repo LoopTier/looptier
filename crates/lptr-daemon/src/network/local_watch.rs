@@ -184,8 +184,8 @@ impl LocalWatch {
         }
         let source = open_kernel(daemon, &reading).await;
         // Linux always has the kernel source, so no source there means a
-        // failed open. The follower then counts as failed: a watch that
-        // gets it ends with the lag end, and the next holder starts afresh.
+        // failed open. The follower then counts as failed. A watch that
+        // gets it ends with the lag end. The next holder starts afresh.
         if cfg!(target_os = "linux") && source.is_none() {
             failed.store(true, Ordering::SeqCst);
         }
@@ -403,7 +403,7 @@ async fn follow_source(
 /// The caller holds the source gate. `read` is the fresh read of the
 /// host. With `settle`, the call reads the host once more right after the
 /// first read, with the same read. `publish` drops a reading equal to the
-/// last one, so the settle read gives a change only when the host
+/// last one. The settle read thus gives a change only when the host
 /// changed. A failed read ends the follower.
 #[cfg(target_os = "linux")]
 async fn read_at_notice<F, R>(
@@ -508,9 +508,10 @@ mod kernel {
 
     /// The dump requests in their order: the kind and the body of each.
     ///
-    /// The link dump goes first. It waits for the routing lock, so the
-    /// address dump and the route dump see a route removal that a delete
-    /// started under that lock. The module doc names the kernel lines.
+    /// The link dump goes first. It waits for the routing lock. The
+    /// address dump and the route dump then see a route removal that a
+    /// delete started under that lock. The module doc names the kernel
+    /// lines.
     const DUMP_REQUESTS: [(u16, &[u8]); 3] = [
         (RTM_GETLINK, &[0; LINK_BYTES]),
         (RTM_GETADDR, &[AF_INET, 0, 0, 0, 0, 0, 0, 0]),
@@ -736,7 +737,7 @@ mod kernel {
     /// Each nexthop is an `rtnexthop` (length, flags, hops, link index)
     /// with its own attributes after it. The choice is the first nexthop
     /// without the dead mark. A nexthop whose link has no carrier stays a
-    /// choice when it has no dead mark, as the kernel still uses it. When
+    /// choice without the dead mark. The kernel still uses it. When
     /// every nexthop is dead, the choice is the first one.
     fn multipath_link(value: &[u8]) -> Option<u32> {
         let mut first = None;
@@ -1288,8 +1289,8 @@ mod kernel {
         }
 
         /// The dump asks for the links first. The link dump waits for the
-        /// routing lock, so the address and route dumps see a route
-        /// removal that a delete started under that lock.
+        /// routing lock. The address and route dumps then see a route
+        /// removal under that lock.
         ///
         /// Falsification: put the route request first in `DUMP_REQUESTS`.
         /// The case goes RED.
@@ -1600,10 +1601,11 @@ mod kernel {
                 (followed, self.current.clone(), Some(one_shot))
             }
 
-            /// Take the changes until the watch reading, the reading of
-            /// the follower, and a one-shot read all show `expected` under
-            /// a multipath route. The kernel must use that nexthop for
-            /// some flows. With `only`, it must use it for every flow.
+            /// Take the changes until three readings show `expected` under
+            /// a multipath route. These are the watch reading, the reading
+            /// of the follower, and a one-shot read. The kernel must use
+            /// that nexthop for some flows. With `only`, it must use it for
+            /// every flow.
             async fn settle_multipath(&mut self, step: &str, expected: &LocalProbe, only: bool) {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 loop {
@@ -1925,8 +1927,8 @@ mod kernel {
         /// same size then shows the loss, inside a bound.
         ///
         /// The kernel always queues a message to an empty socket. A loss
-        /// thus comes with at least one queued message, and that message
-        /// also gives a read (`net/netlink/af_netlink.c:1386-1395` and
+        /// thus comes with at least one queued message. That message also
+        /// gives a read (`net/netlink/af_netlink.c:1386-1395` and
         /// `:350-370` at v6.12). The final reading alone therefore cannot
         /// show a dropped loss mark. The witness shows it.
         ///
