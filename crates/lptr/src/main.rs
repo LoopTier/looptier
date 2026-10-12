@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use lptr::client::{self, ClientError};
 use lptr::defaults;
 use lptr::i18n::Catalog;
-use lptr::watch::{ListWatch, SnapshotView};
 use lptr::service_manager::logs::{LogsArgs, Since};
+use lptr::watch::ListWatch;
 use lptr_daemon::{Daemon, DaemonError};
 use lptr_ipc::*;
 use lptr_log::{LogLevel, ShortId, catalog as log_lines, emit};
@@ -1525,13 +1525,28 @@ fn main() {
                 json,
                 watch,
             } => {
-                // The watch of the own sessions follows the holder mirror. Its
-                // view is not built yet, so the flag stops with a clear text.
+                // The watch follows the holder mirror of this Point alone. A
+                // Point or a network names a remote Point: a usage error.
                 if watch {
-                    action_usage(
-                        "terminal",
-                        "list",
-                        cat.get("error-terminal-list-watch-later"),
+                    if !point.is_empty() || network.network.is_some() {
+                        action_usage(
+                            "terminal",
+                            "list",
+                            cat.get("error-terminal-list-watch-point"),
+                        );
+                    }
+                    let params = encode_body(&PointParams {
+                        point: String::new(),
+                        network: None,
+                    })
+                    .unwrap_or_default();
+                    cmd_watch(
+                        &cat,
+                        &data_dir,
+                        CMD_TERMINAL_LIST,
+                        params,
+                        json,
+                        &mut ListWatch::new(commands::terminal::session_list_form()),
                     );
                 }
                 let (point, _) = defaults::split_point(point, 0);
@@ -1630,10 +1645,7 @@ fn main() {
                         CMD_PROCESS_LIST,
                         params.unwrap_or_default(),
                         json,
-                        &mut SnapshotView::new(
-                            commands::process::process_list_json,
-                            commands::process::process_list_table,
-                        ),
+                        &mut ListWatch::new(commands::process::process_list_form()),
                     );
                 }
                 cmd_ipc_with_params(

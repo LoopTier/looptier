@@ -418,7 +418,6 @@ async fn pipe_lines() {
 
     let mut watch = WatchChild::spawn(target, &["status", "--watch"], "C");
     let mut german = WatchChild::spawn(target, &["status", "--watch"], "de_DE.UTF-8");
-    let mut processes = WatchChild::spawn(target, &["process", "list", "--watch"], "C");
     let table = watch.table();
     let stable = |lines: &[String]| -> Vec<String> {
         lines
@@ -432,17 +431,6 @@ async fn pipe_lines() {
     assert_ne!(opened, one_shot, "the Session shows in the table");
     let german_table = german.table_until("Prozesse");
     assert!(!german_table.is_empty(), "the German table prints");
-    let (_, process_table) = processes.next(START_BOUND);
-    let catalog = Catalog::english();
-    assert_eq!(
-        process_table.trim_end(),
-        catalog.msg_no_processes(),
-        "the process watch prints its table once"
-    );
-    assert!(
-        !process_table.contains("CHANGE"),
-        "no change column in the table"
-    );
 
     let running = fixture.start_exec(0, &["--", "sleep", "30"]);
     let (_, line) = watch.next(START_BOUND);
@@ -460,10 +448,6 @@ async fn pipe_lines() {
     assert_eq!(line.trim_end(), de.status_processes_line(1));
     let (_, line) = german.next(START_BOUND);
     assert_eq!(line.trim_end(), de.status_processes_line(0));
-    assert!(
-        processes.try_next(Duration::from_millis(300)).is_none(),
-        "the process watch stays silent until its rows follow the holder"
-    );
 }
 
 impl WatchChild {

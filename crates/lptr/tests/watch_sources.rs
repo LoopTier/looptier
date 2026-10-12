@@ -229,14 +229,15 @@ fn keys_of(value: &serde_json::Value) -> Vec<String> {
     keys
 }
 
-/// Each of the nine watches opens against a Service. Eight print the
+/// Each of the nine watches opens against a Service. Each prints the
 /// snapshot first, with the keys of the one-shot `--json` object.
+/// `terminal list --watch` follows this Point. Its one-shot form reads a
+/// remote Point, with the same keys. With a Point or a network,
 /// `terminal list --watch` stops with the usage error and the catalog
-/// text. Its view of the holder mirror is not built yet. It opens no
-/// watch on the Service.
+/// text, and it opens no watch on the Service.
 ///
-/// Falsification: let `terminal list --watch` run the watch runner in
-/// `main.rs`. The Service answers `unknown_command`, and the refusal
+/// Falsification: let `terminal list --watch` with a Point run the watch
+/// runner in `main.rs`. The Service answers bad params, and the refusal
 /// assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_watch_opens_against_a_service() {
@@ -298,10 +299,43 @@ async fn every_watch_opens_against_a_service() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let refusal = Catalog::english().get("error-terminal-list-watch-later");
+    let mut one_shot = Fixture::command(controller.dir(), "C");
+    one_shot.args(["terminal", "list", &prefix, "--json"]);
+    let output = common::services::wait_for_output(Guard::new(
+        one_shot.spawn().expect("the lptr binary must start"),
+    ))
+    .await;
+    assert_eq!(output.code, 0, "terminal list --json: {}", output.stderr);
+    let one_shot: serde_json::Value =
+        serde_json::from_str(&output.stdout_text()).expect("one JSON object");
+    let terminal = ["terminal", "list", "--watch", "--json"];
+    let mut watch = FirstLine::spawn(controller.dir(), &terminal);
+    let first = watch.first(&terminal);
+    let snapshot: serde_json::Value = serde_json::from_str(&first).expect("one JSON line");
+    assert_eq!(snapshot["event"], "snapshot", "terminal list: {first}");
+    assert_eq!(
+        keys_of(&snapshot),
+        keys_of(&one_shot),
+        "terminal list: the snapshot keys equal the one-shot keys"
+    );
+    drop(watch);
+    let deadline = Instant::now() + START_BOUND;
+    while controller.daemon().changes().open_watches() != 0 {
+        assert!(Instant::now() < deadline, "the Service releases the watch");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let refusal = Catalog::english().get("error-terminal-list-watch-point");
     for args in [
-        &["terminal", "list", "--watch"][..],
-        &["terminal", "list", "--watch", "--json"][..],
+        &["terminal", "list", &prefix, "--watch"][..],
+        &[
+            "terminal",
+            "list",
+            "--network",
+            "local",
+            "--watch",
+            "--json",
+        ][..],
     ] {
         let mut watch = FirstLine::spawn(controller.dir(), args);
         let (code, stderr) = watch.end();

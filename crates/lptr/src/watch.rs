@@ -99,54 +99,6 @@ pub trait WatchView {
     }
 }
 
-/// The view of a command whose change lines are not built yet.
-///
-/// The view prints the snapshot in the one-shot form of the command: the
-/// `--json` object, or the table. It keeps no state for a change. The
-/// Service sends no change for such a command yet, so the watch stays
-/// silent after the snapshot. The view of each list command replaces
-/// this one when its change source exists.
-pub struct SnapshotView<R> {
-    /// The decoded snapshot.
-    result: Option<R>,
-    /// The JSON object of the one-shot `--json` form.
-    json: fn(&R) -> serde_json::Value,
-    /// The table of the one-shot form.
-    table: fn(&Catalog, &R) -> String,
-}
-
-impl<R> SnapshotView<R> {
-    /// Build the view from the two one-shot forms of the command.
-    pub fn new(json: fn(&R) -> serde_json::Value, table: fn(&Catalog, &R) -> String) -> Self {
-        Self {
-            result: None,
-            json,
-            table,
-        }
-    }
-}
-
-impl<R: serde::de::DeserializeOwned> WatchView for SnapshotView<R> {
-    fn snapshot(&mut self, body: &[u8]) -> Result<serde_json::Value, ClientError> {
-        let result: R =
-            decode_body(body).map_err(|error| ClientError::Protocol(error.to_string()))?;
-        let value = (self.json)(&result);
-        self.result = Some(result);
-        Ok(value)
-    }
-
-    fn change(&mut self, _cat: &Catalog, _change: &ChangeBody) -> Result<Vec<String>, ClientError> {
-        Ok(Vec::new())
-    }
-
-    fn write_table(&self, cat: &Catalog, out: &mut dyn Write) -> std::io::Result<()> {
-        match &self.result {
-            Some(result) => out.write_all((self.table)(cat, result).as_bytes()),
-            None => Ok(()),
-        }
-    }
-}
-
 /// The kind word of a row change in the language of the person.
 pub fn kind_word(cat: &Catalog, kind: ChangeKind) -> String {
     match kind {
