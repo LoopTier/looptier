@@ -171,6 +171,7 @@ fn mirror_entry(id: &str) -> HolderEntry {
         session: None,
         child: false,
         handle: None,
+        summary: None,
     }
 }
 

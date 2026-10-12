@@ -29,7 +29,9 @@ use std::time::Duration;
 
 use lptr_cap_terminal::client::{HolderConnection, connect};
 use lptr_cap_terminal::holder::HolderError;
-use lptr_cap_terminal::session_msg::{ChildEnd, ChildSummary, SessionMsg, SessionSummary};
+use lptr_cap_terminal::session_msg::{
+    ChildEnd, ChildSummary, HolderState, SessionMsg, SessionSummary,
+};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -272,6 +274,7 @@ async fn follow_holder(
 ) {
     match open_feed(&data_dir).await {
         Ok((mut connection, list, deadline)) => {
+            processes.set_holder_state(HolderState::Running);
             processes.mirror_replace(list.entries);
             // A confirmation that did not go out ends the feed at once. So
             // does a holder that reads no confirmation before the bound.
@@ -292,7 +295,13 @@ async fn follow_holder(
                 ),
             }
         }
-        Err(FeedError::Holder(HolderError::NotRunning { .. })) => processes.mirror_clear(),
+        Err(FeedError::Holder(HolderError::NotRunning { .. })) => {
+            processes.set_holder_state(HolderState::Absent);
+            processes.mirror_clear();
+        }
+        Err(FeedError::Holder(HolderError::Version { .. })) => {
+            processes.set_holder_state(HolderState::NeedsRestart);
+        }
         Err(error) => tracing::debug!("the registry mirror has no feed: {error}"),
     }
     report.send_replace(FeedState::Ended);
@@ -485,6 +494,7 @@ pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
         session: (!child.ephemeral).then(|| child.session.clone()),
         child: true,
         handle: child.handle.clone(),
+        summary: None,
     }
 }
 
@@ -506,6 +516,7 @@ pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
         session: None,
         child: false,
         handle: None,
+        summary: Some(Box::new(summary.clone())),
     }
 }
 
@@ -647,6 +658,9 @@ mod tests {
     /// closes its feed leaves the rows. A Point without a holder then
     /// empties the mirror.
     ///
+    /// The start of each feed sets the holder state: absent without a
+    /// holder, running with one.
+    ///
     /// Falsification: let `run_feed` pass over a message out of order. The
     /// feed then goes on, and the wait for its end goes RED. Let `run_feed` empty the mirror at its end. The rows after the
     /// feed out of order then go, and that assertion goes RED.
@@ -660,6 +674,7 @@ mod tests {
         processes.mirror_add(session_entry(&summary("0000000a")));
         assert!(!mirror.ensure().await, "no holder runs");
         assert!(mirrored(&processes).is_empty(), "no holder, no session");
+        assert_eq!(processes.holder_state(), HolderState::Absent);
 
         let mut scripts = scripted_holder(&data_dir);
         let (ensure, script) = start_feed(&mirror, &mut scripts).await;
@@ -680,6 +695,11 @@ mod tests {
         }
         assert!(ensure.await.expect("the task must end"), "the feed runs");
         assert_eq!(mirrored(&processes), ["00000001", "00000002", "00000003"]);
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a feed start sets the holder state"
+        );
         let _ = script.send(Some(SessionMsg::SessionAdded {
             session: summary("00000004"),
         }));
@@ -747,6 +767,11 @@ mod tests {
         std::fs::remove_file(socket::socket_path(&data_dir)).expect("the socket must go");
         assert!(!mirror.ensure().await, "no holder answers");
         assert!(mirrored(&processes).is_empty(), "no holder, no session");
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Absent,
+            "no holder after a holder that ran"
+        );
     }
 
     /// One exec child of a feed, of the Controller `peer`.

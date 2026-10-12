@@ -2783,7 +2783,7 @@ async fn next_session_msg(
 
 /// Collect a list answer and its parts into one final.
 async fn collect_list(handle: &mut StreamHandle) -> ServerMsg {
-    use lptr_cap_terminal::session_msg::{HolderState, SessionMsg};
+    use lptr_cap_terminal::session_msg::SessionMsg;
     let mut holder = None;
     let mut sessions = Vec::new();
     loop {
@@ -2819,14 +2819,11 @@ async fn collect_list(handle: &mut StreamHandle) -> ServerMsg {
             break;
         }
     }
-    let holder = match holder {
-        Some(HolderState::Running) => "running",
-        Some(HolderState::Absent) => "absent",
-        Some(HolderState::NeedsRestart) => "needs_restart",
-        None => return exec_session_lost(),
+    let Some(holder) = holder else {
+        return exec_session_lost();
     };
     let result = TerminalListResult {
-        holder: holder.to_string(),
+        holder: holder_word(holder).to_string(),
         sessions,
     };
     match encode_body(&result) {
@@ -2835,8 +2832,20 @@ async fn collect_list(handle: &mut StreamHandle) -> ServerMsg {
     }
 }
 
+/// The word of one holder state in the `terminal_list` reply.
+pub(crate) fn holder_word(state: lptr_cap_terminal::session_msg::HolderState) -> &'static str {
+    use lptr_cap_terminal::session_msg::HolderState;
+    match state {
+        HolderState::Running => "running",
+        HolderState::Absent => "absent",
+        HolderState::NeedsRestart => "needs_restart",
+    }
+}
+
 /// Map one session of a list answer to the entry of the IPC reply.
-fn session_entry(summary: lptr_cap_terminal::session_msg::SessionSummary) -> TerminalSessionEntry {
+pub(crate) fn session_entry(
+    summary: lptr_cap_terminal::session_msg::SessionSummary,
+) -> TerminalSessionEntry {
     TerminalSessionEntry {
         id: summary.id,
         name: summary.name,

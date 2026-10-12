@@ -7,6 +7,7 @@
 //! `process stop` does, through the holder.
 
 use crate::watch::{Change, ChangeHub};
+use lptr_cap_terminal::session_msg::{HolderState, SessionSummary};
 use lptr_ipc::{ProcessEnd, ProcessInfo};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -99,6 +100,10 @@ pub struct HolderEntry {
     /// The handle of an asynchronous exec child. A synchronous child and
     /// a terminal session hold none.
     pub handle: Option<String>,
+    /// The summary of a terminal session, as the holder reported it. The
+    /// `terminal list` watch takes its rows from it. An exec child holds
+    /// none. The box keeps the entry small in a change event.
+    pub summary: Option<Box<SessionSummary>>,
 }
 
 impl HolderEntry {
@@ -206,10 +211,11 @@ struct Ranked<T> {
 
 /// The table of the processes on this Point.
 ///
-/// The table holds plain data behind two locks. One lock covers the mirror
-/// of the holder, and one covers the IDs that a stop ends now. Every call takes a lock, changes the
-/// data, and releases it. No call awaits while it holds a lock, and no
-/// call holds both locks at once.
+/// The table holds plain data behind three locks. One lock covers the
+/// mirror of the holder, and one covers the IDs that a stop ends now. The
+/// third covers the state of the holder. Every call takes a lock, changes
+/// the data, and releases it. No call awaits while it holds a lock, and
+/// no call holds two of the locks at once.
 #[derive(Debug, Default)]
 pub struct ProcessRegistry {
     /// The mirror of the session holder, keyed by the registry ID.
@@ -220,6 +226,9 @@ pub struct ProcessRegistry {
     mirror_changed: Notify,
     /// The IDs of the mirror that a stop ends now.
     stopping: Mutex<HashSet<String>>,
+    /// The state of the session holder at the last start of a feed.
+    /// `None` means that no feed started yet: no holder is known.
+    holder: Mutex<Option<HolderState>>,
     /// The change hub of the watches, once the Service sets it.
     changes: std::sync::OnceLock<Arc<ChangeHub>>,
 }
@@ -434,6 +443,28 @@ impl ProcessRegistry {
             self.publish(Change::MirrorReplaced(Vec::new()));
         }
         self.mirror_changed.notify_waiters();
+    }
+
+    /// Set the state of the session holder, as the start of a feed found
+    /// it.
+    ///
+    /// A new state publishes one mirror change under the lock of the
+    /// state. The same state publishes nothing.
+    pub fn set_holder_state(&self, state: HolderState) {
+        let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        if *holder != Some(state) {
+            *holder = Some(state);
+            self.publish(Change::HolderState(state));
+        }
+    }
+
+    /// The state of the session holder, as the last start of a feed found
+    /// it. Before the first start no holder is known, so it is absent.
+    pub fn holder_state(&self) -> HolderState {
+        self.holder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(HolderState::Absent)
     }
 
     /// Return one entry of the mirror of the holder.
@@ -830,6 +861,7 @@ mod tests {
             session: None,
             child: false,
             handle: None,
+            summary: None,
         }
     }
     /// A stop publishes its mark as two mirror changes. The mark goes on

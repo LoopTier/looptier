@@ -172,6 +172,8 @@ pub enum Change {
     MirrorRemoved(String),
     /// The holder mirror holds exactly these entries.
     MirrorReplaced(Vec<HolderEntry>),
+    /// The start of a feed found the session holder in a new state.
+    HolderState(lptr_cap_terminal::session_msg::HolderState),
     /// A stop of one mirror entry started or ended. While it runs, the
     /// row of the entry shows the `ending` state.
     MirrorStopping {
@@ -226,7 +228,8 @@ impl Change {
             Change::MirrorAdded(_)
             | Change::MirrorRemoved(_)
             | Change::MirrorReplaced(_)
-            | Change::MirrorStopping { .. } => Source::Mirror,
+            | Change::MirrorStopping { .. }
+            | Change::HolderState(_) => Source::Mirror,
             Change::ProfileState { .. } | Change::LocalInterface(_) | Change::LocalLagged => {
                 Source::Network
             }
@@ -954,9 +957,10 @@ impl StatusSets {
             Change::MirrorReplaced(entries) => {
                 self.processes = entries.iter().map(|entry| entry.id.clone()).collect();
             }
-            // The overview counts no stop mark, no network state, and no
-            // route hint.
+            // The overview counts no stop mark, no holder state, no
+            // network state, and no route hint.
             Change::MirrorStopping { .. }
+            | Change::HolderState(_)
             | Change::ProfileState { .. }
             | Change::LocalInterface(_)
             | Change::LocalLagged
@@ -1140,6 +1144,18 @@ impl WatchRow for GrantRequestInfo {
 }
 
 impl WatchRow for ProcessInfo {
+    type Key = String;
+
+    fn key(&self) -> Self::Key {
+        self.id.clone()
+    }
+
+    fn changed_from(&self, before: &Self) -> bool {
+        self != before
+    }
+}
+
+impl WatchRow for TerminalSessionEntry {
     type Key = String;
 
     fn key(&self) -> Self::Key {
@@ -1787,6 +1803,114 @@ impl WatchView for ProcessListView {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The view of `terminal list`
+// ---------------------------------------------------------------------------
+
+/// The rows of `terminal list` among the entries of the mirror: one per
+/// terminal session, in start order.
+fn session_rows<'a>(
+    entries: impl IntoIterator<Item = &'a HolderEntry>,
+) -> Vec<TerminalSessionEntry> {
+    entries
+        .into_iter()
+        .filter_map(|entry| entry.summary.as_deref().cloned())
+        .map(crate::ipc_server::session_entry)
+        .collect()
+}
+
+/// The view of `terminal list` on this Point: the holder mirror.
+///
+/// The watch follows the sessions of this Point alone. A remote Point
+/// has no mirror here. Params that name a Point or a network thus get
+/// the error of bad params. The rows are the terminal sessions of the mirror.
+/// The `holder` field follows the state that the last start of a feed
+/// found.
+struct TerminalListView {
+    /// The params of the command, unchanged.
+    params: Vec<u8>,
+    /// The holder word of the last state.
+    holder: String,
+    /// The rows of the last state, in start order.
+    rows: Vec<TerminalSessionEntry>,
+}
+
+impl TerminalListView {
+    /// A view of the command with these params.
+    fn new(params: Vec<u8>) -> Self {
+        Self {
+            params,
+            holder: String::new(),
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl WatchView for TerminalListView {
+    fn sources(&self) -> &'static [Source] {
+        &[Source::Mirror]
+    }
+
+    fn refresh_mirror_first(&self) -> bool {
+        true
+    }
+
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
+        Box::pin(async move {
+            let params: PointParams = decode_body(&self.params).map_err(|_| invalid_params())?;
+            if !params.point.is_empty() || params.network.is_some() {
+                return Err(invalid_params());
+            }
+            let hub = daemon.changes();
+            let registry = daemon.processes();
+            let rows = registry.rows_then(None, || marks.record(hub, Source::Mirror));
+            self.rows = session_rows(rows.iter().map(|row| match row {
+                crate::process::ProcessRow::Holder(entry) => entry,
+            }));
+            // A holder change after the mark is applied as a change. It
+            // then gives no line, because the state read below shows it.
+            let holder = crate::ipc_server::holder_word(registry.holder_state());
+            self.holder = holder.to_string();
+            snapshot_body(&TerminalListResult {
+                holder: self.holder.clone(),
+                sessions: self.rows.clone(),
+            })
+        })
+    }
+
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+        let mut rows = self.rows.clone();
+        match change {
+            Change::MirrorAdded(entry) => {
+                if let Some(row) = session_rows([entry]).pop() {
+                    match rows.iter_mut().find(|old| old.id == row.id) {
+                        Some(old) => *old = row,
+                        None => rows.push(row),
+                    }
+                }
+            }
+            Change::MirrorRemoved(id) => rows.retain(|old| old.id != *id),
+            Change::MirrorReplaced(entries) => rows = session_rows(entries),
+            Change::HolderState(state) => {
+                let word = crate::ipc_server::holder_word(*state);
+                if self.holder == word {
+                    return Ok(Vec::new());
+                }
+                self.holder = word.to_string();
+                return Ok(field("holder", &self.holder).into_iter().collect());
+            }
+            _ => return Ok(Vec::new()),
+        }
+        let lines = row_lines(&self.rows, &rows);
+        self.rows = rows;
+        Ok(lines)
+    }
+}
+
 /// The peers and the state that one overlay node reported last.
 #[derive(Debug, Clone, Default)]
 pub struct PeerSet {
@@ -1960,6 +2084,7 @@ fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
         CMD_NETWORK_LOCAL => Box::<NetworkLocalView>::default(),
         CMD_NETWORK_PEERS => Box::new(NetworkPeersView::new(params)),
         CMD_PROCESS_LIST => Box::new(ProcessListView::new(params)),
+        CMD_TERMINAL_LIST => Box::new(TerminalListView::new(params)),
         // The holder mirror views come with their own story.
         _ => Box::new(OneShotView {
             cmd: cmd.to_string(),
@@ -2731,6 +2856,7 @@ mod tests {
             session: None,
             child: false,
             handle: None,
+            summary: None,
         }
     }
 
@@ -3314,6 +3440,121 @@ mod tests {
             order(&removed, ChangeKind::Removed),
             ids,
             "ten removed lines in order"
+        );
+    }
+
+    /// A `terminal list` view of this Point, after its snapshot.
+    async fn terminal_view(daemon: &Arc<Daemon>) -> (TerminalListView, TerminalListResult) {
+        let params = encode_body(&PointParams {
+            point: String::new(),
+            network: None,
+        })
+        .expect("the params");
+        let mut view = TerminalListView::new(params);
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        let body = view
+            .snapshot(daemon, &mut marks)
+            .await
+            .expect("the snapshot");
+        (view, decode_body(&body).expect("the terminal list"))
+    }
+
+    /// One mirror entry of a terminal session with its summary.
+    fn session_entry_of(id: &str) -> HolderEntry {
+        let summary = lptr_cap_terminal::session_msg::SessionSummary {
+            id: id.to_string(),
+            name: format!("work-{id}"),
+            shell: "/bin/sh".to_string(),
+            start_dir: "/tmp".to_string(),
+            created: 1_700_000_000_000,
+            creator: lptr_cap_terminal::session_msg::ControllerInfo {
+                id: peer(9).full(),
+                short_id: peer(9).short(),
+                name: "desk".to_string(),
+            },
+            shell_pid: 4242,
+            attached: 0,
+            state: "running".to_string(),
+        };
+        crate::process::mirror::session_entry(&summary)
+    }
+
+    /// The `terminal list` view follows the holder mirror of this Point.
+    /// The snapshot holds the sessions of the mirror, with every key of a
+    /// list row, and no exec child. A new holder state gives one `holder`
+    /// line, and the same state gives none. A session is `added` and
+    /// then `removed`. A child gives no line. A watch of another Point
+    /// gets the error of bad params.
+    ///
+    /// Falsification: give no line for a holder change in
+    /// `TerminalListView::apply`. The holder assertion goes RED.
+    #[tokio::test]
+    async fn terminal_view_follows_the_mirror() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        daemon.processes().mirror_add(session_entry_of("5e55a001"));
+        daemon.processes().mirror_add(mirror_entry("c41da002"));
+        let (mut view, snapshot) = terminal_view(&daemon).await;
+        assert_eq!(snapshot.holder, "absent", "no feed started yet");
+        let names: Vec<&str> = snapshot
+            .sessions
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(names, ["work-5e55a001"], "the session alone");
+        assert_eq!(snapshot.sessions[0].created, 1_700_000_000_000);
+
+        let running = Change::HolderState(lptr_cap_terminal::session_msg::HolderState::Running);
+        let lines = view.apply(&running).expect("a line");
+        let [ChangeBody::Field { field, value }] = lines.as_slice() else {
+            panic!("one field line: {lines:?}");
+        };
+        assert_eq!(field, "holder");
+        assert_eq!(decode_body::<String>(value).expect("a word"), "running");
+        assert!(
+            view.apply(&running).expect("no line").is_empty(),
+            "the same state"
+        );
+
+        let added = view
+            .apply(&Change::MirrorAdded(session_entry_of("5e55a003")))
+            .expect("a line");
+        let removed = view
+            .apply(&Change::MirrorRemoved("5e55a003".to_string()))
+            .expect("a line");
+        let kinds: Vec<(ChangeKind, String)> = added
+            .into_iter()
+            .chain(removed)
+            .map(|line| match line {
+                ChangeBody::Row { kind, row } => {
+                    let row: TerminalSessionEntry = decode_body(&row).expect("a session row");
+                    (kind, row.id)
+                }
+                ChangeBody::Field { field, .. } => panic!("a row line, not {field}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (ChangeKind::Added, "5e55a003".to_string()),
+                (ChangeKind::Removed, "5e55a003".to_string())
+            ]
+        );
+        let child = view
+            .apply(&Change::MirrorAdded(mirror_entry("c41da004")))
+            .expect("no line");
+        assert!(child.is_empty(), "a child is no session row");
+
+        let remote = encode_body(&PointParams {
+            point: "abcd".to_string(),
+            network: None,
+        })
+        .expect("the params");
+        let mut view = TerminalListView::new(remote);
+        let mut marks = SnapshotMarks::new(0);
+        assert!(
+            view.snapshot(&daemon, &mut marks).await.is_err(),
+            "a remote Point gets no watch"
         );
     }
 
