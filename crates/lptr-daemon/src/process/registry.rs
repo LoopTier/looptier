@@ -236,11 +236,17 @@ struct StopMark<'a> {
 
 impl Drop for StopMark<'_> {
     fn drop(&mut self) {
-        self.registry
+        let mut stopping = self
+            .registry
             .stopping
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
+            .unwrap_or_else(PoisonError::into_inner);
+        if stopping.remove(&self.id) {
+            self.registry.publish(Change::MirrorStopping {
+                id: self.id.clone(),
+                ending: false,
+            });
+        }
     }
 }
 
@@ -297,11 +303,17 @@ impl ProcessRegistry {
         let Some(entry) = self.mirror_get(id) else {
             return Err(ProcessNotFound { id: id.to_string() }.into());
         };
-        // The row shows the ending state while the stop runs.
-        self.stopping
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.to_string());
+        // The row shows the ending state while the stop runs. A watch
+        // gets the mark as one change.
+        {
+            let mut stopping = self.stopping.lock().unwrap_or_else(PoisonError::into_inner);
+            if stopping.insert(id.to_string()) {
+                self.publish(Change::MirrorStopping {
+                    id: id.to_string(),
+                    ending: true,
+                });
+            }
+        }
         let _mark = StopMark {
             registry: self,
             id: id.to_string(),
@@ -318,10 +330,31 @@ impl ProcessRegistry {
     /// A process of the holder is of the terminal kind. `kind` of `None`
     /// keeps every row.
     pub fn rows(&self, kind: Option<ProcessKind>) -> Vec<ProcessRow> {
-        if !kind.is_none_or(|wanted| wanted == ProcessKind::Terminal) {
-            return Vec::new();
-        }
-        let mut rows: Vec<Ranked<HolderEntry>> = self.mirror().values().cloned().collect();
+        self.rows_then(kind, || {})
+    }
+
+    /// Return every row of one kind, in start order.
+    ///
+    /// The call runs `after_read` under the lock of the mirror after the
+    /// read.
+    ///
+    /// A watch reads its snapshot this way. `after_read` records the last
+    /// event of the mirror that the read shows. The call must not take
+    /// the lock of the mirror.
+    pub fn rows_then(
+        &self,
+        kind: Option<ProcessKind>,
+        after_read: impl FnOnce(),
+    ) -> Vec<ProcessRow> {
+        let mirror = self.mirror();
+        let mut rows: Vec<Ranked<HolderEntry>> =
+            if kind.is_none_or(|wanted| wanted == ProcessKind::Terminal) {
+                mirror.values().cloned().collect()
+            } else {
+                Vec::new()
+            };
+        after_read();
+        drop(mirror);
         rows.sort_by_key(|ranked| ranked.rank);
         rows.into_iter()
             .map(|ranked| ProcessRow::Holder(ranked.entry))
@@ -799,6 +832,45 @@ mod tests {
             handle: None,
         }
     }
+    /// A stop publishes its mark as two mirror changes. The mark goes on
+    /// at its start and off at its end, in that order.
+    ///
+    /// Falsification: drop the publish in the drop of `StopMark`. The
+    /// second change never comes, and the case goes RED.
+    #[tokio::test]
+    async fn a_stop_publishes_its_mark() {
+        use crate::watch::{Change, ChangeHub, Source};
+        let hub = Arc::new(ChangeHub::new());
+        let registry = ProcessRegistry::new();
+        registry.set_changes(Arc::clone(&hub));
+        registry.mirror_add(session_row("5e551010", &test_id(1)));
+        let mut changes = hub.subscribe(&[Source::Mirror]);
+        let holder = FakeHolder::default();
+        holder.answer("5e551010", Ok(ProcessEnd::Exited { code: 0 }));
+        registry
+            .stop("5e551010", &holder)
+            .await
+            .expect("the stop ends the session");
+        let mut marks = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), changes.next())
+                .await
+                .expect("a change inside the bound")
+                .expect("the hub runs");
+            if let Change::MirrorStopping { id, ending } = event.change {
+                marks.push((id, ending));
+            }
+        }
+        assert_eq!(
+            marks,
+            [
+                ("5e551010".to_string(), true),
+                ("5e551010".to_string(), false)
+            ],
+            "the mark on, then off"
+        );
+    }
+
     /// The stop answers one of three ends, and each one is true.
     ///
     /// A terminal session of the holder gives the answer of the holder.

@@ -172,6 +172,14 @@ pub enum Change {
     MirrorRemoved(String),
     /// The holder mirror holds exactly these entries.
     MirrorReplaced(Vec<HolderEntry>),
+    /// A stop of one mirror entry started or ended. While it runs, the
+    /// row of the entry shows the `ending` state.
+    MirrorStopping {
+        /// The registry ID of the entry.
+        id: String,
+        /// Whether the stop runs now.
+        ending: bool,
+    },
     /// The network registry set the state of one overlay profile.
     ProfileState {
         /// The profile ID.
@@ -215,9 +223,10 @@ impl Change {
             Change::RecordWritten(_) | Change::RecordRemoved(_) => Source::Trust,
             Change::PointSeen(_) | Change::PointGone(_) => Source::Discovery,
             Change::Advertising(_) => Source::Advertising,
-            Change::MirrorAdded(_) | Change::MirrorRemoved(_) | Change::MirrorReplaced(_) => {
-                Source::Mirror
-            }
+            Change::MirrorAdded(_)
+            | Change::MirrorRemoved(_)
+            | Change::MirrorReplaced(_)
+            | Change::MirrorStopping { .. } => Source::Mirror,
             Change::ProfileState { .. } | Change::LocalInterface(_) | Change::LocalLagged => {
                 Source::Network
             }
@@ -945,8 +954,10 @@ impl StatusSets {
             Change::MirrorReplaced(entries) => {
                 self.processes = entries.iter().map(|entry| entry.id.clone()).collect();
             }
-            // The overview counts no network state and no route hint.
-            Change::ProfileState { .. }
+            // The overview counts no stop mark, no network state, and no
+            // route hint.
+            Change::MirrorStopping { .. }
+            | Change::ProfileState { .. }
             | Change::LocalInterface(_)
             | Change::LocalLagged
             | Change::Hints { .. }
@@ -1125,6 +1136,18 @@ impl WatchRow for GrantRequestInfo {
         self.peer_short_id != before.peer_short_id
             || self.peer_name != before.peer_name
             || self.kind != before.kind
+    }
+}
+
+impl WatchRow for ProcessInfo {
+    type Key = String;
+
+    fn key(&self) -> Self::Key {
+        self.id.clone()
+    }
+
+    fn changed_from(&self, before: &Self) -> bool {
+        self != before
     }
 }
 
@@ -1660,6 +1683,110 @@ impl WatchView for NetworkLocalView {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The view of `process list`
+// ---------------------------------------------------------------------------
+
+/// The view of `process list`: the rows of the holder mirror.
+///
+/// The view keeps the rows of the last state in start order. A mirror
+/// change gives the row lines between the rows before and after it. An
+/// entry of a new ID is `added` and a gone one is `removed` with its last
+/// values. A stop mark makes the row `updated` with the `ending` state.
+/// A kind word that no holder row carries keeps no row and gives no
+/// line.
+struct ProcessListView {
+    /// The params of the command, unchanged.
+    params: Vec<u8>,
+    /// Whether the kind word keeps the rows of the holder.
+    keeps: bool,
+    /// The rows of the last state, in start order.
+    rows: Vec<ProcessInfo>,
+}
+
+impl ProcessListView {
+    /// A view of the command with these params.
+    fn new(params: Vec<u8>) -> Self {
+        Self {
+            params,
+            keeps: false,
+            rows: Vec::new(),
+        }
+    }
+
+    /// The row of one mirror entry. A row of the same ID keeps its state,
+    /// so a stop mark stays on the row.
+    fn row_of(&self, entry: &HolderEntry) -> ProcessInfo {
+        let mut row = entry.to_info();
+        if let Some(old) = self.rows.iter().find(|old| old.id == entry.id) {
+            row.state.clone_from(&old.state);
+        }
+        row
+    }
+}
+
+impl WatchView for ProcessListView {
+    fn sources(&self) -> &'static [Source] {
+        &[Source::Mirror]
+    }
+
+    fn refresh_mirror_first(&self) -> bool {
+        true
+    }
+
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
+        Box::pin(async move {
+            let params: ProcessListParams =
+                decode_body(&self.params).map_err(|_| invalid_params())?;
+            let word = params.kind.as_deref();
+            self.keeps = word.is_none_or(|word| {
+                crate::ProcessKind::from_word(word) == Some(crate::ProcessKind::Terminal)
+            });
+            let result = router::process_list_marked(daemon, word, marks);
+            self.rows.clone_from(&result.processes);
+            snapshot_body(&result)
+        })
+    }
+
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+        if !self.keeps {
+            return Ok(Vec::new());
+        }
+        let mut rows = self.rows.clone();
+        match change {
+            Change::MirrorAdded(entry) => {
+                let row = self.row_of(entry);
+                match rows.iter_mut().find(|old| old.id == entry.id) {
+                    Some(old) => *old = row,
+                    None => rows.push(row),
+                }
+            }
+            Change::MirrorRemoved(id) => rows.retain(|old| old.id != *id),
+            Change::MirrorReplaced(entries) => {
+                rows = entries.iter().map(|entry| self.row_of(entry)).collect();
+            }
+            Change::MirrorStopping { id, ending } => {
+                let state = if *ending {
+                    crate::process::ProcessState::Ending
+                } else {
+                    crate::process::ProcessState::Running
+                };
+                if let Some(row) = rows.iter_mut().find(|row| row.id == *id) {
+                    row.state = state.as_str().to_string();
+                }
+            }
+            _ => return Ok(Vec::new()),
+        }
+        let lines = row_lines(&self.rows, &rows);
+        self.rows = rows;
+        Ok(lines)
+    }
+}
+
 /// The peers and the state that one overlay node reported last.
 #[derive(Debug, Clone, Default)]
 pub struct PeerSet {
@@ -1832,6 +1959,7 @@ fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
         CMD_GRANT_REQUESTS => Box::<GrantRequestsView>::default(),
         CMD_NETWORK_LOCAL => Box::<NetworkLocalView>::default(),
         CMD_NETWORK_PEERS => Box::new(NetworkPeersView::new(params)),
+        CMD_PROCESS_LIST => Box::new(ProcessListView::new(params)),
         // The holder mirror views come with their own story.
         _ => Box::new(OneShotView {
             cmd: cmd.to_string(),
@@ -3060,6 +3188,158 @@ mod tests {
             "the close releases the watch"
         );
         wait_subscriptions(&daemon, 0).await;
+    }
+
+    /// The process rows and the kind of each line of a process watch.
+    fn process_lines(lines: Vec<ChangeBody>) -> Vec<(ChangeKind, ProcessInfo)> {
+        lines
+            .into_iter()
+            .map(|line| match line {
+                ChangeBody::Row { kind, row } => (kind, decode_body(&row).expect("a process row")),
+                ChangeBody::Field { field, .. } => panic!("a row line, not the field {field}"),
+            })
+            .collect()
+    }
+
+    /// A `process list` view with one kind word, after its snapshot.
+    async fn process_view(daemon: &Arc<Daemon>, kind: Option<&str>) -> ProcessListView {
+        let params = encode_body(&ProcessListParams {
+            kind: kind.map(str::to_string),
+        })
+        .expect("the params");
+        let mut view = ProcessListView::new(params);
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        let body = view
+            .snapshot(daemon, &mut marks)
+            .await
+            .expect("the snapshot");
+        let result: ProcessListResult = decode_body(&body).expect("the process list");
+        assert_eq!(
+            result.processes, view.rows,
+            "the snapshot holds the view rows"
+        );
+        view
+    }
+
+    /// The `process list` view follows the holder mirror. Each change of
+    /// one entry gives one row line. An added entry is `added`. A stop
+    /// mark gives `updated` with the `ending` state. A gone entry is
+    /// `removed` with its last values. A list that holds the same rows
+    /// gives no line. Ten entries that end in one burst give ten lines
+    /// in order.
+    ///
+    /// Falsification: let the view skip a `removed` row, as
+    /// `rows.retain(|old| old.id == *id)` keeps the gone row alone. The
+    /// removed assertion goes RED.
+    #[tokio::test]
+    async fn process_view_follows_the_mirror() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        daemon.processes().mirror_add(mirror_entry("5e55b001"));
+        let mut view = process_view(&daemon, None).await;
+        assert_eq!(view.rows.len(), 1, "the snapshot holds the session");
+
+        let child = HolderEntry {
+            session: Some("5e55b001".to_string()),
+            child: true,
+            ..mirror_entry("c41d0001")
+        };
+        let added = process_lines(
+            view.apply(&Change::MirrorAdded(child.clone()))
+                .expect("a line"),
+        );
+        assert_eq!(
+            added,
+            [(ChangeKind::Added, child.to_info())],
+            "the child is added"
+        );
+
+        let ending = process_lines(
+            view.apply(&Change::MirrorStopping {
+                id: "c41d0001".to_string(),
+                ending: true,
+            })
+            .expect("a line"),
+        );
+        let mut stopping = child.to_info();
+        stopping.state = "ending".to_string();
+        assert_eq!(
+            ending,
+            [(ChangeKind::Updated, stopping.clone())],
+            "the stop mark"
+        );
+
+        let removed = process_lines(
+            view.apply(&Change::MirrorRemoved("c41d0001".to_string()))
+                .expect("a line"),
+        );
+        assert_eq!(
+            removed,
+            [(ChangeKind::Removed, stopping)],
+            "the gone child with its last values"
+        );
+        let same = view
+            .apply(&Change::MirrorReplaced(vec![mirror_entry("5e55b001")]))
+            .expect("no line");
+        assert!(same.is_empty(), "the same rows give no line: {same:?}");
+
+        let ids: Vec<String> = (0..10).map(|n| format!("c41d00{n:02}")).collect();
+        let mut added = Vec::new();
+        for id in &ids {
+            added.extend(process_lines(
+                view.apply(&Change::MirrorAdded(mirror_entry(id)))
+                    .expect("a line"),
+            ));
+        }
+        let mut removed = Vec::new();
+        for id in &ids {
+            removed.extend(process_lines(
+                view.apply(&Change::MirrorRemoved(id.clone()))
+                    .expect("a line"),
+            ));
+        }
+        let order = |lines: &[(ChangeKind, ProcessInfo)], kind: ChangeKind| {
+            assert!(lines.iter().all(|(each, _)| *each == kind), "{lines:?}");
+            lines
+                .iter()
+                .map(|(_, row)| row.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&added, ChangeKind::Added),
+            ids,
+            "ten added lines in order"
+        );
+        assert_eq!(
+            order(&removed, ChangeKind::Removed),
+            ids,
+            "ten removed lines in order"
+        );
+    }
+
+    /// The kind word of `process list --type` filters every line. The
+    /// terminal word keeps the rows of the holder. The agent word and a
+    /// word that no kind carries keep no row and give no line.
+    ///
+    /// Falsification: set `keeps` to true for every word in the snapshot
+    /// of `ProcessListView`. The agent assertion goes RED.
+    #[tokio::test]
+    async fn process_view_keeps_the_kind_filter() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        daemon.processes().mirror_add(mirror_entry("5e55b001"));
+        let mut terminal = process_view(&daemon, Some("terminal")).await;
+        assert_eq!(terminal.rows.len(), 1, "the terminal word keeps the row");
+        let change = Change::MirrorAdded(mirror_entry("5e55b002"));
+        assert_eq!(terminal.apply(&change).expect("a line").len(), 1);
+        for word in ["agent", "no-such-kind"] {
+            let mut view = process_view(&daemon, Some(word)).await;
+            assert!(view.rows.is_empty(), "{word}: no row");
+            assert!(
+                view.apply(&change).expect("no line").is_empty(),
+                "{word}: no line"
+            );
+        }
     }
 
     /// The row lines name each kind by the key of the row. A removed

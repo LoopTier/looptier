@@ -2265,7 +2265,7 @@ pub struct TerminalListResult {
 }
 
 /// One terminal session of a list reply.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSessionEntry {
     /// The session ID (8 hex characters).
     pub id: String,
@@ -2611,7 +2611,7 @@ pub struct ProcessListParams {
 /// The Service builds the value from the entry and from the record of
 /// the Controller. No field holds localized text. The client renders
 /// `kind` and `state` through its message catalog.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessInfo {
     /// The process ID (8 hex characters).
     pub id: String,

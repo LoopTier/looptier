@@ -1202,14 +1202,12 @@ async fn handle_process_list(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Err(msg) => return msg,
     };
     daemon.terminal().refresh_mirror().await;
-    let processes = match lp.kind.as_deref() {
-        None => process_infos(daemon, None),
-        Some(word) => match crate::ProcessKind::from_word(word) {
-            Some(kind) => process_infos(daemon, Some(kind)),
-            None => Vec::new(),
-        },
-    };
-    match encode_result(&ProcessListResult { processes }) {
+    let result = process_list_marked(
+        daemon,
+        lp.kind.as_deref(),
+        &mut crate::watch::SnapshotMarks::new(0),
+    );
+    match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
     }
@@ -1268,13 +1266,34 @@ async fn handle_process_stop(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 ///
 /// Each value carries the display name of the Controller from the
 /// trust record.
-fn process_infos(daemon: &Daemon, kind: Option<crate::ProcessKind>) -> Vec<ProcessInfo> {
-    daemon
+/// The result of `process list` for one kind word.
+///
+/// The `process list` handler and its watch share this read. The rows
+/// come under the lock of the mirror. Under that lock the call records
+/// the mark of the mirror in `marks`. A word that no kind carries
+/// gives no row.
+pub(crate) fn process_list_marked(
+    daemon: &Daemon,
+    word: Option<&str>,
+    marks: &mut crate::watch::SnapshotMarks,
+) -> ProcessListResult {
+    let kind = match word.map(crate::ProcessKind::from_word) {
+        None => None,
+        Some(Some(kind)) => Some(kind),
+        Some(None) => {
+            return ProcessListResult {
+                processes: Vec::new(),
+            };
+        }
+    };
+    let hub = daemon.changes();
+    let processes = daemon
         .processes()
-        .rows(kind)
+        .rows_then(kind, || marks.record(hub, crate::watch::Source::Mirror))
         .iter()
         .map(|row| daemon.row_info(row))
-        .collect()
+        .collect();
+    ProcessListResult { processes }
 }
 
 /// Convert a count of the Service to the width of the IPC body.
