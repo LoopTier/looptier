@@ -36,8 +36,17 @@ pub const LOCK_NAME: &str = "holder.lock";
 ///
 /// The range is a version of the holder socket, apart from the wire
 /// protocol version. A Service and a holder of two builds meet when their
-/// ranges share one version.
-pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 1 };
+/// ranges share one version. Version 2 adds the `session_changed` event
+/// of the watch feed (see [`SESSION_CHANGED_VERSION`]).
+pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 2 };
+
+/// The first holder protocol version whose watch feed carries
+/// `session_changed`.
+///
+/// The holder sends the event at each attach and each detach of a client.
+/// A feed of an earlier version gets no such event. The `attached` count
+/// of its mirror then keeps the value of the last session event.
+pub const SESSION_CHANGED_VERSION: u32 = 2;
 
 /// The build text that this end sends in its `hello`.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
@@ -400,9 +409,9 @@ mod tests {
     /// The table covers equal ranges, overlapping ranges in both orders,
     /// and ranges that do not meet. The socket part runs the exchange
     /// against the connection handler of the holder, whose range is
-    /// 1..=1. A client of 1..=2 agrees on version 1. A client of 2..=2
-    /// gets the error code `holder_version`, and the holder closes the
-    /// connection.
+    /// 1..=2. A client of 1..=3 agrees on version 2, and a client of 1..=1
+    /// on version 1. A client of 3..=3 gets the error code
+    /// `holder_version`, and the holder closes the connection.
     ///
     /// Falsification: let `common_max` answer `self.max`. The ranges
     /// 1..=2 and 2..=3 then give 2 from one side only. The ranges 1..=1
@@ -430,29 +439,34 @@ mod tests {
                 "the rule must be the same from both ends: {theirs} and {ours}"
             );
         }
-        assert_eq!(HOLDER_PROTOCOL, range(1, 1), "the first holder range");
+        assert_eq!(HOLDER_PROTOCOL, range(1, 2), "the holder range");
 
-        // A client with a range that meets the holder range.
-        let (mut client, server) = connected().await;
-        let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
-        let agreed = exchange_hello(&mut client, range(1, 2))
-            .await
-            .expect("the ranges meet");
-        assert_eq!(agreed.version, 1, "the common maximum of 1..=2 and 1..=1");
-        assert_eq!(agreed.peer, HOLDER_PROTOCOL);
-        assert_eq!(agreed.peer_build, BUILD);
-        drop(client);
-        holder.await.expect("the handler must end");
+        // Clients with a range that meets the holder range.
+        for (ours, expected) in [(range(1, 3), 2), (range(1, 1), 1)] {
+            let (mut client, server) = connected().await;
+            let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
+            let agreed = exchange_hello(&mut client, ours)
+                .await
+                .expect("the ranges meet");
+            assert_eq!(
+                agreed.version, expected,
+                "the common maximum of {ours} and 1..=2"
+            );
+            assert_eq!(agreed.peer, HOLDER_PROTOCOL);
+            assert_eq!(agreed.peer_build, BUILD);
+            drop(client);
+            holder.await.expect("the handler must end");
+        }
 
         // A client with a range that does not meet the holder range.
         let (mut client, server) = connected().await;
         let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
-        let error = exchange_hello(&mut client, range(2, 2))
+        let error = exchange_hello(&mut client, range(3, 3))
             .await
             .expect_err("the ranges do not meet");
         match &error {
             HolderError::Version { ours, peer } => {
-                assert_eq!(*ours, range(2, 2));
+                assert_eq!(*ours, range(3, 3));
                 assert_eq!(*peer, HOLDER_PROTOCOL);
             }
             other => panic!("expected the version refusal, got {other:?}"),
@@ -539,7 +553,7 @@ mod tests {
         let agreed = exchange_hello(&mut client, HOLDER_PROTOCOL)
             .await
             .expect("the user of the peer matches");
-        assert_eq!(agreed.version, 1);
+        assert_eq!(agreed.version, HOLDER_PROTOCOL.max);
         write_msg(&mut client, &SessionMsg::SessionList { controller: None })
             .await
             .expect("the request must go out");

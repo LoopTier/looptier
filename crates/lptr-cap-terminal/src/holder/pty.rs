@@ -377,7 +377,10 @@ pub(crate) mod tests {
         let feed = ClientQueue::new();
         holder
             .table()
-            .watch(Arc::clone(&feed))
+            .watch(
+                Arc::clone(&feed),
+                crate::holder::socket::HOLDER_PROTOCOL.max,
+            )
             .expect("the feed must start");
         let first = next(&feed).await;
         assert!(
@@ -406,7 +409,10 @@ pub(crate) mod tests {
         let fresh = ClientQueue::new();
         holder
             .table()
-            .watch(Arc::clone(&fresh))
+            .watch(
+                Arc::clone(&fresh),
+                crate::holder::socket::HOLDER_PROTOCOL.max,
+            )
             .expect("the feed must start");
         let listed = next(&fresh).await;
         assert!(

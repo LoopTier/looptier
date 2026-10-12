@@ -5,7 +5,8 @@
 //! per running exec child. The Service reads them from the watch feed of
 //! the holder. The feed starts with a list: every session, every running
 //! exec child, and every end record. One event then follows each start
-//! and each end of a session or a child.
+//! and each end of a session or a child. A holder of protocol version 2
+//! also sends the new session summary at each attach and each detach.
 //!
 //! The feed is the one writer of the end line of an exec child. The
 //! holder keeps each ended child as an end record until the Service
@@ -436,7 +437,9 @@ async fn run_feed(
 ) {
     loop {
         match connection.recv().await {
-            Ok(SessionMsg::SessionAdded { session }) => {
+            // A change of the attached clients keeps the rank of the
+            // entry and takes the new summary.
+            Ok(SessionMsg::SessionAdded { session } | SessionMsg::SessionChanged { session }) => {
                 processes.mirror_add(session_entry(&session));
             }
             Ok(SessionMsg::SessionRemoved { session }) => {
@@ -608,6 +611,25 @@ mod tests {
         true
     }
 
+    /// Wait until the mirror entry of a session shows an `attached` count,
+    /// with a bound.
+    async fn wait_attached(processes: &ProcessRegistry, id: &str, count: u32) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let attached = || {
+            processes
+                .mirror_get(id)
+                .and_then(|entry| entry.summary)
+                .map(|summary| summary.attached)
+        };
+        while attached() != Some(count) {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
     /// Start one `ensure` beside the test and give the script of its feed.
     async fn start_feed(
         mirror: &Arc<HolderMirror>,
@@ -650,7 +672,9 @@ mod tests {
     /// order. It keeps its rows while no feed runs.
     ///
     /// Without a holder the mirror is empty. A list in two parts fills the
-    /// mirror in order. A start and an end follow. A list part after the
+    /// mirror in order. A start and an end follow. A `session_changed`
+    /// gives its session the new summary, and the session keeps its rank.
+    /// A list part after the
     /// list breaks the order of the feed, and the feed ends. The session
     /// that follows on that feed never enters. The mirror keeps its rows.
     /// A holder that sends `session_added` in place of the list gives no
@@ -710,6 +734,18 @@ mod tests {
             wait_rows(&processes, &["00000002", "00000003", "00000004"]).await,
             "a start and an end: {:?}",
             mirrored(&processes)
+        );
+        let mut changed = summary("00000002");
+        changed.attached = 1;
+        let _ = script.send(Some(SessionMsg::SessionChanged { session: changed }));
+        assert!(
+            wait_attached(&processes, "00000002", 1).await,
+            "an attach gives the new count"
+        );
+        assert_eq!(
+            mirrored(&processes),
+            ["00000002", "00000003", "00000004"],
+            "a change keeps the rank"
         );
         let _ = script.send(Some(SessionMsg::SessionsMore {
             list: Vec::new(),

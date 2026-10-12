@@ -762,6 +762,15 @@ pub enum SessionMsg {
         /// The session ID.
         session: String,
     },
+    /// A client attached to a terminal session, or left it.
+    ///
+    /// The event carries the new summary of the session, with its new
+    /// `attached` count. Only a feed of holder protocol version 2 or later
+    /// carries it.
+    SessionChanged {
+        /// The terminal session after the change.
+        session: SessionSummary,
+    },
     /// An exec child started.
     ChildAdded {
         /// The exec child.
@@ -829,6 +838,7 @@ impl SessionMsg {
             Self::Error { .. } => "error",
             Self::SessionAdded { .. } => "session_added",
             Self::SessionRemoved { .. } => "session_removed",
+            Self::SessionChanged { .. } => "session_changed",
             Self::ChildAdded { .. } => "child_added",
             Self::ChildRemoved { .. } => "child_removed",
         }
@@ -996,7 +1006,7 @@ impl SessionMsg {
             }
             Self::Detached { reason } => label("reason", reason),
             Self::Error { code, .. } => label("code", code),
-            Self::SessionAdded { session } => session.check(),
+            Self::SessionAdded { session } | Self::SessionChanged { session } => session.check(),
             Self::ChildAdded { child } => child.check(),
             Self::ChildRemoved { id, .. }
             | Self::ChildEndSeen { id }

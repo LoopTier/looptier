@@ -46,6 +46,7 @@ use tokio::sync::mpsc;
 
 use crate::holder::job::{EndCell, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
+use crate::holder::socket::SESSION_CHANGED_VERSION;
 use crate::session_msg::{
     self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, ERR_RESOURCE_EXHAUSTED,
     ID_SELECTOR_PREFIX, SessionMsg, SessionMsgError, SessionSummary, split_handle,
@@ -55,7 +56,7 @@ use crate::session_msg::{
 /// The number of events that may wait for one watcher.
 ///
 /// The Service reads its feed at once. An event comes only at the start or
-/// the end of a session. A watcher that falls this far behind loses its feed:
+/// the end of a session or a child, and at an attach or a detach. A watcher that falls this far behind loses its feed:
 /// the holder closes it after the events that wait. The Service then connects
 /// again and reads the whole list.
 pub(crate) const WATCH_BACKLOG: usize = 1024;
@@ -148,6 +149,8 @@ fn count_of(len: usize) -> u32 {
 struct Watcher {
     /// The watcher ID.
     id: u64,
+    /// The holder protocol version of the connection of the watcher.
+    version: u32,
     /// The events that wait for the writer of the watcher.
     queue: Arc<ClientQueue>,
 }
@@ -632,8 +635,10 @@ impl SessionTable {
     /// them, in the order of the ends. The list holds no ephemeral session.
     /// Every later change of the table follows the list. The list and the
     /// registration happen under one lock, so no change falls between
-    /// them. The answer is the watcher ID.
-    pub fn watch(&mut self, queue: Arc<ClientQueue>) -> Result<u64, SessionMsgError> {
+    /// them. `version` is the holder protocol version of the connection.
+    /// It decides which events the watcher gets. The answer is the watcher
+    /// ID.
+    pub fn watch(&mut self, queue: Arc<ClientQueue>, version: u32) -> Result<u64, SessionMsgError> {
         let mut entries: Vec<&SessionEntry> = self.sessions.values().collect();
         entries.sort_by_key(|entry| entry.pane_id);
         let running = entries
@@ -650,6 +655,7 @@ impl SessionTable {
         self.last_watcher = self.last_watcher.wrapping_add(1);
         self.watchers.push(Watcher {
             id: self.last_watcher,
+            version,
             queue,
         });
         Ok(self.last_watcher)
@@ -666,16 +672,40 @@ impl SessionTable {
         self.watchers.retain(|watcher| watcher.id != id);
     }
 
+    /// Tell the watchers the new summary of one session after an attach
+    /// or a detach.
+    ///
+    /// Only a watcher of [`SESSION_CHANGED_VERSION`] or later gets the
+    /// event. A watcher of an earlier version knows no such event. An ID
+    /// that names no session gives no event.
+    pub fn announce_changed(&mut self, id: &str) {
+        let Some(entry) = self.sessions.get(id) else {
+            return;
+        };
+        let changed = SessionMsg::SessionChanged {
+            session: entry.summary.clone(),
+        };
+        self.announce_from(&changed, SESSION_CHANGED_VERSION);
+    }
+
     /// Put one event in the queue of every watcher.
+    fn announce(&mut self, event: &SessionMsg) {
+        self.announce_from(event, 1);
+    }
+
+    /// Put one event in the queue of every watcher of a version or later.
     ///
     /// A watcher with [`WATCH_BACKLOG`] waiting events loses its feed:
     /// its queue closes, and it leaves the table.
-    fn announce(&mut self, event: &SessionMsg) {
+    fn announce_from(&mut self, event: &SessionMsg, version: u32) {
         let Ok(body) = session_msg::encode(event) else {
             return;
         };
         let body: Arc<[u8]> = Arc::from(body);
         self.watchers.retain(|watcher| {
+            if watcher.version < version {
+                return true;
+            }
             if watcher.queue.len() >= WATCH_BACKLOG {
                 watcher.queue.close();
                 return false;
@@ -890,10 +920,16 @@ mod tests {
         let slow = ClientQueue::new();
         let quick = ClientQueue::new();
         table
-            .watch(Arc::clone(&slow))
+            .watch(
+                Arc::clone(&slow),
+                crate::holder::socket::HOLDER_PROTOCOL.max,
+            )
             .expect("the watch must start");
         table
-            .watch(Arc::clone(&quick))
+            .watch(
+                Arc::clone(&quick),
+                crate::holder::socket::HOLDER_PROTOCOL.max,
+            )
             .expect("the watch must start");
         assert_eq!(slow.len(), 1, "the list comes first");
         assert!(quick.next().await.is_some(), "the list comes first");

@@ -15,7 +15,10 @@ use common::seeded::{Markers, write_trust};
 use common::services::{Fixture, Guard, Output, Service, wait_for_output};
 use common::watch::WatchChild;
 use common::write_identity;
+use lptr::client::{open_connection, read_server_msg, send_request};
 use lptr::i18n::Catalog;
+use lptr_cap_terminal::session_msg::{SessionMsg, decode};
+use lptr_ipc::{CMD_TERMINAL_ATTACH, ServerMsg, TerminalAttachParams, encode_body};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,6 +86,47 @@ async fn new_session(fixture: &Fixture, name: &str) {
     .await;
 }
 
+/// The two halves of one IPC connection of a control client.
+type ControlClient = (
+    tokio::net::unix::OwnedReadHalf,
+    tokio::net::unix::OwnedWriteHalf,
+);
+
+/// Attach one control client of the first Controller to a session of the
+/// Target over its IPC socket.
+///
+/// The client reads `attached`. It counts in the `attached` field of the
+/// session while the answer lives. The drop of the answer detaches it.
+async fn attach_control(fixture: &Fixture, name: &str) -> ControlClient {
+    let (mut reader, mut writer) = open_connection(fixture.controllers[0].dir())
+        .await
+        .expect("the Controller must answer");
+    let params = encode_body(&TerminalAttachParams {
+        point: fixture.target_prefix(),
+        session: name.to_string(),
+        cols: None,
+        rows: None,
+        control: true,
+        network: None,
+    })
+    .expect("the params must encode");
+    send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)
+        .await
+        .expect("the request must go out");
+    let answer = tokio::time::timeout(START_BOUND, read_server_msg(&mut reader))
+        .await
+        .expect("the attach answers inside its bound")
+        .expect("an answer must come");
+    match answer {
+        ServerMsg::Update { body } => match decode(&body) {
+            Ok(SessionMsg::Attached { name: got, .. }) => assert_eq!(got, name),
+            other => panic!("the control attach must pass, got {other:?}"),
+        },
+        other => panic!("the control attach must pass, got {other:?}"),
+    }
+    (reader, writer)
+}
+
 /// Wait until the Service holds a number of watches.
 async fn wait_watches(daemon: &lptr_daemon::Daemon, count: usize) {
     let deadline = Instant::now() + START_BOUND;
@@ -121,11 +165,19 @@ fn in_time(at: Instant, event: Instant, what: &str) {
 /// second of its event. The rows of the process watch carry the keys of
 /// the one-shot `process list --json` rows.
 ///
+/// An attach of a control client gives one `updated` line with `attached`
+/// 1 on the terminal watch. Its detach gives one with 0. The process watch
+/// prints no line for either. A terminal watch that opens during the
+/// attach shows the sessions of the one-shot `terminal list --json`, with
+/// the count 1.
+///
 /// A process row has no field for the end of its process. The `removed`
 /// line thus marks the end of the child.
 ///
 /// Falsification: let `ProcessListView::apply` keep a removed row. The
-/// child `removed` assertion goes RED.
+/// child `removed` assertion goes RED. Let the holder skip
+/// `announce_changed` at an attach. The `updated` line of the attach
+/// never comes, and its assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn holder_changes() {
     let fixture = Fixture::start(1).await;
@@ -177,6 +229,46 @@ async fn holder_changes() {
     );
     assert_eq!(process_row, one_shot["processes"][0], "the row values");
 
+    let attaching = Instant::now();
+    let control = attach_control(&fixture, "w").await;
+    let (at, line) = sessions.next(STEP_BOUND);
+    let (kind, row) = row_of(&line);
+    assert_eq!(
+        (kind.as_str(), row["id"].as_str(), &row["attached"]),
+        ("updated", Some(session_id.as_str()), &serde_json::json!(1)),
+        "the attach: {line}"
+    );
+    in_time(at, attaching, "the attach line");
+    let listed = terminal(&fixture, &["list", "--json"]).await;
+    let listed: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).expect("the one-shot JSON");
+    let mut during = WatchChild::spawn(target, &["terminal", "list", "--watch", "--json"], "C");
+    let opened = snapshot(&mut during);
+    assert_eq!(
+        opened["sessions"], listed["sessions"],
+        "a watch during the attach shows the one-shot rows"
+    );
+    assert_eq!(
+        opened["sessions"][0]["attached"], 1,
+        "the count of the attach"
+    );
+    drop(during);
+    let detaching = Instant::now();
+    drop(control);
+    let (at, line) = sessions.next(STEP_BOUND);
+    let (kind, row) = row_of(&line);
+    assert_eq!(
+        (kind.as_str(), row["id"].as_str(), &row["attached"]),
+        ("updated", Some(session_id.as_str()), &serde_json::json!(0)),
+        "the detach: {line}"
+    );
+    in_time(at, detaching, "the detach line");
+    assert!(
+        processes.try_next(QUIET).is_none(),
+        "the process watch prints no line for an attach: {:?}",
+        processes.seen
+    );
+
     terminal(
         &fixture,
         &["exec", "--session", "w", "--async", "--", "sleep", "0.5"],
@@ -225,7 +317,7 @@ async fn holder_changes() {
     }
     assert_eq!(
         sessions.seen.len(),
-        4,
+        6,
         "the terminal watch saw no child: {:?}",
         sessions.seen
     );
