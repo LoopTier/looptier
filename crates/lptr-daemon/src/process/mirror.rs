@@ -473,8 +473,8 @@ enum FeedEnd {
     Closed,
     /// The holder sent the lag notice: it runs, and it closes the feed.
     Lagged,
-    /// A message out of order, a failed read, or a confirmation that failed
-    /// on a connection that the holder did not close.
+    /// A message out of order, a failed read, or a failed confirmation.
+    /// The holder did not close the connection of that confirmation.
     Failed,
 }
 
@@ -980,7 +980,7 @@ mod tests {
     /// the list again at once.
     ///
     /// The list of a feed holds session 1 and a synchronous child of
-    /// Controller P: the count of P reads 1. The holder then sends the lag
+    /// Controller P. The count of P reads 1. The holder then sends the lag
     /// notice and closes the feed. The mirror connects again with no call of
     /// `ensure`. Before the new list comes, the rows, the count, and the
     /// holder state keep their values. The new list names the end of the
