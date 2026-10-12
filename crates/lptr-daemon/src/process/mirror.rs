@@ -956,8 +956,8 @@ mod tests {
     ///
     /// Falsification: let `run_feed` read the notice as the end of the
     /// holder. The mirror then empties, and the assertion of the rows goes
-    /// RED. Let the lag end the task. No new feed then comes, and the same
-    /// assertion goes RED after its bound.
+    /// RED. Let the lag end the task. No new feed then comes, and the wait
+    /// for the new feed goes RED after its bound.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lag_close_keeps_the_rows_and_reads_the_list_again() {
         let tmp = tempfile::tempdir().expect("the directory must open");
