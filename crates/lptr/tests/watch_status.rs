@@ -636,11 +636,13 @@ async fn silent_stays_open() {
 /// The lagged watch is `process list --watch --json`. Its read is held
 /// while the mirror changes 2000 times, one change per millisecond. The
 /// socket buffer takes many lines, so 20 changes do not fill the queue.
-/// Each line is the row of one change: `added`, then `removed`, in turn.
+/// Each pair of changes adds and removes a row with its own ID. The lines
+/// of the watch are one exact prefix of the changes, as ID and kind.
 ///
 /// Falsification: end the relay with `End::Closed` on a lag
 /// (`crates/lptr-daemon/src/watch.rs`). The lagged watch then ends with
-/// no final, and the lost line assertion goes RED.
+/// no final, and the lost line assertion goes RED. Let the relay skip two
+/// adjacent events. The prefix assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn error_final_reasons() {
     // The removal of the watched Point.
@@ -680,37 +682,41 @@ async fn error_final_reasons() {
 
     send_signal(held.pid(), libc::SIGSTOP);
     let changes = 2000;
+    let mut sent = Vec::with_capacity(changes);
     for n in 0..changes {
+        // Each pair of changes has its own row: a dropped pair shows.
+        let id = format!("5e55{:04x}", n / 2);
         if n % 2 == 0 {
-            daemon.processes().mirror_add(mirror_entry("5e55b001"));
+            daemon.processes().mirror_add(mirror_entry(&id));
+            sent.push((id, "added".to_string()));
         } else {
-            daemon.processes().mirror_remove("5e55b001");
+            daemon.processes().mirror_remove(&id);
+            sent.push((id, "removed".to_string()));
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     send_signal(held.pid(), libc::SIGCONT);
 
-    let mut kinds = Vec::new();
+    let mut received = Vec::new();
     let end = loop {
         let (_, line) = held.next(START_BOUND);
         let object = json(&line);
         if object["event"] == "lost" {
             break line;
         }
-        assert_eq!(object["row"]["id"], "5e55b001", "{line}");
-        kinds.push(object["kind"].as_str().unwrap_or("none").to_string());
+        let id = object["row"]["id"].as_str().unwrap_or("none").to_string();
+        let kind = object["kind"].as_str().unwrap_or("none").to_string();
+        received.push((id, kind));
     };
     assert_eq!(end, "{\"event\":\"lost\",\"reason\":\"watch_lagged\"}\n");
     assert_eq!(held.wait(START_BOUND).code(), Some(1));
-    assert!(!kinds.is_empty(), "the watch read lines before the end");
-    assert!(kinds.len() < changes, "the queue filled before the end");
-    for (index, kind) in kinds.iter().enumerate() {
-        let expected = if index % 2 == 0 { "added" } else { "removed" };
-        assert_eq!(
-            kind, expected,
-            "line {index} follows its event: no line dropped, none merged"
-        );
-    }
+    assert!(!received.is_empty(), "the watch read lines before the end");
+    assert!(received.len() < changes, "the queue filled before the end");
+    assert_eq!(
+        received,
+        sent[..received.len()],
+        "the lines are one exact prefix of the changes: no line dropped, none merged"
+    );
 
     let mut others = 0;
     while others < changes {
