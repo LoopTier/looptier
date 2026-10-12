@@ -323,11 +323,11 @@ async fn open_kernel(daemon: &Daemon, reading: &Arc<Mutex<Option<LocalProbe>>>) 
             })
         }
         Ok(Err(error)) => {
-            tracing::warn!(%error, "no kernel interface events");
+            lptr_log::emit!(lptr_log::catalog::KERNEL_EVENTS_UNAVAILABLE, error = error);
             None
         }
         Err(error) => {
-            tracing::warn!(%error, "the open of the kernel interface events stopped");
+            lptr_log::emit!(lptr_log::catalog::KERNEL_EVENTS_OPEN_STOPPED, error = error);
             None
         }
     }
@@ -358,7 +358,10 @@ async fn follow(
     let Err(error) = follow_source(&daemon, &mut source, &reading).await else {
         return;
     };
-    tracing::warn!(%error, "the host interface events stopped");
+    lptr_log::emit!(
+        lptr_log::catalog::HOST_INTERFACE_EVENTS_STOPPED,
+        error = error
+    );
     let daemon = daemon.upgrade();
     let _gate = match &daemon {
         Some(daemon) => Some(daemon.local_gate().lock().await),

@@ -991,7 +991,11 @@ fn field<T: serde::Serialize>(name: &str, value: &T) -> Option<ChangeBody> {
             value,
         }),
         Err(error) => {
-            tracing::warn!(field = name, %error, "a watch field does not encode");
+            lptr_log::emit!(
+                lptr_log::catalog::WATCH_FIELD_UNENCODABLE,
+                field = name,
+                error = error
+            );
             None
         }
     }
@@ -1147,7 +1151,7 @@ fn row_line<R: serde::Serialize>(kind: ChangeKind, row: &R) -> Option<ChangeBody
     match encode_body(row) {
         Ok(row) => Some(ChangeBody::Row { kind, row }),
         Err(error) => {
-            tracing::warn!(%error, "a watch row does not encode");
+            lptr_log::emit!(lptr_log::catalog::WATCH_ROW_UNENCODABLE, error = error);
             None
         }
     }
