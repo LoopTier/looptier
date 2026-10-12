@@ -727,43 +727,6 @@ pub trait WatchView: Send {
     fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg>;
 }
 
-/// The view of a command whose change source is not wired yet.
-///
-/// The snapshot is the one-final reply of the command. The view follows
-/// no source, so the watch stays silent until the client closes. The
-/// stories of the list commands replace this view with their own.
-struct OneShotView {
-    /// The IPC name of the command.
-    cmd: String,
-    /// The params of the command, unchanged.
-    params: Vec<u8>,
-}
-
-impl WatchView for OneShotView {
-    fn sources(&self) -> &'static [Source] {
-        &[]
-    }
-
-    fn snapshot<'a>(
-        &'a mut self,
-        daemon: &'a Arc<Daemon>,
-        _marks: &'a mut SnapshotMarks,
-    ) -> SnapshotFuture<'a> {
-        Box::pin(async move {
-            match router::route(daemon, &self.cmd, &self.params).await {
-                ServerMsg::Final {
-                    ok: true, result, ..
-                } => Ok(result.unwrap_or_default()),
-                other => Err(other),
-            }
-        })
-    }
-
-    fn apply(&mut self, _change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
-        Ok(Vec::new())
-    }
-}
-
 /// The sets behind the counts of the status overview.
 ///
 /// The one-shot `status` and the `status` watch read the same sets. A
@@ -2085,11 +2048,7 @@ fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
         CMD_NETWORK_PEERS => Box::new(NetworkPeersView::new(params)),
         CMD_PROCESS_LIST => Box::new(ProcessListView::new(params)),
         CMD_TERMINAL_LIST => Box::new(TerminalListView::new(params)),
-        // The holder mirror views come with their own story.
-        _ => Box::new(OneShotView {
-            cmd: cmd.to_string(),
-            params,
-        }),
+        _ => return None,
     };
     Some(view)
 }
@@ -3555,6 +3514,28 @@ mod tests {
         assert!(
             view.snapshot(&daemon, &mut marks).await.is_err(),
             "a remote Point gets no watch"
+        );
+    }
+
+    /// Each of the nine commands has a view that follows a source. No
+    /// watch thus prints its snapshot and then stays silent. A name
+    /// outside the nine has no view.
+    ///
+    /// Falsification: give `view_of` a view that follows no source for
+    /// one of the nine. The source assertion goes RED.
+    #[test]
+    fn every_watch_command_follows_a_source() {
+        assert_eq!(WATCH_COMMANDS.len(), 9, "the nine commands");
+        for cmd in WATCH_COMMANDS {
+            let view = view_of(cmd, Vec::new()).unwrap_or_else(|| panic!("{cmd}: a view"));
+            assert!(
+                !view.sources().is_empty(),
+                "{cmd}: the view follows a source"
+            );
+        }
+        assert!(
+            view_of(CMD_SELF, Vec::new()).is_none(),
+            "no view outside the nine"
         );
     }
 
