@@ -145,8 +145,14 @@ fn snapshot(watch: &mut WatchChild) -> serde_json::Value {
 }
 
 /// Check that a line came within the bound of an event.
+///
+/// The case takes the marker of an event before the command or the step
+/// that causes it. A line before its marker is an inverted time, and the
+/// check fails.
 fn in_time(at: Instant, event: Instant, what: &str) {
-    let late = at.saturating_duration_since(event);
+    let late = at
+        .checked_duration_since(event)
+        .unwrap_or_else(|| panic!("{what}: the line came before the marker of its event"));
     assert!(
         late <= LINE_BOUND,
         "{what}: the line came {late:?} after its event"
@@ -172,7 +178,9 @@ fn in_time(at: Instant, event: Instant, what: &str) {
 /// the count 1.
 ///
 /// A process row has no field for the end of its process. The `removed`
-/// line thus marks the end of the child.
+/// line thus marks the end of the child. The child waits for a file. The
+/// case takes the marker of its end and then creates the file. Each
+/// marker comes before the command or the step that causes its event.
 ///
 /// Falsification: let `ProcessListView::apply` keep a removed row. The
 /// child `removed` assertion goes RED. Let the holder skip
@@ -191,8 +199,8 @@ async fn holder_changes() {
     assert_eq!(first["sessions"], serde_json::json!([]));
     wait_watches(&daemon, 2).await;
 
-    new_session(&fixture, "w").await;
     let started = Instant::now();
+    new_session(&fixture, "w").await;
     let (at, line) = sessions.next(STEP_BOUND);
     assert_eq!(
         line, "{\"event\":\"change\",\"field\":\"holder\",\"value\":\"running\"}\n",
@@ -269,12 +277,31 @@ async fn holder_changes() {
         processes.seen
     );
 
+    let work = tempfile::TempDir::new().expect("a work directory");
+    let gate = work.path().join("go");
+    let gate_text = gate.display().to_string();
+    let begun = Instant::now();
     terminal(
         &fixture,
-        &["exec", "--session", "w", "--async", "--", "sleep", "0.5"],
+        &[
+            "exec",
+            "--session",
+            "w",
+            "--async",
+            "--",
+            "while",
+            "[",
+            "!",
+            "-e",
+            &gate_text,
+            "];",
+            "do",
+            "sleep",
+            "0.05;",
+            "done",
+        ],
     )
     .await;
-    let begun = Instant::now();
     let (at, line) = processes.next(STEP_BOUND);
     let (kind, child_row) = row_of(&line);
     assert_eq!(kind, "added", "the child starts: {line}");
@@ -288,6 +315,13 @@ async fn holder_changes() {
     child_keys.sort();
     assert_eq!(keys_of(&child_row), child_keys, "the child row keys");
     in_time(at, begun, "the child line");
+    assert!(
+        processes.try_next(QUIET).is_none(),
+        "the child runs until its gate opens: {:?}",
+        processes.seen
+    );
+    let end = Instant::now();
+    std::fs::write(&gate, b"").expect("the gate must open");
     let (at, line) = processes.next(STEP_BOUND);
     let (kind, ended) = row_of(&line);
     assert_eq!(
@@ -295,11 +329,10 @@ async fn holder_changes() {
         ("removed", &child_row["id"]),
         "the child ends"
     );
-    let end = begun + Duration::from_millis(500);
     in_time(at, end, "the end of the child");
 
-    terminal(&fixture, &["stop", "w"]).await;
     let stopped = Instant::now();
+    terminal(&fixture, &["stop", "w"]).await;
     for (watch, label) in [(&mut processes, "process"), (&mut sessions, "terminal")] {
         let (at, line) = watch.next(STEP_BOUND);
         let (kind, row) = row_of(&line);
