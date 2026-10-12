@@ -1905,7 +1905,20 @@ mod kernel {
 
         /// A full socket buffer of the follower. The kernel loses
         /// messages. The follower reads the host again and ends no watch.
-        /// A witness socket of the same size shows the loss.
+        /// The step checks the final reading first. A witness socket of the
+        /// same size then shows the loss, inside a bound.
+        ///
+        /// The kernel always queues a message to an empty socket. A loss
+        /// thus comes with at least one queued message, and that message
+        /// also gives a read (`net/netlink/af_netlink.c:1386-1395` and
+        /// `:350-370` at v6.12). The final reading alone therefore cannot
+        /// show a dropped loss mark. The witness shows it.
+        ///
+        /// Falsification: let `Events::next` drop the `ENOBUFS` error and
+        /// read on. The witness reports no loss, and the step goes RED. Let
+        /// it take the error as the end of the batch. The follower then
+        /// waits with messages in its queue, and the final reading goes
+        /// RED.
         async fn overflow(
             daemon: &Arc<crate::Daemon>,
             watch: &mut Watch,
@@ -1942,11 +1955,13 @@ mod kernel {
                 ip(&format!("route del 203.0.113.0/24 dev ltv2 metric {round}"));
             }
             ip("route del default via 198.51.100.1 dev ltv2 metric 100");
-            assert!(
-                witness.next().await.expect("the witness reads").lost,
-                "the kernel lost messages"
-            );
             assert_eq!(watch.settle("the overflow").await, *on_ltv0);
+            let lost = tokio::time::timeout(Duration::from_secs(10), witness.next())
+                .await
+                .expect("the witness takes its batch inside the bound")
+                .expect("the witness reads")
+                .lost;
+            assert!(lost, "the kernel lost messages");
             assert!(
                 !failed.load(std::sync::atomic::Ordering::SeqCst) && !task.is_finished(),
                 "the overflow ends no follower"
