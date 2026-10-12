@@ -28,12 +28,17 @@
 //! readings from the test instead of the kernel: each reading stands for
 //! one kernel message. A test can also report a lost message.
 //!
+//! A follower that fails ends every open `network local` watch with the
+//! lag end, and it forgets its reading. The next holder starts a fresh
+//! follower.
+//!
 //! The follower runs while a watch holds it. The last holder that goes
 //! away ends it.
 
 use super::local_status::LocalProbe;
 use crate::Daemon;
 use crate::watch::Change;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -51,6 +56,8 @@ pub struct LocalWatch {
     /// The last reading that the follower derived, or `None` without a
     /// source.
     reading: Arc<Mutex<Option<LocalProbe>>>,
+    /// The follower failed. The task sets the mark under the source gate.
+    failed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for LocalWatch {
@@ -82,6 +89,8 @@ enum Injected {
     Reading(LocalProbe),
     /// The kernel lost messages.
     Lost,
+    /// The source fails.
+    Failure,
 }
 
 impl LocalWatch {
@@ -101,6 +110,7 @@ impl LocalWatch {
         register: impl FnOnce(&Arc<Self>),
     ) -> Arc<Self> {
         let reading = Arc::new(Mutex::new(None));
+        let failed = Arc::new(AtomicBool::new(false));
         if daemon.local_reader_injected() {
             let (sender, receiver) = unbounded_channel();
             let watch = Arc::new(Self {
@@ -108,9 +118,11 @@ impl LocalWatch {
                     Arc::downgrade(daemon),
                     Source::Injected(receiver),
                     Arc::clone(&reading),
+                    Arc::clone(&failed),
                 ))),
                 injected: Some(sender),
                 reading: Arc::clone(&reading),
+                failed,
             });
             register(&watch);
             let probe = daemon.local_probe();
@@ -121,10 +133,16 @@ impl LocalWatch {
         let source = open_kernel(&reading).await;
         let watch = Arc::new(Self {
             task: source.map(|source| {
-                tokio::spawn(follow(Arc::downgrade(daemon), source, Arc::clone(&reading)))
+                tokio::spawn(follow(
+                    Arc::downgrade(daemon),
+                    source,
+                    Arc::clone(&reading),
+                    Arc::clone(&failed),
+                ))
             }),
             injected: None,
             reading,
+            failed,
         });
         register(&watch);
         watch
@@ -139,6 +157,19 @@ impl LocalWatch {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Whether the follower ended on an error or its task finished.
+    ///
+    /// A holder never gets such a follower: it starts a fresh one. The
+    /// task sets the mark under the source gate, so a holder that takes
+    /// the gate after the failure sees it.
+    pub(crate) fn ended(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+            || self
+                .task
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
     }
 
     /// Handle one interface event of a test.
@@ -159,6 +190,16 @@ impl LocalWatch {
         self.injected
             .as_ref()
             .is_some_and(|sender| sender.send(Injected::Lost).is_ok())
+    }
+
+    /// Make the source of a test fail.
+    ///
+    /// The follower acts as at a failed kernel socket or a failed dump.
+    /// The answer is false when the follower takes no test event.
+    pub fn inject_failure(&self) -> bool {
+        self.injected
+            .as_ref()
+            .is_some_and(|sender| sender.send(Injected::Failure).is_ok())
     }
 }
 
@@ -220,10 +261,19 @@ async fn open_kernel(_reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source
 /// A lost message ends every open `network local` watch. The follower
 /// then reads the host again and publishes that reading. The gate stays
 /// held from the end of the watches through that publish. A new snapshot
-/// thus shows the fresh reading. A failed source ends the task. The task
-/// then forgets its reading under the gate, so a one-shot read reads the
-/// host itself. The task logs the failure once.
-async fn follow(daemon: Weak<Daemon>, mut source: Source, reading: Arc<Mutex<Option<LocalProbe>>>) {
+/// thus shows the fresh reading.
+///
+/// A failed source ends the task. Under the source gate the task then
+/// marks the follower as failed, forgets its reading, and publishes the
+/// lag change once. Every open `network local` watch ends with the lag
+/// end, and a one-shot read reads the host itself. The next holder
+/// starts a fresh follower. The task logs the failure once.
+async fn follow(
+    daemon: Weak<Daemon>,
+    mut source: Source,
+    reading: Arc<Mutex<Option<LocalProbe>>>,
+    failed: Arc<AtomicBool>,
+) {
     let Err(error) = follow_source(&daemon, &mut source, &reading).await else {
         return;
     };
@@ -233,7 +283,11 @@ async fn follow(daemon: Weak<Daemon>, mut source: Source, reading: Arc<Mutex<Opt
         Some(daemon) => Some(daemon.local_gate().lock().await),
         None => None,
     };
+    failed.store(true, Ordering::SeqCst);
     *reading.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    if let Some(daemon) = &daemon {
+        daemon.changes().publish(Change::LocalLagged);
+    }
 }
 
 /// Follow the source until it ends or fails.
@@ -252,6 +306,9 @@ async fn follow_source(
             Source::Injected(receiver) => match receiver.recv().await {
                 Some(Injected::Reading(reading)) => (vec![reading], false),
                 Some(Injected::Lost) => (Vec::new(), true),
+                Some(Injected::Failure) => {
+                    return Err(std::io::Error::other("the test source failed"));
+                }
                 None => return Ok(()),
             },
         };

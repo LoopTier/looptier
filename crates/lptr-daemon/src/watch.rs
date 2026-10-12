@@ -181,8 +181,8 @@ pub enum Change {
     },
     /// The network registry took a new reading of the host interfaces.
     LocalInterface(LocalProbe),
-    /// The follower of the host interfaces lost kernel messages. Every
-    /// `network local` watch then ends with the lag end, because it
+    /// The follower of the host interfaces lost kernel messages or failed.
+    /// Every `network local` watch then ends with the lag end, because it
     /// cannot show each change.
     LocalLagged,
     /// The route hints of one Point after a write, in the order of the
@@ -3419,6 +3419,121 @@ mod tests {
             2,
             "the start read and the failed read"
         );
+    }
+
+    /// A follower that fails ends every open `network local` watch. Under
+    /// the source gate it publishes the lag change once and forgets its
+    /// reading, so a one-shot read reads the host itself. The view of a
+    /// watch ends with the lag final at the lag change. The next holder
+    /// gets a fresh follower, which reads the host and takes later
+    /// events.
+    ///
+    /// Falsification: drop the publish of `Change::LocalLagged` in
+    /// `local_watch::follow`. No event comes, and the case goes RED.
+    /// Let `Daemon::follow_local_interfaces` hand out an ended follower.
+    /// The next holder then gets the failed one, and the case goes RED.
+    #[tokio::test]
+    async fn a_follower_failure_ends_the_local_watches_once() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let reading = |last: u8| LocalProbe {
+            primary_ip: Some(format!("192.0.2.{last}")),
+            interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
+        };
+        daemon.set_local_probe(Arc::new(move || {
+            // Each read finds the host on a new address.
+            let count = counted.fetch_add(1, Ordering::SeqCst);
+            reading(u8::try_from(count + 1).unwrap_or(u8::MAX))
+        }));
+        let mut subscription = daemon.changes().subscribe(&[Source::Network]);
+        let follower = {
+            let _gate = daemon.local_gate().lock().await;
+            daemon.follow_local_interfaces().await
+        };
+        assert_eq!(follower.reading(), Some(reading(1)), "the start reading");
+        let mut view = NetworkLocalView::default();
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        view.snapshot(&daemon, &mut marks)
+            .await
+            .expect("the snapshot of the view");
+        let snapshot = next_of(&mut subscription)
+            .await
+            .expect("the snapshot event");
+        assert!(
+            matches!(snapshot.change, Change::LocalInterface(_)),
+            "the snapshot gives its reading to the registry: {:?}",
+            snapshot.change
+        );
+        assert!(
+            daemon.fail_local_interface_events(),
+            "the follower takes the failure"
+        );
+        let event = next_of(&mut subscription).await.expect("the lag change");
+        assert!(
+            matches!(event.change, Change::LocalLagged),
+            "the failure ends the watches: {:?}",
+            event.change
+        );
+        let end = view
+            .apply(&event.change)
+            .expect_err("the lag change ends the watch");
+        let ServerMsg::Final {
+            ok: false,
+            error: Some(error),
+            ..
+        } = end
+        else {
+            panic!("an error final: {end:?}");
+        };
+        assert_eq!(
+            (error.code.as_str(), error.key.as_str()),
+            (ERR_WATCH_LAGGED, KEY_WATCH_LAGGED),
+            "the lag final"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), subscription.next())
+                .await
+                .is_err(),
+            "the failure gives one lag change"
+        );
+        assert!(follower.ended(), "the follower ended");
+        assert_eq!(follower.reading(), None, "no stale reading");
+        assert_eq!(
+            daemon.followed_local_reading(),
+            None,
+            "a one-shot read reads the host itself"
+        );
+
+        let fresh = {
+            let _gate = daemon.local_gate().lock().await;
+            daemon.follow_local_interfaces().await
+        };
+        assert!(
+            !Arc::ptr_eq(&fresh, &follower) && !fresh.ended(),
+            "the next holder gets a fresh follower"
+        );
+        assert_eq!(
+            fresh.reading(),
+            Some(reading(2)),
+            "the fresh follower reads"
+        );
+        assert!(
+            daemon.nudge_local_interfaces(reading(9)),
+            "the fresh follower takes events"
+        );
+        let event = next_of(&mut subscription).await.expect("a later reading");
+        let Change::LocalInterface(probe) = event.change else {
+            panic!("a reading of the host: {:?}", event.change);
+        };
+        assert_eq!(
+            probe,
+            reading(9),
+            "a later event reaches the fresh follower"
+        );
+        drop(view);
+        drop((follower, fresh));
     }
 
     /// A route record publishes the hints of its Point after the save.

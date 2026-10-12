@@ -2549,8 +2549,9 @@ impl Daemon {
     ///
     /// The first holder starts the follower and waits for its first
     /// reading. Every later holder shares it. The drop of the last holder
-    /// ends it. The caller holds the source gate, so two first holders
-    /// never start two followers.
+    /// ends it. A follower that ended goes to no new holder: the holder
+    /// starts a fresh one. The caller holds the source gate, so two first
+    /// holders never start two followers.
     pub(crate) async fn follow_local_interfaces(
         self: &Arc<Self>,
     ) -> Arc<network::local_watch::LocalWatch> {
@@ -2558,7 +2559,8 @@ impl Daemon {
             .local_watch
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .upgrade();
+            .upgrade()
+            .filter(|running| !running.ended());
         if let Some(running) = running {
             return running;
         }
@@ -2584,6 +2586,22 @@ impl Daemon {
             .unwrap_or_else(PoisonError::into_inner)
             .upgrade();
         running.is_some_and(|running| running.inject(reading))
+    }
+
+    /// Make the source of the running follower fail. Test use only.
+    ///
+    /// The follower acts as at a failed kernel socket or a failed dump.
+    /// It ends every open `network local` watch with the lag end and
+    /// forgets its reading. The answer is whether a follower runs and
+    /// takes the failure.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_local_interface_events(&self) -> bool {
+        let running = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        running.is_some_and(|running| running.inject_failure())
     }
 
     /// Report lost host interface messages to the running follower. Test

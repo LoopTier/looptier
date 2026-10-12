@@ -1540,6 +1540,86 @@ async fn network_local_lost_messages_end_the_watch() {
     );
 }
 
+/// A follower that fails ends every open `network local` watch. Each
+/// watch prints the `lost` line with the reason `watch_lagged` and exits 1.
+/// A one-shot read then reads the host itself. A third watch starts a
+/// fresh follower: its snapshot shows the host, and a later change gives
+/// its lines.
+///
+/// Falsification: let `NetworkLocalView::apply` skip the lag change. The
+/// two watches stay open, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_local_follower_failure_ends_the_watches() {
+    let mut service = Service::start();
+    service.serve_ipc();
+    let daemon = service.daemon();
+    let host = Arc::new(Mutex::new(wired()));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (state, counted) = (Arc::clone(&host), Arc::clone(&reads));
+    daemon.set_local_probe(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        state.lock().expect("the host state").clone()
+    }));
+    let args = ["network", "local", "--watch", "--json"];
+    let mut watches = [
+        WatchChild::spawn(service.dir(), &args, "C"),
+        WatchChild::spawn(service.dir(), &args, "C"),
+    ];
+    for watch in &mut watches {
+        let snapshot = json(&watch.next(START_BOUND).1);
+        assert_eq!(snapshot["state"], "ethernet", "{snapshot}");
+    }
+
+    // The host moves to Wi-Fi, and the source of the follower fails.
+    *host.lock().expect("the host state") = wireless();
+    let before = reads.load(Ordering::SeqCst);
+    assert!(
+        daemon.fail_local_interface_events(),
+        "the follower takes the failure"
+    );
+    for watch in &mut watches {
+        let (_, line) = watch.next(START_BOUND);
+        assert_eq!(
+            line, "{\"event\":\"lost\",\"reason\":\"watch_lagged\"}\n",
+            "every open watch ends with the lag end; seen {:?}",
+            watch.seen
+        );
+        assert_eq!(
+            watch.wait(START_BOUND).code(),
+            Some(1),
+            "the lost end exits 1"
+        );
+    }
+    let one = json(&run_ok(service.dir(), &["network", "local", "--json"]).await);
+    assert_eq!(
+        one["state"], "wifi",
+        "the one-shot reads the host itself: {one}"
+    );
+    assert!(
+        reads.load(Ordering::SeqCst) > before,
+        "the one-shot reads the host after the failure"
+    );
+
+    let mut fresh = WatchChild::spawn(service.dir(), &args, "C");
+    let snapshot = json(&fresh.next(START_BOUND).1);
+    assert_eq!(
+        (snapshot["event"].as_str(), snapshot["state"].as_str()),
+        (Some("snapshot"), Some("wifi")),
+        "a new watch starts from a fresh snapshot: {snapshot}"
+    );
+    assert!(
+        daemon.nudge_local_interfaces(wired()),
+        "the new watch holds a fresh follower"
+    );
+    let change = check_change_line(&fresh.next(START_BOUND).1);
+    assert_eq!(
+        (change["field"].as_str(), change["value"].as_str()),
+        (Some("state"), Some("ethernet")),
+        "a later change reaches the new watch; seen {:?}",
+        fresh.seen
+    );
+}
+
 /// `network peers --watch` shows each reported peer `added` and
 /// `removed` by its address and the `state` field line. The Service
 /// reads the node at the snapshot alone.
