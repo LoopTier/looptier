@@ -418,7 +418,7 @@ async fn end_listed(
                 .insert(record.id.clone());
             log_exec_end(&record.controller.short_id, &record.id, *end);
         }
-        if !confirm(connection, &record.id, unconfirmed).await {
+        if confirm(connection, &record.id, unconfirmed).await.is_err() {
             return false;
         }
     }
@@ -428,12 +428,17 @@ async fn end_listed(
 /// Confirm the end line of one child to the holder.
 ///
 /// The holder then drops its end record. A confirmation that does not go
-/// out keeps the ID for the next list, and the answer is false.
-async fn confirm(connection: &mut HolderConnection, id: &str, unconfirmed: &Unconfirmed) -> bool {
+/// out keeps the ID for the next list, and the answer is the error of the
+/// write.
+async fn confirm(
+    connection: &mut HolderConnection,
+    id: &str,
+    unconfirmed: &Unconfirmed,
+) -> Result<(), HolderError> {
     let seen = SessionMsg::ChildEndSeen { id: id.to_string() };
-    let sent = connection.send(&seen).await.is_ok();
+    let sent = connection.send(&seen).await;
     let mut unconfirmed = unconfirmed.lock().unwrap_or_else(PoisonError::into_inner);
-    if sent {
+    if sent.is_ok() {
         unconfirmed.remove(id);
     } else {
         unconfirmed.insert(id.to_string());
@@ -441,14 +446,35 @@ async fn confirm(connection: &mut HolderConnection, id: &str, unconfirmed: &Unco
     sent
 }
 
+/// Report whether a failed write found the connection closed by the holder.
+///
+/// The kernel fails a write to a closed connection with a broken pipe or a
+/// reset. Such a write tells the same as a read that finds the end of the
+/// connection: [`HolderError::Closed`]. Every other error is a failure of
+/// the feed alone.
+fn closed_by_holder(error: &HolderError) -> bool {
+    let source = match error {
+        HolderError::Closed => return true,
+        HolderError::Frame(lptr_ipc::CodecError::Io(source)) => source,
+        HolderError::Io { source, .. } => source,
+        _ => return false,
+    };
+    matches!(
+        source.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
+}
+
 /// Why a running feed ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedEnd {
-    /// The holder closed the feed with no notice: it ended.
+    /// The holder closed the feed with no notice: it ended. A read found
+    /// the end of the connection, or a confirmation found it closed.
     Closed,
     /// The holder sent the lag notice: it runs, and it closes the feed.
     Lagged,
-    /// A message out of order, a failed read, or a failed confirmation.
+    /// A message out of order, a failed read, or a confirmation that failed
+    /// on a connection that the holder did not close.
     Failed,
 }
 
@@ -456,7 +482,9 @@ enum FeedEnd {
 ///
 /// A message out of the order of a feed ends it too. The mirror keeps its
 /// rows, and the next [`HolderMirror::ensure`] reads the list again. The
-/// lag notice of the holder ends the feed, and the connection closes. The
+/// lag notice of the holder ends the feed, and the connection closes. A
+/// confirmation that fails on a connection that the holder closed ends the
+/// feed as a close does. Any other failed confirmation is a failure. The
 /// answer says why the feed ended.
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
@@ -504,8 +532,12 @@ async fn run_feed(
                 };
                 log_exec_end(&peer, &id, end);
                 processes.mirror_remove(&id);
-                if !confirm(&mut connection, &id, unconfirmed).await {
-                    return FeedEnd::Failed;
+                if let Err(error) = confirm(&mut connection, &id, unconfirmed).await {
+                    return if closed_by_holder(&error) {
+                        FeedEnd::Closed
+                    } else {
+                        FeedEnd::Failed
+                    };
                 }
             }
             Ok(SessionMsg::Error { code, .. }) if code == ERR_WATCH_LAGGED => {
@@ -1024,6 +1056,95 @@ mod tests {
             0,
             "the new list names the end"
         );
+    }
+
+    /// A confirmation that finds the feed closed is the end of the holder.
+    ///
+    /// The list of a feed holds session 1 and a running child. The holder
+    /// then sends the end of the child and closes the feed at once. The
+    /// test runs on one thread, so the close comes before the Service reads
+    /// the event. The confirmation of the end line then fails on the closed
+    /// connection: the ID waits for its confirmation. The mirror names the
+    /// holder absent and empties, as after a close that a read finds.
+    ///
+    /// Falsification: let a failed confirmation give a feed failure on any
+    /// error. The mirror then keeps its rows, and that assertion goes RED.
+    #[tokio::test]
+    async fn a_confirmation_on_a_closed_feed_ends_the_holder() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001")],
+            children: vec![feed_child("0000000c", "p", None, None)],
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "the feed runs");
+        assert_eq!(mirrored(&processes), ["00000001", "0000000c"]);
+
+        let _ = script.send(Some(SessionMsg::ChildRemoved {
+            id: "0000000c".to_string(),
+            end: Some(ChildEnd::Code(0)),
+        }));
+        let _ = script.send(None);
+        assert!(wait_feed_ended(&mirror).await, "the feed ends");
+        assert!(
+            mirror
+                .unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains("0000000c"),
+            "the confirmation found the feed closed"
+        );
+        assert!(
+            mirrored(&processes).is_empty(),
+            "a confirmation on a closed feed takes the rows: {:?}",
+            mirrored(&processes)
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Absent,
+            "a confirmation on a closed feed names the holder absent"
+        );
+    }
+
+    /// Only a broken pipe, a reset, and a close read as the end of the
+    /// holder. Every other write error is a failure of the feed.
+    ///
+    /// Falsification: let `closed_by_holder` answer true for every error.
+    /// The assertion of the other errors goes RED.
+    #[test]
+    fn only_a_closed_connection_reads_as_the_holder_end() {
+        use std::io::{Error, ErrorKind};
+        let frame = |kind| HolderError::Frame(lptr_ipc::CodecError::Io(Error::from(kind)));
+        let io = |kind| HolderError::Io {
+            context: "write".to_string(),
+            source: Error::from(kind),
+        };
+        for closed in [
+            HolderError::Closed,
+            frame(ErrorKind::BrokenPipe),
+            frame(ErrorKind::ConnectionReset),
+            io(ErrorKind::BrokenPipe),
+            io(ErrorKind::ConnectionReset),
+        ] {
+            assert!(closed_by_holder(&closed), "a closed connection: {closed:?}");
+        }
+        for other in [
+            frame(ErrorKind::TimedOut),
+            frame(ErrorKind::Other),
+            io(ErrorKind::PermissionDenied),
+            HolderError::Frame(lptr_ipc::CodecError::MessageTooLarge { size: 2, limit: 1 }),
+            HolderError::Timeout {
+                waited: Duration::from_secs(1),
+            },
+        ] {
+            assert!(!closed_by_holder(&other), "a feed failure: {other:?}");
+        }
     }
 
     /// A line that the Service wrote and could not confirm comes once.
