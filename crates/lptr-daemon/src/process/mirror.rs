@@ -17,8 +17,10 @@
 //!
 //! The mirror never starts a holder. It connects to a running holder
 //! only. Without a holder the mirror is empty. A holder that closes its
-//! feed with no notice ended, and its sessions went with it. The mirror
-//! then names the holder absent and empties at once. A holder of protocol
+//! feed with no notice after the first part of its list ended. Its
+//! sessions went with it. The mirror then names the holder absent and
+//! empties at once. A holder whose watch fails closes before the list, so
+//! that close is a failure of the feed. A holder of protocol
 //! version 2 sends a notice before it closes the feed of a Service that fell
 //! behind. The mirror then keeps its rows and reads the list again at once.
 //! A feed that fails in any other way
@@ -125,6 +127,11 @@ enum FeedError {
     /// The holder connection failed.
     #[error(transparent)]
     Holder(#[from] HolderError),
+
+    /// The holder closed the feed after the first part of its list: it
+    /// ended.
+    #[error("the holder closed its feed inside the list: {0}")]
+    Ended(#[source] HolderError),
 
     /// The holder sent a message out of the order of a feed.
     #[error("the holder sent {got} where the list belongs")]
@@ -271,12 +278,15 @@ impl Drop for HolderMirror {
 /// The list replaces the rows of the mirror. The task then writes the end
 /// line of each record in the list and confirms it. The list and the
 /// confirmations share [`LIST_BOUND`]. A holder that does not run empties
-/// the mirror. So does a holder that closes a running feed with no notice.
-/// The task then names the holder absent and empties the mirror before it
-/// reports its end. After the lag notice the task keeps the rows. It closes
-/// the old connection and opens a new feed at once, on the same path as
-/// the first feed. Callers then wait for the new list. Any other failure
-/// leaves the last rows.
+/// the mirror. So does a holder that closes the feed with no notice after
+/// the first part of its list. The close can come inside the list, at a
+/// confirmation of the list, or while the feed runs. The task then names
+/// the holder absent and empties the mirror before it reports its end. A
+/// close before the first part of the list is a failure. A holder whose
+/// watch fails also closes there. After the lag notice the task keeps the
+/// rows. It closes the old connection and opens a new feed at once, on the
+/// same path as the first feed. Callers then wait for the new list. Any
+/// other failure leaves the last rows.
 async fn follow_holder(
     data_dir: PathBuf,
     processes: Arc<ProcessRegistry>,
@@ -296,29 +306,34 @@ async fn follow_holder(
                     end_listed(&mut connection, &list.ended, &unconfirmed),
                 )
                 .await;
-                match confirmed {
-                    Ok(true) => {
+                let end = match confirmed {
+                    Ok(Ok(())) => {
                         report.send_replace(FeedState::Running);
-                        match run_feed(connection, &processes, &unconfirmed).await {
-                            FeedEnd::Closed => {
-                                processes.set_holder_state(HolderState::Absent);
-                                processes.mirror_clear();
-                            }
-                            FeedEnd::Lagged => {
-                                report.send_replace(FeedState::Connecting);
-                                continue;
-                            }
-                            FeedEnd::Failed => {}
-                        }
+                        run_feed(connection, &processes, &unconfirmed).await
                     }
-                    Ok(false) => {}
-                    Err(_) => tracing::debug!(
-                        "the holder did not read the confirmations within {} s",
-                        LIST_BOUND.as_secs()
-                    ),
+                    Ok(Err(error)) if closed_by_holder(&error) => FeedEnd::Closed,
+                    Ok(Err(_)) => FeedEnd::Failed,
+                    Err(_) => {
+                        tracing::debug!(
+                            "the holder did not read the confirmations within {} s",
+                            LIST_BOUND.as_secs()
+                        );
+                        FeedEnd::Failed
+                    }
+                };
+                match end {
+                    FeedEnd::Closed => {
+                        processes.set_holder_state(HolderState::Absent);
+                        processes.mirror_clear();
+                    }
+                    FeedEnd::Lagged => {
+                        report.send_replace(FeedState::Connecting);
+                        continue;
+                    }
+                    FeedEnd::Failed => {}
                 }
             }
-            Err(FeedError::Holder(HolderError::NotRunning { .. })) => {
+            Err(FeedError::Holder(HolderError::NotRunning { .. }) | FeedError::Ended(_)) => {
                 processes.set_holder_state(HolderState::Absent);
                 processes.mirror_clear();
             }
@@ -352,11 +367,22 @@ async fn open_feed(
 ///
 /// A child without an end runs, and it gets a row. A child with an end
 /// is an end record.
+///
+/// A holder that closes the feed after the first part ended:
+/// [`FeedError::Ended`]. A close before the first part is a failure of the
+/// feed, as a holder whose watch fails closes there too.
 async fn read_list(connection: &mut HolderConnection) -> Result<FeedList, FeedError> {
     let mut list = FeedList::default();
     let mut first = true;
     loop {
-        let (sessions, children, more) = match (connection.recv().await?, first) {
+        let message = match connection.recv().await {
+            Ok(message) => message,
+            Err(error) if !first && closed_by_holder(&error) => {
+                return Err(FeedError::Ended(error));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let (sessions, children, more) = match (message, first) {
             (
                 SessionMsg::Sessions {
                     list,
@@ -393,8 +419,9 @@ async fn read_list(connection: &mut HolderConnection) -> Result<FeedList, FeedEr
 /// Write the end line of each end record of a list, and confirm it.
 ///
 /// A record whose line this Service wrote and could not confirm gets no
-/// second line: the call confirms it alone. The answer is false when a
-/// confirmation did not go out. The feed then ends.
+/// second line: the call confirms it alone. A confirmation that does not
+/// go out stops the call, and the answer is the error of its write. The
+/// feed then ends.
 ///
 /// The ID of a record waits for its confirmation from its line on. A bound
 /// that stops this call thus keeps the ID, and the next list gives no
@@ -403,7 +430,7 @@ async fn end_listed(
     connection: &mut HolderConnection,
     ended: &[(ChildSummary, ChildEnd)],
     unconfirmed: &Unconfirmed,
-) -> bool {
+) -> Result<(), HolderError> {
     let written: HashSet<String> = {
         let mut unconfirmed = unconfirmed.lock().unwrap_or_else(PoisonError::into_inner);
         // An ID that the list does not hold is confirmed.
@@ -418,11 +445,9 @@ async fn end_listed(
                 .insert(record.id.clone());
             log_exec_end(&record.controller.short_id, &record.id, *end);
         }
-        if confirm(connection, &record.id, unconfirmed).await.is_err() {
-            return false;
-        }
+        confirm(connection, &record.id, unconfirmed).await?;
     }
-    true
+    Ok(())
 }
 
 /// Confirm the end line of one child to the holder.
@@ -1175,6 +1200,157 @@ mod tests {
             processes.holder_state(),
             HolderState::Absent,
             "a reset on a read names the holder absent"
+        );
+    }
+
+    /// Start a feed with the list of session 1, then break it with a
+    /// message out of order.
+    ///
+    /// The mirror keeps the row of session 1 and the holder state
+    /// `running`. A call of `ensure` after this starts a new feed.
+    async fn a_broken_feed(
+        mirror: &Arc<HolderMirror>,
+        processes: &ProcessRegistry,
+        scripts: &mut mpsc::UnboundedReceiver<Script>,
+    ) {
+        let (ensure, script) = start_feed(mirror, scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001")],
+            children: Vec::new(),
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "the feed runs");
+        let _ = script.send(Some(SessionMsg::SessionsMore {
+            list: Vec::new(),
+            children: Vec::new(),
+            more: false,
+        }));
+        assert!(wait_feed_ended(mirror).await, "the holder broke the feed");
+        assert_eq!(mirrored(processes), ["00000001"], "a break keeps the rows");
+        assert_eq!(processes.holder_state(), HolderState::Running);
+    }
+
+    /// A close inside the list is the end of the holder.
+    ///
+    /// After a feed break the mirror holds session 1. The next feed sends
+    /// the first part of a list, and the holder then closes the feed. The
+    /// mirror names the holder absent and empties.
+    ///
+    /// Falsification: let `read_list` give a feed failure on every close.
+    /// The mirror then keeps its rows, and that assertion goes RED.
+    #[tokio::test]
+    async fn a_close_inside_the_list_ends_the_holder() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        a_broken_feed(&mirror, &processes, &mut scripts).await;
+
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000002")],
+            children: Vec::new(),
+            more: true,
+        }));
+        let _ = script.send(None);
+        assert!(!ensure.await.expect("the task must end"), "no feed runs");
+        assert!(
+            mirrored(&processes).is_empty(),
+            "a close inside the list takes the rows: {:?}",
+            mirrored(&processes)
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Absent,
+            "a close inside the list names the holder absent"
+        );
+    }
+
+    /// A close before the list is a failure of the feed.
+    ///
+    /// A holder whose watch fails closes the feed before the list too, so
+    /// the close tells nothing of the holder. After a feed break the mirror
+    /// holds session 1. The next feed closes before the list. The mirror
+    /// keeps its row, and the holder state stays `running`.
+    ///
+    /// Falsification: let `read_list` give the holder end on a close before
+    /// the first part. The mirror then empties, and the assertion of the
+    /// rows goes RED.
+    #[tokio::test]
+    async fn a_close_before_the_list_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        a_broken_feed(&mirror, &processes, &mut scripts).await;
+
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(None);
+        assert!(!ensure.await.expect("the task must end"), "no feed runs");
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001"],
+            "a close before the list keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a close before the list keeps the holder state"
+        );
+    }
+
+    /// A first confirmation that finds the feed closed is the end of the
+    /// holder.
+    ///
+    /// After a feed break the mirror holds session 1. The next feed sends a
+    /// complete list with session 2 and one end record, and the holder then
+    /// closes the feed. The test runs on one thread, so the close comes
+    /// before the Service reads the list. The list replaces the rows. The
+    /// confirmation of the end line then fails on the closed connection,
+    /// and the ID waits for its confirmation. The mirror names the holder
+    /// absent and empties.
+    ///
+    /// Falsification: let a failed confirmation of the list keep the rows
+    /// on any error. The assertion of the rows goes RED.
+    #[tokio::test]
+    async fn a_closed_first_confirmation_ends_the_holder() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        a_broken_feed(&mirror, &processes, &mut scripts).await;
+
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000002")],
+            children: vec![feed_child("0000000e", "p", None, Some(ChildEnd::Code(3)))],
+            more: false,
+        }));
+        let _ = script.send(None);
+        assert!(!ensure.await.expect("the task must end"), "no feed runs");
+        assert!(
+            mirror
+                .unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains("0000000e"),
+            "the confirmation found the feed closed"
+        );
+        assert!(
+            mirrored(&processes).is_empty(),
+            "a closed first confirmation takes the rows: {:?}",
+            mirrored(&processes)
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Absent,
+            "a closed first confirmation names the holder absent"
         );
     }
 
