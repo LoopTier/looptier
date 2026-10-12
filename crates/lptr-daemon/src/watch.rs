@@ -1602,6 +1602,12 @@ impl WatchView for NetworkLocalView {
             // during the start reading then gives a later reading.
             let gate = daemon.local_gate().lock().await;
             let follower = daemon.follow_local_interfaces().await;
+            // A follower that ended at its start cannot show the changes.
+            // The watch ends with the lag end, and the next holder starts
+            // a fresh follower.
+            if follower.ended() {
+                return Err(lagged());
+            }
             let probe = match follower.reading() {
                 Some(reading) => reading,
                 None => router::probe_local_network(daemon).await?,
@@ -3384,6 +3390,70 @@ mod tests {
         );
         drop(view);
         drop((follower, fresh));
+    }
+
+    /// On Linux a failed open of the kernel source fails the follower at
+    /// its start. The snapshot of a watch that gets that follower ends
+    /// with the lag final. The next holder starts a fresh follower, also
+    /// while the failed one is held, and that follower reads the host.
+    ///
+    /// Falsification: let `LocalWatch::start` leave the follower live
+    /// after a failed open. The snapshot then reads the host and gives no
+    /// lag final, and the case goes RED.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_failed_open_ends_the_watch_and_the_next_holder_starts_afresh() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        daemon.fail_next_local_open();
+        let mut view = NetworkLocalView::default();
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        let end = view
+            .snapshot(&daemon, &mut marks)
+            .await
+            .expect_err("a follower that failed at its start ends the watch");
+        let ServerMsg::Final {
+            ok: false,
+            error: Some(error),
+            ..
+        } = end
+        else {
+            panic!("an error final: {end:?}");
+        };
+        assert_eq!(
+            (error.code.as_str(), error.key.as_str()),
+            (ERR_WATCH_LAGGED, KEY_WATCH_LAGGED),
+            "the lag final"
+        );
+        assert!(view.follower.is_none(), "the watch holds no follower");
+
+        daemon.fail_next_local_open();
+        let failed = {
+            let _gate = daemon.local_gate().lock().await;
+            daemon.follow_local_interfaces().await
+        };
+        assert!(
+            failed.ended(),
+            "a failed open ends the follower at its start"
+        );
+        assert_eq!(failed.reading(), None, "no reading without a source");
+
+        let mut view = NetworkLocalView::default();
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        view.snapshot(&daemon, &mut marks)
+            .await
+            .expect("the next holder takes a snapshot");
+        let fresh = view.follower.as_ref().expect("the watch holds a follower");
+        assert!(
+            !Arc::ptr_eq(fresh, &failed) && !fresh.ended(),
+            "the next holder starts a fresh follower"
+        );
+        assert!(
+            fresh.reading().is_some(),
+            "the fresh follower reads the host"
+        );
+        drop(view);
+        drop(failed);
     }
 
     /// A one-shot `network local` reads the host under the source gate,

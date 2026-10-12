@@ -692,6 +692,10 @@ pub struct Daemon {
     /// A node with a peer subscription fills its entry. The lock guards
     /// the entry and the publish of its change event.
     overlay_peers: Arc<Mutex<HashMap<String, watch::PeerSet>>>,
+    /// The next open of the kernel source of the host interface events
+    /// fails. Test use only.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+    local_open_fails: std::sync::atomic::AtomicBool,
     /// The armed step pauses of the Service. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     step_pauses: session_lifecycle::StepPauses,
@@ -2070,6 +2074,8 @@ impl Daemon {
             probe_count: std::sync::atomic::AtomicU64::new(0),
             local_watch: Mutex::new(std::sync::Weak::new()),
             overlay_peers: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+            local_open_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             step_pauses: session_lifecycle::StepPauses::default(),
             #[cfg(any(test, feature = "test-util"))]
@@ -2604,6 +2610,32 @@ impl Daemon {
             .unwrap_or_else(PoisonError::into_inner)
             .upgrade();
         running.is_some_and(|running| running.inject(reading))
+    }
+
+    /// Make the next open of the kernel source of the host interface
+    /// events fail. Test use only.
+    ///
+    /// The follower that the open starts then counts as failed. A watch
+    /// that gets it ends with the lag end, and the next holder starts a
+    /// fresh follower.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+    pub fn fail_next_local_open(&self) {
+        self.local_open_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Take the armed failure of the next open of the kernel source.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+    pub(crate) fn take_local_open_failure(&self) -> bool {
+        self.local_open_fails
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Take the armed failure of the next open of the kernel source. A
+    /// build without the test hooks arms none.
+    #[cfg(all(target_os = "linux", not(any(test, feature = "test-util"))))]
+    pub(crate) fn take_local_open_failure(&self) -> bool {
+        false
     }
 
     /// Make the source of the running follower fail. Test use only.

@@ -56,8 +56,9 @@
 //!   then it removes the routes of the nexthop.
 //!
 //! A follower that fails ends every open `network local` watch with the
-//! lag end, and it forgets its reading. The next holder starts a fresh
-//! follower.
+//! lag end, and it forgets its reading. On Linux a failed open of the
+//! kernel source fails the follower too. A watch that gets such a follower
+//! ends with the lag end. The next holder starts a fresh follower.
 //!
 //! On another platform the follower has no kernel source yet. The Local
 //! profile state of the registry is then the source: every command that
@@ -147,6 +148,8 @@ impl LocalWatch {
     /// Start the follower of one Service and take its first reading.
     ///
     /// The caller runs inside a Tokio runtime and holds the source gate.
+    /// On Linux a failed open of the kernel source gives a follower that
+    /// ended at its start.
     /// `register` gets the follower before its first reading, so a test
     /// event during that reading reaches it. With a test reader the first
     /// reading comes from that reader. On Linux the socket joins the
@@ -179,7 +182,13 @@ impl LocalWatch {
             *reading.lock().unwrap_or_else(PoisonError::into_inner) = first;
             return watch;
         }
-        let source = open_kernel(&reading).await;
+        let source = open_kernel(daemon, &reading).await;
+        // Linux always has the kernel source, so no source there means a
+        // failed open. The follower then counts as failed: a watch that
+        // gets it ends with the lag end, and the next holder starts afresh.
+        if cfg!(target_os = "linux") && source.is_none() {
+            failed.store(true, Ordering::SeqCst);
+        }
         let watch = Arc::new(Self {
             task: source.map(|source| {
                 tokio::spawn(follow(
@@ -273,11 +282,15 @@ pub(crate) fn read_host() -> Option<LocalProbe> {
 
 /// Open the kernel source and take the first reading.
 ///
-/// The answer is `None` when the platform or the host gives no kernel
-/// source.
+/// The answer is `None` when the open or the first read fails. A test
+/// can arm one such failure.
 #[cfg(target_os = "linux")]
-async fn open_kernel(reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source> {
-    let opened = tokio::task::spawn_blocking(|| -> std::io::Result<_> {
+async fn open_kernel(daemon: &Daemon, reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source> {
+    let armed = daemon.take_local_open_failure();
+    let opened = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        if armed {
+            return Err(std::io::Error::other("a test failure of the open"));
+        }
         // The socket joins the groups before the read. A change during
         // the read thus gives a notice and a later read.
         let events = kernel::Events::open()?;
@@ -291,11 +304,11 @@ async fn open_kernel(reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source>
             Some(Source::Kernel(events))
         }
         Ok(Err(error)) => {
-            tracing::debug!(%error, "no kernel interface events");
+            tracing::warn!(%error, "no kernel interface events");
             None
         }
         Err(error) => {
-            tracing::debug!(%error, "the open of the kernel interface events stopped");
+            tracing::warn!(%error, "the open of the kernel interface events stopped");
             None
         }
     }
@@ -303,7 +316,10 @@ async fn open_kernel(reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source>
 
 /// The platform has no kernel source yet.
 #[cfg(not(target_os = "linux"))]
-async fn open_kernel(_reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source> {
+async fn open_kernel(
+    _daemon: &Daemon,
+    _reading: &Arc<Mutex<Option<LocalProbe>>>,
+) -> Option<Source> {
     None
 }
 
