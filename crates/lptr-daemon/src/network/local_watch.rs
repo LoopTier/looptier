@@ -20,6 +20,41 @@
 //! reports the loss (`ENOBUFS`). The loss is one more notice: the
 //! follower reads the host again, and the watches stay open.
 //!
+//! The kernel sends some notices before it ends the change. At the last
+//! IPv4 address of a link, the kernel sends the address delete first. It
+//! then removes the routes of the link and sends no route message. The
+//! delete of a nexthop object works the same way. The dump therefore asks
+//! for the links first. The link dump takes the routing lock of the kernel
+//! (RTNL). Both deletes hold that lock from the notice through the route
+//! removal. The link dump thus waits until the removal ends. The address
+//! dump and the route dump after it then see the new table.
+//!
+//! A batch with an address delete or a nexthop delete also gets one
+//! settle read right after the first read. A lost batch gets it too,
+//! because it can hide a delete. The settle read covers a kernel that
+//! dumps the links without the lock. It is an event read: no timer starts
+//! it. A settle reading equal to the first reading gives no change.
+//!
+//! The kernel source at v6.12 shows the order. The files are under
+//! <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/?h=v6.12>.
+//!
+//! - `net/core/rtnetlink.c:6775-6776`: the link dump registers without
+//!   `RTNL_FLAG_DUMP_UNLOCKED`. `rtnl_dumpit` at `:6520-6535` then takes
+//!   the lock.
+//! - `net/core/rtnetlink.c:6672-6675`: a request without
+//!   `RTNL_FLAG_DOIT_UNLOCKED` runs under the lock.
+//! - `net/ipv4/devinet.c:2814-2816`: the address delete registers with no
+//!   unlock flag. The address dump runs without the lock.
+//! - `net/ipv4/devinet.c:461-462`: the delete sends `RTM_DELADDR`. It then
+//!   calls the address notifier chain.
+//! - `net/ipv4/fib_frontend.c:1447-1455` and `:1422-1426`: at the last
+//!   address the notifier removes the routes of the link.
+//! - `net/ipv4/fib_frontend.c:1662-1663`: the route dump runs without the
+//!   lock.
+//! - `net/ipv4/nexthop.c:4052`, `:2146-2156`, and `:2106-2117`: the
+//!   nexthop delete runs under the lock. It sends `RTM_DELNEXTHOP`, and
+//!   then it removes the routes of the nexthop.
+//!
 //! A follower that fails ends every open `network local` watch with the
 //! lag end, and it forgets its reading. The next holder starts a fresh
 //! follower.
@@ -94,8 +129,12 @@ enum Injected {
 /// One notice of the source.
 enum Notice {
     /// The kernel changed the host. The follower reads the host again.
+    /// With `settle`, it reads the host once more after that read.
     #[cfg(target_os = "linux")]
-    Read,
+    Read {
+        /// The batch held a delete or a loss.
+        settle: bool,
+    },
     /// A test gives the fresh read of the host.
     Reading(LocalProbe),
 }
@@ -293,10 +332,13 @@ async fn follow_source(
         let notice = match source {
             #[cfg(target_os = "linux")]
             Source::Kernel(events) => {
-                if events.next().await? {
+                let batch = events.next().await?;
+                if batch.lost {
                     tracing::debug!("the kernel lost interface messages; the host is read again");
                 }
-                Notice::Read
+                Notice::Read {
+                    settle: batch.settles(),
+                }
             }
             Source::Injected(receiver) => match receiver.recv().await {
                 Some(Injected::Reading(reading)) => Notice::Reading(reading),
@@ -314,10 +356,37 @@ async fn follow_source(
         // match that only gives back its binding fails clippy there.
         match notice {
             #[cfg(target_os = "linux")]
-            Notice::Read => publish(&daemon, reading, kernel::read_fresh().await?),
+            Notice::Read { settle } => {
+                read_at_notice(&daemon, reading, settle, kernel::read_fresh).await?;
+            }
             Notice::Reading(next) => publish(&daemon, reading, next),
         }
     }
+}
+
+/// Read the host at one kernel notice and publish the reading.
+///
+/// The caller holds the source gate. `read` is the fresh read of the
+/// host. With `settle`, the call reads the host once more right after the
+/// first read, with the same read. `publish` drops a reading equal to the
+/// last one, so the settle read gives a change only when the host
+/// changed. A failed read ends the follower.
+#[cfg(target_os = "linux")]
+async fn read_at_notice<F, R>(
+    daemon: &Daemon,
+    slot: &Mutex<Option<LocalProbe>>,
+    settle: bool,
+    read: F,
+) -> std::io::Result<()>
+where
+    F: Fn() -> R,
+    R: std::future::Future<Output = std::io::Result<LocalProbe>>,
+{
+    publish(daemon, slot, read().await?);
+    if settle {
+        publish(daemon, slot, read().await?);
+    }
+    Ok(())
 }
 
 /// Keep one reading of the follower and give it to the registry.
@@ -367,9 +436,11 @@ mod kernel {
     const RTM_NEWLINK: u16 = 16;
     const RTM_GETLINK: u16 = 18;
     const RTM_NEWADDR: u16 = 20;
+    const RTM_DELADDR: u16 = 21;
     const RTM_GETADDR: u16 = 22;
     const RTM_NEWROUTE: u16 = 24;
     const RTM_GETROUTE: u16 = 26;
+    const RTM_DELNEXTHOP: u16 = 105;
     // The attributes and values of the three message bodies
     // (linux/if_link.h, linux/if_addr.h, linux/rtnetlink.h).
     const IFF_UP: u32 = 0x1;
@@ -397,6 +468,52 @@ mod kernel {
     const LINK_BYTES: usize = 16;
     const ADDR_BYTES: usize = 8;
     const ROUTE_BYTES: usize = 12;
+
+    /// The dump requests in their order: the kind and the body of each.
+    ///
+    /// The link dump goes first. It waits for the routing lock, so the
+    /// address dump and the route dump see a route removal that a delete
+    /// started under that lock. The module doc names the kernel lines.
+    const DUMP_REQUESTS: [(u16, &[u8]); 3] = [
+        (RTM_GETLINK, &[0; LINK_BYTES]),
+        (RTM_GETADDR, &[AF_INET, 0, 0, 0, 0, 0, 0, 0]),
+        (RTM_GETROUTE, &[AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ];
+
+    /// What one drained batch of kernel messages held.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Batch {
+        /// The kernel lost messages (`ENOBUFS`).
+        pub(super) lost: bool,
+        /// A message deleted an IPv4 address or a nexthop object.
+        pub(super) deletes: bool,
+    }
+
+    impl Batch {
+        /// Whether the follower reads the host once more after its first
+        /// read. A loss can hide a delete, so a loss settles too.
+        pub(super) fn settles(self) -> bool {
+            self.deletes || self.lost
+        }
+    }
+
+    /// Whether a datagram holds an address delete or a nexthop delete.
+    fn holds_delete(bytes: &[u8]) -> bool {
+        let mut at = 0;
+        while let (Some(length), Some(kind)) = (u32_at(bytes, at), u16_at(bytes, at + 4)) {
+            if kind == RTM_DELADDR || kind == RTM_DELNEXTHOP {
+                return true;
+            }
+            let Ok(length) = usize::try_from(length) else {
+                break;
+            };
+            if length < HEADER_BYTES {
+                break;
+            }
+            at += (length + 3) & !3;
+        }
+        false
+    }
 
     /// Whether the named link is a wireless link.
     pub(super) type WirelessFn = fn(&str) -> bool;
@@ -718,20 +835,18 @@ mod kernel {
     /// Read the links, the IPv4 addresses, and the IPv4 routes of the
     /// host.
     ///
-    /// The call blocks: it sends three dump requests on its own socket
-    /// and reads each reply to its end.
+    /// The call blocks: it sends the requests of `DUMP_REQUESTS` on its
+    /// own socket and reads each reply to its end. The order is an
+    /// invariant: the link dump goes first. It waits for the routing lock,
+    /// so a route removal under that lock ends before the address and
+    /// route dumps. The module doc names the kernel lines.
     pub(super) fn dump(wireless: WirelessFn) -> std::io::Result<Tables> {
         let mut socket = Socket::new(NETLINK_ROUTE)?;
         socket.bind_auto()?;
         socket.connect(&SocketAddr::new(0, 0))?;
         let mut entries = Vec::new();
-        let requests: [(u16, &[u8]); 3] = [
-            (RTM_GETLINK, &[0; LINK_BYTES]),
-            (RTM_GETADDR, &[AF_INET, 0, 0, 0, 0, 0, 0, 0]),
-            (RTM_GETROUTE, &[AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-        ];
         let mut buffer = Vec::with_capacity(DATAGRAM_BYTES);
-        for (sequence, (kind, body)) in (1u32..).zip(requests) {
+        for (sequence, (kind, body)) in (1u32..).zip(DUMP_REQUESTS) {
             let length = u32::try_from(HEADER_BYTES + body.len()).unwrap_or(u32::MAX);
             let mut request = Vec::with_capacity(HEADER_BYTES + body.len());
             request.extend_from_slice(&length.to_ne_bytes());
@@ -806,31 +921,32 @@ mod kernel {
         /// Wait for a notice of the kernel.
         ///
         /// The call returns after it took every message that waits. The
-        /// answer is true when the kernel lost messages (`ENOBUFS`). The
-        /// caller reads the host again in either case.
-        pub(super) async fn next(&mut self) -> std::io::Result<bool> {
+        /// answer tells whether the kernel lost messages (`ENOBUFS`) and
+        /// whether a message deleted an address or a nexthop object. The
+        /// caller reads the host again in every case.
+        pub(super) async fn next(&mut self) -> std::io::Result<Batch> {
             let mut buffer = Vec::with_capacity(DATAGRAM_BYTES);
             loop {
                 let mut guard = self.0.readable().await?;
-                let mut notice = None;
+                let mut notice: Option<Batch> = None;
                 loop {
                     buffer.clear();
                     match guard.get_inner().recv(&mut buffer, 0) {
                         Ok(_) => {
-                            notice.get_or_insert(false);
+                            notice.get_or_insert_default().deletes |= holds_delete(&buffer);
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             guard.clear_ready();
                             break;
                         }
                         Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                            notice = Some(true);
+                            notice.get_or_insert_default().lost = true;
                         }
                         Err(error) => return Err(error),
                     }
                 }
-                if let Some(lost) = notice {
-                    return Ok(lost);
+                if let Some(batch) = notice {
+                    return Ok(batch);
                 }
             }
         }
@@ -1079,6 +1195,138 @@ mod kernel {
             let whole = route(2, 100);
             reply.extend(&whole[..whole.len() - 3]);
             assert_eq!(reading_of(&reply), nothing());
+        }
+
+        /// The dump asks for the links first. The link dump waits for the
+        /// routing lock, so the address and route dumps see a route
+        /// removal that a delete started under that lock.
+        ///
+        /// Falsification: put the route request first in `DUMP_REQUESTS`.
+        /// The case goes RED.
+        #[test]
+        fn the_dump_asks_for_the_links_first() {
+            let kinds: Vec<u16> = DUMP_REQUESTS.iter().map(|(kind, _)| *kind).collect();
+            assert_eq!(
+                kinds.first(),
+                Some(&RTM_GETLINK),
+                "the link dump goes first"
+            );
+            assert_eq!(
+                kinds,
+                [RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE],
+                "the order of the dumps"
+            );
+        }
+
+        /// A datagram with an address delete or a nexthop delete makes the
+        /// batch settle. Another message does not. A loss settles too.
+        #[test]
+        fn a_delete_or_a_loss_settles_the_batch() {
+            let deleted = |kind: u16| {
+                let mut datagram = link(2, "eth9");
+                datagram.extend(message(kind, &[AF_INET, 24, 0, 0, 2, 0, 0, 0], &[]));
+                holds_delete(&datagram)
+            };
+            assert!(deleted(RTM_DELADDR), "an address delete");
+            assert!(deleted(RTM_DELNEXTHOP), "a nexthop delete");
+            assert!(!deleted(RTM_NEWADDR), "a new address");
+            assert!(!holds_delete(&route(2, 100)), "a route");
+            assert!(!Batch::default().settles(), "a plain batch");
+            assert!(
+                Batch {
+                    lost: true,
+                    deletes: false
+                }
+                .settles(),
+                "a loss"
+            );
+            assert!(
+                Batch {
+                    lost: false,
+                    deletes: true
+                }
+                .settles(),
+                "a delete"
+            );
+        }
+
+        /// A batch that settles reads the host twice. The first read can
+        /// come before the kernel removes the routes, and the settle read
+        /// after it. The watch then ends at the settle reading. A settle
+        /// reading equal to the first gives no change. A plain batch reads
+        /// once.
+        ///
+        /// Falsification: drop the settle read in `read_at_notice`. The
+        /// post-removal reading never comes, and the case goes RED.
+        #[tokio::test]
+        async fn a_delete_batch_takes_one_settle_read() {
+            let data = tempfile::TempDir::new().expect("a data directory");
+            let daemon =
+                crate::Daemon::start(data.path().to_path_buf()).expect("the Service starts");
+            let mut changes = daemon.changes().subscribe(&[crate::watch::Source::Network]);
+            let before = reading("192.0.2.5", "Ethernet", "eth9");
+            let pre_flush = LocalProbe {
+                primary_ip: Some("192.0.2.5".to_string()),
+                interface: (None, None),
+            };
+            let post_flush = reading("198.51.100.7", "Ethernet", "eth8");
+            let slot = Mutex::new(Some(before));
+            let script = Mutex::new(std::collections::VecDeque::from([
+                pre_flush.clone(),
+                post_flush.clone(),
+                post_flush.clone(),
+                post_flush.clone(),
+                post_flush.clone(),
+            ]));
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let read = || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let next = script
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop_front();
+                async move { next.ok_or_else(|| std::io::Error::other("no scripted read")) }
+            };
+            let count = || reads.load(std::sync::atomic::Ordering::SeqCst);
+
+            super::super::read_at_notice(&daemon, &slot, true, read)
+                .await
+                .expect("the delete batch");
+            assert_eq!(count(), 2, "a delete batch reads twice");
+            let mut seen = Vec::new();
+            while let Ok(Ok(event)) =
+                tokio::time::timeout(Duration::from_millis(200), changes.next()).await
+            {
+                if let crate::watch::Change::LocalInterface(probe) = event.change {
+                    seen.push(probe);
+                }
+            }
+            assert_eq!(
+                seen,
+                [pre_flush.clone(), post_flush.clone()],
+                "the first reading and then the settle reading"
+            );
+            assert_eq!(
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+                Some(post_flush.clone()),
+                "the follower keeps the settle reading"
+            );
+
+            super::super::read_at_notice(&daemon, &slot, true, read)
+                .await
+                .expect("a delete batch with no change");
+            super::super::read_at_notice(&daemon, &slot, false, read)
+                .await
+                .expect("a plain batch");
+            assert_eq!(count(), 5, "two reads, then one read");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), changes.next())
+                    .await
+                    .is_err(),
+                "equal readings give no change"
+            );
         }
 
         /// The dump of the host gives a reading. When the host has a
@@ -1453,7 +1701,7 @@ mod kernel {
             }
             ip("route del default via 198.51.100.1 dev ltv2 metric 100");
             assert!(
-                witness.next().await.expect("the witness reads"),
+                witness.next().await.expect("the witness reads").lost,
                 "the kernel lost messages"
             );
             assert_eq!(watch.settle("the overflow").await, *on_ltv0);
