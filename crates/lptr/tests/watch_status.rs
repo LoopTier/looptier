@@ -402,8 +402,8 @@ async fn terminal_redraw() {
 
 /// On a pipe without `--json` the status watch prints the table once.
 /// Then it prints the changed line of the table per change. A German watch prints
-/// the German lines of the catalog. The process watch prints its table
-/// once.
+/// the German lines of the catalog. The row lines of the process watch are
+/// the case `watch_mirror::pipe_rows`.
 ///
 /// Falsification: return the sessions line for the `processes` field in
 /// `StatusWatch::change` (`crates/lptr/src/commands/status.rs`). The
@@ -633,6 +633,11 @@ async fn silent_stays_open() {
 /// full queue gives `watch_lagged` after the lines in order, with no
 /// line dropped and none merged. The other watches go on.
 ///
+/// The lagged watch is `process list --watch --json`. Its read is held
+/// while the mirror changes 2000 times, one change per millisecond. The
+/// socket buffer takes many lines, so 20 changes do not fill the queue.
+/// Each line is the row of one change: `added`, then `removed`, in turn.
+///
 /// Falsification: end the relay with `End::Closed` on a lag
 /// (`crates/lptr-daemon/src/watch.rs`). The lagged watch then ends with
 /// no final, and the lost line assertion goes RED.
@@ -663,7 +668,11 @@ async fn error_final_reasons() {
     let mut service = Service::start_with_watch_queue(8);
     service.serve_ipc();
     let daemon = Arc::clone(service.daemon());
-    let mut held = WatchChild::spawn(service.dir(), &["status", "--watch", "--json"], "C");
+    let mut held = WatchChild::spawn(
+        service.dir(),
+        &["process", "list", "--watch", "--json"],
+        "C",
+    );
     let mut other = WatchChild::spawn(service.dir(), &["status", "--watch", "--json"], "C");
     held.next(START_BOUND);
     other.next(START_BOUND);
@@ -681,23 +690,24 @@ async fn error_final_reasons() {
     }
     send_signal(held.pid(), libc::SIGCONT);
 
-    let mut values = Vec::new();
+    let mut kinds = Vec::new();
     let end = loop {
         let (_, line) = held.next(START_BOUND);
         let object = json(&line);
         if object["event"] == "lost" {
             break line;
         }
-        assert_eq!(object["field"], "processes", "{line}");
-        values.push(object["value"].as_u64().unwrap_or(9));
+        assert_eq!(object["row"]["id"], "5e55b001", "{line}");
+        kinds.push(object["kind"].as_str().unwrap_or("none").to_string());
     };
     assert_eq!(end, "{\"event\":\"lost\",\"reason\":\"watch_lagged\"}\n");
     assert_eq!(held.wait(START_BOUND).code(), Some(1));
-    assert!(values.len() < changes, "the queue filled before the end");
-    for (index, value) in values.iter().enumerate() {
+    assert!(!kinds.is_empty(), "the watch read lines before the end");
+    assert!(kinds.len() < changes, "the queue filled before the end");
+    for (index, kind) in kinds.iter().enumerate() {
+        let expected = if index % 2 == 0 { "added" } else { "removed" };
         assert_eq!(
-            *value,
-            u64::from(index % 2 == 0),
+            kind, expected,
             "line {index} follows its event: no line dropped, none merged"
         );
     }

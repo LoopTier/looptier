@@ -658,6 +658,13 @@ async fn pipe_rows() {
             watch.seen
         );
     }
+    // A word that left the pending list has its German text. Until the
+    // translation pass the German watch shows the English fallback.
+    for key in ["header-change", "kind-change-added", "kind-change-removed"] {
+        if !lptr::i18n::PENDING_TRANSLATION_KEYS.contains(&key) {
+            assert_ne!(de.get(key), en.get(key), "the German word of {key}");
+        }
+    }
 }
 
 /// The own-Point texts of `terminal list --watch`.
