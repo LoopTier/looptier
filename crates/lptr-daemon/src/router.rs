@@ -1262,10 +1262,6 @@ async fn handle_process_stop(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
-/// Read the entries of one kind as reply values.
-///
-/// Each value carries the display name of the Controller from the
-/// trust record.
 /// The result of `process list` for one kind word.
 ///
 /// The `process list` handler and its watch share this read. The rows

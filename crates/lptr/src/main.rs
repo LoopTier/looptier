@@ -1073,11 +1073,18 @@ fn parse_cli(cat: &Catalog) -> Cli {
 ///
 /// The `--force` help of `install`, `uninstall`, `stop`, and `restart`
 /// comes from the catalog. So does the help of `run` and `logs`. So do
-/// the usage errors of `--log-level` and `--since`. The walk visits each
+/// the usage errors of `--log-level` and `--since`. The `--watch` help of
+/// `terminal list` comes from the catalog too. The walk visits each
 /// subcommand and each argument by name. A renamed command or flag
 /// therefore changes nothing and never panics.
 fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
     command.mut_subcommands(|group| {
+        if group.get_name() == "terminal" {
+            return group.mut_subcommands(|action| match action.get_name() {
+                "list" => set_arg_help(action, "watch", cat.get("msg-terminal-list-watch-help")),
+                _ => action,
+            });
+        }
         if group.get_name() != "service" {
             return group;
         }

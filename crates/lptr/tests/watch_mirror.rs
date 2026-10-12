@@ -660,6 +660,42 @@ async fn pipe_rows() {
     }
 }
 
+/// The own-Point texts of `terminal list --watch`.
+///
+/// A watch on a pipe with no holder prints the empty line of this Point.
+/// It does not print the line of a target Point. The help of `--watch` says that the
+/// watch follows this Point only. Both texts come from the catalog.
+///
+/// Falsification: let the watch form print the table of the one-shot.
+/// The empty line then names the target Point, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_point_texts() {
+    let fixture = Fixture::start(1).await;
+    let en = Catalog::english();
+    let mut watch = WatchChild::spawn(fixture.target.dir(), &["terminal", "list", "--watch"], "C");
+    let (_, line) = watch.next(START_BOUND);
+    assert_eq!(
+        line.trim_end(),
+        en.get("msg-terminal-list-empty-here"),
+        "the empty line of this Point"
+    );
+    assert_ne!(
+        en.get("msg-terminal-list-empty-here"),
+        en.get("msg-terminal-list-empty")
+    );
+    let help = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["terminal", "list", "--help"])
+        .output()
+        .expect("the help must run");
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        squash(&text).contains(&squash(&en.get("msg-terminal-list-watch-help"))),
+        "the help of --watch: {text}"
+    );
+}
+
 /// Start the Target as its own process with the grant of the Controller.
 fn start_target(target_dir: &Path, controller: &Service) -> ServiceProcess {
     let target = ServiceProcess::builder(target_dir)

@@ -94,14 +94,38 @@ pub fn print_session_list(cat: &Catalog, result: &TerminalListResult) {
 
 /// Build the table of the terminal sessions.
 pub fn session_table(cat: &Catalog, result: &TerminalListResult) -> String {
+    table_with(
+        cat,
+        result,
+        "msg-terminal-holder-needs-restart",
+        "msg-terminal-list-empty",
+    )
+}
+
+/// Build the table of the terminal sessions of this Point, for a watch.
+///
+/// A watch follows this Point alone, so its lines name this Point and not
+/// the target Point.
+fn own_session_table(cat: &Catalog, result: &TerminalListResult) -> String {
+    table_with(
+        cat,
+        result,
+        "msg-terminal-holder-needs-restart-here",
+        "msg-terminal-list-empty-here",
+    )
+}
+
+/// Build the table of the terminal sessions with the catalog keys of the
+/// holder line and of the empty line.
+fn table_with(cat: &Catalog, result: &TerminalListResult, restart: &str, empty: &str) -> String {
     let mut table = String::new();
     if result.holder == "needs_restart" {
-        table.push_str(&cat.get("msg-terminal-holder-needs-restart"));
+        table.push_str(&cat.get(restart));
         table.push('\n');
     }
     if result.sessions.is_empty() {
         if result.holder != "needs_restart" {
-            table.push_str(&cat.get("msg-terminal-list-empty"));
+            table.push_str(&cat.get(empty));
             table.push('\n');
         }
         return table;
@@ -162,13 +186,13 @@ fn session_cells(cat: &Catalog, session: &TerminalSessionEntry) -> [String; SESS
     ]
 }
 
-/// The line of one holder state on a pipe.
+/// The line of one holder state of this Point on a pipe.
 ///
 /// The table holds a line for a holder of another protocol range alone.
 /// A watch on a pipe also names the start and the end of a holder.
 fn holder_line(cat: &Catalog, holder: &str) -> String {
     match holder {
-        "needs_restart" => cat.get("msg-terminal-holder-needs-restart"),
+        "needs_restart" => cat.get("msg-terminal-holder-needs-restart-here"),
         "running" => cat.get("msg-terminal-holder-running"),
         _ => cat.get("msg-terminal-holder-absent"),
     }
@@ -201,7 +225,7 @@ pub fn session_list_form() -> ListForm<TerminalListResult, TerminalSessionEntry>
         key: |session| session.id.clone(),
         json: session_list_json,
         row_json: session_json,
-        table: session_table,
+        table: own_session_table,
         headers: |cat| session_headers(cat).to_vec(),
         cells: |cat, session| session_cells(cat, session).to_vec(),
         field: session_list_field,
