@@ -37,7 +37,9 @@ pub const LOCK_NAME: &str = "holder.lock";
 /// The range is a version of the holder socket, apart from the wire
 /// protocol version. A Service and a holder of two builds meet when their
 /// ranges share one version. Version 2 adds the `session_changed` event
-/// of the watch feed (see [`SESSION_CHANGED_VERSION`]).
+/// of the watch feed (see [`SESSION_CHANGED_VERSION`]). It also adds the
+/// notice before the close of a feed that fell behind (see
+/// [`WATCH_LAGGED_VERSION`]).
 pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 2 };
 
 /// The first holder protocol version whose watch feed carries
@@ -47,6 +49,16 @@ pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 2 };
 /// A feed of an earlier version gets no such event. The `attached` count
 /// of its mirror then keeps the value of the last session event.
 pub const SESSION_CHANGED_VERSION: u32 = 2;
+
+/// The first holder protocol version whose watch feed carries the lag
+/// notice.
+///
+/// A watcher that falls 1 024 events behind loses its feed. A feed of
+/// this version or later then gets `error` with the code
+/// [`ERR_WATCH_LAGGED`](crate::session_msg::ERR_WATCH_LAGGED) after the
+/// events that wait. The holder then closes the feed. A feed of an
+/// earlier version gets the close alone.
+pub const WATCH_LAGGED_VERSION: u32 = 2;
 
 /// The build text that this end sends in its `hello`.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");

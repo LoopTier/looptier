@@ -17,8 +17,11 @@
 //!
 //! The mirror never starts a holder. It connects to a running holder
 //! only. Without a holder the mirror is empty. A holder that closes its
-//! feed ended, and its sessions went with it. The mirror then names the
-//! holder absent and empties at once. A feed that fails in any other way
+//! feed with no notice ended, and its sessions went with it. The mirror
+//! then names the holder absent and empties at once. A holder of protocol
+//! version 2 sends a notice before it closes the feed of a Service that fell
+//! behind. The mirror then keeps its rows and reads the list again at once.
+//! A feed that fails in any other way
 //! keeps the last rows, so the grant count keeps its value. The next
 //! call of [`HolderMirror::ensure`] reads the list again, and a complete
 //! list replaces the rows. The Service calls it before each
@@ -33,7 +36,7 @@ use std::time::Duration;
 use lptr_cap_terminal::client::{HolderConnection, connect};
 use lptr_cap_terminal::holder::HolderError;
 use lptr_cap_terminal::session_msg::{
-    ChildEnd, ChildSummary, HolderState, SessionMsg, SessionSummary,
+    ChildEnd, ChildSummary, ERR_WATCH_LAGGED, HolderState, SessionMsg, SessionSummary,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -268,49 +271,63 @@ impl Drop for HolderMirror {
 /// The list replaces the rows of the mirror. The task then writes the end
 /// line of each record in the list and confirms it. The list and the
 /// confirmations share [`LIST_BOUND`]. A holder that does not run empties
-/// the mirror. So does a holder that closes a running feed. The task then
-/// names the holder absent and empties the mirror before it reports its end.
-/// Any other failure leaves the last rows.
+/// the mirror. So does a holder that closes a running feed with no notice.
+/// The task then names the holder absent and empties the mirror before it
+/// reports its end. After the lag notice the task keeps the rows. It closes
+/// the old connection and opens a new feed at once, on the same path as
+/// the first feed. Callers then wait for the new list. Any other failure
+/// leaves the last rows.
 async fn follow_holder(
     data_dir: PathBuf,
     processes: Arc<ProcessRegistry>,
     unconfirmed: Unconfirmed,
     report: watch::Sender<FeedState>,
 ) {
-    match open_feed(&data_dir).await {
-        Ok((mut connection, list, deadline)) => {
-            processes.set_holder_state(HolderState::Running);
-            processes.mirror_replace(list.entries);
-            // A confirmation that did not go out ends the feed at once. So
-            // does a holder that reads no confirmation before the bound.
-            let confirmed = tokio::time::timeout_at(
-                deadline,
-                end_listed(&mut connection, &list.ended, &unconfirmed),
-            )
-            .await;
-            match confirmed {
-                Ok(true) => {
-                    report.send_replace(FeedState::Running);
-                    if run_feed(connection, &processes, &unconfirmed).await == FeedEnd::Closed {
-                        processes.set_holder_state(HolderState::Absent);
-                        processes.mirror_clear();
+    loop {
+        match open_feed(&data_dir).await {
+            Ok((mut connection, list, deadline)) => {
+                processes.set_holder_state(HolderState::Running);
+                processes.mirror_replace(list.entries);
+                // A confirmation that did not go out ends the feed at once.
+                // So does a holder that reads no confirmation before the
+                // bound.
+                let confirmed = tokio::time::timeout_at(
+                    deadline,
+                    end_listed(&mut connection, &list.ended, &unconfirmed),
+                )
+                .await;
+                match confirmed {
+                    Ok(true) => {
+                        report.send_replace(FeedState::Running);
+                        match run_feed(connection, &processes, &unconfirmed).await {
+                            FeedEnd::Closed => {
+                                processes.set_holder_state(HolderState::Absent);
+                                processes.mirror_clear();
+                            }
+                            FeedEnd::Lagged => {
+                                report.send_replace(FeedState::Connecting);
+                                continue;
+                            }
+                            FeedEnd::Failed => {}
+                        }
                     }
+                    Ok(false) => {}
+                    Err(_) => tracing::debug!(
+                        "the holder did not read the confirmations within {} s",
+                        LIST_BOUND.as_secs()
+                    ),
                 }
-                Ok(false) => {}
-                Err(_) => tracing::debug!(
-                    "the holder did not read the confirmations within {} s",
-                    LIST_BOUND.as_secs()
-                ),
             }
+            Err(FeedError::Holder(HolderError::NotRunning { .. })) => {
+                processes.set_holder_state(HolderState::Absent);
+                processes.mirror_clear();
+            }
+            Err(FeedError::Holder(HolderError::Version { .. })) => {
+                processes.set_holder_state(HolderState::NeedsRestart);
+            }
+            Err(error) => tracing::debug!("the registry mirror has no feed: {error}"),
         }
-        Err(FeedError::Holder(HolderError::NotRunning { .. })) => {
-            processes.set_holder_state(HolderState::Absent);
-            processes.mirror_clear();
-        }
-        Err(FeedError::Holder(HolderError::Version { .. })) => {
-            processes.set_holder_state(HolderState::NeedsRestart);
-        }
-        Err(error) => tracing::debug!("the registry mirror has no feed: {error}"),
+        break;
     }
     report.send_replace(FeedState::Ended);
 }
@@ -427,8 +444,10 @@ async fn confirm(connection: &mut HolderConnection, id: &str, unconfirmed: &Unco
 /// Why a running feed ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedEnd {
-    /// The holder closed the feed: it ended.
+    /// The holder closed the feed with no notice: it ended.
     Closed,
+    /// The holder sent the lag notice: it runs, and it closes the feed.
+    Lagged,
     /// A message out of order, a failed read, or a failed confirmation.
     Failed,
 }
@@ -437,6 +456,7 @@ enum FeedEnd {
 ///
 /// A message out of the order of a feed ends it too. The mirror keeps its
 /// rows, and the next [`HolderMirror::ensure`] reads the list again. The
+/// lag notice of the holder ends the feed, and the connection closes. The
 /// answer says why the feed ended.
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
@@ -487,6 +507,9 @@ async fn run_feed(
                 if !confirm(&mut connection, &id, unconfirmed).await {
                     return FeedEnd::Failed;
                 }
+            }
+            Ok(SessionMsg::Error { code, .. }) if code == ERR_WATCH_LAGGED => {
+                return FeedEnd::Lagged;
             }
             Err(HolderError::Closed) => return FeedEnd::Closed,
             _ => return FeedEnd::Failed,
@@ -918,6 +941,88 @@ mod tests {
             processes.sync_children_of("p-full"),
             0,
             "the list names the end"
+        );
+    }
+
+    /// A lag close keeps the rows and the grant count, and the mirror reads
+    /// the list again at once.
+    ///
+    /// The list of a feed holds session 1 and a synchronous child of
+    /// Controller P: the count of P reads 1. The holder then sends the lag
+    /// notice and closes the feed. The mirror connects again with no call of
+    /// `ensure`. Before the new list comes, the rows, the count, and the
+    /// holder state keep their values. The new list names the end of the
+    /// child and a new session, and it replaces the rows.
+    ///
+    /// Falsification: let `run_feed` read the notice as the end of the
+    /// holder. The mirror then empties, and the assertion of the rows goes
+    /// RED. Let the lag end the task. No new feed then comes, and the same
+    /// assertion goes RED after its bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lag_close_keeps_the_rows_and_reads_the_list_again() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001")],
+            children: vec![feed_child("0000000c", "p", None, None)],
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "the feed runs");
+        assert_eq!(processes.sync_children_of("p-full"), 1, "the running child");
+
+        let _ = script.send(Some(SessionMsg::Error {
+            code: ERR_WATCH_LAGGED.to_string(),
+            id: None,
+        }));
+        let _ = script.send(None);
+        let next = tokio::time::timeout(Duration::from_secs(5), scripts.recv()).await;
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001", "0000000c"],
+            "a lag close keeps the rows"
+        );
+        assert_eq!(
+            processes.sync_children_of("p-full"),
+            1,
+            "a lag close keeps the grant count"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a lag close keeps the holder running"
+        );
+        let script = next
+            .expect("the mirror must read the list again at once")
+            .expect("the holder must run");
+
+        let ensure = tokio::spawn({
+            let mirror = Arc::clone(&mirror);
+            async move { mirror.ensure().await }
+        });
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001"), summary("00000002")],
+            children: vec![feed_child("0000000c", "p", None, Some(ChildEnd::Code(0)))],
+            more: false,
+        }));
+        assert!(
+            ensure.await.expect("the task must end"),
+            "a caller joins the new feed"
+        );
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001", "00000002"],
+            "the new list replaces the rows"
+        );
+        assert_eq!(
+            processes.sync_children_of("p-full"),
+            0,
+            "the new list names the end"
         );
     }
 

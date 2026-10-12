@@ -1315,7 +1315,12 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 /// `child_end_seen` after its `watch`. Each one confirms one end record.
 /// Any other message, and the end of the connection, end the feed. A peer
 /// that falls behind by [`table::WATCH_BACKLOG`] events loses the feed
-/// after the events that wait.
+/// after the events that wait. A feed of
+/// [`socket::WATCH_LAGGED_VERSION`] or later then gets one notice before
+/// the close: `error` with the code
+/// [`ERR_WATCH_LAGGED`](crate::session_msg::ERR_WATCH_LAGGED). The Service thus
+/// tells a lag close from the end of the holder. It keeps its rows and
+/// opens a new feed at once.
 ///
 /// The peer confirms each end that it read, also after the holder ended
 /// the feed. The read of those confirmations thus goes on until the peer

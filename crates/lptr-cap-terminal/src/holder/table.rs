@@ -46,19 +46,23 @@ use tokio::sync::mpsc;
 
 use crate::holder::job::{EndCell, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
-use crate::holder::socket::SESSION_CHANGED_VERSION;
+use crate::holder::socket::{SESSION_CHANGED_VERSION, WATCH_LAGGED_VERSION};
 use crate::session_msg::{
     self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, ERR_RESOURCE_EXHAUSTED,
-    ID_SELECTOR_PREFIX, SessionMsg, SessionMsgError, SessionSummary, split_handle,
-    split_watch_list,
+    ERR_WATCH_LAGGED, ID_SELECTOR_PREFIX, SessionMsg, SessionMsgError, SessionSummary,
+    split_handle, split_watch_list,
 };
 
 /// The number of events that may wait for one watcher.
 ///
 /// The Service reads its feed at once. An event comes only at the start or
-/// the end of a session or a child, and at an attach or a detach. A watcher that falls this far behind loses its feed:
-/// the holder closes it after the events that wait. The Service then connects
-/// again and reads the whole list.
+/// the end of a session or a child, and at an attach or a detach. A watcher
+/// that falls this far behind loses its feed: the holder closes it after
+/// the events that wait. A watcher of [`WATCH_LAGGED_VERSION`] or later
+/// first gets one notice after those events: `error` with the code
+/// [`ERR_WATCH_LAGGED`]. On that notice the Service keeps its rows and
+/// reads the whole list again at once. A watcher of an earlier version
+/// gets no notice. Its Service reads the close as the end of the holder.
 pub(crate) const WATCH_BACKLOG: usize = 1024;
 
 /// The most end records that the holder keeps without a confirmation.
@@ -696,7 +700,9 @@ impl SessionTable {
     /// Put one event in the queue of every watcher of a version or later.
     ///
     /// A watcher with [`WATCH_BACKLOG`] waiting events loses its feed:
-    /// its queue closes, and it leaves the table.
+    /// its queue closes, and it leaves the table. A watcher of
+    /// [`WATCH_LAGGED_VERSION`] or later first gets the lag notice at the
+    /// end of its queue.
     fn announce_from(&mut self, event: &SessionMsg, version: u32) {
         let Ok(body) = session_msg::encode(event) else {
             return;
@@ -707,6 +713,12 @@ impl SessionTable {
                 return true;
             }
             if watcher.queue.len() >= WATCH_BACKLOG {
+                if watcher.version >= WATCH_LAGGED_VERSION {
+                    watcher.queue.push_msg(&SessionMsg::Error {
+                        code: ERR_WATCH_LAGGED.to_string(),
+                        id: None,
+                    });
+                }
                 watcher.queue.close();
                 return false;
             }
@@ -904,26 +916,30 @@ mod tests {
     }
 
     /// A watcher that reads nothing loses its feed at the backlog bound.
+    /// A watcher of version 2 reads the lag notice before the close.
     ///
-    /// Watcher A reads nothing. Watcher B takes each event at once. The table
-    /// then gets [`WATCH_BACKLOG`] changes and one more. A holds the list and
-    /// every event up to the bound. Its queue closes, so its writer ends
-    /// after the events that wait. A leaves the table. B keeps its feed and
-    /// gets every change.
+    /// Watchers A and C read nothing. A has the version
+    /// [`WATCH_LAGGED_VERSION`], and C has version 1. Watcher B takes each
+    /// event at once. The table then gets [`WATCH_BACKLOG`] changes and one
+    /// more. A and C hold the list and every event up to the bound. A then
+    /// holds one more event: `error` with the code [`ERR_WATCH_LAGGED`]. C
+    /// holds no notice. Both queues close, so each writer ends after the
+    /// events that wait. A and C leave the table. B keeps its feed and gets
+    /// every change.
     ///
     /// Falsification: drop the bound check of `announce`. The queue of A
-    /// then stays open and grows, and the close assertion goes RED.
+    /// then stays open and grows, and the close assertion goes RED. Drop
+    /// the notice of `announce_from`. The notice assertion of A goes RED.
+    /// Drop its version check. The close assertion of C goes RED.
     #[tokio::test]
     async fn slow_watcher_loses_its_feed() {
         let mut table = SessionTable::new();
         add(&mut table, "first");
         let slow = ClientQueue::new();
         let quick = ClientQueue::new();
+        let old = ClientQueue::new();
         table
-            .watch(
-                Arc::clone(&slow),
-                crate::holder::socket::HOLDER_PROTOCOL.max,
-            )
+            .watch(Arc::clone(&slow), WATCH_LAGGED_VERSION)
             .expect("the watch must start");
         table
             .watch(
@@ -931,7 +947,11 @@ mod tests {
                 crate::holder::socket::HOLDER_PROTOCOL.max,
             )
             .expect("the watch must start");
+        table
+            .watch(Arc::clone(&old), 1)
+            .expect("the watch must start");
         assert_eq!(slow.len(), 1, "the list comes first");
+        assert_eq!(old.len(), 1, "the list comes first");
         assert!(quick.next().await.is_some(), "the list comes first");
 
         let mut ids = Vec::new();
@@ -940,16 +960,43 @@ mod tests {
             assert!(quick.next().await.is_some(), "B takes every event");
             ids.push(id);
         }
-        assert_eq!(table.watcher_count(), 1, "A left the table");
+        assert_eq!(table.watcher_count(), 1, "A and C left the table");
         assert_eq!(
             slow.len(),
+            WATCH_BACKLOG + 1,
+            "A holds the events up to the bound and the notice"
+        );
+        assert_eq!(
+            old.len(),
             WATCH_BACKLOG,
-            "A holds the events up to the bound"
+            "C holds the events up to the bound"
         );
         for _ in 0..WATCH_BACKLOG {
-            assert!(slow.next().await.is_some());
+            let body = slow.next().await.expect("A reads each event");
+            let event = session_msg::decode(&body);
+            assert!(
+                matches!(
+                    event,
+                    Ok(SessionMsg::Sessions { .. } | SessionMsg::SessionAdded { .. })
+                ),
+                "A reads a change before the notice: {event:?}"
+            );
+            assert!(old.next().await.is_some(), "C reads each event");
         }
+        let notice = slow.next().await.map(|body| session_msg::decode(&body));
+        assert!(
+            matches!(
+                &notice,
+                Some(Ok(SessionMsg::Error { code, id: None })) if code == ERR_WATCH_LAGGED
+            ),
+            "A reads the notice last: {notice:?}"
+        );
         assert!(slow.next().await.is_none(), "the queue of A is closed");
+        let after = old.next().await.map(|body| session_msg::decode(&body));
+        assert!(
+            after.is_none(),
+            "C gets no notice, and its queue is closed: {after:?}"
+        );
 
         table.remove(&ids[0]).expect("the session must leave");
         let removed = quick.next().await.expect("B gets the end");
