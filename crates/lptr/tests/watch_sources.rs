@@ -1346,8 +1346,8 @@ async fn network_local_changes() {
         (Some("discovered_count"), &serde_json::json!(0))
     );
 
-    // A burst of two kernel messages with no wait between them: the
-    // host moves to Wi-Fi and back. Each message gives its own lines.
+    // A burst of two kernel notices with no wait between them: the
+    // host moves to Wi-Fi and back. Each notice gives its own lines.
     let recorded = Instant::now();
     assert!(
         daemon.nudge_local_interfaces(wireless()),
@@ -1383,7 +1383,7 @@ async fn network_local_changes() {
     assert_eq!(
         reads.load(Ordering::SeqCst),
         1,
-        "one read for the snapshot; each message carries its reading; no interval read"
+        "one read for the snapshot; each notice carries its reading; no interval read"
     );
     assert!(
         watch.try_next(Duration::from_millis(100)).is_none(),
@@ -1406,8 +1406,8 @@ async fn network_local_changes() {
 /// one-shot read then answers the reading of the follower.
 ///
 /// Falsification: let the follower publish without the source gate in
-/// `local_watch::follow`. The follower then publishes the Wi-Fi reading
-/// first. The snapshot publishes its older reading with a later mark,
+/// `local_watch::follow_source`. The follower then publishes the Wi-Fi
+/// reading first. The snapshot publishes its older reading with a later mark,
 /// and the watch never shows Wi-Fi.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_local_snapshot_holds_the_follower() {
@@ -1470,73 +1470,6 @@ async fn network_local_snapshot_holds_the_follower() {
         reads.load(Ordering::SeqCst),
         1,
         "one read of the host: the snapshot; the one-shot takes the reading of the follower"
-    );
-}
-
-/// Lost kernel messages end every open `network local` watch. Each watch
-/// prints the `lost` line with the reason `watch_lagged` and exits 1. The
-/// follower reads the host again. A new watch and a one-shot read then
-/// show the fresh state.
-///
-/// Falsification: let `NetworkLocalView::apply` skip the lag change. The
-/// watches stay open and print the Wi-Fi lines, and the case goes RED.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn network_local_lost_messages_end_the_watch() {
-    let mut service = Service::start();
-    service.serve_ipc();
-    let daemon = service.daemon();
-    let host = Arc::new(Mutex::new(wired()));
-    let reads = Arc::new(AtomicUsize::new(0));
-    let (state, counted) = (Arc::clone(&host), Arc::clone(&reads));
-    daemon.set_local_probe(Arc::new(move || {
-        counted.fetch_add(1, Ordering::SeqCst);
-        state.lock().expect("the host state").clone()
-    }));
-    let args = ["network", "local", "--watch", "--json"];
-    let mut watches = [
-        WatchChild::spawn(service.dir(), &args, "C"),
-        WatchChild::spawn(service.dir(), &args, "C"),
-    ];
-    for watch in &mut watches {
-        let snapshot = json(&watch.next(START_BOUND).1);
-        assert_eq!(snapshot["state"], "ethernet", "{snapshot}");
-    }
-
-    // The host moves to Wi-Fi, and the kernel loses the messages.
-    *host.lock().expect("the host state") = wireless();
-    assert!(
-        daemon.lose_local_interface_messages(),
-        "the follower takes the loss"
-    );
-    for watch in &mut watches {
-        let (_, line) = watch.next(START_BOUND);
-        assert_eq!(
-            line, "{\"event\":\"lost\",\"reason\":\"watch_lagged\"}\n",
-            "every open watch ends with the lag end; seen {:?}",
-            watch.seen
-        );
-        assert_eq!(
-            watch.wait(START_BOUND).code(),
-            Some(1),
-            "the lost end exits 1"
-        );
-    }
-    assert!(
-        reads.load(Ordering::SeqCst) >= 2,
-        "the host is read again after the loss"
-    );
-
-    let mut fresh = WatchChild::spawn(service.dir(), &args, "C");
-    let snapshot = json(&fresh.next(START_BOUND).1);
-    assert_eq!(
-        (snapshot["event"].as_str(), snapshot["state"].as_str()),
-        (Some("snapshot"), Some("wifi")),
-        "a new watch starts from a fresh snapshot: {snapshot}"
-    );
-    let one = json(&run_ok(service.dir(), &["network", "local", "--json"]).await);
-    assert_eq!(
-        one["state"], "wifi",
-        "the one-shot shows the fresh state: {one}"
     );
 }
 

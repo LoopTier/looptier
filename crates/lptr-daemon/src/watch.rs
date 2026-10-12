@@ -181,9 +181,9 @@ pub enum Change {
     },
     /// The network registry took a new reading of the host interfaces.
     LocalInterface(LocalProbe),
-    /// The follower of the host interfaces lost kernel messages or failed.
-    /// Every `network local` watch then ends with the lag end, because it
-    /// cannot show each change.
+    /// The follower of the host interfaces failed. Every `network local`
+    /// watch then ends with the lag end, because it cannot show each
+    /// change.
     LocalLagged,
     /// The route hints of one Point after a write, in the order of the
     /// hint store.
@@ -1632,9 +1632,9 @@ impl WatchView for NetworkLocalView {
     fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
         match change {
             Change::LocalInterface(probe) => self.probe = Some(probe.clone()),
-            // The follower lost kernel messages. A dump cannot stand in
-            // for them, so the watch ends. A new watch starts from a
-            // fresh snapshot.
+            // The follower failed, so the watch cannot show every
+            // change, and it ends. A new watch starts a fresh follower
+            // and a fresh snapshot.
             Change::LocalLagged => return Err(lagged()),
             Change::PointSeen(point) => {
                 self.discovered.insert(point.device_id.clone());
@@ -3216,9 +3216,9 @@ mod tests {
     }
 
     /// The follower of the host interfaces takes one reading at its start
-    /// and one per event. It gives each event reading to the registry.
-    /// The registry publishes it. A burst keeps every reading. The
-    /// follower ends with its last holder.
+    /// and one per event. It gives each new reading to the registry. The
+    /// registry publishes it. A reading equal to the last one gives
+    /// nothing. The follower ends with its last holder.
     ///
     /// Falsification: drop the `emit` call in `Registry::refresh_local`.
     /// The event assertion goes RED.
@@ -3246,178 +3246,28 @@ mod tests {
             daemon.nudge_local_interfaces(reading(2)),
             "the follower runs"
         );
-        assert!(
-            daemon.nudge_local_interfaces(reading(3)),
-            "the follower runs"
-        );
-        for last in [2, 3] {
+        for last in [3, 3, 4] {
+            assert!(
+                daemon.nudge_local_interfaces(reading(last)),
+                "the follower runs"
+            );
+        }
+        for last in [2, 3, 4] {
             let event = next_of(&mut subscription).await.expect("the reading");
             let Change::LocalInterface(probe) = event.change else {
                 panic!("a reading of the host: {:?}", event.change);
             };
-            assert_eq!(probe, reading(last), "each event keeps its reading");
+            assert_eq!(
+                probe,
+                reading(last),
+                "each new reading gives one event; the equal reading gives none"
+            );
         }
         assert_eq!(reads.load(Ordering::SeqCst), 1, "one read at the start");
         drop(follower);
         assert!(
-            !daemon.nudge_local_interfaces(reading(4)),
+            !daemon.nudge_local_interfaces(reading(5)),
             "the follower ends with its last holder"
-        );
-    }
-
-    /// Lost kernel messages end every open `network local` watch. The
-    /// follower publishes the lag change, then reads the host again and
-    /// publishes that reading. The view of a watch ends with the lag
-    /// final at the lag change.
-    ///
-    /// Falsification: drop the publish of `Change::LocalLagged` in
-    /// `local_watch::follow`. The first event is then the fresh reading,
-    /// and the case goes RED.
-    #[tokio::test]
-    async fn lost_interface_messages_end_the_local_watches() {
-        let tmp = tempfile::TempDir::new().expect("a data directory");
-        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
-        let reads = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&reads);
-        let reading = |last: u8| LocalProbe {
-            primary_ip: Some(format!("192.0.2.{last}")),
-            interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
-        };
-        daemon.set_local_probe(Arc::new(move || {
-            // The first read is the start reading. Each later read
-            // finds the host on a new address.
-            let count = counted.fetch_add(1, Ordering::SeqCst);
-            reading(u8::try_from(count + 1).unwrap_or(u8::MAX))
-        }));
-        let mut subscription = daemon.changes().subscribe(&[Source::Network]);
-        let follower = {
-            let _gate = daemon.local_gate().lock().await;
-            daemon.follow_local_interfaces().await
-        };
-        assert_eq!(follower.reading(), Some(reading(1)), "the start reading");
-        assert!(
-            daemon.nudge_local_interfaces(reading(7)),
-            "the follower runs"
-        );
-        assert!(
-            daemon.lose_local_interface_messages(),
-            "the follower takes the loss"
-        );
-        let mut changes = Vec::new();
-        for _ in 0..3 {
-            changes.push(next_of(&mut subscription).await.expect("an event").change);
-        }
-        let probes: Vec<Option<&LocalProbe>> = changes
-            .iter()
-            .map(|change| match change {
-                Change::LocalInterface(probe) => Some(probe),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            probes,
-            [Some(&reading(7)), None, Some(&reading(2))],
-            "the reading before the loss, the lag change, then the fresh reading: {changes:?}"
-        );
-        assert!(
-            matches!(changes[1], Change::LocalLagged),
-            "the loss publishes the lag change: {changes:?}"
-        );
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            2,
-            "one fresh read after the loss"
-        );
-        assert_eq!(
-            follower.reading(),
-            Some(reading(2)),
-            "a one-shot read gets the fresh reading"
-        );
-
-        let mut view = NetworkLocalView::default();
-        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
-        view.snapshot(&daemon, &mut marks)
-            .await
-            .expect("the snapshot of the view");
-        let end = view
-            .apply(&Change::LocalLagged)
-            .expect_err("the lag change ends the watch");
-        let ServerMsg::Final {
-            ok: false,
-            error: Some(error),
-            ..
-        } = end
-        else {
-            panic!("an error final: {end:?}");
-        };
-        assert_eq!(
-            (error.code.as_str(), error.key.as_str()),
-            (ERR_WATCH_LAGGED, KEY_WATCH_LAGGED),
-            "the lag final"
-        );
-        drop(view);
-        drop(follower);
-    }
-
-    /// A follower that ends on an error forgets its reading. A one-shot
-    /// read then reads the host itself and never gets a stale reading.
-    /// Here the fresh read after a loss fails.
-    ///
-    /// Falsification: drop the clear of the reading in
-    /// `local_watch::follow`. The stale reading stays, and the case goes
-    /// RED.
-    #[tokio::test]
-    async fn a_failed_follower_forgets_its_reading() {
-        let tmp = tempfile::TempDir::new().expect("a data directory");
-        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
-        let reads = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&reads);
-        let start = LocalProbe {
-            primary_ip: Some("192.0.2.1".to_string()),
-            interface: (Some("Ethernet".to_string()), Some("eth9".to_string())),
-        };
-        let first = start.clone();
-        daemon.set_local_probe(Arc::new(move || {
-            // The start read works. The read after the loss fails.
-            assert!(
-                counted.fetch_add(1, Ordering::SeqCst) == 0,
-                "the stand-in host read fails"
-            );
-            first.clone()
-        }));
-        let mut subscription = daemon.changes().subscribe(&[Source::Network]);
-        let follower = {
-            let _gate = daemon.local_gate().lock().await;
-            daemon.follow_local_interfaces().await
-        };
-        assert_eq!(
-            daemon.followed_local_reading(),
-            Some(start),
-            "the start reading"
-        );
-        assert!(
-            daemon.lose_local_interface_messages(),
-            "the follower takes the loss"
-        );
-        let event = next_of(&mut subscription).await.expect("the lag change");
-        assert!(
-            matches!(event.change, Change::LocalLagged),
-            "the loss ends the watches: {:?}",
-            event.change
-        );
-        let deadline = std::time::Instant::now() + BOUND;
-        while daemon.followed_local_reading().is_some() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the failed follower forgets its reading"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(follower.reading(), None, "no stale reading");
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            2,
-            "the start read and the failed read"
         );
     }
 

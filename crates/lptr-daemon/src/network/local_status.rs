@@ -51,9 +51,9 @@ pub struct LocalProbe {
 /// caller runs it through `tokio::task::spawn_blocking`.
 ///
 /// On Linux the reading comes from a netlink dump. The follower of the
-/// interface events derives its readings from the same model. A
-/// one-shot read and a watch therefore report the same interface. A
-/// failed dump falls back to the generic probe.
+/// interface events reads the host with the same dump at each kernel
+/// notice. A one-shot read and a watch therefore report the same
+/// interface. A failed dump falls back to the generic probe.
 ///
 /// The interface probe runs only when the host has an address. Without
 /// an address the reading carries no interface.

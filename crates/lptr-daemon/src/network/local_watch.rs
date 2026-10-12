@@ -1,36 +1,36 @@
 //! The follower of the host interface events.
 //!
 //! `network local --watch` follows the state of the host interfaces. On
-//! Linux the kernel reports every change of a link, an address, or a
-//! route on a netlink socket. The follower keeps a model of the links,
-//! the IPv4 addresses, and the IPv4 default routes. A netlink dump seeds
-//! the model. Each kernel message changes the model, and the follower
-//! derives one reading from the model after each message. Two messages
-//! hide a kernel change: a link that goes administratively down loses
-//! its IPv4 routes with no route message, and a replaced route has no
-//! delete message. The follower takes a fresh dump at these two
-//! messages. The registry
-//! publishes each reading under its lock. A later read never stands in
-//! for an earlier message, and the follower never reads the host at an
+//! Linux the kernel reports each change of a link, an IPv4 address, an
+//! IPv4 route, or a nexthop object on a netlink socket. The follower
+//! takes each message as a notice only. At each notice it reads the host
+//! again with one netlink dump of the links, the addresses, and the
+//! routes. A one-shot read uses the same dump. Some kernel changes come
+//! with no message of their own: an example is the routes of a link that
+//! goes down. A fresh dump holds such a change, so the follower keeps no
+//! state that can drift from the kernel. It never reads the host at an
 //! interval.
+//!
+//! The follower takes every message that waits before it reads. A fast
+//! burst of changes can therefore give one reading for several states.
+//! After the last notice of a burst, the reading matches the host. A
+//! reading equal to the last one gives no change.
+//!
+//! The kernel drops messages when the socket buffer is full, and it
+//! reports the loss (`ENOBUFS`). The loss is one more notice: the
+//! follower reads the host again, and the watches stay open.
+//!
+//! A follower that fails ends every open `network local` watch with the
+//! lag end, and it forgets its reading. The next holder starts a fresh
+//! follower.
 //!
 //! On another platform the follower has no kernel source yet. The Local
 //! profile state of the registry is then the source: every command that
 //! reads the host gives its reading to the registry.
 //!
-//! The kernel drops messages when the socket buffer is full, and it
-//! reports the loss (`ENOBUFS`). The follower then ends every open
-//! `network local` watch with the lag end, because no reading can stand
-//! in for the lost messages. Then it reads a fresh dump. A new watch
-//! starts from a fresh snapshot.
-//!
 //! A test replaces the reader of the host. The follower then takes its
 //! readings from the test instead of the kernel: each reading stands for
-//! one kernel message. A test can also report a lost message.
-//!
-//! A follower that fails ends every open `network local` watch with the
-//! lag end, and it forgets its reading. The next holder starts a fresh
-//! follower.
+//! the fresh read at one notice. A test can also make the follower fail.
 //!
 //! The follower runs while a watch holds it. The last holder that goes
 //! away ends it.
@@ -74,23 +74,30 @@ impl Drop for LocalWatch {
     }
 }
 
-/// The source of the readings of one follower.
+/// The source of the notices of one follower.
 enum Source {
-    /// The kernel messages and the model that they change.
+    /// The kernel messages.
     #[cfg(target_os = "linux")]
-    Kernel(kernel::Events, kernel::Model),
-    /// The events of a test, one per stand-in message.
+    Kernel(kernel::Events),
+    /// The events of a test, one per stand-in notice.
     Injected(UnboundedReceiver<Injected>),
 }
 
 /// One stand-in kernel event of a test.
 enum Injected {
-    /// The host state after one kernel message.
+    /// The fresh read of the host at one notice.
     Reading(LocalProbe),
-    /// The kernel lost messages.
-    Lost,
     /// The source fails.
     Failure,
+}
+
+/// One notice of the source.
+enum Notice {
+    /// The kernel changed the host. The follower reads the host again.
+    #[cfg(target_os = "linux")]
+    Read,
+    /// A test gives the fresh read of the host.
+    Reading(LocalProbe),
 }
 
 impl LocalWatch {
@@ -99,12 +106,11 @@ impl LocalWatch {
     /// The caller runs inside a Tokio runtime and holds the source gate.
     /// `register` gets the follower before its first reading, so a test
     /// event during that reading reaches it. With a test reader the first
-    /// reading comes from that reader. On Linux it comes from a netlink
-    /// dump, taken after the socket joined the report groups. The
-    /// follower then applies every message that waits before it derives
-    /// the first reading. Without a source the follower holds no reading
-    /// and runs no task. The task holds the Service only while it handles
-    /// one event.
+    /// reading comes from that reader. On Linux the socket joins the
+    /// report groups first, and the first reading comes from a netlink
+    /// dump after that. A change during the dump thus gives a notice.
+    /// Without a source the follower holds no reading and runs no task.
+    /// The task holds the Service only while it handles one notice.
     pub(crate) async fn start(
         daemon: &Arc<Daemon>,
         register: impl FnOnce(&Arc<Self>),
@@ -174,22 +180,12 @@ impl LocalWatch {
 
     /// Handle one interface event of a test.
     ///
-    /// The reading stands for the state after one kernel message. The
-    /// answer is false when the follower takes no test reading.
+    /// The reading stands for the fresh read of the host at one notice.
+    /// The answer is false when the follower takes no test reading.
     pub fn inject(&self, reading: LocalProbe) -> bool {
         self.injected
             .as_ref()
             .is_some_and(|sender| sender.send(Injected::Reading(reading)).is_ok())
-    }
-
-    /// Handle one lost-message report of a test.
-    ///
-    /// The follower acts as at a full kernel socket buffer. The answer is
-    /// false when the follower takes no test event.
-    pub fn inject_lost(&self) -> bool {
-        self.injected
-            .as_ref()
-            .is_some_and(|sender| sender.send(Injected::Lost).is_ok())
     }
 
     /// Make the source of a test fail.
@@ -205,11 +201,12 @@ impl LocalWatch {
 
 /// Read the host once through a netlink dump.
 ///
-/// The answer is `None` when the dump fails. The call blocks.
+/// The follower reads the host with the same dump at each notice. The
+/// answer is `None` when the dump fails. The call blocks.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_host() -> Option<LocalProbe> {
-    match kernel::dump(kernel::sysfs_wireless) {
-        Ok(model) => Some(model.reading()),
+    match kernel::read() {
+        Ok(reading) => Some(reading),
         Err(error) => {
             tracing::debug!(%error, "no netlink dump of the host");
             None
@@ -217,27 +214,24 @@ pub(crate) fn read_host() -> Option<LocalProbe> {
     }
 }
 
-/// Open the kernel source and derive the first reading.
+/// Open the kernel source and take the first reading.
 ///
 /// The answer is `None` when the platform or the host gives no kernel
 /// source.
 #[cfg(target_os = "linux")]
 async fn open_kernel(reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source> {
     let opened = tokio::task::spawn_blocking(|| -> std::io::Result<_> {
-        let mut events = kernel::Events::open()?;
-        let mut model = kernel::dump(kernel::sysfs_wireless)?;
-        // The socket joined the groups before the dump. A message that
-        // waits now changed the host before or during the dump.
-        if events.drain(&mut model)? {
-            model = kernel::dump(kernel::sysfs_wireless)?;
-        }
-        Ok((events, model))
+        // The socket joins the groups before the read. A change during
+        // the read thus gives a notice and a later read.
+        let events = kernel::Events::open()?;
+        let first = kernel::read()?;
+        Ok((events, first))
     })
     .await;
     match opened {
-        Ok(Ok((events, model))) => {
-            *reading.lock().unwrap_or_else(PoisonError::into_inner) = Some(model.reading());
-            Some(Source::Kernel(events, model))
+        Ok(Ok((events, first))) => {
+            *reading.lock().unwrap_or_else(PoisonError::into_inner) = Some(first);
+            Some(Source::Kernel(events))
         }
         Ok(Err(error)) => {
             tracing::debug!(%error, "no kernel interface events");
@@ -256,12 +250,7 @@ async fn open_kernel(_reading: &Arc<Mutex<Option<LocalProbe>>>) -> Option<Source
     None
 }
 
-/// Give each reading of the source to the registry, in order.
-///
-/// A lost message ends every open `network local` watch. The follower
-/// then reads the host again and publishes that reading. The gate stays
-/// held from the end of the watches through that publish. A new snapshot
-/// thus shows the fresh reading.
+/// Give the reading of each notice to the registry, in order.
 ///
 /// A failed source ends the task. Under the source gate the task then
 /// marks the follower as failed, forgets its reading, and publishes the
@@ -291,21 +280,26 @@ async fn follow(
 }
 
 /// Follow the source until it ends or fails.
+///
+/// At each notice the task takes the source gate, reads the host, and
+/// publishes the reading. The gate keeps the readings of all readers of
+/// the host in the order of their reads.
 async fn follow_source(
     daemon: &Weak<Daemon>,
     source: &mut Source,
     reading: &Mutex<Option<LocalProbe>>,
 ) -> std::io::Result<()> {
     loop {
-        let (readings, lost) = match source {
+        let notice = match source {
             #[cfg(target_os = "linux")]
-            Source::Kernel(events, model) => {
-                let batch = events.next(model).await?;
-                (batch.readings, batch.lost)
+            Source::Kernel(events) => {
+                if events.next().await? {
+                    tracing::debug!("the kernel lost interface messages; the host is read again");
+                }
+                Notice::Read
             }
             Source::Injected(receiver) => match receiver.recv().await {
-                Some(Injected::Reading(reading)) => (vec![reading], false),
-                Some(Injected::Lost) => (Vec::new(), true),
+                Some(Injected::Reading(reading)) => Notice::Reading(reading),
                 Some(Injected::Failure) => {
                     return Err(std::io::Error::other("the test source failed"));
                 }
@@ -315,48 +309,27 @@ async fn follow_source(
         let Some(daemon) = daemon.upgrade() else {
             return Ok(());
         };
-        // The gate keeps the readings of all readers of the host in the
-        // order of their reads.
         let _gate = daemon.local_gate().lock().await;
-        for next in readings {
-            publish(&daemon, reading, next);
-        }
-        if !lost {
-            continue;
-        }
-        daemon.changes().publish(Change::LocalLagged);
-        let fresh = read_again(&daemon, source).await?;
-        publish(&daemon, reading, fresh);
-    }
-}
-
-/// Read the host again after lost messages.
-///
-/// The kernel source drops the messages that wait and takes a new dump.
-/// A test source reads the test reader of the host.
-async fn read_again(daemon: &Daemon, source: &mut Source) -> std::io::Result<LocalProbe> {
-    match source {
-        #[cfg(target_os = "linux")]
-        Source::Kernel(events, model) => {
-            events.reload(model).await?;
-            Ok(model.reading())
-        }
-        Source::Injected(_) => {
-            let probe = daemon.local_probe();
-            tokio::task::spawn_blocking(move || probe())
-                .await
-                .map_err(std::io::Error::other)
-        }
+        let next = match notice {
+            #[cfg(target_os = "linux")]
+            Notice::Read => kernel::read_fresh().await?,
+            Notice::Reading(reading) => reading,
+        };
+        publish(&daemon, reading, next);
     }
 }
 
 /// Keep one reading of the follower and give it to the registry.
 ///
-/// The caller holds the source gate. The registry publishes the reading
-/// under its lock.
+/// The caller holds the source gate. A reading equal to the last one
+/// gives nothing. The registry publishes a new reading under its lock.
 fn publish(daemon: &Daemon, slot: &Mutex<Option<LocalProbe>>, reading: LocalProbe) {
     if let Ok(mut registry) = daemon.network_registry().lock() {
-        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading.clone());
+        let mut last = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.as_ref() == Some(&reading) {
+            return;
+        }
+        *last = Some(reading.clone());
         registry.refresh_local(&reading);
     }
 }
@@ -364,9 +337,10 @@ fn publish(daemon: &Daemon, slot: &Mutex<Option<LocalProbe>>, reading: LocalProb
 /// The kernel source of the interface events on Linux.
 ///
 /// The source is a netlink route socket. It joins the groups of the
-/// links, the IPv4 addresses, and the IPv4 routes. The model holds what
-/// the reading needs: each link, each IPv4 address, and each IPv4
-/// default route.
+/// links, the IPv4 addresses, the IPv4 routes, and the nexthop objects.
+/// A message of these groups is a notice. A dump on a socket of its own
+/// reads the tables that the reading needs: each link, each IPv4
+/// address, and each IPv4 default route of the main table.
 #[cfg(target_os = "linux")]
 mod kernel {
     use super::LocalProbe;
@@ -388,16 +362,12 @@ mod kernel {
     const NLMSG_ERROR: u16 = 2;
     const NLMSG_DONE: u16 = 3;
     const NLM_F_REQUEST: u16 = 0x1;
-    const NLM_F_REPLACE: u16 = 0x100;
     const NLM_F_DUMP: u16 = 0x300;
     const RTM_NEWLINK: u16 = 16;
-    const RTM_DELLINK: u16 = 17;
     const RTM_GETLINK: u16 = 18;
     const RTM_NEWADDR: u16 = 20;
-    const RTM_DELADDR: u16 = 21;
     const RTM_GETADDR: u16 = 22;
     const RTM_NEWROUTE: u16 = 24;
-    const RTM_DELROUTE: u16 = 25;
     const RTM_GETROUTE: u16 = 26;
     // The attributes and values of the three message bodies
     // (linux/if_link.h, linux/if_addr.h, linux/rtnetlink.h).
@@ -409,12 +379,14 @@ mod kernel {
     const IFA_LOCAL: u16 = 2;
     const IFA_F_SECONDARY: u8 = 0x01;
     const RTA_OIF: u16 = 4;
-    const RTA_GATEWAY: u16 = 5;
     const RTA_PRIORITY: u16 = 6;
     const RTA_PREFSRC: u16 = 7;
     const RTA_MULTIPATH: u16 = 9;
     /// The size of one `rtnexthop` before its attributes.
     const NEXTHOP_BYTES: usize = 8;
+    /// The nexthop is dead or its link has no carrier (`RTNH_F_DEAD`,
+    /// `RTNH_F_LINKDOWN`).
+    const NEXTHOP_DOWN: u8 = 0x01 | 0x10;
     const RTA_TABLE: u16 = 15;
     const RTN_UNICAST: u8 = 1;
     const RT_TABLE_MAIN: u32 = 254;
@@ -429,7 +401,7 @@ mod kernel {
     pub(super) type WirelessFn = fn(&str) -> bool;
 
     /// The wireless check of the host: the link has a `wireless` entry
-    /// in sysfs. The model runs it once, when a link name appears.
+    /// in sysfs. A dump runs it once per link.
     pub(super) fn sysfs_wireless(name: &str) -> bool {
         std::path::Path::new("/sys/class/net")
             .join(name)
@@ -437,7 +409,7 @@ mod kernel {
             .exists()
     }
 
-    /// One link of the model.
+    /// One link of a dump.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Link {
         name: String,
@@ -445,20 +417,9 @@ mod kernel {
         up: bool,
         /// The administrative state is up (`IFF_UP`).
         admin_up: bool,
-        wireless: bool,
     }
 
-    /// The facts of one link message.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct LinkFacts {
-        name: String,
-        /// The operational state is up.
-        up: bool,
-        /// The administrative state is up (`IFF_UP`).
-        admin_up: bool,
-    }
-
-    /// One IPv4 address of the model.
+    /// One IPv4 address of a dump.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Address {
         index: u32,
@@ -470,115 +431,56 @@ mod kernel {
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Route {
         priority: u32,
-        /// The output link, or the link of the first nexthop of a
+        /// The output link, or the link of the chosen nexthop of a
         /// multipath route.
         oif: Option<u32>,
-        gateway: Option<Ipv4Addr>,
         prefsrc: Option<Ipv4Addr>,
         /// The route has more than one nexthop (`RTA_MULTIPATH`).
         multipath: bool,
     }
 
-    /// One kernel message that the model reads.
+    /// One dump entry that the reading needs.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    enum Message {
-        Link {
-            index: u32,
-            link: Option<LinkFacts>,
-        },
-        Address {
-            added: bool,
-            address: Address,
-        },
-        Route {
-            added: bool,
-            /// The new route replaced a route (`NLM_F_REPLACE`).
-            replace: bool,
-            route: Route,
-        },
+    enum Entry {
+        Link { index: u32, link: Link },
+        Address(Address),
+        Route(Route),
     }
 
-    /// The links, the IPv4 addresses, and the IPv4 default routes.
-    pub(super) struct Model {
+    /// The links, the IPv4 addresses, and the IPv4 default routes of
+    /// one dump.
+    pub(super) struct Tables {
         links: BTreeMap<u32, Link>,
         addresses: Vec<Address>,
         routes: Vec<Route>,
-        wireless: WirelessFn,
+        /// The wireless state of each link name.
+        wireless: BTreeMap<String, bool>,
     }
 
-    impl Model {
-        /// An empty model with the given wireless check.
-        pub(super) fn new(wireless: WirelessFn) -> Self {
-            Self {
+    impl Tables {
+        /// The tables of the dump entries, in order.
+        fn of(entries: impl IntoIterator<Item = Entry>, wireless: WirelessFn) -> Self {
+            let mut tables = Self {
                 links: BTreeMap::new(),
                 addresses: Vec::new(),
                 routes: Vec::new(),
-                wireless,
-            }
-        }
-
-        /// Apply one message to the model.
-        ///
-        /// The answer is true when the message hides a kernel change, so
-        /// the model needs a fresh dump. A link that goes administratively
-        /// down loses its IPv4 routes, and the kernel sends no route
-        /// message for them. A replaced route has no delete message.
-        fn apply(&mut self, message: Message) -> bool {
-            match message {
-                Message::Link {
-                    index,
-                    link: Some(facts),
-                } => {
-                    let known = self.links.get(&index);
-                    let went_down = known.is_some_and(|known| known.admin_up) && !facts.admin_up;
-                    let wireless = match known {
-                        Some(known) if known.name == facts.name => known.wireless,
-                        _ => (self.wireless)(&facts.name),
-                    };
-                    self.links.insert(
-                        index,
-                        Link {
-                            name: facts.name,
-                            up: facts.up,
-                            admin_up: facts.admin_up,
-                            wireless,
-                        },
-                    );
-                    went_down
-                }
-                Message::Link { index, link: None } => {
-                    self.links.remove(&index);
-                    self.addresses.retain(|address| address.index != index);
-                    self.routes.retain(|route| route.oif != Some(index));
-                    false
-                }
-                Message::Address { added, address } => {
-                    self.addresses.retain(|known| {
-                        known.index != address.index || known.address != address.address
-                    });
-                    if added {
-                        self.addresses.push(address);
+                wireless: BTreeMap::new(),
+            };
+            for entry in entries {
+                match entry {
+                    Entry::Link { index, link } => {
+                        tables
+                            .wireless
+                            .entry(link.name.clone())
+                            .or_insert_with(|| wireless(&link.name));
+                        tables.links.insert(index, link);
                     }
-                    false
-                }
-                Message::Route {
-                    added,
-                    replace,
-                    route,
-                } => {
-                    if let Some(at) = self.routes.iter().position(|known| {
-                        known.priority == route.priority
-                            && known.oif == route.oif
-                            && known.gateway == route.gateway
-                    }) {
-                        self.routes.remove(at);
-                    }
-                    if added {
-                        self.routes.push(route);
-                    }
-                    added && replace
+                    Entry::Address(address) => tables.addresses.push(address),
+                    Entry::Route(route) => tables.routes.push(route),
                 }
             }
+            tables.drop_routes_of_down_links();
+            tables
         }
 
         /// Drop each single-path route whose link is administratively
@@ -599,36 +501,7 @@ mod kernel {
             });
         }
 
-        /// Apply every message of one datagram, in order.
-        ///
-        /// A message that hides a kernel change replaces the model with a
-        /// fresh dump from `reload`. The answer holds the reading after
-        /// each message that changed it.
-        pub(super) async fn apply_datagram<R, F>(
-            &mut self,
-            bytes: &[u8],
-            mut reload: R,
-        ) -> std::io::Result<Vec<LocalProbe>>
-        where
-            R: FnMut(WirelessFn) -> F,
-            F: std::future::Future<Output = std::io::Result<Model>>,
-        {
-            let mut readings = Vec::new();
-            let mut last = self.reading();
-            for message in parse(bytes) {
-                if self.apply(message) {
-                    *self = reload(self.wireless).await?;
-                }
-                let next = self.reading();
-                if next != last {
-                    readings.push(next.clone());
-                    last = next;
-                }
-            }
-            Ok(readings)
-        }
-
-        /// Derive the reading of the host from the model.
+        /// Derive the reading of the host from the tables.
         ///
         /// The default route with the lowest priority names the primary
         /// link. The primary address is the preferred source of that
@@ -661,7 +534,8 @@ mod kernel {
                 return none;
             };
             let interface = if link.up {
-                let kind = if link.wireless { "Wi-Fi" } else { "Ethernet" };
+                let wireless = self.wireless.get(&link.name).copied().unwrap_or(false);
+                let kind = if wireless { "Wi-Fi" } else { "Ethernet" };
                 (Some(kind.to_string()), Some(link.name.clone()))
             } else {
                 (None, None)
@@ -702,19 +576,29 @@ mod kernel {
         found
     }
 
-    /// The link and the gateway of the first nexthop of a multipath
-    /// attribute.
+    /// The link of the chosen nexthop of a multipath attribute.
     ///
     /// Each nexthop is an `rtnexthop` (length, flags, hops, link index)
-    /// with its own attributes after it.
-    fn first_nexthop(value: &[u8]) -> Option<(u32, Option<Ipv4Addr>)> {
-        let length = usize::from(u16_at(value, 0)?);
-        let index = u32_at(value, 4)?;
-        let gateway = attributes(value.get(NEXTHOP_BYTES..length)?)
-            .into_iter()
-            .find(|(attribute, _)| *attribute == RTA_GATEWAY)
-            .and_then(|(_, value)| ipv4(value));
-        Some((index, gateway))
+    /// with its own attributes after it. The choice is the first nexthop
+    /// that is not dead and has a carrier. When no nexthop is up, the
+    /// choice is the first one.
+    fn multipath_link(value: &[u8]) -> Option<u32> {
+        let mut first = None;
+        let mut at = 0;
+        while let (Some(length), Some(flags), Some(index)) =
+            (u16_at(value, at), value.get(at + 2), u32_at(value, at + 4))
+        {
+            let length = usize::from(length);
+            if length < NEXTHOP_BYTES {
+                break;
+            }
+            if flags & NEXTHOP_DOWN == 0 {
+                return Some(index);
+            }
+            first.get_or_insert(index);
+            at += (length + 3) & !3;
+        }
+        first
     }
 
     /// An IPv4 address from a four-byte attribute value.
@@ -723,19 +607,15 @@ mod kernel {
         Some(Ipv4Addr::from(octets))
     }
 
-    /// The model messages of one datagram, in order.
+    /// The dump entries of one datagram, in order.
     ///
-    /// The parser skips a message that the model does not need. Such a
+    /// The parser skips a message that the reading does not need. Such a
     /// message has another type or an IPv6 body. A route outside the
     /// main table and a route with a destination are skipped too.
-    fn parse(bytes: &[u8]) -> Vec<Message> {
-        let mut messages = Vec::new();
+    fn parse(bytes: &[u8]) -> Vec<Entry> {
+        let mut entries = Vec::new();
         let mut at = 0;
-        while let (Some(length), Some(kind), Some(flags)) = (
-            u32_at(bytes, at),
-            u16_at(bytes, at + 4),
-            u16_at(bytes, at + 6),
-        ) {
+        while let (Some(length), Some(kind)) = (u32_at(bytes, at), u16_at(bytes, at + 4)) {
             let Ok(length) = usize::try_from(length) else {
                 break;
             };
@@ -745,22 +625,17 @@ mod kernel {
             let Some(body) = bytes.get(at + HEADER_BYTES..at + length) else {
                 break;
             };
-            messages.extend(parse_body(kind, flags, body));
+            entries.extend(parse_body(kind, body));
             at += (length + 3) & !3;
         }
-        messages
+        entries
     }
 
-    /// The model message of one message body, if the model needs it.
-    ///
-    /// `flags` are the flags of the message header.
-    fn parse_body(kind: u16, flags: u16, body: &[u8]) -> Option<Message> {
+    /// The dump entry of one message body, if the reading needs it.
+    fn parse_body(kind: u16, body: &[u8]) -> Option<Entry> {
         match kind {
-            RTM_NEWLINK | RTM_DELLINK => {
+            RTM_NEWLINK => {
                 let index = u32_at(body, 4)?;
-                if kind == RTM_DELLINK {
-                    return Some(Message::Link { index, link: None });
-                }
                 let admin_up = u32_at(body, 8)? & IFF_UP != 0;
                 let mut name = None;
                 let mut up = false;
@@ -774,16 +649,16 @@ mod kernel {
                         _ => {}
                     }
                 }
-                Some(Message::Link {
+                Some(Entry::Link {
                     index,
-                    link: Some(LinkFacts {
+                    link: Link {
                         name: name?,
                         up,
                         admin_up,
-                    }),
+                    },
                 })
             }
-            RTM_NEWADDR | RTM_DELADDR => {
+            RTM_NEWADDR => {
                 if *body.first()? != AF_INET {
                     return None;
                 }
@@ -798,16 +673,13 @@ mod kernel {
                         _ => {}
                     }
                 }
-                Some(Message::Address {
-                    added: kind == RTM_NEWADDR,
-                    address: Address {
-                        index,
-                        address: local.or(peer)?,
-                        secondary,
-                    },
-                })
+                Some(Entry::Address(Address {
+                    index,
+                    address: local.or(peer)?,
+                    secondary,
+                }))
             }
-            RTM_NEWROUTE | RTM_DELROUTE => {
+            RTM_NEWROUTE => {
                 let (family, dst_len) = (*body.first()?, *body.get(1)?);
                 if family != AF_INET || dst_len != 0 || *body.get(7)? != RTN_UNICAST {
                     return None;
@@ -816,49 +688,42 @@ mod kernel {
                 let mut route = Route {
                     priority: 0,
                     oif: None,
-                    gateway: None,
                     prefsrc: None,
                     multipath: false,
                 };
-                let mut first = None;
+                let mut chosen = None;
                 for (attribute, value) in attributes(body.get(ROUTE_BYTES..)?) {
                     match attribute {
                         RTA_TABLE => table = u32_at(value, 0)?,
                         RTA_OIF => route.oif = u32_at(value, 0),
                         RTA_PRIORITY => route.priority = u32_at(value, 0)?,
-                        RTA_GATEWAY => route.gateway = ipv4(value),
                         RTA_PREFSRC => route.prefsrc = ipv4(value),
-                        RTA_MULTIPATH => first = first_nexthop(value),
+                        RTA_MULTIPATH => chosen = multipath_link(value),
                         _ => {}
                     }
                 }
                 // A multipath route has no output link of its own. The
-                // model takes the first nexthop.
-                if let (None, Some((index, gateway))) = (route.oif, first) {
+                // reading takes its chosen nexthop.
+                if let (None, Some(index)) = (route.oif, chosen) {
                     route.oif = Some(index);
-                    route.gateway = route.gateway.or(gateway);
                     route.multipath = true;
                 }
-                (table == RT_TABLE_MAIN).then_some(Message::Route {
-                    added: kind == RTM_NEWROUTE,
-                    replace: flags & NLM_F_REPLACE != 0,
-                    route,
-                })
+                (table == RT_TABLE_MAIN).then_some(Entry::Route(route))
             }
             _ => None,
         }
     }
 
     /// Read the links, the IPv4 addresses, and the IPv4 routes of the
-    /// host into a new model.
+    /// host.
     ///
     /// The call blocks: it sends three dump requests on its own socket
     /// and reads each reply to its end.
-    pub(super) fn dump(wireless: WirelessFn) -> std::io::Result<Model> {
+    pub(super) fn dump(wireless: WirelessFn) -> std::io::Result<Tables> {
         let mut socket = Socket::new(NETLINK_ROUTE)?;
         socket.bind_auto()?;
         socket.connect(&SocketAddr::new(0, 0))?;
-        let mut model = Model::new(wireless);
+        let mut entries = Vec::new();
         let requests: [(u16, &[u8]); 3] = [
             (RTM_GETLINK, &[0; LINK_BYTES]),
             (RTM_GETADDR, &[AF_INET, 0, 0, 0, 0, 0, 0, 0]),
@@ -896,20 +761,25 @@ mod kernel {
                     let Some(message) = buffer.get(at..at + length) else {
                         break;
                     };
-                    for parsed in parse(message) {
-                        model.apply(parsed);
-                    }
+                    entries.extend(parse(message));
                     at += (length + 3) & !3;
                 }
             }
         }
-        model.drop_routes_of_down_links();
-        Ok(model)
+        Ok(Tables::of(entries, wireless))
     }
 
-    /// Read a new dump on a blocking thread.
-    async fn fresh_dump(wireless: WirelessFn) -> std::io::Result<Model> {
-        tokio::task::spawn_blocking(move || dump(wireless))
+    /// Read the host once: one dump and the reading of its tables.
+    ///
+    /// The one-shot read and each notice of the follower use this read.
+    /// The call blocks.
+    pub(super) fn read() -> std::io::Result<LocalProbe> {
+        Ok(dump(sysfs_wireless)?.reading())
+    }
+
+    /// Read the host once on a blocking thread.
+    pub(super) async fn read_fresh() -> std::io::Result<LocalProbe> {
+        tokio::task::spawn_blocking(read)
             .await
             .map_err(std::io::Error::other)?
     }
@@ -917,131 +787,70 @@ mod kernel {
     /// The netlink socket of the interface reports.
     pub(super) struct Events(AsyncFd<Socket>);
 
-    /// The result of one wait for kernel messages.
-    #[derive(Debug, Default)]
-    pub(super) struct Batch {
-        /// One reading after each message that changed the reading, in
-        /// the order of the messages.
-        pub(super) readings: Vec<LocalProbe>,
-        /// The kernel lost messages after these readings. The caller
-        /// ends the watches and calls [`Events::reload`].
-        pub(super) lost: bool,
-    }
-
     impl Events {
         /// Open the socket and join the report groups.
+        ///
+        /// A kernel without nexthop objects has no nexthop group. The
+        /// socket then follows the other groups.
         pub(super) fn open() -> std::io::Result<Self> {
             let mut socket = Socket::new(NETLINK_ROUTE)?;
             socket.bind(&SocketAddr::new(0, GROUPS))?;
+            if let Err(error) = socket.add_membership(libc::RTNLGRP_NEXTHOP) {
+                tracing::debug!(%error, "no nexthop reports");
+            }
             socket.set_non_blocking(true)?;
             Ok(Self(AsyncFd::new(socket)?))
         }
 
-        /// Apply every message that waits now, without a wait.
+        /// Wait for a notice of the kernel.
         ///
-        /// The answer is true when the socket lost messages or a message
-        /// hides a kernel change. The caller then needs a new dump.
-        pub(super) fn drain(&mut self, model: &mut Model) -> std::io::Result<bool> {
-            let mut buffer = Vec::with_capacity(DATAGRAM_BYTES);
-            loop {
-                buffer.clear();
-                match self.0.get_ref().recv(&mut buffer, 0) {
-                    Ok(_) => {
-                        for message in parse(&buffer) {
-                            if model.apply(message) {
-                                return Ok(true);
-                            }
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        return Ok(false);
-                    }
-                    Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                        return Ok(true);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-
-        /// Wait for kernel messages and apply each one to the model.
-        ///
-        /// The answer holds one reading after each message that changed
-        /// the reading, in the order of the messages. A full socket
-        /// buffer lost messages: the answer then ends at the loss and
-        /// marks it. No dump stands in for the lost messages.
-        pub(super) async fn next(&mut self, model: &mut Model) -> std::io::Result<Batch> {
+        /// The call returns after it took every message that waits. The
+        /// answer is true when the kernel lost messages (`ENOBUFS`). The
+        /// caller reads the host again in either case.
+        pub(super) async fn next(&mut self) -> std::io::Result<bool> {
             let mut buffer = Vec::with_capacity(DATAGRAM_BYTES);
             loop {
                 let mut guard = self.0.readable().await?;
-                let mut batch = Batch::default();
+                let mut notice = None;
                 loop {
                     buffer.clear();
                     match guard.get_inner().recv(&mut buffer, 0) {
-                        Ok(_) => batch
-                            .readings
-                            .extend(model.apply_datagram(&buffer, fresh_dump).await?),
+                        Ok(_) => {
+                            notice.get_or_insert(false);
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             guard.clear_ready();
                             break;
                         }
                         Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                            batch.lost = true;
-                            return Ok(batch);
+                            notice = Some(true);
                         }
                         Err(error) => return Err(error),
                     }
                 }
-                if !batch.readings.is_empty() {
-                    return Ok(batch);
+                if let Some(lost) = notice {
+                    return Ok(lost);
                 }
             }
-        }
-
-        /// Drop the messages that wait and read a new dump into the model.
-        ///
-        /// The messages that wait came before the dump, so the dump holds
-        /// their changes. A message after the dump still reaches the
-        /// model.
-        pub(super) async fn reload(&mut self, model: &mut Model) -> std::io::Result<()> {
-            let mut buffer = Vec::with_capacity(DATAGRAM_BYTES);
-            loop {
-                buffer.clear();
-                match self.0.get_ref().recv(&mut buffer, 0) {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            *model = fresh_dump(model.wireless).await?;
-            Ok(())
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
+
+        /// The gateway attribute of a route (linux/rtnetlink.h).
+        const RTA_GATEWAY: u16 = 5;
 
         /// The test wireless check: a link named `wlan…` is wireless.
         fn by_name(name: &str) -> bool {
             name.starts_with("wlan")
         }
 
-        /// The reload of a case that takes no dump.
-        async fn no_dump(_: WirelessFn) -> std::io::Result<Model> {
-            Err(std::io::Error::other("the case takes no dump"))
-        }
-
-        /// One netlink message with header flags, a body, and its
-        /// attributes.
-        fn message_with(
-            kind: u16,
-            flags: u16,
-            body: &[u8],
-            attributes: &[(u16, &[u8])],
-        ) -> Vec<u8> {
+        /// One netlink message with a body and its attributes.
+        fn message(kind: u16, body: &[u8], attributes: &[(u16, &[u8])]) -> Vec<u8> {
             let mut payload = body.to_vec();
             for (attribute, value) in attributes {
                 let length = u16::try_from(4 + value.len()).expect("a short attribute");
@@ -1055,19 +864,13 @@ mod kernel {
             let length = u32::try_from(HEADER_BYTES + payload.len()).expect("a short message");
             let mut bytes = length.to_ne_bytes().to_vec();
             bytes.extend_from_slice(&kind.to_ne_bytes());
-            bytes.extend_from_slice(&flags.to_ne_bytes());
-            bytes.extend_from_slice(&[0; 8]);
+            bytes.extend_from_slice(&[0; 10]);
             bytes.extend_from_slice(&payload);
             bytes
         }
 
-        /// One netlink message with a body and its attributes.
-        fn message(kind: u16, body: &[u8], attributes: &[(u16, &[u8])]) -> Vec<u8> {
-            message_with(kind, 0, body, attributes)
-        }
-
-        /// A link message with its administrative and operational state.
-        fn link_state(kind: u16, index: u32, name: &str, admin_up: bool, up: bool) -> Vec<u8> {
+        /// A link entry with its administrative and operational state.
+        fn link_state(index: u32, name: &str, admin_up: bool, up: bool) -> Vec<u8> {
             let mut body = vec![0u8; LINK_BYTES];
             body[4..8].copy_from_slice(&index.to_ne_bytes());
             if admin_up {
@@ -1077,34 +880,36 @@ mod kernel {
             name.push(0);
             let state = [if up { IF_OPER_UP } else { 2 }];
             message(
-                kind,
+                RTM_NEWLINK,
                 &body,
                 &[(IFLA_IFNAME, &name), (IFLA_OPERSTATE, &state)],
             )
         }
 
-        /// A link message. An up link is up in both states.
-        fn link(kind: u16, index: u32, name: &str, up: bool) -> Vec<u8> {
-            link_state(kind, index, name, up, up)
+        /// A link entry. An up link is up in both states.
+        fn link(index: u32, name: &str) -> Vec<u8> {
+            link_state(index, name, true, true)
         }
 
-        /// An IPv4 address message.
-        fn address(kind: u16, index: u32, octets: [u8; 4], secondary: bool) -> Vec<u8> {
+        /// An IPv4 address entry.
+        fn address(index: u32, octets: [u8; 4], secondary: bool) -> Vec<u8> {
             let mut body = vec![AF_INET, 24, 0, 0];
             if secondary {
                 body[2] = IFA_F_SECONDARY;
             }
             body.extend_from_slice(&index.to_ne_bytes());
-            message(kind, &body, &[(IFA_LOCAL, &octets), (IFA_ADDRESS, &octets)])
+            message(
+                RTM_NEWADDR,
+                &body,
+                &[(IFA_LOCAL, &octets), (IFA_ADDRESS, &octets)],
+            )
         }
 
-        /// An IPv4 default route message of the main table with header
-        /// flags.
-        fn route_with(kind: u16, flags: u16, oif: u32, priority: u32) -> Vec<u8> {
+        /// An IPv4 default route entry of the main table.
+        fn route(oif: u32, priority: u32) -> Vec<u8> {
             let body = [AF_INET, 0, 0, 0, 254, 3, 0, RTN_UNICAST, 0, 0, 0, 0];
-            message_with(
-                kind,
-                flags,
+            message(
+                RTM_NEWROUTE,
                 &body,
                 &[
                     (RTA_TABLE, &RT_TABLE_MAIN.to_ne_bytes()),
@@ -1115,9 +920,28 @@ mod kernel {
             )
         }
 
-        /// An IPv4 default route message of the main table.
-        fn route(kind: u16, oif: u32, priority: u32) -> Vec<u8> {
-            route_with(kind, 0, oif, priority)
+        /// A multipath default route entry with the given nexthops: the
+        /// link index and the `rtnexthop` flags of each.
+        fn multipath(nexthops: &[(u32, u8)]) -> Vec<u8> {
+            let mut value = Vec::new();
+            for (index, flags) in nexthops {
+                value.extend_from_slice(&16u16.to_ne_bytes());
+                value.extend_from_slice(&[*flags, 0]);
+                value.extend_from_slice(&index.to_ne_bytes());
+                value.extend_from_slice(&8u16.to_ne_bytes());
+                value.extend_from_slice(&RTA_GATEWAY.to_ne_bytes());
+                value.extend_from_slice(&[198, 51, 100, 1]);
+            }
+            let body = [AF_INET, 0, 0, 0, 254, 3, 0, RTN_UNICAST, 0, 0, 0, 0];
+            message(
+                RTM_NEWROUTE,
+                &body,
+                &[
+                    (RTA_TABLE, &RT_TABLE_MAIN.to_ne_bytes()),
+                    (RTA_PRIORITY, &50u32.to_ne_bytes()),
+                    (RTA_MULTIPATH, &value),
+                ],
+            )
         }
 
         /// A reading with an address and an interface.
@@ -1136,235 +960,87 @@ mod kernel {
             }
         }
 
-        /// A model that holds the messages of one datagram.
-        fn model_of(datagram: &[u8]) -> Model {
-            let mut model = Model::new(by_name);
-            for message in parse(datagram) {
-                model.apply(message);
-            }
-            model
+        /// The reading of the tables of one dump reply.
+        fn reading_of(reply: &[u8]) -> LocalProbe {
+            Tables::of(parse(reply), by_name).reading()
         }
 
         /// The links eth9 (index 2) and eth8 (index 4), each with an
-        /// address. The default route of eth9 has the lower priority.
+        /// address.
         fn two_links() -> Vec<u8> {
-            let mut datagram = link(RTM_NEWLINK, 2, "eth9", true);
-            datagram.extend(link(RTM_NEWLINK, 4, "eth8", true));
-            datagram.extend(address(RTM_NEWADDR, 2, [192, 0, 2, 10], false));
-            datagram.extend(address(RTM_NEWADDR, 4, [198, 51, 100, 7], false));
-            datagram.extend(route(RTM_NEWROUTE, 2, 100));
-            datagram.extend(route(RTM_NEWROUTE, 4, 600));
-            datagram
+            let mut reply = link(2, "eth9");
+            reply.extend(link(4, "eth8"));
+            reply.extend(address(2, [192, 0, 2, 10], false));
+            reply.extend(address(4, [198, 51, 100, 7], false));
+            reply
         }
 
-        /// A reload that answers one prepared model and counts its calls.
-        fn reload_to(
-            prepared: Model,
-            calls: &std::cell::Cell<usize>,
-        ) -> impl FnMut(WirelessFn) -> std::future::Ready<std::io::Result<Model>> + '_ {
-            let mut prepared = Some(prepared);
-            move |_| {
-                calls.set(calls.get() + 1);
-                std::future::ready(
-                    prepared
-                        .take()
-                        .ok_or_else(|| std::io::Error::other("a second dump")),
-                )
-            }
-        }
-
-        /// Each message of one datagram gives its own reading. A burst
-        /// with an add and then a remove of the default route keeps both
-        /// readings. A message that leaves the reading as it was gives
-        /// none.
-        ///
-        /// Falsification: let `apply_datagram` derive one reading after
-        /// the last message. The burst then gives one reading and goes
-        /// RED.
-        #[tokio::test]
-        async fn each_message_gives_its_own_reading() {
-            let mut model = Model::new(by_name);
-            let mut datagram = link(RTM_NEWLINK, 2, "eth9", true);
-            datagram.extend(address(RTM_NEWADDR, 2, [192, 0, 2, 10], false));
-            datagram.extend(route(RTM_NEWROUTE, 2, 100));
-            datagram.extend(route(RTM_DELROUTE, 2, 100));
-            datagram.extend(address(RTM_NEWADDR, 2, [192, 0, 2, 11], true));
+        /// The default route with the lowest priority names the link. The
+        /// first primary address of the link is the address. A wireless
+        /// link is Wi-Fi. A link without a carrier keeps its address and
+        /// gives no interface. A route of a missing link names nothing.
+        #[test]
+        fn the_best_default_route_names_the_link() {
+            let mut reply = link(2, "eth9");
+            reply.extend(link(3, "wlan9"));
+            reply.extend(address(2, [192, 0, 2, 11], true));
+            reply.extend(address(2, [192, 0, 2, 10], false));
+            reply.extend(address(3, [198, 51, 100, 20], false));
+            reply.extend(route(2, 100));
             assert_eq!(
-                model
-                    .apply_datagram(&datagram, no_dump)
-                    .await
-                    .expect("no dump"),
-                [reading("192.0.2.10", "Ethernet", "eth9"), nothing()],
-                "the add and the remove each give a reading"
+                reading_of(&reply),
+                reading("192.0.2.10", "Ethernet", "eth9"),
+                "the first primary address of the route link"
             );
-        }
-
-        /// The default route with the lowest priority names the link. A
-        /// wireless link is Wi-Fi. A link that loses its carrier keeps its
-        /// address and loses its interface. A removed link takes its
-        /// routes and addresses.
-        #[tokio::test]
-        async fn the_best_default_route_names_the_link() {
-            let mut model = Model::new(by_name);
-            let mut datagram = link(RTM_NEWLINK, 2, "eth9", true);
-            datagram.extend(link(RTM_NEWLINK, 3, "wlan9", true));
-            datagram.extend(address(RTM_NEWADDR, 2, [192, 0, 2, 10], false));
-            datagram.extend(address(RTM_NEWADDR, 3, [198, 51, 100, 20], false));
-            datagram.extend(route(RTM_NEWROUTE, 2, 600));
-            datagram.extend(route(RTM_NEWROUTE, 3, 100));
-            datagram.extend(link_state(RTM_NEWLINK, 3, "wlan9", true, false));
-            datagram.extend(link(RTM_DELLINK, 3, "wlan9", false));
+            let mut wifi = reply.clone();
+            wifi.extend(route(3, 50));
             assert_eq!(
-                model
-                    .apply_datagram(&datagram, no_dump)
-                    .await
-                    .expect("no dump"),
-                [
-                    reading("192.0.2.10", "Ethernet", "eth9"),
-                    reading("198.51.100.20", "Wi-Fi", "wlan9"),
-                    LocalProbe {
-                        primary_ip: Some("198.51.100.20".to_string()),
-                        interface: (None, None),
-                    },
-                    reading("192.0.2.10", "Ethernet", "eth9"),
-                ]
+                reading_of(&wifi),
+                reading("198.51.100.20", "Wi-Fi", "wlan9")
             );
-        }
-
-        /// A link that goes administratively down loses its routes in the
-        /// kernel with no route message. Its link message takes a fresh
-        /// dump, and the reading comes from that dump. A carrier loss and
-        /// a link that stays down take none. Each other message keeps its
-        /// own reading in the same datagram.
-        ///
-        /// Falsification: let `Model::apply` answer false for a link
-        /// message. The model keeps the route of the down link, and the
-        /// case goes RED.
-        #[tokio::test]
-        async fn a_link_that_goes_down_takes_a_fresh_dump() {
-            let mut model = model_of(&two_links());
-            assert_eq!(model.reading(), reading("192.0.2.10", "Ethernet", "eth9"));
-
-            // The kernel state after the admin down: eth9 is down and
-            // holds no route.
-            let mut after = link_state(RTM_NEWLINK, 2, "eth9", false, false);
-            after.extend(link(RTM_NEWLINK, 4, "eth8", true));
-            after.extend(address(RTM_NEWADDR, 2, [192, 0, 2, 10], false));
-            after.extend(address(RTM_NEWADDR, 4, [198, 51, 100, 7], false));
-            after.extend(route(RTM_NEWROUTE, 4, 600));
-            let calls = std::cell::Cell::new(0);
-
-            let mut datagram = link_state(RTM_NEWLINK, 2, "eth9", true, false);
-            datagram.extend(link_state(RTM_NEWLINK, 2, "eth9", false, false));
-            datagram.extend(link_state(RTM_NEWLINK, 2, "eth9", false, false));
-            datagram.extend(address(RTM_NEWADDR, 4, [198, 51, 100, 8], false));
-            datagram.extend(address(RTM_DELADDR, 4, [198, 51, 100, 7], false));
+            let mut carrier = wifi.clone();
+            carrier.extend(link_state(3, "wlan9", true, false));
             assert_eq!(
-                model
-                    .apply_datagram(&datagram, reload_to(model_of(&after), &calls))
-                    .await
-                    .expect("one dump"),
-                [
-                    LocalProbe {
-                        primary_ip: Some("192.0.2.10".to_string()),
-                        interface: (None, None),
-                    },
-                    reading("198.51.100.7", "Ethernet", "eth8"),
-                    reading("198.51.100.8", "Ethernet", "eth8"),
-                ],
-                "the carrier loss, the dump after the admin down, and the address change"
+                reading_of(&carrier),
+                LocalProbe {
+                    primary_ip: Some("198.51.100.20".to_string()),
+                    interface: (None, None),
+                },
+                "a link without a carrier gives no interface"
             );
-            assert_eq!(calls.get(), 1, "one dump: at the admin down alone");
-        }
-
-        /// A route replace sends the new route with `NLM_F_REPLACE` and no
-        /// delete of the old route. The message takes a fresh dump, and
-        /// the reading comes from that dump. A plain route add takes none.
-        ///
-        /// Falsification: let `Model::apply` ignore the replace flag. The
-        /// model keeps the old route first, and the case goes RED.
-        #[tokio::test]
-        async fn a_replaced_route_takes_a_fresh_dump() {
-            let mut model = model_of(&two_links());
-            let calls = std::cell::Cell::new(0);
-            // A plain add of a worse route changes nothing.
-            let plain = route(RTM_NEWROUTE, 4, 900);
-            assert!(
-                model
-                    .apply_datagram(&plain, no_dump)
-                    .await
-                    .expect("no dump")
-                    .is_empty()
-            );
-
-            // The kernel state after the replace: the priority 100 route
-            // goes through eth8.
-            let mut after = two_links();
-            after.extend(route(RTM_DELROUTE, 2, 100));
-            after.extend(route(RTM_NEWROUTE, 4, 100));
-            let replace = route_with(RTM_NEWROUTE, NLM_F_REPLACE, 4, 100);
-            assert_eq!(
-                model
-                    .apply_datagram(&replace, reload_to(model_of(&after), &calls))
-                    .await
-                    .expect("one dump"),
-                [reading("198.51.100.7", "Ethernet", "eth8")],
-                "the replace moves the default route to eth8"
-            );
-            assert_eq!(calls.get(), 1, "one dump at the replace");
+            let mut missing = two_links();
+            missing.extend(route(7, 10));
+            assert_eq!(reading_of(&missing), nothing(), "no link of the route");
+            assert_eq!(reading_of(&two_links()), nothing(), "no default route");
         }
 
         /// A multipath default route has no output-link attribute. The
-        /// model reads the first nexthop: the reading names its link. The
-        /// delete of the same route removes it. A dump keeps a multipath
-        /// route whose first link is down, as the kernel keeps it.
+        /// reading names its first nexthop that is not dead and has a
+        /// carrier. With no such nexthop it names the first one. A dump
+        /// keeps a multipath route whose first link is down, as the
+        /// kernel keeps it.
         ///
-        /// Falsification: skip the multipath attribute in `parse_body`.
-        /// The route then names no link, and the case goes RED.
-        #[tokio::test]
-        async fn a_multipath_default_route_names_its_first_nexthop() {
-            let multipath = |kind: u16| {
-                let mut nexthops = Vec::new();
-                for (index, gateway) in [(4u32, [198, 51, 100, 1]), (2, [192, 0, 2, 1])] {
-                    nexthops.extend_from_slice(&16u16.to_ne_bytes());
-                    nexthops.extend_from_slice(&[0, 0]);
-                    nexthops.extend_from_slice(&index.to_ne_bytes());
-                    nexthops.extend_from_slice(&8u16.to_ne_bytes());
-                    nexthops.extend_from_slice(&RTA_GATEWAY.to_ne_bytes());
-                    nexthops.extend_from_slice(&gateway);
-                }
-                let body = [AF_INET, 0, 0, 0, 254, 3, 0, RTN_UNICAST, 0, 0, 0, 0];
-                message(
-                    kind,
-                    &body,
-                    &[
-                        (RTA_TABLE, &RT_TABLE_MAIN.to_ne_bytes()),
-                        (RTA_PRIORITY, &50u32.to_ne_bytes()),
-                        (RTA_MULTIPATH, &nexthops),
-                    ],
-                )
+        /// Falsification: let `multipath_link` ignore the nexthop flags.
+        /// The dead first nexthop then names eth8, and the case goes RED.
+        #[test]
+        fn a_multipath_default_route_names_its_first_live_nexthop() {
+            let with = |nexthops: &[(u32, u8)]| {
+                let mut reply = two_links();
+                reply.extend(multipath(nexthops));
+                reading_of(&reply)
             };
-            let mut model = model_of(&two_links());
-            let mut datagram = multipath(RTM_NEWROUTE);
-            datagram.extend(multipath(RTM_DELROUTE));
-            assert_eq!(
-                model
-                    .apply_datagram(&datagram, no_dump)
-                    .await
-                    .expect("no dump"),
-                [
-                    reading("198.51.100.7", "Ethernet", "eth8"),
-                    reading("192.0.2.10", "Ethernet", "eth9"),
-                ],
-                "the add names the first nexthop; the delete removes the route"
-            );
+            let eth8 = reading("198.51.100.7", "Ethernet", "eth8");
+            let eth9 = reading("192.0.2.10", "Ethernet", "eth9");
+            assert_eq!(with(&[(4, 0), (2, 0)]), eth8, "the first nexthop");
+            assert_eq!(with(&[(4, 0x01), (2, 0)]), eth9, "a dead first nexthop");
+            assert_eq!(with(&[(4, 0x10), (2, 0)]), eth9, "no carrier on the first");
+            assert_eq!(with(&[(4, 0x11), (2, 0x11)]), eth8, "no live nexthop");
 
-            let mut down = multipath(RTM_NEWROUTE);
-            down.extend(link_state(RTM_NEWLINK, 4, "eth8", false, false));
-            let mut model = model_of(&down);
-            model.drop_routes_of_down_links();
+            let mut down = multipath(&[(4, 0x11), (2, 0)]);
+            down.extend(link_state(4, "eth8", false, false));
+            let tables = Tables::of(parse(&down), by_name);
             assert_eq!(
-                model.routes.len(),
+                tables.routes.len(),
                 1,
                 "a dump keeps the multipath route of a down first link"
             );
@@ -1375,57 +1051,40 @@ mod kernel {
         /// removal ends.
         #[test]
         fn a_dump_drops_the_routes_of_a_down_link() {
-            let mut datagram = two_links();
-            datagram.extend(link_state(RTM_NEWLINK, 2, "eth9", false, false));
-            let mut model = model_of(&datagram);
-            model.drop_routes_of_down_links();
-            assert_eq!(model.reading(), reading("198.51.100.7", "Ethernet", "eth8"));
+            let mut reply = two_links();
+            reply.extend(route(2, 100));
+            reply.extend(route(4, 600));
+            reply.extend(link_state(2, "eth9", false, false));
+            assert_eq!(
+                reading_of(&reply),
+                reading("198.51.100.7", "Ethernet", "eth8")
+            );
         }
 
-        /// A message of another kind or family, a cut message, and a
-        /// route outside the main table change nothing.
-        #[tokio::test]
-        async fn foreign_and_cut_messages_change_nothing() {
-            let mut model = Model::new(by_name);
-            let mut datagram = link(RTM_NEWLINK, 2, "eth9", true);
-            datagram.extend(address(RTM_NEWADDR, 2, [192, 0, 2, 10], false));
-            let mut changes = Vec::new();
-            changes.extend(
-                model
-                    .apply_datagram(&datagram, no_dump)
-                    .await
-                    .expect("no dump"),
-            );
-            let mut other_table = route(RTM_NEWROUTE, 2, 100);
+        /// An entry of another kind or family, a cut entry, and a route
+        /// outside the main table give nothing.
+        #[test]
+        fn foreign_and_cut_entries_give_nothing() {
+            let mut reply = link(2, "eth9");
+            reply.extend(address(2, [192, 0, 2, 10], false));
+            let mut other_table = route(2, 100);
             other_table[HEADER_BYTES + 4] = 52;
             other_table[HEADER_BYTES + ROUTE_BYTES + 4..HEADER_BYTES + ROUTE_BYTES + 8]
                 .copy_from_slice(&52u32.to_ne_bytes());
-            changes.extend(
-                model
-                    .apply_datagram(&other_table, no_dump)
-                    .await
-                    .expect("no dump"),
-            );
-            let mut ipv6 = address(RTM_NEWADDR, 2, [192, 0, 2, 12], false);
-            ipv6[HEADER_BYTES] = 10;
-            changes.extend(model.apply_datagram(&ipv6, no_dump).await.expect("no dump"));
-            let whole = route(RTM_NEWROUTE, 2, 100);
-            changes.extend(
-                model
-                    .apply_datagram(&whole[..whole.len() - 3], no_dump)
-                    .await
-                    .expect("no dump"),
-            );
-            assert!(changes.is_empty(), "no reading: {changes:?}");
-            assert_eq!(model.reading(), nothing());
+            reply.extend(other_table);
+            let mut deleted = route(2, 100);
+            deleted[4] = 25;
+            reply.extend(deleted);
+            let whole = route(2, 100);
+            reply.extend(&whole[..whole.len() - 3]);
+            assert_eq!(reading_of(&reply), nothing());
         }
 
-        /// The dump of the host gives a model. When the host has a default
-        /// route, the reading names a link of the host.
+        /// The dump of the host gives a reading. When the host has a
+        /// default route, the reading names a link of the host.
         #[test]
         fn the_dump_reads_the_host() {
-            let model = dump(sysfs_wireless).expect("the dump of the host");
-            let reading = model.reading();
+            let reading = read().expect("the dump of the host");
             if let (Some(_), Some(name)) = (&reading.primary_ip, &reading.interface.1) {
                 assert!(
                     std::path::Path::new("/sys/class/net").join(name).exists(),
@@ -1510,7 +1169,7 @@ mod kernel {
         }
 
         /// The reading of the kernel routes: the link and the source
-        /// address of the route to a far address.
+        /// address of the route to a far address (`ip route get`).
         fn kernel_reading() -> LocalProbe {
             let route = ip_out(&["-4", "route", "get", "203.0.113.9"]);
             let word = |key: &str| {
@@ -1534,188 +1193,276 @@ mod kernel {
             }
         }
 
-        /// The batches of the kernel loop, read by a task.
-        type Batches = tokio::sync::mpsc::UnboundedReceiver<std::io::Result<Batch>>;
-
-        /// Take the batches until no batch comes for a moment. `current`
-        /// ends at the last reading.
-        async fn quiet(batches: &mut Batches, current: &mut LocalProbe, step: &str) {
-            while let Ok(batch) =
-                tokio::time::timeout(Duration::from_millis(300), batches.recv()).await
-            {
-                let batch = batch
-                    .expect("the kernel loop runs")
-                    .expect("the kernel loop reads");
-                assert!(!batch.lost, "{step}: no lost message");
-                if let Some(last) = batch.readings.last() {
-                    current.clone_from(last);
-                }
-            }
+        /// A watch on the change hub of a Service.
+        struct Watch {
+            changes: crate::watch::Subscription,
+            /// The reading slot of the follower.
+            slot: Arc<Mutex<Option<LocalProbe>>>,
+            /// The reading that the watch shows now.
+            current: LocalProbe,
+            /// Each reading that the watch got, in order.
+            seen: Vec<LocalProbe>,
         }
 
-        /// Take the batches until the watch reading, a one-shot read, and
-        /// the kernel agree.
-        ///
-        /// The loop waits until no batch comes for a moment. It then
-        /// compares the last reading with a one-shot read and with the
-        /// kernel routes.
-        async fn settle(batches: &mut Batches, current: &mut LocalProbe, step: &str) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                quiet(batches, current, step).await;
-                let kernel = kernel_reading();
-                let one_shot = super::super::read_host();
-                if *current == kernel && one_shot.as_ref() == Some(&kernel) {
-                    println!("{step}: the watch, the one-shot, and the kernel show {kernel:?}");
-                    return;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "{step}: the watch {current:?} and the one-shot {one_shot:?} match the kernel {kernel:?}"
-                );
-            }
-        }
-
-        /// The kernel loop follows a real kernel in a network namespace.
-        ///
-        /// Two veth links carry a default route each. The case checks the
-        /// watch reading and a one-shot read against the kernel routes
-        /// after each step. A burst of two route messages gives two
-        /// readings. An admin down of the default-route link moves the
-        /// reading to the other link. The admin up keeps it there. A
-        /// route replace moves the default route. A multipath route names
-        /// its first nexthop. A full socket buffer
-        /// reports the loss, and the reload reads the kernel state.
-        ///
-        /// Falsification: let `Events::next` keep only the last reading of
-        /// a batch. The burst then gives one reading and goes RED.
-        #[test]
-        fn the_kernel_loop_follows_the_kernel_in_a_namespace() {
-            in_namespace("the_kernel_loop_follows_the_kernel_in_a_namespace", || {
-                ip("link set lo up");
-                ip("link add ltv0 type veth peer name ltv1");
-                ip("link add ltv2 type veth peer name ltv3");
-                for name in ["ltv1", "ltv0", "ltv3", "ltv2"] {
-                    ip(&format!("link set {name} up"));
-                }
-                ip("addr add 192.0.2.5/24 dev ltv0");
-                ip("addr add 198.51.100.7/24 dev ltv2");
-                wait_oper_up("ltv0");
-                wait_oper_up("ltv2");
-                ip("route add default via 192.0.2.1 dev ltv0 metric 100");
-                ip("route add default via 198.51.100.1 dev ltv2 metric 200");
-                let on_ltv0 = reading("192.0.2.5", "Ethernet", "ltv0");
-                let on_ltv2 = reading("198.51.100.7", "Ethernet", "ltv2");
-                assert_eq!(kernel_reading(), on_ltv0, "the kernel routes through ltv0");
-
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("a runtime");
-                runtime.block_on(async {
-                    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-                    let Some(super::super::Source::Kernel(mut events, mut model)) =
-                        super::super::open_kernel(&slot).await
-                    else {
-                        panic!("the kernel source opens");
-                    };
-                    let mut current = model.reading();
-                    assert_eq!(current, on_ltv0, "the start reading");
-                    let (sender, mut batches) = tokio::sync::mpsc::unbounded_channel();
-                    let reader = tokio::spawn(async move {
-                        loop {
-                            let batch = events.next(&mut model).await;
-                            let failed = batch.is_err();
-                            if sender.send(batch).is_err() || failed {
-                                return;
-                            }
+        impl Watch {
+            /// Take the changes until none comes for a moment. A lag
+            /// change fails the case: no step ends the watch.
+            async fn quiet(&mut self, step: &str) {
+                while let Ok(event) =
+                    tokio::time::timeout(Duration::from_millis(300), self.changes.next()).await
+                {
+                    let event = event.expect("the hub runs");
+                    match event.change {
+                        crate::watch::Change::LocalInterface(probe) => {
+                            self.seen.push(probe.clone());
+                            self.current = probe;
                         }
-                    });
+                        crate::watch::Change::LocalLagged => {
+                            panic!("{step}: no step ends the watch")
+                        }
+                        _ => {}
+                    }
+                }
+            }
 
-                    // The runtime has one thread. The reader runs only at
-                    // the next wait, so both messages wait in the socket.
-                    ip("route del default via 192.0.2.1 dev ltv0 metric 100");
-                    ip("route add default via 192.0.2.1 dev ltv0 metric 100");
-                    let burst = tokio::time::timeout(Duration::from_secs(5), batches.recv())
-                        .await
-                        .expect("a batch")
-                        .expect("the kernel loop runs")
-                        .expect("the kernel loop reads");
-                    assert_eq!(
-                        burst.readings,
-                        [on_ltv2.clone(), on_ltv0.clone()],
-                        "each message of the burst gives its reading"
+            /// The reading of the follower, the watch reading, and a
+            /// one-shot read.
+            fn readings(&self) -> (Option<LocalProbe>, LocalProbe, Option<LocalProbe>) {
+                let followed = self
+                    .slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                (followed, self.current.clone(), super::super::read_host())
+            }
+
+            /// Take the changes until the watch reading, the reading of
+            /// the follower, and a one-shot read all match the kernel.
+            /// The answer is that reading.
+            async fn settle(&mut self, step: &str) -> LocalProbe {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    self.quiet(step).await;
+                    let kernel = kernel_reading();
+                    let (followed, current, one_shot) = self.readings();
+                    if current == kernel
+                        && followed.as_ref() == Some(&kernel)
+                        && one_shot.as_ref() == Some(&kernel)
+                    {
+                        println!("{step}: the watch, the one-shot, and the kernel show {kernel:?}");
+                        return kernel;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{step}: the watch {current:?}, the follower {followed:?}, and the \
+                         one-shot {one_shot:?} match the kernel {kernel:?}"
                     );
-                    current.clone_from(&on_ltv0);
-                    settle(&mut batches, &mut current, "the burst").await;
+                }
+            }
+        }
 
-                    ip("link set ltv0 down");
-                    settle(&mut batches, &mut current, "the admin down").await;
-                    assert_eq!(current, on_ltv2, "the admin down moves the route to ltv2");
-
-                    ip("link set ltv0 up");
+        /// The follower reads the real kernel at each notice in a network
+        /// namespace.
+        ///
+        /// Two veth links carry a default route each. After each step the
+        /// case compares the watch reading, the reading of the follower,
+        /// and a one-shot read with `ip route get`. The steps are a route
+        /// delete and add burst, an admin down and up of the default-route
+        /// link, a route replace, and a multipath route with a dead first
+        /// nexthop. Then come a flush of the last address of the
+        /// default-route link, a nexthop object delete, and a full socket
+        /// buffer. The overflow ends no watch, and a later change still
+        /// reaches the follower.
+        ///
+        /// Falsification: let `follow_source` keep the last reading at a
+        /// kernel notice. The admin down then gives no reading, and the
+        /// case goes RED.
+        #[test]
+        fn the_follower_reads_the_kernel_at_each_notice_in_a_namespace() {
+            in_namespace(
+                "the_follower_reads_the_kernel_at_each_notice_in_a_namespace",
+                || {
+                    ip("link set lo up");
+                    ip("link add ltv0 type veth peer name ltv1");
+                    ip("link add ltv2 type veth peer name ltv3");
+                    for name in ["ltv1", "ltv0", "ltv3", "ltv2"] {
+                        ip(&format!("link set {name} up"));
+                    }
+                    ip("addr add 192.0.2.5/24 dev ltv0");
+                    ip("addr add 198.51.100.7/24 dev ltv2");
                     wait_oper_up("ltv0");
-                    settle(&mut batches, &mut current, "the admin up").await;
-                    assert_eq!(current, on_ltv2, "no default route returns on ltv0");
-
+                    wait_oper_up("ltv2");
                     ip("route add default via 192.0.2.1 dev ltv0 metric 100");
-                    settle(&mut batches, &mut current, "the new route").await;
-                    assert_eq!(current, on_ltv0, "the new route goes through ltv0");
+                    ip("route add default via 198.51.100.1 dev ltv2 metric 200");
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("a runtime");
+                    runtime.block_on(follow_the_namespace());
+                },
+            );
+        }
 
-                    ip("route replace default via 198.51.100.1 dev ltv2 metric 100");
-                    settle(&mut batches, &mut current, "the replace").await;
-                    assert_eq!(current, on_ltv2, "the replace moves the route to ltv2");
+        /// The steps of the namespace case. The runtime has one thread,
+        /// so the follower runs only at a wait of the case. The messages
+        /// of each step thus wait in the socket until the case waits.
+        async fn follow_the_namespace() {
+            let on_ltv0 = reading("192.0.2.5", "Ethernet", "ltv0");
+            let on_ltv2 = reading("198.51.100.7", "Ethernet", "ltv2");
+            assert_eq!(kernel_reading(), on_ltv0, "the kernel routes through ltv0");
+            let data = tempfile::TempDir::new().expect("a data directory");
+            let daemon = Arc::new(
+                crate::Daemon::start(data.path().to_path_buf()).expect("the Service starts"),
+            );
+            let changes = daemon.changes().subscribe(&[crate::watch::Source::Network]);
+            let follower = {
+                let _gate = daemon.local_gate().lock().await;
+                daemon.follow_local_interfaces().await
+            };
+            let mut watch = Watch {
+                changes,
+                slot: Arc::clone(&follower.reading),
+                current: follower.reading().expect("the start reading"),
+                seen: Vec::new(),
+            };
+            assert_eq!(watch.current, on_ltv0, "the start reading");
 
-                    // The kernel picks a nexthop of a multipath route per
-                    // flow. The watch and the one-shot read both name the
-                    // first nexthop.
-                    ip(
-                        "route add default metric 50 nexthop via 192.0.2.1 dev ltv0 \
-                        nexthop via 198.51.100.1 dev ltv2",
-                    );
-                    quiet(&mut batches, &mut current, "the multipath route").await;
-                    assert_eq!(
-                        current, on_ltv0,
-                        "the multipath route names its first nexthop"
-                    );
-                    assert_eq!(
-                        super::super::read_host(),
-                        Some(on_ltv0.clone()),
-                        "the one-shot names the first nexthop"
-                    );
-                    ip("route del default metric 50");
-                    settle(&mut batches, &mut current, "the multipath delete").await;
-                    assert_eq!(current, on_ltv2, "the delete removes the multipath route");
-                    reader.abort();
+            // A burst can fold its states. Each reading is a state that
+            // the kernel held, and the last one matches the kernel.
+            ip("route del default via 192.0.2.1 dev ltv0 metric 100");
+            ip("route add default via 192.0.2.1 dev ltv0 metric 100");
+            assert_eq!(watch.settle("the burst").await, on_ltv0);
+            assert!(
+                watch
+                    .seen
+                    .iter()
+                    .all(|seen| *seen == on_ltv0 || *seen == on_ltv2),
+                "each reading of the burst is a kernel state: {:?}",
+                watch.seen
+            );
 
-                    // A socket with a small buffer loses messages in a
-                    // burst. The loop reports the loss, and the reload
-                    // reads the kernel state.
-                    let mut events = Events::open().expect("a second socket");
-                    events.0.get_ref().set_rx_buf_sz(1).expect("a small buffer");
-                    let mut model = dump(sysfs_wireless).expect("a dump");
-                    for round in 0..100 {
-                        ip(&format!("route add 203.0.113.0/24 dev ltv2 metric {round}"));
-                        ip(&format!("route del 203.0.113.0/24 dev ltv2 metric {round}"));
-                    }
-                    ip("route del default via 198.51.100.1 dev ltv2 metric 100");
-                    let mut lost = false;
-                    while !lost {
-                        let batch =
-                            tokio::time::timeout(Duration::from_secs(5), events.next(&mut model))
-                                .await
-                                .expect("a batch")
-                                .expect("the kernel loop reads");
-                        lost = batch.lost;
-                    }
-                    events.reload(&mut model).await.expect("the reload");
-                    assert_eq!(
-                        model.reading(),
-                        kernel_reading(),
-                        "the reload reads the kernel"
-                    );
-                });
-            });
+            ip("link set ltv0 down");
+            assert_eq!(watch.settle("the admin down").await, on_ltv2);
+            ip("link set ltv0 up");
+            wait_oper_up("ltv0");
+            assert_eq!(watch.settle("the admin up").await, on_ltv2);
+
+            ip("route add default via 192.0.2.1 dev ltv0 metric 100");
+            assert_eq!(watch.settle("the new route").await, on_ltv0);
+            ip("route replace default via 198.51.100.1 dev ltv2 metric 100");
+            assert_eq!(watch.settle("the replace").await, on_ltv2);
+
+            // The kernel picks a nexthop of a multipath route per flow,
+            // so `ip route get` names one of the two links. The watch and
+            // the one-shot name the first live nexthop.
+            ip(
+                "route add default metric 50 nexthop via 192.0.2.1 dev ltv0 \
+                nexthop via 198.51.100.1 dev ltv2",
+            );
+            watch.quiet("the multipath route").await;
+            let kernel = kernel_reading();
+            assert!(
+                kernel == on_ltv0 || kernel == on_ltv2,
+                "the kernel uses a nexthop: {kernel:?}"
+            );
+            let (followed, current, one_shot) = watch.readings();
+            assert_eq!(
+                (followed.as_ref(), &current, one_shot.as_ref()),
+                (Some(&on_ltv0), &on_ltv0, Some(&on_ltv0)),
+                "the multipath route names its first nexthop"
+            );
+            ip("link set ltv0 down");
+            assert_eq!(
+                watch.settle("the dead first nexthop").await,
+                on_ltv2,
+                "the kernel and the reading skip the dead nexthop"
+            );
+            ip("link set ltv0 up");
+            wait_oper_up("ltv0");
+            watch.quiet("the live first nexthop").await;
+            assert_eq!(watch.current, on_ltv0, "the first nexthop is live again");
+            ip("route del default metric 50");
+            assert_eq!(watch.settle("the multipath delete").await, on_ltv2);
+
+            // The kernel removes every route of a link that loses its last
+            // IPv4 address, with no route message.
+            ip("route add default via 192.0.2.1 dev ltv0 metric 300");
+            assert_eq!(watch.settle("the fallback route").await, on_ltv2);
+            ip("addr flush dev ltv2");
+            assert_eq!(watch.settle("the address flush").await, on_ltv0);
+            ip("addr add 198.51.100.7/24 dev ltv2");
+            assert_eq!(
+                watch.settle("the address back").await,
+                on_ltv0,
+                "the flushed routes stay away"
+            );
+
+            // The kernel removes the routes of a deleted nexthop object.
+            ip("nexthop add id 10 via 198.51.100.1 dev ltv2");
+            ip("route add default nhid 10 metric 20");
+            assert_eq!(watch.settle("the nexthop route").await, on_ltv2);
+            ip("nexthop del id 10");
+            assert_eq!(watch.settle("the nexthop delete").await, on_ltv0);
+            drop(follower);
+
+            overflow(&daemon, &mut watch, &on_ltv0, &on_ltv2).await;
+        }
+
+        /// A full socket buffer of the follower. The kernel loses
+        /// messages. The follower reads the host again and ends no watch.
+        /// A witness socket of the same size shows the loss.
+        async fn overflow(
+            daemon: &Arc<crate::Daemon>,
+            watch: &mut Watch,
+            on_ltv0: &LocalProbe,
+            on_ltv2: &LocalProbe,
+        ) {
+            ip("route add default via 198.51.100.1 dev ltv2 metric 100");
+            let events = Events::open().expect("the socket of the follower");
+            let mut witness = Events::open().expect("a witness socket");
+            for socket in [&events, &witness] {
+                socket.0.get_ref().set_rx_buf_sz(1).expect("a small buffer");
+            }
+            let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // The new follower starts from a fresh read, as a snapshot does.
+            let start = read().expect("a read");
+            watch.current.clone_from(&start);
+            *watch
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(start);
+            let task = tokio::spawn(super::super::follow(
+                Arc::downgrade(daemon),
+                super::super::Source::Kernel(events),
+                Arc::clone(&watch.slot),
+                Arc::clone(&failed),
+            ));
+            assert_eq!(
+                watch.settle("the follower with a small buffer").await,
+                *on_ltv2
+            );
+
+            for round in 0..100 {
+                ip(&format!("route add 203.0.113.0/24 dev ltv2 metric {round}"));
+                ip(&format!("route del 203.0.113.0/24 dev ltv2 metric {round}"));
+            }
+            ip("route del default via 198.51.100.1 dev ltv2 metric 100");
+            assert!(
+                witness.next().await.expect("the witness reads"),
+                "the kernel lost messages"
+            );
+            assert_eq!(watch.settle("the overflow").await, *on_ltv0);
+            assert!(
+                !failed.load(std::sync::atomic::Ordering::SeqCst) && !task.is_finished(),
+                "the overflow ends no follower"
+            );
+            ip("route add default via 198.51.100.1 dev ltv2 metric 100");
+            assert_eq!(
+                watch.settle("a change after the overflow").await,
+                *on_ltv2,
+                "a later change reaches the follower"
+            );
+            task.abort();
         }
     }
 }
