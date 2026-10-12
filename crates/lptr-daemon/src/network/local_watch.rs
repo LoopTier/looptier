@@ -1226,14 +1226,16 @@ mod kernel {
             }
 
             /// The reading of the follower, the watch reading, and a
-            /// one-shot read.
+            /// one-shot read. The one-shot read is the reader of the host
+            /// that a Service without a follower uses.
             fn readings(&self) -> (Option<LocalProbe>, LocalProbe, Option<LocalProbe>) {
                 let followed = self
                     .slot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                (followed, self.current.clone(), super::super::read_host())
+                let one_shot = crate::network::local_status::probe_local();
+                (followed, self.current.clone(), Some(one_shot))
             }
 
             /// Take the changes until the watch reading, the reading of
@@ -1276,7 +1278,9 @@ mod kernel {
         ///
         /// Falsification: let `follow_source` keep the last reading at a
         /// kernel notice. The admin down then gives no reading, and the
-        /// case goes RED.
+        /// case goes RED. Let `read_host` answer `None`, so the one-shot
+        /// read takes the generic probe. The one-shot then names another
+        /// link, and the case goes RED.
         #[test]
         fn the_follower_reads_the_kernel_at_each_notice_in_a_namespace() {
             in_namespace(
