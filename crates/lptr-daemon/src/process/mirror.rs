@@ -446,12 +446,14 @@ async fn confirm(
     sent
 }
 
-/// Report whether a failed write found the connection closed by the holder.
+/// Report whether a failed read or write found the connection closed by the
+/// holder.
 ///
-/// The kernel fails a write to a closed connection with a broken pipe or a
-/// reset. Such a write tells the same as a read that finds the end of the
-/// connection: [`HolderError::Closed`]. Every other error is a failure of
-/// the feed alone.
+/// A read finds the end of the connection: [`HolderError::Closed`]. A
+/// holder that closes with an unread confirmation in its socket gives a
+/// reset to the next read. The kernel fails a write to a closed connection
+/// with a broken pipe or a reset. Each of these tells that the holder
+/// closed the connection. Every other error is a failure of the feed alone.
 fn closed_by_holder(error: &HolderError) -> bool {
     let source = match error {
         HolderError::Closed => return true,
@@ -469,12 +471,13 @@ fn closed_by_holder(error: &HolderError) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedEnd {
     /// The holder closed the feed with no notice: it ended. A read found
-    /// the end of the connection, or a confirmation found it closed.
+    /// the end or a reset of the connection, or a confirmation found it
+    /// closed.
     Closed,
     /// The holder sent the lag notice: it runs, and it closes the feed.
     Lagged,
     /// A message out of order, a failed read, or a failed confirmation.
-    /// The holder did not close the connection of that confirmation.
+    /// The holder did not close the connection of that read or write.
     Failed,
 }
 
@@ -483,9 +486,9 @@ enum FeedEnd {
 /// A message out of the order of a feed ends it too. The mirror keeps its
 /// rows, and the next [`HolderMirror::ensure`] reads the list again. The
 /// lag notice of the holder ends the feed, and the connection closes. A
-/// confirmation that fails on a connection that the holder closed ends the
-/// feed as a close does. Any other failed confirmation is a failure. The
-/// answer says why the feed ended.
+/// read or a confirmation that fails on a connection that the holder closed
+/// ends the feed as a close does. Any other failed read or confirmation is
+/// a failure. The answer says why the feed ended.
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
 /// mirror gives its session end line. Only a removal of a mirrored entry
@@ -543,7 +546,7 @@ async fn run_feed(
             Ok(SessionMsg::Error { code, .. }) if code == ERR_WATCH_LAGGED => {
                 return FeedEnd::Lagged;
             }
-            Err(HolderError::Closed) => return FeedEnd::Closed,
+            Err(error) if closed_by_holder(&error) => return FeedEnd::Closed,
             _ => return FeedEnd::Failed,
         }
     }
@@ -1112,8 +1115,71 @@ mod tests {
         );
     }
 
+    /// A reset on a read is the end of the holder.
+    ///
+    /// The list of a feed holds session 1 and a running child. The holder
+    /// sends the end of the child. The Service reads it, writes the end line,
+    /// and confirms it. The holder reads nothing, so the confirmation waits
+    /// in its socket. The holder then closes the feed. The kernel gives the
+    /// next read of the Service a reset in place of the end of the
+    /// connection. The mirror names the holder absent and empties.
+    ///
+    /// Falsification: let only `HolderError::Closed` on a read give the
+    /// holder end in `run_feed`. The reset then gives a feed failure, and the
+    /// assertion of the rows goes RED.
+    #[tokio::test]
+    async fn a_reset_on_a_read_ends_the_holder() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001")],
+            children: vec![feed_child("0000000c", "p", None, None)],
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "the feed runs");
+        assert_eq!(mirrored(&processes), ["00000001", "0000000c"]);
+
+        let _ = script.send(Some(SessionMsg::ChildRemoved {
+            id: "0000000c".to_string(),
+            end: Some(ChildEnd::Code(0)),
+        }));
+        // The test runs on one thread. The feed task writes the
+        // confirmation in the poll that removes the row.
+        assert!(
+            wait_rows(&processes, &["00000001"]).await,
+            "the end of the child: {:?}",
+            mirrored(&processes)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = script.send(None);
+        assert!(wait_feed_ended(&mirror).await, "the feed ends");
+        assert!(
+            !mirror
+                .unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains("0000000c"),
+            "the confirmation went out before the close"
+        );
+        assert!(
+            mirrored(&processes).is_empty(),
+            "a reset on a read takes the rows: {:?}",
+            mirrored(&processes)
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Absent,
+            "a reset on a read names the holder absent"
+        );
+    }
+
     /// Only a broken pipe, a reset, and a close read as the end of the
-    /// holder. Every other write error is a failure of the feed.
+    /// holder. Every other read or write error is a failure of the feed.
     ///
     /// Falsification: let `closed_by_holder` answer true for every error.
     /// The assertion of the other errors goes RED.
