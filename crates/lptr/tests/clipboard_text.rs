@@ -448,7 +448,7 @@ async fn positional_rule() {
     let dials = log.lines_with("session dialed");
     assert!(!dials.is_empty(), "the case dialed");
     assert!(
-        dials.iter().all(|line| line.contains("network=local")),
+        dials.iter().all(|line| line.contains("network local)")),
         "every dial used Local: {dials:?}"
     );
 

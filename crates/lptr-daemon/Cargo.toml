@@ -41,6 +41,8 @@ lptr-cap-files = { path = "../lptr-cap-files" }
 lptr-cap-terminal = { path = "../lptr-cap-terminal" }
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
+# The line catalog and the emit macro of the service log.
+lptr-log = { path = "../lptr-log" }
 # The relay of a terminal stream charges each holder message with the
 # credit unit of the wire.
 lptr-proto = { path = "../lptr-proto" }
@@ -62,6 +64,8 @@ tracing = "0.1"
 netlink-sys = "0.8.8"
 
 [dev-dependencies]
+# The line capture reads the log lines of a production site.
+lptr-log = { path = "../lptr-log", features = ["test-util"] }
 # The external signer of the tests builds its key with the crypto
 # provider of the workspace. It stands outside the identity crate.
 aws-lc-rs = { workspace = true }

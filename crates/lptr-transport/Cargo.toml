@@ -39,6 +39,8 @@ close-test-hooks = []
 workspace = true
 
 [dependencies]
+# The line catalog and the emit macro of the service log.
+lptr-log = { path = "../lptr-log" }
 lptr-identity = { path = "../lptr-identity" }
 serde = { workspace = true }
 serde_json = "1"

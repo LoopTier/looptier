@@ -32,8 +32,6 @@ error-identity-signer-unavailable = файл идентификации { $path 
 # -- Informational messages --
 error-no-data-dir = не удаётся определить каталог данных
 error-unexpected-reply = неожиданный ответ
-error-accept = ошибка приёма соединения: { $detail }
-warn-discovery-unavailable = { $detail }; обнаружение недоступно для этого запуска, служба продолжает работу без него
 
 # -- Discovery output --
 header-point = ТОЧКА
@@ -98,8 +96,6 @@ msg-point-removed = точка удалена
 msg-point-removed-hint = чтобы снова связать точку, выполните `lptr control request <point>` или `lptr grant add <point>`
 msg-pick-prompt = Выберите 1, 2 или 3:
 msg-link-denied-or-failed = цель отклонила запрос, либо проверка не удалась
-msg-handshake-rejections-one = отклонено рукопожатий за последнюю секунду: 1
-msg-handshake-rejections = отклонено рукопожатий за последнюю секунду: { $count }
 error-ping-connection-failed = не удалось подключиться к узлу
 
 # -- Internal error codes --

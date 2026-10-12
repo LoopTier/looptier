@@ -32,8 +32,6 @@ error-identity-signer-unavailable = 身分檔案 { $path } 指定簽署者 "{ $s
 # -- Informational messages --
 error-no-data-dir = 無法判斷資料目錄
 error-unexpected-reply = 未預期的回應
-error-accept = 接受連線時發生錯誤: { $detail }
-warn-discovery-unavailable = { $detail }；本次執行無法使用探索功能，服務將在沒有探索功能的情況下繼續執行
 
 # -- Discovery output --
 header-point = 節點
@@ -100,8 +98,6 @@ msg-pick-prompt = 請選擇 1、2 或 3:
 msg-link-denied-or-failed = 目標拒絕了請求，或驗證失敗
 msg-link-cancelled = 連結請求已取消
 msg-link-cancelled-by-requester = 請求方取消了連結請求
-msg-handshake-rejections-one = 上一秒有 1 次交握遭拒絕
-msg-handshake-rejections = 上一秒有 { $count } 次交握遭拒絕
 error-ping-connection-failed = 連線至對方失敗
 
 # -- Internal error codes --

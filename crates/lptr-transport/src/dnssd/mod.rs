@@ -167,7 +167,10 @@ impl DiscoveryCache {
             self.announced.clear();
         }
         if self.announced.insert(short.clone()) {
-            eprintln!("discovered: {short}");
+            lptr_log::emit!(
+                lptr_log::catalog::POINT_DISCOVERED,
+                short_id = lptr_log::ShortId::new(short)
+            );
         }
     }
 

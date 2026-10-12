@@ -1,0 +1,455 @@
+//! `service logs`: the argument map of the platform log tool.
+//!
+//! On Linux the command wraps `journalctl --user -u lptr.service`. On
+//! macOS it wraps `log show` and `log stream` with the subsystem
+//! predicate. The builders here are pure functions over [`LogsArgs`], so
+//! their tests run on both platforms. The run of the tool is in
+//! [`run_journalctl`].
+
+use super::{IoOperation, ManagerError, UNIT_NAME};
+use std::process::{Command, Stdio};
+
+/// The Linux tool.
+pub const JOURNALCTL: &str = "journalctl";
+
+/// The macOS tool.
+pub const LOG_TOOL: &str = "log";
+
+/// The subsystem of the unified log on macOS.
+pub const OSLOG_SUBSYSTEM: &str = "dev.looptier.lptr";
+
+/// The line count without `-n`: the last 100 lines.
+pub const DEFAULT_LINES: u32 = 100;
+
+/// The unit of a `--since` duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinceUnit {
+    /// Minutes.
+    Minutes,
+    /// Hours.
+    Hours,
+    /// Days.
+    Days,
+}
+
+impl SinceUnit {
+    /// The letter of the unit in the flag and in the tool arguments.
+    pub fn letter(self) -> char {
+        match self {
+            SinceUnit::Minutes => 'm',
+            SinceUnit::Hours => 'h',
+            SinceUnit::Days => 'd',
+        }
+    }
+}
+
+/// The value of `--since`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Since {
+    /// A span before now: `<N>m`, `<N>h`, or `<N>d`.
+    Duration {
+        /// The count.
+        n: u32,
+        /// The unit.
+        unit: SinceUnit,
+    },
+    /// A timestamp `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, or
+    /// `YYYY-MM-DD HH:MM:SS`.
+    Timestamp(String),
+}
+
+impl Since {
+    /// The span as the tools spell it: `10m`, `2h`, `1d`.
+    fn span(n: u32, unit: SinceUnit) -> String {
+        format!("{n}{}", unit.letter())
+    }
+}
+
+/// Parse a `--since` value. The text of the error names the accepted
+/// forms; clap prints it as a usage error.
+pub fn parse_since(value: &str) -> Result<Since, String> {
+    let value = value.trim();
+    if let Some(since) = parse_duration(value) {
+        return Ok(since);
+    }
+    if is_timestamp(value) {
+        return Ok(Since::Timestamp(value.to_string()));
+    }
+    Err(format!(
+        "{value:?} is not a duration (<N>m, <N>h, <N>d) or a timestamp \
+         (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)"
+    ))
+}
+
+/// `<N>m`, `<N>h`, or `<N>d` with `N` of at least one digit.
+fn parse_duration(value: &str) -> Option<Since> {
+    let (digits, letter) = value.split_at(value.len().checked_sub(1)?);
+    let unit = match letter {
+        "m" => SinceUnit::Minutes,
+        "h" => SinceUnit::Hours,
+        "d" => SinceUnit::Days,
+        _ => return None,
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse().ok()?;
+    Some(Since::Duration { n, unit })
+}
+
+/// `YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, or `YYYY-MM-DD HH:MM:SS`, each field
+/// digits of the fixed width.
+fn is_timestamp(value: &str) -> bool {
+    let (date, time) = match value.split_once(' ') {
+        Some((date, time)) => (date, Some(time)),
+        None => (value, None),
+    };
+    if !matches_pattern(date, &[4, 2, 2], '-') {
+        return false;
+    }
+    match time {
+        None => true,
+        Some(time) => matches_pattern(time, &[2, 2], ':') || matches_pattern(time, &[2, 2, 2], ':'),
+    }
+}
+
+/// `text` is digit groups of these widths with `separator` between them.
+fn matches_pattern(text: &str, widths: &[usize], separator: char) -> bool {
+    let parts: Vec<&str> = text.split(separator).collect();
+    parts.len() == widths.len()
+        && parts
+            .iter()
+            .zip(widths)
+            .all(|(part, width)| part.len() == *width && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The flags of one `service logs` call.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LogsArgs {
+    /// `-n <N>`; `None` without the flag.
+    pub lines: Option<u32>,
+    /// `-f`.
+    pub follow: bool,
+    /// `--since <when>`.
+    pub since: Option<Since>,
+    /// `--json`.
+    pub json: bool,
+}
+
+impl LogsArgs {
+    /// The arguments of `journalctl` after the base
+    /// `--user -u lptr.service --no-pager`.
+    ///
+    /// Without `-n` and `-f` the call takes `-n 100`. With `-f` alone the
+    /// tool prints its own last lines first. A `-n` beside `-f` passes as
+    /// given, so `-n 0 -f` prints only new lines. A duration passes as
+    /// `--since -<N><unit>`; a timestamp passes as one argument. `--json`
+    /// is `-o json`.
+    pub fn journalctl_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--user".to_string(),
+            "-u".to_string(),
+            UNIT_NAME.to_string(),
+            "--no-pager".to_string(),
+        ];
+        match (self.lines, self.follow) {
+            (Some(n), _) => args.extend(["-n".to_string(), n.to_string()]),
+            (None, false) => args.extend(["-n".to_string(), DEFAULT_LINES.to_string()]),
+            (None, true) => {}
+        }
+        if self.follow {
+            args.push("-f".to_string());
+        }
+        match &self.since {
+            Some(Since::Duration { n, unit }) => {
+                args.extend([
+                    "--since".to_string(),
+                    format!("-{}", Since::span(*n, *unit)),
+                ]);
+            }
+            Some(Since::Timestamp(text)) => args.extend(["--since".to_string(), text.clone()]),
+            None => {}
+        }
+        if self.json {
+            args.extend(["-o".to_string(), "json".to_string()]);
+        }
+        args
+    }
+
+    /// The arguments of `log show` on macOS.
+    ///
+    /// The window is `--last 1h`, or the duration of `--since`, or
+    /// `--start <timestamp>`. The style is `compact`, or `ndjson` with
+    /// `--json`. The tool has no line count; the caller keeps the last
+    /// N lines ([`LogsArgs::kept_lines`]).
+    pub fn log_show_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "show".to_string(),
+            "--predicate".to_string(),
+            oslog_predicate(),
+            "--info".to_string(),
+            "--debug".to_string(),
+        ];
+        match &self.since {
+            Some(Since::Duration { n, unit }) => {
+                args.extend(["--last".to_string(), Since::span(*n, *unit)]);
+            }
+            Some(Since::Timestamp(text)) => args.extend(["--start".to_string(), text.clone()]),
+            None => args.extend(["--last".to_string(), "1h".to_string()]),
+        }
+        args.extend(["--style".to_string(), self.style().to_string()]);
+        args
+    }
+
+    /// The arguments of `log stream` on macOS.
+    pub fn log_stream_args(&self) -> Vec<String> {
+        vec![
+            "stream".to_string(),
+            "--predicate".to_string(),
+            oslog_predicate(),
+            "--level".to_string(),
+            "debug".to_string(),
+            "--style".to_string(),
+            self.style().to_string(),
+        ]
+    }
+
+    /// The number of `log show` lines that the CLI keeps on macOS: `-n`,
+    /// or 100 without it.
+    pub fn kept_lines(&self) -> u32 {
+        self.lines.unwrap_or(DEFAULT_LINES)
+    }
+
+    /// The `log` style word.
+    fn style(&self) -> &'static str {
+        if self.json { "ndjson" } else { "compact" }
+    }
+}
+
+/// The predicate of the unified log for the Service.
+fn oslog_predicate() -> String {
+    format!("subsystem == \"{OSLOG_SUBSYSTEM}\"")
+}
+
+/// The end of one `service logs` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogsOutcome {
+    /// The tool ran and exited with this code. A tool that a signal
+    /// ended gives 128 plus the signal number, as a shell does.
+    Exited(i32),
+    /// The tool is not on `PATH`.
+    ToolMissing,
+}
+
+/// Run `journalctl` with the arguments of `args` and inherited stdio.
+///
+/// The exit code of the tool is the result. A tool that is not on
+/// `PATH` is [`LogsOutcome::ToolMissing`]. Any other spawn failure is an
+/// IO error with the tool name.
+pub fn run_journalctl(args: &LogsArgs) -> Result<LogsOutcome, ManagerError> {
+    run_tool(JOURNALCTL, &args.journalctl_args())
+}
+
+/// Run `tool` as a child with inherited stdio and wait for its end.
+pub fn run_tool(tool: &str, args: &[String]) -> Result<LogsOutcome, ManagerError> {
+    let status = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    match status {
+        Ok(status) => Ok(LogsOutcome::Exited(exit_code(status))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LogsOutcome::ToolMissing),
+        Err(error) => Err(ManagerError::Io {
+            operation: IoOperation::RunTool(tool.to_string()),
+            source: error,
+        }),
+    }
+}
+
+/// The exit code of a finished tool. A tool that a signal ended gives
+/// 128 plus the signal number, as a shell does. A status with neither
+/// gives 1.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tool that a signal ends gives 128 plus the signal number. A
+    /// tool that exits gives its code.
+    ///
+    /// Falsification: map a status without a code to -1 in `exit_code`.
+    /// The signal assertion goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_ended_by_a_signal_gives_128_plus_the_signal() {
+        let outcome = run_tool("sh", &words(&["-c", "kill -TERM $$"])).expect("sh runs");
+        assert_eq!(outcome, LogsOutcome::Exited(128 + libc::SIGTERM));
+        let outcome = run_tool("sh", &words(&["-c", "exit 3"])).expect("sh runs");
+        assert_eq!(outcome, LogsOutcome::Exited(3));
+    }
+
+    fn args(lines: Option<u32>, follow: bool, since: Option<&str>, json: bool) -> LogsArgs {
+        LogsArgs {
+            lines,
+            follow,
+            since: since.map(|value| parse_since(value).expect("a valid --since")),
+            json,
+        }
+    }
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| word.to_string()).collect()
+    }
+
+    const BASE: [&str; 4] = ["--user", "-u", "lptr.service", "--no-pager"];
+    const PREDICATE: &str = "subsystem == \"dev.looptier.lptr\"";
+
+    /// Each row of the argument table gives the arguments of the
+    /// specification for `journalctl`, `log show`, and `log stream`.
+    /// The `--since` parser takes the three durations and the three
+    /// timestamp forms, and refuses `soon`.
+    ///
+    /// Falsification: pass a duration as `--since 10m` without the
+    /// minus. The duration row goes RED.
+    #[test]
+    fn argument_map_matches_the_spec() {
+        let rows: [(LogsArgs, &[&str]); 8] = [
+            (args(None, false, None, false), &["-n", "100"]),
+            (args(Some(50), false, None, false), &["-n", "50"]),
+            (args(None, true, None, false), &["-f"]),
+            (args(Some(0), true, None, false), &["-n", "0", "-f"]),
+            (args(Some(20), true, None, false), &["-n", "20", "-f"]),
+            (
+                args(None, false, Some("10m"), false),
+                &["-n", "100", "--since", "-10m"],
+            ),
+            (
+                args(None, false, Some("2026-10-10 12:00"), false),
+                &["-n", "100", "--since", "2026-10-10 12:00"],
+            ),
+            (args(None, false, None, true), &["-n", "100", "-o", "json"]),
+        ];
+        for (logs, tail) in rows {
+            let mut expected = words(&BASE);
+            expected.extend(words(tail));
+            assert_eq!(logs.journalctl_args(), expected, "{logs:?}");
+        }
+        assert_eq!(
+            args(Some(0), true, Some("2h"), true).journalctl_args(),
+            [
+                &BASE[..],
+                &["-n", "0", "-f", "--since", "-2h", "-o", "json"][..]
+            ]
+            .concat()
+            .iter()
+            .map(|word| word.to_string())
+            .collect::<Vec<_>>()
+        );
+
+        let show_base = ["show", "--predicate", PREDICATE, "--info", "--debug"];
+        let show_rows: [(LogsArgs, &[&str]); 5] = [
+            (
+                args(None, false, None, false),
+                &["--last", "1h", "--style", "compact"],
+            ),
+            (
+                args(Some(50), false, None, false),
+                &["--last", "1h", "--style", "compact"],
+            ),
+            (
+                args(None, false, Some("1d"), false),
+                &["--last", "1d", "--style", "compact"],
+            ),
+            (
+                args(None, false, Some("2026-10-10 12:00:00"), false),
+                &["--start", "2026-10-10 12:00:00", "--style", "compact"],
+            ),
+            (
+                args(None, false, None, true),
+                &["--last", "1h", "--style", "ndjson"],
+            ),
+        ];
+        for (logs, tail) in show_rows {
+            let mut expected = words(&show_base);
+            expected.extend(words(tail));
+            assert_eq!(logs.log_show_args(), expected, "{logs:?}");
+        }
+        assert_eq!(args(None, false, None, false).kept_lines(), 100);
+        assert_eq!(args(Some(50), false, None, false).kept_lines(), 50);
+
+        assert_eq!(
+            args(None, true, None, false).log_stream_args(),
+            words(&[
+                "stream",
+                "--predicate",
+                PREDICATE,
+                "--level",
+                "debug",
+                "--style",
+                "compact"
+            ])
+        );
+        assert_eq!(
+            args(None, true, None, true).log_stream_args(),
+            words(&[
+                "stream",
+                "--predicate",
+                PREDICATE,
+                "--level",
+                "debug",
+                "--style",
+                "ndjson"
+            ])
+        );
+
+        assert_eq!(
+            parse_since("10m"),
+            Ok(Since::Duration {
+                n: 10,
+                unit: SinceUnit::Minutes
+            })
+        );
+        assert_eq!(
+            parse_since("2h"),
+            Ok(Since::Duration {
+                n: 2,
+                unit: SinceUnit::Hours
+            })
+        );
+        assert_eq!(
+            parse_since("1d"),
+            Ok(Since::Duration {
+                n: 1,
+                unit: SinceUnit::Days
+            })
+        );
+        for stamp in ["2026-10-10", "2026-10-10 12:00", "2026-10-10 12:00:00"] {
+            assert_eq!(parse_since(stamp), Ok(Since::Timestamp(stamp.to_string())));
+        }
+        for bad in [
+            "soon",
+            "m",
+            "10",
+            "10 m",
+            "2026-10-1",
+            "2026-10-10 12",
+            "-10m",
+            "10s",
+        ] {
+            assert!(parse_since(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(parse_since("soon").unwrap_err().contains("soon"));
+    }
+}

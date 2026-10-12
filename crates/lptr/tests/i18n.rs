@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::lptr_cmd;
+use common::{FullBacklogService, lptr_cmd};
 use tempfile::TempDir;
 
 /// Build an `lptr service status` command with `LC_ALL` set and the
@@ -165,7 +165,12 @@ fn unsupported_locale_selects_english() {
 // ---------------------------------------------------------------------------
 
 /// A socket that accepts but stays silent triggers the not-responding
-/// exit code 1 within the read timeout (~2 s).
+/// exit code 1 within the read timeout (~2 s). A socket with a full
+/// backlog is a busy service. It gives the same line and exit code, not
+/// the stopped state.
+///
+/// Falsification: read `ClientError::Busy` as `Stopped` in the probe of
+/// `service status`. The busy step then exits 3, and the test goes RED.
 #[test]
 fn service_status_not_responding() {
     let tmp = TempDir::new().unwrap();
@@ -188,6 +193,29 @@ fn service_status_not_responding() {
     assert!(
         stderr.contains("not responding"),
         "silent socket must produce not-responding, got: {stderr}"
+    );
+
+    drop(_listener);
+    std::fs::remove_file(&sock_path).unwrap();
+    let _busy = FullBacklogService::listen(tmp.path());
+    let output = lptr_cmd(tmp.path())
+        .args(["service", "status"])
+        .env("LC_ALL", "en_US.UTF-8")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "a busy service: {stderr}");
+    assert!(
+        stderr.contains("service: not responding"),
+        "a busy service is not responding, got: {stderr}"
+    );
+    assert!(
+        !stdout.contains("service: stopped"),
+        "a busy service is no stopped service, got: {stdout}"
     );
 }
 
@@ -1469,5 +1497,126 @@ async fn file_keys_in_every_locale() {
         german.lines()[0].contains("GRÖSSE"),
         "a launch locale shows its own header: {:?}",
         german.lines()
+    );
+}
+
+/// Every catalog file ends with a newline. A key that a later change
+/// appends then starts on a line of its own.
+///
+/// Falsification: drop the last newline of the English catalog. The
+/// assertion goes RED and names the file.
+#[test]
+fn every_catalog_ends_with_a_newline() {
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        let path = locales_dir.join(locale).join("lptr.ftl");
+        let content = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+        assert_eq!(content.last(), Some(&b'\n'), "{path:?} ends with a newline");
+    }
+}
+
+/// The catalog keys of the service manager commands.
+const SERVICE_KEYS: &[&str] = &[
+    "service-unit-written",
+    "service-unit-rewritten",
+    "service-linger-refused",
+    "service-uninstalled",
+    "service-manager-started",
+    "service-manager-stopped",
+    "service-manager-restarted",
+    "service-manager-line",
+    "service-manager-unknown",
+    "service-manager-not-installed",
+    "service-manager-installed",
+    "service-manager-enabled",
+    "service-manager-disabled",
+    "service-manager-pid",
+    "service-manager-restarts",
+    "service-manager-last-exit",
+    "service-manager-last-signal",
+    "service-binary-line",
+    "service-value-unknown",
+    "service-manual-setup",
+    "error-service-no-runtime-dir",
+    "error-service-no-user-manager",
+    "service-condition-no-systemctl",
+    "service-condition-manager-state",
+    "error-service-foreground",
+    "error-service-not-installed",
+    "error-service-manager-failed",
+    "error-service-manager-failed-detail",
+    "error-service-manager-unsupported",
+    "error-service-start-silent",
+    "error-service-sessions-open",
+    "error-service-sessions-unknown",
+    "service-force-help",
+    "service-force-help-reinstall",
+    "error-service-no-home",
+    "error-service-io-run-tool",
+    "error-service-io-binary-path",
+    "error-service-io-create-folder",
+    "error-service-io-write-file",
+    "error-service-io-remove-file",
+    "error-service-tool-missing",
+    "service-help-example",
+    "service-run-about",
+    "service-run-log-level-help",
+    "service-run-log-level-unknown",
+    "service-logs-about",
+    "service-logs-lines-help",
+    "service-logs-follow-help",
+    "service-logs-since-help",
+    "service-logs-since-invalid",
+    "service-logs-json-help",
+    "error-service-busy",
+];
+
+/// Every service manager key exists in English and in each other
+/// launch locale, unless it waits for its translation. An unsupported
+/// locale shows the English text of `service status`.
+///
+/// The strict form of the first clause is
+/// `pending_translation_list_is_empty`: it passes after the translation
+/// step.
+///
+/// Falsification: remove `error-service-not-installed` from the English
+/// catalog. The English assertion goes RED.
+#[test]
+fn service_keys_in_every_locale() {
+    let en_keys = en_catalog_keys();
+    for key in SERVICE_KEYS {
+        assert!(en_keys.contains(*key), "English misses {key}");
+    }
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in SERVICE_KEYS {
+            assert!(
+                keys.contains(*key) || lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key),
+                "{locale} misses {key}"
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let output = common::lptr_cmd(tmp.path())
+        .env("LANG", "xx_XX.UTF-8")
+        .env("LC_ALL", "xx_XX.UTF-8")
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("manager: unknown (XDG_RUNTIME_DIR is not set"),
+        "an unsupported locale shows English: {stdout}"
     );
 }

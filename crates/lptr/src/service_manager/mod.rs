@@ -1,0 +1,1015 @@
+//! The service manager of the platform: install, control, and read the
+//! managed Service.
+//!
+//! The CLI owns this work. Each platform has one [`Manager`] that builds
+//! command lines for its tool and runs them through [`ToolRunner`]. The
+//! runner finds the tool on `PATH`. A test puts fake scripts first on
+//! `PATH` and reads what they record. On Linux the manager is the systemd
+//! user manager ([`systemd`]). The macOS manager comes in a later phase.
+
+use lptr_ipc::{ProcessListParams, ProcessListResult, ServiceInfoResult};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+pub mod files;
+pub mod logs;
+#[cfg(target_os = "linux")]
+pub mod systemd;
+
+/// The name of the managed unit on Linux.
+pub const UNIT_NAME: &str = "lptr.service";
+
+/// The bound for the first `service_info` answer after a managed start.
+pub const START_WAIT: Duration = Duration::from_secs(15);
+
+/// The bound for one `service_info` probe of a Service that may run.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The bound for the terminal session count of a reachable Service.
+pub const SESSION_COUNT_WAIT: Duration = Duration::from_secs(2);
+
+/// The pause between two probes of the start wait.
+const PROBE_PAUSE: Duration = Duration::from_millis(250);
+
+/// The bound for the `--version` call of the binary on disk.
+///
+/// A binary that does not answer within this bound reads as an unknown
+/// version. `service status` thus does not hang on it.
+pub const VERSION_PROBE_WAIT: Duration = Duration::from_secs(3);
+
+/// The pause between two checks of a bounded tool run.
+const TOOL_POLL_PAUSE: Duration = Duration::from_millis(10);
+
+/// A failure of the manager work.
+#[derive(Debug, Error)]
+pub enum ManagerError {
+    /// `XDG_RUNTIME_DIR` is unset or empty, so no user manager is reachable.
+    #[error("XDG_RUNTIME_DIR is not set")]
+    NoRuntimeDir,
+    /// The host has no systemd user manager. The value names the condition.
+    #[error("no user manager: {0:?}")]
+    NoUserManager(HostCondition),
+    /// A Service runs outside the manager.
+    #[error("a service runs outside the manager")]
+    ForegroundService,
+    /// No unit file or plist exists.
+    #[error("the service is not installed")]
+    NotInstalled,
+    /// Terminal sessions are open and the command would end them.
+    #[error("{count} terminal sessions are open")]
+    SessionsOpen {
+        /// The number of open terminal sessions of this Point.
+        count: usize,
+    },
+    /// A Service is reachable and gave no usable terminal session count
+    /// within [`SESSION_COUNT_WAIT`]. Sessions may be open.
+    #[error("the terminal session count is unknown")]
+    SessionsUnknown,
+    /// A manager tool exited with an error.
+    #[error("{tool} exited with code {code}")]
+    ManagerFailed {
+        /// The tool name.
+        tool: String,
+        /// The exit code of the tool, or -1 when a signal ended it.
+        code: i32,
+        /// The last line that the tool wrote on stderr, when it wrote one.
+        detail: Option<String>,
+    },
+    /// The platform has no manager implementation yet.
+    #[error("the service manager of this platform is not supported")]
+    Unsupported,
+    /// `HOME` is not set, so the unit folder is unknown.
+    #[error("HOME is not set")]
+    NoHome,
+    /// The log tool of the platform is not on `PATH`. The value names it.
+    #[error("{0} is not on PATH")]
+    ToolMissing(String),
+    /// A file or process error with the operation that failed.
+    #[error("{operation}: {source}")]
+    Io {
+        /// What the call did.
+        operation: IoOperation,
+        /// The error of the operating system.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// The operation of an IO failure. The message names it with the error
+/// of the operating system as the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IoOperation {
+    /// Run the tool of this name.
+    RunTool(String),
+    /// Read the path of the running binary.
+    BinaryPath,
+    /// Create this folder.
+    CreateFolder(PathBuf),
+    /// Write this file.
+    WriteFile(PathBuf),
+    /// Remove this file.
+    RemoveFile(PathBuf),
+}
+
+impl std::fmt::Display for IoOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IoOperation::RunTool(tool) => write!(f, "run {tool}"),
+            IoOperation::BinaryPath => f.write_str("read the path of the running binary"),
+            IoOperation::CreateFolder(path) => write!(f, "create {}", path.display()),
+            IoOperation::WriteFile(path) => write!(f, "write {}", path.display()),
+            IoOperation::RemoveFile(path) => write!(f, "remove {}", path.display()),
+        }
+    }
+}
+
+/// The host condition that a `no_user_manager` refusal names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCondition {
+    /// `systemctl` is not on `PATH`.
+    NoSystemctl,
+    /// `systemctl --user is-system-running` printed this word, or nothing.
+    ManagerState(String),
+}
+
+/// The error code of a failure, as the specification names it.
+impl ManagerError {
+    /// The stable code of this failure.
+    pub fn code(&self) -> &'static str {
+        match self {
+            ManagerError::NoRuntimeDir => "no_runtime_dir",
+            ManagerError::NoUserManager(_) => "no_user_manager",
+            ManagerError::ForegroundService => "foreground_service",
+            ManagerError::NotInstalled => "not_installed",
+            ManagerError::SessionsOpen { .. } => "sessions_open",
+            ManagerError::SessionsUnknown => "sessions_unknown",
+            ManagerError::ManagerFailed { .. } => "manager_failed",
+            ManagerError::Unsupported => "unsupported",
+            ManagerError::NoHome => "no_home",
+            ManagerError::ToolMissing(_) => "tool_missing",
+            ManagerError::Io { .. } => "io",
+        }
+    }
+}
+
+/// The output of one tool run.
+#[derive(Debug)]
+pub struct ToolOutput {
+    /// The exit code, or -1 when a signal ended the tool.
+    pub code: i32,
+    /// The standard output as text.
+    pub stdout: String,
+    /// The standard error as text.
+    pub stderr: String,
+}
+
+impl ToolOutput {
+    /// True when the tool exited with code 0.
+    pub fn ok(&self) -> bool {
+        self.code == 0
+    }
+
+    /// The last line of stderr that is not blank, for a failure message.
+    pub fn last_stderr_line(&self) -> Option<String> {
+        self.stderr
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(str::to_string)
+    }
+}
+
+/// Runs one platform tool found on `PATH`.
+#[derive(Debug, Default, Clone)]
+pub struct ToolRunner;
+
+impl ToolRunner {
+    /// Run `tool` with `args`, with stdin closed and both streams read.
+    ///
+    /// `Ok(None)` means the tool is not on `PATH`. A tool that exits
+    /// with an error gives `Ok(Some(output))` with its code; the caller
+    /// decides whether that is a failure.
+    pub fn run(&self, tool: &str, args: &[&str]) -> Result<Option<ToolOutput>, ManagerError> {
+        let result = Command::new(tool)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        let output = match result {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(ManagerError::Io {
+                    operation: IoOperation::RunTool(tool.to_string()),
+                    source: error,
+                });
+            }
+        };
+        Ok(Some(ToolOutput {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }))
+    }
+
+    /// Run `tool` with `args` as [`ToolRunner::run`] does, for `bound` at
+    /// most.
+    ///
+    /// `Ok(None)` means the tool is not on `PATH`, or it did not end
+    /// within the bound. It also means that a stream stayed open past the
+    /// bound. The call reads the output until the bound only. A child of
+    /// the tool that holds a stream open thus does not hold the call.
+    ///
+    /// Before the call returns, it kills the tool if the tool still runs.
+    /// Then it reaps the tool. The call holds the tool until the reap, so
+    /// the pid of the tool cannot name another process. A child of the
+    /// tool is out of scope. It can outlive the call.
+    ///
+    /// A read error of a stream is an error, not a short output. This is
+    /// also true when the other stream stays open past the bound.
+    pub fn run_bounded(
+        &self,
+        tool: &str,
+        args: &[&str],
+        bound: Duration,
+    ) -> Result<Option<ToolOutput>, ManagerError> {
+        run_with_readers(tool, args, bound, |_, pipe| read_in_background(pipe))
+    }
+
+    /// Run the manager tool `tool` and fail on an error exit.
+    ///
+    /// An error exit is `manager_failed` with the code and the last
+    /// stderr line of the tool. A missing tool is `no_user_manager`:
+    /// the host has no manager to talk to.
+    pub fn run_ok(&self, tool: &str, args: &[&str]) -> Result<ToolOutput, ManagerError> {
+        match self.run(tool, args)? {
+            Some(output) if output.ok() => Ok(output),
+            Some(output) => Err(ManagerError::ManagerFailed {
+                tool: tool.to_string(),
+                code: output.code,
+                detail: output.last_stderr_line(),
+            }),
+            None => Err(ManagerError::NoUserManager(HostCondition::NoSystemctl)),
+        }
+    }
+}
+
+/// One output stream of a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    /// The standard output.
+    Stdout,
+    /// The standard error.
+    Stderr,
+}
+
+/// The pipe of one output stream of a tool.
+type Pipe = Box<dyn std::io::Read + Send>;
+
+/// The receiver of one pipe read. It gets the bytes, or the read error,
+/// when the read ends.
+type PipeRead = std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>;
+
+/// The body of [`ToolRunner::run_bounded`].
+///
+/// `start_reader` starts the read of each stream. Production code passes
+/// [`read_in_background`]. A test passes a reader that fails.
+fn run_with_readers(
+    tool: &str,
+    args: &[&str],
+    bound: Duration,
+    start_reader: impl FnMut(Stream, Pipe) -> std::io::Result<PipeRead>,
+) -> Result<Option<ToolOutput>, ManagerError> {
+    let deadline = Instant::now() + bound;
+    let io_error = |source| ManagerError::Io {
+        operation: IoOperation::RunTool(tool.to_string()),
+        source,
+    };
+    let mut child = match Command::new(tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+    };
+    let output = start_readers(&mut child, start_reader)
+        .and_then(|readers| read_tool(&mut child, deadline, readers));
+    // Each path after the spawn comes here: an exit, the bound, a read
+    // error, or a failed reader start.
+    let stopped = stop_and_reap(&mut child);
+    let output = output.map_err(io_error)?;
+    stopped.map_err(io_error)?;
+    Ok(output)
+}
+
+/// Start the read of the stdout and the stderr of `child` with
+/// `start_reader`, in this order.
+///
+/// A stream that `child` does not have gives `None`. The first reader
+/// that does not start gives its error.
+fn start_readers(
+    child: &mut Child,
+    mut start_reader: impl FnMut(Stream, Pipe) -> std::io::Result<PipeRead>,
+) -> std::io::Result<(Option<PipeRead>, Option<PipeRead>)> {
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| start_reader(Stream::Stdout, Box::new(pipe)))
+        .transpose()?;
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| start_reader(Stream::Stderr, Box::new(pipe)))
+        .transpose()?;
+    Ok((stdout, stderr))
+}
+
+/// Wait for the exit of `child`, and read its output from `readers`,
+/// until `deadline` at most.
+///
+/// `None` means the tool did not exit, or a stream stayed open past the
+/// deadline. The call returns a read error before it looks for a
+/// missing stream. It does not stop the tool.
+fn read_tool(
+    child: &mut Child,
+    deadline: Instant,
+    (stdout, stderr): (Option<PipeRead>, Option<PipeRead>),
+) -> std::io::Result<Option<ToolOutput>> {
+    let status = wait_for_exit(child, deadline)?;
+    let stdout = read_until(stdout, deadline).transpose()?;
+    let stderr = read_until(stderr, deadline).transpose()?;
+    let (Some(status), Some(stdout), Some(stderr)) = (status, stdout, stderr) else {
+        // The tool did not exit, or a child of it held a stream open.
+        return Ok(None);
+    };
+    Ok(Some(ToolOutput {
+        code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    }))
+}
+
+/// Wait until `child` exits, until `deadline` at most.
+///
+/// `None` means the child still ran at the deadline. A child that exited
+/// is reaped, and `child` keeps its status.
+fn wait_for_exit(child: &mut Child, deadline: Instant) -> std::io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(TOOL_POLL_PAUSE.min(deadline - now));
+    }
+}
+
+/// Kill `child` if it still runs, and then reap it.
+///
+/// A child that exited is reaped with no kill. When the child is not
+/// waitable, the call sends no kill, because its pid can be free. A
+/// failed kill returns its error with no wait, because the wait could
+/// then block.
+fn stop_and_reap(child: &mut Child) -> std::io::Result<ExitStatus> {
+    if child.try_wait()?.is_none() {
+        child.kill()?;
+    }
+    child.wait()
+}
+
+/// Read `pipe` to its end on a thread of its own.
+///
+/// The receiver gets the bytes, or the read error, when the read ends.
+/// A thread that does not start is an error.
+fn read_in_background(mut pipe: Pipe) -> std::io::Result<PipeRead> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("lptr-tool-read".to_string())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = sender.send(result);
+        })?;
+    Ok(receiver)
+}
+
+/// The result of a pipe that [`read_in_background`] reads, until
+/// `deadline` at most.
+///
+/// No stream reads as empty. `None` means the pipe stayed open past the
+/// deadline.
+fn read_until(bytes: Option<PipeRead>, deadline: Instant) -> Option<std::io::Result<Vec<u8>>> {
+    match bytes {
+        Some(bytes) => bytes
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok(),
+        None => Some(Ok(Vec::new())),
+    }
+}
+
+/// The last exit of the managed Service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastExit {
+    /// The Service exited with this code.
+    Code(i32),
+    /// A signal with this number ended the Service.
+    Signal(i32),
+}
+
+/// The binary that the manager starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryInfo {
+    /// The path from the unit file or the plist.
+    pub path: PathBuf,
+    /// The version that `<path> --version` prints, without the name.
+    pub version_on_disk: Option<String>,
+}
+
+/// The state of the managed Service as the manager reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerStatus {
+    /// The manager kind: `systemd` or `launchd`.
+    pub kind: &'static str,
+    /// The unit or label name.
+    pub name: String,
+    /// True when the unit file or the plist exists.
+    pub installed: bool,
+    /// True when the manager starts the Service at boot or login.
+    pub enabled: Option<bool>,
+    /// The active state word of the manager.
+    pub active_state: Option<String>,
+    /// The sub state word of the manager.
+    pub sub_state: Option<String>,
+    /// The main pid, when the Service runs.
+    pub pid: Option<u32>,
+    /// The restart count of the manager, when it keeps one.
+    pub restarts: Option<u64>,
+    /// The last exit, when the Service ran before.
+    pub last_exit: Option<LastExit>,
+    /// The binary of the unit file or the plist.
+    pub binary: Option<BinaryInfo>,
+}
+
+/// The linger state after an install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LingerState {
+    /// The user manager stays alive after the last logout.
+    Enabled,
+    /// The host refused self-linger. The value names the user for the
+    /// manual command.
+    Refused {
+        /// The user name of the caller.
+        user: String,
+    },
+}
+
+/// The result of one install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallReport {
+    /// The unit file or the plist.
+    pub path: PathBuf,
+    /// True when the file existed before and the Service restarted.
+    pub reinstalled: bool,
+    /// The linger state on Linux. macOS has no linger.
+    pub linger: Option<LingerState>,
+}
+
+/// The result of the manager check of one command.
+///
+/// The manager answers, and the unit file or the plist is at `path` or
+/// not. Only a [`Manager`] makes this value, so a manager call that
+/// takes it cannot run before the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preflight {
+    path: PathBuf,
+    installed: bool,
+}
+
+impl Preflight {
+    /// The path of the unit file or the plist.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// True when the unit file or the plist existed at the check.
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
+
+    /// The path of the file, or `not_installed` when it did not exist.
+    pub fn require_installed(&self) -> Result<&Path, ManagerError> {
+        if self.installed {
+            Ok(&self.path)
+        } else {
+            Err(ManagerError::NotInstalled)
+        }
+    }
+}
+
+/// One service manager of a platform.
+pub trait Manager {
+    /// The text of the unit file or the plist for this host.
+    fn file_text(&self) -> String;
+    /// Run the manager check and look for the unit file or the plist.
+    ///
+    /// Every command except `status` starts here. A command applies its
+    /// own rules, such as the terminal session rule, after this check
+    /// and before the manager call.
+    fn preflight(&self) -> Result<Preflight, ManagerError>;
+    /// True when a stop, a restart, or an uninstall under this manager
+    /// ends the session holder and its terminal sessions.
+    ///
+    /// The systemd unit kills its whole control group at a stop. A
+    /// LaunchAgent with `AbandonProcessGroup` leaves the holder alive.
+    fn ends_terminal_sessions(&self) -> bool;
+    /// Write the file, register it, enable the start at boot, and start.
+    /// A file that existed at the check makes this a reinstall.
+    fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError>;
+    /// Stop, disable, and remove the file. The data stays.
+    fn uninstall(&self, preflight: &Preflight) -> Result<(), ManagerError>;
+    /// Enable and start.
+    fn start(&self, preflight: &Preflight) -> Result<(), ManagerError>;
+    /// Stop and disable, so the Service stays down through a reboot.
+    fn stop(&self, preflight: &Preflight) -> Result<(), ManagerError>;
+    /// Enable and restart.
+    fn restart(&self, preflight: &Preflight) -> Result<(), ManagerError>;
+    /// Read the state of the managed Service.
+    fn status(&self) -> Result<ManagerStatus, ManagerError>;
+}
+
+/// The manager of this platform for the Service of `data_dir`.
+///
+/// `binary` is the running binary; the manager starts that path.
+#[cfg(target_os = "linux")]
+pub fn platform_manager(
+    binary: PathBuf,
+    data_dir: &Path,
+) -> Result<Box<dyn Manager>, ManagerError> {
+    Ok(Box::new(systemd::Systemd::new(binary, data_dir)))
+}
+
+/// The manager of this platform for the Service of `data_dir`.
+///
+/// This platform has no manager yet.
+#[cfg(not(target_os = "linux"))]
+pub fn platform_manager(
+    _binary: PathBuf,
+    _data_dir: &Path,
+) -> Result<Box<dyn Manager>, ManagerError> {
+    Err(ManagerError::Unsupported)
+}
+
+/// The absolute path of the running binary.
+pub fn current_binary() -> Result<PathBuf, ManagerError> {
+    std::env::current_exe().map_err(|source| ManagerError::Io {
+        operation: IoOperation::BinaryPath,
+        source,
+    })
+}
+
+/// The version that `<binary> --version` prints, without the program
+/// name. `None` when the binary does not answer within
+/// [`VERSION_PROBE_WAIT`].
+pub fn version_on_disk(runner: &ToolRunner, binary: &Path) -> Option<String> {
+    let output = runner
+        .run_bounded(
+            &binary.to_string_lossy(),
+            &["--version"],
+            VERSION_PROBE_WAIT,
+        )
+        .ok()
+        .flatten()?;
+    if !output.ok() {
+        return None;
+    }
+    let line = output.stdout.lines().next()?.trim();
+    let version = line.strip_prefix("lptr ").unwrap_or(line);
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// One `service_info` probe of the Service of `data_dir`.
+///
+/// `None` means no Service answered within [`PROBE_TIMEOUT`]. The call
+/// runs on a runtime of its own, because the manager work is blocking.
+pub fn probe_service(data_dir: &Path) -> Option<ServiceInfoResult> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let answer = runtime.block_on(async {
+        tokio::time::timeout(PROBE_TIMEOUT, probe_once(data_dir))
+            .await
+            .ok()
+            .flatten()
+    });
+    runtime.shutdown_background();
+    answer
+}
+
+/// One `service_info` read with no bound of its own. The caller bounds it.
+async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
+    match crate::client::call_simple(data_dir, lptr_ipc::CMD_SERVICE_INFO).await {
+        Ok(Some(body)) => lptr_ipc::decode_body::<ServiceInfoResult>(&body).ok(),
+        _ => None,
+    }
+}
+
+/// The number of open terminal sessions of the Point of `data_dir`.
+///
+/// The count comes from the holder mirror of the Service, read with
+/// `process_list` for the kind `terminal`. A named session is one row
+/// without a `session` field. The hidden session of an ephemeral exec
+/// child is such a row as well. The count takes those rows. An exec
+/// child inside a named session carries that session and is left out.
+///
+/// A Service that is not reachable has no sessions: no socket, or a
+/// refused connection, gives zero. A reachable Service that gives no
+/// usable count within [`SESSION_COUNT_WAIT`] is uncertain. A timeout,
+/// an IPC error, or a decode error therefore gives
+/// [`ManagerError::SessionsUnknown`].
+pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| ManagerError::SessionsUnknown)?;
+    let count = runtime.block_on(async {
+        let params = lptr_ipc::encode_body(&ProcessListParams {
+            kind: Some("terminal".to_string()),
+        })
+        .map_err(|_| ManagerError::SessionsUnknown)?;
+        let call = crate::client::call_with_params(data_dir, lptr_ipc::CMD_PROCESS_LIST, &params);
+        match tokio::time::timeout(SESSION_COUNT_WAIT, call).await {
+            Ok(Ok(Some(body))) => lptr_ipc::decode_body::<ProcessListResult>(&body)
+                .map(|list| {
+                    list.processes
+                        .iter()
+                        .filter(|process| process.session.is_none())
+                        .count()
+                })
+                .map_err(|_| ManagerError::SessionsUnknown),
+            Ok(Err(crate::client::ClientError::NoService)) => Ok(0),
+            _ => Err(ManagerError::SessionsUnknown),
+        }
+    });
+    runtime.shutdown_background();
+    count
+}
+
+/// Wait for the first `service_info` answer after a managed start.
+///
+/// The probes repeat on one runtime until an answer arrives or `bound`
+/// passes. No probe and no pause runs past the bound.
+pub fn wait_for_service(data_dir: &Path, bound: Duration) -> Option<ServiceInfoResult> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let answer = runtime.block_on(wait_for_answer(bound, || probe_once(data_dir)));
+    runtime.shutdown_background();
+    answer
+}
+
+/// The probe loop of [`wait_for_service`] on the current runtime.
+///
+/// `probe` starts one read. Each probe gets [`PROBE_TIMEOUT`] at most,
+/// and never more than the remaining time. Each pause is [`PROBE_PAUSE`]
+/// at most, and never more than the remaining time. The loop therefore
+/// ends at `bound` at the latest.
+async fn wait_for_answer<F, Fut, T>(bound: Duration, mut probe: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        if let Ok(Some(answer)) = tokio::time::timeout(remaining.min(PROBE_TIMEOUT), probe()).await
+        {
+            return Some(answer);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::time::sleep(remaining.min(PROBE_PAUSE)).await;
+    }
+}
+
+/// The default data directory of this platform, when it is known.
+///
+/// The unit file or the plist names the data directory only when it is
+/// not this one. The managed Service runs without the variables of the
+/// install shell, so this is the HOME-based default. On Linux it is
+/// `~/.local/share/<product>` even when `XDG_DATA_HOME` is set.
+pub fn default_data_dir() -> Option<PathBuf> {
+    let base = if cfg!(target_os = "linux") {
+        dirs::home_dir()?.join(".local").join("share")
+    } else {
+        dirs::data_dir()?
+    };
+    Some(base.join(crate::defaults::product_dir_name()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A paused-time runtime for the probe loop.
+    fn paused_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a paused runtime")
+    }
+
+    /// A probe that never answers ends the wait at the bound exactly.
+    /// The last probe and the last pause are cut to the remaining time.
+    /// A probe that answers ends the wait at once.
+    ///
+    /// Falsification: give each probe the full `PROBE_TIMEOUT`. The
+    /// elapsed time passes the bound and the first assertion goes RED.
+    #[test]
+    fn the_start_wait_ends_at_the_bound() {
+        let runtime = paused_runtime();
+        let bound = Duration::from_secs(15);
+        let probes = AtomicUsize::new(0);
+        let (answer, elapsed) = runtime.block_on(async {
+            let start = tokio::time::Instant::now();
+            let answer = wait_for_answer(bound, || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<Option<()>>()
+            })
+            .await;
+            (answer, start.elapsed())
+        });
+        assert_eq!(answer, None);
+        assert_eq!(elapsed, bound, "the wait ends at the bound exactly");
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            7,
+            "seven probes fit in the bound"
+        );
+
+        let probes = AtomicUsize::new(0);
+        let (answer, elapsed) = runtime.block_on(async {
+            let start = tokio::time::Instant::now();
+            let answer = wait_for_answer(bound, || {
+                let count = probes.fetch_add(1, Ordering::SeqCst);
+                async move { (count == 2).then_some(7) }
+            })
+            .await;
+            (answer, start.elapsed())
+        });
+        assert_eq!(answer, Some(7));
+        assert_eq!(
+            elapsed,
+            PROBE_PAUSE * 2,
+            "two pauses before the third probe"
+        );
+    }
+
+    /// The state letter of process `pid` in `/proc`, or `None` when the
+    /// process is gone and reaped. A zombie reads as `Some('Z')`.
+    #[cfg(target_os = "linux")]
+    fn process_state(pid: libc::pid_t) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.chars().next()
+    }
+
+    /// The pid that a shell writes to `path`, within 5 s.
+    #[cfg(target_os = "linux")]
+    fn read_pid(path: &Path) -> libc::pid_t {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(line) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.strip_suffix('\n').map(str::to_string))
+            {
+                return line.parse().expect("a pid");
+            }
+            assert!(
+                Instant::now() < until,
+                "the shell writes {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Send `SIGKILL` to `pid`, a process that this test started.
+    #[cfg(target_os = "linux")]
+    fn kill_pid(pid: libc::pid_t) {
+        // SAFETY: `kill` only sends a signal and touches no memory of this
+        // process. The pid is a process of this test that is not reaped.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    /// End the child of a tool whose pid the tool wrote to `path`. A child
+    /// of the tool is out of scope of the run, so the test ends it.
+    #[cfg(target_os = "linux")]
+    fn kill_tool_child(path: &Path) {
+        if path.exists() {
+            kill_pid(read_pid(path));
+        }
+    }
+
+    /// A bounded run kills the tool if it still runs, and then reaps it.
+    /// Each case ends on another path. The tool exits at once, and the
+    /// call gives its output. The tool hangs past the bound. The tool
+    /// exits while its child holds the streams. In the last two cases the
+    /// call gives no output and ends at the bound.
+    ///
+    /// Falsification: in `stop_and_reap`, send no kill. The reap of the
+    /// hung tool then waits 30 s, and the time assertion goes RED. In
+    /// `stop_and_reap`, skip the wait after the kill. The hung tool is
+    /// then not reaped, and the reap assertion goes RED. Let `read_until`
+    /// wait with no deadline. The read of the hung tool then waits 30 s,
+    /// and the time assertion goes RED. In `read_tool`, read with no
+    /// deadline once the tool exits. The held case then gives output, and
+    /// the output assertion goes RED.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bounded_run_stops_and_reaps_the_tool_on_each_path() {
+        let folder = tempfile::TempDir::new().expect("a temporary folder");
+        let bound = Duration::from_secs(2);
+        let cases = [
+            ("exits", "echo $$ > \"$1\"; echo 'lptr 1.2.3'", true),
+            ("hangs", "echo $$ > \"$1\"; exec sleep 30", false),
+            (
+                "holds",
+                "echo $$ > \"$1\"; sleep 30 & echo $! > \"$1.child\"; echo 'lptr 1.2.3'",
+                false,
+            ),
+        ];
+        for (name, script, has_output) in cases {
+            let pid_file = folder.path().join(name);
+            let pid_path = pid_file.to_string_lossy().into_owned();
+            let started = Instant::now();
+            let result = ToolRunner.run_bounded("/bin/sh", &["-c", script, "sh", &pid_path], bound);
+            let elapsed = started.elapsed();
+            let pid = read_pid(&pid_file);
+            let state = process_state(pid);
+            if state.is_some() {
+                kill_pid(pid);
+            }
+            kill_tool_child(&folder.path().join(format!("{name}.child")));
+            assert_eq!(state, None, "{name}: the call kills and reaps the tool");
+            let output = result.expect("the bounded run");
+            assert_eq!(output.is_some(), has_output, "{name}: {output:?}");
+            if let Some(output) = output {
+                assert_eq!(output.code, 0, "{name}");
+                assert_eq!(output.stdout, "lptr 1.2.3\n", "{name}");
+                assert!(
+                    elapsed < bound,
+                    "{name}: the call ends at the exit: {elapsed:?}"
+                );
+            } else {
+                assert!(
+                    elapsed >= bound && elapsed < bound + Duration::from_secs(1),
+                    "{name}: the call ends at the bound: {elapsed:?}"
+                );
+            }
+        }
+    }
+
+    /// A reader that does not start ends the run with its error. Before
+    /// the call returns, it kills and reaps the tool. The reader of each
+    /// stream fails in turn, while the tool runs.
+    ///
+    /// Falsification: in `run_with_readers`, return the start error
+    /// before `stop_and_reap`. The tool then stays alive, and the reap
+    /// assertion goes RED. In `stop_and_reap`, skip the wait after the
+    /// kill. The reap assertion also goes RED. In `stop_and_reap`, send
+    /// no kill. The call then waits 30 s for the tool, and the time
+    /// assertion goes RED.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reader_that_does_not_start_stops_and_reaps_the_tool() {
+        let folder = tempfile::TempDir::new().expect("a temporary folder");
+        let bound = Duration::from_secs(2);
+        for failing in [Stream::Stdout, Stream::Stderr] {
+            let pid_file = folder.path().join(format!("{failing:?}"));
+            let pid_path = pid_file.to_string_lossy().into_owned();
+            let mut starts = Vec::new();
+            let mut tool_pid = None;
+            let started = Instant::now();
+            let result = run_with_readers(
+                "/bin/sh",
+                &["-c", "echo $$ > \"$1\"; exec sleep 30", "sh", &pid_path],
+                bound,
+                |stream, pipe| {
+                    starts.push(stream);
+                    if stream == failing {
+                        tool_pid = Some(read_pid(&pid_file));
+                        return Err(std::io::Error::other("no reader thread"));
+                    }
+                    read_in_background(pipe)
+                },
+            );
+            let elapsed = started.elapsed();
+            let pid = tool_pid.expect("the failing reader reads the pid");
+            let state = process_state(pid);
+            if state.is_some() {
+                kill_pid(pid);
+            }
+            assert_eq!(
+                state, None,
+                "{failing:?}: the call kills and reaps the tool"
+            );
+            match result {
+                Err(ManagerError::Io { source, .. }) => {
+                    assert_eq!(source.to_string(), "no reader thread", "{failing:?}")
+                }
+                other => panic!("{failing:?}: the start error, not {other:?}"),
+            }
+            let expected = match failing {
+                Stream::Stdout => vec![Stream::Stdout],
+                Stream::Stderr => vec![Stream::Stdout, Stream::Stderr],
+            };
+            assert_eq!(starts, expected, "{failing:?}: the started readers");
+            assert!(
+                elapsed < bound,
+                "{failing:?}: the call does not wait for the bound: {elapsed:?}"
+            );
+        }
+    }
+
+    /// A read error of one stream ends the run with that error. This is
+    /// also true when the other stream stays open past the bound. A child
+    /// of the tool holds the other stream open. The read of each stream
+    /// fails in turn. The call reaps the tool and ends at the bound at
+    /// most.
+    ///
+    /// Falsification: in `read_tool`, look for a missing stream before
+    /// the read errors. The call then gives no output and no error, and
+    /// the error assertion goes RED for the stdout read. Make this change
+    /// for the stderr read only. The error assertion then goes RED for
+    /// the stderr read. Let `read_until` wait with no deadline. The
+    /// stderr case then waits 30 s for the held stdout, and the time
+    /// assertion goes RED.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_error_is_returned_when_the_other_stream_stays_open() {
+        let folder = tempfile::TempDir::new().expect("a temporary folder");
+        let bound = Duration::from_secs(2);
+        for failing in [Stream::Stdout, Stream::Stderr] {
+            let pid_file = folder.path().join(format!("{failing:?}"));
+            let pid_path = pid_file.to_string_lossy().into_owned();
+            let started = Instant::now();
+            let result = run_with_readers(
+                "/bin/sh",
+                &[
+                    "-c",
+                    "echo $$ > \"$1\"; sleep 30 & echo $! > \"$1.child\"",
+                    "sh",
+                    &pid_path,
+                ],
+                bound,
+                |stream, pipe| {
+                    if stream != failing {
+                        return read_in_background(pipe);
+                    }
+                    drop(pipe);
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let _ = sender.send(Err(std::io::Error::other("the read failed")));
+                    Ok(receiver)
+                },
+            );
+            let elapsed = started.elapsed();
+            let pid = read_pid(&pid_file);
+            let state = process_state(pid);
+            if state.is_some() {
+                kill_pid(pid);
+            }
+            kill_tool_child(&PathBuf::from(format!("{pid_path}.child")));
+            match result {
+                Err(ManagerError::Io { source, .. }) => {
+                    assert_eq!(source.to_string(), "the read failed", "{failing:?}")
+                }
+                other => panic!("{failing:?}: the read error, not {other:?}"),
+            }
+            assert_eq!(state, None, "{failing:?}: the call reaps the tool");
+            assert!(
+                elapsed < bound + Duration::from_secs(1),
+                "{failing:?}: the call ends at the bound at most: {elapsed:?}"
+            );
+        }
+    }
+}

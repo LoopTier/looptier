@@ -33,8 +33,6 @@ error-identity-signer-unavailable = the identity file { $path } names the signer
 # -- Informational messages --
 error-no-data-dir = cannot determine the data directory
 error-unexpected-reply = unexpected reply
-error-accept = accept error: { $detail }
-warn-discovery-unavailable = { $detail }; discovery is unavailable for this run, the service continues without it
 
 # -- Discovery output --
 header-point = POINT
@@ -112,8 +110,6 @@ msg-pick-prompt = Pick 1, 2, or 3:
 msg-link-denied-or-failed = the target denied or the verification failed
 msg-link-cancelled = the link request was cancelled
 msg-link-cancelled-by-requester = the requester cancelled the link request
-msg-handshake-rejections-one = 1 handshake rejected in the last second
-msg-handshake-rejections = { $count } handshakes rejected in the last second
 error-ping-connection-failed = connection to the peer failed
 
 # -- Client connector errors --
@@ -123,6 +119,7 @@ error-service-no-reply =
         [one] the service did not answer within { $secs } second. Restart it with: lptr service run
        *[other] the service did not answer within { $secs } seconds. Restart it with: lptr service run
     }
+error-service-busy = the service did not accept the connection. Restart it with: lptr service run
 error-lost-connection = lost connection to the service
 error-protocol = protocol error: { $detail }
 error-invalid-pick-number = invalid pick number
@@ -435,3 +432,61 @@ kind-change-updated = updated
 kind-change-removed = removed
 error-watch-lagged = the watch fell behind the changes of the service. Start it again for a fresh state.
 error-terminal-list-watch-later = terminal list --watch is not available yet. Run the command without --watch to see the sessions once.
+
+# -- Service manager (install, start, stop, status) --
+service-unit-written = unit file written: { $path }
+service-unit-rewritten = unit file rewritten: { $path }; the service restarts on the new path
+service-linger-refused = warning: the host refused linger; the service stops at the last logout until this command runs: loginctl enable-linger { $user }
+service-uninstalled = unit file removed: { $path }; the data directory stays
+service-manager-started = enabled and started { $name }
+service-manager-stopped = stopped and disabled { $name }; it stays down through a reboot
+service-manager-restarted = restarted { $name }
+service-manager-line = manager: { $kind }, { $fields }
+service-manager-unknown = manager: unknown ({ $reason })
+service-manager-not-installed = not installed
+service-manager-installed = installed
+service-manager-enabled = enabled
+service-manager-disabled = disabled
+service-manager-pid = pid { $pid }
+service-manager-restarts = restarts { $count }
+service-manager-last-exit = last exit { $code }
+service-manager-last-signal = last exit signal { $signal }
+service-binary-line = binary: { $path }, version on disk { $disk }, running { $running }
+service-value-unknown = unknown
+service-manual-setup = { $reason }; the unit file text follows for a manual setup
+error-service-no-runtime-dir = XDG_RUNTIME_DIR is not set; no user service manager is reachable from this session
+error-service-no-user-manager = no systemd user manager on this host ({ $condition })
+service-condition-no-systemctl = systemctl is not on PATH
+service-condition-manager-state = systemctl --user is-system-running answered "{ $state }"
+error-service-foreground = a service runs outside the service manager; stop that service first, then run the command again
+error-service-not-installed = the service is not installed; run: lptr service install
+error-service-manager-failed = { $tool } exited with code { $code }
+error-service-manager-failed-detail = { $tool } exited with code { $code }: { $detail }
+error-service-manager-unsupported = the service manager of this platform is not supported yet; run: lptr service run
+error-service-start-silent = the service did not answer within { $secs } seconds of the start; the manager reports { $state }; read: lptr service status
+error-service-sessions-open =
+    { $count ->
+        [one] one terminal session is open on this point and this command ends it; run it again with --force
+       *[other] { $count } terminal sessions are open on this point and this command ends them; run it again with --force
+    }
+service-force-help = End the open terminal sessions of this Point (Linux).
+service-force-help-reinstall = End the open terminal sessions of this Point on a reinstall (Linux).
+service-help-example = Example: { $command }.
+service-run-about = Start the service in the foreground.
+service-run-log-level-help = The log level of this run: info, debug, or trace. RUST_LOG overrides it; the log_level key of service.toml is the default.
+service-run-log-level-unknown = unknown log level "{ $value }"; use info, debug, or trace
+service-logs-about = Read the service log of the system log.
+service-logs-lines-help = Show the last N lines (default 100).
+service-logs-follow-help = Keep reading new lines.
+service-logs-since-help = Show lines after a duration (10m, 2h, 1d) or a timestamp (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
+service-logs-since-invalid = "{ $value }" is not a duration (<N>m, <N>h, <N>d) or a timestamp (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
+service-logs-json-help = Print one JSON object per line.
+error-service-sessions-unknown = the service gave no terminal session count within { $secs } seconds; this command can end open sessions; run it again with --force
+
+error-service-no-home = HOME is not set; the unit folder is unknown
+error-service-io-run-tool = cannot run { $tool }: { $error }
+error-service-io-binary-path = cannot read the path of the running binary: { $error }
+error-service-io-create-folder = cannot create { $path }: { $error }
+error-service-io-write-file = cannot write { $path }: { $error }
+error-service-io-remove-file = cannot remove { $path }: { $error }
+error-service-tool-missing = { $tool } is not on PATH; the service log is read through that tool

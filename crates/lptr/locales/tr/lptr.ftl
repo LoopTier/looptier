@@ -32,8 +32,6 @@ error-identity-signer-unavailable = { $path } kimlik dosyası "{ $signer }" imza
 # -- Informational messages --
 error-no-data-dir = veri dizini belirlenemiyor
 error-unexpected-reply = beklenmeyen yanıt
-error-accept = kabul hatası: { $detail }
-warn-discovery-unavailable = { $detail }; bu çalıştırma için keşif kullanılamıyor, hizmet keşif olmadan devam ediyor
 
 # -- Discovery output --
 header-point = NOKTA
@@ -98,8 +96,6 @@ msg-point-removed = nokta kaldırıldı
 msg-point-removed-hint = noktaya yeniden bağlanmak için `lptr control request <point>` veya `lptr grant add <point>` komutunu çalıştırın
 msg-pick-prompt = 1, 2 veya 3 seçin:
 msg-link-denied-or-failed = hedef reddetti veya doğrulama başarısız oldu
-msg-handshake-rejections-one = son bir saniyede 1 el sıkışma reddedildi
-msg-handshake-rejections = son bir saniyede { $count } el sıkışma reddedildi
 error-ping-connection-failed = eşe bağlantı başarısız oldu
 
 # -- Internal error codes --

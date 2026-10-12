@@ -1619,7 +1619,7 @@ impl NodeLog {
     pub fn record(&self, raw: &str) {
         let line = self.scrub(raw);
         self.push_rings(&line);
-        tracing::debug!(target: "tsnet", "{line}");
+        tracing::debug!(target: "lptr::tsnet", "{line}");
     }
 
     /// Put one scrubbed log line into the bounded rings.
@@ -2244,7 +2244,7 @@ fn attach_log_route(sd: TailscaleHandle, log: Arc<NodeLog>) {
     let (reader, writer) = match std::io::pipe() {
         Ok(sockets) => sockets,
         Err(e) => {
-            tracing::debug!(target: "tsnet", "the node log route is unavailable: {e}");
+            tracing::debug!(target: "lptr::tsnet", "the node log route is unavailable: {e}");
             unsafe { tailscale_set_logfd_tracked(sd, -1) };
             return;
         }
@@ -2258,7 +2258,7 @@ fn attach_log_route(sd: TailscaleHandle, log: Arc<NodeLog>) {
         // SAFETY: this side still owns the descriptor.
         unsafe { libc::close(write_fd) };
         tracing::debug!(
-            target: "tsnet",
+            target: "lptr::tsnet",
             "the node log route did not install: {}",
             log_route_error(installed)
         );
@@ -2271,7 +2271,7 @@ fn attach_log_route(sd: TailscaleHandle, log: Arc<NodeLog>) {
         .stack_size(LOG_THREAD_STACK)
         .spawn(move || forward_node_log(&receiver, &sink_log));
     if let Err(e) = sink {
-        tracing::debug!(target: "tsnet", "the node log sink did not start: {e}");
+        tracing::debug!(target: "lptr::tsnet", "the node log sink did not start: {e}");
         unsafe { tailscale_set_logfd_tracked(sd, -1) };
         return;
     }
@@ -2288,7 +2288,7 @@ fn attach_log_route(sd: TailscaleHandle, log: Arc<NodeLog>) {
         // block on its own log. Send the node back to the discard
         // logger. The overlay closes the log file, so the sink thread
         // ends with the queue.
-        tracing::debug!(target: "tsnet", "the node log reader did not start: {e}");
+        tracing::debug!(target: "lptr::tsnet", "the node log reader did not start: {e}");
         unsafe { tailscale_set_logfd_tracked(sd, -1) };
     }
 }
@@ -2368,11 +2368,11 @@ fn drain_node_log(
 /// The thread ends when the reader drops the other end of the queue.
 fn forward_node_log(lines: &std::sync::mpsc::Receiver<String>, log: &NodeLog) {
     while let Ok(line) = lines.recv() {
-        tracing::debug!(target: "tsnet", "{line}");
+        tracing::debug!(target: "lptr::tsnet", "{line}");
     }
     let dropped = log.dropped_lines();
     if dropped > 0 {
-        tracing::debug!(target: "tsnet", "the node log route dropped {dropped} lines");
+        tracing::debug!(target: "lptr::tsnet", "the node log route dropped {dropped} lines");
     }
 }
 
@@ -3386,7 +3386,7 @@ impl NetworkStack for TailscaleNode {
                 // it leaks by design. A second close from the drop of
                 // the node would block the thread of that drop. It
                 // could also run beside the first close.
-                tracing::warn!(target: "tsnet", "the close of the node stopped: {e}");
+                lptr_log::emit!(target: "lptr::tsnet", lptr_log::catalog::NODE_CLOSE_STOPPED, error = e);
             }
         })
     }

@@ -606,7 +606,11 @@ async fn browse_continuous_async(
 
         // Log the error (the service log captures it).
         if let Err(ref e) = result {
-            tracing::warn!("discovery lost: {e}; retrying in {retry_secs}s");
+            lptr_log::emit!(
+                lptr_log::catalog::DISCOVERY_LOST,
+                error = e,
+                seconds = retry_secs
+            );
         }
 
         // Clear the cache on disconnect so stale entries do not persist.
@@ -718,7 +722,7 @@ async fn browse_continuous_inner(
             detail: format!("start browser: {e}"),
         })?;
 
-    tracing::info!("discovery restored");
+    lptr_log::emit!(lptr_log::catalog::DISCOVERY_RESTORED);
 
     // Subscribe to NameOwnerChanged for "org.freedesktop.Avahi".
     // When the daemon restarts, the D-Bus well-known name changes
@@ -1155,8 +1159,10 @@ async fn registration_loop(
         let builder = match zbus::connection::Builder::system() {
             Ok(b) => b.method_timeout(CONNECT_TIMEOUT),
             Err(e) => {
-                tracing::warn!(
-                    "DNS-SD registration lost (D-Bus address: {e}); retrying in {retry_secs}s"
+                lptr_log::emit!(
+                    lptr_log::catalog::REGISTRATION_LOST,
+                    cause = format_args!("D-Bus address: {e}"),
+                    seconds = retry_secs
                 );
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
                 if async_sleep_until_or_stop(deadline, stop).await {
@@ -1169,8 +1175,10 @@ async fn registration_loop(
         let connection = match tokio::time::timeout(CONNECT_TIMEOUT, builder.build()).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
-                tracing::warn!(
-                    "DNS-SD registration lost (D-Bus connect: {e}); retrying in {retry_secs}s"
+                lptr_log::emit!(
+                    lptr_log::catalog::REGISTRATION_LOST,
+                    cause = format_args!("D-Bus connect: {e}"),
+                    seconds = retry_secs
                 );
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
                 if async_sleep_until_or_stop(deadline, stop).await {
@@ -1180,8 +1188,10 @@ async fn registration_loop(
                 continue;
             }
             Err(_elapsed) => {
-                tracing::warn!(
-                    "DNS-SD registration lost (D-Bus connect timed out); retrying in {retry_secs}s"
+                lptr_log::emit!(
+                    lptr_log::catalog::REGISTRATION_LOST,
+                    cause = "D-Bus connect timed out",
+                    seconds = retry_secs
                 );
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
                 if async_sleep_until_or_stop(deadline, stop).await {
@@ -1195,8 +1205,10 @@ async fn registration_loop(
         let server = match AvahiServerProxy::new(&connection).await {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(
-                    "DNS-SD registration lost (Avahi proxy: {e}); retrying in {retry_secs}s"
+                lptr_log::emit!(
+                    lptr_log::catalog::REGISTRATION_LOST,
+                    cause = format_args!("Avahi proxy: {e}"),
+                    seconds = retry_secs
                 );
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
                 if async_sleep_until_or_stop(deadline, stop).await {
@@ -1211,7 +1223,11 @@ async fn registration_loop(
             match create_entry_group(&connection, &server, &instance_name, txt_pairs, port).await {
                 Ok(g) => g,
                 Err(e) => {
-                    tracing::warn!("DNS-SD registration lost ({e}); retrying in {retry_secs}s");
+                    lptr_log::emit!(
+                        lptr_log::catalog::REGISTRATION_LOST,
+                        cause = e,
+                        seconds = retry_secs
+                    );
                     let deadline = Instant::now() + Duration::from_secs(retry_secs);
                     if async_sleep_until_or_stop(deadline, stop).await {
                         break;
@@ -1228,8 +1244,10 @@ async fn registration_loop(
         let state_stream = match group.receive_state_changed().await {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(
-                    "DNS-SD registration lost (state stream: {e}); retrying in {retry_secs}s"
+                lptr_log::emit!(
+                    lptr_log::catalog::REGISTRATION_LOST,
+                    cause = format_args!("state stream: {e}"),
+                    seconds = retry_secs
                 );
                 let _ = group.free().await;
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
@@ -1242,7 +1260,7 @@ async fn registration_loop(
         };
 
         let mut state_stream = std::pin::pin!(state_stream);
-        tracing::info!("DNS-SD registration established");
+        lptr_log::emit!(lptr_log::catalog::REGISTRATION_ESTABLISHED);
 
         // Heartbeat interval: probe the daemon to detect a restart
         // that does not close the D-Bus connection.
@@ -1272,9 +1290,10 @@ async fn registration_loop(
                     match probe {
                         Ok(Ok(_)) => {} // entry group is alive
                         _ => {
-                            tracing::warn!(
-                                "DNS-SD registration lost (heartbeat failed); \
-                                 retrying in {retry_secs}s"
+                            lptr_log::emit!(
+                                lptr_log::catalog::REGISTRATION_LOST,
+                                cause = "heartbeat failed",
+                                seconds = retry_secs
                             );
                             let _ = group.free().await;
                             let deadline =
@@ -1297,10 +1316,10 @@ async fn registration_loop(
                                 // 0 = UNCOMMITTED, 1 = REGISTERING, 2 = ESTABLISHED,
                                 // 3 = COLLISION, 4 = FAILURE
                                 if state == 4 {
-                                    tracing::warn!(
-                                        "DNS-SD registration lost (entry group failure: {}); \
-                                         retrying in {retry_secs}s",
-                                        args.error()
+                                    lptr_log::emit!(
+                                        lptr_log::catalog::REGISTRATION_LOST,
+                                        cause = format_args!("entry group failure: {}", args.error()),
+                                        seconds = retry_secs
                                     );
                                     let _ = group.free().await;
                                     let deadline = Instant::now() + Duration::from_secs(retry_secs);
@@ -1315,7 +1334,7 @@ async fn registration_loop(
                                     // Per the Avahi reference, do not free the group on
                                     // collision so that mDNS traffic limiting stays
                                     // effective.
-                                    tracing::warn!("DNS-SD registration: name collision; renaming");
+                                    lptr_log::emit!(lptr_log::catalog::REGISTRATION_NAME_COLLISION);
 
                                     // Get an alternative name. If the daemon call fails,
                                     // fall back to a locally generated suffix.
@@ -1334,8 +1353,10 @@ async fn registration_loop(
 
                                     // Reset the group (clears entries, keeps the object).
                                     if let Err(e) = group.reset().await {
-                                        eprintln!(
-                                            "DNS-SD registration: Reset failed: {e}; rebuilding"
+                                        lptr_log::emit!(
+                                            lptr_log::catalog::REGISTRATION_REBUILD,
+                                            step = "Reset",
+                                            error = e
                                         );
                                         let _ = group.free().await;
                                         let deadline = Instant::now() + Duration::from_secs(retry_secs);
@@ -1364,8 +1385,10 @@ async fn registration_loop(
                                         )
                                         .await
                                     {
-                                        eprintln!(
-                                            "DNS-SD registration: AddService after collision failed: {e}; rebuilding"
+                                        lptr_log::emit!(
+                                            lptr_log::catalog::REGISTRATION_REBUILD,
+                                            step = "AddService after collision",
+                                            error = e
                                         );
                                         let _ = group.free().await;
                                         let deadline = Instant::now() + Duration::from_secs(retry_secs);
@@ -1376,8 +1399,10 @@ async fn registration_loop(
                                         continue 'outer;
                                     }
                                     if let Err(e) = group.commit().await {
-                                        eprintln!(
-                                            "DNS-SD registration: Commit after collision failed: {e}; rebuilding"
+                                        lptr_log::emit!(
+                                            lptr_log::catalog::REGISTRATION_REBUILD,
+                                            step = "Commit after collision",
+                                            error = e
                                         );
                                         let _ = group.free().await;
                                         let deadline = Instant::now() + Duration::from_secs(retry_secs);
@@ -1395,8 +1420,10 @@ async fn registration_loop(
                         None => {
                             // The state stream ended (D-Bus connection dropped).
                             // Free the group best-effort, apply backoff, and rebuild.
-                            tracing::warn!(
-                                "DNS-SD registration lost (state stream ended); retrying in {retry_secs}s"
+                            lptr_log::emit!(
+                                lptr_log::catalog::REGISTRATION_LOST,
+                                cause = "state stream ended",
+                                seconds = retry_secs
                             );
                             let _ = group.free().await;
                             let deadline = Instant::now() + Duration::from_secs(retry_secs);

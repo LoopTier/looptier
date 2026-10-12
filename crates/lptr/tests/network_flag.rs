@@ -320,7 +320,7 @@ async fn same_network_reuses_the_session() {
     assert_eq!(session_of(&fixture), Some(first), "the same Session");
     let dials = log.lines_with(DIALED);
     assert_eq!(dials.len(), 1, "no new dial: {dials:?}");
-    assert!(dials[0].contains("network=local"), "the dial: {dials:?}");
+    assert!(dials[0].contains("network local)"), "the dial: {dials:?}");
     assert!(log.lines_with(REPLACED).is_empty(), "no close");
     wait_marker(&mut shell, "after");
 

@@ -3201,6 +3201,7 @@ dependencies = [
  "lptr-grid",
  "lptr-identity",
  "lptr-ipc",
+ "lptr-log",
  "lptr-proto",
  "lptr-secure",
  "lptr-transport",
@@ -3232,6 +3233,7 @@ dependencies = [
  "ciborium",
  "lptr-cap-clipboard",
  "lptr-ipc",
+ "lptr-log",
  "lptr-proto",
  "objc2",
  "objc2-app-kit",
@@ -3261,6 +3263,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "lptr-ipc",
+ "lptr-log",
  "lptr-proto",
  "rustix 1.1.4",
  "serde",
@@ -3306,6 +3309,7 @@ dependencies = [
  "lptr-daemon",
  "lptr-identity",
  "lptr-ipc",
+ "lptr-log",
  "lptr-proto",
  "lptr-secure",
  "lptr-transport",
@@ -3362,6 +3366,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lptr-log"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.20",
+ "toml 1.1.4+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "lptr-proto"
 version = "0.1.0"
 dependencies = [
@@ -3375,6 +3390,7 @@ dependencies = [
  "ciborium",
  "data-encoding",
  "lptr-identity",
+ "lptr-log",
  "lptr-proto",
  "lptr-secure",
  "rustls",
@@ -3397,6 +3413,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "lptr-identity",
+ "lptr-log",
  "lptr-transport",
  "serde",
  "serde_json",
@@ -3418,6 +3435,7 @@ dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
  "lptr-identity",
+ "lptr-log",
  "lptr-proto",
  "lptr-secure",
  "lptr-trust",

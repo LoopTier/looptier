@@ -344,7 +344,10 @@ impl LinuxPlatform {
         if !same {
             self.backend = None;
             let backend = Backend::connect(&session)?;
-            tracing::info!(path = backend.path(), "clipboard display connected");
+            lptr_log::emit!(
+                lptr_log::catalog::CLIPBOARD_DISPLAY_CONNECTED,
+                display = backend.path()
+            );
             self.generation = self.generation.saturating_add(1);
             self.backend = Some((session, backend));
         }

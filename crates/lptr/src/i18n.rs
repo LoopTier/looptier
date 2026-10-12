@@ -61,11 +61,14 @@ impl Catalog {
 
     /// Load the catalog with English only (for tests and the service
     /// stderr path).
+    ///
+    /// The Service is the one production caller. A load failure is
+    /// therefore a `warn` line of the log sink, not a print.
     pub fn english() -> Self {
         let loader = Self::create_loader();
-        loader
-            .load_languages(&Localizations, &[en_langid()])
-            .unwrap_or_else(|e| eprintln!("warning: load en: {e}"));
+        if let Err(error) = loader.load_languages(&Localizations, &[en_langid()]) {
+            lptr_log::emit!(lptr_log::catalog::CATALOG_LOAD_FAILED, error = error);
+        }
         Self { loader }
     }
 
@@ -246,6 +249,7 @@ impl Catalog {
             ClientError::NoReply(secs) => {
                 self.getn1("error-service-no-reply", "secs", *secs as i64)
             }
+            ClientError::Busy => self.get("error-service-busy"),
             ClientError::ServiceStopped => self.get("error-service-stopped-mid-stream"),
             ClientError::Protocol(detail) => self.get1("error-protocol", "detail", detail),
             ClientError::IpcError(e) => self.render_ipc_error(e),
@@ -479,10 +483,6 @@ impl Catalog {
     /// Error text when the IPC reply has an unexpected type.
     pub fn error_unexpected_reply(&self) -> String {
         self.get("error-unexpected-reply")
-    }
-    /// Error text when the accept loop encounters an error.
-    pub fn error_accept(&self, err: &dyn std::fmt::Display) -> String {
-        self.get1("error-accept", "detail", &err.to_string())
     }
 
     // -- Discovery output --
@@ -903,14 +903,6 @@ impl Catalog {
     pub fn msg_link_denied_or_failed(&self) -> String {
         self.get("msg-link-denied-or-failed")
     }
-    /// Summary line when handshakes were rejected.
-    pub fn msg_handshake_rejections(&self, count: u64) -> String {
-        if count == 1 {
-            self.get("msg-handshake-rejections-one")
-        } else {
-            self.getn1("msg-handshake-rejections", "count", count as i64)
-        }
-    }
 
     // -- Status screen --
 
@@ -962,6 +954,267 @@ impl Catalog {
     pub fn msg_request_ended(&self, id: &str, state: &str) -> String {
         self.get2("msg-request-ended", "id", id, "state", state)
     }
+
+    // -- Service manager --
+
+    /// The line after a first install: the unit file path.
+    pub fn service_unit_written(&self, path: &str) -> String {
+        self.get1("service-unit-written", "path", path)
+    }
+    /// The line after a reinstall: the unit file path and the restart.
+    pub fn service_unit_rewritten(&self, path: &str) -> String {
+        self.get1("service-unit-rewritten", "path", path)
+    }
+    /// The warning line when the host refused linger.
+    pub fn service_linger_refused(&self, user: &str) -> String {
+        self.get1("service-linger-refused", "user", user)
+    }
+    /// The line after an uninstall.
+    pub fn service_uninstalled(&self, path: &str) -> String {
+        self.get1("service-uninstalled", "path", path)
+    }
+    /// The line after a managed start.
+    pub fn service_manager_started(&self, name: &str) -> String {
+        self.get1("service-manager-started", "name", name)
+    }
+    /// The line after a managed stop.
+    pub fn service_manager_stopped(&self, name: &str) -> String {
+        self.get1("service-manager-stopped", "name", name)
+    }
+    /// The line after a managed restart.
+    pub fn service_manager_restarted(&self, name: &str) -> String {
+        self.get1("service-manager-restarted", "name", name)
+    }
+    /// The manager line of `service status`.
+    pub fn service_manager_line(&self, kind: &str, fields: &str) -> String {
+        self.get2("service-manager-line", "kind", kind, "fields", fields)
+    }
+    /// The manager line when the manager cannot be read.
+    pub fn service_manager_unknown(&self, reason: &str) -> String {
+        self.get1("service-manager-unknown", "reason", reason)
+    }
+    /// The field "not installed".
+    pub fn service_manager_not_installed(&self) -> String {
+        self.get("service-manager-not-installed")
+    }
+    /// The field "installed".
+    pub fn service_manager_installed(&self) -> String {
+        self.get("service-manager-installed")
+    }
+    /// The field "enabled".
+    pub fn service_manager_enabled(&self) -> String {
+        self.get("service-manager-enabled")
+    }
+    /// The field "disabled".
+    pub fn service_manager_disabled(&self) -> String {
+        self.get("service-manager-disabled")
+    }
+    /// The field with the main pid.
+    pub fn service_manager_pid(&self, pid: u32) -> String {
+        self.getn1("service-manager-pid", "pid", pid as i64)
+    }
+    /// The field with the restart count.
+    pub fn service_manager_restarts(&self, count: u64) -> String {
+        self.getn1("service-manager-restarts", "count", count as i64)
+    }
+    /// The field with the last exit code.
+    pub fn service_manager_last_exit(&self, code: i32) -> String {
+        self.getn1("service-manager-last-exit", "code", code as i64)
+    }
+    /// The field with the last exit signal.
+    pub fn service_manager_last_signal(&self, signal: i32) -> String {
+        self.getn1("service-manager-last-signal", "signal", signal as i64)
+    }
+    /// The binary line of `service status`.
+    pub fn service_binary_line(&self, path: &str, disk: &str, running: &str) -> String {
+        self.get3(
+            "service-binary-line",
+            "path",
+            path,
+            "disk",
+            disk,
+            "running",
+            running,
+        )
+    }
+    /// The word for a value that is not known.
+    pub fn service_value_unknown(&self) -> String {
+        self.get("service-value-unknown")
+    }
+    /// The one refusal line of an install on a host without a reachable
+    /// manager. The reason comes first, then the note that the unit text
+    /// follows.
+    pub fn service_manual_setup(&self, reason: &str) -> String {
+        self.get1("service-manual-setup", "reason", reason)
+    }
+    /// The refusal when `XDG_RUNTIME_DIR` is not set.
+    pub fn error_service_no_runtime_dir(&self) -> String {
+        self.get("error-service-no-runtime-dir")
+    }
+    /// The refusal when the host has no user manager.
+    pub fn error_service_no_user_manager(&self, condition: &str) -> String {
+        self.get1("error-service-no-user-manager", "condition", condition)
+    }
+    /// The host condition: `systemctl` is not on `PATH`.
+    pub fn service_condition_no_systemctl(&self) -> String {
+        self.get("service-condition-no-systemctl")
+    }
+    /// The host condition: the manager state word.
+    pub fn service_condition_manager_state(&self, state: &str) -> String {
+        self.get1("service-condition-manager-state", "state", state)
+    }
+    /// The refusal when a Service runs outside the manager.
+    pub fn error_service_foreground(&self) -> String {
+        self.get("error-service-foreground")
+    }
+    /// The refusal when no unit file exists.
+    pub fn error_service_not_installed(&self) -> String {
+        self.get("error-service-not-installed")
+    }
+    /// The failure of a manager tool.
+    pub fn error_service_manager_failed(&self, tool: &str, code: i32) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("tool", FluentValue::String(tool.into()));
+        args.insert("code", FluentValue::from(code as i64));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("error-service-manager-failed", args),
+        )
+    }
+    /// The failure of a manager tool with its last stderr line.
+    pub fn error_service_manager_failed_detail(
+        &self,
+        tool: &str,
+        code: i32,
+        detail: &str,
+    ) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("tool", FluentValue::String(tool.into()));
+        args.insert("code", FluentValue::from(code as i64));
+        args.insert("detail", FluentValue::String(detail.into()));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("error-service-manager-failed-detail", args),
+        )
+    }
+    /// The refusal on a platform without a manager implementation.
+    pub fn error_service_manager_unsupported(&self) -> String {
+        self.get("error-service-manager-unsupported")
+    }
+    /// The failure when the started Service does not answer in time.
+    /// `state` is the active state of the manager.
+    pub fn error_service_start_silent(&self, secs: u64, state: &str) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("secs", FluentValue::from(secs as i64));
+        args.insert("state", FluentValue::String(state.into()));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("error-service-start-silent", args),
+        )
+    }
+    /// The failure when `HOME` is not set.
+    pub fn error_service_no_home(&self) -> String {
+        self.get("error-service-no-home")
+    }
+    /// The failure when the log tool of the platform is not on `PATH`.
+    pub fn error_service_tool_missing(&self, tool: &str) -> String {
+        self.get1("error-service-tool-missing", "tool", tool)
+    }
+    /// The failure when a tool cannot start.
+    pub fn error_service_io_run_tool(&self, tool: &str, error: &str) -> String {
+        self.get2("error-service-io-run-tool", "tool", tool, "error", error)
+    }
+    /// The failure when the path of the running binary cannot be read.
+    pub fn error_service_io_binary_path(&self, error: &str) -> String {
+        self.get1("error-service-io-binary-path", "error", error)
+    }
+    /// The failure when a folder cannot be created.
+    pub fn error_service_io_create_folder(&self, path: &str, error: &str) -> String {
+        self.get2(
+            "error-service-io-create-folder",
+            "path",
+            path,
+            "error",
+            error,
+        )
+    }
+    /// The failure when a file cannot be written.
+    pub fn error_service_io_write_file(&self, path: &str, error: &str) -> String {
+        self.get2("error-service-io-write-file", "path", path, "error", error)
+    }
+    /// The failure when a file cannot be removed.
+    pub fn error_service_io_remove_file(&self, path: &str, error: &str) -> String {
+        self.get2("error-service-io-remove-file", "path", path, "error", error)
+    }
+    /// The refusal of a command that would end open terminal sessions.
+    pub fn error_service_sessions_open(&self, count: usize) -> String {
+        self.getn1(
+            "error-service-sessions-open",
+            "count",
+            i64::try_from(count).unwrap_or(i64::MAX),
+        )
+    }
+    /// The help text of the `--force` flag of `stop`, `restart`, and
+    /// `uninstall`.
+    pub fn service_force_help(&self) -> String {
+        self.get("service-force-help")
+    }
+    /// The help text of the `--force` flag of `install`.
+    pub fn service_force_help_reinstall(&self) -> String {
+        self.get("service-force-help-reinstall")
+    }
+    /// The example line of the long help of a `service` row.
+    pub fn service_help_example(&self, command: &str) -> String {
+        self.get1("service-help-example", "command", command)
+    }
+    /// The help summary of `service run`.
+    pub fn service_run_about(&self) -> String {
+        self.get("service-run-about")
+    }
+    /// The help text of `--log-level` of `service run`.
+    pub fn service_run_log_level_help(&self) -> String {
+        self.get("service-run-log-level-help")
+    }
+    /// The usage error of a `--log-level` value outside the three names.
+    pub fn service_run_log_level_unknown(&self, value: &str) -> String {
+        self.get1("service-run-log-level-unknown", "value", value)
+    }
+    /// The help summary of `service logs`.
+    pub fn service_logs_about(&self) -> String {
+        self.get("service-logs-about")
+    }
+    /// The help text of `-n` of `service logs`.
+    pub fn service_logs_lines_help(&self) -> String {
+        self.get("service-logs-lines-help")
+    }
+    /// The help text of `-f` of `service logs`.
+    pub fn service_logs_follow_help(&self) -> String {
+        self.get("service-logs-follow-help")
+    }
+    /// The help text of `--since` of `service logs`.
+    pub fn service_logs_since_help(&self) -> String {
+        self.get("service-logs-since-help")
+    }
+    /// The usage error of a `--since` value outside the accepted forms.
+    pub fn service_logs_since_invalid(&self, value: &str) -> String {
+        self.get1("service-logs-since-invalid", "value", value)
+    }
+    /// The help text of `--json` of `service logs`.
+    pub fn service_logs_json_help(&self) -> String {
+        self.get("service-logs-json-help")
+    }
+    /// The refusal when a reachable Service gives no terminal session
+    /// count within `secs` seconds.
+    pub fn error_service_sessions_unknown(&self, secs: u64) -> String {
+        self.getn1(
+            "error-service-sessions-unknown",
+            "secs",
+            i64::try_from(secs).unwrap_or(i64::MAX),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -995,6 +1248,58 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "kind-change-removed",
     "error-watch-lagged",
     "error-terminal-list-watch-later",
+    "service-unit-written",
+    "service-unit-rewritten",
+    "service-linger-refused",
+    "service-uninstalled",
+    "service-manager-started",
+    "service-manager-stopped",
+    "service-manager-restarted",
+    "service-manager-line",
+    "service-manager-unknown",
+    "service-manager-not-installed",
+    "service-manager-installed",
+    "service-manager-enabled",
+    "service-manager-disabled",
+    "service-manager-pid",
+    "service-manager-restarts",
+    "service-manager-last-exit",
+    "service-manager-last-signal",
+    "service-binary-line",
+    "service-value-unknown",
+    "service-manual-setup",
+    "error-service-no-runtime-dir",
+    "error-service-no-user-manager",
+    "service-condition-no-systemctl",
+    "service-condition-manager-state",
+    "error-service-foreground",
+    "error-service-not-installed",
+    "error-service-manager-failed",
+    "error-service-manager-failed-detail",
+    "error-service-manager-unsupported",
+    "error-service-start-silent",
+    "error-service-sessions-open",
+    "error-service-sessions-unknown",
+    "service-force-help",
+    "service-force-help-reinstall",
+    "service-help-example",
+    "service-run-about",
+    "service-run-log-level-help",
+    "service-run-log-level-unknown",
+    "service-logs-about",
+    "service-logs-lines-help",
+    "service-logs-follow-help",
+    "service-logs-since-help",
+    "service-logs-since-invalid",
+    "service-logs-json-help",
+    "error-service-no-home",
+    "error-service-io-run-tool",
+    "error-service-io-binary-path",
+    "error-service-io-create-folder",
+    "error-service-io-write-file",
+    "error-service-io-remove-file",
+    "error-service-tool-missing",
+    "error-service-busy",
 ];
 
 /// Collect the message keys of one Fluent catalog.
