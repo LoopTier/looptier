@@ -636,8 +636,9 @@ async fn silent_stays_open() {
 /// The lagged watch is `process list --watch --json`. Its read is held
 /// while the mirror changes 2000 times, one change per millisecond. The
 /// socket buffer takes many lines, so 20 changes do not fill the queue.
-/// Each pair of changes adds and removes a row with its own ID. The lines
-/// of the watch are one exact prefix of the changes, as ID and kind.
+/// Two changes add and then remove each row, and each row has its own ID.
+/// The lines of the watch are one exact prefix of the changes, as ID and
+/// kind.
 ///
 /// Falsification: end the relay with `End::Closed` on a lag
 /// (`crates/lptr-daemon/src/watch.rs`). The lagged watch then ends with
@@ -684,7 +685,7 @@ async fn error_final_reasons() {
     let changes = 2000;
     let mut sent = Vec::with_capacity(changes);
     for n in 0..changes {
-        // Each pair of changes has its own row: a dropped pair shows.
+        // Each row has its own ID, so two dropped changes of one row show.
         let id = format!("5e55{:04x}", n / 2);
         if n % 2 == 0 {
             daemon.processes().mirror_add(mirror_entry(&id));
