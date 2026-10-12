@@ -57,6 +57,7 @@ It maps each peer event to a notice and publishes it after the send on the peer 
 The unit of change is one route-table rebuild:
 
 - Each notice carries a copy of the route table at its read in `notify_route_change`.
+- A state that a later rebuild replaced before that read gives no notice.
 - Notices come in rebuild order: the order of the table reads under the notice lock.
 - The core can merge two concurrent route updates into one rebuild.
 - That rebuild then gives one notice. The table never holds a state between the two updates.

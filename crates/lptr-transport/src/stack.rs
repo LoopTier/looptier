@@ -255,7 +255,10 @@ pub trait NetworkStack: Send + Sync {
     /// peers after its change. The stack builds one update from that
     /// report alone. A Tailscale node writes one frame per IPN bus
     /// message (see [`follow_frames`]). An EasyTier node gives one route
-    /// notice per route-table rebuild, with a copy of the route list. The
+    /// notice at its first route-table rebuild. A later rebuild gives one
+    /// when it changes the routed peers or their info versions. A notice
+    /// carries a copy of the route table at its read. A state that a
+    /// later rebuild replaced before that read gives no notice. The
     /// first report holds the current peers. A thread of the stack calls
     /// the sink once per report, in order, until the node closes. The
     /// stack never reads its node for an update, and never at an
