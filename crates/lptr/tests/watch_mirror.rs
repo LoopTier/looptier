@@ -323,6 +323,94 @@ async fn holder_changes() {
     );
 }
 
+/// A holder that ends under the two watches gives its lines within one
+/// second.
+///
+/// The watches start with no holder. Each round starts a session, so a
+/// holder starts. The terminal watch prints `holder` `running` and the
+/// session `added`; the process watch prints the session `added`. The
+/// round then ends the holder: first with SIGKILL, then with SIGTERM.
+/// The process watch prints the session `removed`. The terminal watch
+/// prints the `holder` line `absent` and the session `removed`, in either
+/// order. Each line comes within one second of the signal, and no other
+/// line follows.
+///
+/// Falsification: let a closed feed keep the holder state `running`. The
+/// `absent` line never comes, and its assertion goes RED. Let a closed
+/// feed keep the rows. After SIGKILL no `removed` line comes, and that
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holder_end() {
+    let fixture = Fixture::start(1).await;
+    let target = fixture.target.dir();
+    let daemon = Arc::clone(fixture.target.daemon());
+    let mut processes = WatchChild::spawn(target, &["process", "list", "--watch", "--json"], "C");
+    let mut sessions = WatchChild::spawn(target, &["terminal", "list", "--watch", "--json"], "C");
+    assert_eq!(snapshot(&mut processes)["processes"], serde_json::json!([]));
+    assert_eq!(snapshot(&mut sessions)["holder"], "absent", "no holder yet");
+    wait_watches(&daemon, 2).await;
+    let running = "{\"event\":\"change\",\"field\":\"holder\",\"value\":\"running\"}\n";
+    let absent = "{\"event\":\"change\",\"field\":\"holder\",\"value\":\"absent\"}\n";
+
+    for (signal, label) in [(libc::SIGKILL, "SIGKILL"), (libc::SIGTERM, "SIGTERM")] {
+        new_session(&fixture, "e").await;
+        assert_eq!(
+            sessions.next(STEP_BOUND).1,
+            running,
+            "{label}: the holder starts"
+        );
+        let (kind, row) = row_of(&sessions.next(STEP_BOUND).1);
+        assert_eq!(kind, "added", "{label}: the terminal session");
+        let id = row["id"].as_str().expect("a session ID").to_string();
+        let (kind, row) = row_of(&processes.next(STEP_BOUND).1);
+        assert_eq!(
+            (kind.as_str(), row["id"].as_str()),
+            ("added", Some(id.as_str())),
+            "{label}: the process session"
+        );
+        let holders = holder_pids(target);
+        assert_eq!(holders.len(), 1, "{label}: one holder: {holders:?}");
+
+        let ended = Instant::now();
+        send_signal(holders[0], signal);
+        let (at, line) = processes.next(STEP_BOUND);
+        let (kind, row) = row_of(&line);
+        assert_eq!(
+            (kind.as_str(), row["id"].as_str()),
+            ("removed", Some(id.as_str())),
+            "{label}: the process row goes"
+        );
+        in_time(at, ended, label);
+        let mut lines = Vec::new();
+        for _ in 0..2 {
+            let (at, line) = sessions.next(STEP_BOUND);
+            in_time(at, ended, label);
+            lines.push(line);
+        }
+        assert!(
+            lines.iter().any(|line| line == absent),
+            "{label}: the holder line absent: {lines:?}"
+        );
+        let gone = lines
+            .iter()
+            .filter(|line| *line != absent)
+            .map(|line| row_of(line))
+            .any(|(kind, row)| kind == "removed" && row["id"] == id.as_str());
+        assert!(gone, "{label}: the terminal row goes: {lines:?}");
+        for (watch, name) in [(&mut processes, "process"), (&mut sessions, "terminal")] {
+            assert!(
+                watch.try_next(QUIET).is_none(),
+                "{label}: {name}: no other line: {:?}",
+                watch.seen
+            );
+        }
+        assert!(
+            wait_until(STEP_BOUND, || !alive(holders[0])),
+            "{label}: the holder ends"
+        );
+    }
+}
+
 /// The count of the next `processes` line of a status watch.
 ///
 /// The commands of the Controller open a Session to the Target. The

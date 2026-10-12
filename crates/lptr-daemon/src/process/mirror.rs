@@ -16,10 +16,12 @@
 //! no Service ran.
 //!
 //! The mirror never starts a holder. It connects to a running holder
-//! only. Without a holder the mirror is empty. While the feed is down,
-//! the mirror keeps its last rows, so the grant count keeps its value.
-//! The next call of [`HolderMirror::ensure`] reads the list again, and a
-//! complete list replaces the rows. The Service calls it before each
+//! only. Without a holder the mirror is empty. A holder that closes its
+//! feed ended, and its sessions went with it. The mirror then names the
+//! holder absent and empties at once. A feed that fails in any other way
+//! keeps the last rows, so the grant count keeps its value. The next
+//! call of [`HolderMirror::ensure`] reads the list again, and a complete
+//! list replaces the rows. The Service calls it before each
 //! answer of the registry, so the rows after a restart of the Service come
 //! from the holder.
 
@@ -266,7 +268,9 @@ impl Drop for HolderMirror {
 /// The list replaces the rows of the mirror. The task then writes the end
 /// line of each record in the list and confirms it. The list and the
 /// confirmations share [`LIST_BOUND`]. A holder that does not run empties
-/// the mirror. Any other failure leaves the last rows.
+/// the mirror. So does a holder that closes a running feed. The task then
+/// names the holder absent and empties the mirror before it reports its end.
+/// Any other failure leaves the last rows.
 async fn follow_holder(
     data_dir: PathBuf,
     processes: Arc<ProcessRegistry>,
@@ -287,7 +291,10 @@ async fn follow_holder(
             match confirmed {
                 Ok(true) => {
                     report.send_replace(FeedState::Running);
-                    run_feed(connection, &processes, &unconfirmed).await;
+                    if run_feed(connection, &processes, &unconfirmed).await == FeedEnd::Closed {
+                        processes.set_holder_state(HolderState::Absent);
+                        processes.mirror_clear();
+                    }
                 }
                 Ok(false) => {}
                 Err(_) => tracing::debug!(
@@ -417,10 +424,20 @@ async fn confirm(connection: &mut HolderConnection, id: &str, unconfirmed: &Unco
     sent
 }
 
+/// Why a running feed ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedEnd {
+    /// The holder closed the feed: it ended.
+    Closed,
+    /// A message out of order, a failed read, or a failed confirmation.
+    Failed,
+}
+
 /// Apply the events of a feed to the registry until the feed ends.
 ///
 /// A message out of the order of a feed ends it too. The mirror keeps its
-/// rows, and the next [`HolderMirror::ensure`] reads the list again.
+/// rows, and the next [`HolderMirror::ensure`] reads the list again. The
+/// answer says why the feed ended.
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
 /// mirror gives its session end line. Only a removal of a mirrored entry
@@ -434,7 +451,7 @@ async fn run_feed(
     mut connection: HolderConnection,
     processes: &ProcessRegistry,
     unconfirmed: &Unconfirmed,
-) {
+) -> FeedEnd {
     loop {
         match connection.recv().await {
             // A change of the attached clients keeps the rank of the
@@ -468,10 +485,11 @@ async fn run_feed(
                 log_exec_end(&peer, &id, end);
                 processes.mirror_remove(&id);
                 if !confirm(&mut connection, &id, unconfirmed).await {
-                    break;
+                    return FeedEnd::Failed;
                 }
             }
-            _ => break,
+            Err(HolderError::Closed) => return FeedEnd::Closed,
+            _ => return FeedEnd::Failed,
         }
     }
 }
@@ -679,15 +697,17 @@ mod tests {
     /// that follows on that feed never enters. The mirror keeps its rows.
     /// A holder that sends `session_added` in place of the list gives no
     /// feed, and the rows stay too. A new list replaces them. A holder that
-    /// closes its feed leaves the rows. A Point without a holder then
-    /// empties the mirror.
+    /// closes its feed ended: the mirror empties, and the holder state reads
+    /// absent. A Point without a holder keeps both.
     ///
     /// The start of each feed sets the holder state: absent without a
     /// holder, running with one.
     ///
     /// Falsification: let `run_feed` pass over a message out of order. The
-    /// feed then goes on, and the wait for its end goes RED. Let `run_feed` empty the mirror at its end. The rows after the
-    /// feed out of order then go, and that assertion goes RED.
+    /// feed then goes on, and the wait for its end goes RED. Let
+    /// `run_feed` empty the mirror at each end. The rows after the feed out
+    /// of order then go, and that assertion goes RED. Let a closed feed keep
+    /// the rows, or the holder state. The assertions after the close go RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_mirror_follows_the_feed() {
         let tmp = tempfile::tempdir().expect("the directory must open");
@@ -795,10 +815,15 @@ mod tests {
         assert_eq!(row.started_at, 1_700_000_000, "the creation time");
         let _ = script.send(None);
         assert!(wait_feed_ended(&mirror).await, "a closed feed ends");
+        assert!(
+            mirrored(&processes).is_empty(),
+            "a holder that closes its feed takes its rows: {:?}",
+            mirrored(&processes)
+        );
         assert_eq!(
-            mirrored(&processes),
-            ["00000005"],
-            "a holder that closes its feed leaves the rows"
+            processes.holder_state(),
+            HolderState::Absent,
+            "a holder that closes its feed ended"
         );
         std::fs::remove_file(socket::socket_path(&data_dir)).expect("the socket must go");
         assert!(!mirror.ensure().await, "no holder answers");
@@ -839,11 +864,13 @@ mod tests {
     ///
     /// The list of a feed holds session 1 and two children of Controller P.
     /// One child is synchronous, and one is asynchronous. The count of P reads
-    /// 1. The holder then closes the feed. The next feed connects, and its
-    /// list does not come yet: the count still reads 1. That list names
-    /// the end of the synchronous child, and the count reads 0.
+    /// 1. The holder then breaks the feed with a message out of order. The
+    /// next feed connects, and its list does not come yet: the count still
+    /// reads 1. That list names the end of the synchronous child, and the
+    /// count reads 0. (A holder that closes its feed ended, and the mirror
+    /// empties: `the_mirror_follows_the_feed`.)
     ///
-    /// Falsification: let `run_feed` empty the mirror at its end. The count
+    /// Falsification: let `run_feed` empty the mirror at each end. The count
     /// during the break then reads 0, and its assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_grant_count_keeps_its_value_during_a_feed_break() {
@@ -865,8 +892,12 @@ mod tests {
         assert!(ensure.await.expect("the task must end"), "the feed runs");
         assert_eq!(processes.sync_children_of("p-full"), 1, "the running child");
 
-        let _ = script.send(None);
-        assert!(wait_feed_ended(&mirror).await, "the holder closed the feed");
+        let _ = script.send(Some(SessionMsg::SessionsMore {
+            list: Vec::new(),
+            children: Vec::new(),
+            more: false,
+        }));
+        assert!(wait_feed_ended(&mirror).await, "the holder broke the feed");
         let (ensure, script) = start_feed(&mirror, &mut scripts).await;
         assert_eq!(
             processes.sync_children_of("p-full"),

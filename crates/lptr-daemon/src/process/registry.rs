@@ -434,8 +434,8 @@ impl ProcessRegistry {
 
     /// Empty the mirror of the holder.
     ///
-    /// The Service calls this when no holder runs, and when its feed
-    /// ends. A holder that ended took its sessions with it.
+    /// The Service calls this when no holder runs, and when the holder
+    /// closes its feed. A holder that ended took its sessions with it.
     pub fn mirror_clear(&self) {
         {
             let mut mirror = self.mirror();
