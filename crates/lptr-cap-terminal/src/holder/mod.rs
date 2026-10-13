@@ -1168,9 +1168,8 @@ async fn serve(
 /// `hello` exchange follows, then one request. Every message that this
 /// holder does not serve closes the connection.
 ///
-/// A peer can pass the `hello` bound or the request bound. It then gets
-/// one notice before the close: `error` with the code
-/// [`ERR_REQUEST_TIMEOUT`].
+/// A peer that passes the `hello` bound or the request bound gets one
+/// notice before the close: `error` with the code [`ERR_REQUEST_TIMEOUT`].
 /// The Service thus tells a stalled connect from the end of the holder.
 /// At the request bound only a peer of [`socket::BOUND_NOTICE_VERSION`] or
 /// later gets it. At the `hello` bound the version of the peer is unknown,

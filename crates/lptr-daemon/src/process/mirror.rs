@@ -295,8 +295,8 @@ impl Drop for HolderMirror {
 ///
 /// After the lag notice the task keeps the rows. It opens a new feed at
 /// once, on the same path as the first feed. Callers then wait for the new
-/// list. The setup notice and the notice of a bound leave the last rows. A
-/// timeout, a message out of order, and any other failure leave them too.
+/// list. The setup notice, the notice of a bound, a timeout, a message out
+/// of order, and any other failure leave the last rows.
 async fn follow_holder(
     data_dir: PathBuf,
     processes: Arc<ProcessRegistry>,
