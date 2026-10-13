@@ -427,3 +427,75 @@ msg-clipboard-watch-busy = изменение пропущено: буфер о�
 msg-clipboard-watch-item = seq { $seq } от { $origin }: { $type }, { $size } байт
 msg-clipboard-watch-mixed = seq { $seq } от { $origin }: текст, { $text } байт, и изображение, { $image } байт
 msg-clipboard-watch-skipped = seq { $seq } от { $origin }: скрытый или временный элемент пропущен; --include-concealed показывает его
+
+# The service commands and the watch form
+error-service-older = служба работает в более старой версии, чем эта командная строка. Перезапустите её после обновления.
+header-change = ИЗМЕНЕНИЕ
+kind-change-added = добавлено
+kind-change-updated = обновлено
+kind-change-removed = удалено
+error-watch-lagged = наблюдение не успело за изменениями службы. Запустите его снова, чтобы получить свежее состояние.
+error-terminal-list-watch-point = terminal list --watch отслеживает только сеансы этой точки. Запустите команду без точки и без --network.
+msg-terminal-holder-running = процесс-владелец сеансов этой точки работает
+msg-terminal-holder-absent = на этой точке не работает процесс-владелец сеансов
+msg-terminal-list-empty-here = на этой точке не запущено ни одного сеанса терминала
+msg-terminal-holder-needs-restart-here = процесс-владелец сеансов этой точки запущен в другой версии. Перезапустите его, чтобы использовать его сеансы терминала.
+msg-terminal-list-watch-help = показывает состояние, затем каждое изменение до остановки команды. Наблюдение отслеживает только эту точку: LPTR_POINT и точка по умолчанию не применяются.
+service-unit-written = файл службы записан: { $path }
+service-unit-rewritten = файл службы перезаписан: { $path }; служба перезапустится с новым путём
+service-linger-refused = предупреждение: хост отказался включить режим linger; служба остановится при последнем выходе из системы, пока не будет выполнена эта команда: loginctl enable-linger { $user }
+service-uninstalled = файл службы удалён: { $path }; каталог данных остался
+service-manager-started = { $name } включена и запущена
+service-manager-stopped = { $name } остановлена и отключена; она останется остановленной после перезагрузки
+service-manager-restarted = { $name } перезапущена
+service-manager-line = диспетчер служб: { $kind }, { $fields }
+service-manager-unknown = диспетчер служб: неизвестен ({ $reason })
+service-manager-not-installed = не установлена
+service-manager-installed = установлена
+service-manager-enabled = включена
+service-manager-disabled = отключена
+service-manager-pid = pid { $pid }
+service-manager-restarts = перезапуски: { $count }
+service-manager-last-exit = код последнего завершения: { $code }
+service-manager-last-signal = сигнал последнего завершения: { $signal }
+service-binary-line = двоичный файл: { $path }, версия на диске { $disk }, запущена { $running }
+service-value-unknown = неизвестно
+service-manual-setup = { $reason }; далее идёт текст файла службы для ручной настройки
+error-service-no-runtime-dir = XDG_RUNTIME_DIR не задана; из этого сеанса нельзя подключиться к пользовательскому диспетчеру служб
+error-service-no-user-manager = на этом хосте нет пользовательского диспетчера systemd ({ $condition })
+service-condition-no-systemctl = systemctl отсутствует в PATH
+service-condition-manager-state = systemctl --user is-system-running ответила «{ $state }»
+error-service-foreground = служба работает вне диспетчера служб; сначала остановите эту службу, затем снова выполните команду
+error-service-not-installed = служба не установлена; выполните: lptr service install
+error-service-manager-failed = { $tool } завершилась с кодом { $code }
+error-service-manager-failed-detail = { $tool } завершилась с кодом { $code }: { $detail }
+error-service-manager-unsupported = диспетчер служб этой платформы ещё не поддерживается; выполните: lptr service run
+error-service-start-silent = служба не ответила за { $secs } секунд после запуска; диспетчер служб сообщает состояние { $state }; проверьте: lptr service status
+error-service-sessions-open =
+    { $count ->
+        [one] на этой точке открыт один сеанс терминала, и эта команда завершит его; снова выполните её с --force
+        [few] на этой точке открыты { $count } сеанса терминала, и эта команда завершит их; снова выполните её с --force
+        [many] на этой точке открыто { $count } сеансов терминала, и эта команда завершит их; снова выполните её с --force
+       *[other] на этой точке открыто { $count } сеанса терминала, и эта команда завершит их; снова выполните её с --force
+    }
+error-service-sessions-unknown = служба не сообщила число сеансов терминала за { $secs } секунд; эта команда может завершить открытые сеансы; снова выполните её с --force
+service-force-help = завершить открытые сеансы терминала этой точки (Linux).
+service-force-help-reinstall = завершить открытые сеансы терминала этой точки при переустановке (Linux).
+service-help-example = пример: { $command }.
+service-run-about = запустить службу на переднем плане.
+service-run-log-level-help = уровень журнала этого запуска: info, debug или trace. RUST_LOG переопределяет его; ключ log_level в service.toml задаёт значение по умолчанию.
+service-run-log-level-unknown = неизвестный уровень журнала «{ $value }»; используйте info, debug или trace
+service-logs-about = читать журнал службы из системного журнала.
+service-logs-lines-help = показать последние N строк (по умолчанию 100).
+service-logs-follow-help = продолжать читать новые строки.
+service-logs-since-help = показать строки после интервала (10m, 2h, 1d) или метки времени (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
+service-logs-since-invalid = «{ $value }» не является интервалом (<N>m, <N>h, <N>d) или меткой времени (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
+service-logs-json-help = выводить по одному объекту JSON в строке.
+error-service-no-home = HOME не задана; папка файла службы неизвестна
+error-service-io-run-tool = не удалось запустить { $tool }: { $error }
+error-service-io-binary-path = не удалось прочитать путь к запущенному двоичному файлу: { $error }
+error-service-io-create-folder = не удалось создать { $path }: { $error }
+error-service-io-write-file = не удалось записать { $path }: { $error }
+error-service-io-remove-file = не удалось удалить { $path }: { $error }
+error-service-tool-missing = { $tool } отсутствует в PATH; журнал службы читается через этот инструмент
+error-service-busy = служба не приняла соединение. Перезапустите её: lptr service run

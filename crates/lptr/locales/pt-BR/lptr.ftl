@@ -424,3 +424,74 @@ msg-clipboard-watch-busy = uma alteração foi ignorada: a área de transferênc
 msg-clipboard-watch-item = seq { $seq } de { $origin }: { $type }, { $size } bytes
 msg-clipboard-watch-mixed = seq { $seq } de { $origin }: texto, { $text } bytes, e imagem, { $image } bytes
 msg-clipboard-watch-skipped = seq { $seq } de { $origin }: um item oculto ou transitório foi ignorado; --include-concealed o mostra
+
+# The service commands and the watch form
+error-service-older = o serviço está em execução com uma versão mais antiga que esta linha de comando. Reinicie-o após uma atualização.
+header-change = ALTERAÇÃO
+kind-change-added = adicionado
+kind-change-updated = atualizado
+kind-change-removed = removido
+error-watch-lagged = o monitoramento ficou atrás das alterações do serviço. Inicie-o novamente para obter um estado atualizado.
+error-terminal-list-watch-point = terminal list --watch acompanha apenas as sessões deste ponto. Execute-o sem um ponto e sem --network.
+msg-terminal-holder-running = o processo que mantém as sessões deste ponto está em execução
+msg-terminal-holder-absent = nenhum processo que mantém as sessões está em execução neste ponto
+msg-terminal-list-empty-here = nenhuma sessão de terminal está em execução neste ponto
+msg-terminal-holder-needs-restart-here = o processo que mantém as sessões deste ponto está em execução com outra versão. Reinicie esse processo para usar as sessões de terminal.
+msg-terminal-list-watch-help = exibe o estado e depois cada alteração até você parar o comando. O monitoramento acompanha apenas este ponto: LPTR_POINT e o ponto padrão não se aplicam.
+service-unit-written = arquivo de unidade gravado: { $path }
+service-unit-rewritten = arquivo de unidade regravado: { $path }; o serviço reinicia no novo caminho
+service-linger-refused = aviso: o host recusou o modo linger; o serviço para no encerramento da última sessão até que este comando seja executado: loginctl enable-linger { $user }
+service-uninstalled = arquivo de unidade removido: { $path }; o diretório de dados permanece
+service-manager-started = { $name } habilitado e iniciado
+service-manager-stopped = { $name } parado e desabilitado; permanece inativo após uma reinicialização
+service-manager-restarted = { $name } reiniciado
+service-manager-line = gerenciador de serviços: { $kind }, { $fields }
+service-manager-unknown = gerenciador de serviços: desconhecido ({ $reason })
+service-manager-not-installed = não instalado
+service-manager-installed = instalado
+service-manager-enabled = habilitado
+service-manager-disabled = desabilitado
+service-manager-pid = pid { $pid }
+service-manager-restarts = reinicializações { $count }
+service-manager-last-exit = último código de saída { $code }
+service-manager-last-signal = último sinal de saída { $signal }
+service-binary-line = binário: { $path }, versão no disco { $disk }, em execução { $running }
+service-value-unknown = desconhecido
+service-manual-setup = { $reason }; o texto do arquivo de unidade aparece abaixo para uma configuração manual
+error-service-no-runtime-dir = XDG_RUNTIME_DIR não está definida; nenhum gerenciador de serviços do usuário está acessível nesta sessão
+error-service-no-user-manager = não existe um gerenciador de usuário systemd neste host ({ $condition })
+service-condition-no-systemctl = systemctl não está no PATH
+service-condition-manager-state = systemctl --user is-system-running respondeu "{ $state }"
+error-service-foreground = um serviço está em execução fora do gerenciador de serviços; pare esse serviço primeiro e execute o comando novamente
+error-service-not-installed = o serviço não está instalado; execute: lptr service install
+error-service-manager-failed = { $tool } encerrou com o código { $code }
+error-service-manager-failed-detail = { $tool } encerrou com o código { $code }: { $detail }
+error-service-manager-unsupported = o gerenciador de serviços desta plataforma ainda não é compatível; execute: lptr service run
+error-service-start-silent = o serviço não respondeu em { $secs } segundos após o início; o gerenciador de serviços informa { $state }; consulte: lptr service status
+error-service-sessions-open =
+    { $count ->
+        [one] uma sessão de terminal está aberta neste ponto e este comando vai encerrá-la; execute-o novamente com --force
+        [many] { $count } sessões de terminal estão abertas neste ponto e este comando vai encerrá-las; execute-o novamente com --force
+       *[other] { $count } sessões de terminal estão abertas neste ponto e este comando vai encerrá-las; execute-o novamente com --force
+    }
+error-service-sessions-unknown = o serviço não informou a quantidade de sessões de terminal em { $secs } segundos; este comando pode encerrar sessões abertas; execute-o novamente com --force
+service-force-help = encerre as sessões de terminal abertas deste ponto (Linux).
+service-force-help-reinstall = encerre as sessões de terminal abertas deste ponto em uma reinstalação (Linux).
+service-help-example = exemplo: { $command }.
+service-run-about = inicie o serviço em primeiro plano.
+service-run-log-level-help = o nível de log desta execução: info, debug ou trace. RUST_LOG o substitui; a chave log_level de service.toml é o padrão.
+service-run-log-level-unknown = nível de log desconhecido "{ $value }"; use info, debug ou trace
+service-logs-about = leia o log do serviço no log do sistema.
+service-logs-lines-help = mostre as últimas N linhas (padrão: 100).
+service-logs-follow-help = continue lendo as novas linhas.
+service-logs-since-help = mostre as linhas após uma duração (10m, 2h, 1d) ou um carimbo de data e hora (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
+service-logs-since-invalid = "{ $value }" não é uma duração (<N>m, <N>h, <N>d) nem um carimbo de data e hora (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
+service-logs-json-help = exiba um objeto JSON por linha.
+error-service-no-home = HOME não está definida; a pasta da unidade é desconhecida
+error-service-io-run-tool = não foi possível executar { $tool }: { $error }
+error-service-io-binary-path = não foi possível ler o caminho do binário em execução: { $error }
+error-service-io-create-folder = não foi possível criar { $path }: { $error }
+error-service-io-write-file = não foi possível gravar { $path }: { $error }
+error-service-io-remove-file = não foi possível remover { $path }: { $error }
+error-service-tool-missing = { $tool } não está no PATH; o log do serviço é lido por essa ferramenta
+error-service-busy = o serviço não aceitou a conexão. Reinicie-o com: lptr service run
