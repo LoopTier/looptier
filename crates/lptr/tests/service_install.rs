@@ -3,7 +3,9 @@
 //!
 //! The fake tools record their calls and answer as each case sets them.
 //! A real Service of the harness answers `service_info` where a case
-//! needs one. Every case runs on Linux: the manager is systemd.
+//! needs one. Every case runs on Linux. The manager is systemd, except in
+//! the launchd cases at the end. A test build selects launchd there with
+//! a variable, and a fake `launchctl` answers.
 
 #![cfg(target_os = "linux")]
 
@@ -11,7 +13,7 @@ mod common;
 
 use assert_cmd::Command;
 use common::{FakeTools, ServiceProcess, SilentService, write_identity};
-use lptr::service_manager::files::UnitFile;
+use lptr::service_manager::files::{Plist, UnitFile};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1053,4 +1055,438 @@ fn assert_probe_gone(pid_file: &Path, step: &str) {
         state, None,
         "{step}: the probe {pid} is gone and reaped when the call returns"
     );
+}
+
+// ---------------------------------------------------------------------------
+// launchd
+// ---------------------------------------------------------------------------
+
+/// The folders of one launchd case: the home and the data directory.
+struct LaunchdCase {
+    home: TempDir,
+    data: TempDir,
+}
+
+impl LaunchdCase {
+    fn new() -> Self {
+        Self {
+            home: TempDir::new().unwrap(),
+            data: TempDir::new().unwrap(),
+        }
+    }
+
+    fn data_dir(&self) -> &Path {
+        self.data.path()
+    }
+
+    fn plist_path(&self) -> PathBuf {
+        self.home
+            .path()
+            .join("Library")
+            .join("LaunchAgents")
+            .join("dev.looptier.lptr.plist")
+    }
+
+    /// An `lptr` process command that selects launchd, with the fake
+    /// tools first on `PATH`.
+    fn std_cmd(&self, tools: &FakeTools, binary: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new(binary);
+        cmd.env_clear()
+            .env("LPTR_DATA_DIR", self.data_dir())
+            .env("HOME", self.home.path())
+            .env("USER", "tester")
+            .env("PATH", tools.path_env(false))
+            .env("LPTR_TEST_SERVICE_MANAGER", "launchd");
+        cmd
+    }
+
+    /// The same command as [`Self::std_cmd`], bounded at 30 s.
+    fn cmd(&self, tools: &FakeTools, binary: &Path) -> Command {
+        let mut cmd = Command::from_std(self.std_cmd(tools, binary));
+        cmd.timeout(Duration::from_secs(30));
+        cmd
+    }
+
+    /// Write a plist with the given binary path, as an earlier install
+    /// left it.
+    fn write_plist(&self, binary: &Path) {
+        let path = self.plist_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let plist = Plist {
+            binary: binary.to_path_buf(),
+            data_dir: Some(self.data_dir().to_path_buf()),
+        };
+        fs::write(&path, plist.text()).unwrap();
+    }
+}
+
+/// The `launchctl` record of one call on the service target.
+fn launchctl_service(verb: &str) -> String {
+    format!("launchctl {verb} gui/{}/dev.looptier.lptr", uid())
+}
+
+/// The `launchctl` record of the `bootstrap` of `plist`.
+fn launchctl_bootstrap(plist: &Path) -> String {
+    format!("launchctl bootstrap gui/{} {}", uid(), plist.display())
+}
+
+/// The records that the calls after the first `from` records added.
+fn records_after(tools: &FakeTools, from: usize) -> Vec<String> {
+    tools.records().split_off(from)
+}
+
+/// The keep-alive key blocks of the plist. Each block must stand in the
+/// written file.
+const PLIST_KEEP_ALIVE_BLOCKS: [&str; 4] = [
+    "  <key>RunAtLoad</key>\n  <true/>\n",
+    "  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n",
+    "  <key>ProcessType</key>\n  <string>Interactive</string>\n",
+    "  <key>AbandonProcessGroup</key>\n  <true/>\n",
+];
+
+/// Each command calls `launchctl` as the macOS column of the manager
+/// table says, row by row. The install writes the plist with the keys of
+/// the agent and mode 0644. The status reads `print`. The uninstall
+/// removes the plist, and the data directory stays. A command without a
+/// plist then refuses with no call.
+///
+/// The fake `launchctl` keeps the loaded state. A harness Service stands
+/// in for the agent. It starts after the `bootstrap` of the install. It
+/// stops after the `bootout` of the stop.
+///
+/// Falsification: drop the `AbandonProcessGroup` lines of `Plist::text`.
+/// The key block assertion goes RED. Drop `SuccessfulExit` from the
+/// `KeepAlive` dictionary. The same assertion goes RED. Swap `bootout`
+/// and `disable` in `Launchd::stop`. The stop row assertion goes RED.
+#[test]
+fn launchctl_calls_match_the_table() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+    let plist = case.plist_path();
+
+    // install: print (not loaded), write, enable, bootstrap.
+    let mut install = case
+        .std_cmd(&tools, &binary)
+        .args(["service", "install"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bootstrap = launchctl_bootstrap(&plist);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !tools.records().contains(&bootstrap) {
+        if Instant::now() >= until {
+            let _ = install.kill();
+            let _ = install.wait();
+            panic!("the install calls bootstrap: {:?}", tools.records());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let output = install.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        tools.records(),
+        [
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            bootstrap.clone(),
+        ],
+        "the install row"
+    );
+    let text = fs::read_to_string(&plist).unwrap();
+    for block in PLIST_KEEP_ALIVE_BLOCKS {
+        assert!(text.contains(block), "the plist holds {block:?}: {text}");
+    }
+    let expected = Plist {
+        binary: binary.clone(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    };
+    assert_eq!(text, expected.text());
+    let mode = fs::metadata(&plist).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "the plist mode must be 0644, got {mode:o}");
+    assert!(
+        stdout.contains(&format!("written: {}", plist.display()))
+            && stdout.contains("service: running"),
+        "stdout names the plist and the running service: {stdout}"
+    );
+    assert!(tools.launchd_loaded(), "the agent is loaded");
+
+    // stop: bootout, disable.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "stop"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
+    assert_eq!(
+        records_after(&tools, from),
+        [launchctl_service("bootout"), launchctl_service("disable")],
+        "the stop row"
+    );
+    assert!(
+        stdout.contains("stopped and disabled dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    // The agent is out, so its Service ends.
+    drop(svc);
+
+    // start: enable, bootstrap.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "start"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(
+        records_after(&tools, from),
+        [launchctl_service("enable"), bootstrap.clone()],
+        "the start row"
+    );
+    assert!(
+        stdout.contains("enabled and started dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+
+    // restart: kickstart -k, with no session warning.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "restart"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(
+        records_after(&tools, from),
+        [format!(
+            "launchctl kickstart -k gui/{}/dev.looptier.lptr",
+            uid()
+        )],
+        "the restart row"
+    );
+    assert!(
+        stdout.contains("restarted dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(!stderr.contains("session"), "no session warning: {stderr}");
+
+    // status: print, in the text and in the JSON.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "no Service runs: {stdout}");
+    assert_eq!(
+        records_after(&tools, from),
+        [launchctl_service("print")],
+        "the status row"
+    );
+    assert!(
+        stdout.contains("manager: launchd, installed, loaded (running), pid 4242, last exit 1\n"),
+        "the manager line: {stdout}"
+    );
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        stdout.contains(&format!(
+            "binary: {}, version on disk {version}, running unknown",
+            binary.display()
+        )),
+        "the binary line: {stdout}"
+    );
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manager = &json["manager"];
+    assert_eq!(manager["kind"], "launchd");
+    assert_eq!(manager["name"], "dev.looptier.lptr");
+    assert_eq!(manager["active_state"], "loaded");
+    assert_eq!(manager["sub_state"], "running");
+    assert_eq!(manager["pid"], 4242);
+    assert_eq!(manager["restarts"], serde_json::Value::Null);
+    assert_eq!(manager["last_exit"]["code"], 1);
+
+    // uninstall: bootout, then the plist goes; the data stays.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "uninstall"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(
+        records_after(&tools, from),
+        [launchctl_service("bootout")],
+        "the uninstall row"
+    );
+    assert!(!plist.exists(), "the uninstall removes the plist");
+    assert!(
+        stdout.contains(&format!("removed: {}", plist.display())),
+        "stdout names the plist: {stdout}"
+    );
+    let entries = fs::read_dir(case.data_dir()).unwrap().count();
+    assert!(entries > 0, "the data directory stays with its files");
+
+    // Without a plist each command refuses with no call.
+    let from = tools.records().len();
+    for command in ["stop", "start", "restart", "uninstall"] {
+        let output = case
+            .cmd(&tools, &binary)
+            .args(["service", command])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
+        assert!(
+            stderr.contains("not installed"),
+            "{command} names the missing install: {stderr}"
+        );
+    }
+    assert_eq!(records_after(&tools, from), Vec::<String>::new());
+}
+
+/// A second install over a loaded agent boots it out first. It then
+/// writes the plist with the new binary, enables, and bootstraps it.
+///
+/// Falsification: skip the `bootout` of a loaded agent in
+/// `Launchd::install`. The fake then refuses the `bootstrap` of the loaded
+/// agent, and the exit code assertion goes RED.
+#[test]
+fn launchd_reinstall_boots_out_the_loaded_agent() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(Path::new("/old/path/lptr"));
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .write();
+
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        tools.records(),
+        [
+            launchctl_service("print"),
+            launchctl_service("bootout"),
+            launchctl_service("enable"),
+            launchctl_bootstrap(&case.plist_path()),
+        ],
+        "the install row of a loaded agent"
+    );
+    let text = fs::read_to_string(case.plist_path()).unwrap();
+    assert!(
+        text.contains(&format!("<string>{}</string>", binary.display())),
+        "the plist names the new binary: {text}"
+    );
+    assert!(
+        stdout.contains("rewritten"),
+        "the output names the rewrite: {stdout}"
+    );
+}
+
+/// A Service that answers while the agent is not loaded runs outside
+/// launchd. The install refuses with one line and writes no plist.
+///
+/// Falsification: drop the foreground check of `Launchd::install`. The
+/// exit code assertion goes RED.
+#[test]
+fn launchd_install_refuses_a_foreground_service() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert_eq!(
+        stderr,
+        "error: a service runs outside the service manager; stop that service first, \
+         then run the command again\n"
+    );
+    assert_eq!(tools.records(), [launchctl_service("print")]);
+    assert!(!case.plist_path().exists(), "no plist is written");
+}
+
+/// A failed `bootout` ends the uninstall with `manager_failed`. The plist
+/// stays, so the uninstall can run again.
+///
+/// Falsification: remove the plist before the `bootout` in
+/// `Launchd::uninstall`. The plist assertion goes RED.
+#[test]
+fn launchd_uninstall_keeps_the_plist_when_bootout_fails() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_fail(
+            &format!("bootout gui/{}/dev.looptier.lptr", uid()),
+            5,
+            "fake launchctl: bootout failed",
+        )
+        .write();
+
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "uninstall"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert_eq!(
+        stderr,
+        "error: launchctl exited with code 5: fake launchctl: bootout failed\n"
+    );
+    assert_eq!(tools.records(), [launchctl_service("bootout")]);
+    assert!(case.plist_path().is_file(), "the plist stays");
 }

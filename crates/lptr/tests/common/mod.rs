@@ -1315,8 +1315,8 @@ impl Drop for FullBacklogService {
 // Fake manager tools
 // ---------------------------------------------------------------------------
 
-/// Fake `systemctl`, `loginctl`, and `journalctl` scripts on a folder
-/// for `PATH`.
+/// Fake `systemctl`, `loginctl`, `journalctl`, and `launchctl` scripts on
+/// a folder for `PATH`.
 ///
 /// Each script appends its name and its arguments as one line to a
 /// record file. It then answers as the builder set it. A manager script
@@ -1326,7 +1326,9 @@ impl Drop for FullBacklogService {
 /// check and the full set of the status read. An argument list outside
 /// the table fails with exit 2 and a stderr line, as the real tool
 /// would. The `journalctl` script prints two JSON lines and
-/// exits with the code of the builder. A test puts the folder first on
+/// exits with the code of the builder. The `launchctl` script keeps the
+/// loaded state of the agent in a file of the folder; see
+/// [`FakeToolsBuilder::launchctl`]. A test puts the folder first on
 /// `PATH` and reads [`FakeTools::records`].
 #[allow(dead_code)]
 pub struct FakeTools {
@@ -1348,6 +1350,58 @@ pub struct FakeToolsBuilder {
     failing: Vec<(String, i32, String)>,
     /// The exit code of `journalctl`; `None` writes no `journalctl`.
     journalctl_exit: Option<i32>,
+    /// The fake `launchctl`; `None` writes no `launchctl`.
+    launchctl: Option<FakeLaunchctl>,
+}
+
+/// The answers of the fake `launchctl`.
+#[allow(dead_code)]
+struct FakeLaunchctl {
+    /// True when the agent is loaded before the first call.
+    loaded: bool,
+    /// The `program` path of the `print` output.
+    program: std::path::PathBuf,
+    /// The argument lists that fail, with the exit code and the stderr
+    /// line of each.
+    failing: Vec<(String, i32, String)>,
+}
+
+/// The label of the LaunchAgent.
+#[allow(dead_code)]
+pub const FAKE_LAUNCHD_LABEL: &str = "dev.looptier.lptr";
+
+/// The `print` output of the fake `launchctl` for a loaded agent.
+///
+/// The layout follows a `launchctl print` sample of macOS 26.6.1: a tab
+/// per level and nested blocks that repeat `state`. The agent runs with
+/// pid 4242, and its last exit code is 1.
+#[allow(dead_code)]
+pub fn fake_launchctl_print(uid: u32, program: &Path) -> String {
+    let program = program.display();
+    format!(
+        "gui/{uid}/{FAKE_LAUNCHD_LABEL} = {{\n\
+         \tactive count = 1\n\
+         \ttype = LaunchAgent\n\
+         \tstate = running\n\
+         \n\
+         \tprogram = {program}\n\
+         \targuments = {{\n\
+         \t\t{program}\n\
+         \t\tservice\n\
+         \t\trun\n\
+         \t}}\n\
+         \n\
+         \truns = 2\n\
+         \tpid = 4242\n\
+         \tlast exit code = 1\n\
+         \n\
+         \tresource coalition = {{\n\
+         \t\tstate = active\n\
+         \t}}\n\
+         \n\
+         \tjob state = running\n\
+         }}"
+    )
 }
 
 /// The two lines that the fake `journalctl` prints, as `-o json` would.
@@ -1410,6 +1464,36 @@ impl FakeToolsBuilder {
     /// Write no `journalctl` script.
     pub fn without_journalctl(mut self) -> Self {
         self.journalctl_exit = None;
+        self
+    }
+
+    /// Write a `launchctl` script for the agent `dev.looptier.lptr` of
+    /// the caller. `loaded` is the state before the first call.
+    /// `program` is the program path of the `print` output.
+    ///
+    /// The script keeps the state in a file. `print` of the service
+    /// target exits 0 with [`fake_launchctl_print`] when the agent is
+    /// loaded, else 113. `bootstrap` of `gui/<uid>` loads the agent and
+    /// fails with 5 when it is loaded. `bootout` unloads it and fails
+    /// with 3 when it is not loaded. `kickstart -k` fails with 113 when
+    /// it is not loaded. `enable` and `disable` exit 0. Any other list
+    /// fails with exit 2.
+    pub fn launchctl(mut self, loaded: bool, program: &Path) -> Self {
+        self.launchctl = Some(FakeLaunchctl {
+            loaded,
+            program: program.to_path_buf(),
+            failing: Vec::new(),
+        });
+        self
+    }
+
+    /// The `launchctl` call with this complete argument list writes
+    /// `stderr` and exits with `code`. Call [`Self::launchctl`] first.
+    pub fn launchctl_fail(mut self, args: &str, code: i32, stderr: &str) -> Self {
+        if let Some(fake) = self.launchctl.as_mut() {
+            fake.failing
+                .push((args.to_string(), code, stderr.to_string()));
+        }
         self
     }
 
@@ -1484,8 +1568,66 @@ impl FakeToolsBuilder {
                 ),
             );
         }
+        if let Some(fake) = &self.launchctl {
+            write_launchctl(dir.path(), &record, fake);
+        }
         FakeTools { dir, record }
     }
+}
+
+/// The state file of the fake `launchctl` in `dir`. It exists while the
+/// agent is loaded.
+fn launchctl_state(dir: &Path) -> std::path::PathBuf {
+    dir.join("launchd-loaded")
+}
+
+/// Write the fake `launchctl` of [`FakeToolsBuilder::launchctl`].
+fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
+    let state = launchctl_state(dir);
+    if fake.loaded {
+        std::fs::write(&state, "").expect("write the loaded state");
+    }
+    // SAFETY: `getuid` reads one value of the process and never fails.
+    let uid = unsafe { libc::getuid() };
+    let print = fake_launchctl_print(uid, &fake.program).replace('\'', "'\\''");
+    let failing: String = fake
+        .failing
+        .iter()
+        .map(|(args, code, stderr)| {
+            let stderr = stderr.replace('\'', "'\\''");
+            let args = args.split_whitespace().collect::<Vec<_>>().join("|");
+            format!("\"{args}\") printf '%s\\n' '{stderr}' >&2; exit {code} ;;\n")
+        })
+        .collect();
+    write_script(
+        &dir.join("launchctl"),
+        &format!(
+            "#!/bin/sh\n\
+             echo \"launchctl $*\" >> '{record}'\n\
+             state='{state}'\n\
+             service='gui/{uid}/{FAKE_LAUNCHD_LABEL}'\n\
+             IFS='|'\n\
+             case \"$*\" in\n\
+             {failing}\
+             \"print|$service\")\n\
+             \x20 if [ -e \"$state\" ]; then printf '%s\\n' '{print}'; exit 0; fi\n\
+             \x20 echo \"Could not find service in domain for user gui: {uid}\" >&2; exit 113 ;;\n\
+             \"bootstrap|gui/{uid}|\"*)\n\
+             \x20 if [ -e \"$state\" ]; then echo 'fake launchctl: the agent is loaded' >&2; exit 5; fi\n\
+             \x20 : > \"$state\"; exit 0 ;;\n\
+             \"bootout|$service\")\n\
+             \x20 if [ -e \"$state\" ]; then rm -f \"$state\"; exit 0; fi\n\
+             \x20 echo 'fake launchctl: the agent is not loaded' >&2; exit 3 ;;\n\
+             \"kickstart|-k|$service\")\n\
+             \x20 if [ -e \"$state\" ]; then exit 0; fi\n\
+             \x20 echo 'fake launchctl: the agent is not loaded' >&2; exit 113 ;;\n\
+             \"enable|$service\"|\"disable|$service\") exit 0 ;;\n\
+             *) echo \"fake launchctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
+             esac\n",
+            record = record.display(),
+            state = state.display(),
+        ),
+    );
 }
 
 /// Write one executable script.
@@ -1508,7 +1650,13 @@ impl FakeTools {
             linger: true,
             failing: Vec::new(),
             journalctl_exit: Some(0),
+            launchctl: None,
         }
+    }
+
+    /// True while the fake `launchctl` holds the agent as loaded.
+    pub fn launchd_loaded(&self) -> bool {
+        launchctl_state(self.dir.path()).exists()
     }
 
     /// The folder of the scripts.
