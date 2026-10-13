@@ -123,6 +123,14 @@ pub const ERR_WATCH_LAGGED: &str = "watch_lagged";
 /// The holder sends it in place of the list, and it then closes the feed.
 /// Only a feed of holder protocol version 2 or later gets it.
 pub const ERR_WATCH_FAILED: &str = "watch_failed";
+/// The error code of a connection whose peer sent no `hello` or no
+/// request within the bound of the holder.
+///
+/// The holder sends it as the last message, and it then closes the
+/// connection. At the request bound only a connection of holder protocol
+/// version 2 or later gets it. At the `hello` bound the holder does not
+/// know the version of the peer, so every peer gets it.
+pub const ERR_REQUEST_TIMEOUT: &str = "request_timeout";
 
 /// The smallest number of columns or rows of a pane.
 pub const MIN_PANE_DIMENSION: u16 = 1;

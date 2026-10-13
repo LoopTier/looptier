@@ -19,10 +19,13 @@
 //! only. Without a holder the mirror is empty. A live holder of protocol
 //! version 2 closes a feed only with a notice: `watch_lagged` for a Service
 //! that fell behind, or `watch_failed` for a feed that it could not set up.
-//! A holder that closes its feed with no notice thus ended, in every phase
-//! of the feed. Its sessions went with it. The mirror then names the holder
-//! absent and empties at once. On the lag notice the mirror keeps its rows
-//! and reads the list again at once. A feed that fails in any other way
+//! A Service that stalls in its connect past a bound of the holder gets
+//! `request_timeout`. A holder that closes its feed with no notice thus
+//! ended, in every phase of the feed. Its sessions went with it. The
+//! mirror then names the holder absent and empties at once. On the lag
+//! notice the mirror keeps its rows and reads the list again at once. The
+//! setup notice and the notice of a bound keep the rows until the next
+//! call of [`HolderMirror::ensure`]. A feed that fails in any other way
 //! keeps the last rows, so the grant count keeps its value. The next
 //! call of [`HolderMirror::ensure`] reads the list again, and a complete
 //! list replaces the rows. The Service calls it before each
@@ -128,7 +131,8 @@ enum FeedError {
     Holder(#[from] HolderError),
 
     /// The holder sent a notice in place of the list: it runs, and it could
-    /// not set up the feed.
+    /// not set up the feed. The notice of a connect that passed a bound of
+    /// the holder comes here too.
     #[error("the holder could not set up its feed: {code}")]
     Notice {
         /// The error code of the notice.
@@ -291,8 +295,8 @@ impl Drop for HolderMirror {
 ///
 /// After the lag notice the task keeps the rows. It opens a new feed at
 /// once, on the same path as the first feed. Callers then wait for the new
-/// list. The setup notice, a timeout, a message out of order, and any other
-/// failure leave the last rows.
+/// list. The setup notice, the notice of a bound, a timeout, a message out
+/// of order, and any other failure leave the last rows.
 async fn follow_holder(
     data_dir: PathBuf,
     processes: Arc<ProcessRegistry>,
@@ -363,7 +367,7 @@ async fn follow_holder(
 ///
 /// The answer also holds the end of [`LIST_BOUND`], which the list and its
 /// confirmations share. A `watch` that meets a closed connection reads on,
-/// and the read finds the close.
+/// and the read finds the notice or the close.
 async fn open_feed(
     data_dir: &std::path::Path,
 ) -> Result<(HolderConnection, FeedList, tokio::time::Instant), FeedError> {
@@ -509,16 +513,7 @@ async fn confirm(
 /// with a broken pipe or a reset. Each of these tells that the holder
 /// closed the connection. Every other error is a failure of the feed alone.
 fn closed_by_holder(error: &HolderError) -> bool {
-    let source = match error {
-        HolderError::Closed => return true,
-        HolderError::Frame(lptr_ipc::CodecError::Io(source)) => source,
-        HolderError::Io { source, .. } => source,
-        _ => return false,
-    };
-    matches!(
-        source.kind(),
-        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-    )
+    error.is_closed()
 }
 
 /// Why a feed ended.
@@ -655,7 +650,7 @@ mod tests {
     use super::*;
     use lptr_cap_terminal::holder::socket;
     use lptr_cap_terminal::session_msg::{
-        ControllerInfo, ERR_WATCH_FAILED, HolderState, split_watch_list,
+        ControllerInfo, ERR_REQUEST_TIMEOUT, ERR_WATCH_FAILED, HolderState, split_watch_list,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::mpsc;
@@ -1453,6 +1448,102 @@ mod tests {
             mirrored(&processes),
             ["00000002"],
             "the next call reads a new list"
+        );
+    }
+
+    /// Run a holder that ends each connection as the holder does at a bound.
+    ///
+    /// The first connection meets the `hello` bound. The holder sends its
+    /// `hello` and the notice `request_timeout`, and it closes the
+    /// connection with no read. Every later connection meets the request
+    /// bound. The holder runs the `hello` exchange, sends the notice, and
+    /// closes the connection. The answer counts the connections.
+    fn bound_holder(data_dir: &std::path::Path) -> Arc<AtomicUsize> {
+        socket::ensure_data_dir(data_dir).expect("the data directory must exist");
+        let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
+            .expect("the socket must bind");
+        let count = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&count);
+        tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                let first = accepted.fetch_add(1, Ordering::SeqCst) == 0;
+                tokio::spawn(async move {
+                    if first {
+                        let hello = SessionMsg::Hello {
+                            min: socket::HOLDER_PROTOCOL.min,
+                            max: socket::HOLDER_PROTOCOL.max,
+                            build: socket::BUILD.to_string(),
+                        };
+                        let _ = socket::write_msg(&mut connection, &hello).await;
+                    } else {
+                        socket::exchange_hello(&mut connection, socket::HOLDER_PROTOCOL)
+                            .await
+                            .expect("the hello must pass");
+                    }
+                    let notice = SessionMsg::Error {
+                        code: ERR_REQUEST_TIMEOUT.to_string(),
+                        id: None,
+                    };
+                    let _ = socket::write_msg(&mut connection, &notice).await;
+                });
+            }
+        });
+        count
+    }
+
+    /// The notice of a stalled connect keeps the rows and the holder state.
+    ///
+    /// The mirror holds session A from an earlier feed, and the holder state
+    /// reads `running`. The holder ends the first connect as it does at its
+    /// `hello` bound. It ends the second connect as it does at its request
+    /// bound. Each time it sends `request_timeout` and closes the
+    /// connection. Each call of `ensure` gives no feed. The mirror keeps
+    /// the row of session A, and the holder state stays `running`. No
+    /// connect starts without a call.
+    ///
+    /// Falsification: let `follow_holder` read the notice of a bound as the
+    /// end of the holder. The mirror then empties, and the assertion of the
+    /// rows goes RED.
+    #[tokio::test]
+    async fn a_bound_notice_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let connections = bound_holder(&data_dir);
+        processes.mirror_add(session_entry(&summary("0000000a")));
+        processes.set_holder_state(HolderState::Running);
+
+        for (bound, count) in [("hello", 1), ("request", 2)] {
+            let feed = tokio::time::timeout(Duration::from_secs(10), mirror.ensure())
+                .await
+                .expect("the connect must end at once");
+            assert!(!feed, "{bound} bound: no feed runs");
+            assert!(
+                wait_feed_ended(&mirror).await,
+                "{bound} bound: the feed ends"
+            );
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                count,
+                "{bound} bound: one connect"
+            );
+            assert_eq!(
+                mirrored(&processes),
+                ["0000000a"],
+                "{bound} bound: the notice of a stalled connect keeps the rows"
+            );
+            assert_eq!(
+                processes.holder_state(),
+                HolderState::Running,
+                "{bound} bound: the notice of a stalled connect keeps the holder running"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "no connect starts without a call"
         );
     }
 
