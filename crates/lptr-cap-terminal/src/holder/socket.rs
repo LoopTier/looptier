@@ -83,7 +83,7 @@ pub const WATCH_FAILED_VERSION: u32 = 2;
 ///
 /// At the [`HELLO_TIMEOUT`] bound the holder does not know the version of
 /// the peer. Every peer then gets the notice. A peer of version 1 reads it
-/// in one case only: its `hello` and its request reach the holder between
+/// in one case only. Its `hello` and its request must both come between
 /// the bound and the close. That peer then reads `error` with a code that
 /// it does not name, in place of the close. Version 1 decodes that message,
 /// and its request fails either way.
