@@ -59,9 +59,8 @@ use crate::config::TerminalConfig;
 use crate::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, ERR_CONTROL_CLIENT,
     ERR_CWD_UNREADABLE, ERR_HOLDER_LOST, ERR_HOLDER_VERSION, ERR_PROCESS_NOT_FOUND,
-    ERR_REQUEST_TIMEOUT, ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, ERR_WATCH_FAILED,
-    HolderState, SessionMsg, SessionMsgError, SessionSummary, ShellEnd, check_pane_size,
-    split_session_info, split_sessions,
+    ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, ERR_WATCH_FAILED, HolderState, SessionMsg,
+    SessionMsgError, SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
 };
 use crate::spawn::{
     END_BOUND, LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
@@ -79,10 +78,8 @@ use table::{ChildEntry, SessionEntry, SessionTable};
 ///
 /// This bound stays because nothing waits for the holder before the
 /// request. No Controller can hold the request back with its credit. The
-/// bound thus frees only the task of a stalled peer. A peer of
-/// [`socket::BOUND_NOTICE_VERSION`] or later first gets `error` with the
-/// code [`ERR_REQUEST_TIMEOUT`]. After the request, no wait of a
-/// connection has a time bound. An answer write waits as long
+/// bound thus frees only the task of a stalled peer. After the request,
+/// no wait of a connection has a time bound. An answer write waits as long
 /// as the peer takes the bytes, and a gone peer fails it.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1168,13 +1165,6 @@ async fn serve(
 /// `hello` exchange follows, then one request. Every message that this
 /// holder does not serve closes the connection.
 ///
-/// A peer that passes the `hello` bound or the request bound gets one
-/// notice before the close: `error` with the code [`ERR_REQUEST_TIMEOUT`].
-/// The Service thus tells a stalled connect from the end of the holder.
-/// At the request bound only a peer of [`socket::BOUND_NOTICE_VERSION`] or
-/// later gets it. At the `hello` bound the version of the peer is unknown,
-/// and every peer gets it.
-///
 /// `expected_uid` is the user of the holder. A test passes another value
 /// to reach the refusal.
 pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, expected_uid: u32) {
@@ -1182,25 +1172,12 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
         return;
     }
     let mut stream = stream;
-    let agreed = match socket::exchange_hello(&mut stream, holder_protocol()).await {
-        Ok(agreed) => agreed,
-        // The notice is safe for a peer of each version: see
-        // `socket::BOUND_NOTICE_VERSION`.
-        Err(HolderError::Timeout { .. }) => {
-            send(&mut stream, &error(ERR_REQUEST_TIMEOUT)).await;
-            return;
-        }
-        Err(_) => return,
+    let Ok(agreed) = socket::exchange_hello(&mut stream, holder_protocol()).await else {
+        return;
     };
     let request = match tokio::time::timeout(REQUEST_TIMEOUT, socket::read_msg(&mut stream)).await {
         Ok(Ok(request)) => request,
-        Ok(Err(_)) => return,
-        Err(_) => {
-            if agreed.version >= socket::BOUND_NOTICE_VERSION {
-                send(&mut stream, &error(ERR_REQUEST_TIMEOUT)).await;
-            }
-            return;
-        }
+        _ => return,
     };
     match request {
         SessionMsg::SessionList { .. } => {
@@ -1690,26 +1667,6 @@ impl HolderError {
             Self::Version { .. } => Some(ERR_HOLDER_VERSION),
             _ => None,
         }
-    }
-
-    /// Report whether a failed read or write found the connection closed
-    /// by the peer.
-    ///
-    /// A read finds the end of the connection: [`HolderError::Closed`]. A
-    /// peer that closes with unread bytes in its socket gives a reset to
-    /// the next read. The kernel fails a write to a closed connection with
-    /// a broken pipe or a reset. Every other error is no close.
-    pub fn is_closed(&self) -> bool {
-        let source = match self {
-            Self::Closed => return true,
-            Self::Frame(lptr_ipc::CodecError::Io(source)) => source,
-            Self::Io { source, .. } => source,
-            _ => return false,
-        };
-        matches!(
-            source.kind(),
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-        )
     }
 }
 

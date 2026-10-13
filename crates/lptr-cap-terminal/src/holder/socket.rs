@@ -40,9 +40,7 @@ pub const LOCK_NAME: &str = "holder.lock";
 /// of the watch feed (see [`SESSION_CHANGED_VERSION`]). It also adds the
 /// notice before the close of a feed that fell behind (see
 /// [`WATCH_LAGGED_VERSION`]), and the notice before the close of a feed
-/// that the holder could not set up (see [`WATCH_FAILED_VERSION`]). The
-/// last notice comes before the close at the request bound (see
-/// [`BOUND_NOTICE_VERSION`]).
+/// that the holder could not set up (see [`WATCH_FAILED_VERSION`]).
 pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 2 };
 
 /// The first holder protocol version whose watch feed carries
@@ -72,32 +70,13 @@ pub const WATCH_LAGGED_VERSION: u32 = 2;
 /// the list. A feed of an earlier version gets the close alone.
 pub const WATCH_FAILED_VERSION: u32 = 2;
 
-/// The first holder protocol version whose connection gets the bound
-/// notice.
-///
-/// A peer that sends no request within the request bound of the holder
-/// loses the connection. A connection of this version or later first gets
-/// `error` with the code
-/// [`ERR_REQUEST_TIMEOUT`](crate::session_msg::ERR_REQUEST_TIMEOUT). A
-/// connection of an earlier version gets the close alone.
-///
-/// At the [`HELLO_TIMEOUT`] bound the holder does not know the version of
-/// the peer. Every peer then gets the notice. A peer of version 1 reads it
-/// in one case only: its `hello` and its request reach the holder between
-/// the bound and the close. That peer then reads `error` with a code that
-/// it does not name, in place of the close. Version 1 decodes that message,
-/// and its request fails either way.
-pub const BOUND_NOTICE_VERSION: u32 = 2;
-
 /// The build text that this end sends in its `hello`.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 /// The bound of the `hello` exchange of one connection.
 ///
 /// Both ends send their `hello` at once, so a live peer answers in far
-/// less time. A peer that stays silent gets `error` with the code
-/// [`ERR_REQUEST_TIMEOUT`](crate::session_msg::ERR_REQUEST_TIMEOUT), and
-/// it then loses the connection.
+/// less time. A peer that stays silent loses the connection.
 ///
 /// This bound stays because the exchange comes before any request. No
 /// Controller can hold it back with its credit, so only a stalled peer
@@ -355,11 +334,6 @@ where
 /// A peer range that does not meet `ours` fails the exchange with
 /// [`HolderError::Version`], and the caller closes the connection. A
 /// first message that is no `hello` fails the exchange too.
-///
-/// A write of the `hello` that meets a connection closed by the peer reads
-/// on. A holder that passed its bound sent its `hello` and a notice before
-/// its close. The read then gives that `hello`, and the caller reads the
-/// notice next. A peer that sent nothing gives the close.
 pub async fn exchange_hello<S>(stream: &mut S, ours: VersionRange) -> Result<Agreed, HolderError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -370,11 +344,7 @@ where
             max: ours.max,
             build: BUILD.to_string(),
         };
-        if let Err(error) = write_msg(stream, &hello).await
-            && !error.is_closed()
-        {
-            return Err(error);
-        }
+        write_msg(stream, &hello).await?;
         match read_msg(stream).await? {
             SessionMsg::Hello { min, max, build } => {
                 let peer = VersionRange { min, max };
@@ -429,7 +399,7 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Hold
 mod tests {
     use super::*;
     use crate::holder::{Holder, serve_connection};
-    use crate::session_msg::{ERR_HOLDER_VERSION, ERR_REQUEST_TIMEOUT, HolderState};
+    use crate::session_msg::{ERR_HOLDER_VERSION, HolderState};
     use crate::spawn::service_uid;
     use std::os::fd::AsFd;
 
@@ -533,117 +503,6 @@ mod tests {
             rest.is_empty(),
             "the holder must send nothing after its hello: {rest:?}"
         );
-    }
-
-    /// A peer that sends no `hello` gets the bound notice before the close.
-    ///
-    /// The peer stays silent, and the holder sends its `hello` at once.
-    /// After [`HELLO_TIMEOUT`] the holder sends `error` with the code
-    /// `request_timeout`, and it closes the connection. The peer then runs
-    /// its `hello` exchange, as a Service that stalled in its connect does.
-    /// Its write meets the closed connection, and the exchange reads on. It
-    /// gets the `hello` of the holder and agrees on version 2. The next read
-    /// gives the notice, and the read after it gives the close.
-    ///
-    /// Falsification: let `serve_connection` send no notice at the `hello`
-    /// bound. The read after the exchange then finds the close, and its
-    /// assertion goes RED. Let `exchange_hello` stop at a write that meets
-    /// the close: the assertion of the exchange goes RED.
-    #[tokio::test]
-    async fn a_stalled_hello_gets_the_notice_before_the_close() {
-        let (mut client, server) = connected().await;
-        let start = std::time::Instant::now();
-        let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
-        tokio::time::timeout(HELLO_TIMEOUT + Duration::from_secs(5), holder)
-            .await
-            .expect("the holder must close the connection at its bound")
-            .expect("the handler must end");
-        let waited = start.elapsed();
-        assert!(
-            waited >= HELLO_TIMEOUT,
-            "the holder waits for its bound: {waited:?}"
-        );
-
-        let agreed = exchange_hello(&mut client, HOLDER_PROTOCOL).await;
-        assert!(
-            matches!(&agreed, Ok(agreed) if agreed.version == 2),
-            "a hello write that meets the close reads on: {agreed:?}"
-        );
-        let notice = read_msg(&mut client).await;
-        assert!(
-            matches!(
-                &notice,
-                Ok(SessionMsg::Error { code, id: None }) if code == ERR_REQUEST_TIMEOUT
-            ),
-            "the notice comes before the close at the hello bound: {notice:?}"
-        );
-        let end = read_msg(&mut client).await;
-        assert!(
-            matches!(end, Err(HolderError::Closed)),
-            "the close follows the notice: {end:?}"
-        );
-    }
-
-    /// A peer that sends no request gets the bound notice by its version.
-    ///
-    /// Two peers run the `hello` exchange at once and then stay silent.
-    /// The first sends the range 1..=1, as a Service of version 1 does. The
-    /// second sends the range of this build. After `REQUEST_TIMEOUT` the
-    /// holder closes both connections. The first peer reads the close
-    /// alone. The second reads `error` with the code `request_timeout`,
-    /// and then the close.
-    ///
-    /// Falsification: let `serve_connection` send no notice at the request
-    /// bound. The second peer then reads the close first, and its assertion
-    /// goes RED. Drop the version check of that notice. The first peer then
-    /// reads the notice, and its assertion goes RED.
-    #[tokio::test]
-    async fn a_stalled_request_gets_the_notice_by_version() {
-        let bound = crate::holder::REQUEST_TIMEOUT;
-        let start = std::time::Instant::now();
-        let mut peers = Vec::new();
-        for (range, notice) in [
-            (VersionRange { min: 1, max: 1 }, false),
-            (HOLDER_PROTOCOL, true),
-        ] {
-            let (mut client, server) = connected().await;
-            let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
-            exchange_hello(&mut client, range)
-                .await
-                .expect("the hello must pass");
-            peers.push((range, notice, client, holder));
-        }
-        for (range, notice, mut client, holder) in peers {
-            tokio::time::timeout(bound + Duration::from_secs(5), holder)
-                .await
-                .expect("the holder must close the connection at its bound")
-                .expect("the handler must end");
-            let waited = start.elapsed();
-            assert!(
-                waited >= bound,
-                "{range}: the holder waits for its bound: {waited:?}"
-            );
-            let first = read_msg(&mut client).await;
-            if notice {
-                assert!(
-                    matches!(
-                        &first,
-                        Ok(SessionMsg::Error { code, id: None }) if code == ERR_REQUEST_TIMEOUT
-                    ),
-                    "{range}: the notice comes before the close at the request bound: {first:?}"
-                );
-                let end = read_msg(&mut client).await;
-                assert!(
-                    matches!(end, Err(HolderError::Closed)),
-                    "{range}: the close follows the notice: {end:?}"
-                );
-            } else {
-                assert!(
-                    matches!(first, Err(HolderError::Closed)),
-                    "{range}: a peer of version 1 reads the close alone: {first:?}"
-                );
-            }
-        }
     }
 
     /// A peer of another user gets no byte, and the holder reads no byte.
