@@ -316,7 +316,10 @@ async fn follow_holder(
                         report.send_replace(FeedState::Running);
                         run_feed(connection, &processes, &unconfirmed).await
                     }
-                    Ok(Err(_)) => FeedEnd::Failed,
+                    Ok(Err(error)) => {
+                        tracing::debug!("a confirmation of the holder list failed: {error}");
+                        FeedEnd::Failed
+                    }
                     Err(_) => {
                         tracing::debug!(
                             "the holder did not read the confirmations within {} s",
@@ -1504,12 +1507,22 @@ mod tests {
     /// list replaces the rows. Its confirmation fails, and the ID waits for
     /// its confirmation. The holder keeps the connection open. The mirror
     /// keeps the rows of the list, and the holder state stays `running`.
+    /// One debug line names the failed confirmation.
     ///
     /// Falsification: let any failed confirmation of the list give the end
     /// of the holder. The mirror then empties, and the assertion of the
-    /// rows goes RED.
+    /// rows goes RED. Drop the debug line: its assertion goes RED.
     #[tokio::test]
     async fn a_failed_list_confirmation_keeps_the_rows() {
+        let sink = LogSink::default();
+        let writer = sink.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
         let tmp = tempfile::tempdir().expect("the directory must open");
         let data_dir = tmp.path().join("data");
         let processes = Arc::new(ProcessRegistry::new());
@@ -1545,6 +1558,11 @@ mod tests {
             processes.holder_state(),
             HolderState::Running,
             "a failed list confirmation keeps the holder state"
+        );
+        assert_eq!(
+            sink.count("a confirmation of the holder list failed"),
+            1,
+            "one debug line names the failed confirmation"
         );
         drop(script);
     }
@@ -1908,6 +1926,14 @@ mod tests {
     }
 
     impl LogSink {
+        /// The number of lines that hold a text.
+        fn count(&self, text: &str) -> usize {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+                .lines()
+                .filter(|line| line.contains(text))
+                .count()
+        }
+
         /// The status of each `exec end` line that holds a text.
         fn lines(&self, text: &str) -> Vec<String> {
             String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
