@@ -452,6 +452,14 @@ async fn end_listed(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether each confirmation on this thread fails with an error that is
+    /// not a close, for a test. The write goes out, and its answer is the
+    /// fault.
+    static CONFIRM_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Confirm the end line of one child to the holder.
 ///
 /// The holder then drops its end record. A confirmation that does not go
@@ -466,6 +474,15 @@ async fn confirm(
 ) -> Result<(), HolderError> {
     let seen = SessionMsg::ChildEndSeen { id: id.to_string() };
     let sent = connection.send(&seen).await;
+    #[cfg(test)]
+    let sent = if CONFIRM_FAULT.with(std::cell::Cell::get) {
+        Err(HolderError::Io {
+            context: "confirm an end line".to_string(),
+            source: std::io::Error::other("a fault of the test"),
+        })
+    } else {
+        sent
+    };
     {
         let mut unconfirmed = unconfirmed.lock().unwrap_or_else(PoisonError::into_inner);
         if sent.is_ok() {
@@ -1437,6 +1454,173 @@ mod tests {
         );
     }
 
+    /// A message out of order inside the list keeps the rows.
+    ///
+    /// After a feed break the mirror holds session 1. The next feed sends
+    /// the first part of a list with `more: true`, then `session_added` in
+    /// place of the next part. The holder keeps the connection open. The
+    /// mirror keeps its row, and the holder state stays `running`.
+    ///
+    /// Falsification: let a message out of order inside the list give the
+    /// end of the holder. The mirror then empties, and the assertion of the
+    /// rows goes RED.
+    #[tokio::test]
+    async fn a_message_out_of_order_inside_the_list_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        a_broken_feed(&mirror, &processes, &mut scripts).await;
+
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000002")],
+            children: Vec::new(),
+            more: true,
+        }));
+        let _ = script.send(Some(SessionMsg::SessionAdded {
+            session: summary("00000003"),
+        }));
+        assert!(!ensure.await.expect("the task must end"), "no feed runs");
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001"],
+            "a message out of order inside the list keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a message out of order inside the list keeps the holder state"
+        );
+        drop(script);
+    }
+
+    /// A list confirmation that fails on an open connection keeps the rows.
+    ///
+    /// After a feed break the mirror holds session 1. Each confirmation of
+    /// this test then fails with an error that is not a close. The next
+    /// feed sends a complete list with session 2 and one end record. The
+    /// list replaces the rows. Its confirmation fails, and the ID waits for
+    /// its confirmation. The holder keeps the connection open. The mirror
+    /// keeps the rows of the list, and the holder state stays `running`.
+    ///
+    /// Falsification: let any failed confirmation of the list give the end
+    /// of the holder. The mirror then empties, and the assertion of the
+    /// rows goes RED.
+    #[tokio::test]
+    async fn a_failed_list_confirmation_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        a_broken_feed(&mirror, &processes, &mut scripts).await;
+
+        CONFIRM_FAULT.with(|fault| fault.set(true));
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000002")],
+            children: vec![feed_child("0000000e", "p", None, Some(ChildEnd::Code(3)))],
+            more: false,
+        }));
+        let feed = ensure.await.expect("the task must end");
+        CONFIRM_FAULT.with(|fault| fault.set(false));
+        assert!(!feed, "no feed runs");
+        assert!(
+            mirror
+                .unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains("0000000e"),
+            "the ID waits for its confirmation"
+        );
+        assert_eq!(
+            mirrored(&processes),
+            ["00000002"],
+            "a failed list confirmation keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a failed list confirmation keeps the holder state"
+        );
+        drop(script);
+    }
+
+    /// Run a holder that writes fixed frame bodies on each feed.
+    ///
+    /// Each connection runs the `hello` exchange and reads `watch`. It then
+    /// writes each body as one frame, and it keeps the connection open.
+    fn framed_holder(data_dir: &std::path::Path, bodies: Vec<Vec<u8>>) {
+        socket::ensure_data_dir(data_dir).expect("the data directory must exist");
+        let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
+            .expect("the socket must bind");
+        tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                let bodies = bodies.clone();
+                tokio::spawn(async move {
+                    socket::exchange_hello(&mut connection, socket::HOLDER_PROTOCOL)
+                        .await
+                        .expect("the hello must pass");
+                    let watch = socket::read_msg(&mut connection).await;
+                    assert!(matches!(watch, Ok(SessionMsg::Watch {})), "{watch:?}");
+                    for body in bodies {
+                        if lptr_ipc::write_frame(&mut connection, &body).await.is_err() {
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+    }
+
+    /// A malformed frame in the event phase keeps the rows.
+    ///
+    /// The holder sends a list with session 1, then a frame whose body is
+    /// no message. It keeps the connection open. The read of the frame
+    /// fails, and the feed ends. The mirror keeps its row, and the holder
+    /// state stays `running`.
+    ///
+    /// Falsification: let every failed read of the event phase give the end
+    /// of the holder. The mirror then empties, and the assertion of the rows
+    /// goes RED.
+    #[tokio::test]
+    async fn a_malformed_frame_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let list = lptr_cap_terminal::session_msg::encode(&SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001")],
+            children: Vec::new(),
+            more: false,
+        })
+        .expect("the list must encode");
+        // A lone CBOR break code is no value.
+        framed_holder(&data_dir, vec![list, vec![0xff]]);
+
+        let _ = mirror.ensure().await;
+        assert!(
+            wait_feed_ended(&mirror).await,
+            "the malformed frame ends the feed"
+        );
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001"],
+            "a malformed frame keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a malformed frame keeps the holder state"
+        );
+    }
+
     /// A first confirmation that finds the feed closed is the end of the
     /// holder.
     ///
@@ -1786,21 +1970,25 @@ mod tests {
         (count, answer)
     }
 
-    /// Callers that find a connect in progress join it.
+    /// Callers that find a connect in progress join it, and a list timeout
+    /// keeps the rows.
     ///
-    /// The holder answers `hello`, reads `watch`, and sends no list.
-    /// Three callers of a registry list start at once, and a fourth 4
-    /// seconds later. The holder sees one connection. Each caller ends
-    /// with no feed and no row within 3 seconds after `LIST_BOUND` from
-    /// the start. The late caller thus waits less than one connect of its
-    /// own. The holder then answers. The next call connects again and
-    /// fills the mirror, so a restart of the Service still rebuilds it.
+    /// The mirror holds session A from an earlier feed, and the holder state
+    /// reads `running`. The holder answers `hello`, reads `watch`, and sends
+    /// no list. Three callers of a registry list start at once, and a
+    /// fourth 4 seconds later. The holder sees one connection. Each caller
+    /// ends with no feed and the row of session A within 3 seconds after
+    /// `LIST_BOUND` from the start. The late caller thus waits less than one
+    /// connect of its own. The holder state still reads `running`. The
+    /// holder then answers. The next call connects again and fills the
+    /// mirror, so a restart of the Service still rebuilds it.
     ///
     /// Falsification: hold one lock across the connect, as the earlier
     /// form of `ensure` did. The second caller then waits for two
     /// connects, and its bound goes RED. Let `join_or_start` start a task
     /// on each call: the holder sees four connections, and the late
-    /// caller passes its bound.
+    /// caller passes its bound. Let a list timeout name the holder absent.
+    /// The mirror then empties, and the assertion of the rows goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_holder_holds_each_caller_one_connect_at_most() {
         const SLACK: Duration = Duration::from_secs(3);
@@ -1809,6 +1997,8 @@ mod tests {
         let processes = Arc::new(ProcessRegistry::new());
         let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
         let (connections, answer) = stalled_holder(&data_dir);
+        processes.mirror_add(session_entry(&summary("0000000a")));
+        processes.set_holder_state(HolderState::Running);
 
         let start = tokio::time::Instant::now();
         let mut callers = Vec::new();
@@ -1836,7 +2026,7 @@ mod tests {
                 panic!("the caller of {delay} s must end within one connect: {waited:?}")
             });
             assert!(!feed, "a stalled holder gives no feed");
-            assert!(rows.is_empty(), "no row: {rows:?}");
+            assert_eq!(rows, ["0000000a"], "a list timeout keeps the rows");
             if delay > 0 {
                 assert!(
                     waited < LIST_BOUND,
@@ -1848,6 +2038,11 @@ mod tests {
             connections.load(Ordering::SeqCst),
             1,
             "one connect for all four callers"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a list timeout keeps the holder state"
         );
 
         answer.store(true, Ordering::SeqCst);
