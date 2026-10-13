@@ -1,7 +1,11 @@
 //! The unit file of systemd and the plist of launchd as pure text
-//! builders, and the folder rules of each.
+//! builders, the folder rules of each, and the write of either file.
 
+use super::{IoOperation, ManagerError};
 use std::ffi::OsString;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The file name of the LaunchAgent plist.
@@ -177,9 +181,97 @@ pub fn launch_agents_dir() -> Option<PathBuf> {
     Some(Path::new(&home).join("Library").join("LaunchAgents"))
 }
 
+/// Write the unit file or the plist with mode 0644 under the home of the
+/// user.
+///
+/// The text goes to a temporary file in the same folder, private at
+/// first. The mode is set, then the rename replaces the file in one
+/// step. The manager never reads a half-written file.
+pub fn write_manager_file(path: &Path, text: &str) -> Result<(), ManagerError> {
+    let io_error = |source| ManagerError::Io {
+        operation: IoOperation::WriteFile(path.to_path_buf()),
+        source,
+    };
+    let dir = path
+        .parent()
+        .ok_or_else(|| io_error(std::io::Error::other("the file path has no folder")))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io_error(std::io::Error::other("the file path has no name")))?;
+    fs::create_dir_all(dir).map_err(|source| ManagerError::Io {
+        operation: IoOperation::CreateFolder(dir.to_path_buf()),
+        source,
+    })?;
+    let temp = temp_file_path(dir, &name.to_string_lossy());
+    // A killed install can leave a temporary file of a recycled pid.
+    // The open below creates a new file only, so remove such a file.
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(ManagerError::Io {
+                operation: IoOperation::RemoveFile(temp),
+                source,
+            });
+        }
+    }
+    let result =
+        write_temp_file(&temp, text).and_then(|()| fs::rename(&temp, path).map_err(io_error));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// The temporary file of one write of `name` in `dir`. The name carries
+/// the pid, so two installs at one time never share it.
+fn temp_file_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!(".{name}.{}.tmp", std::process::id()))
+}
+
+/// Write `text` to the temporary file and set mode 0644.
+fn write_temp_file(temp: &Path, text: &str) -> Result<(), ManagerError> {
+    let io_error = |source| ManagerError::Io {
+        operation: IoOperation::WriteFile(temp.to_path_buf()),
+        source,
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp)
+        .map_err(io_error)?;
+    file.write_all(text.as_bytes()).map_err(io_error)?;
+    file.sync_all().map_err(io_error)?;
+    file.set_permissions(fs::Permissions::from_mode(0o644))
+        .map_err(io_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temporary file that a killed install left under the pid of this
+    /// process does not block the write. The file gets the new text with
+    /// mode 0644, and no temporary file stays.
+    ///
+    /// Falsification: drop the removal of the leftover file in
+    /// `write_manager_file`. The open with `create_new` then fails and
+    /// the first assertion goes RED.
+    #[test]
+    fn a_leftover_temporary_file_is_replaced() {
+        let dir = tempfile::TempDir::new().expect("a unit folder");
+        let path = dir.path().join("lptr.service");
+        let temp = temp_file_path(dir.path(), "lptr.service");
+        fs::write(&temp, "stale").expect("a leftover temporary file");
+
+        let result = write_manager_file(&path, "[Unit]\n");
+        assert!(result.is_ok(), "the write passes: {result:?}");
+        assert_eq!(fs::read_to_string(&path).ok().as_deref(), Some("[Unit]\n"));
+        let mode = fs::metadata(&path).map(|meta| meta.permissions().mode() & 0o777);
+        assert_eq!(mode.ok(), Some(0o644));
+        assert!(!temp.exists(), "no temporary file stays");
+    }
 
     /// The unit text equals the specification block line for line. The
     /// `Environment=` line appears only with a data directory, and no

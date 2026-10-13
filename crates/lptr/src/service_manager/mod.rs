@@ -5,7 +5,10 @@
 //! command lines for its tool and runs them through [`ToolRunner`]. The
 //! runner finds the tool on `PATH`. A test puts fake scripts first on
 //! `PATH` and reads what they record. On Linux the manager is the systemd
-//! user manager ([`systemd`]). The macOS manager comes in a later phase.
+//! user manager ([`systemd`]). On macOS it is launchd ([`launchd`]).
+//!
+//! The launchd module compiles on every target. Only the selection of the
+//! manager of the running system depends on the platform.
 
 use lptr_ipc::{ProcessListParams, ProcessListResult, ServiceInfoResult};
 use std::future::Future;
@@ -15,6 +18,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub mod files;
+pub mod launchd;
 pub mod logs;
 #[cfg(target_os = "linux")]
 pub mod systemd;
@@ -518,6 +522,8 @@ impl Preflight {
 
 /// One service manager of a platform.
 pub trait Manager {
+    /// The unit name or the label of the managed Service.
+    fn name(&self) -> &'static str;
     /// The text of the unit file or the plist for this host.
     fn file_text(&self) -> String;
     /// Run the manager check and look for the unit file or the plist.
@@ -547,26 +553,62 @@ pub trait Manager {
     fn status(&self) -> Result<ManagerStatus, ManagerError>;
 }
 
+/// The variable that selects the manager in a test build.
+///
+/// The value `launchd` selects launchd on any platform. The tests of the
+/// launchd calls thus run on Linux with a fake `launchctl`. Only a build
+/// with the `test-util` feature reads the variable.
+#[cfg(feature = "test-util")]
+pub const MANAGER_OVERRIDE_VAR: &str = "LPTR_TEST_SERVICE_MANAGER";
+
 /// The manager of this platform for the Service of `data_dir`.
 ///
-/// `binary` is the running binary; the manager starts that path.
-#[cfg(target_os = "linux")]
+/// `binary` is the running binary; the manager starts that path. Linux
+/// gets the systemd user manager and macOS gets launchd. Another platform
+/// has no manager.
 pub fn platform_manager(
     binary: PathBuf,
     data_dir: &Path,
 ) -> Result<Box<dyn Manager>, ManagerError> {
+    #[cfg(feature = "test-util")]
+    if std::env::var_os(MANAGER_OVERRIDE_VAR).is_some_and(|value| value == "launchd") {
+        return Ok(Box::new(launchd::Launchd::new(binary, data_dir)));
+    }
+    system_manager(binary, data_dir)
+}
+
+/// The manager of the running Linux system.
+#[cfg(target_os = "linux")]
+fn system_manager(binary: PathBuf, data_dir: &Path) -> Result<Box<dyn Manager>, ManagerError> {
     Ok(Box::new(systemd::Systemd::new(binary, data_dir)))
 }
 
-/// The manager of this platform for the Service of `data_dir`.
-///
-/// This platform has no manager yet.
-#[cfg(not(target_os = "linux"))]
-pub fn platform_manager(
-    _binary: PathBuf,
-    _data_dir: &Path,
-) -> Result<Box<dyn Manager>, ManagerError> {
+/// The manager of the running macOS system.
+#[cfg(target_os = "macos")]
+fn system_manager(binary: PathBuf, data_dir: &Path) -> Result<Box<dyn Manager>, ManagerError> {
+    Ok(Box::new(launchd::Launchd::new(binary, data_dir)))
+}
+
+/// This platform has no manager.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn system_manager(_binary: PathBuf, _data_dir: &Path) -> Result<Box<dyn Manager>, ManagerError> {
     Err(ManagerError::Unsupported)
+}
+
+/// The uid of the caller.
+pub(crate) fn current_uid() -> u32 {
+    // SAFETY: `getuid` reads one value of the process and never fails.
+    unsafe { libc::getuid() }
+}
+
+/// The data directory that the unit file or the plist names: `data_dir`
+/// unless it is the HOME-based default.
+///
+/// The manager carries no variable of the install shell, so a directory
+/// under `XDG_DATA_HOME` counts as custom.
+pub(crate) fn custom_data_dir(data_dir: &Path) -> Option<PathBuf> {
+    let default = default_data_dir();
+    (default.as_deref() != Some(data_dir)).then(|| data_dir.to_path_buf())
 }
 
 /// The absolute path of the running binary.

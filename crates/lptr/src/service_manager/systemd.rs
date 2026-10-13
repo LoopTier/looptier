@@ -1,14 +1,12 @@
 //! The systemd user manager: the unit file, `systemctl --user`, and
 //! `loginctl`.
 
-use super::files::{UnitFile, unit_dir};
+use super::files::{UnitFile, unit_dir, write_manager_file};
 use super::{
     BinaryInfo, HostCondition, InstallReport, IoOperation, LastExit, LingerState, Manager,
-    ManagerError, ManagerStatus, Preflight, ToolRunner, UNIT_NAME,
+    ManagerError, ManagerStatus, Preflight, ToolRunner, UNIT_NAME, current_uid,
 };
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The tool that manages the user units.
@@ -37,13 +35,11 @@ impl Systemd {
     /// default. The user manager carries no variable of the install
     /// shell, so a directory under `XDG_DATA_HOME` counts as custom.
     pub fn new(binary: PathBuf, data_dir: &Path) -> Self {
-        let default = super::default_data_dir();
-        let custom = default.as_deref() != Some(data_dir);
         Self {
             runner: ToolRunner,
             unit: UnitFile {
                 binary,
-                data_dir: custom.then(|| data_dir.to_path_buf()),
+                data_dir: super::custom_data_dir(data_dir),
             },
             data_dir: data_dir.to_path_buf(),
         }
@@ -125,6 +121,10 @@ impl Systemd {
 }
 
 impl Manager for Systemd {
+    fn name(&self) -> &'static str {
+        UNIT_NAME
+    }
+
     fn file_text(&self) -> String {
         self.unit.text()
     }
@@ -146,7 +146,7 @@ impl Manager for Systemd {
         self.refuse_foreground_service()?;
         let path = preflight.path().to_path_buf();
         let reinstalled = preflight.is_installed();
-        write_unit(&path, &self.unit.text())?;
+        write_manager_file(&path, &self.unit.text())?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "daemon-reload"])?;
         self.runner
@@ -279,75 +279,6 @@ fn exec_start_path(value: &str) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
-/// Write the unit file with mode 0644 under the home of the user.
-///
-/// The text goes to a temporary file in the same folder, private at
-/// first. The mode is set, then the rename replaces the unit in one
-/// step. The manager never reads a half-written unit.
-fn write_unit(path: &Path, text: &str) -> Result<(), ManagerError> {
-    let dir = path.parent().ok_or_else(|| ManagerError::Io {
-        operation: IoOperation::WriteFile(path.to_path_buf()),
-        source: std::io::Error::other("the unit path has no folder"),
-    })?;
-    fs::create_dir_all(dir).map_err(|source| ManagerError::Io {
-        operation: IoOperation::CreateFolder(dir.to_path_buf()),
-        source,
-    })?;
-    let temp = temp_unit_path(dir);
-    // A killed install can leave a temporary file of a recycled pid.
-    // The open below creates a new file only, so remove such a file.
-    match fs::remove_file(&temp) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(ManagerError::Io {
-                operation: IoOperation::RemoveFile(temp),
-                source,
-            });
-        }
-    }
-    let result = write_temp_unit(&temp, text).and_then(|()| {
-        fs::rename(&temp, path).map_err(|source| ManagerError::Io {
-            operation: IoOperation::WriteFile(path.to_path_buf()),
-            source,
-        })
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
-/// The temporary file of one unit write in `dir`. The name carries the
-/// pid, so two installs at one time never share it.
-fn temp_unit_path(dir: &Path) -> PathBuf {
-    dir.join(format!(".{UNIT_NAME}.{}.tmp", std::process::id()))
-}
-
-/// Write the text of the unit to the temporary file and set mode 0644.
-fn write_temp_unit(temp: &Path, text: &str) -> Result<(), ManagerError> {
-    let io_error = |source| ManagerError::Io {
-        operation: IoOperation::WriteFile(temp.to_path_buf()),
-        source,
-    };
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(temp)
-        .map_err(io_error)?;
-    file.write_all(text.as_bytes()).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
-    file.set_permissions(fs::Permissions::from_mode(0o644))
-        .map_err(io_error)
-}
-
-/// The uid of the caller.
-fn current_uid() -> u32 {
-    // SAFETY: `getuid` reads one value of the process and never fails.
-    unsafe { libc::getuid() }
-}
-
 /// The user name of the caller for the manual linger command.
 ///
 /// `USER`, then `LOGNAME`, then the uid as a number; `loginctl` accepts
@@ -373,28 +304,6 @@ mod tests {
         assert_eq!(parse_last_exit("2", "9"), Some(LastExit::Signal(9)));
         assert_eq!(parse_last_exit("killed", "15"), Some(LastExit::Signal(15)));
         assert_eq!(parse_last_exit("", ""), None);
-    }
-
-    /// A temporary file that a killed install left under the pid of this
-    /// process does not block the write. The unit gets the new text with
-    /// mode 0644, and no temporary file stays.
-    ///
-    /// Falsification: drop the removal of the leftover file in
-    /// `write_unit`. The open with `create_new` then fails and the first
-    /// assertion goes RED.
-    #[test]
-    fn a_leftover_temporary_unit_is_replaced() {
-        let dir = tempfile::TempDir::new().expect("a unit folder");
-        let path = dir.path().join(UNIT_NAME);
-        let temp = temp_unit_path(dir.path());
-        fs::write(&temp, "stale").expect("a leftover temporary file");
-
-        let result = write_unit(&path, "[Unit]\n");
-        assert!(result.is_ok(), "the write passes: {result:?}");
-        assert_eq!(fs::read_to_string(&path).ok().as_deref(), Some("[Unit]\n"));
-        let mode = fs::metadata(&path).map(|meta| meta.permissions().mode() & 0o777);
-        assert_eq!(mode.ok(), Some(0o644));
-        assert!(!temp.exists(), "no temporary file stays");
     }
 
     /// The binary path comes from the `path=` field of `ExecStart`.
