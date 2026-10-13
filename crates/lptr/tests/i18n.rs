@@ -678,13 +678,11 @@ fn no_old_command_word_in_en_catalog() {
 ///
 /// The two key-set checks let the translated locales miss a key of the
 /// pending list. This strict check fails while the list holds a key.
-/// The list holds the keys that wait for the translation step. The
-/// ignore mark goes away with that step.
+/// The translation step empties the list.
 ///
 /// Falsification: add one key to `PENDING_TRANSLATION_KEYS`. The
 /// assertion then goes RED and names that key.
 #[test]
-#[ignore = "waits for the translation step"]
 fn pending_translation_list_is_empty() {
     assert!(
         lptr::i18n::PENDING_TRANSLATION_KEYS.is_empty(),

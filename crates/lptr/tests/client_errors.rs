@@ -157,7 +157,7 @@ fn silent_service_reply_deadline() {
 }
 
 /// The busy line of the German catalog: the German prefix and the
-/// pending busy text.
+/// German busy text.
 fn german_busy_line() -> String {
     let german = lptr::i18n::Catalog::load(&["de".parse().expect("a valid language tag")]);
     let expected = format!(
@@ -167,8 +167,8 @@ fn german_busy_line() -> String {
     );
     assert_eq!(
         expected,
-        "Fehler: the service did not accept the connection. Restart it with: lptr service run\n",
-        "the German prefix and the pending busy text"
+        "Fehler: der Dienst hat die Verbindung nicht angenommen. Starte ihn neu mit: lptr service run\n",
+        "the German prefix and the German busy text"
     );
     expected
 }
@@ -176,9 +176,7 @@ fn german_busy_line() -> String {
 /// A busy service prints the busy message of the catalog, never the
 /// text of the operating system. The socket has a full backlog, so each
 /// connect fails at once with `EAGAIN`. The locale is German, so the
-/// line must come from the German catalog. The busy key waits for its
-/// translation, so its text is the English fallback after the German
-/// prefix.
+/// line must come from the German catalog.
 ///
 /// The commands reach each error printer of the client. `status`,
 /// `point self`, and `control status` use the central printer of
