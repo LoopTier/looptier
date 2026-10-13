@@ -1863,6 +1863,146 @@ mod tests {
         );
     }
 
+    /// Run a holder that serves each connection with one function.
+    ///
+    /// The function gets each accepted connection before any `hello`.
+    fn bare_holder<F, Fut>(data_dir: &std::path::Path, serve: F)
+    where
+        F: Fn(tokio::net::UnixStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        socket::ensure_data_dir(data_dir).expect("the data directory must exist");
+        let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
+            .expect("the socket must bind");
+        tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                tokio::spawn(serve(connection));
+            }
+        });
+    }
+
+    /// Give the mirror the row of session A and the holder state `running`,
+    /// as an earlier feed leaves them.
+    fn earlier_feed(processes: &ProcessRegistry) {
+        processes.mirror_add(session_entry(&summary("0000000a")));
+        processes.set_holder_state(HolderState::Running);
+    }
+
+    /// A holder that closes a connection right after the accept ended.
+    ///
+    /// The mirror holds session A, and the holder state reads `running`. The
+    /// holder accepts each connection and closes it before its `hello`. The
+    /// connect of the mirror finds the close. The call answers that no feed
+    /// runs. The mirror names the holder absent and empties.
+    ///
+    /// Falsification: let `open_feed` give a close in the connect as a
+    /// failure of the feed. The mirror then keeps its row, and the assertion
+    /// of the rows goes RED.
+    #[tokio::test]
+    async fn a_close_after_the_accept_ends_the_holder() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = HolderMirror::new(Arc::clone(&processes), data_dir.clone());
+        earlier_feed(&processes);
+        bare_holder(&data_dir, |connection| async move { drop(connection) });
+
+        let feed = tokio::time::timeout(Duration::from_secs(10), mirror.ensure())
+            .await
+            .expect("the call must end");
+        assert!(!feed, "no feed runs");
+        assert!(
+            mirrored(&processes).is_empty(),
+            "a close after the accept takes the rows: {:?}",
+            mirrored(&processes)
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Absent,
+            "a close after the accept names the holder absent"
+        );
+    }
+
+    /// The own hello bound of the Service keeps the rows.
+    ///
+    /// The mirror holds session A, and the holder state reads `running`. The
+    /// holder accepts each connection, keeps it open, and never sends its
+    /// `hello`. The connect of the mirror passes its hello bound. The call
+    /// answers within that bound and 3 seconds that no feed runs. The mirror
+    /// keeps its row, and the holder state stays `running`.
+    ///
+    /// Falsification: let `follow_holder` read the hello timeout as the end
+    /// of the holder. The mirror then empties, and the assertion of the rows
+    /// goes RED.
+    #[tokio::test]
+    async fn a_holder_with_no_hello_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = HolderMirror::new(Arc::clone(&processes), data_dir.clone());
+        earlier_feed(&processes);
+        bare_holder(&data_dir, |connection| async move {
+            let _open = connection;
+            std::future::pending::<()>().await;
+        });
+
+        let bound = socket::HELLO_TIMEOUT + Duration::from_secs(3);
+        let feed = tokio::time::timeout(bound, mirror.ensure())
+            .await
+            .expect("the call must end within the hello bound");
+        assert!(!feed, "no feed runs");
+        assert_eq!(
+            mirrored(&processes),
+            ["0000000a"],
+            "the own hello timeout keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "the own hello timeout keeps the holder state"
+        );
+    }
+
+    /// A holder of a range that does not meet needs a restart.
+    ///
+    /// The mirror holds session A, and the holder state reads `running`. The
+    /// holder answers the `hello` with the range 3..=3 and keeps the
+    /// connection open. The connect of the mirror fails on the version. The
+    /// call answers that no feed runs. The holder state reads
+    /// `needs_restart`, and the mirror keeps its row.
+    ///
+    /// Falsification: let `follow_holder` drop the state of a range that
+    /// does not meet. The holder state then stays `running`, and its
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn a_holder_of_another_range_needs_a_restart() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = HolderMirror::new(Arc::clone(&processes), data_dir.clone());
+        earlier_feed(&processes);
+        bare_holder(&data_dir, |mut connection| async move {
+            let range = socket::VersionRange { min: 3, max: 3 };
+            let _ = socket::exchange_hello(&mut connection, range).await;
+            std::future::pending::<()>().await;
+        });
+
+        let feed = tokio::time::timeout(Duration::from_secs(10), mirror.ensure())
+            .await
+            .expect("the call must end");
+        assert!(!feed, "no feed runs");
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::NeedsRestart,
+            "a range that does not meet needs a restart"
+        );
+        assert_eq!(
+            mirrored(&processes),
+            ["0000000a"],
+            "a range that does not meet keeps the rows"
+        );
+    }
+
     /// Only a broken pipe, a reset, and a close read as the end of the
     /// holder. Every other read or write error is a failure of the feed.
     ///
