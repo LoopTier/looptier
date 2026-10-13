@@ -9,11 +9,16 @@
 //! holds the template of every line at `info` and above with its level. One
 //! test over that table checks that no such line names a person or a home
 //! path.
+//!
+//! On macOS the subscriber writes to the unified log instead ([`oslog`]).
+//! The stderr layer then runs only when stderr is a terminal.
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod capture;
 pub mod catalog;
 pub mod level;
+#[cfg(target_os = "macos")]
+pub mod oslog;
 pub mod prefix;
 
 pub use catalog::{Line, RelPath, RelText, ShortId};
@@ -22,9 +27,12 @@ pub use level::{
     read_config_level, select,
 };
 
+use tracing::Subscriber;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 use tracing_subscriber::fmt::format::Format;
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
 #[doc(hidden)]
@@ -52,22 +60,49 @@ pub struct Installed {
 /// The filter is the directive text of `selection`. When stderr is the
 /// journal stream of the systemd user manager, each line starts with the
 /// `<N>` priority prefix ([`prefix`]).
+///
+/// On macOS the subscriber writes to the unified log ([`oslog`]). It
+/// writes to stderr too when stderr is a terminal, with no prefix.
 pub fn install(selection: &LevelSelection) -> Result<Installed, InstallError> {
-    let journal = prefix::stderr_is_journal_stream();
+    let journal = cfg!(not(target_os = "macos")) && prefix::stderr_is_journal_stream();
     install_with(selection, journal)?;
     Ok(Installed { journal })
 }
 
-/// Install the subscriber with the prefix on or off, as `journal` says.
-fn install_with(selection: &LevelSelection, journal: bool) -> Result<(), InstallError> {
+/// The stderr layer, with the `<N>` prefix on or off as `journal` says.
+fn stderr_layer<S>(journal: bool) -> impl Layer<S> + Send + Sync + 'static
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
     let format = Format::default().with_target(false).with_ansi(false);
-    let layer = tracing_subscriber::fmt::layer()
+    tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(false)
-        .event_format(prefix::PriorityPrefix::new(format, journal));
+        .event_format(prefix::PriorityPrefix::new(format, journal))
+}
+
+/// Install the subscriber with the prefix on or off, as `journal` says.
+#[cfg(not(target_os = "macos"))]
+fn install_with(selection: &LevelSelection, journal: bool) -> Result<(), InstallError> {
     tracing_subscriber::registry()
         .with(env_filter(selection))
-        .with(layer)
+        .with(stderr_layer(journal))
+        .try_init()
+        .map_err(|error| InstallError::AlreadyInstalled(error.to_string()))
+}
+
+/// Install the subscriber of macOS: the unified log, and stderr when it is
+/// a terminal.
+#[cfg(target_os = "macos")]
+fn install_with(selection: &LevelSelection, journal: bool) -> Result<(), InstallError> {
+    use std::io::IsTerminal;
+    let stderr = std::io::stderr()
+        .is_terminal()
+        .then(|| stderr_layer(journal));
+    tracing_subscriber::registry()
+        .with(env_filter(selection))
+        .with(stderr)
+        .with(oslog::CategoryLoggers::new(oslog::SUBSYSTEM))
         .try_init()
         .map_err(|error| InstallError::AlreadyInstalled(error.to_string()))
 }
