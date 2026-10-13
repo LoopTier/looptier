@@ -39,7 +39,8 @@ pub const LOCK_NAME: &str = "holder.lock";
 /// ranges share one version. Version 2 adds the `session_changed` event
 /// of the watch feed (see [`SESSION_CHANGED_VERSION`]). It also adds the
 /// notice before the close of a feed that fell behind (see
-/// [`WATCH_LAGGED_VERSION`]).
+/// [`WATCH_LAGGED_VERSION`]), and the notice before the close of a feed
+/// that the holder could not set up (see [`WATCH_FAILED_VERSION`]).
 pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 2 };
 
 /// The first holder protocol version whose watch feed carries
@@ -59,6 +60,15 @@ pub const SESSION_CHANGED_VERSION: u32 = 2;
 /// events that wait. The holder then closes the feed. A feed of an
 /// earlier version gets the close alone.
 pub const WATCH_LAGGED_VERSION: u32 = 2;
+
+/// The first holder protocol version whose watch feed carries the setup
+/// notice.
+///
+/// A holder that cannot set up a feed closes it. A feed of this version
+/// or later first gets `error` with the code
+/// [`ERR_WATCH_FAILED`](crate::session_msg::ERR_WATCH_FAILED) in place of
+/// the list. A feed of an earlier version gets the close alone.
+pub const WATCH_FAILED_VERSION: u32 = 2;
 
 /// The build text that this end sends in its `hello`.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");

@@ -59,8 +59,8 @@ use crate::config::TerminalConfig;
 use crate::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, ERR_CONTROL_CLIENT,
     ERR_CWD_UNREADABLE, ERR_HOLDER_LOST, ERR_HOLDER_VERSION, ERR_PROCESS_NOT_FOUND,
-    ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, HolderState, SessionMsg, SessionMsgError,
-    SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
+    ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, ERR_WATCH_FAILED, HolderState, SessionMsg,
+    SessionMsgError, SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
 };
 use crate::spawn::{
     END_BOUND, LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
@@ -1320,7 +1320,10 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 /// the close: `error` with the code
 /// [`ERR_WATCH_LAGGED`](crate::session_msg::ERR_WATCH_LAGGED). The Service thus
 /// tells a lag close from the end of the holder. It keeps its rows and
-/// opens a new feed at once.
+/// opens a new feed at once. A holder that cannot set up the feed also
+/// closes it. A feed of [`socket::WATCH_FAILED_VERSION`] or later first
+/// gets `error` with the code [`ERR_WATCH_FAILED`] in place of the list.
+/// A live holder thus closes a feed only with a notice.
 ///
 /// The peer confirms each end that it read, also after the holder ended
 /// the feed. The read of those confirmations thus goes on until the peer
@@ -1331,12 +1334,16 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 /// `version` is the holder protocol version of the connection. A feed of
 /// [`socket::SESSION_CHANGED_VERSION`] or later also gets
 /// `session_changed` at each attach and each detach.
-async fn serve_watch(holder: &Arc<Holder>, stream: UnixStream, version: u32) {
+async fn serve_watch(holder: &Arc<Holder>, mut stream: UnixStream, version: u32) {
     let mut open = holder.watch_open.subscribe();
     let _ = tokio::time::timeout(WATCH_TURN_BOUND, open.wait_for(|count| *count == 0)).await;
     let _open = WatchOpen::start(&holder.watch_open);
     let queue = ClientQueue::new();
-    let Ok(watcher) = holder.table().watch(Arc::clone(&queue), version) else {
+    let watched = holder.table().watch(Arc::clone(&queue), version);
+    let Ok(watcher) = watched else {
+        if version >= socket::WATCH_FAILED_VERSION {
+            send(&mut stream, &error(ERR_WATCH_FAILED)).await;
+        }
         return;
     };
     let (mut reader, writer) = stream.into_split();
@@ -3841,6 +3848,67 @@ mod tests {
             );
         }
         holder.close_all().await;
+    }
+
+    /// A feed of version 2 whose setup fails gets the notice before the
+    /// close. A feed of version 1 gets the close alone.
+    ///
+    /// The table holds one end record with a command longer than one
+    /// frame body. The list of a feed thus cannot split, and the setup of
+    /// each feed fails. The first feed sends the `hello` range 1..=1, as a
+    /// Service of version 1 does. Its first read finds the close. The second
+    /// feed sends the range of this build. It reads `error` with the code
+    /// `watch_failed`, and the next read finds the close.
+    ///
+    /// Falsification: let `serve_watch` send no notice when the setup
+    /// fails. The second feed then reads the close first, and its assertion
+    /// goes RED. Drop the version check of that notice. The first feed then
+    /// reads the notice, and its assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_watch_setup_gives_the_notice_by_version() {
+        let holder = Holder::for_tests();
+        let mut record = synthetic_record(0);
+        record.command = "x".repeat(crate::session_msg::MAX_BODY_BYTES);
+        holder.table().add_end_record(record);
+        let pause = Duration::from_secs(10);
+        for (range, notice) in [
+            (VersionRange { min: 1, max: 1 }, false),
+            (socket::HOLDER_PROTOCOL, true),
+        ] {
+            let (mut feed, task) = TestClient::connect_range(&holder, range).await;
+            socket::write_msg(&mut feed, &SessionMsg::Watch {})
+                .await
+                .expect("the watch must go out");
+            let first = tokio::time::timeout(pause, socket::read_msg(&mut feed))
+                .await
+                .expect("the holder must answer the watch");
+            if notice {
+                assert!(
+                    matches!(
+                        &first,
+                        Ok(SessionMsg::Error { code, id: None }) if code == ERR_WATCH_FAILED
+                    ),
+                    "{range}: the notice comes before the close: {first:?}"
+                );
+                let next = tokio::time::timeout(pause, socket::read_msg(&mut feed))
+                    .await
+                    .expect("the holder must close the feed");
+                assert!(
+                    matches!(next, Err(HolderError::Closed)),
+                    "{range}: the close follows the notice: {next:?}"
+                );
+            } else {
+                assert!(
+                    matches!(first, Err(HolderError::Closed)),
+                    "{range}: a feed of version 1 gets the close alone: {first:?}"
+                );
+            }
+            tokio::time::timeout(pause, task)
+                .await
+                .expect("the connection must end")
+                .expect("the connection task must not panic");
+        }
+        assert_eq!(holder.table().watcher_count(), 0, "no feed stays");
     }
 
     /// Start one exec child of a session through the socket.
