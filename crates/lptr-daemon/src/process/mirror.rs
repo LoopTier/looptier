@@ -333,6 +333,8 @@ async fn follow_holder(
                 processes.set_holder_state(HolderState::NeedsRestart);
                 FeedEnd::Failed
             }
+            // A Service that stalls past the holder handshake bounds reads
+            // that close as a holder end until the next list.
             Err(FeedError::Holder(error))
                 if matches!(error, HolderError::NotRunning { .. }) || closed_by_holder(&error) =>
             {
