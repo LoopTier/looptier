@@ -635,7 +635,9 @@ pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
 mod tests {
     use super::*;
     use lptr_cap_terminal::holder::socket;
-    use lptr_cap_terminal::session_msg::{ControllerInfo, HolderState, split_watch_list};
+    use lptr_cap_terminal::session_msg::{
+        ControllerInfo, ERR_WATCH_FAILED, HolderState, split_watch_list,
+    };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
@@ -1093,6 +1095,71 @@ mod tests {
         );
     }
 
+    /// A confirmation that meets the close after a lag reads on, and the
+    /// feed reads the lag notice.
+    ///
+    /// The list of a feed holds session 1 and a running child. The holder
+    /// then sends the end of the child, the lag notice, and the close, in
+    /// one poll. The test runs on one thread, so the close comes before the
+    /// Service reads the event. The confirmation of the end line then fails
+    /// on the closed connection, and the ID waits for its confirmation. The
+    /// feed reads on and finds the notice. The mirror keeps session 1 and
+    /// the holder state `running`, and it connects again at once.
+    ///
+    /// Falsification: let a confirmation on a closed connection end the
+    /// feed as the end of the holder. The mirror then empties, and the
+    /// assertion of the rows goes RED.
+    #[tokio::test]
+    async fn a_closed_confirmation_before_the_lag_notice_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001")],
+            children: vec![feed_child("0000000c", "p", None, None)],
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "the feed runs");
+        assert_eq!(mirrored(&processes), ["00000001", "0000000c"]);
+
+        let _ = script.send(Some(SessionMsg::ChildRemoved {
+            id: "0000000c".to_string(),
+            end: Some(ChildEnd::Code(0)),
+        }));
+        let _ = script.send(Some(SessionMsg::Error {
+            code: ERR_WATCH_LAGGED.to_string(),
+            id: None,
+        }));
+        let _ = script.send(None);
+        let next = tokio::time::timeout(Duration::from_secs(5), scripts.recv()).await;
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001"],
+            "a closed confirmation before the lag notice keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a closed confirmation before the lag notice keeps the holder running"
+        );
+        assert!(
+            next.is_ok_and(|script| script.is_some()),
+            "the mirror must read the list again at once"
+        );
+        assert!(
+            mirror
+                .unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains("0000000c"),
+            "the confirmation found the feed closed"
+        );
+    }
+
     /// A confirmation that finds the feed closed is the end of the holder.
     ///
     /// The list of a feed holds session 1 and a running child. The holder
@@ -1307,6 +1374,66 @@ mod tests {
             processes.holder_state(),
             HolderState::Absent,
             "a close before the list names the holder absent"
+        );
+    }
+
+    /// The setup notice keeps the rows and the holder state until the next
+    /// refresh.
+    ///
+    /// A live holder that cannot set up a feed sends `watch_failed` in place
+    /// of the list, and it then closes the feed. After a feed break the
+    /// mirror holds session 1. The next feed gets the notice and the close.
+    /// The mirror keeps its row, and the holder state stays `running`. No
+    /// feed starts without a call. The next call reads a new list.
+    ///
+    /// Falsification: let `follow_holder` read the notice as the end of the
+    /// holder. The mirror then empties, and the assertion of the rows goes
+    /// RED.
+    #[tokio::test]
+    async fn a_setup_notice_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        a_broken_feed(&mirror, &processes, &mut scripts).await;
+
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Error {
+            code: ERR_WATCH_FAILED.to_string(),
+            id: None,
+        }));
+        let _ = script.send(None);
+        assert!(!ensure.await.expect("the task must end"), "no feed runs");
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001"],
+            "the setup notice keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "the setup notice keeps the holder state"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), scripts.recv())
+                .await
+                .is_err(),
+            "no feed starts without a call"
+        );
+
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000002")],
+            children: Vec::new(),
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "a new feed runs");
+        assert_eq!(
+            mirrored(&processes),
+            ["00000002"],
+            "the next call reads a new list"
         );
     }
 
