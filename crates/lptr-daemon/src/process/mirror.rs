@@ -1658,6 +1658,79 @@ mod tests {
         drop(script);
     }
 
+    /// An event confirmation that fails on an open connection keeps the rows.
+    ///
+    /// The list of a feed holds session 1 and a running child. Each
+    /// confirmation of this test then fails with an error that is not a
+    /// close. The holder sends the end of the child and keeps the
+    /// connection open. The feed writes the end line, removes the row of the
+    /// child, and confirms the line. The confirmation fails, the ID waits for
+    /// its confirmation, and the feed ends. The mirror keeps session 1, and
+    /// the holder state stays `running`. The next call reads a new list.
+    ///
+    /// Falsification: let a failed event confirmation that is not a close
+    /// give the end of the holder. The mirror then empties, and the
+    /// assertion of the rows goes RED.
+    #[tokio::test]
+    async fn a_failed_event_confirmation_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000001")],
+            children: vec![feed_child("0000000c", "p", None, None)],
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "the feed runs");
+        assert_eq!(mirrored(&processes), ["00000001", "0000000c"]);
+
+        CONFIRM_FAULT.with(|fault| fault.set(true));
+        let _ = script.send(Some(SessionMsg::ChildRemoved {
+            id: "0000000c".to_string(),
+            end: Some(ChildEnd::Code(0)),
+        }));
+        let ended = wait_feed_ended(&mirror).await;
+        CONFIRM_FAULT.with(|fault| fault.set(false));
+        assert!(ended, "the failed confirmation ends the feed");
+        assert!(
+            mirror
+                .unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains("0000000c"),
+            "the ID waits for its confirmation"
+        );
+        assert_eq!(
+            mirrored(&processes),
+            ["00000001"],
+            "a failed event confirmation keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a failed event confirmation keeps the holder state"
+        );
+
+        let (ensure, next) = start_feed(&mirror, &mut scripts).await;
+        let _ = next.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000002")],
+            children: Vec::new(),
+            more: false,
+        }));
+        assert!(ensure.await.expect("the task must end"), "a new feed runs");
+        assert_eq!(
+            mirrored(&processes),
+            ["00000002"],
+            "the next call reads a new list"
+        );
+        drop(script);
+    }
+
     /// Run a holder that writes fixed frame bodies on each feed.
     ///
     /// Each connection runs the `hello` exchange and reads `watch`. It then
