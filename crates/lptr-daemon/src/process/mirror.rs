@@ -200,9 +200,9 @@ impl HolderMirror {
     /// Without one, a new task connects to the holder. It never starts
     /// one. It reads the list, puts it in the registry, and writes the end
     /// lines of the records in it. It then applies the events that follow.
-    /// A Point without a holder gives an empty mirror, and so does a holder
-    /// that closes the feed with no notice. A holder that fails the start of
-    /// a feed in any other way leaves the last rows.
+    /// A Point without a holder gives an empty mirror. So does a holder that
+    /// closes the feed with no notice. A holder that fails the start of a
+    /// feed in any other way leaves the last rows.
     ///
     /// At most one connect runs. A call that finds a connect in progress
     /// joins it. The call takes the answer of that connect and starts no
@@ -286,8 +286,8 @@ impl Drop for HolderMirror {
 /// with a notice. A read that finds the close, in any phase, thus ends the
 /// holder. So does a connect that finds no holder. The task then names the
 /// holder absent and empties the mirror before it reports its end. A write
-/// on the feed never decides: a write that meets a closed connection reads
-/// on, and the read gives the notice or the close.
+/// on the feed never decides. A write that meets a closed connection reads
+/// on. The read then gives the notice or the close.
 ///
 /// After the lag notice the task keeps the rows. It opens a new feed at
 /// once, on the same path as the first feed. Callers then wait for the new
@@ -464,7 +464,7 @@ thread_local! {
 ///
 /// The holder then drops its end record. A confirmation that does not go
 /// out keeps the ID for the next list. A write that meets a connection that
-/// the holder closed is no failure: the feed reads on, and the read gives
+/// the holder closed is no failure: the feed reads on. The read then gives
 /// the notice or the close. The answer is the error of any other failed
 /// write.
 async fn confirm(
@@ -521,15 +521,14 @@ fn closed_by_holder(error: &HolderError) -> bool {
 /// Why a feed ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedEnd {
-    /// The holder ended. No holder answered the connect, or a read found
-    /// the end or a reset of a connection that the holder closed with no
-    /// notice.
+    /// The holder ended. No holder answered the connect. Or a read found the
+    /// end or a reset of the connection, and no notice came before it.
     Closed,
     /// The holder sent the lag notice: it runs, and it closes the feed.
     Lagged,
-    /// Any other end: a notice of a failed setup, a version that does not
-    /// meet, a timeout, a message out of order, or a read or a write that
-    /// failed on an open connection.
+    /// Any other end. Examples are the setup notice, a version that does not
+    /// meet, a timeout, and a message out of order. A failed read or write
+    /// on an open connection is one too.
     Failed,
 }
 
@@ -1398,7 +1397,7 @@ mod tests {
     /// refresh.
     ///
     /// A live holder that cannot set up a feed sends `watch_failed` in place
-    /// of the list, and it then closes the feed. After a feed break the
+    /// of the list. It then closes the feed. After a feed break the
     /// mirror holds session 1. The next feed gets the notice and the close.
     /// The mirror keeps its row, and the holder state stays `running`. No
     /// feed starts without a call. The next call reads a new list.
