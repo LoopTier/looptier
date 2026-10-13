@@ -6,11 +6,13 @@
 //! them, so no revoke and no stop of the Service reaches them. Only
 //! `process stop` does, through the holder.
 
+use crate::watch::{Change, ChangeHub};
+use lptr_cap_terminal::session_msg::{HolderState, SessionSummary};
 use lptr_ipc::{ProcessEnd, ProcessInfo};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 
 /// What one registered process serves.
@@ -98,6 +100,10 @@ pub struct HolderEntry {
     /// The handle of an asynchronous exec child. A synchronous child and
     /// a terminal session hold none.
     pub handle: Option<String>,
+    /// The summary of a terminal session, as the holder reported it. The
+    /// `terminal list` watch takes its rows from it. An exec child holds
+    /// none. The box keeps the entry small in a change event.
+    pub summary: Option<Box<SessionSummary>>,
 }
 
 impl HolderEntry {
@@ -205,10 +211,11 @@ struct Ranked<T> {
 
 /// The table of the processes on this Point.
 ///
-/// The table holds plain data behind two locks. One lock covers the mirror
-/// of the holder, and one covers the IDs that a stop ends now. Every call takes a lock, changes the
-/// data, and releases it. No call awaits while it holds a lock, and no
-/// call holds both locks at once.
+/// The table holds plain data behind three locks. One lock covers the
+/// mirror of the holder, and one covers the IDs that a stop ends now. The
+/// third covers the state of the holder. Every call takes a lock, changes
+/// the data, and releases it. No call awaits while it holds a lock, and
+/// no call holds two of the locks at once.
 #[derive(Debug, Default)]
 pub struct ProcessRegistry {
     /// The mirror of the session holder, keyed by the registry ID.
@@ -219,6 +226,11 @@ pub struct ProcessRegistry {
     mirror_changed: Notify,
     /// The IDs of the mirror that a stop ends now.
     stopping: Mutex<HashSet<String>>,
+    /// The state of the session holder at the last start of a feed.
+    /// `None` means that no feed started yet: no holder is known.
+    holder: Mutex<Option<HolderState>>,
+    /// The change hub of the watches, once the Service sets it.
+    changes: std::sync::OnceLock<Arc<ChangeHub>>,
 }
 
 /// The mark of one mirror row under a stop.
@@ -233,11 +245,17 @@ struct StopMark<'a> {
 
 impl Drop for StopMark<'_> {
     fn drop(&mut self) {
-        self.registry
+        let mut stopping = self
+            .registry
             .stopping
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
+            .unwrap_or_else(PoisonError::into_inner);
+        if stopping.remove(&self.id) {
+            self.registry.publish(Change::MirrorStopping {
+                id: self.id.clone(),
+                ending: false,
+            });
+        }
     }
 }
 
@@ -245,6 +263,21 @@ impl ProcessRegistry {
     /// Build an empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Publish every later change of the mirror into `hub`.
+    ///
+    /// The Service sets the hub once at its start. A second call keeps
+    /// the first hub.
+    pub fn set_changes(&self, hub: Arc<ChangeHub>) {
+        let _ = self.changes.set(hub);
+    }
+
+    /// Publish one change of the mirror, while the caller holds its lock.
+    fn publish(&self, change: Change) {
+        if let Some(hub) = self.changes.get() {
+            hub.publish(change);
+        }
     }
 
     /// Take the mirror of the holder.
@@ -279,11 +312,17 @@ impl ProcessRegistry {
         let Some(entry) = self.mirror_get(id) else {
             return Err(ProcessNotFound { id: id.to_string() }.into());
         };
-        // The row shows the ending state while the stop runs.
-        self.stopping
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.to_string());
+        // The row shows the ending state while the stop runs. A watch
+        // gets the mark as one change.
+        {
+            let mut stopping = self.stopping.lock().unwrap_or_else(PoisonError::into_inner);
+            if stopping.insert(id.to_string()) {
+                self.publish(Change::MirrorStopping {
+                    id: id.to_string(),
+                    ending: true,
+                });
+            }
+        }
         let _mark = StopMark {
             registry: self,
             id: id.to_string(),
@@ -300,10 +339,31 @@ impl ProcessRegistry {
     /// A process of the holder is of the terminal kind. `kind` of `None`
     /// keeps every row.
     pub fn rows(&self, kind: Option<ProcessKind>) -> Vec<ProcessRow> {
-        if !kind.is_none_or(|wanted| wanted == ProcessKind::Terminal) {
-            return Vec::new();
-        }
-        let mut rows: Vec<Ranked<HolderEntry>> = self.mirror().values().cloned().collect();
+        self.rows_then(kind, || {})
+    }
+
+    /// Return every row of one kind, in start order.
+    ///
+    /// The call runs `after_read` under the lock of the mirror after the
+    /// read.
+    ///
+    /// A watch reads its snapshot this way. `after_read` records the last
+    /// event of the mirror that the read shows. The call must not take
+    /// the lock of the mirror.
+    pub fn rows_then(
+        &self,
+        kind: Option<ProcessKind>,
+        after_read: impl FnOnce(),
+    ) -> Vec<ProcessRow> {
+        let mirror = self.mirror();
+        let mut rows: Vec<Ranked<HolderEntry>> =
+            if kind.is_none_or(|wanted| wanted == ProcessKind::Terminal) {
+                mirror.values().cloned().collect()
+            } else {
+                Vec::new()
+            };
+        after_read();
+        drop(mirror);
         rows.sort_by_key(|ranked| ranked.rank);
         rows.into_iter()
             .map(|ranked| ProcessRow::Holder(ranked.entry))
@@ -331,7 +391,11 @@ impl ProcessRegistry {
                     .unwrap_or_else(|| self.next_rank.fetch_add(1, Ordering::SeqCst));
                 next.insert(entry.id.clone(), Ranked { rank, entry });
             }
+            let mut ranked: Vec<&Ranked<HolderEntry>> = next.values().collect();
+            ranked.sort_by_key(|ranked| ranked.rank);
+            let entries = ranked.into_iter().map(|r| r.entry.clone()).collect();
             *mirror = next;
+            self.publish(Change::MirrorReplaced(entries));
         }
         self.mirror_changed.notify_waiters();
     }
@@ -346,6 +410,7 @@ impl ProcessRegistry {
                 .get(&entry.id)
                 .map(|ranked| ranked.rank)
                 .unwrap_or_else(|| self.next_rank.fetch_add(1, Ordering::SeqCst));
+            self.publish(Change::MirrorAdded(entry.clone()));
             mirror.insert(entry.id.clone(), Ranked { rank, entry });
         }
         self.mirror_changed.notify_waiters();
@@ -355,18 +420,51 @@ impl ProcessRegistry {
     ///
     /// The answer is true when the mirror held the entry.
     pub fn mirror_remove(&self, id: &str) -> bool {
-        let removed = self.mirror().remove(id).is_some();
+        let removed = {
+            let mut mirror = self.mirror();
+            let removed = mirror.remove(id).is_some();
+            if removed {
+                self.publish(Change::MirrorRemoved(id.to_string()));
+            }
+            removed
+        };
         self.mirror_changed.notify_waiters();
         removed
     }
 
     /// Empty the mirror of the holder.
     ///
-    /// The Service calls this when no holder runs, and when its feed
-    /// ends. A holder that ended took its sessions with it.
+    /// The Service calls this when no holder runs, and when the holder
+    /// closes its feed. A holder that ended took its sessions with it.
     pub fn mirror_clear(&self) {
-        self.mirror().clear();
+        {
+            let mut mirror = self.mirror();
+            mirror.clear();
+            self.publish(Change::MirrorReplaced(Vec::new()));
+        }
         self.mirror_changed.notify_waiters();
+    }
+
+    /// Set the state of the session holder, as the start of a feed found
+    /// it.
+    ///
+    /// A new state publishes one mirror change under the lock of the
+    /// state. The same state publishes nothing.
+    pub fn set_holder_state(&self, state: HolderState) {
+        let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        if *holder != Some(state) {
+            *holder = Some(state);
+            self.publish(Change::HolderState(state));
+        }
+    }
+
+    /// The state of the session holder, as the last start of a feed found
+    /// it. Before the first start no holder is known, so it is absent.
+    pub fn holder_state(&self) -> HolderState {
+        self.holder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(HolderState::Absent)
     }
 
     /// Return one entry of the mirror of the holder.
@@ -402,6 +500,22 @@ impl ProcessRegistry {
                 return self.mirror().contains_key(id) == present;
             }
         }
+    }
+
+    /// Return the IDs of the rows of every kind.
+    ///
+    /// The call runs `after_read` under the lock of the mirror after the
+    /// read.
+    ///
+    /// The list holds [`ProcessRegistry::row_count`] IDs in no fixed
+    /// order. A watch reads the IDs for its snapshot. `after_read` records the
+    /// last event of the mirror that the read shows. The call must not
+    /// take the lock of the mirror.
+    pub fn row_ids_then(&self, after_read: impl FnOnce()) -> Vec<String> {
+        let mirror = self.mirror();
+        let ids = mirror.keys().cloned().collect();
+        after_read();
+        ids
     }
 
     /// Return the number of rows of every kind.
@@ -747,8 +861,48 @@ mod tests {
             session: None,
             child: false,
             handle: None,
+            summary: None,
         }
     }
+    /// A stop publishes its mark as two mirror changes. The mark goes on
+    /// at its start and off at its end, in that order.
+    ///
+    /// Falsification: drop the publish in the drop of `StopMark`. The
+    /// second change never comes, and the case goes RED.
+    #[tokio::test]
+    async fn a_stop_publishes_its_mark() {
+        use crate::watch::{Change, ChangeHub, Source};
+        let hub = Arc::new(ChangeHub::new());
+        let registry = ProcessRegistry::new();
+        registry.set_changes(Arc::clone(&hub));
+        registry.mirror_add(session_row("5e551010", &test_id(1)));
+        let mut changes = hub.subscribe(&[Source::Mirror]);
+        let holder = FakeHolder::default();
+        holder.answer("5e551010", Ok(ProcessEnd::Exited { code: 0 }));
+        registry
+            .stop("5e551010", &holder)
+            .await
+            .expect("the stop ends the session");
+        let mut marks = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), changes.next())
+                .await
+                .expect("a change inside the bound")
+                .expect("the hub runs");
+            if let Change::MirrorStopping { id, ending } = event.change {
+                marks.push((id, ending));
+            }
+        }
+        assert_eq!(
+            marks,
+            [
+                ("5e551010".to_string(), true),
+                ("5e551010".to_string(), false)
+            ],
+            "the mark on, then off"
+        );
+    }
+
     /// The stop answers one of three ends, and each one is true.
     ///
     /// A terminal session of the holder gives the answer of the holder.

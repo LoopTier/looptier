@@ -502,6 +502,28 @@ pub const FILES_WRITE_ENDED: Line =
 pub const CLIPBOARD_DISPLAY_CONNECTED: Line =
     Line::new(Level::INFO, "clipboard display connected: {display}");
 
+// -- The lines of the watches --
+
+/// The kernel gave no interface event source.
+pub const KERNEL_EVENTS_UNAVAILABLE: Line =
+    Line::new(Level::WARN, "no kernel interface events: {error}");
+/// The open of the kernel interface event source stopped at its bound.
+pub const KERNEL_EVENTS_OPEN_STOPPED: Line = Line::new(
+    Level::WARN,
+    "the open of the kernel interface events stopped: {error}",
+);
+/// The follower of the host interface events failed.
+pub const HOST_INTERFACE_EVENTS_STOPPED: Line =
+    Line::new(Level::WARN, "the host interface events stopped: {error}");
+/// A field change of a watch did not encode.
+pub const WATCH_FIELD_UNENCODABLE: Line = Line::new(
+    Level::WARN,
+    "a watch field does not encode: {field}: {error}",
+);
+/// A row change of a watch did not encode.
+pub const WATCH_ROW_UNENCODABLE: Line =
+    Line::new(Level::WARN, "a watch row does not encode: {error}");
+
 /// Every line of the catalog. The privacy test reads this table.
 pub const LINES: &[&Line] = &[
     &SERVICE_STARTED,
@@ -578,6 +600,11 @@ pub const LINES: &[&Line] = &[
     &FILES_REQUEST,
     &FILES_WRITE_ENDED,
     &CLIPBOARD_DISPLAY_CONNECTED,
+    &KERNEL_EVENTS_UNAVAILABLE,
+    &KERNEL_EVENTS_OPEN_STOPPED,
+    &HOST_INTERFACE_EVENTS_STOPPED,
+    &WATCH_FIELD_UNENCODABLE,
+    &WATCH_ROW_UNENCODABLE,
     &CLIENT_CONNECT_FAILED,
 ];
 

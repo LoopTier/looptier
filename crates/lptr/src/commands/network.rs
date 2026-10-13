@@ -5,9 +5,12 @@
 //! therefore holds the visible form of its value.
 
 use crate::commands::text::{COLUMN_GAP, pad_to, visible_one_line, width_of};
+use lptr::client::ClientError;
 use lptr::i18n::Catalog;
+use lptr::watch::{ListForm, WatchView, decode};
 use lptr_ipc::{
-    NetworkAddResult, NetworkListResult, NetworkLocalResult, NetworkPeersResult, NetworkShowResult,
+    ChangeBody, NetworkAddResult, NetworkListResult, NetworkLocalResult, NetworkPeerRow,
+    NetworkPeersResult, NetworkShowResult,
 };
 use std::fmt::Write;
 
@@ -30,31 +33,135 @@ pub fn print_network_list(cat: &Catalog, result: &NetworkListResult) {
 
 /// Print the `network local` output.
 pub fn print_network_local(cat: &Catalog, result: &NetworkLocalResult) {
-    println!("{}: {}", cat.get("label-state"), result.state);
-    if let Some(ref iface_type) = result.interface_type {
-        println!("{}: {}", cat.get("label-interface-type"), iface_type);
+    print!("{}", network_local_table(cat, result));
+}
+
+/// Print the `network local` output as JSON.
+///
+/// The keys are the fields of the reply, as stable English words. A
+/// field that the Service does not send stays away.
+pub fn print_network_local_json(result: &NetworkLocalResult) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&network_local_json(result)).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the local status, as `network local --json` prints it.
+pub fn network_local_json(result: &NetworkLocalResult) -> serde_json::Value {
+    serde_json::to_value(result).unwrap_or_default()
+}
+
+/// The keys of the `network local` result, in the order of its lines.
+const LOCAL_KEYS: [&str; 7] = [
+    "state",
+    "interface_type",
+    "interface_name",
+    "local_ip",
+    "discovered_count",
+    "permission_name",
+    "settings_path",
+];
+
+/// Build the lines of the `network local` output.
+///
+/// A key that the Service does not send prints no line.
+pub fn network_local_table(cat: &Catalog, result: &NetworkLocalResult) -> String {
+    let mut buf = String::new();
+    for key in LOCAL_KEYS {
+        if let Some(line) = local_line(cat, result, key) {
+            let _ = writeln!(buf, "{line}");
+        }
     }
-    if let Some(ref iface_name) = result.interface_name {
-        println!("{}: {}", cat.get("label-interface-name"), iface_name);
+    buf
+}
+
+/// The line of one key of the `network local` output, or `None` when
+/// the result holds no value for the key.
+fn local_line(cat: &Catalog, result: &NetworkLocalResult, key: &str) -> Option<String> {
+    let (label, value) = match key {
+        "state" => ("label-state", Some(result.state.clone())),
+        "interface_type" => ("label-interface-type", result.interface_type.clone()),
+        "interface_name" => ("label-interface-name", result.interface_name.clone()),
+        "local_ip" => ("label-local-ip", result.local_ip.clone()),
+        "discovered_count" => (
+            "label-discovery",
+            // The daemon sends the number. The client renders the line
+            // in the user's language.
+            result.discovered_count.map(|count| {
+                if count == 0 {
+                    cat.get("msg-discovery-no-point")
+                } else {
+                    cat.getn1("msg-discovery-points-nearby", "count", count as i64)
+                }
+            }),
+        ),
+        "permission_name" => ("label-permission", result.permission_name.clone()),
+        "settings_path" => ("label-settings-path", result.settings_path.clone()),
+        _ => return None,
+    };
+    value.map(|value| format!("{}: {value}", cat.get(label)))
+}
+
+/// The view of `network local --watch`.
+///
+/// Every change is a field change: one key of the result. On a pipe the
+/// line of a change is the line of the key, as the one-shot form prints
+/// it. A key that went away prints its label with `-`.
+#[derive(Debug, Default)]
+pub struct NetworkLocalWatch {
+    /// The result after the last change.
+    result: Option<NetworkLocalResult>,
+}
+
+impl WatchView for NetworkLocalWatch {
+    fn snapshot(&mut self, body: &[u8]) -> Result<serde_json::Value, ClientError> {
+        let result: NetworkLocalResult = decode(body)?;
+        let value = network_local_json(&result);
+        self.result = Some(result);
+        Ok(value)
     }
-    if let Some(ref ip) = result.local_ip {
-        println!("{}: {}", cat.get("label-local-ip"), ip);
-    }
-    if let Some(count) = result.discovered_count {
-        // The daemon sends the number. The client renders the line in
-        // the user's language.
-        let text = if count == 0 {
-            cat.get("msg-discovery-no-point")
-        } else {
-            cat.getn1("msg-discovery-points-nearby", "count", count as i64)
+
+    fn change(&mut self, cat: &Catalog, change: &ChangeBody) -> Result<Vec<String>, ClientError> {
+        let ChangeBody::Field { field, value } = change else {
+            return Ok(Vec::new());
         };
-        println!("{}: {text}", cat.get("label-discovery"));
+        let Some(result) = self.result.as_mut() else {
+            return Err(ClientError::Protocol(
+                "a change came before the snapshot".to_string(),
+            ));
+        };
+        match field.as_str() {
+            "state" => result.state = decode(value)?,
+            "interface_type" => result.interface_type = decode(value)?,
+            "interface_name" => result.interface_name = decode(value)?,
+            "local_ip" => result.local_ip = decode(value)?,
+            "discovered_count" => result.discovered_count = decode(value)?,
+            "permission_name" => result.permission_name = decode(value)?,
+            "settings_path" => result.settings_path = decode(value)?,
+            // A key of a later Service has no line here yet.
+            _ => return Ok(Vec::new()),
+        }
+        let line = local_line(cat, result, field).unwrap_or_else(|| {
+            let label = match field.as_str() {
+                "interface_type" => "label-interface-type",
+                "interface_name" => "label-interface-name",
+                "local_ip" => "label-local-ip",
+                "discovered_count" => "label-discovery",
+                "permission_name" => "label-permission",
+                "settings_path" => "label-settings-path",
+                _ => "label-state",
+            };
+            format!("{}: -", cat.get(label))
+        });
+        Ok(vec![line])
     }
-    if let Some(ref perm) = result.permission_name {
-        println!("{}: {}", cat.get("label-permission"), perm);
-    }
-    if let Some(ref path) = result.settings_path {
-        println!("{}: {}", cat.get("label-settings-path"), path);
+
+    fn write_table(&self, cat: &Catalog, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        match &self.result {
+            Some(result) => out.write_all(network_local_table(cat, result).as_bytes()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -101,6 +208,83 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
 /// away.
 pub fn print_network_peers(cat: &Catalog, result: &NetworkPeersResult) {
     print!("{}", format_network_peers(cat, result));
+}
+
+/// Print the `network peers` output as JSON.
+///
+/// The keys are the fields of the reply, as stable English words. The
+/// values stay raw, so a name keeps every byte that the node sent.
+pub fn print_network_peers_json(result: &NetworkPeersResult) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&network_peers_json(result)).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the peers, as `network peers --json` prints it.
+pub fn network_peers_json(result: &NetworkPeersResult) -> serde_json::Value {
+    serde_json::to_value(result).unwrap_or_default()
+}
+
+/// The JSON object of one peer, as `network peers --json` prints it.
+pub fn network_peer_json(peer: &NetworkPeerRow) -> serde_json::Value {
+    serde_json::to_value(peer).unwrap_or_default()
+}
+
+/// The headers of the columns of a peer: NAME, ADDRESS, and PRESENCE.
+pub fn peer_headers(cat: &Catalog) -> Vec<String> {
+    vec![
+        cat.get("header-peer-name"),
+        cat.header_address(),
+        cat.get("header-presence"),
+    ]
+}
+
+/// The cells of one peer, in the order of [`peer_headers`].
+///
+/// Every cell comes from the daemon of the network, so every cell holds
+/// its visible form.
+pub fn peer_cells(_cat: &Catalog, peer: &NetworkPeerRow) -> Vec<String> {
+    vec![
+        visible_one_line(&peer.name),
+        visible_one_line(&peer.address),
+        visible_one_line(&peer.presence),
+    ]
+}
+
+/// Set the `state` field of the peers and name its line.
+fn peers_field(
+    cat: &Catalog,
+    result: &mut NetworkPeersResult,
+    field: &str,
+    value: &[u8],
+) -> Result<Option<String>, ClientError> {
+    if field != "state" {
+        return Ok(None);
+    }
+    result.state = decode(value)?;
+    Ok(Some(format!(
+        "{}: {}",
+        cat.get("label-state"),
+        result.state
+    )))
+}
+
+/// The parts of `network peers` that its watch needs.
+///
+/// The key of a row is the overlay address of the peer. The `state` of
+/// the profile is a field.
+pub fn network_peers_form() -> ListForm<NetworkPeersResult, NetworkPeerRow> {
+    ListForm {
+        rows: |result| &mut result.peers,
+        key: |peer| peer.address.clone(),
+        json: network_peers_json,
+        row_json: network_peer_json,
+        table: format_network_peers,
+        headers: peer_headers,
+        cells: peer_cells,
+        field: peers_field,
+    }
 }
 
 /// Format the `network peers` output as a displayable string.

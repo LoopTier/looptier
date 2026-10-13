@@ -13,7 +13,7 @@
 #![cfg(feature = "net-easytier")]
 
 use crate::TransportError;
-use crate::stack::{NetworkStack, OverlayPeer, StackState};
+use crate::stack::{NetworkStack, OverlayPeer, PeerSink, PeerUpdate, StackState};
 use easytier_ffi::{DataPlaneCompletion, DataPlaneSocketAddr};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -156,6 +156,11 @@ fn spawn_completion_dispatcher(state: Arc<SessionState>) -> Result<(), Transport
 /// One embedded EasyTier instance with a long-lived data-plane session.
 pub struct EasytierNode {
     inst_name: String,
+    /// The instance identifier of this instance.
+    ///
+    /// A peer notice of the core names its instance. The peer watch of
+    /// the node follows the notices of this identifier.
+    instance_id: [u8; 16],
     session: Arc<SessionState>,
     /// The network secret of this instance.
     ///
@@ -172,6 +177,10 @@ pub struct EasytierNode {
     /// close a second time, on its own thread. The service would then
     /// wait for the full close at the end of the process.
     close_started: std::sync::atomic::AtomicBool,
+    /// The peer observers of the peer watches of this node.
+    ///
+    /// The close drops them. The thread of each watch then ends.
+    peer_observers: Mutex<Vec<easytier_core::events::PeerObserverHandle>>,
 }
 
 /// The bound for the start check in [`EasytierNode::join`].
@@ -299,25 +308,11 @@ fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
             Some(r) => r,
             None => continue,
         };
-        // A public server relays a foreign network. It is no member of
-        // this network, so it is no overlay peer and no dial target.
-        // Skip it, and skip every other route without an address.
-        if route
+        let public_server = route
             .pointer("/feature_flag/is_public_server")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let address = match route.get("ipv4_addr").and_then(inet_to_ip) {
-            Some(ip) => ip.to_string(),
-            None => continue,
-        };
-        let name = route
-            .get("hostname")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or(false);
+        let name = route.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
         // An entry carries a live route, so the peer is reachable. A
         // direct connection or a relay hop both count as online.
         let direct = entry
@@ -328,14 +323,67 @@ fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
             .get("cost")
             .and_then(|v| v.as_i64())
             .is_some_and(|cost| cost > 0);
-        let online = direct || routed;
-        result.push(OverlayPeer {
+        result.extend(peer_row(
             name,
-            address,
-            presence: if online { "online" } else { "offline" }.to_string(),
-        });
+            route.get("ipv4_addr").and_then(inet_to_ip),
+            public_server,
+            direct || routed,
+        ));
     }
     result
+}
+
+/// Build one overlay peer row from the fields of one route.
+///
+/// A public server relays a foreign network. It is no member of this
+/// network, so it is no overlay peer and no dial target. The function
+/// skips it, and it skips every other route without an address.
+fn peer_row(
+    name: &str,
+    address: Option<IpAddr>,
+    public_server: bool,
+    online: bool,
+) -> Option<OverlayPeer> {
+    if public_server {
+        return None;
+    }
+    let address = address?;
+    Some(OverlayPeer {
+        name: name.to_string(),
+        address: address.to_string(),
+        presence: if online { "online" } else { "offline" }.to_string(),
+    })
+}
+
+/// Map the route list of one route notice to the peers and the state of
+/// the node.
+///
+/// The notice carries no connection data, so the hop count alone marks a
+/// peer online. A route in the list always has a hop count above zero.
+/// The state follows the rule of [`state_from_info`]: a node with a
+/// route has joined.
+fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate {
+    PeerUpdate {
+        state: if routes.is_empty() {
+            StackState::Connecting
+        } else {
+            StackState::Joined
+        },
+        peers: routes
+            .iter()
+            .filter_map(|route| {
+                peer_row(
+                    &route.hostname,
+                    route
+                        .ipv4_addr
+                        .filter(|address| !address.is_unspecified())
+                        .map(IpAddr::V4),
+                    route.public_server,
+                    route.cost > 0,
+                )
+            })
+            .collect(),
+    }
 }
 
 /// Delete an EasyTier instance on a plain OS thread (the FFI calls
@@ -417,10 +465,15 @@ impl EasytierNode {
             });
         }
 
+        let instance_id = new_instance_id()?;
         let mut config = toml::map::Map::new();
         config.insert(
             "instance_name".into(),
             toml::Value::String(inst_name.into()),
+        );
+        config.insert(
+            "instance_id".into(),
+            toml::Value::String(uuid_text(&instance_id)),
         );
         // The config schema keeps the network name and the secret in a
         // `network_identity` table. The parser ignores an unknown
@@ -577,37 +630,122 @@ impl EasytierNode {
 
         Ok(Self {
             inst_name: inst_name.to_string(),
+            instance_id,
             session,
             secret: secret.to_string(),
             close_started: std::sync::atomic::AtomicBool::new(false),
+            peer_observers: Mutex::new(Vec::new()),
         })
+    }
+}
+
+/// A new random instance identifier, in the form of a version 4 UUID.
+fn new_instance_id() -> Result<[u8; 16], TransportError> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(|error| TransportError::Io {
+        context: "easytier instance identifier".into(),
+        source: std::io::Error::other(error.to_string()),
+    })?;
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Ok(id)
+}
+
+/// The text form of a UUID: 8-4-4-4-12 hexadecimal digits.
+fn uuid_text(id: &[u8; 16]) -> String {
+    let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// Map the collected instance info to the state of the node.
+fn state_from_info(info: &serde_json::Value, secret: &str) -> StackState {
+    // The instance runs its start task after the start call returns, so
+    // a start failure reaches the caller only here.
+    if let Some(reason) = error_from_info(info, secret) {
+        return StackState::Error(reason);
+    }
+    // The stack adds a route for every reachable peer. An empty route
+    // table means the node still looks for the network. A node that is
+    // not running yet reports no route either. The run flag therefore
+    // needs no branch of its own.
+    let routed = info
+        .get("routes")
+        .and_then(|v| v.as_array())
+        .is_some_and(|routes| !routes.is_empty());
+    if routed {
+        StackState::Joined
+    } else {
+        StackState::Connecting
+    }
+}
+
+/// Give the sink one update per route notice of the node.
+///
+/// Each message on `notices` is one peer notice of the core. The core
+/// gives the notices of every instance in the process. Only a notice that
+/// names `instance_id` belongs to the node. A route notice of the node
+/// carries a copy of its route list. The call builds one update from that
+/// copy alone and gives it to the sink. It never reads the node, so a
+/// later state never stands in for an earlier notice. Other notices give
+/// no update: the peer rows come from the route list. The call returns
+/// when every sender of `notices` is gone. It blocks, so a caller runs it
+/// on its own thread.
+fn follow_notices(
+    notices: &std::sync::mpsc::Receiver<easytier_core::events::PeerNotice>,
+    instance_id: [u8; 16],
+    sink: &PeerSink,
+) {
+    for notice in notices.iter() {
+        if notice.instance_id != instance_id {
+            continue;
+        }
+        if let easytier_core::events::PeerNoticeKind::RoutesChanged(routes) = &notice.kind {
+            sink.send(update_from_routes(routes));
+        }
     }
 }
 
 impl NetworkStack for EasytierNode {
     fn state_sync(&self) -> StackState {
-        let info = match collect_info_sync(&self.inst_name) {
-            Some(v) => v,
-            None => return StackState::Connecting,
-        };
-        // The instance runs its start task after the start call
-        // returns, so a start failure reaches the caller only here.
-        if let Some(reason) = error_from_info(&info, &self.secret) {
-            return StackState::Error(reason);
+        match collect_info_sync(&self.inst_name) {
+            Some(info) => state_from_info(&info, &self.secret),
+            None => StackState::Connecting,
         }
-        // The stack adds a route for every reachable peer. An empty
-        // route table means the node still looks for the network. A
-        // node that is not running yet reports no route either, so the
-        // run flag needs no branch of its own.
-        let routed = info
-            .get("routes")
-            .and_then(|v| v.as_array())
-            .is_some_and(|routes| !routes.is_empty());
-        if routed {
-            StackState::Joined
-        } else {
-            StackState::Connecting
+    }
+
+    /// Follow the peer notices of the node.
+    ///
+    /// The core gives every peer notice of every instance in the process
+    /// to its observers. A route notice carries a copy of the route list.
+    /// A new observer first gets the last list of each running instance.
+    /// A thread turns each route notice of this node into one update for
+    /// the sink. It never reads the node. The close of the node drops
+    /// the observer. The thread then ends.
+    fn watch_peers(&self, sink: PeerSink) -> bool {
+        // The core sends each notice into the channel of the observer. A
+        // send never blocks a core task.
+        let (observer, notices) = easytier_core::events::observe_peer_notices();
+        let instance_id = self.instance_id;
+        let spawned = std::thread::Builder::new()
+            .name("et-peers".into())
+            .spawn(move || {
+                follow_notices(&notices, instance_id, &sink);
+            });
+        if spawned.is_err() {
+            return false;
         }
+        self.peer_observers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(observer);
+        true
     }
 
     fn self_addrs_sync(&self) -> Vec<IpAddr> {
@@ -872,6 +1010,11 @@ impl NetworkStack for EasytierNode {
         Box::pin(async move {
             self.close_started
                 .store(true, std::sync::atomic::Ordering::Release);
+            // The peer watches end with their observers.
+            self.peer_observers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             let closed =
                 tokio::task::spawn_blocking(move || close_node_resources(&inst_name, &session))
                     .await;
@@ -1328,8 +1471,10 @@ fn parse_ipv4_addr(addr: &str, port: u16) -> Result<DataPlaneSocketAddr, Transpo
 
 #[cfg(test)]
 mod tests {
-    use super::{EasytierNode, collect_info_sync, peers_from_info, scrub_secret};
-    use crate::stack::NetworkStack;
+    use super::{EasytierNode, collect_info_sync, follow_notices, peers_from_info, scrub_secret};
+    use crate::stack::{NetworkStack, PeerSink, PeerUpdate, StackState};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
 
     /// The instance name of the close mark test.
     const CLOSE_MARK_INSTANCE: &str = "lptr-close-mark-test";
@@ -1378,6 +1523,162 @@ mod tests {
             collect_info_sync(CLOSE_MARK_INSTANCE).is_none(),
             "the drop must delete the instance of an unpolled close future"
         );
+    }
+
+    /// One route notice of one instance with the given addresses.
+    fn route_notice(instance: u8, addresses: &[[u8; 4]]) -> easytier_core::events::PeerNotice {
+        easytier_core::events::PeerNotice {
+            instance_id: [instance; 16],
+            network_name: "net".to_string(),
+            kind: easytier_core::events::PeerNoticeKind::RoutesChanged(
+                addresses
+                    .iter()
+                    .enumerate()
+                    .map(|(index, address)| easytier_core::events::PeerRoute {
+                        peer_id: index as u32 + 2,
+                        hostname: format!("node-{}", address[3]),
+                        ipv4_addr: Some(std::net::Ipv4Addr::from(*address)),
+                        cost: 1,
+                        public_server: false,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Each route notice of the node gives one update, built from the
+    /// list that the notice carries. A burst with no wait between the
+    /// notices keeps every list: an add and then a remove give both
+    /// updates. Other notices and other instances of the same network
+    /// give none. The end of the notices ends the follower.
+    ///
+    /// Falsification: skip the `send` call in `follow_notices`. The
+    /// update list stays empty and goes RED. Or drop the instance check
+    /// in `follow_notices`, the filter of the production watch. The list
+    /// of the other instance then reaches the sink, and the case goes RED.
+    #[test]
+    fn each_route_notice_gives_one_update_with_its_own_list() {
+        let (sender, notices) = mpsc::channel();
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&updates);
+        let sink = PeerSink::new(move |update: PeerUpdate| {
+            let addresses: Vec<String> =
+                update.peers.into_iter().map(|peer| peer.address).collect();
+            seen.lock()
+                .expect("the updates")
+                .push((update.state, addresses));
+        });
+        // The whole burst waits in the channel before the follower runs.
+        let burst = [
+            route_notice(1, &[]),
+            easytier_core::events::PeerNotice {
+                instance_id: [1; 16],
+                network_name: "net".to_string(),
+                kind: easytier_core::events::PeerNoticeKind::PeerAdded(2),
+            },
+            route_notice(1, &[[198, 51, 100, 2]]),
+            route_notice(2, &[[198, 51, 100, 9]]),
+            route_notice(1, &[]),
+        ];
+        for notice in burst {
+            sender.send(notice).expect("a notice");
+        }
+        drop(sender);
+        follow_notices(&notices, [1; 16], &sink);
+        assert_eq!(
+            *updates.lock().expect("the updates"),
+            [
+                (StackState::Connecting, Vec::<String>::new()),
+                (StackState::Joined, vec!["198.51.100.2".to_string()]),
+                (StackState::Connecting, Vec::new()),
+            ],
+            "one update per route notice of the node, in order"
+        );
+    }
+
+    /// A new instance identifier is a version 4 UUID, and its text form
+    /// has the five groups of a UUID.
+    #[test]
+    fn an_instance_identifier_is_a_random_uuid() {
+        let first = super::new_instance_id().expect("an identifier");
+        let second = super::new_instance_id().expect("an identifier");
+        assert_ne!(first, second, "two identifiers differ");
+        assert_eq!(first[6] >> 4, 4, "version 4");
+        assert_eq!(first[8] >> 6, 2, "the RFC variant");
+        assert_eq!(
+            super::uuid_text(&[0xab; 16]),
+            "abababab-abab-abab-abab-abababababab"
+        );
+    }
+
+    /// The instance name of the seed of the peer watch test.
+    const WATCH_SEED_INSTANCE: &str = "lptr-peer-watch-seed";
+    /// The instance name of the joiner of the peer watch test.
+    const WATCH_JOIN_INSTANCE: &str = "lptr-peer-watch-joiner";
+    /// The virtual address of the joiner of the peer watch test.
+    const WATCH_JOIN_ADDR: &str = "198.51.100.32";
+
+    /// The peer watch of a seed shows a joiner come and go.
+    ///
+    /// Two nodes of one network run in this process. The seed listens on
+    /// the port of every seed. The watch of the seed must report the
+    /// joiner after its join and must drop it after its close. The case
+    /// reads only what the watch reports. It never reads the node.
+    #[test]
+    fn lan_peer_watch_follows_a_join_and_a_leave() {
+        let seed = EasytierNode::join(
+            WATCH_SEED_INSTANCE,
+            "lptr-peer-watch-net",
+            "the-secret-of-the-peer-watch-test",
+            None,
+            Some("198.51.100.31"),
+        )
+        .expect("the seed must start");
+        let (sender, updates) = mpsc::channel::<Vec<String>>();
+        let sender = Mutex::new(sender);
+        assert!(
+            seed.watch_peers(PeerSink::new(move |update: PeerUpdate| {
+                let addresses = update.peers.into_iter().map(|peer| peer.address).collect();
+                let _ = sender.lock().expect("the sender").send(addresses);
+            })),
+            "the node offers a peer watch"
+        );
+        let joiner = EasytierNode::join(
+            WATCH_JOIN_INSTANCE,
+            "lptr-peer-watch-net",
+            "the-secret-of-the-peer-watch-test",
+            Some("tcp://127.0.0.1:21010"),
+            Some(WATCH_JOIN_ADDR),
+        )
+        .expect("the joiner must start");
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let peers = updates
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("the watch reports the joiner; seen {seen:?}"));
+            let found = peers.iter().any(|address| address == WATCH_JOIN_ADDR);
+            seen.push(peers);
+            if found {
+                break;
+            }
+        }
+
+        drop(joiner);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let peers = updates
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("the watch drops the joiner; seen {seen:?}"));
+            let gone = !peers.iter().any(|address| address == WATCH_JOIN_ADDR);
+            seen.push(peers);
+            if gone {
+                break;
+            }
+        }
+        drop(seed);
     }
 
     /// Build one peer_route_pair fixture.

@@ -14,6 +14,7 @@ pub mod process;
 pub mod router;
 /// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
+pub mod watch;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use ipc_server::FilesInputHold;
@@ -32,7 +33,7 @@ use lptr_identity::keystore::{
 use lptr_identity::{DeviceId, DeviceSigner};
 use lptr_ipc::{
     IpcError, LinkDirection, ProcessEnd, ProcessInfo, SelfInfo, ServiceInfoResult, StatusDiscovery,
-    StatusLinks, StatusPoint, StatusRequests, StatusResult, StatusService, TransportErrorInfo,
+    StatusPoint, StatusRequests, StatusResult, StatusService, TransportErrorInfo,
     TransportErrorKind,
 };
 use lptr_transport::TransportError;
@@ -41,7 +42,7 @@ use lptr_trust::store::{FailureCounter, TrustStore};
 use lptr_trust::wire::ResponderDecision;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 // Re-export KeyStoreError so the CLI can match on error variants.
@@ -689,6 +690,11 @@ pub struct Daemon {
     files_put_ahead: std::sync::atomic::AtomicU64,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
+    /// The change hub of the watches.
+    ///
+    /// Every state source publishes its change events here. A watch
+    /// reads them in sequence order.
+    changes: Arc<watch::ChangeHub>,
     /// The dial gate of each peer.
     ///
     /// One command of this Point dials a peer at a time. A second
@@ -702,6 +708,43 @@ pub struct Daemon {
     /// file. The lock holds that transaction, so two records of one
     /// Service never drop each other.
     route_write: Arc<tokio::sync::Mutex<()>>,
+    /// The reader of the host interfaces.
+    ///
+    /// Production reads the host with `local_status::probe_local`. A
+    /// test replaces the reader, so a case sets the interface state that
+    /// the Service reads.
+    local_probe: Mutex<network::local_watch::ProbeFn>,
+    /// Whether a test replaced the reader of the host interfaces.
+    ///
+    /// The follower then takes its readings from the test, not from the
+    /// kernel.
+    local_injected: std::sync::atomic::AtomicBool,
+    /// The source gate of the host interface readings.
+    ///
+    /// Every reader of the host holds it from the read through the
+    /// publish in the registry. The readers are the follower, the
+    /// snapshot of a `network local` watch, and each one-shot command.
+    /// The snapshot holds it through its mark as well. The registry
+    /// therefore publishes the readings in the order of the reads.
+    local_gate: tokio::sync::Mutex<()>,
+    /// The count of the Session requests of the commands: each take or
+    /// dial of a Session of a Point.
+    dial_count: std::sync::atomic::AtomicU64,
+    /// The count of the latency probes of `ping` and of the path list.
+    probe_count: std::sync::atomic::AtomicU64,
+    /// The follower of the host interface events, while a watch holds
+    /// it.
+    local_watch: Mutex<std::sync::Weak<network::local_watch::LocalWatch>>,
+    /// The peers and the state that each overlay node reported last,
+    /// keyed by profile ID.
+    ///
+    /// A node with a peer subscription fills its entry. The lock guards
+    /// the entry and the publish of its change event.
+    overlay_peers: Arc<Mutex<HashMap<String, watch::PeerSet>>>,
+    /// The next open of the kernel source of the host interface events
+    /// fails. Test use only.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+    local_open_fails: std::sync::atomic::AtomicBool,
     /// The armed step pauses of the Service. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     step_pauses: session_lifecycle::StepPauses,
@@ -1910,6 +1953,24 @@ impl Daemon {
         data_dir: PathBuf,
         hostname: &dyn HostnameProvider,
     ) -> Result<Self, DaemonError> {
+        Self::start_with_queue(data_dir, hostname, lptr_ipc::WATCH_QUEUE_EVENTS)
+    }
+
+    /// Start the daemon with a lower event bound of each watch. Test use
+    /// only.
+    ///
+    /// A case then reaches the lag end of a watch with few events.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn start_with_watch_queue(data_dir: PathBuf, events: usize) -> Result<Self, DaemonError> {
+        Self::start_with_queue(data_dir, &SystemHostname, events)
+    }
+
+    /// Start the daemon with a hostname provider and a watch bound.
+    fn start_with_queue(
+        data_dir: PathBuf,
+        hostname: &dyn HostnameProvider,
+        watch_queue: usize,
+    ) -> Result<Self, DaemonError> {
         // Install the LoopTier crypto provider before anything else.
         // The workspace unifies the rustls features `ring` and `aws_lc_rs`,
         // because EasyTier brings `ring`. With both features on,
@@ -1926,7 +1987,7 @@ impl Daemon {
         store.check_integrity()?;
 
         let identity = store.load_or_create(hostname)?;
-        Self::with_identity(data_dir, identity)
+        Self::with_identity(data_dir, identity, watch_queue)
     }
 
     /// Start the daemon with a signer that another crate holds.
@@ -1952,14 +2013,20 @@ impl Daemon {
         let store = FileKeyStore::new(data_dir.clone());
         store.check_integrity_with_signer(signer_type, &signer.public_key())?;
         let identity = store.load_or_create_with_signer(signer_type, signer, display_name)?;
-        Self::with_identity(data_dir, identity)
+        Self::with_identity(data_dir, identity, lptr_ipc::WATCH_QUEUE_EVENTS)
     }
 
     /// Build the daemon state around one identity.
     ///
     /// Every constructor ends here. The identity decides the Device ID of
-    /// the link manager and of the session table.
-    fn with_identity(data_dir: PathBuf, identity: DeviceIdentity) -> Result<Self, DaemonError> {
+    /// the link manager and of the session table. `watch_queue` is the
+    /// event bound of each watch.
+    fn with_identity(
+        data_dir: PathBuf,
+        identity: DeviceIdentity,
+        watch_queue: usize,
+    ) -> Result<Self, DaemonError> {
+        let changes = Arc::new(watch::ChangeHub::with_queue(watch_queue));
         let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
         let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
         let link_manager = Arc::new(Mutex::new(LinkManager::new(
@@ -1971,15 +2038,23 @@ impl Daemon {
         let sessions = Arc::new(Mutex::new(lptr_secure::session::SessionTable::new(
             identity.device_id().clone(),
         )));
-
+        let discovery_cache = Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new()));
         let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(
             data_dir.clone(),
         )));
+        watch::install_sinks(
+            &changes,
+            &trust_store,
+            &link_manager,
+            &discovery_cache,
+            &network_registry,
+        );
 
         // The Service serves the terminal capability from its start.
         // The registry of the providers holds it. The stream gate then
         // admits a terminal stream of a peer that holds a grant.
         let processes = Arc::new(ProcessRegistry::new());
+        processes.set_changes(Arc::clone(&changes));
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
         // The clipboard capability starts its platform actor here. The
         // trusted Point records resolve the short ID of an origin mark.
@@ -2018,7 +2093,7 @@ impl Daemon {
             sessions,
             decision_registry: Arc::new(InboundDecisionRegistry::new()),
             outbound_cancel_registry: Arc::new(OutboundCancelRegistry::new()),
-            discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
+            discovery_cache,
             session_channels: Arc::new(Mutex::new(HashMap::new())),
             session_admissions: Mutex::new(HashMap::new()),
             session_tasks: session_lifecycle::SessionTasks::new(),
@@ -2047,8 +2122,18 @@ impl Daemon {
             files,
             files_put_ahead: std::sync::atomic::AtomicU64::new(0),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
+            changes,
             dial_gates: Mutex::new(HashMap::new()),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
+            local_probe: Mutex::new(Arc::new(network::local_status::probe_local)),
+            local_injected: std::sync::atomic::AtomicBool::new(false),
+            local_gate: tokio::sync::Mutex::new(()),
+            dial_count: std::sync::atomic::AtomicU64::new(0),
+            probe_count: std::sync::atomic::AtomicU64::new(0),
+            local_watch: Mutex::new(std::sync::Weak::new()),
+            overlay_peers: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+            local_open_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             step_pauses: session_lifecycle::StepPauses::default(),
             #[cfg(any(test, feature = "test-util"))]
@@ -2079,7 +2164,11 @@ impl Daemon {
         let store = FileKeyStore::new(data_dir.clone());
         store.check_integrity()?;
         match store.load()? {
-            Some(identity) => Ok(Some(Self::with_identity(data_dir, identity)?)),
+            Some(identity) => Ok(Some(Self::with_identity(
+                data_dir,
+                identity,
+                lptr_ipc::WATCH_QUEUE_EVENTS,
+            )?)),
             None => Ok(None),
         }
     }
@@ -2444,6 +2533,219 @@ impl Daemon {
         &self.advertising
     }
 
+    /// The change hub of the watches.
+    pub fn changes(&self) -> &Arc<watch::ChangeHub> {
+        &self.changes
+    }
+
+    /// The reader of the host interfaces.
+    pub fn local_probe(&self) -> network::local_watch::ProbeFn {
+        let probe = self
+            .local_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&probe)
+    }
+
+    /// Replace the reader of the host interfaces. Test use only.
+    ///
+    /// A case then sets the interface state that the Service reads, and
+    /// it counts the reads. The follower of the interface events then
+    /// takes its readings from [`Daemon::nudge_local_interfaces`], not
+    /// from the kernel.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_local_probe(&self, probe: network::local_watch::ProbeFn) {
+        *self
+            .local_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = probe;
+        self.local_injected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a test replaced the reader of the host interfaces.
+    pub(crate) fn local_reader_injected(&self) -> bool {
+        self.local_injected
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count one Session request of a command.
+    pub(crate) fn note_dial(&self) {
+        self.dial_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Count one latency probe of `ping` or of the path list.
+    pub(crate) fn note_probe(&self) {
+        self.probe_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The count of the Session requests of the commands so far. Each
+    /// take or dial of a Session of a Point counts. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn dial_count(&self) -> u64 {
+        self.dial_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The count of the latency probes of `ping` and of the path list so
+    /// far. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn probe_count(&self) -> u64 {
+        self.probe_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The source gate of the host interface readings.
+    pub(crate) fn local_gate(&self) -> &tokio::sync::Mutex<()> {
+        &self.local_gate
+    }
+
+    /// Give a one-shot reading of the host to the running follower of the
+    /// host interface events.
+    ///
+    /// The caller holds the source gate. The follower keeps the reading
+    /// and publishes it when it changed. The answer is false when no
+    /// follower with a source runs. The caller then gives the reading to
+    /// the registry itself.
+    pub(crate) fn give_local_reading(&self, reading: &network::local_status::LocalProbe) -> bool {
+        let running = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        running.is_some_and(|running| running.take_reading(self, reading))
+    }
+
+    /// The last reading of the running follower of the host interface
+    /// events. `None` means that no follower with a source runs.
+    #[cfg(test)]
+    pub(crate) fn followed_local_reading(&self) -> Option<network::local_status::LocalProbe> {
+        let running = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        running.and_then(|running| running.reading())
+    }
+
+    /// Hold the follower of the host interface events.
+    ///
+    /// The first holder starts the follower and waits for its first
+    /// reading. Every later holder shares it. The drop of the last holder
+    /// ends it. A follower that ended goes to no new holder: the holder
+    /// starts a fresh one. The caller holds the source gate, so two first
+    /// holders never start two followers.
+    pub(crate) async fn follow_local_interfaces(
+        self: &Arc<Self>,
+    ) -> Arc<network::local_watch::LocalWatch> {
+        let running = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .filter(|running| !running.ended());
+        if let Some(running) = running {
+            return running;
+        }
+        network::local_watch::LocalWatch::start(self, |started| {
+            *self
+                .local_watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(started);
+        })
+        .await
+    }
+
+    /// Report one host interface event to the running follower. Test use
+    /// only.
+    ///
+    /// The reading stands for the fresh read of the host at one kernel
+    /// notice. The answer is whether a follower runs and takes the
+    /// reading.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn nudge_local_interfaces(&self, reading: network::local_status::LocalProbe) -> bool {
+        let running = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        running.is_some_and(|running| running.inject(reading))
+    }
+
+    /// Make the next open of the kernel source of the host interface
+    /// events fail. Test use only.
+    ///
+    /// The follower that the open starts then counts as failed. A watch
+    /// that gets it ends with the lag end, and the next holder starts a
+    /// fresh follower.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+    pub fn fail_next_local_open(&self) {
+        self.local_open_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Take the armed failure of the next open of the kernel source.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+    pub(crate) fn take_local_open_failure(&self) -> bool {
+        self.local_open_fails
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Take the armed failure of the next open of the kernel source. A
+    /// build without the test hooks arms none.
+    #[cfg(all(target_os = "linux", not(any(test, feature = "test-util"))))]
+    pub(crate) fn take_local_open_failure(&self) -> bool {
+        false
+    }
+
+    /// Make the source of the running follower fail. Test use only.
+    ///
+    /// The follower acts as at a failed kernel socket or a failed dump.
+    /// It ends every open `network local` watch with the lag end and
+    /// forgets its reading. The answer is whether a follower runs and
+    /// takes the failure.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_local_interface_events(&self) -> bool {
+        let running = self
+            .local_watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        running.is_some_and(|running| running.inject_failure())
+    }
+
+    /// The peers and the state that each overlay node reported last.
+    pub(crate) fn overlay_peers(&self) -> &Arc<Mutex<HashMap<String, watch::PeerSet>>> {
+        &self.overlay_peers
+    }
+
+    /// Follow the peer changes of one overlay node.
+    ///
+    /// A node with a peer subscription then fills the entry of its
+    /// profile and publishes one change event per report. A node
+    /// without a subscription leaves no entry.
+    pub(crate) fn follow_peers(
+        &self,
+        profile_id: &str,
+        stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    ) {
+        watch::follow_peers(
+            &self.changes,
+            &self.overlay_peers,
+            profile_id,
+            stack.as_ref(),
+        );
+    }
+
+    /// The lock of the route records.
+    ///
+    /// A record of a route holds it over the load, the change, and the
+    /// save of the hint file. A reader that holds it reads no half
+    /// written record.
+    pub(crate) fn route_write(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.route_write
+    }
+
     /// Return the overlay pre-handshake semaphore.
     pub fn overlay_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.overlay_semaphore
@@ -2496,6 +2798,7 @@ impl Daemon {
         // The wait for the lock runs here, so the records take the
         // lock in the order of the calls.
         let guard = Arc::clone(&self.route_write).lock_owned().await;
+        let changes = Arc::clone(&self.changes);
         let written = tokio::task::spawn_blocking(move || {
             // The blocking thread owns the guard. The lock therefore
             // stands until this write ends, even when the caller
@@ -2508,7 +2811,14 @@ impl Daemon {
                 .as_secs();
             let added = if added == 0 { now } else { added };
             hints.put(&device, &profile_id, &address, port, now, added);
-            hints.save()
+            hints.save()?;
+            // The guard still stands, so the event of this record comes
+            // before the event of the next record.
+            changes.publish(watch::Change::Hints {
+                hints: watch::hint_rows(&hints, &device),
+                device,
+            });
+            Ok(())
         })
         .await;
         match written {
@@ -3161,7 +3471,7 @@ impl Daemon {
                         } else {
                             let handle =
                                 self.spawn_overlay_accept(Arc::clone(&stack), profile.id.clone());
-                            os.stacks.insert(profile.id.clone(), stack);
+                            os.stacks.insert(profile.id.clone(), Arc::clone(&stack));
                             if let Some(h) = handle {
                                 os.tasks.push(h);
                             }
@@ -3173,6 +3483,7 @@ impl Daemon {
                     if !inserted {
                         break;
                     }
+                    self.follow_peers(&profile.id, &stack);
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Joining, None);
                     }
@@ -3258,6 +3569,7 @@ impl Daemon {
     pub fn set_advertising(&self, active: bool) {
         if let Ok(mut v) = self.advertising.lock() {
             *v = active;
+            self.changes.publish(watch::Change::Advertising(active));
         }
     }
 
@@ -3289,7 +3601,8 @@ impl Daemon {
     ///
     /// Checks the shutdown flag under the same lock acquisition so
     /// tests respect the shutdown invariant. Returns `true` when the
-    /// stack was inserted.
+    /// stack was inserted. A stack with a peer subscription then reports
+    /// its peers to the Service, as a stack of `network add` does.
     #[cfg(any(test, feature = "test-util"))]
     pub fn insert_test_stack(
         &self,
@@ -3300,11 +3613,12 @@ impl Daemon {
             if os.shutting_down {
                 return false;
             }
-            os.stacks.insert(profile_id, stack);
-            true
+            os.stacks.insert(profile_id.clone(), Arc::clone(&stack));
         } else {
-            false
+            return false;
         }
+        self.follow_peers(&profile_id, &stack);
+        true
     }
 
     /// Push one accept task into the overlay state (test path).
@@ -3365,7 +3679,15 @@ impl Daemon {
             channels.clear();
         }
         if let Ok(mut sessions) = self.sessions.lock() {
+            let peers: Vec<DeviceId> = sessions
+                .iter()
+                .chain(sessions.iter_draining())
+                .map(|session| session.peer().clone())
+                .collect();
             *sessions = lptr_secure::session::SessionTable::new(self.identity.device_id().clone());
+            for peer in peers {
+                self.changes.publish_session(&sessions, &peer);
+            }
         }
     }
 
@@ -3500,17 +3822,16 @@ impl Daemon {
     /// The process count is the number of rows of `process list`. The
     /// caller brings the mirror of the holder up to date first.
     pub fn status_result(&self) -> StatusResult {
+        self.status_from(&watch::StatusSets::read(self))
+    }
+
+    /// Build the status overview from the sets behind its counts.
+    ///
+    /// The one-shot `status` and the snapshot of a `status` watch both
+    /// build their reply here. The two forms therefore count alike.
+    pub fn status_from(&self, sets: &watch::StatusSets) -> StatusResult {
         let info = self.self_info();
         let uptime = self.started_at.elapsed().as_secs();
-        let links = self.link_counts();
-        let pending = self
-            .link_manager
-            .lock()
-            .map(|manager| manager.open_requests())
-            .unwrap_or(0);
-        let sessions = self.sessions.lock().map(|table| table.len()).unwrap_or(0);
-        let advertising = self.advertising.lock().map(|v| *v).unwrap_or(false);
-
         StatusResult {
             point: StatusPoint {
                 id: info.device_id.clone(),
@@ -3524,11 +3845,15 @@ impl Daemon {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 uptime_seconds: uptime,
             },
-            links,
-            requests: StatusRequests { pending },
-            sessions,
-            processes: self.processes.row_count(),
-            discovery: StatusDiscovery { advertising },
+            links: sets.links(),
+            requests: StatusRequests {
+                pending: sets.pending(),
+            },
+            sessions: sets.sessions(),
+            processes: sets.processes(),
+            discovery: StatusDiscovery {
+                advertising: sets.advertising(),
+            },
         }
     }
 
@@ -3545,31 +3870,9 @@ impl Daemon {
     ///
     /// A Point with both markers counts in both directions. A linked
     /// Point is online when [`Daemon::is_peer_online`] says so.
-    fn link_counts(&self) -> StatusLinks {
-        let Ok(store) = self.trust_store.lock() else {
-            return StatusLinks {
-                control: 0,
-                grant: 0,
-                online: 0,
-            };
-        };
-        let mut counts = StatusLinks {
-            control: 0,
-            grant: 0,
-            online: 0,
-        };
-        for record in store.peers() {
-            if record.control_link.is_some() {
-                counts.control += 1;
-            }
-            if record.control_grant.is_some() {
-                counts.grant += 1;
-            }
-            if self.is_peer_online(&record.device_id) {
-                counts.online += 1;
-            }
-        }
-        counts
+    #[cfg(test)]
+    fn link_counts(&self) -> lptr_ipc::StatusLinks {
+        watch::StatusSets::read(self).links()
     }
 
     /// Return true when a linked peer is online (has a session or is in
@@ -4169,6 +4472,11 @@ struct SessionTaskContext {
     /// simulation lowers the bound, so a case reads a stalled peer
     /// without a long wait.
     write_stall: Duration,
+    /// The change hub of the Service that admitted this Session.
+    ///
+    /// The loop publishes the removal of its table entry there. Only a
+    /// test entry point of the loop builds a Session without a hub.
+    changes: Option<Arc<watch::ChangeHub>>,
     /// The hold of the dialer before each credit frame. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     credit_hold: Option<Duration>,
@@ -4216,6 +4524,7 @@ impl SessionTaskContext {
             cancel: None,
             peer_close: None,
             write_stall: Duration::from_secs(SESSION_WRITE_STALL_SECS),
+            changes: None,
             #[cfg(any(test, feature = "test-util"))]
             credit_hold: None,
         }
@@ -5040,6 +5349,7 @@ where
         cancel,
         peer_close,
         write_stall,
+        changes,
         #[cfg(any(test, feature = "test-util"))]
         credit_hold,
     } = context;
@@ -5948,8 +6258,11 @@ where
     }
     // Table removal requests closure; it does not own or drop the TLS stream.
     let table_cleanup_complete = if let Ok(mut st) = sessions.lock() {
-        if let Some(id) = session_id {
-            st.remove_if_id(&peer_id, id);
+        if let Some(id) = session_id
+            && st.remove_if_id(&peer_id, id)
+            && let Some(changes) = &changes
+        {
+            changes.publish_session(&st, &peer_id);
         }
         true
     } else {

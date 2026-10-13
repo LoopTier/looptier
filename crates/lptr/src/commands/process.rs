@@ -15,6 +15,7 @@ use crate::commands::terminal::UNKNOWN_SIGNAL;
 use crate::commands::text::{COLUMN_GAP, cut_to, pad_to, visible, visible_one_line, width_of};
 use lptr::i18n::Catalog;
 use lptr::output::print_line;
+use lptr::watch::ListForm;
 use lptr_ipc::{ProcessEnd, ProcessInfo, ProcessListResult, ProcessStopResult};
 use std::io::IsTerminal;
 
@@ -35,7 +36,12 @@ type FixedCells = [String; FIXED_COLUMNS];
 /// The width of the output decides the cut of the command text. The
 /// table itself comes from [`process_table`].
 pub fn print_process_list(cat: &Catalog, result: &ProcessListResult) {
-    print!("{}", process_table(cat, result, output_width()));
+    print!("{}", process_list_table(cat, result));
+}
+
+/// Build the table of the processes with the width rule of the output.
+pub fn process_list_table(cat: &Catalog, result: &ProcessListResult) -> String {
+    process_table(cat, result, output_width())
 }
 
 /// Build the table of the processes of the Service.
@@ -55,25 +61,13 @@ fn process_table(cat: &Catalog, result: &ProcessListResult, width: Option<usize>
         return format!("{}\n", cat.msg_no_processes());
     }
 
-    let header: FixedCells = [
-        cat.header_id(),
-        cat.get("header-type"),
-        cat.header_controller(),
-        cat.header_started(),
-        cat.get("header-state"),
-    ];
+    let header = fixed_headers(cat);
     let rows: Vec<(FixedCells, String)> = result
         .processes
         .iter()
         .map(|process| {
             (
-                [
-                    process.id.clone(),
-                    cat.process_kind_word(&process.kind),
-                    process.controller_short_id.clone(),
-                    process.started.clone(),
-                    cat.process_state_word(&process.state),
-                ],
+                fixed_cells(cat, process),
                 visible_one_line(&process.command),
             )
         })
@@ -102,6 +96,54 @@ fn process_table(cat: &Catalog, result: &ProcessListResult, width: Option<usize>
     table
 }
 
+/// The headers of the columns before the COMMAND column.
+fn fixed_headers(cat: &Catalog) -> FixedCells {
+    [
+        cat.header_id(),
+        cat.get("header-type"),
+        cat.header_controller(),
+        cat.header_started(),
+        cat.get("header-state"),
+    ]
+}
+
+/// The cells of one row before the COMMAND column.
+fn fixed_cells(cat: &Catalog, process: &ProcessInfo) -> FixedCells {
+    [
+        process.id.clone(),
+        cat.process_kind_word(&process.kind),
+        process.controller_short_id.clone(),
+        process.started.clone(),
+        cat.process_state_word(&process.state),
+    ]
+}
+
+/// The parts of `process list` that its watch needs.
+///
+/// The key of a row is its process ID. The cells are those of the
+/// table, with the full command text of a pipe. The JSON row is the row
+/// of `process list --json`.
+pub fn process_list_form() -> ListForm<ProcessListResult, ProcessInfo> {
+    ListForm {
+        rows: |result| &mut result.processes,
+        key: |process| process.id.clone(),
+        json: process_list_json,
+        row_json: process_json,
+        table: process_list_table,
+        headers: |cat| {
+            let mut headers = fixed_headers(cat).to_vec();
+            headers.push(cat.header_command());
+            headers
+        },
+        cells: |cat, process| {
+            let mut cells = fixed_cells(cat, process).to_vec();
+            cells.push(visible_one_line(&process.command));
+            cells
+        },
+        field: lptr::watch::no_field::<ProcessListResult>,
+    }
+}
+
 /// Build one line of the table.
 ///
 /// Each cell before the command keeps the width of its column. A line
@@ -123,12 +165,17 @@ fn row_line(cells: &FixedCells, widths: &[usize; FIXED_COLUMNS], command: &str) 
 /// command text keeps every byte of the Target, and the encoder
 /// escapes a line break inside it.
 pub fn print_process_list_json(result: &ProcessListResult) {
-    let processes: Vec<serde_json::Value> = result.processes.iter().map(process_json).collect();
-    let json = serde_json::json!({ "processes": processes });
+    let json = process_list_json(result);
     println!(
         "{}",
         serde_json::to_string_pretty(&json).unwrap_or_default()
     );
+}
+
+/// The JSON object of the list, as `process list --json` prints it.
+pub fn process_list_json(result: &ProcessListResult) -> serde_json::Value {
+    let processes: Vec<serde_json::Value> = result.processes.iter().map(process_json).collect();
+    serde_json::json!({ "processes": processes })
 }
 
 /// Print one process of the Service.

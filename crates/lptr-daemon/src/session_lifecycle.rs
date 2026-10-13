@@ -982,9 +982,13 @@ fn invalidate_request_in(
     channels: &mut HashMap<DeviceId, mpsc::Sender<SessionCmd>>,
     request: &SessionRequest,
     reason: SessionInvalidation,
+    changes: &crate::watch::ChangeHub,
 ) -> bool {
     request.terminal.retire(None);
     let removed = table.invalidate_if_id(&request.peer, request.id, reason);
+    if removed {
+        changes.publish_session(table, &request.peer);
+    }
     if channels
         .get(&request.peer)
         .is_some_and(|sender| sender.same_channel(&request.sender))
@@ -1452,6 +1456,7 @@ impl Daemon {
                 .is_some_and(|draining| draining.mux().data_stream_count() == 0);
             if empty {
                 table.retire_draining(&peer);
+                self.changes.publish_session(&table, &peer);
             }
             empty
         };
@@ -1505,6 +1510,7 @@ impl Daemon {
                     if !table.start_drain(&peer, existing_id) {
                         return Err(AdmissionError::UnmanagedSession);
                     }
+                    self.changes.publish_session(&table, &peer);
                     // Every new stream of the peer goes to the winner.
                     if channels
                         .get(&peer)
@@ -1531,6 +1537,7 @@ impl Daemon {
                     &mut channels,
                     &current.request,
                     SessionInvalidation::Replaced,
+                    &self.changes,
                 );
             }
         }
@@ -1606,6 +1613,7 @@ impl Daemon {
             // A simulation lowers this bound, so a case reads a peer
             // that stops reading without a long wait.
             write_stall: self.session_write_stall(),
+            changes: Some(Arc::clone(&self.changes)),
             #[cfg(any(test, feature = "test-util"))]
             credit_hold: self.dialer_credit_hold(),
         };
@@ -1680,6 +1688,7 @@ impl Daemon {
         connection.set_request(request.clone());
         owner.current = Some(owned);
         table.insert(session);
+        self.changes.publish_session(&table, &peer);
         channels.insert(peer.clone(), sender);
         tracing::debug!(peer = %peer.short(), session_id = id.as_u64(),
             retired_session_id = retired.map(SessionId::as_u64), "linked session ready");
@@ -2060,10 +2069,15 @@ impl Daemon {
         let Some(session_id) = session_id else {
             return Ok(());
         };
-        self.sessions
-            .lock()
-            .map_err(|_| PeerRemovalError::LockPoisoned)?
-            .invalidate_if_id(peer, session_id, SessionInvalidation::Removed);
+        {
+            let mut table = self
+                .sessions
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            if table.invalidate_if_id(peer, session_id, SessionInvalidation::Removed) {
+                self.changes.publish_session(&table, peer);
+            }
+        }
         if let Some(channel) = channel {
             let mut channels = self
                 .session_channels
@@ -2186,6 +2200,7 @@ impl Daemon {
             &mut channels,
             request,
             reason,
+            &self.changes,
         ))
     }
 

@@ -6,6 +6,7 @@
 
 pub mod hints;
 pub mod local_status;
+pub mod local_watch;
 pub mod registry;
 
 use serde::{Deserialize, Serialize};

@@ -58,6 +58,11 @@ toml = "1.1.4"
 tokio = { version = "1", features = ["net", "rt", "macros", "io-util", "time", "sync", "signal"] }
 tracing = "0.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The kernel interface events that `network local --watch` follows. The
+# crate is in the lock already: the EasyTier stack brings it.
+netlink-sys = "0.8.8"
+
 [dev-dependencies]
 # The line capture reads the log lines of a production site.
 lptr-log = { path = "../lptr-log", features = ["test-util"] }

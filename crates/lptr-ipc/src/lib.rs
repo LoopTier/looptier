@@ -534,6 +534,14 @@ pub const ERR_TARGET_SILENT: &str = "target_silent";
 /// The message key of [`ERR_TARGET_SILENT`].
 pub const KEY_TARGET_SILENT: &str = "error-file-target-silent";
 
+/// Error code of a watch: the event queue of the watch was full.
+///
+/// The Service ends that watch alone. The client prints the lost line
+/// with this reason and exits 1. A new watch gives a fresh state.
+pub const ERR_WATCH_LAGGED: &str = "watch_lagged";
+/// The message key of [`ERR_WATCH_LAGGED`].
+pub const KEY_WATCH_LAGGED: &str = "error-watch-lagged";
+
 /// The argument of a files error that names the path.
 pub const FILE_ARG_PATH: &str = "path";
 /// The argument of an `io_error` that holds the error number.
@@ -709,6 +717,30 @@ pub const CMD_FILE_MV: &str = "file_mv";
 /// [`FileManageResult::Plan`]. The client may send one [`StopInput`]: the
 /// Target then stops before its next entry.
 pub const CMD_FILE_RM: &str = "file_rm";
+/// Command name: follow the state of one read command.
+///
+/// The params are [`WatchParams`]. The reply is a stream. The first
+/// update is [`WatchUpdate::Snapshot`] with the result body of the
+/// embedded command. Then one [`WatchUpdate::Change`] follows per
+/// change event of the Service. The watch runs until the client closes
+/// the connection. A final comes only when the Service ends the watch
+/// with an error: the code of the command, or [`ERR_WATCH_LAGGED`].
+pub const CMD_WATCH: &str = "watch";
+
+/// The commands that [`CMD_WATCH`] serves.
+///
+/// A `cmd` outside this list gets the unknown-command error.
+pub const WATCH_COMMANDS: &[&str] = &[
+    CMD_STATUS,
+    CMD_PATHS,
+    CMD_PROCESS_LIST,
+    CMD_TERMINAL_LIST,
+    CMD_CONTROL_LIST,
+    CMD_GRANT_LIST,
+    CMD_GRANT_REQUESTS,
+    CMD_NETWORK_LOCAL,
+    CMD_NETWORK_PEERS,
+];
 
 /// Every request kind of the IPC surface.
 ///
@@ -762,6 +794,7 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_FILE_TOUCH,
     CMD_FILE_MV,
     CMD_FILE_RM,
+    CMD_WATCH,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1075,7 +1108,7 @@ pub struct PathsResult {
 }
 
 /// One connection path to a peer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathInfo {
     /// The network name (e.g. "local").
     pub network: String,
@@ -1197,7 +1230,7 @@ pub struct NetworkListResult {
 }
 
 /// The result of `network_local`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkLocalResult {
     /// The state word.
     pub state: String,
@@ -1274,7 +1307,7 @@ pub enum NetworkShowResult {
 }
 
 /// One overlay peer in the `network_peers` result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkPeerRow {
     /// The peer name or hostname.
     pub name: String,
@@ -1338,7 +1371,7 @@ pub struct GrantRequestsList {
 }
 
 /// One inbound link request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantRequestInfo {
     /// The request ID (8 hex characters).
     pub id: String,
@@ -1409,7 +1442,7 @@ pub struct PointRemoveResult {
 }
 
 /// One Point that this Point controls.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlledPointInfo {
     /// The full Device ID.
     ///
@@ -1439,7 +1472,7 @@ pub struct GrantListResult {
 }
 
 /// One Point that holds a grant on this Point.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantedPointInfo {
     /// The short (12-character) Device ID.
     pub short_id: String,
@@ -2232,7 +2265,7 @@ pub struct TerminalListResult {
 }
 
 /// One terminal session of a list reply.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSessionEntry {
     /// The session ID (8 hex characters).
     pub id: String,
@@ -2578,7 +2611,7 @@ pub struct ProcessListParams {
 /// The Service builds the value from the entry and from the record of
 /// the Controller. No field holds localized text. The client renders
 /// `kind` and `state` through its message catalog.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessInfo {
     /// The process ID (8 hex characters).
     pub id: String,
@@ -2721,6 +2754,96 @@ mod vec_serde_bytes {
                 .collect()
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Watch types
+// ---------------------------------------------------------------------------
+
+/// The bound of the event queue of one watch.
+///
+/// The Service keeps this many change events for a watch whose client
+/// reads slowly. At the bound the Service ends that watch with
+/// [`ERR_WATCH_LAGGED`]. No event is dropped in silence.
+pub const WATCH_QUEUE_EVENTS: usize = 1024;
+
+/// The parameters of [`CMD_WATCH`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchParams {
+    /// The IPC name of the command to follow, one of [`WATCH_COMMANDS`].
+    pub cmd: String,
+    /// The params of that command as a pre-encoded CBOR byte string.
+    #[serde(with = "serde_bytes")]
+    pub params: Vec<u8>,
+}
+
+/// An update of the [`CMD_WATCH`] reply stream.
+///
+/// The update is a map with one key: `snapshot` or `change`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WatchUpdate {
+    /// The full state at the start of the watch.
+    ///
+    /// The value is the result body of the embedded command, as its
+    /// one-final reply carries it. The update is the first server
+    /// message. It ends the first-reply deadline of the client.
+    #[serde(rename = "snapshot")]
+    Snapshot(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// One change of the state.
+    #[serde(rename = "change")]
+    Change(ChangeBody),
+}
+
+/// The kind of a row change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    /// The row is new.
+    Added,
+    /// The row holds new values.
+    Updated,
+    /// The row is gone. The body carries its last values.
+    Removed,
+}
+
+impl ChangeKind {
+    /// The stable word of this kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChangeKind::Added => "added",
+            ChangeKind::Updated => "updated",
+            ChangeKind::Removed => "removed",
+        }
+    }
+}
+
+/// The body of one change of a watch.
+///
+/// The row form reports one row of a list command. The field form
+/// reports one top-level key of the snapshot. The two forms share no
+/// key, so the body carries no tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ChangeBody {
+    /// One row of a list command changed.
+    Row {
+        /// What happened to the row.
+        kind: ChangeKind,
+        /// The row object as a pre-encoded CBOR byte string, with the
+        /// values after the change. A removed row carries its last
+        /// values.
+        #[serde(with = "serde_bytes")]
+        row: Vec<u8>,
+    },
+    /// One top-level value of the snapshot changed.
+    Field {
+        /// The key of the value in the snapshot.
+        field: String,
+        /// The new value as a pre-encoded CBOR byte string, with the
+        /// shape that the snapshot gives it.
+        #[serde(with = "serde_bytes")]
+        value: Vec<u8>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -3788,5 +3911,86 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(keys, ["point", "item_type", "size"], "{value:?}");
         assert_eq!(decode_body::<ClipboardSetParams>(&body).ok(), Some(params));
+    }
+
+    /// The watch request kind, its two update forms, and the lag code
+    /// keep their wire words. The three bodies round-trip through the
+    /// codec, and `watch` is in the surface list.
+    ///
+    /// Falsification: drop `CMD_WATCH` from `REQUEST_KINDS`, or rename
+    /// the `snapshot` variant. An assertion goes RED.
+    #[test]
+    fn watch_bodies_round_trip() {
+        assert_eq!(CMD_WATCH, "watch");
+        assert_eq!(ERR_WATCH_LAGGED, "watch_lagged");
+        assert_eq!(WATCH_QUEUE_EVENTS, 1024);
+        assert!(
+            REQUEST_KINDS.contains(&CMD_WATCH),
+            "the surface serves watch"
+        );
+        assert_eq!(WATCH_COMMANDS.len(), 9, "nine commands take a watch");
+        for cmd in WATCH_COMMANDS {
+            assert!(REQUEST_KINDS.contains(cmd), "{cmd} is a request kind");
+        }
+
+        let params = WatchParams {
+            cmd: CMD_STATUS.to_string(),
+            params: Vec::new(),
+        };
+        let body = encode_body(&params).expect("the params encode");
+        assert_eq!(decode_body::<WatchParams>(&body).ok(), Some(params));
+
+        let snapshot = WatchUpdate::Snapshot(vec![0xa0]);
+        let body = encode_body(&snapshot).expect("the snapshot encodes");
+        let value: ciborium::Value = ciborium::de::from_reader(&body[..]).expect("cbor");
+        assert_eq!(keys_of(&value), ["snapshot"], "{value:?}");
+        assert_eq!(decode_body::<WatchUpdate>(&body).ok(), Some(snapshot));
+
+        let row = WatchUpdate::Change(ChangeBody::Row {
+            kind: ChangeKind::Removed,
+            row: vec![0xa0],
+        });
+        let body = encode_body(&row).expect("the row change encodes");
+        let value: ciborium::Value = ciborium::de::from_reader(&body[..]).expect("cbor");
+        assert_eq!(keys_of(&value), ["change"], "{value:?}");
+        let inner = value
+            .as_map()
+            .and_then(|map| map.first())
+            .map(|(_, inner)| inner.clone())
+            .expect("the change body");
+        assert_eq!(keys_of(&inner), ["kind", "row"], "{inner:?}");
+        assert!(
+            format!("{inner:?}").contains("\"removed\""),
+            "the kind is a lowercase word: {inner:?}"
+        );
+        assert_eq!(decode_body::<WatchUpdate>(&body).ok(), Some(row));
+
+        let field = WatchUpdate::Change(ChangeBody::Field {
+            field: "links".to_string(),
+            value: vec![0xa0],
+        });
+        let body = encode_body(&field).expect("the field change encodes");
+        let value: ciborium::Value = ciborium::de::from_reader(&body[..]).expect("cbor");
+        let inner = value
+            .as_map()
+            .and_then(|map| map.first())
+            .map(|(_, inner)| inner.clone())
+            .expect("the change body");
+        assert_eq!(keys_of(&inner), ["field", "value"], "{inner:?}");
+        assert_eq!(decode_body::<WatchUpdate>(&body).ok(), Some(field));
+        assert_eq!(ChangeKind::Added.as_str(), "added");
+        assert_eq!(ChangeKind::Updated.as_str(), "updated");
+    }
+
+    /// The keys of one CBOR map, in wire order.
+    fn keys_of(value: &ciborium::Value) -> Vec<String> {
+        value
+            .as_map()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, _)| key.as_text().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }

@@ -248,4 +248,46 @@ mod tests {
             .collect();
         assert!(foreign.is_empty(), "targets outside lptr: {foreign:?}");
     }
+
+    /// The production source of the Service writes each line at `info`
+    /// and above through the catalog. No free `tracing::info!`, `warn!`,
+    /// or `error!` stands in `crates/lptr-daemon/src`.
+    ///
+    /// The scan skips the comment lines and the test module of each file.
+    /// It finds the macro with its `tracing::` path and alone, after a
+    /// `use` of the macro.
+    ///
+    /// Falsification: add one `tracing::warn!` to a production function of
+    /// the Service. The scan names that file, and the test goes RED.
+    #[test]
+    fn the_service_writes_no_free_log_line() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the crates folder")
+            .join("lptr-daemon")
+            .join("src");
+        let mut files = Vec::new();
+        rust_files(&source, &mut files);
+        assert!(!files.is_empty(), "the scan finds the Service source");
+        let mut free = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).expect("a readable source file");
+            for line in production_lines(&text) {
+                for name in ["info!", "warn!", "error!"] {
+                    let mut rest = line;
+                    while let Some(at) = rest.find(name) {
+                        let before = rest[..at].chars().next_back();
+                        let path = rest[..at].ends_with("tracing::");
+                        let alone =
+                            before.is_none_or(|c| !(c.is_alphanumeric() || "_:".contains(c)));
+                        if path || alone {
+                            free.push(format!("{}: {}", file.display(), line.trim()));
+                        }
+                        rest = &rest[at + name.len()..];
+                    }
+                }
+            }
+        }
+        assert!(free.is_empty(), "free log lines in the Service: {free:?}");
+    }
 }

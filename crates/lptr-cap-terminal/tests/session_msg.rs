@@ -318,6 +318,7 @@ fn every_message() -> Vec<SessionMsg> {
             id: Some(9),
         },
         SessionMsg::SessionAdded { session: summary() },
+        SessionMsg::SessionChanged { session: summary() },
         SessionMsg::SessionRemoved {
             session: "0a1b2c3d".to_string(),
         },
@@ -360,7 +361,7 @@ fn every_message() -> Vec<SessionMsg> {
 
 /// The type words of the session protocol, as the specification names
 /// them.
-const TYPE_WORDS: [&str; 44] = [
+const TYPE_WORDS: [&str; 45] = [
     "session_new",
     "session_attach",
     "session_list",
@@ -403,6 +404,7 @@ const TYPE_WORDS: [&str; 44] = [
     "error",
     "session_added",
     "session_removed",
+    "session_changed",
     "child_added",
     "child_removed",
 ];

@@ -1241,6 +1241,18 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
 pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "error-service-older",
+    "header-change",
+    "kind-change-added",
+    "kind-change-updated",
+    "kind-change-removed",
+    "error-watch-lagged",
+    "error-terminal-list-watch-point",
+    "msg-terminal-holder-running",
+    "msg-terminal-holder-absent",
+    "msg-terminal-list-empty-here",
+    "msg-terminal-holder-needs-restart-here",
+    "msg-terminal-list-watch-help",
     "service-unit-written",
     "service-unit-rewritten",
     "service-linger-refused",
@@ -1293,7 +1305,6 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-io-remove-file",
     "error-service-tool-missing",
     "error-service-busy",
-    "error-service-older",
 ];
 
 /// Collect the message keys of one Fluent catalog.

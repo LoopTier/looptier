@@ -10,6 +10,7 @@ pub mod log_sink;
 pub mod pty;
 pub mod seeded;
 pub mod services;
+pub mod watch;
 
 use assert_cmd::Command;
 use data_encoding::{BASE32_NOPAD, BASE64};

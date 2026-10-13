@@ -35,7 +35,7 @@ pub struct LocalView {
 /// The reading feeds two consumers: the Local profile state in the
 /// registry, and the view that `network local` renders. One reading
 /// serves both, so the two consumers always report the same interface.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalProbe {
     /// The primary local IP address.
     pub primary_ip: Option<String>,
@@ -50,9 +50,24 @@ pub struct LocalProbe {
 /// macOS it starts the `route` and `ifconfig` commands. An async
 /// caller runs it through `tokio::task::spawn_blocking`.
 ///
+/// On Linux the reading comes from a netlink dump. The follower of the
+/// interface events reads the host with the same dump at each kernel
+/// notice. A one-shot read and a watch therefore report the same
+/// interface. A failed dump falls back to the generic probe.
+///
 /// The interface probe runs only when the host has an address. Without
 /// an address the reading carries no interface.
 pub fn probe_local() -> LocalProbe {
+    #[cfg(target_os = "linux")]
+    if let Some(reading) = super::local_watch::read_host() {
+        return reading;
+    }
+    probe_generic()
+}
+
+/// Read the host network state with the address probe and the interface
+/// probe of the platform.
+fn probe_generic() -> LocalProbe {
     let primary_ip = primary_ip();
     let interface = if primary_ip.is_some() {
         detect_interface()

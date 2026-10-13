@@ -43,6 +43,81 @@ pub enum StackState {
     Error(String),
 }
 
+/// The peers and the state of one stack after a change.
+#[derive(Debug, Clone)]
+pub struct PeerUpdate {
+    /// The state of the stack after the change.
+    pub state: StackState,
+    /// The overlay peers after the change.
+    pub peers: Vec<OverlayPeer>,
+}
+
+/// The receiver of the peer changes of one stack.
+///
+/// A stack that offers a peer subscription calls the receiver once with
+/// its current peers. After that it calls the receiver once per change
+/// that its node reports. The calls of one stack come one at a time and
+/// in order. A call must not block.
+pub struct PeerSink(Box<dyn Fn(PeerUpdate) + Send + Sync>);
+
+impl PeerSink {
+    /// Wrap a receiver function.
+    pub fn new(receiver: impl Fn(PeerUpdate) + Send + Sync + 'static) -> Self {
+        Self(Box::new(receiver))
+    }
+
+    /// Give one update to the receiver.
+    pub fn send(&self, update: PeerUpdate) {
+        (self.0)(update);
+    }
+}
+
+impl std::fmt::Debug for PeerSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerSink").finish_non_exhaustive()
+    }
+}
+
+/// The largest frame that [`follow_frames`] takes, in bytes.
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Give the sink one update per frame of the node.
+///
+/// A node writes one frame to `reports` per change that it reports. A
+/// frame is a four-byte big-endian length and that many bytes. Each
+/// frame holds the state of the node after its change, so `parse` builds
+/// the update from the frame alone. The call never reads the node. A
+/// frame that `parse` refuses gives no update. The call returns at the
+/// end of `reports`: the node closed its end. It also returns at a read
+/// error or at a frame above the size bound. The call blocks, so a
+/// caller runs it on its own thread.
+pub fn follow_frames(
+    mut reports: impl std::io::Read,
+    parse: impl Fn(&[u8]) -> Option<PeerUpdate>,
+    sink: &PeerSink,
+) {
+    let mut length = [0u8; 4];
+    let mut body = Vec::new();
+    loop {
+        if reports.read_exact(&mut length).is_err() {
+            return;
+        }
+        let Ok(size) = usize::try_from(u32::from_be_bytes(length)) else {
+            return;
+        };
+        if size > MAX_FRAME_BYTES {
+            return;
+        }
+        body.resize(size, 0);
+        if reports.read_exact(&mut body).is_err() {
+            return;
+        }
+        if let Some(update) = parse(&body) {
+            sink.send(update);
+        }
+    }
+}
+
 /// A boxed future that is Send and tied to the lifetime of the
 /// receiver.
 pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -173,6 +248,28 @@ pub trait NetworkStack: Send + Sync {
         false
     }
 
+    /// Subscribe to the peer changes of the node.
+    ///
+    /// A stack whose node reports its peer changes keeps the sink and
+    /// answers true. Each report of the node carries the state and the
+    /// peers after its change. The stack builds one update from that
+    /// report alone. A Tailscale node writes one frame per IPN bus
+    /// message (see [`follow_frames`]). An EasyTier node gives one route
+    /// notice at its first route-table rebuild. A later rebuild gives one
+    /// when it changes the routed peers or their info versions. A notice
+    /// carries a copy of the route table at its read. A state that a
+    /// later rebuild replaced before that read gives no notice. The
+    /// first report holds the current peers. A thread of the stack calls
+    /// the sink once per report, in order, until the node closes. The
+    /// stack never reads its node for an update, and never at an
+    /// interval.
+    ///
+    /// The default answers false: the node reports no peer change. A
+    /// caller then reads the peers with [`NetworkStack::peers_sync`].
+    fn watch_peers(&self, _sink: PeerSink) -> bool {
+        false
+    }
+
     /// Return the raw status as a JSON value for detailed queries.
     ///
     /// The Tailscale wrapper returns the ipnstate.Status JSON. The
@@ -184,4 +281,72 @@ pub trait NetworkStack: Send + Sync {
 
     /// Shut down the embedded node.
     fn close(&self) -> BoxFut<'_, ()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    /// Write one frame with the given text.
+    fn frame(writer: &mut impl Write, text: &str) {
+        let length = u32::try_from(text.len()).expect("a short frame");
+        writer.write_all(&length.to_be_bytes()).expect("a length");
+        writer.write_all(text.as_bytes()).expect("a body");
+    }
+
+    /// Each frame gives one update, built from the frame alone. A burst
+    /// with no wait between the frames keeps every frame: an add and then
+    /// a remove give both updates. The end of the pipe ends the reader.
+    ///
+    /// Falsification: skip the `send` call in `follow_frames`. The
+    /// update list stays empty and goes RED.
+    #[test]
+    fn each_frame_gives_one_update() {
+        let (reader, mut writer) = std::io::pipe().expect("a pipe");
+        // The whole burst waits in the pipe before the reader runs.
+        frame(&mut writer, "100.64.0.1");
+        frame(&mut writer, "");
+        frame(&mut writer, "refused");
+        frame(&mut writer, "100.64.0.2");
+        drop(writer);
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&updates);
+        let sink = PeerSink::new(move |update: PeerUpdate| {
+            let addresses: Vec<String> =
+                update.peers.into_iter().map(|peer| peer.address).collect();
+            seen.lock().expect("the updates").push(addresses);
+        });
+        follow_frames(
+            reader,
+            |body| {
+                let text = std::str::from_utf8(body).ok()?;
+                if text == "refused" {
+                    return None;
+                }
+                Some(PeerUpdate {
+                    state: StackState::Joined,
+                    peers: text
+                        .split_terminator(',')
+                        .map(|address| OverlayPeer {
+                            name: "node".to_string(),
+                            address: address.to_string(),
+                            presence: "online".to_string(),
+                        })
+                        .collect(),
+                })
+            },
+            &sink,
+        );
+        assert_eq!(
+            *updates.lock().expect("the updates"),
+            [
+                vec!["100.64.0.1".to_string()],
+                Vec::new(),
+                vec!["100.64.0.2".to_string()],
+            ],
+            "one update per frame, in order"
+        );
+    }
 }

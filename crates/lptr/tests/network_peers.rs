@@ -508,6 +508,126 @@ fn lan_easytier_peers() {
     );
 }
 
+/// Run `lptr <args>` with one line on stdin and require exit 0.
+#[cfg(feature = "net-easytier")]
+fn run_ok(dir: &std::path::Path, args: &[&str], stdin: &str) {
+    let out = lptr_cmd(dir)
+        .args(args)
+        .write_stdin(stdin)
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("the command must run");
+    assert!(
+        out.status.success(),
+        "{args:?} must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The kind and the address of one row line of a JSON watch, or
+/// `None` for another line.
+#[cfg(feature = "net-easytier")]
+fn row_change(line: &str) -> Option<(String, String)> {
+    let value: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
+    assert_eq!(value["event"], "change", "a change line: {line}");
+    let kind = value["kind"].as_str()?;
+    let address = value["row"]["address"].as_str()?;
+    Some((kind.to_string(), address.to_string()))
+}
+
+/// `network peers --watch` on an EasyTier seed shows a joiner `added`
+/// once and `removed` once, by its address. The joiner leaves when its
+/// Service stops. The rows follow the peer notices of the embedded
+/// node. No line comes after the leave.
+///
+/// Falsification: drop the route notice from the route table rebuild of
+/// the vendored core. The `added` line never comes.
+#[cfg(feature = "net-easytier")]
+#[test]
+fn lan_easytier_peers_watch() {
+    use std::time::Duration;
+    let tmp1 = tempfile::TempDir::new().unwrap();
+    let tmp2 = tempfile::TempDir::new().unwrap();
+    let _svc1 = ServiceProcess::start(tmp1.path());
+    let svc2 = ServiceProcess::start(tmp2.path());
+    run_ok(
+        tmp1.path(),
+        &[
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-watch-1",
+            "--network-id",
+            "watch-net",
+            "--secret-stdin",
+            "--address",
+            SEED_ADDR,
+        ],
+        "watch-secret\n",
+    );
+    let mut watch = common::watch::WatchChild::spawn(
+        tmp1.path(),
+        &["network", "peers", "et-watch-1", "--watch", "--json"],
+        "C",
+    );
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&watch.next(Duration::from_secs(30)).1).expect("a JSON line");
+    assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["peers"], serde_json::json!([]), "{snapshot}");
+
+    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    run_ok(
+        tmp2.path(),
+        &[
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-watch-2",
+            "--network-id",
+            "watch-net",
+            "--secret-stdin",
+            "--peer",
+            &peer_url,
+            "--address",
+            JOIN_ADDR,
+        ],
+        "watch-secret\n",
+    );
+    let mut rows = Vec::new();
+    let mut until_row = |watch: &mut common::watch::WatchChild, kind: &str| loop {
+        let (_, line) = watch.next(Duration::from_secs(30));
+        if let Some(row) = row_change(&line) {
+            let done = row.0 == kind && row.1 == JOIN_ADDR;
+            rows.push(row);
+            if done {
+                return;
+            }
+        }
+    };
+    until_row(&mut watch, "added");
+    // The joiner leaves with its Service. The CLI has no command that
+    // takes a profile down.
+    drop(svc2);
+    until_row(&mut watch, "removed");
+    // A quiet watch: no more line for the joiner.
+    while let Some((_, line)) = watch.try_next(Duration::from_secs(2)) {
+        if let Some(row) = row_change(&line) {
+            rows.push(row);
+        }
+    }
+    assert_eq!(
+        rows,
+        [
+            ("added".to_string(), JOIN_ADDR.to_string()),
+            ("removed".to_string(), JOIN_ADDR.to_string()),
+        ],
+        "one added and one removed line; seen {:?}",
+        watch.seen
+    );
+}
+
 /// A connecting-state EasyTier profile (unreachable --peer) must report
 /// an empty peer list plus the connecting state, in `network show` and
 /// in the peers output itself.

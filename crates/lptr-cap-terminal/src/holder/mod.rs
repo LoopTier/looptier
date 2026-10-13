@@ -59,8 +59,8 @@ use crate::config::TerminalConfig;
 use crate::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, ERR_CONTROL_CLIENT,
     ERR_CWD_UNREADABLE, ERR_HOLDER_LOST, ERR_HOLDER_VERSION, ERR_PROCESS_NOT_FOUND,
-    ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, HolderState, SessionMsg, SessionMsgError,
-    SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
+    ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, ERR_WATCH_FAILED, HolderState, SessionMsg,
+    SessionMsgError, SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
 };
 use crate::spawn::{
     END_BOUND, LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
@@ -310,7 +310,8 @@ struct PreparedChild {
 /// the session. The client then holds the channels of the pane. The pane
 /// task thus serves its attach also after the end of the shell. The drop
 /// takes the count down again on every path. A session that left the
-/// table keeps no count.
+/// table keeps no count. Each change of the count gives `session_changed`
+/// to the watch feeds that know it.
 #[derive(Debug)]
 struct Registration {
     /// The holder of the session.
@@ -330,10 +331,12 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Some(entry) = self.holder.table().get_mut(&self.session)
+        let mut table = self.holder.table();
+        if let Some(entry) = table.get_mut(&self.session)
             && entry.pane_id == self.pane_id
         {
             entry.leave(self.client);
+            table.announce_changed(&self.session);
         }
     }
 }
@@ -555,6 +558,7 @@ impl Holder {
             pane: entry.pane.clone(),
             client,
         };
+        table.announce_changed(&registration.session);
         // The lock ends before the guard can drop.
         drop(table);
         Some(registration)
@@ -1168,12 +1172,9 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
         return;
     }
     let mut stream = stream;
-    if socket::exchange_hello(&mut stream, holder_protocol())
-        .await
-        .is_err()
-    {
+    let Ok(agreed) = socket::exchange_hello(&mut stream, holder_protocol()).await else {
         return;
-    }
+    };
     let request = match tokio::time::timeout(REQUEST_TIMEOUT, socket::read_msg(&mut stream)).await {
         Ok(Ok(request)) => request,
         _ => return,
@@ -1294,7 +1295,7 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
             job::serve_exec(holder, stream, request).await;
         }
         SessionMsg::ExecResult { handle, .. } => job::serve_result(holder, stream, &handle).await,
-        SessionMsg::Watch {} => serve_watch(&holder, stream).await,
+        SessionMsg::Watch {} => serve_watch(&holder, stream, agreed.version).await,
         SessionMsg::ChildStop { id } => {
             let answer = match holder.stop_child(&id).await {
                 Ok(end) => SessionMsg::ChildStopped { id, end },
@@ -1314,19 +1315,35 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 /// `child_end_seen` after its `watch`. Each one confirms one end record.
 /// Any other message, and the end of the connection, end the feed. A peer
 /// that falls behind by [`table::WATCH_BACKLOG`] events loses the feed
-/// after the events that wait.
+/// after the events that wait. A feed of
+/// [`socket::WATCH_LAGGED_VERSION`] or later then gets one notice before
+/// the close: `error` with the code
+/// [`ERR_WATCH_LAGGED`](crate::session_msg::ERR_WATCH_LAGGED). The Service thus
+/// tells a lag close from the end of the holder. It keeps its rows and
+/// opens a new feed at once. A holder that cannot set up the feed also
+/// closes it. A feed of [`socket::WATCH_FAILED_VERSION`] or later first
+/// gets `error` with the code [`ERR_WATCH_FAILED`] in place of the list.
+/// A live holder thus closes a feed only with a notice.
 ///
 /// The peer confirms each end that it read, also after the holder ended
 /// the feed. The read of those confirmations thus goes on until the peer
 /// closes, within [`DRAIN_BOUND`]. A new watch waits until the earlier
 /// connections ended, within [`WATCH_TURN_BOUND`]. Its list then holds no
 /// record that the peer confirmed on an earlier feed.
-async fn serve_watch(holder: &Arc<Holder>, stream: UnixStream) {
+///
+/// `version` is the holder protocol version of the connection. A feed of
+/// [`socket::SESSION_CHANGED_VERSION`] or later also gets
+/// `session_changed` at each attach and each detach.
+async fn serve_watch(holder: &Arc<Holder>, mut stream: UnixStream, version: u32) {
     let mut open = holder.watch_open.subscribe();
     let _ = tokio::time::timeout(WATCH_TURN_BOUND, open.wait_for(|count| *count == 0)).await;
     let _open = WatchOpen::start(&holder.watch_open);
     let queue = ClientQueue::new();
-    let Ok(watcher) = holder.table().watch(Arc::clone(&queue)) else {
+    let watched = holder.table().watch(Arc::clone(&queue), version);
+    let Ok(watcher) = watched else {
+        if version >= socket::WATCH_FAILED_VERSION {
+            send(&mut stream, &error(ERR_WATCH_FAILED)).await;
+        }
         return;
     };
     let (mut reader, writer) = stream.into_split();
@@ -1699,6 +1716,16 @@ mod tests {
         ///
         /// The answer also holds the task that serves the holder end.
         async fn connect_task(holder: &Arc<Holder>) -> (UnixStream, tokio::task::JoinHandle<()>) {
+            Self::connect_range(holder, socket::HOLDER_PROTOCOL).await
+        }
+
+        /// Open one connection to a holder with a `hello` range.
+        ///
+        /// The answer also holds the task that serves the holder end.
+        async fn connect_range(
+            holder: &Arc<Holder>,
+            range: VersionRange,
+        ) -> (UnixStream, tokio::task::JoinHandle<()>) {
             let dir = tempfile::tempdir().expect("the directory must open");
             let path = dir.path().join("client.sock");
             let listener = UnixListener::bind(&path).expect("the socket must bind");
@@ -1706,7 +1733,7 @@ mod tests {
             let (server, _) = accepted.expect("the accept must pass");
             let task = tokio::spawn(serve_connection(Arc::clone(holder), server, service_uid()));
             let mut stream = client.expect("the connect must pass");
-            socket::exchange_hello(&mut stream, socket::HOLDER_PROTOCOL)
+            socket::exchange_hello(&mut stream, range)
                 .await
                 .expect("the hello must pass");
             (stream, task)
@@ -3644,7 +3671,8 @@ mod tests {
     /// Session `early` runs before the watch. The feed starts with a list
     /// that holds it. The start of `late` gives `session_added` with the
     /// whole summary. The stop of `early` gives `session_removed`, and the
-    /// shell end of `late` gives the next one. An attach gives no event.
+    /// shell end of `late` gives the next one. An attach gives
+    /// `session_changed` with the new count.
     /// A second watcher that starts later waits for the first up to the
     /// turn bound. It then gets a list of the sessions at its start.
     /// The close of a feed takes its watcher out of the table.
@@ -3686,11 +3714,12 @@ mod tests {
         }
         let mut client = TestClient::attach(&holder, &id_selector(&late), false, (80, 24)).await;
         client.until("snapshot").await;
-        assert_eq!(
-            feed_next(&mut feed, Duration::from_millis(300)).await,
-            None,
-            "an attach gives no event"
-        );
+        match feed_next(&mut feed, pause).await {
+            Some(SessionMsg::SessionChanged { session }) => {
+                assert_eq!((session.id.as_str(), session.attached), (late.as_str(), 1));
+            }
+            other => panic!("the attach gives session_changed: {other:?}"),
+        }
 
         let mut second = TestClient::connect(&holder).await;
         let asked = tokio::time::Instant::now();
@@ -3729,8 +3758,13 @@ mod tests {
                 data: b"exit 5\r".to_vec(),
             })
             .await;
+        // The client can leave just before the session leaves the table.
+        let mut ended = feed_next(&mut feed, pause).await;
+        if matches!(ended, Some(SessionMsg::SessionChanged { .. })) {
+            ended = feed_next(&mut feed, pause).await;
+        }
         assert_eq!(
-            feed_next(&mut feed, pause).await,
+            ended,
             Some(SessionMsg::SessionRemoved { session: late }),
             "the shell end gives session_removed"
         );
@@ -3747,6 +3781,134 @@ mod tests {
             .await,
             "the last feed left the table"
         );
+    }
+
+    /// A feed of version 2 gets `session_changed` at each attach and each
+    /// detach. A feed of version 1 gets none.
+    ///
+    /// The first feed sends the `hello` range 1..=1, as a Service of
+    /// version 1 does. A client attaches and leaves, and the feed stays
+    /// silent. The second feed sends the range of this build. It gets
+    /// `session_changed` with the count 1 at the attach and 0 at the
+    /// detach. Each event carries the whole summary of the session.
+    ///
+    /// Falsification: drop the version check of `announce_from`. The first
+    /// feed then gets the event, and its silence assertion goes RED. Let
+    /// `register` skip `announce_changed`. The second feed then gets no
+    /// event at the attach, and its assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_events_follow_the_version() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "seen");
+        let silent = Duration::from_millis(300);
+        let pause = Duration::from_secs(10);
+        for (range, events) in [
+            (VersionRange { min: 1, max: 1 }, false),
+            (socket::HOLDER_PROTOCOL, true),
+        ] {
+            let (mut feed, _task) = TestClient::connect_range(&holder, range).await;
+            socket::write_msg(&mut feed, &SessionMsg::Watch {})
+                .await
+                .expect("the watch must go out");
+            match feed_next(&mut feed, pause).await {
+                Some(SessionMsg::Sessions { list, .. }) => {
+                    assert_eq!(list.len(), 1, "{range}: the list holds the session");
+                    assert_eq!(list[0].attached, 0, "{range}: no client yet");
+                }
+                other => panic!("{range}: the feed starts with the list: {other:?}"),
+            }
+            let mut client = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
+            client.until("snapshot").await;
+            let attach = feed_next(&mut feed, if events { pause } else { silent }).await;
+            drop(client);
+            assert!(
+                wait_until(pause, || attached(&holder, "seen") == Some(0)).await,
+                "{range}: the client leaves"
+            );
+            let detach = feed_next(&mut feed, if events { pause } else { silent }).await;
+            if events {
+                for (event, count) in [(attach, 1), (detach, 0)] {
+                    match event {
+                        Some(SessionMsg::SessionChanged { session }) => {
+                            assert_eq!(session.id, id, "{range}: the session");
+                            assert_eq!(session.name, "seen", "{range}: the whole summary");
+                            assert_eq!(session.attached, count, "{range}: the new count");
+                        }
+                        other => panic!("{range}: session_changed with {count}: {other:?}"),
+                    }
+                }
+            } else {
+                assert_eq!(attach, None, "{range}: the attach gives no event");
+                assert_eq!(detach, None, "{range}: the detach gives no event");
+            }
+            drop(feed);
+            assert!(
+                wait_until(pause, || holder.table().watcher_count() == 0).await,
+                "{range}: the feed left the table"
+            );
+        }
+        holder.close_all().await;
+    }
+
+    /// A feed of version 2 whose setup fails gets the notice before the
+    /// close. A feed of version 1 gets the close alone.
+    ///
+    /// The table holds one end record with a command longer than one
+    /// frame body. The list of a feed thus cannot split, and the setup of
+    /// each feed fails. The first feed sends the `hello` range 1..=1, as a
+    /// Service of version 1 does. Its first read finds the close. The second
+    /// feed sends the range of this build. It reads `error` with the code
+    /// `watch_failed`, and the next read finds the close.
+    ///
+    /// Falsification: let `serve_watch` send no notice when the setup
+    /// fails. The second feed then reads the close first, and its assertion
+    /// goes RED. Drop the version check of that notice. The first feed then
+    /// reads the notice, and its assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_watch_setup_gives_the_notice_by_version() {
+        let holder = Holder::for_tests();
+        let mut record = synthetic_record(0);
+        record.command = "x".repeat(crate::session_msg::MAX_BODY_BYTES);
+        holder.table().add_end_record(record);
+        let pause = Duration::from_secs(10);
+        for (range, notice) in [
+            (VersionRange { min: 1, max: 1 }, false),
+            (socket::HOLDER_PROTOCOL, true),
+        ] {
+            let (mut feed, task) = TestClient::connect_range(&holder, range).await;
+            socket::write_msg(&mut feed, &SessionMsg::Watch {})
+                .await
+                .expect("the watch must go out");
+            let first = tokio::time::timeout(pause, socket::read_msg(&mut feed))
+                .await
+                .expect("the holder must answer the watch");
+            if notice {
+                assert!(
+                    matches!(
+                        &first,
+                        Ok(SessionMsg::Error { code, id: None }) if code == ERR_WATCH_FAILED
+                    ),
+                    "{range}: the notice comes before the close: {first:?}"
+                );
+                let next = tokio::time::timeout(pause, socket::read_msg(&mut feed))
+                    .await
+                    .expect("the holder must close the feed");
+                assert!(
+                    matches!(next, Err(HolderError::Closed)),
+                    "{range}: the close follows the notice: {next:?}"
+                );
+            } else {
+                assert!(
+                    matches!(first, Err(HolderError::Closed)),
+                    "{range}: a feed of version 1 gets the close alone: {first:?}"
+                );
+            }
+            tokio::time::timeout(pause, task)
+                .await
+                .expect("the connection must end")
+                .expect("the connection task must not panic");
+        }
+        assert_eq!(holder.table().watcher_count(), 0, "no feed stays");
     }
 
     /// Start one exec child of a session through the socket.
@@ -3827,7 +3989,7 @@ mod tests {
         let feed = ClientQueue::new();
         holder
             .table()
-            .watch(Arc::clone(&feed))
+            .watch(Arc::clone(&feed), socket::HOLDER_PROTOCOL.max)
             .expect("the feed must start");
         let _ = feed.next().await;
 
@@ -4326,7 +4488,7 @@ mod tests {
         let feed = ClientQueue::new();
         holder
             .table()
-            .watch(Arc::clone(&feed))
+            .watch(Arc::clone(&feed), socket::HOLDER_PROTOCOL.max)
             .expect("the feed must start");
         let _ = feed.next().await;
         let running = tokio::spawn({

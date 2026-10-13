@@ -21,13 +21,36 @@ mod zeroconf_backend;
 mod session;
 
 use crate::advert;
-use crate::{CACHE_CAP, DiscoveredPoint, TransportError};
+use crate::{CACHE_CAP, DiscoveredPoint, DiscoveryEvent, TransportError};
 use lptr_identity::DeviceId;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ---- Discovery cache --------------------------------------------------------
+
+/// The receiver of the changes of one discovery cache.
+///
+/// The cache calls it once per change of an entry, while the caller holds
+/// the lock of the cache. A `Found` event carries the entry after the
+/// change. A `Lost` event names the Point that left. The call must not
+/// block and must not take the lock of the cache.
+#[derive(Clone)]
+pub struct CacheSink(Arc<dyn Fn(DiscoveryEvent) + Send + Sync>);
+
+impl CacheSink {
+    /// Wrap one change receiver.
+    pub fn new(sink: impl Fn(DiscoveryEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(sink))
+    }
+}
+
+impl std::fmt::Debug for CacheSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheSink").finish_non_exhaustive()
+    }
+}
 
 /// A bounded cache of discovered peers. Evicts the entry with the oldest
 /// `seen_at` time when the cap is reached.
@@ -51,6 +74,8 @@ pub struct DiscoveryCache {
     announce_enabled: bool,
     /// The short IDs already announced. Bounded by `cap`.
     announced: std::collections::HashSet<String>,
+    /// The receiver of the entry changes, when one is set.
+    sink: Option<CacheSink>,
 }
 
 impl DiscoveryCache {
@@ -63,6 +88,7 @@ impl DiscoveryCache {
             discarded: 0,
             announce_enabled: false,
             announced: std::collections::HashSet::new(),
+            sink: None,
         }
     }
 
@@ -76,7 +102,43 @@ impl DiscoveryCache {
             discarded: 0,
             announce_enabled: false,
             announced: std::collections::HashSet::new(),
+            sink: None,
         }
+    }
+
+    /// Send every later change of an entry to `sink`.
+    ///
+    /// The cache calls the sink under its own lock, in the order of the
+    /// changes. A change of a tuple set alone sends nothing.
+    pub fn set_sink(&mut self, sink: CacheSink) {
+        self.sink = Some(sink);
+    }
+
+    /// Send one change to the sink, when one is set.
+    fn emit(&self, event: DiscoveryEvent) {
+        if let Some(sink) = &self.sink {
+            (sink.0)(event);
+        }
+    }
+
+    /// Send one `Lost` event for each entry of `before` that left.
+    fn emit_gone(&self, before: Vec<DeviceId>) {
+        if self.sink.is_none() {
+            return;
+        }
+        for id in before {
+            if !self.entries.contains_key(&id.full()) {
+                self.emit(DiscoveryEvent::Lost(id));
+            }
+        }
+    }
+
+    /// The Device IDs of every entry, for a later [`Self::emit_gone`].
+    fn ids(&self) -> Vec<DeviceId> {
+        if self.sink.is_none() {
+            return Vec::new();
+        }
+        self.entries.values().map(|p| p.device_id.clone()).collect()
     }
 
     /// Print one `discovered: <short id>` line on stderr the first time
@@ -133,7 +195,12 @@ impl DiscoveryCache {
                 self.evict_oldest();
             }
             self.announce(&point.device_id);
-            self.entries.insert(key, point);
+            self.entries.insert(key.clone(), point);
+        }
+        if self.sink.is_some()
+            && let Some(entry) = self.entries.get(&key)
+        {
+            self.emit(DiscoveryEvent::Found(entry.clone()));
         }
     }
 
@@ -144,8 +211,10 @@ impl DiscoveryCache {
     /// announce state survives, so a peer that stays visible across the
     /// session change does not produce a second discovery line.
     pub fn clear(&mut self) {
+        let before = self.ids();
         self.entries.clear();
         self.tuple_counts.clear();
+        self.emit_gone(before);
     }
 
     /// Keep only the peers that `seen` names, and give each of them the
@@ -160,8 +229,10 @@ impl DiscoveryCache {
     /// cache after its last removal event, and the peer would never
     /// leave.
     pub fn retain_seen(&mut self, seen: &HashMap<String, HashSet<(i32, i32)>>) {
+        let before = self.ids();
         self.entries
             .retain(|_, p| seen.contains_key(&p.device_id.short()));
+        self.emit_gone(before);
         self.tuple_counts = seen
             .iter()
             .map(|(short, tuples)| (short.clone(), tuples.clone()))
@@ -196,8 +267,11 @@ impl DiscoveryCache {
     /// Remove a peer by Device ID.
     pub fn remove(&mut self, id: &DeviceId) {
         let short = id.short();
-        self.entries.remove(&id.full());
+        let removed = self.entries.remove(&id.full());
         self.tuple_counts.remove(&short);
+        if let Some(point) = removed {
+            self.emit(DiscoveryEvent::Lost(point.device_id));
+        }
     }
 
     /// Remove a peer by the short (12-character) Device ID prefix.
@@ -216,6 +290,7 @@ impl DiscoveryCache {
     /// the cache lives only for the browse window.
     pub fn remove_by_short_id(&mut self, short_id: &str) {
         // Unconditional removal (one-shot browse path).
+        let before = self.ids();
         let keys_to_remove: Vec<String> = self
             .entries
             .iter()
@@ -226,6 +301,7 @@ impl DiscoveryCache {
             self.entries.remove(&key);
         }
         self.tuple_counts.remove(short_id);
+        self.emit_gone(before);
     }
 
     /// Remove a peer by short ID, but only when the given (interface,
@@ -233,6 +309,7 @@ impl DiscoveryCache {
     pub fn remove_by_short_id_tuple(&mut self, short_id: &str, interface: i32, protocol: i32) {
         let last = self.remove_tuple(short_id, interface, protocol);
         if last {
+            let before = self.ids();
             let keys_to_remove: Vec<String> = self
                 .entries
                 .iter()
@@ -242,6 +319,7 @@ impl DiscoveryCache {
             for key in keys_to_remove {
                 self.entries.remove(&key);
             }
+            self.emit_gone(before);
         }
     }
 
@@ -278,8 +356,9 @@ impl DiscoveryCache {
             .iter()
             .min_by_key(|(_, p)| p.seen_at)
             .map(|(k, _)| k.clone())
+            && let Some(point) = self.entries.remove(&oldest_key)
         {
-            self.entries.remove(&oldest_key);
+            self.emit(DiscoveryEvent::Lost(point.device_id));
         }
     }
 }
@@ -657,6 +736,52 @@ mod tests {
             target_capable: true,
             seen_at,
         }
+    }
+
+    /// The sink of the cache gets one event per change of an entry. An
+    /// insert or a merge sends the entry. A removal names the Point. A change
+    /// of a tuple set alone sends nothing.
+    ///
+    /// Falsification: drop the `emit_gone` call of `clear`. The last
+    /// assertion goes RED.
+    #[test]
+    fn sink_reports_every_entry_change() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        let mut cache = DiscoveryCache::new();
+        cache.set_sink(CacheSink::new(move |event| {
+            let word = match event {
+                DiscoveryEvent::Found(point) => format!("found {}", point.addrs.len()),
+                DiscoveryEvent::Lost(id) => format!("lost {}", id.short()),
+                DiscoveryEvent::BackendError(_) => "error".to_string(),
+            };
+            seen.lock().expect("the event list").push(word);
+        }));
+        let a = make_device_id(1);
+        let b = make_device_id(2);
+        let mut second = make_point(&a, Instant::now());
+        second.addrs = vec!["192.168.1.2".parse().expect("an address")];
+        cache.insert(make_point(&a, Instant::now()));
+        cache.insert(second);
+        cache.add_tuple(&a.short(), 1, 0);
+        cache.add_tuple(&a.short(), 2, 0);
+        cache.remove_by_short_id_tuple(&a.short(), 1, 0);
+        cache.insert(make_point(&b, Instant::now()));
+        cache.remove(&b);
+        cache.remove(&b);
+        cache.clear();
+        let taken = events.lock().expect("the event list").clone();
+        assert_eq!(
+            taken,
+            [
+                "found 1".to_string(),
+                "found 2".to_string(),
+                "found 1".to_string(),
+                format!("lost {}", b.short()),
+                format!("lost {}", a.short()),
+            ],
+            "one event per entry change, in order"
+        );
     }
 
     /// Self-filter removes the own device; dedup keeps one entry per ID and

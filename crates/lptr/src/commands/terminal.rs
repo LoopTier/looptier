@@ -22,6 +22,7 @@ use lptr::defaults::ResolvedPoint;
 use lptr::i18n::Catalog;
 use lptr::output::{eprint_line, print_line};
 use lptr::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
+use lptr::watch::ListForm;
 use lptr_ipc::*;
 use std::io::Write;
 use std::path::Path;
@@ -92,45 +93,48 @@ pub fn print_session_list(cat: &Catalog, result: &TerminalListResult) {
 }
 
 /// Build the table of the terminal sessions.
-fn session_table(cat: &Catalog, result: &TerminalListResult) -> String {
+pub fn session_table(cat: &Catalog, result: &TerminalListResult) -> String {
+    table_with(
+        cat,
+        result,
+        "msg-terminal-holder-needs-restart",
+        "msg-terminal-list-empty",
+    )
+}
+
+/// Build the table of the terminal sessions of this Point, for a watch.
+///
+/// A watch follows this Point alone, so its lines name this Point and not
+/// the target Point.
+fn own_session_table(cat: &Catalog, result: &TerminalListResult) -> String {
+    table_with(
+        cat,
+        result,
+        "msg-terminal-holder-needs-restart-here",
+        "msg-terminal-list-empty-here",
+    )
+}
+
+/// Build the table of the terminal sessions with the catalog keys of the
+/// holder line and of the empty line.
+fn table_with(cat: &Catalog, result: &TerminalListResult, restart: &str, empty: &str) -> String {
     let mut table = String::new();
     if result.holder == "needs_restart" {
-        table.push_str(&cat.get("msg-terminal-holder-needs-restart"));
+        table.push_str(&cat.get(restart));
         table.push('\n');
     }
     if result.sessions.is_empty() {
         if result.holder != "needs_restart" {
-            table.push_str(&cat.get("msg-terminal-list-empty"));
+            table.push_str(&cat.get(empty));
             table.push('\n');
         }
         return table;
     }
-    let header: [String; SESSION_COLUMNS] = [
-        cat.get("header-peer-name"),
-        cat.get("header-id"),
-        cat.get("header-shell"),
-        cat.get("header-directory"),
-        cat.get("header-created"),
-        cat.get("header-attached"),
-        cat.get("header-state"),
-    ];
+    let header = session_headers(cat);
     let rows: Vec<[String; SESSION_COLUMNS]> = result
         .sessions
         .iter()
-        .map(|session| {
-            [
-                visible_one_line(&session.name),
-                visible_one_line(&session.id),
-                visible_one_line(&session.shell),
-                visible_one_line(&session.start_dir),
-                lptr_daemon::format_unix_time(session.created / 1000),
-                session.attached.to_string(),
-                match session.state.as_str() {
-                    "running" => cat.process_state_word("running"),
-                    other => visible_one_line(other),
-                },
-            ]
-        })
+        .map(|session| session_cells(cat, session))
         .collect();
     let mut widths = header.each_ref().map(|cell| width_of(cell));
     for row in &rows {
@@ -153,13 +157,93 @@ fn session_table(cat: &Catalog, result: &TerminalListResult) -> String {
     table
 }
 
+/// The headers of the columns of the session table.
+fn session_headers(cat: &Catalog) -> [String; SESSION_COLUMNS] {
+    [
+        cat.get("header-peer-name"),
+        cat.get("header-id"),
+        cat.get("header-shell"),
+        cat.get("header-directory"),
+        cat.get("header-created"),
+        cat.get("header-attached"),
+        cat.get("header-state"),
+    ]
+}
+
+/// The cells of one row of the session table.
+fn session_cells(cat: &Catalog, session: &TerminalSessionEntry) -> [String; SESSION_COLUMNS] {
+    [
+        visible_one_line(&session.name),
+        visible_one_line(&session.id),
+        visible_one_line(&session.shell),
+        visible_one_line(&session.start_dir),
+        lptr_daemon::format_unix_time(session.created / 1000),
+        session.attached.to_string(),
+        match session.state.as_str() {
+            "running" => cat.process_state_word("running"),
+            other => visible_one_line(other),
+        },
+    ]
+}
+
+/// The line of one holder state of this Point on a pipe.
+///
+/// The table holds a line for a holder of another protocol range alone.
+/// A watch on a pipe also names the start and the end of a holder.
+fn holder_line(cat: &Catalog, holder: &str) -> String {
+    match holder {
+        "needs_restart" => cat.get("msg-terminal-holder-needs-restart-here"),
+        "running" => cat.get("msg-terminal-holder-running"),
+        _ => cat.get("msg-terminal-holder-absent"),
+    }
+}
+
+/// Set the `holder` field of a session list and name its line.
+///
+/// The list has no other field outside its rows.
+fn session_list_field(
+    cat: &Catalog,
+    result: &mut TerminalListResult,
+    field: &str,
+    value: &[u8],
+) -> Result<Option<String>, ClientError> {
+    if field != "holder" {
+        return Ok(None);
+    }
+    result.holder = lptr::watch::decode(value)?;
+    Ok(Some(holder_line(cat, &result.holder)))
+}
+
+/// The parts of `terminal list` that its watch needs.
+///
+/// The key of a row is its session ID. The cells are those of the table,
+/// and the JSON row is the row of `terminal list --json`. The `holder`
+/// field gives its own line.
+pub fn session_list_form() -> ListForm<TerminalListResult, TerminalSessionEntry> {
+    ListForm {
+        rows: |result| &mut result.sessions,
+        key: |session| session.id.clone(),
+        json: session_list_json,
+        row_json: session_json,
+        table: own_session_table,
+        headers: |cat| session_headers(cat).to_vec(),
+        cells: |cat, session| session_cells(cat, session).to_vec(),
+        field: session_list_field,
+    }
+}
+
 /// Print the terminal sessions of a Point as JSON.
 ///
 /// The keys stay stable, and each text is the exact text of the Target.
 pub fn print_session_list_json(result: &TerminalListResult) {
-    let sessions: Vec<serde_json::Value> = result.sessions.iter().map(session_json).collect();
-    let json = serde_json::json!({ "holder": result.holder, "sessions": sessions });
+    let json = session_list_json(result);
     print_line(serde_json::to_string_pretty(&json).unwrap_or_default());
+}
+
+/// The JSON object of the list, as `terminal list --json` prints it.
+pub fn session_list_json(result: &TerminalListResult) -> serde_json::Value {
+    let sessions: Vec<serde_json::Value> = result.sessions.iter().map(session_json).collect();
+    serde_json::json!({ "holder": result.holder, "sessions": sessions })
 }
 
 /// The JSON value of one terminal session, with the keys of a list row.

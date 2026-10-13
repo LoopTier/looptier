@@ -658,6 +658,7 @@ func upTracked(sd C.int) C.int {
 		// stays on the node object for a debugger.
 		s.recErr(startErr)
 		left, record, phase, _ := takeNodeForClose(sd)
+		endPeerWatches(sd)
 		closeNode(left, record, phase)
 		return C.ECANCELED
 	}
@@ -688,6 +689,7 @@ func upTracked(sd C.int) C.int {
 func closeAbandoned(sd C.int, s *server) C.int {
 	s.recErr(errNodeAbandoned)
 	left, record, phase, _ := takeNodeForClose(sd)
+	endPeerWatches(sd)
 	closeNode(left, record, phase)
 	return C.ECANCELED
 }
@@ -716,6 +718,10 @@ func TsnetCloseAlways(sd C.int) C.int {
 	if s == nil && t == nil {
 		return C.EBADF
 	}
+	// The bus watch of a peer subscription holds the local API server
+	// of the node. The tsnet close waits for that server, so the
+	// watches end first.
+	endPeerWatches(sd)
 	return closeNode(s, t, phase)
 }
 

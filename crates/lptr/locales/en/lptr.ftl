@@ -425,6 +425,19 @@ msg-clipboard-watch-mixed = seq { $seq } from { $origin }: text, { $text } bytes
 msg-clipboard-watch-busy = skipped a change: the clipboard of the point stayed busy
 error-clipboard-watch-image-folder = with --watch, --image takes a folder, not -
 
+# The watch form of the state commands.
+header-change = CHANGE
+kind-change-added = added
+kind-change-updated = updated
+kind-change-removed = removed
+error-watch-lagged = the watch fell behind the changes of the service. Start it again for a fresh state.
+error-terminal-list-watch-point = terminal list --watch follows the sessions of this point only. Run it without a point and without --network.
+msg-terminal-holder-running = the session holder of this point runs
+msg-terminal-holder-absent = no session holder runs on this point
+msg-terminal-list-empty-here = no terminal session runs on this point
+msg-terminal-holder-needs-restart-here = the session holder of this point runs another version. Restart the holder to use its terminal sessions.
+msg-terminal-list-watch-help = Print the state, then each change, until you stop the command. The watch follows this point only: LPTR_POINT and the default point do not apply.
+
 # -- Service manager (install, start, stop, status) --
 service-unit-written = unit file written: { $path }
 service-unit-rewritten = unit file rewritten: { $path }; the service restarts on the new path

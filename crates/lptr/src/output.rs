@@ -8,6 +8,7 @@
 
 use std::fmt::Display;
 use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 
 /// Write one line to the standard output. A failed write is ignored.
 pub fn print_line(line: impl Display) {
@@ -37,6 +38,34 @@ where
     I::Item: Display,
 {
     let _ = write_lines(&mut io::stdout().lock(), lines);
+}
+
+/// Report whether the reader of the standard output went away.
+///
+/// The call writes nothing. A command that prints its last text on the
+/// standard error calls it first. It then ends quietly when the reader
+/// left, as it does at a failed write.
+pub fn stdout_closed() -> bool {
+    closed_for_write(io::stdout().as_fd())
+}
+
+/// Report whether the reader of a write end went away.
+///
+/// The call polls the descriptor once and does not wait. A pipe with no
+/// reader reports an error flag or a hang-up flag. A file, a terminal,
+/// or a pipe with a reader reports neither.
+fn closed_for_write(fd: BorrowedFd<'_>) -> bool {
+    let mut entry = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `entry` is one valid `pollfd` that lives for the whole call,
+    // and the count is 1. The borrowed descriptor stays open during the
+    // call. The zero timeout returns at once. The call writes only
+    // `entry.revents`.
+    let ready = unsafe { libc::poll(&mut entry, 1, 0) };
+    ready > 0 && entry.revents & (libc::POLLERR | libc::POLLHUP) != 0
 }
 
 /// Write lines to a writer, each with a line break, then flush.
@@ -104,6 +133,24 @@ mod tests {
         let mut hung_up = HungUp { refused: 0 };
         write_line(&mut hung_up, "the return line");
         assert!(hung_up.refused > 0, "the line must go to the writer");
+    }
+
+    /// A pipe reads as closed for write only after its reader went away.
+    ///
+    /// Falsification: test only `POLLOUT` in `closed_for_write`. The open
+    /// pipe then reads as closed, and the first assertion goes RED.
+    #[test]
+    fn a_pipe_with_no_reader_is_closed() {
+        let (reader, writer) = io::pipe().expect("a pipe");
+        assert!(
+            !closed_for_write(writer.as_fd()),
+            "a pipe with a reader is open"
+        );
+        drop(reader);
+        assert!(
+            closed_for_write(writer.as_fd()),
+            "a pipe with no reader is closed"
+        );
     }
 
     /// The checked form gives the line to the writer and reports the

@@ -67,7 +67,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
 /// Build the reply for a command name that the router does not serve.
 ///
 /// The reply names the command, so the user sees which name failed.
-fn unknown_command(cmd: &str) -> ServerMsg {
+pub(crate) fn unknown_command(cmd: &str) -> ServerMsg {
     let mut args = BTreeMap::new();
     args.insert("cmd".to_string(), cmd.to_string());
     ServerMsg::err(IpcError::with_args(
@@ -321,6 +321,7 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
     for seq in 1..=probe_count {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        daemon.note_probe();
         let send_result = cmd_tx.try_send(SessionCmd::PingProbe { reply: reply_tx });
 
         if send_result.is_err() {
@@ -440,21 +441,41 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
-    // Get or create a session behind the dial gate. The path list takes
-    // no network: it shows the paths of every network. The probe opens
-    // no stream, so the gate opens before it.
-    let (opened, hold) = gated_session(daemon, &peer_id, None, crate::DIAL_GATE_WAIT).await;
-    drop(hold);
-    let cmd_tx = match opened {
-        Ok(streams) => streams,
-        Err(e) => return dial_error_to_msg(e),
+    let latency = match measure_path(daemon, &peer_id).await {
+        Ok(latency) => latency,
+        Err(msg) => return msg,
     };
+    let model = PathsModel::read(daemon, &peer_id, &mut crate::watch::SnapshotMarks::new(0)).await;
+    let result = PathsResult {
+        paths: model.rows(latency),
+    };
+
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Dial one peer behind its gate and read the latency of its Session.
+///
+/// The path list takes no network: it shows the paths of every
+/// network. The probe opens no stream, so the gate opens before it. The
+/// call measures one probe when the mux has no recent measurement. The
+/// answer is the latency of the Session that the dial found, while that
+/// Session is still the active one. A failed dial gives its error final.
+pub(crate) async fn measure_path(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+) -> Result<Option<u64>, ServerMsg> {
+    let (opened, hold) = gated_session(daemon, peer_id, None, crate::DIAL_GATE_WAIT).await;
+    drop(hold);
+    let cmd_tx = opened.map_err(dial_error_to_msg)?;
 
     // Measure one latency probe when the mux has no recent measurement.
     let last_latency_us = {
         let st = daemon.sessions().lock().ok();
         st.as_ref()
-            .and_then(|s| s.get(&peer_id))
+            .and_then(|s| s.get(peer_id))
             .filter(|session| session.id() == cmd_tx.id())
             .and_then(|s| s.mux().last_latency())
             .map(|d| d.as_micros() as u64)
@@ -467,6 +488,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         // the probe its own wire token.
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let probe_timeout = Duration::from_secs(crate::PING_PROBE_TIMEOUT_SECS);
+        daemon.note_probe();
         if cmd_tx
             .try_send(SessionCmd::PingProbe { reply: reply_tx })
             .is_ok()
@@ -477,7 +499,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                     // The dial ended before the first frame of the peer.
                     // No path answers, so the reply names the refusal or
                     // the failed dial. A path list would hide it.
-                    return probe_failure_to_msg(failure);
+                    return Err(probe_failure_to_msg(failure));
                 }
                 // The task dropped the channel, or the probe timed out.
                 Ok(Err(_)) | Err(_) => None,
@@ -487,127 +509,155 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
-    // Read the session's connected-via metadata to mark the active
-    // path. Outer Option: whether a session exists. Inner Option:
-    // the profile ID (None means the session used the Local path).
-    let (session_profile, session_addr): (Option<Option<String>>, Option<(String, u16)>) = {
-        let st = daemon.sessions().lock().ok();
-        st.as_ref()
-            .and_then(|s| s.get(&peer_id))
-            .map(|s| {
-                (
-                    s.connected_profile().map(|p| p.to_string()),
-                    s.connected_addr().map(|(a, p)| (a.to_string(), p)),
-                )
-            })
-            .map(|(p, a)| (Some(p), a))
-            .unwrap_or((None, None))
-    };
-
-    let latency = latency.filter(|_| {
+    Ok(latency.filter(|_| {
         daemon.sessions().lock().ok().is_some_and(|table| {
             table
-                .get(&peer_id)
+                .get(peer_id)
                 .is_some_and(|session| session.id() == cmd_tx.id())
         })
-    });
+    }))
+}
 
-    let mut paths: Vec<PathInfo> = Vec::new();
+/// The state behind the paths of one peer.
+///
+/// The one-final `point paths` and its watch build the rows from this
+/// state. Each source of the state is one field, so a change event of a
+/// source replaces one field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PathsModel {
+    /// The first address of the discovery entry, in the dial order, and
+    /// its port. `None` when the discovery cache holds no entry.
+    pub(crate) local: Option<(String, u16)>,
+    /// The path of the active Session of the peer.
+    pub(crate) active: Option<crate::watch::SessionPath>,
+    /// The path of the draining Session of the peer.
+    pub(crate) draining: Option<crate::watch::SessionPath>,
+    /// The route hints of the peer, in the order of the hint store.
+    pub(crate) hints: Vec<crate::watch::HintRow>,
+}
 
-    // Local row: include only when a Local candidate exists.
-    {
-        let cache = daemon.discovery_cache().lock().ok();
-        if let Some(point) = cache.as_ref().and_then(|c| c.get(&peer_id)) {
-            let ordered = lptr_transport::local::order_addresses(&point.addrs);
-            let addr_str = ordered.first().map(|a| a.to_string()).unwrap_or_default();
-            paths.push(PathInfo {
-                network: "local".to_string(),
-                address: addr_str,
-                port: point.port,
-                latency_us: latency,
-                // Mark Local active only when a session exists AND its
-                // connected_profile is None (Local path).
-                active: matches!(session_profile, Some(None)),
-                draining: false,
-            });
+impl PathsModel {
+    /// Read the state of one peer and record the mark of each source.
+    ///
+    /// Each mark comes under the lock of its source, right after the
+    /// state read of that source. The hint read holds the lock of the
+    /// route records, so no record writes the file during the read.
+    pub(crate) async fn read(
+        daemon: &Daemon,
+        peer: &DeviceId,
+        marks: &mut crate::watch::SnapshotMarks,
+    ) -> Self {
+        use crate::watch::{SessionPath, Source};
+        let hub = daemon.changes();
+        let mut model = Self::default();
+        if let Ok(table) = daemon.sessions().lock() {
+            model.active = table.get(peer).map(SessionPath::of);
+            model.draining = table.draining(peer).map(SessionPath::of);
+            marks.record(hub, Source::Sessions);
         }
-    }
-
-    // Overlay rows from the hint store, using profile IDs. Clone the
-    // data directory out of the lock, then run the I/O on a blocking
-    // thread.
-    let hints_data = {
+        if let Ok(cache) = daemon.discovery_cache().lock() {
+            model.local = cache.get(peer).map(Self::local_of);
+            marks.record(hub, Source::Discovery);
+        }
         let data_dir = daemon
             .network_registry()
             .lock()
             .ok()
-            .map(|reg| reg.data_dir().to_path_buf());
-        let dev_full = peer_id.full();
-        match data_dir {
-            Some(dir) => tokio::task::spawn_blocking(move || {
+            .map(|registry| registry.data_dir().to_path_buf());
+        if let Some(dir) = data_dir {
+            let guard = daemon.route_write().lock().await;
+            let device = peer.full();
+            let loaded = tokio::task::spawn_blocking(move || {
                 let hints = crate::network::hints::HintStore::load(&dir);
-                hints
-                    .hints_for_device(&dev_full)
-                    .iter()
-                    .map(|(pid, h)| (pid.to_string(), h.address.clone(), h.port))
-                    .collect::<Vec<_>>()
+                crate::watch::hint_rows(&hints, &device)
             })
-            .await
-            .ok(),
-            None => None,
+            .await;
+            if let Ok(hints) = loaded {
+                model.hints = hints;
+                marks.record(hub, Source::Hints);
+            }
+            drop(guard);
         }
-        .unwrap_or_default()
-    };
-    for (pid, addr, p) in &hints_data {
-        paths.push(PathInfo {
-            network: pid.clone(),
-            address: addr.clone(),
-            port: *p,
-            latency_us: None,
-            active: session_profile.as_ref().and_then(|sp| sp.as_deref()) == Some(pid.as_str()),
-            draining: false,
-        });
+        model
     }
 
-    // When the session connected via an overlay profile that has no
-    // hint-store entry (e.g. inbound sessions), add a row from the
-    // session metadata so the path is visible.
-    if let Some(Some(ref active_pid)) = session_profile {
-        let already_listed = hints_data.iter().any(|(pid, _, _)| pid == active_pid);
-        if !already_listed {
-            let (addr, port) = session_addr
-                .as_ref()
-                .map(|(a, p)| (a.clone(), *p))
-                .unwrap_or_default();
+    /// The local candidate of one discovery entry: its first address in
+    /// the dial order, and its port.
+    pub(crate) fn local_of(point: &lptr_transport::DiscoveredPoint) -> (String, u16) {
+        let ordered = lptr_transport::local::order_addresses(&point.addrs);
+        let address = ordered.first().map(|a| a.to_string()).unwrap_or_default();
+        (address, point.port)
+    }
+
+    /// The rows of `point paths`.
+    ///
+    /// `latency` is the last measured latency of the active Session. The
+    /// local row carries it. The local row is active when the active
+    /// Session took the local path. A hint row is active when the active
+    /// Session took its profile. An active Session of a profile with no
+    /// hint gets its own row. A draining Session marks its row.
+    pub(crate) fn rows(&self, latency: Option<u64>) -> Vec<PathInfo> {
+        // Outer Option: whether a Session exists. Inner Option: the
+        // profile ID (None means the Session took the local path).
+        let session_profile: Option<Option<&str>> =
+            self.active.as_ref().map(|path| path.profile.as_deref());
+        let mut paths: Vec<PathInfo> = Vec::new();
+
+        // Local row: include only when a Local candidate exists.
+        if let Some((address, port)) = &self.local {
             paths.push(PathInfo {
-                network: active_pid.clone(),
-                address: addr,
-                port,
-                latency_us: None,
-                active: true,
+                network: LOCAL_NETWORK.to_string(),
+                address: address.clone(),
+                port: *port,
+                latency_us: latency,
+                active: matches!(session_profile, Some(None)),
                 draining: false,
             });
         }
-    }
 
-    // A draining Session of the peer shows in its own row.
-    let draining = daemon.sessions().lock().ok().and_then(|table| {
-        table.draining(&peer_id).map(|session| {
-            (
-                session.connected_profile().map(str::to_string),
-                session.connected_addr().map(|(a, p)| (a.to_string(), p)),
-            )
-        })
-    });
-    if let Some((profile, addr)) = draining {
-        mark_draining(&mut paths, profile.as_deref(), addr);
-    }
+        // Overlay rows from the hint store, using profile IDs.
+        for hint in &self.hints {
+            paths.push(PathInfo {
+                network: hint.profile.clone(),
+                address: hint.address.clone(),
+                port: hint.port,
+                latency_us: None,
+                active: session_profile.flatten() == Some(hint.profile.as_str()),
+                draining: false,
+            });
+        }
 
-    let result = PathsResult { paths };
+        // A Session can take an overlay profile with no hint, for
+        // example an inbound Session. The Session metadata then gives
+        // the row, so the path is visible.
+        if let Some(Some(active_pid)) = session_profile {
+            let already_listed = self.hints.iter().any(|hint| hint.profile == active_pid);
+            if !already_listed {
+                let (address, port) = self
+                    .active
+                    .as_ref()
+                    .and_then(|path| path.addr.clone())
+                    .unwrap_or_default();
+                paths.push(PathInfo {
+                    network: active_pid.to_string(),
+                    address,
+                    port,
+                    latency_us: None,
+                    active: true,
+                    draining: false,
+                });
+            }
+        }
 
-    match encode_result(&result) {
-        Ok(body) => ServerMsg::ok_result(body),
-        Err(e) => internal_error(&e),
+        // A draining Session of the peer shows in its own row.
+        if let Some(draining) = &self.draining {
+            mark_draining(
+                &mut paths,
+                draining.profile.as_deref(),
+                draining.addr.clone(),
+            );
+        }
+        paths
     }
 }
 
@@ -734,47 +784,91 @@ fn handle_control_cancel(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 /// come in the order of the link time, then of the Device ID. The
 /// handler reads local state only and opens no connection.
 fn handle_control_list(daemon: &Daemon) -> ServerMsg {
-    let mut controlled = match controlled_points(daemon) {
+    let controlled = match controlled_points(daemon) {
         Ok(controlled) => controlled,
         Err(msg) => return msg,
     };
-    sort_marked_points(&mut controlled);
-    let points = controlled
-        .into_iter()
-        .map(|point| ControlledPointInfo {
-            id: point.id.full(),
-            short_id: point.id.short(),
-            online: daemon.is_peer_online(&point.id),
-            name: point.name,
-            since: point.at,
-        })
-        .collect();
+    let points = control_rows(controlled, |id| daemon.is_peer_online(id));
     match encode_result(&ControlListResult { points }) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
     }
 }
 
+/// The rows of `control list`, in the order of the link time.
+///
+/// `online` names the Points with an active Session or a discovery
+/// entry. The one-final handler and the watch build the rows here.
+pub(crate) fn control_rows(
+    mut points: Vec<MarkedPoint>,
+    online: impl Fn(&DeviceId) -> bool,
+) -> Vec<ControlledPointInfo> {
+    sort_marked_points(&mut points);
+    points
+        .into_iter()
+        .map(|point| ControlledPointInfo {
+            id: point.id.full(),
+            short_id: point.id.short(),
+            online: online(&point.id),
+            name: point.name,
+            since: point.at,
+        })
+        .collect()
+}
+
+/// The rows of `grant list`, in the order of the grant time.
+///
+/// `online` names the Points with an active Session or a discovery
+/// entry. The one-final handler and the watch build the rows here.
+pub(crate) fn grant_rows(
+    mut points: Vec<MarkedPoint>,
+    online: impl Fn(&DeviceId) -> bool,
+) -> Vec<GrantedPointInfo> {
+    sort_marked_points(&mut points);
+    points
+        .into_iter()
+        .map(|point| GrantedPointInfo {
+            short_id: point.id.short(),
+            online: online(&point.id),
+            name: point.name,
+            granted: point.at,
+        })
+        .collect()
+}
+
+/// The rows of `grant requests`: the inbound requests that wait for an
+/// answer.
+///
+/// A request leaves the list at its answer, its expiry, or its cancel.
+/// The one-final handler and the watch build the rows here.
+pub(crate) fn grant_request_rows<'a>(
+    requests: impl IntoIterator<Item = &'a lptr_trust::link::RequestFacts>,
+) -> Vec<GrantRequestInfo> {
+    requests
+        .into_iter()
+        .filter(|facts| {
+            facts.direction == Direction::Inbound
+                && facts.state == lptr_trust::link::RequestState::Pending
+        })
+        .map(|facts| GrantRequestInfo {
+            id: facts.id.clone(),
+            peer_short_id: facts.peer_short_id.clone(),
+            peer_name: facts.peer_name.clone(),
+            kind: facts.kind.to_string(),
+            remaining_secs: facts.remaining_secs,
+        })
+        .collect()
+}
+
 /// Handle the `grant_requests` command.
 fn handle_grant_requests(daemon: &Daemon) -> ServerMsg {
-    let mgr = match daemon.link_manager().lock() {
-        Ok(g) => g,
+    let open = match daemon.link_manager().lock() {
+        Ok(manager) => manager.open_request_facts(),
         Err(_) => return internal_error("lock poisoned"),
     };
-
-    let requests: Vec<GrantRequestInfo> = mgr
-        .inbound_requests()
-        .iter()
-        .map(|r| GrantRequestInfo {
-            id: r.id_hex(),
-            peer_short_id: r.peer.short(),
-            peer_name: r.claimed_name.clone(),
-            kind: r.kind.to_string(),
-            remaining_secs: r.remaining().as_secs(),
-        })
-        .collect();
-
-    let list = GrantRequestsList { requests };
+    let list = GrantRequestsList {
+        requests: grant_request_rows(&open),
+    };
     match encode_result(&list) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
@@ -827,20 +921,11 @@ const LOCAL_NETWORK: &str = "local";
 /// of the grant time, then of the Device ID. The handler reads local
 /// state only and opens no connection.
 fn handle_grant_list(daemon: &Daemon) -> ServerMsg {
-    let mut granted = match granted_points(daemon) {
+    let granted = match granted_points(daemon) {
         Ok(granted) => granted,
         Err(msg) => return msg,
     };
-    sort_marked_points(&mut granted);
-    let points = granted
-        .into_iter()
-        .map(|point| GrantedPointInfo {
-            short_id: point.id.short(),
-            online: daemon.is_peer_online(&point.id),
-            name: point.name,
-            granted: point.at,
-        })
-        .collect();
+    let points = grant_rows(granted, |id| daemon.is_peer_online(id));
     match encode_result(&GrantListResult { points }) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
@@ -936,13 +1021,34 @@ async fn handle_grant_revoke(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
 /// One record that holds a direction marker, with the time of that
 /// marker.
-struct MarkedPoint {
+pub(crate) struct MarkedPoint {
     /// The Device ID of the record.
     id: DeviceId,
     /// The display name of the record.
     name: String,
     /// The time of the marker (Unix timestamp in seconds).
     at: u64,
+}
+
+impl MarkedPoint {
+    /// The control row of one record, when the record holds the
+    /// control-link marker.
+    pub(crate) fn control_of(facts: &lptr_trust::store::RecordFacts) -> Option<Self> {
+        facts.control_since.map(|at| Self {
+            id: facts.device_id.clone(),
+            name: facts.display_name.clone(),
+            at,
+        })
+    }
+
+    /// The grant row of one record, when the record holds a grant.
+    pub(crate) fn grant_of(facts: &lptr_trust::store::RecordFacts) -> Option<Self> {
+        facts.granted_at.map(|at| Self {
+            id: facts.device_id.clone(),
+            name: facts.display_name.clone(),
+            at,
+        })
+    }
 }
 
 /// Put the rows of a list in order.
@@ -1096,14 +1202,12 @@ async fn handle_process_list(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Err(msg) => return msg,
     };
     daemon.terminal().refresh_mirror().await;
-    let processes = match lp.kind.as_deref() {
-        None => process_infos(daemon, None),
-        Some(word) => match crate::ProcessKind::from_word(word) {
-            Some(kind) => process_infos(daemon, Some(kind)),
-            None => Vec::new(),
-        },
-    };
-    match encode_result(&ProcessListResult { processes }) {
+    let result = process_list_marked(
+        daemon,
+        lp.kind.as_deref(),
+        &mut crate::watch::SnapshotMarks::new(0),
+    );
+    match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
     }
@@ -1158,17 +1262,34 @@ async fn handle_process_stop(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
-/// Read the entries of one kind as reply values.
+/// The result of `process list` for one kind word.
 ///
-/// Each value carries the display name of the Controller from the
-/// trust record.
-fn process_infos(daemon: &Daemon, kind: Option<crate::ProcessKind>) -> Vec<ProcessInfo> {
-    daemon
+/// The `process list` handler and its watch share this read. The rows
+/// come under the lock of the mirror. Under that lock the call records
+/// the mark of the mirror in `marks`. A word that no kind carries
+/// gives no row.
+pub(crate) fn process_list_marked(
+    daemon: &Daemon,
+    word: Option<&str>,
+    marks: &mut crate::watch::SnapshotMarks,
+) -> ProcessListResult {
+    let kind = match word.map(crate::ProcessKind::from_word) {
+        None => None,
+        Some(Some(kind)) => Some(kind),
+        Some(None) => {
+            return ProcessListResult {
+                processes: Vec::new(),
+            };
+        }
+    };
+    let hub = daemon.changes();
+    let processes = daemon
         .processes()
-        .rows(kind)
+        .rows_then(kind, || marks.record(hub, crate::watch::Source::Mirror))
         .iter()
         .map(|row| daemon.row_info(row))
-        .collect()
+        .collect();
+    ProcessListResult { processes }
 }
 
 /// Convert a count of the Service to the width of the IPC body.
@@ -1271,6 +1392,7 @@ pub(crate) async fn get_or_dial(
     peer_id: &DeviceId,
     network: Option<&PathNetwork>,
 ) -> Result<SessionRequest, DialError> {
+    daemon.note_dial();
     if let Some(request) = daemon
         .session_request(peer_id)
         .map_err(crate::admission_error_to_dial)?
@@ -1959,7 +2081,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 } else {
                     let handle =
                         daemon.spawn_overlay_accept(Arc::clone(&stack), profile_id.clone());
-                    os.stacks.insert(profile_id.clone(), stack);
+                    os.stacks.insert(profile_id.clone(), Arc::clone(&stack));
                     if let Some(h) = handle {
                         os.tasks.push(h);
                     }
@@ -1973,6 +2095,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 rollback_profile(daemon, &profile_id, nd.as_deref());
                 return ServerMsg::err(IpcError::simple("shutdown_in_progress", "error-internal"));
             }
+            daemon.follow_peers(&profile_id, &stack);
             if let Ok(mut reg) = daemon.network_registry().lock() {
                 reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
             }
@@ -2054,25 +2177,54 @@ fn rollback_profile(daemon: &Daemon, profile_id: &str, net_dir: Option<&std::pat
 /// not block, so the probe runs through `spawn_blocking`. The caller
 /// probes once, outside the registry lock, and feeds the one reading
 /// to every consumer.
-async fn probe_local_network() -> Result<crate::network::local_status::LocalProbe, ServerMsg> {
-    tokio::task::spawn_blocking(crate::network::local_status::probe_local)
+/// The probe is the reader of the host interfaces that the Service
+/// holds: a test can replace it.
+pub(crate) async fn probe_local_network(
+    daemon: &Daemon,
+) -> Result<crate::network::local_status::LocalProbe, ServerMsg> {
+    let probe = daemon.local_probe();
+    tokio::task::spawn_blocking(move || probe())
         .await
         .map_err(|e| internal_error(&format!("local network probe: {e}")))
 }
 
+/// Read the host interfaces for one command and give the reading to the
+/// registry.
+///
+/// The call holds the source gate from the read through the publish.
+/// The registry therefore publishes the readings in the order of the
+/// reads. The call reads the host fresh, also while a follower of the
+/// interface events runs. A kernel notice can wait behind the gate, so
+/// the last reading of the follower can be old. The follower then keeps
+/// the fresh reading and publishes it when it changed.
+pub(crate) async fn read_local_network(
+    daemon: &Daemon,
+) -> Result<crate::network::local_status::LocalProbe, ServerMsg> {
+    let _gate = daemon.local_gate().lock().await;
+    let probe = probe_local_network(daemon).await?;
+    if daemon.give_local_reading(&probe) {
+        return Ok(probe);
+    }
+    daemon
+        .network_registry()
+        .lock()
+        .map_err(|_| internal_error("lock poisoned"))?
+        .refresh_local(&probe);
+    Ok(probe)
+}
+
 /// Handle the `network_list` command.
 async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
-    let probe = match probe_local_network().await {
-        Ok(p) => p,
-        Err(msg) => return msg,
-    };
+    // The reading updates the Local profile state in the registry.
+    if let Err(msg) = read_local_network(daemon).await {
+        return msg;
+    }
     // Collect all data under the lock, then drop the guard before await.
     let (profiles, stack_map) = {
-        let mut reg = match daemon.network_registry().lock() {
+        let reg = match daemon.network_registry().lock() {
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
-        reg.refresh_local(&probe);
         let profiles = reg.profiles();
         let overlay = daemon.overlay_state().lock().ok();
         let smap: Vec<(usize, Arc<dyn lptr_transport::stack::NetworkStack>)> = profiles
@@ -2125,27 +2277,35 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
 
 /// Handle the `network_local` command.
 async fn handle_network_local(daemon: &Daemon) -> ServerMsg {
-    // Probe once, outside the lock. The reading updates the registry
-    // state and builds the rendered view.
-    let probe = match probe_local_network().await {
+    // One reading updates the registry state and builds the rendered
+    // view.
+    let probe = match read_local_network(daemon).await {
         Ok(p) => p,
         Err(msg) => return msg,
     };
-    {
-        let mut reg = match daemon.network_registry().lock() {
-            Ok(g) => g,
-            Err(_) => return internal_error("lock poisoned"),
-        };
-        reg.refresh_local(&probe);
-    }
     let discovered = daemon
         .discovery_cache()
         .lock()
         .ok()
         .map(|c| c.len())
         .unwrap_or(0);
-    let view = crate::network::local_status::view_from_probe(&probe, discovered);
-    let result = lptr_ipc::NetworkLocalResult {
+    let result = local_result(&probe, discovered);
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// The result of `network local` from one reading of the host
+/// interfaces and the number of discovered Points.
+///
+/// The one-final handler and the watch build the result here.
+pub(crate) fn local_result(
+    probe: &crate::network::local_status::LocalProbe,
+    discovered: usize,
+) -> lptr_ipc::NetworkLocalResult {
+    let view = crate::network::local_status::view_from_probe(probe, discovered);
+    lptr_ipc::NetworkLocalResult {
         state: view.state.to_string(),
         interface_type: view.interface_type,
         interface_name: view.interface_name,
@@ -2153,10 +2313,6 @@ async fn handle_network_local(daemon: &Daemon) -> ServerMsg {
         discovered_count: view.discovered_count,
         permission_name: view.permission_name,
         settings_path: view.settings_path,
-    };
-    match encode_result(&result) {
-        Ok(body) => ServerMsg::ok_result(body),
-        Err(e) => internal_error(&e),
     }
 }
 
@@ -2167,18 +2323,17 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Err(msg) => return msg,
     };
 
-    let probe = match probe_local_network().await {
+    let probe = match read_local_network(daemon).await {
         Ok(p) => p,
         Err(msg) => return msg,
     };
     // Clone the profile data under the lock, then drop the guard
     // before any .await point.
     let (profile, file_profile_params) = {
-        let mut reg = match daemon.network_registry().lock() {
+        let reg = match daemon.network_registry().lock() {
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
-        reg.refresh_local(&probe);
         match reg.find_by_name(&sp.network) {
             Some(p) => {
                 let fp_params = reg.file_profile(&p.id).and_then(|fp| fp.params.clone());
@@ -2342,69 +2497,103 @@ async fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Ok(v) => v,
         Err(msg) => return msg,
     };
+    let profile = match peers_profile(
+        daemon,
+        &pp.network,
+        &mut crate::watch::SnapshotMarks::new(0),
+    ) {
+        Ok(profile) => profile,
+        Err(msg) => return msg,
+    };
+    let result = peers_of_profile(daemon, &profile).await;
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
 
+/// Resolve the overlay profile of `network peers` by its name.
+///
+/// The read records the mark of the registry under its lock. An unknown
+/// name gives the unknown-network error with the known names. The Local
+/// profile gives the error of a network without peers.
+pub(crate) fn peers_profile(
+    daemon: &Daemon,
+    name: &str,
+    marks: &mut crate::watch::SnapshotMarks,
+) -> Result<crate::network::NetworkProfile, ServerMsg> {
     // Clone the profile under the lock, then drop the guard before await.
     let profile = {
-        let reg = match daemon.network_registry().lock() {
-            Ok(g) => g,
-            Err(_) => return internal_error("lock poisoned"),
-        };
-        match reg.find_by_name(&pp.network) {
+        let reg = daemon
+            .network_registry()
+            .lock()
+            .map_err(|_| internal_error("lock poisoned"))?;
+        marks.record(daemon.changes(), crate::watch::Source::Network);
+        match reg.find_by_name(name) {
             Some(p) => p,
             None => {
                 let known = reg.known_names().join(", ");
                 let mut args = BTreeMap::new();
-                args.insert("name".to_string(), pp.network);
+                args.insert("name".to_string(), name.to_string());
                 args.insert("known".to_string(), known);
-                return ServerMsg::err(IpcError::with_args(
+                return Err(ServerMsg::err(IpcError::with_args(
                     ERR_UNKNOWN_NETWORK,
                     "error-unknown-network-name",
                     args,
-                ));
+                )));
             }
         }
     };
 
     // Reject `local`.
     if matches!(profile.network_type, crate::network::NetworkType::Local) {
-        return ServerMsg::err(IpcError::simple(ERR_PEERS_LOCAL, "error-peers-local"));
+        return Err(ServerMsg::err(IpcError::simple(
+            ERR_PEERS_LOCAL,
+            "error-peers-local",
+        )));
     }
+    Ok(profile)
+}
 
-    // Query the embedded stack for peers. The _sync call blocks, so
-    // run it on a blocking thread.
+/// Ask the node of one overlay profile for its peers and its state.
+///
+/// The `_sync` calls of the stack block, so they run on a blocking
+/// thread. A profile that did not join yet reports an empty list, and
+/// the state of the registry gives the reason.
+pub(crate) async fn peers_of_profile(
+    daemon: &Daemon,
+    profile: &crate::network::NetworkProfile,
+) -> lptr_ipc::NetworkPeersResult {
     let peer_stack = daemon
         .overlay_state()
         .lock()
         .ok()
         .and_then(|os| os.stacks.get(&profile.id).cloned());
-    // The list carries the profile state. A profile that did not join
-    // yet reports an empty list, and the state gives the reason.
     let fallback_state = profile.state.to_string();
-    let (peer_rows, state): (Vec<lptr_ipc::NetworkPeerRow>, String) = match peer_stack {
+    let (peers, state): (Vec<lptr_ipc::NetworkPeerRow>, String) = match peer_stack {
         Some(stack) => tokio::task::spawn_blocking(move || {
-            let rows = stack
-                .peers_sync()
-                .into_iter()
-                .map(|p| lptr_ipc::NetworkPeerRow {
-                    name: p.name,
-                    address: p.address,
-                    presence: p.presence,
-                })
-                .collect();
+            let rows = peer_rows(stack.peers_sync());
             (rows, stack.state_sync().to_string())
         })
         .await
         .unwrap_or_else(|_| (Vec::new(), fallback_state)),
         None => (Vec::new(), fallback_state),
     };
-    let result = lptr_ipc::NetworkPeersResult {
-        peers: peer_rows,
-        state,
-    };
-    match encode_result(&result) {
-        Ok(body) => ServerMsg::ok_result(body),
-        Err(e) => internal_error(&e),
-    }
+    lptr_ipc::NetworkPeersResult { peers, state }
+}
+
+/// The rows of `network peers` from the peers of one node.
+pub(crate) fn peer_rows(
+    peers: Vec<lptr_transport::stack::OverlayPeer>,
+) -> Vec<lptr_ipc::NetworkPeerRow> {
+    peers
+        .into_iter()
+        .map(|p| lptr_ipc::NetworkPeerRow {
+            name: p.name,
+            address: p.address,
+            presence: p.presence,
+        })
+        .collect()
 }
 
 /// Where the local network reports one Point.
@@ -2526,7 +2715,7 @@ pub(crate) fn resolve_controlled_point(daemon: &Daemon, point: &str) -> Result<D
 }
 
 /// Validate a point prefix argument and return an IPC error on failure.
-fn validate_point_prefix(prefix: &str) -> Option<IpcError> {
+pub(crate) fn validate_point_prefix(prefix: &str) -> Option<IpcError> {
     if prefix.is_empty() {
         return Some(IpcError::simple(ERR_PREFIX_EMPTY, "error-prefix-empty"));
     }

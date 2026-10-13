@@ -9,12 +9,13 @@
 //! therefore holds the visible form of such a name. The `--json` form
 //! carries the exact name.
 
-use super::link_table::{LinkRow, print_link_table, status_word};
+use super::link_table::{LinkRow, format_link_table, link_cells, link_headers, status_word};
 use crate::commands::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
 use lptr::i18n::Catalog;
+use lptr::watch::ListForm;
 use lptr_ipc::{
-    GrantAddResult, GrantAllowResult, GrantListResult, GrantRequestsList, GrantRevokeResult,
-    GrantShowResult,
+    GrantAddResult, GrantAllowResult, GrantListResult, GrantRequestInfo, GrantRequestsList,
+    GrantRevokeResult, GrantShowResult, GrantedPointInfo,
 };
 
 /// Print the Points that control this Point as a table.
@@ -25,6 +26,11 @@ use lptr_ipc::{
 /// the command prints the catalog message. Every label comes from the
 /// message catalog.
 pub fn print_grant_list(cat: &Catalog, result: &GrantListResult) {
+    print!("{}", grant_list_table(cat, result));
+}
+
+/// Build the table of the Points that control this Point.
+pub fn grant_list_table(cat: &Catalog, result: &GrantListResult) -> String {
     let rows: Vec<LinkRow<'_>> = result
         .points
         .iter()
@@ -35,7 +41,7 @@ pub fn print_grant_list(cat: &Catalog, result: &GrantListResult) {
             online: p.online,
         })
         .collect();
-    print_link_table(cat, &cat.header_granted(), &cat.msg_no_grants(), &rows);
+    format_link_table(cat, &cat.header_granted(), &cat.msg_no_grants(), &rows)
 }
 
 /// Print the Points that control this Point as JSON.
@@ -43,23 +49,53 @@ pub fn print_grant_list(cat: &Catalog, result: &GrantListResult) {
 /// The keys are stable English words, and the values stay raw.
 /// `granted` holds the Unix time in seconds.
 pub fn print_grant_list_json(result: &GrantListResult) {
-    let points: Vec<serde_json::Value> = result
-        .points
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "short_id": p.short_id,
-                "name": p.name,
-                "granted": p.granted,
-                "online": p.online,
-            })
-        })
-        .collect();
-    let json = serde_json::json!({ "points": points });
+    let json = grant_list_json(result);
     println!(
         "{}",
         serde_json::to_string_pretty(&json).unwrap_or_default()
     );
+}
+
+/// The JSON object of the list, as `grant list --json` prints it.
+pub fn grant_list_json(result: &GrantListResult) -> serde_json::Value {
+    let points: Vec<serde_json::Value> = result.points.iter().map(granted_json).collect();
+    serde_json::json!({ "points": points })
+}
+
+/// The JSON object of one row, as `grant list --json` prints it.
+pub fn granted_json(p: &GrantedPointInfo) -> serde_json::Value {
+    serde_json::json!({
+        "short_id": p.short_id,
+        "name": p.name,
+        "granted": p.granted,
+        "online": p.online,
+    })
+}
+
+/// The parts of `grant list` that its watch needs.
+///
+/// The key of a row is its short ID. The cells are those of the table.
+pub fn grant_list_form() -> ListForm<GrantListResult, GrantedPointInfo> {
+    ListForm {
+        rows: |result| &mut result.points,
+        key: |p| p.short_id.clone(),
+        json: grant_list_json,
+        row_json: granted_json,
+        table: grant_list_table,
+        headers: |cat| link_headers(cat, &cat.header_granted()),
+        cells: |cat, p| {
+            link_cells(
+                cat,
+                &LinkRow {
+                    short_id: &p.short_id,
+                    name: &p.name,
+                    time: p.granted,
+                    online: p.online,
+                },
+            )
+        },
+        field: lptr::watch::no_field::<GrantListResult>,
+    }
 }
 
 /// Print one Point that controls this Point.
@@ -173,6 +209,75 @@ pub fn print_grant_requests(cat: &Catalog, list: &GrantRequestsList) {
     print!("{}", format_grant_requests(cat, list));
 }
 
+/// Print the inbound link requests as JSON.
+///
+/// The keys are the fields of the reply, as stable English words. The
+/// values stay raw. `remaining_secs` holds the seconds of the window.
+pub fn print_grant_requests_json(list: &GrantRequestsList) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&grant_requests_json(list)).unwrap_or_default()
+    );
+}
+
+/// The JSON object of the requests, as `grant requests --json` prints it.
+pub fn grant_requests_json(list: &GrantRequestsList) -> serde_json::Value {
+    serde_json::to_value(list).unwrap_or_default()
+}
+
+/// The JSON object of one request, as `grant requests --json` prints it.
+pub fn grant_request_json(request: &GrantRequestInfo) -> serde_json::Value {
+    serde_json::to_value(request).unwrap_or_default()
+}
+
+/// The headers of the columns of a request: ID, POINT, NAME, KIND, and
+/// REMAINING.
+pub fn request_headers(cat: &Catalog) -> Vec<String> {
+    vec![
+        cat.header_request_id(),
+        cat.header_point(),
+        cat.header_peer_name(),
+        cat.header_kind(),
+        cat.header_remaining(),
+    ]
+}
+
+/// The cells of one request, in the order of [`request_headers`].
+///
+/// The name and an unknown kind value come from the peer, so both cells
+/// hold their visible form. The kind cell holds the catalog word of a
+/// known kind.
+pub fn request_cells(cat: &Catalog, request: &GrantRequestInfo) -> Vec<String> {
+    let kind = match request.kind.as_str() {
+        "control" => cat.kind_control(),
+        "grant" => cat.kind_grant(),
+        other => visible_one_line(other),
+    };
+    vec![
+        request.id.clone(),
+        request.peer_short_id.clone(),
+        visible_one_line(&request.peer_name),
+        kind,
+        format!("{}s", request.remaining_secs),
+    ]
+}
+
+/// The parts of `grant requests` that its watch needs.
+///
+/// The key of a row is the request ID.
+pub fn grant_requests_form() -> ListForm<GrantRequestsList, GrantRequestInfo> {
+    ListForm {
+        rows: |list| &mut list.requests,
+        key: |request| request.id.clone(),
+        json: grant_requests_json,
+        row_json: grant_request_json,
+        table: format_grant_requests,
+        headers: request_headers,
+        cells: request_cells,
+        field: lptr::watch::no_field::<GrantRequestsList>,
+    }
+}
+
 /// Build the table of the inbound link requests.
 ///
 /// NAME holds the visible form of the name that the peer claims, on
@@ -182,57 +287,39 @@ pub fn format_grant_requests(cat: &Catalog, list: &GrantRequestsList) -> String 
         return format!("{}\n", cat.msg_no_grant_requests());
     }
 
-    let header_id = cat.header_request_id();
-    let header_point = cat.header_point();
-    let header_name = cat.header_peer_name();
-    let header_kind = cat.header_kind();
-    let header_remaining = cat.header_remaining();
-
-    // The kind value of a row. An unknown value prints in its visible
-    // form, so the row never hides a request.
-    let kind_of = |kind: &str| match kind {
-        "control" => cat.kind_control(),
-        "grant" => cat.kind_grant(),
-        other => visible_one_line(other),
-    };
-
-    // The name and an unknown kind value come from the peer. The
-    // identifier and the short ID hold hexadecimal digits alone.
-    let rows: Vec<(String, String)> = list
+    let headers = request_headers(cat);
+    let rows: Vec<Vec<String>> = list
         .requests
         .iter()
-        .map(|r| (visible_one_line(&r.peer_name), kind_of(&r.kind)))
+        .map(|request| request_cells(cat, request))
         .collect();
 
-    let mut w_id = width_of(&header_id);
-    let mut w_point = width_of(&header_point);
-    let mut w_name = width_of(&header_name);
-    let mut w_kind = width_of(&header_kind);
-    for (request, (name, kind)) in list.requests.iter().zip(&rows) {
-        w_id = w_id.max(width_of(&request.id));
-        w_point = w_point.max(width_of(&request.peer_short_id));
-        w_name = w_name.max(width_of(name));
-        w_kind = w_kind.max(width_of(kind));
+    // Every column but the last keeps the columns of its widest cell.
+    let last = headers.len().saturating_sub(1);
+    let mut widths: Vec<usize> = headers.iter().map(|header| width_of(header)).collect();
+    for cells in &rows {
+        for (width, cell) in widths.iter_mut().zip(cells) {
+            *width = (*width).max(width_of(cell));
+        }
     }
 
     let gap = " ".repeat(COLUMN_GAP);
-    let mut table = format!(
-        "{}{gap}{}{gap}{}{gap}{}{gap}{}\n",
-        pad_to(&header_id, w_id),
-        pad_to(&header_point, w_point),
-        pad_to(&header_name, w_name),
-        pad_to(&header_kind, w_kind),
-        header_remaining,
-    );
-    for (request, (name, kind)) in list.requests.iter().zip(&rows) {
-        table.push_str(&format!(
-            "{}{gap}{}{gap}{}{gap}{}{gap}{}s\n",
-            pad_to(&request.id, w_id),
-            pad_to(&request.peer_short_id, w_point),
-            pad_to(name, w_name),
-            pad_to(kind, w_kind),
-            request.remaining_secs,
-        ));
+    let line = |cells: &[String]| -> String {
+        let mut text = String::new();
+        for (index, cell) in cells.iter().enumerate() {
+            if index == last {
+                text.push_str(cell);
+            } else {
+                text.push_str(&pad_to(cell, widths[index]));
+                text.push_str(&gap);
+            }
+        }
+        text.push('\n');
+        text
+    };
+    let mut table = line(&headers);
+    for cells in &rows {
+        table.push_str(&line(cells));
     }
     table
 }

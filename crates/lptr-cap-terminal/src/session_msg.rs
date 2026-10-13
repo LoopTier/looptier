@@ -113,6 +113,16 @@ pub const ERR_HOLDER_UNAVAILABLE: &str = "holder_unavailable";
 pub const ERR_SIZE_TOO_LARGE: &str = "size_too_large";
 /// The error code of a `child_stop` whose ID names no running child.
 pub const ERR_PROCESS_NOT_FOUND: &str = "process_not_found";
+/// The error code of a watch feed that fell too far behind.
+///
+/// The holder sends it as the last message of the feed, and it then closes
+/// the feed. Only a feed of holder protocol version 2 or later gets it.
+pub const ERR_WATCH_LAGGED: &str = "watch_lagged";
+/// The error code of a watch feed that the holder could not set up.
+///
+/// The holder sends it in place of the list, and it then closes the feed.
+/// Only a feed of holder protocol version 2 or later gets it.
+pub const ERR_WATCH_FAILED: &str = "watch_failed";
 
 /// The smallest number of columns or rows of a pane.
 pub const MIN_PANE_DIMENSION: u16 = 1;
@@ -762,6 +772,15 @@ pub enum SessionMsg {
         /// The session ID.
         session: String,
     },
+    /// A client attached to a terminal session, or left it.
+    ///
+    /// The event carries the new summary of the session, with its new
+    /// `attached` count. Only a feed of holder protocol version 2 or later
+    /// carries it.
+    SessionChanged {
+        /// The terminal session after the change.
+        session: SessionSummary,
+    },
     /// An exec child started.
     ChildAdded {
         /// The exec child.
@@ -829,6 +848,7 @@ impl SessionMsg {
             Self::Error { .. } => "error",
             Self::SessionAdded { .. } => "session_added",
             Self::SessionRemoved { .. } => "session_removed",
+            Self::SessionChanged { .. } => "session_changed",
             Self::ChildAdded { .. } => "child_added",
             Self::ChildRemoved { .. } => "child_removed",
         }
@@ -996,7 +1016,7 @@ impl SessionMsg {
             }
             Self::Detached { reason } => label("reason", reason),
             Self::Error { code, .. } => label("code", code),
-            Self::SessionAdded { session } => session.check(),
+            Self::SessionAdded { session } | Self::SessionChanged { session } => session.check(),
             Self::ChildAdded { child } => child.check(),
             Self::ChildRemoved { id, .. }
             | Self::ChildEndSeen { id }

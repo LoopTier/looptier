@@ -666,6 +666,22 @@ impl OspfRouteTable {
         }
     }
 
+    /// The peers of the route list and the info version of each, in peer
+    /// order.
+    ///
+    /// LoopTier patch: the list holds the peers that `list_routes` lists.
+    /// A new or lost route, or new info of a listed peer, changes it.
+    fn route_peer_versions(&self, my_peer_id: PeerId) -> Vec<(PeerId, Version)> {
+        let mut peers: Vec<(PeerId, Version)> = self
+            .peer_infos
+            .iter()
+            .filter(|item| *item.key() != my_peer_id && self.get_next_hop(*item.key()).is_some())
+            .map(|item| (*item.key(), item.value().version))
+            .collect();
+        peers.sort_unstable();
+        peers
+    }
+
     pub fn list_routes(
         &self,
         my_peer_id: PeerId,
@@ -2378,6 +2394,13 @@ struct PeerRouteServiceImpl {
     last_update_my_foreign_network: AtomicCell<Option<Instant>>,
 
     peer_info_last_update: AtomicCell<Instant>,
+
+    /// LoopTier patch: the peers and info versions of the last route
+    /// notice, or `None` before the first one.
+    notified_route_peers: std::sync::Mutex<Option<Vec<(PeerId, Version)>>>,
+
+    /// LoopTier patch: the key of the kept route list of this service.
+    route_list_key: u64,
 }
 
 impl Debug for PeerRouteServiceImpl {
@@ -2450,6 +2473,10 @@ impl PeerRouteServiceImpl {
             last_update_my_foreign_network: AtomicCell::new(None),
 
             peer_info_last_update: AtomicCell::new(Instant::now()),
+
+            // LoopTier patch: the state of the route notice.
+            notified_route_peers: std::sync::Mutex::new(None),
+            route_list_key: crate::events::route_list_key(),
         }
     }
 
@@ -2696,6 +2723,56 @@ impl PeerRouteServiceImpl {
             .as_mut()
             .unwrap()
             .end_update();
+
+        // LoopTier patch: one route notice after a rebuild that changed
+        // the route list.
+        self.notify_route_change();
+    }
+
+    /// LoopTier patch: give one peer notice when the route list changed.
+    ///
+    /// The route of a new peer arrives after its peer event. The route
+    /// of a lost peer leaves after its peer event. A host that follows
+    /// the routes therefore needs this notice too. The notice carries a
+    /// copy of the new route list. The first rebuild always gives one. A
+    /// later rebuild that leaves the listed peers and their info versions
+    /// as they were gives none.
+    ///
+    /// The lock of the last list stays held through the read of the
+    /// table and the send. Two rebuilds on two threads therefore send
+    /// their lists in the order of the reads.
+    fn notify_route_change(&self) {
+        let mut notified = self
+            .notified_route_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let peers = self.route_table.route_peer_versions(self.my_peer_id);
+        if notified.as_ref() == Some(&peers) {
+            return;
+        }
+        *notified = Some(peers);
+        let mut routes: Vec<crate::events::PeerRoute> = self
+            .route_table
+            .list_routes(self.my_peer_id, &self.route_table_with_cost)
+            .into_iter()
+            .map(|route| crate::events::PeerRoute {
+                peer_id: route.peer_id,
+                hostname: route.hostname,
+                ipv4_addr: route
+                    .ipv4_addr
+                    .and_then(|inet| inet.address)
+                    .map(std::net::Ipv4Addr::from),
+                cost: route.cost,
+                public_server: route.feature_flag.is_some_and(|flag| flag.is_public_server),
+            })
+            .collect();
+        routes.sort_unstable_by_key(|route| route.peer_id);
+        crate::events::publish_route_list(
+            self.route_list_key,
+            *self.context.instance_id().as_bytes(),
+            self.context.network_name(),
+            routes,
+        );
     }
 
     fn update_foreign_network_owner_map(&self) {
@@ -3399,6 +3476,8 @@ impl PeerRouteServiceImpl {
 impl Drop for PeerRouteServiceImpl {
     fn drop(&mut self) {
         tracing::debug!(?self, "drop PeerRouteServiceImpl");
+        // LoopTier patch: a later observer gets no list of this service.
+        crate::events::forget_route_list(self.route_list_key);
     }
 }
 
@@ -5370,6 +5449,220 @@ mod tests {
 
         assert!(route.service_impl.sessions.is_empty());
         assert_eq!(route.task_count(), 0);
+    }
+
+    /// LoopTier patch: the route lists of the route notices that wait in
+    /// `notices` for the named network.
+    fn route_lists(
+        notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
+        network_name: &str,
+    ) -> Vec<Vec<crate::events::PeerRoute>> {
+        notices
+            .try_iter()
+            // Other tests raise notices in the same process.
+            .filter(|notice| notice.network_name == network_name)
+            .map(|notice| match notice.kind {
+                crate::events::PeerNoticeKind::RoutesChanged(routes) => routes,
+                other => panic!("a route notice only: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// LoopTier patch: the count of the route notices that wait in
+    /// `notices` for the named network.
+    fn route_notices(
+        notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
+        network_name: &str,
+    ) -> usize {
+        route_lists(notices, network_name).len()
+    }
+
+    /// LoopTier patch: build the route table of `service` from a list of
+    /// peers.
+    ///
+    /// `relayed` adds peer 3 behind peer 2.
+    fn rebuild_routes(service: &PeerRouteServiceImpl, relayed: bool, version: u32) {
+        let mut named = peer(2);
+        named.info.hostname = Some("node-2".to_string());
+        named.info.ipv4_addr = Some(crate::proto::common::Ipv4Addr {
+            addr: u32::from(std::net::Ipv4Addr::new(10, 144, 0, 2)),
+        });
+        let (peer_infos, conn_map) = if relayed {
+            (
+                vec![peer(1), named, peer(3)],
+                vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])],
+            )
+        } else {
+            (
+                vec![peer(1), named],
+                vec![connected(1, [2]), connected(2, [1])],
+            )
+        };
+        service.route_table.build_from_snapshot(
+            1,
+            &OspfRouteSnapshot {
+                peer_infos,
+                conn_map,
+                suppressed_peer_ids: BTreeSet::new(),
+                version,
+            },
+            NextHopPolicy::LeastHop,
+            &DefaultRouteCostCalculator,
+        );
+        service.notify_route_change();
+    }
+
+    /// LoopTier patch: a rebuild that changes the route list gives one
+    /// route notice. A rebuild that keeps the list gives none.
+    #[test]
+    fn a_change_of_the_route_list_gives_one_route_notice() {
+        let identity = CoreNetworkIdentity::new(
+            "route-notice-test".to_string(),
+            "route-notice-secret".to_string(),
+        );
+        let service = PeerRouteServiceImpl::new(1, Arc::new(NoopPeerContext::new(identity)));
+        let (_observer, notices) = crate::events::observe_peer_notices();
+        let mut count = 0;
+        let mut build = |relayed, version| {
+            rebuild_routes(&service, relayed, version);
+            count += route_notices(&notices, "route-notice-test");
+            count
+        };
+
+        assert_eq!(build(false, 1), 1, "a new route gives a notice");
+        assert_eq!(build(false, 2), 1, "the same route list gives none");
+        assert_eq!(build(true, 3), 2, "a relayed route gives a notice");
+        assert_eq!(build(false, 4), 3, "a lost route gives a notice");
+    }
+
+    /// LoopTier patch: the first rebuild of a route service gives one
+    /// route notice, also with an empty table. A rebuild that keeps the
+    /// empty table gives none. A later observer gets the empty list.
+    ///
+    /// Falsification: start `notified_route_peers` at an empty list. The
+    /// first rebuild then gives no notice, and the case goes RED.
+    #[test]
+    fn the_first_rebuild_gives_a_route_notice() {
+        let identity = CoreNetworkIdentity::new(
+            "route-first-test".to_string(),
+            "route-first-secret".to_string(),
+        );
+        let service = PeerRouteServiceImpl::new(1, Arc::new(NoopPeerContext::new(identity)));
+        let (_early, early_notices) = crate::events::observe_peer_notices();
+        let rebuild_alone = |version| {
+            service.route_table.build_from_snapshot(
+                1,
+                &OspfRouteSnapshot {
+                    peer_infos: vec![peer(1)],
+                    conn_map: vec![connected(1, [])],
+                    suppressed_peer_ids: BTreeSet::new(),
+                    version,
+                },
+                NextHopPolicy::LeastHop,
+                &DefaultRouteCostCalculator,
+            );
+            service.notify_route_change();
+        };
+        rebuild_alone(1);
+        rebuild_alone(2);
+        assert_eq!(
+            route_lists(&early_notices, "route-first-test"),
+            [Vec::new()],
+            "one notice with an empty list: the first rebuild"
+        );
+        let (_late, late_notices) = crate::events::observe_peer_notices();
+        assert_eq!(
+            route_lists(&late_notices, "route-first-test"),
+            [Vec::new()],
+            "a later observer gets the empty list"
+        );
+    }
+
+    /// LoopTier patch: a route notice carries a copy of the new route
+    /// list. A later observer first gets the last list of each running
+    /// route service. It gets no list of a service that ended.
+    #[test]
+    fn a_route_notice_carries_the_list_and_a_new_observer_gets_it_first() {
+        let identity = CoreNetworkIdentity::new(
+            "route-copy-test".to_string(),
+            "route-copy-secret".to_string(),
+        );
+        let service = PeerRouteServiceImpl::new(1, Arc::new(NoopPeerContext::new(identity)));
+        let (_early, early_notices) = crate::events::observe_peer_notices();
+        rebuild_routes(&service, false, 1);
+        rebuild_routes(&service, true, 2);
+        let route = |peer_id, hostname: &str, ipv4_addr, cost| crate::events::PeerRoute {
+            peer_id,
+            hostname: hostname.to_string(),
+            ipv4_addr,
+            cost,
+            public_server: false,
+        };
+        let one = vec![route(
+            2,
+            "node-2",
+            Some(std::net::Ipv4Addr::new(10, 144, 0, 2)),
+            1,
+        )];
+        let two = vec![
+            route(2, "node-2", Some(std::net::Ipv4Addr::new(10, 144, 0, 2)), 1),
+            route(3, "", None, 2),
+        ];
+        assert_eq!(
+            route_lists(&early_notices, "route-copy-test"),
+            [one, two.clone()],
+            "each notice carries its own list"
+        );
+
+        let (_late, late_notices) = crate::events::observe_peer_notices();
+        assert_eq!(
+            route_lists(&late_notices, "route-copy-test"),
+            [two],
+            "a new observer gets the last list first"
+        );
+        drop(service);
+        let (_after, after_notices) = crate::events::observe_peer_notices();
+        assert!(
+            route_lists(&after_notices, "route-copy-test").is_empty(),
+            "a service that ended leaves no list"
+        );
+    }
+
+    /// LoopTier patch: an observer that never reads its notices holds no
+    /// route rebuild. The rebuild sends its notice and goes on.
+    #[test]
+    fn a_blocked_observer_holds_no_route_rebuild() {
+        const REBUILDS: u32 = 400;
+        let identity = CoreNetworkIdentity::new(
+            "blocked-route-test".to_string(),
+            "blocked-route-secret".to_string(),
+        );
+        let service = Arc::new(PeerRouteServiceImpl::new(
+            1,
+            Arc::new(NoopPeerContext::new(identity)),
+        ));
+        // The receiver stays unread until every rebuild ran.
+        let (_observer, notices) = crate::events::observe_peer_notices();
+        let (done, finished) = std::sync::mpsc::channel();
+        let rebuilding = Arc::clone(&service);
+        std::thread::spawn(move || {
+            for version in 0..REBUILDS {
+                // Each rebuild changes the list, so each gives a notice.
+                rebuild_routes(&rebuilding, version % 2 == 1, version + 1);
+            }
+            let _ = done.send(());
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .is_ok(),
+            "the route rebuild never waits for an unread observer"
+        );
+        assert_eq!(
+            route_notices(&notices, "blocked-route-test"),
+            REBUILDS as usize,
+            "every notice waits in the channel"
+        );
     }
 
     #[test]

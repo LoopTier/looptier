@@ -27,7 +27,8 @@ use crate::{
         CoreConfig, IpPrefix, NodeConfig, PeerId, PeerPolicyConfig, ProxyNetworkConfig,
         RouteConfig, TrafficConfig,
     },
-    events::{CoreEvent, CoreEventSink},
+    // LoopTier patch: `PeerNoticeKind` for the process-wide notices.
+    events::{CoreEvent, CoreEventSink, PeerNoticeKind},
     foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
@@ -1014,7 +1015,19 @@ impl PeerContext for CorePeerContext {
             PeerEvent::PeerConnAdded(_) => PeerContextEvent::PeerConnAdded,
             PeerEvent::PeerConnRemoved(_) => PeerContextEvent::PeerConnRemoved,
         };
+        // LoopTier patch: map the event to a process-wide peer notice.
+        let notice = match &context_event {
+            PeerContextEvent::PeerAdded(peer_id) => PeerNoticeKind::PeerAdded(*peer_id),
+            PeerContextEvent::PeerRemoved(peer_id) => PeerNoticeKind::PeerRemoved(*peer_id),
+            PeerContextEvent::PeerConnAdded => PeerNoticeKind::PeerConnAdded,
+            PeerContextEvent::PeerConnRemoved => PeerNoticeKind::PeerConnRemoved,
+        };
         let _ = self.peer_events.send(context_event);
+        // LoopTier patch: give the event to the process-wide observers.
+        crate::events::publish_peer_notice(
+            || (*self.instance_id().as_bytes(), self.network_name()),
+            notice,
+        );
         let event = match event {
             PeerEvent::PeerAdded(peer_id) => CoreEvent::PeerAdded(peer_id),
             PeerEvent::PeerRemoved(peer_id) => CoreEvent::PeerRemoved(peer_id),
@@ -1366,6 +1379,102 @@ pub(crate) mod tests {
             sink.events.lock().unwrap().as_slice(),
             [CoreEvent::PeerAdded(7)]
         ));
+    }
+
+    /// LoopTier patch: the peer notices that wait in `notices` for the
+    /// named network, with the instance identifier of each.
+    fn notices_of(
+        notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
+        network_name: &str,
+    ) -> Vec<([u8; 16], PeerNoticeKind)> {
+        notices
+            .try_iter()
+            // Other tests raise events in the same process.
+            .filter(|notice| notice.network_name == network_name)
+            .map(|notice| (notice.instance_id, notice.kind))
+            .collect()
+    }
+
+    /// LoopTier patch: the kinds of the peer notices that wait in
+    /// `notices` for the named network.
+    fn notice_kinds(
+        notices: &std::sync::mpsc::Receiver<crate::events::PeerNotice>,
+        network_name: &str,
+    ) -> Vec<PeerNoticeKind> {
+        notices_of(notices, network_name)
+            .into_iter()
+            .map(|(_, kind)| kind)
+            .collect()
+    }
+
+    /// LoopTier patch: each peer event of an instance reaches a
+    /// process-wide observer once,
+    /// with the network name of the instance. A dropped registration gets
+    /// no later notice.
+    #[tokio::test]
+    async fn core_peer_context_gives_each_peer_event_to_the_process_observers() {
+        let mut snapshot = submitted_snapshot("notices", false);
+        snapshot.runtime.network_identity.network_name = "peer-notice-test".to_owned();
+        snapshot.runtime.core.node.instance_id = Some([5; 16]);
+        let context = CorePeerContext::new(
+            submitted_config(snapshot),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+        let (handle, notices) = crate::events::observe_peer_notices();
+
+        context.issue_event(PeerEvent::PeerAdded(7));
+        context.issue_event(PeerEvent::PeerConnAdded(Default::default()));
+        context.issue_event(PeerEvent::PeerConnRemoved(Default::default()));
+        context.issue_event(PeerEvent::PeerRemoved(7));
+        drop(handle);
+        context.issue_event(PeerEvent::PeerAdded(8));
+
+        assert_eq!(
+            notices_of(&notices, "peer-notice-test"),
+            [
+                ([5; 16], PeerNoticeKind::PeerAdded(7)),
+                ([5; 16], PeerNoticeKind::PeerConnAdded),
+                ([5; 16], PeerNoticeKind::PeerConnRemoved),
+                ([5; 16], PeerNoticeKind::PeerRemoved(7)),
+            ],
+            "each notice names the instance"
+        );
+    }
+
+    /// LoopTier patch: an observer that never reads its notices holds no
+    /// peer event. The event path sends each notice and goes on.
+    #[tokio::test]
+    async fn a_blocked_observer_holds_no_peer_event() {
+        const EVENTS: u32 = 2_000;
+        let mut snapshot = submitted_snapshot("blocked", false);
+        snapshot.runtime.network_identity.network_name = "blocked-observer-test".to_owned();
+        let context = Arc::new(CorePeerContext::new(
+            submitted_config(snapshot),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        ));
+        // The receiver stays unread until every event was raised.
+        let (_handle, notices) = crate::events::observe_peer_notices();
+        let (done, finished) = std::sync::mpsc::channel();
+        let raising = Arc::clone(&context);
+        std::thread::spawn(move || {
+            for peer_id in 0..EVENTS {
+                raising.issue_event(PeerEvent::PeerAdded(peer_id));
+            }
+            let _ = done.send(());
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .is_ok(),
+            "the event path never waits for an unread observer"
+        );
+        assert_eq!(
+            notice_kinds(&notices, "blocked-observer-test").len(),
+            EVENTS as usize,
+            "every event waits in the channel"
+        );
     }
 
     #[test]

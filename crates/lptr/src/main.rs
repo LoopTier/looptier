@@ -7,6 +7,7 @@ use lptr::client::{self, ClientError};
 use lptr::defaults;
 use lptr::i18n::Catalog;
 use lptr::service_manager::logs::{LogsArgs, Since};
+use lptr::watch::ListWatch;
 use lptr_daemon::{Daemon, DaemonError};
 use lptr_ipc::*;
 use lptr_log::{LogLevel, ShortId, catalog as log_lines, emit};
@@ -67,6 +68,10 @@ enum Command {
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
+        /// Print the state, then each change, until you stop the
+        /// command.
+        #[arg(long)]
+        watch: bool,
     },
     /// Run commands and terminal sessions on a Point.
     ///
@@ -149,6 +154,10 @@ enum ProcessAction {
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
+        /// Print the state, then each change, until you stop the
+        /// command.
+        #[arg(long)]
+        watch: bool,
     },
     /// Show one process in full.
     ///
@@ -409,7 +418,9 @@ enum TerminalAction {
     /// Point of `lptr point use`.
     ///
     /// Example: `lptr terminal list <point> --json`.
-    #[command(override_usage = "lptr terminal list [<point>] [--network <name>] [--json]")]
+    #[command(
+        override_usage = "lptr terminal list [<point>] [--network <name>] [--watch] [--json]"
+    )]
     List {
         /// The Point (prefix or full Device ID). Omit it to use the default
         /// Point.
@@ -420,6 +431,10 @@ enum TerminalAction {
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
+        /// Print the state, then each change, until you stop the
+        /// command.
+        #[arg(long)]
+        watch: bool,
     },
     /// Show one terminal session of a Point with its attached clients.
     ///
@@ -720,7 +735,15 @@ enum NetworkAction {
     /// List all network profiles.
     List,
     /// Show the local network status.
-    Local,
+    Local {
+        /// Print the state, then each change, until you stop the
+        /// command.
+        #[arg(long)]
+        watch: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show one network profile detail.
     Show {
         /// The network name.
@@ -730,6 +753,13 @@ enum NetworkAction {
     Peers {
         /// The network name.
         network: String,
+        /// Print the state, then each change, until you stop the
+        /// command.
+        #[arg(long)]
+        watch: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Add a network profile.
     Add {
@@ -876,7 +906,7 @@ enum PointAction {
     /// Point of `lptr point use`.
     ///
     /// Example: `lptr point paths --json`.
-    #[command(override_usage = "lptr point paths [<point>] [--json]")]
+    #[command(override_usage = "lptr point paths [<point>] [--watch] [--json]")]
     Paths {
         /// The target Point (prefix or full Device ID). Omit it to use the
         /// default Point.
@@ -885,6 +915,10 @@ enum PointAction {
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
+        /// Print the state, then each change, until you stop the
+        /// command.
+        #[arg(long)]
+        watch: bool,
     },
     /// Set, show, or clear the default Point of the connect commands.
     ///
@@ -923,6 +957,10 @@ enum ControlAction {
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
+        /// Print the state, then each change, until you stop the
+        /// command.
+        #[arg(long)]
+        watch: bool,
     },
     /// Send a link request to a target Point.
     ///
@@ -955,6 +993,10 @@ enum GrantAction {
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
+        /// Print the state, then each change, until you stop the
+        /// command.
+        #[arg(long)]
+        watch: bool,
     },
     /// Show one Point that controls this Point.
     Show {
@@ -982,7 +1024,15 @@ enum GrantAction {
         point: String,
     },
     /// List inbound link requests.
-    Requests,
+    Requests {
+        /// Print the state, then each change, until you stop the
+        /// command.
+        #[arg(long)]
+        watch: bool,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Allow a link request and start verification.
     Allow {
         /// The request ID (8 hex characters).
@@ -1023,11 +1073,18 @@ fn parse_cli(cat: &Catalog) -> Cli {
 ///
 /// The `--force` help of `install`, `uninstall`, `stop`, and `restart`
 /// comes from the catalog. So does the help of `run` and `logs`. So do
-/// the usage errors of `--log-level` and `--since`. The walk visits each
+/// the usage errors of `--log-level` and `--since`. The `--watch` help of
+/// `terminal list` comes from the catalog too. The walk visits each
 /// subcommand and each argument by name. A renamed command or flag
 /// therefore changes nothing and never panics.
 fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
     command.mut_subcommands(|group| {
+        if group.get_name() == "terminal" {
+            return group.mut_subcommands(|action| match action.get_name() {
+                "list" => set_arg_help(action, "watch", cat.get("msg-terminal-list-watch-help")),
+                _ => action,
+            });
+        }
         if group.get_name() != "service" {
             return group;
         }
@@ -1177,11 +1234,25 @@ fn main() {
                 commands::network::print_network_list(&cat, &result);
                 Ok(())
             }),
-            NetworkAction::Local => cmd_ipc_simple(&cat, &data_dir, CMD_NETWORK_LOCAL, |body| {
-                let result: NetworkLocalResult = decode_body(body)?;
-                commands::network::print_network_local(&cat, &result);
-                Ok(())
-            }),
+            NetworkAction::Local { watch: true, json } => cmd_watch(
+                &cat,
+                &data_dir,
+                CMD_NETWORK_LOCAL,
+                Vec::new(),
+                json,
+                &mut commands::network::NetworkLocalWatch::default(),
+            ),
+            NetworkAction::Local { watch: false, json } => {
+                cmd_ipc_simple(&cat, &data_dir, CMD_NETWORK_LOCAL, |body| {
+                    let result: NetworkLocalResult = decode_body(body)?;
+                    if json {
+                        commands::network::print_network_local_json(&result);
+                    } else {
+                        commands::network::print_network_local(&cat, &result);
+                    }
+                    Ok(())
+                })
+            }
             NetworkAction::Show { network } => {
                 let params = encode_body(&NetworkShowParams { network }).ok();
                 cmd_ipc_with_params(
@@ -1196,8 +1267,22 @@ fn main() {
                     },
                 )
             }
-            NetworkAction::Peers { network } => {
+            NetworkAction::Peers {
+                network,
+                watch,
+                json,
+            } => {
                 let params = encode_body(&NetworkPeersParams { network }).ok();
+                if watch {
+                    cmd_watch(
+                        &cat,
+                        &data_dir,
+                        CMD_NETWORK_PEERS,
+                        params.unwrap_or_default(),
+                        json,
+                        &mut ListWatch::new(commands::network::network_peers_form()),
+                    );
+                }
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -1205,7 +1290,11 @@ fn main() {
                     params.as_deref().unwrap_or(&[]),
                     |body| {
                         let result: NetworkPeersResult = decode_body(body)?;
-                        commands::network::print_network_peers(&cat, &result);
+                        if json {
+                            commands::network::print_network_peers_json(&result);
+                        } else {
+                            commands::network::print_network_peers(&cat, &result);
+                        }
                         Ok(())
                     },
                 )
@@ -1441,7 +1530,32 @@ fn main() {
                 point,
                 network,
                 json,
+                watch,
             } => {
+                // The watch follows the holder mirror of this Point alone. A
+                // Point or a network names a remote Point: a usage error.
+                if watch {
+                    if !point.is_empty() || network.network.is_some() {
+                        action_usage(
+                            "terminal",
+                            "list",
+                            cat.get("error-terminal-list-watch-point"),
+                        );
+                    }
+                    let params = encode_body(&PointParams {
+                        point: String::new(),
+                        network: None,
+                    })
+                    .unwrap_or_default();
+                    cmd_watch(
+                        &cat,
+                        &data_dir,
+                        CMD_TERMINAL_LIST,
+                        params,
+                        json,
+                        &mut ListWatch::new(commands::terminal::session_list_form()),
+                    );
+                }
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
                 let params = encode_body(&PointParams {
@@ -1526,11 +1640,21 @@ fn main() {
             }
         },
         Command::Process { action } => match action {
-            ProcessAction::List { kind, json } => {
+            ProcessAction::List { kind, json, watch } => {
                 let params = encode_body(&ProcessListParams {
                     kind: kind.map(|kind| kind.as_word().to_string()),
                 })
                 .ok();
+                if watch {
+                    cmd_watch(
+                        &cat,
+                        &data_dir,
+                        CMD_PROCESS_LIST,
+                        params.unwrap_or_default(),
+                        json,
+                        &mut ListWatch::new(commands::process::process_list_form()),
+                    );
+                }
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -1581,7 +1705,15 @@ fn main() {
             }
         },
         Command::Holder => cmd_holder(&cat, &data_dir),
-        Command::Status { json } => cmd_status(&cat, &data_dir, json),
+        Command::Status { json, watch: true } => cmd_watch(
+            &cat,
+            &data_dir,
+            CMD_STATUS,
+            Vec::new(),
+            json,
+            &mut commands::status::StatusWatch::default(),
+        ),
+        Command::Status { json, watch: false } => cmd_status(&cat, &data_dir, json),
         Command::Point { action } => match action {
             PointAction::SelfCmd => cmd_ipc_simple(&cat, &data_dir, CMD_SELF, |body| {
                 let info: SelfInfo = decode_body(body)?;
@@ -1637,7 +1769,7 @@ fn main() {
                     other => other,
                 }
             }
-            PointAction::Paths { point, json } => {
+            PointAction::Paths { point, json, watch } => {
                 let (point, _) = defaults::split_point(point, 0);
                 let point = connect_point(&cat, point);
                 let params = encode_body(&PointParams {
@@ -1645,6 +1777,16 @@ fn main() {
                     network: None,
                 })
                 .ok();
+                if watch {
+                    cmd_watch(
+                        &cat,
+                        &data_dir,
+                        CMD_PATHS,
+                        params.unwrap_or_default(),
+                        json,
+                        &mut ListWatch::new(commands::point_paths::paths_form()),
+                    );
+                }
                 let result = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -1706,7 +1848,15 @@ fn main() {
             }
         },
         Command::Control { action } => match action {
-            ControlAction::List { json } => {
+            ControlAction::List { json, watch: true } => cmd_watch(
+                &cat,
+                &data_dir,
+                CMD_CONTROL_LIST,
+                Vec::new(),
+                json,
+                &mut ListWatch::new(commands::control::control_list_form()),
+            ),
+            ControlAction::List { json, watch: false } => {
                 cmd_ipc_simple(&cat, &data_dir, CMD_CONTROL_LIST, |body| {
                     let result: ControlListResult = decode_body(body)?;
                     if json {
@@ -1750,15 +1900,25 @@ fn main() {
             }
         },
         Command::Grant { action } => match action {
-            GrantAction::List { json } => cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_LIST, |body| {
-                let result: GrantListResult = decode_body(body)?;
-                if json {
-                    commands::grant::print_grant_list_json(&result);
-                } else {
-                    commands::grant::print_grant_list(&cat, &result);
-                }
-                Ok(())
-            }),
+            GrantAction::List { json, watch: true } => cmd_watch(
+                &cat,
+                &data_dir,
+                CMD_GRANT_LIST,
+                Vec::new(),
+                json,
+                &mut ListWatch::new(commands::grant::grant_list_form()),
+            ),
+            GrantAction::List { json, watch: false } => {
+                cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_LIST, |body| {
+                    let result: GrantListResult = decode_body(body)?;
+                    if json {
+                        commands::grant::print_grant_list_json(&result);
+                    } else {
+                        commands::grant::print_grant_list(&cat, &result);
+                    }
+                    Ok(())
+                })
+            }
             GrantAction::Show { point, json } => {
                 let params = encode_body(&PointParams {
                     point,
@@ -1802,11 +1962,25 @@ fn main() {
                     },
                 )
             }
-            GrantAction::Requests => cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_REQUESTS, |body| {
-                let list: GrantRequestsList = decode_body(body)?;
-                commands::grant::print_grant_requests(&cat, &list);
-                Ok(())
-            }),
+            GrantAction::Requests { watch: true, json } => cmd_watch(
+                &cat,
+                &data_dir,
+                CMD_GRANT_REQUESTS,
+                Vec::new(),
+                json,
+                &mut ListWatch::new(commands::grant::grant_requests_form()),
+            ),
+            GrantAction::Requests { watch: false, json } => {
+                cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_REQUESTS, |body| {
+                    let list: GrantRequestsList = decode_body(body)?;
+                    if json {
+                        commands::grant::print_grant_requests_json(&list);
+                    } else {
+                        commands::grant::print_grant_requests(&cat, &list);
+                    }
+                    Ok(())
+                })
+            }
             GrantAction::Allow { id } => cmd_grant_allow(&cat, &data_dir, &id),
             GrantAction::Deny { id } => {
                 let params = encode_body(&IdParams { id }).ok();
@@ -2225,11 +2399,17 @@ fn clipboard_set_source(
 /// Stop one `clipboard` action with a usage error in the clap format,
 /// code 2.
 fn clipboard_usage(action: &str, message: String) -> ! {
+    action_usage("clipboard", action, message)
+}
+
+/// Stop one action of a command group with a usage error in the clap
+/// format, code 2.
+fn action_usage(group: &str, action: &str, message: String) -> ! {
     use clap::CommandFactory;
     let mut root = Cli::command();
     root.build();
     match root
-        .find_subcommand_mut("clipboard")
+        .find_subcommand_mut(group)
         .and_then(|group| group.find_subcommand_mut(action))
     {
         Some(command) => command
@@ -2239,6 +2419,24 @@ fn clipboard_usage(action: &str, message: String) -> ! {
             .error(clap::error::ErrorKind::InvalidValue, message)
             .exit(),
     }
+}
+
+/// Run one `--watch` command and exit with its code.
+///
+/// The runner sends one `watch` request for `cmd` and prints the stream.
+/// The view gives the one-shot forms of the command and its change lines.
+fn cmd_watch(
+    cat: &Catalog,
+    data_dir: &Path,
+    cmd: &str,
+    params: Vec<u8>,
+    json: bool,
+    view: &mut dyn lptr::watch::WatchView,
+) -> ! {
+    process::exit(run_async_code(
+        cat,
+        lptr::watch::run(cat, data_dir, cmd, params, json, view),
+    ))
 }
 
 /// Run one async command on a new runtime and return its exit code.

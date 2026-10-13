@@ -175,6 +175,14 @@ unsafe extern "C" {
     #[link_name = "TsnetListenerCloseTracked"]
     fn tailscale_listener_close_tracked(listener: TailscaleListener) -> c_int;
     fn tailscale_status_json(sd: TailscaleHandle, json_out: *mut *mut c_char) -> c_int;
+    /// The peer subscription from the overlay file
+    /// `go/looptier_peers.go`.
+    ///
+    /// The call takes the write end of a pipe in every case. On success
+    /// a goroutine writes one frame per report of the node and closes the
+    /// descriptor at its end. An error closes the descriptor at once.
+    #[link_name = "TsnetWatchPeers"]
+    fn tailscale_watch_peers(sd: TailscaleHandle, fd: c_int) -> c_int;
     fn tailscale_errmsg(sd: TailscaleHandle, buf: *mut c_char, buflen: usize) -> c_int;
 }
 
@@ -3081,19 +3089,67 @@ impl TailscaleNode {
 
     /// Return the status JSON from the embedded node.
     pub fn status_json(&self) -> Option<serde_json::Value> {
-        let mut json_ptr: *mut c_char = std::ptr::null_mut();
-        let rc = unsafe { tailscale_status_json(self.sd, &mut json_ptr) };
-        if rc != 0 || json_ptr.is_null() {
-            return None;
-        }
-        let c_str = unsafe { CStr::from_ptr(json_ptr) };
-        let value = serde_json::from_str(&c_str.to_string_lossy()).ok();
-        unsafe { libc_free(json_ptr as *mut std::ffi::c_void) };
-        value
+        status_json_of(self.sd)
     }
 }
 
+/// Map one frame of the peer subscription to the peers and the state of
+/// the node.
+///
+/// The frame holds the keys of the status JSON that the two mapping
+/// functions read. A frame that is no JSON object gives no update.
+fn update_from_frame(body: &[u8]) -> Option<crate::stack::PeerUpdate> {
+    let status: serde_json::Value = serde_json::from_slice(body).ok()?;
+    status.is_object().then(|| crate::stack::PeerUpdate {
+        state: state_from_status(&status),
+        peers: peers_from_status(&status),
+    })
+}
+
+/// Return the status JSON of one embedded node.
+fn status_json_of(sd: TailscaleHandle) -> Option<serde_json::Value> {
+    let mut json_ptr: *mut c_char = std::ptr::null_mut();
+    let rc = unsafe { tailscale_status_json(sd, &mut json_ptr) };
+    if rc != 0 || json_ptr.is_null() {
+        return None;
+    }
+    let c_str = unsafe { CStr::from_ptr(json_ptr) };
+    let value = serde_json::from_str(&c_str.to_string_lossy()).ok();
+    unsafe { libc_free(json_ptr as *mut std::ffi::c_void) };
+    value
+}
+
 impl NetworkStack for TailscaleNode {
+    /// Follow the peer reports of the node.
+    ///
+    /// The node writes one frame per message of its IPN bus to a pipe.
+    /// A frame holds the state, the peers, and the health after that
+    /// message, in the form of the status JSON. A thread maps each frame
+    /// with the functions of the status reading and gives the update to
+    /// the sink. It never reads the node, so a later state never stands
+    /// in for an earlier message. The close of the node cancels the bus
+    /// watch first. The node then closes its end of the pipe, and the
+    /// thread ends.
+    fn watch_peers(&self, sink: crate::stack::PeerSink) -> bool {
+        use std::os::fd::IntoRawFd;
+        let Ok((reader, writer)) = std::io::pipe() else {
+            return false;
+        };
+        let fd = writer.into_raw_fd();
+        // SAFETY: the call takes the descriptor in every case, so this
+        // side never closes it. The handle names a node of this stack.
+        let rc = unsafe { tailscale_watch_peers(self.sd, fd) };
+        if rc != 0 {
+            return false;
+        }
+        std::thread::Builder::new()
+            .name("tsnet-peers".into())
+            .spawn(move || {
+                crate::stack::follow_frames(reader, update_from_frame, &sink);
+            })
+            .is_ok()
+    }
+
     fn state_sync(&self) -> StackState {
         match self.status_json() {
             Some(json) => state_from_status(&json),
@@ -3482,9 +3538,66 @@ mod tests {
         CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES, NodeLog,
         control_endpoint, join_failure_text, json_string_body, json_string_forms,
         log_upload_disabled, peers_from_status, scrub_auth_keys, state_from_status,
-        with_failure_cause,
+        update_from_frame, with_failure_cause,
     };
     use crate::stack::StackState;
+
+    /// A frame of the peer subscription maps to the state and the peers
+    /// that the same status JSON gives. A peer without a Tailscale
+    /// address gets no row. A frame that is no JSON object gives none.
+    #[test]
+    fn a_frame_maps_like_a_status() {
+        let frame = serde_json::json!({
+            "BackendState": "Running",
+            "Peer": {
+                "nodekey:1": {
+                    "HostName": "peer-one",
+                    "DNSName": "peer-one.tailnet.",
+                    "TailscaleIPs": ["100.64.0.7", "fd7a:115c:a1e0::7"],
+                    "Online": true
+                },
+                "nodekey:2": {
+                    "HostName": "",
+                    "DNSName": "peer-two.tailnet.",
+                    "TailscaleIPs": [],
+                    "Online": false
+                }
+            },
+            "Health": []
+        });
+        let body = serde_json::to_vec(&frame).expect("a frame");
+        let update = update_from_frame(&body).expect("an update");
+        assert_eq!(update.state, state_from_status(&frame));
+        assert_eq!(update.state, StackState::Joined);
+        let rows = |peers: &[crate::stack::OverlayPeer]| {
+            peers
+                .iter()
+                .map(|peer| {
+                    (
+                        peer.name.clone(),
+                        peer.address.clone(),
+                        peer.presence.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&update.peers), rows(&peers_from_status(&frame)));
+        assert_eq!(
+            rows(&update.peers),
+            [(
+                "peer-one".to_string(),
+                "100.64.0.7".to_string(),
+                "online".to_string()
+            )]
+        );
+        let login = serde_json::to_vec(&status("NeedsLogin")).expect("a frame");
+        assert_eq!(
+            update_from_frame(&login).map(|update| update.state),
+            Some(StackState::NeedsAuth)
+        );
+        assert!(update_from_frame(b"[1]").is_none(), "an array is no frame");
+        assert!(update_from_frame(b"{").is_none(), "a cut frame is none");
+    }
 
     /// Build a status fixture with one backend state.
     fn status(backend: &str) -> serde_json::Value {

@@ -28,6 +28,58 @@ They omit sessions, digests, proofs, and key-bearing objects.
 The initiator span skips its root-key argument.
 Secure-mode protocol and cryptographic behavior remain unchanged.
 
+## Process-wide peer notices
+
+The patch touches three files.
+Each patched block carries a "LoopTier patch" comment.
+
+`src/events.rs` adds the notices at the end of the file:
+
+- `PeerNotice` holds the instance identifier, the network name of the instance, and the kind of change.
+- `PeerNoticeKind` holds the four peer events and `RoutesChanged`, which carries a copy of the route list.
+- `PeerRoute` holds the peer id, host name, IPv4 address, hop count, and public-server flag of one route.
+- `observe_peer_notices` registers an observer and returns its drop handle and its receiver.
+- `publish_peer_notice`, `route_list_key`, `publish_route_list`, and `forget_route_list` are crate-private.
+
+`src/peers/context.rs` changes `CorePeerContext::issue_event`.
+It maps each peer event to a notice and publishes it after the send on the peer event channel.
+
+`src/peers/route/peer_ospf_route.rs` adds the route notice:
+
+- `OspfRouteTable::route_peer_versions` lists the routed peers and their info versions.
+- `PeerRouteServiceImpl` gains two fields: `notified_route_peers` and `route_list_key`.
+- `update_route_table` ends with a call of `notify_route_change`.
+- `notify_route_change` gives one notice when the listed peers or their info versions changed.
+- The first rebuild of a route service always gives one.
+- It reads the table, compares, and sends under one lock.
+- The `Drop` of `PeerRouteServiceImpl` forgets the kept list of the service.
+
+The unit of change is one route-table rebuild:
+
+- Each notice carries a copy of the route table at its read in `notify_route_change`.
+- A state that a later rebuild replaced before that read gives no notice.
+- Notices come in rebuild order: the order of the table reads under the notice lock.
+- The core can merge two concurrent route updates into one rebuild.
+- That rebuild then gives one notice. The table never holds a state between the two updates.
+- The patch makes no stronger ordering claim. It does not serialize the route updates of the core.
+
+The observer rule:
+
+- Each observer is the sender of an unbounded channel, so a send never blocks a core task.
+- No host code runs on a core task or on the route rebuild.
+- The core sends under the lock of the observer list, so every observer sees one order.
+- The last list of each running route service stays kept, and a new observer gets it first.
+- A host therefore needs no read of its own.
+
+Each notice names its instance with the identifier of the node config (`instance_id`).
+The host must set `instance_id` in the node config before the start.
+Without it, the config makes a random identifier that the host never sees.
+The host then cannot keep the notices of its own instance apart from the others.
+
+A host that cannot install the instance event sink uses these notices.
+The instance event sink, the peer event channel, and the route table remain unchanged.
+The patch adds no timer, no protocol message, and no network behavior.
+
 ## Standalone manifest
 
 The manifest sets the inherited edition to 2024.

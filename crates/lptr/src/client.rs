@@ -1390,6 +1390,8 @@ mod tests {
             (CMD_FILE_TOUCH, FILES),
             (CMD_FILE_MV, FILES),
             (CMD_FILE_RM, FILES),
+            // The snapshot of a watch is its first reply; no deadline follows it.
+            (CMD_WATCH, SIMPLE),
         ];
         let mut surface: Vec<&str> = REQUEST_KINDS.to_vec();
         let mut names: Vec<&str> = listed.iter().map(|(cmd, _)| *cmd).collect();
