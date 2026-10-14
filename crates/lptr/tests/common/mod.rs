@@ -1473,8 +1473,9 @@ impl FakeToolsBuilder {
     ///
     /// The script keeps the state in a file. `print` of the service
     /// target exits 0 with [`fake_launchctl_print`] when the agent is
-    /// loaded, else 113. `bootstrap` of `gui/<uid>` loads the agent and
-    /// fails with 5 when it is loaded. `bootout` unloads it and fails
+    /// loaded, else 113. `bootstrap` of `gui/<uid>` loads the agent. It
+    /// fails with 5 when the agent is loaded or when its plist path is
+    /// not a file. `bootout` unloads it and fails
     /// with 3 when it is not loaded. `kickstart -k` fails with 113 when
     /// it is not loaded. `enable` and `disable` exit 0. Any other list
     /// fails with exit 2.
@@ -1614,6 +1615,7 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
              \x20 echo \"Could not find service in domain for user gui: {uid}\" >&2; exit 113 ;;\n\
              \"bootstrap|gui/{uid}|\"*)\n\
              \x20 if [ -e \"$state\" ]; then echo 'fake launchctl: the agent is loaded' >&2; exit 5; fi\n\
+             \x20 if [ ! -f \"$3\" ]; then echo 'fake launchctl: the plist is not a file' >&2; exit 5; fi\n\
              \x20 : > \"$state\"; exit 0 ;;\n\
              \"bootout|$service\")\n\
              \x20 if [ -e \"$state\" ]; then rm -f \"$state\"; exit 0; fi\n\

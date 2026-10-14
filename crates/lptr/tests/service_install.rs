@@ -1159,6 +1159,9 @@ const PLIST_KEEP_ALIVE_BLOCKS: [&str; 4] = [
 /// The key block assertion goes RED. Drop `SuccessfulExit` from the
 /// `KeepAlive` dictionary. The same assertion goes RED. Swap `bootout`
 /// and `disable` in `Launchd::stop`. The stop row assertion goes RED.
+/// Write the plist after the `bootstrap` in `Launchd::install`. The fake
+/// refuses a `bootstrap` without a plist file, and the install exit code
+/// assertion goes RED.
 #[test]
 fn launchctl_calls_match_the_table() {
     let case = LaunchdCase::new();
