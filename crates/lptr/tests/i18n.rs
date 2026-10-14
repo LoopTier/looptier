@@ -1618,3 +1618,180 @@ fn service_keys_in_every_locale() {
         "an unsupported locale shows English: {stdout}"
     );
 }
+
+/// The catalog keys of the watch form. They are the kind words, the
+/// CHANGE header, and the texts of the two `lost` ends. The `terminal
+/// list --watch` texts follow.
+const WATCH_KEYS: &[&str] = &[
+    "header-change",
+    "kind-change-added",
+    "kind-change-updated",
+    "kind-change-removed",
+    lptr_ipc::KEY_WATCH_LAGGED,
+    "error-service-stopped-mid-stream",
+    "error-terminal-list-watch-point",
+    "msg-terminal-holder-running",
+    "msg-terminal-holder-absent",
+    "msg-terminal-list-empty-here",
+    "msg-terminal-holder-needs-restart-here",
+    "msg-terminal-list-watch-help",
+];
+
+/// Assert that every key and every string value of one JSON value is
+/// ASCII text. A value of a catalog other than English fails.
+fn assert_ascii_json(value: &serde_json::Value, line: &str) {
+    match value {
+        serde_json::Value::String(text) => {
+            assert!(text.is_ascii(), "an English value: {text:?} in {line}");
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                assert_ascii_json(item, line);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, item) in map {
+                assert!(key.is_ascii(), "an English key: {key:?} in {line}");
+                assert_ascii_json(item, line);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One mirror entry of a terminal session, with ASCII values.
+fn watch_mirror_entry(id: &str) -> lptr_daemon::process::registry::HolderEntry {
+    lptr_daemon::process::registry::HolderEntry {
+        id: id.to_string(),
+        controller_id: "a".repeat(52),
+        controller_short_id: "a".repeat(12),
+        controller_name: "desk".to_string(),
+        started_at: 1_700_000_000,
+        cwd: "/tmp".to_string(),
+        command: "/bin/sh".to_string(),
+        pid: 4242,
+        session: None,
+        child: false,
+        handle: None,
+        summary: None,
+    }
+}
+
+/// Every watch key exists in English and in each of the 15 other launch
+/// locales. The pending list gives no exception here: the translation
+/// step is done.
+///
+/// A JSON watch under `LANG=ja_JP.UTF-8` holds English keys and values
+/// only. The `process list` watch prints the same bytes as the same
+/// watch under the C locale. The lines are the snapshot, an `added`
+/// row, and a `removed` row. Every line holds ASCII text only and no Japanese kind
+/// word. The `point paths` watch ends with the English `lost` line when
+/// a second CLI removes its Point.
+///
+/// Falsification: drop `kind-change-updated` from the Japanese catalog.
+/// The locale loop goes RED. Let the JSON branch of `Feed::take`
+/// (`crates/lptr/src/watch.rs`) write the kind word of the catalog. The
+/// byte comparison goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_keys_in_every_locale() {
+    let en_keys = en_catalog_keys();
+    for key in WATCH_KEYS {
+        assert!(en_keys.contains(*key), "English misses {key}");
+    }
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in WATCH_KEYS {
+            assert!(keys.contains(*key), "{locale} misses {key}");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+
+    const JAPANESE: &str = "ja_JP.UTF-8";
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+    let ja = lptr::i18n::Catalog::load(&[lptr::i18n::resolve_locale(JAPANESE)]);
+    // The first four watch keys are the CHANGE header and the kind words.
+    let mut ja_words = Vec::new();
+    for key in &WATCH_KEYS[..4] {
+        let word = ja.get(key);
+        assert!(!word.is_ascii(), "{key} has a Japanese word: {word}");
+        ja_words.push(word);
+    }
+
+    let fixture = common::services::Fixture::start(1).await;
+    let controller = &fixture.controllers[0];
+    let dir = controller.dir();
+    let mut english =
+        common::watch::WatchChild::spawn(dir, &["process", "list", "--watch", "--json"], "C");
+    let mut japanese =
+        common::watch::WatchChild::spawn(dir, &["process", "list", "--watch", "--json"], JAPANESE);
+    english.next(BOUND);
+    japanese.next(BOUND);
+    controller
+        .daemon()
+        .processes()
+        .mirror_add(watch_mirror_entry("5e550001"));
+    english.next(BOUND);
+    japanese.next(BOUND);
+    controller.daemon().processes().mirror_remove("5e550001");
+    english.next(BOUND);
+    japanese.next(BOUND);
+    assert_eq!(
+        japanese.seen, english.seen,
+        "the Japanese watch prints the bytes of the C watch"
+    );
+    let events: Vec<String> = japanese
+        .seen
+        .iter()
+        .map(|line| {
+            let object: serde_json::Value =
+                serde_json::from_str(line.trim_end()).expect("one JSON object per line");
+            format!(
+                "{}/{}",
+                object["event"].as_str().unwrap_or_default(),
+                object["kind"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    assert_eq!(
+        events,
+        ["snapshot/", "change/added", "change/removed"],
+        "the event values and the kind words are English"
+    );
+
+    let prefix = fixture.target_prefix();
+    let mut paths = common::watch::WatchChild::spawn(
+        dir,
+        &["point", "paths", &prefix, "--watch", "--json"],
+        JAPANESE,
+    );
+    paths.next(BOUND);
+    let mut remove = common::services::Fixture::command(dir, "C");
+    remove.args(["point", "remove", &prefix]);
+    let removed = common::services::wait_for_output(common::services::Guard::new(
+        remove.spawn().expect("the lptr binary must start"),
+    ))
+    .await;
+    assert_eq!(removed.code, 0, "the removal: {}", removed.stderr);
+    let (_, lost) = paths.until(BOUND, |line| line.contains("\"event\":\"lost\""));
+    assert_eq!(lost, "{\"event\":\"lost\",\"reason\":\"no_link\"}\n");
+    assert_eq!(paths.wait(BOUND).code(), Some(1), "the lost end exits 1");
+
+    let lines: Vec<&String> = japanese.seen.iter().chain(paths.seen.iter()).collect();
+    assert!(lines.len() >= 5, "the case reads its lines: {lines:?}");
+    for line in lines {
+        let object: serde_json::Value =
+            serde_json::from_str(line.trim_end()).expect("one JSON object per line");
+        assert_ascii_json(&object, line);
+        for word in &ja_words {
+            assert!(!line.contains(word.as_str()), "no word {word} in {line}");
+        }
+    }
+}

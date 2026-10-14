@@ -976,3 +976,431 @@ async fn closed_pipe_plain_forms() {
     assert!(stderr.is_empty(), "no error text: {stderr}");
     wait_watches(&daemon, 0, LINE_BOUND).await;
 }
+
+// -- Over an EasyTier network ------------------------------------------------
+
+/// The virtual address of the seed profile.
+#[cfg(feature = "net-easytier")]
+const SEED_ADDR: &str = "198.51.100.1";
+
+/// The virtual address of the joiner profile.
+#[cfg(feature = "net-easytier")]
+const JOIN_ADDR: &str = "198.51.100.2";
+
+/// The overlay port of a seed profile.
+///
+/// The value matches the listener port of the embedded stack.
+#[cfg(feature = "net-easytier")]
+const SEED_PORT: u16 = 21010;
+
+/// The rounds of the overlay case.
+#[cfg(feature = "net-easytier")]
+const OVERLAY_ROUNDS: usize = 10;
+
+/// Add one EasyTier profile and check that the command succeeded.
+///
+/// `peer` holds the dial URL of the seed, or `None` for the seed itself.
+#[cfg(feature = "net-easytier")]
+fn add_easytier_profile(data_dir: &Path, name: &str, address: &str, peer: Option<&str>) {
+    let mut args = vec![
+        "network",
+        "add",
+        "easytier",
+        "--name",
+        name,
+        "--network-id",
+        "watch-overlay-net",
+        "--secret-stdin",
+        "--address",
+        address,
+    ];
+    if let Some(url) = peer {
+        args.push("--peer");
+        args.push(url);
+    }
+    let output = common::lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(&args)
+        .write_stdin("watch-overlay-secret\n")
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("the profile must be added");
+    assert!(
+        output.status.success(),
+        "the join of {name} must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Poll until one condition of the overlay holds, once per second.
+#[cfg(feature = "net-easytier")]
+fn poll_seconds(secs: u64, mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..secs {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    false
+}
+
+/// The text of one command of the overlay, under the C locale.
+#[cfg(feature = "net-easytier")]
+fn network_text(dir: &Path, args: &[&str]) -> String {
+    let output = common::lptr_cmd(dir)
+        .env("LC_ALL", "C")
+        .args(args)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("the network command must run");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The events of some sources of one Service, each with its arrival
+/// time.
+///
+/// A task of the test reads a subscription of the change hub. The
+/// arrival time of an event is the time of its read, a moment after the
+/// publish. It stands for the time of the event on the Service.
+#[cfg(feature = "net-easytier")]
+struct EventClock {
+    /// The events in sequence order, each with its arrival time.
+    events: Arc<std::sync::Mutex<Vec<(Instant, lptr_daemon::watch::ChangeEvent)>>>,
+    /// The reader task.
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "net-easytier")]
+impl EventClock {
+    /// Start to read the events of `sources`.
+    fn start(daemon: &lptr_daemon::Daemon, sources: &[lptr_daemon::watch::Source]) -> Self {
+        let mut subscription = daemon.changes().subscribe(sources);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let task = tokio::spawn(async move {
+            while let Ok(event) = subscription.next().await {
+                sink.lock()
+                    .expect("the event list")
+                    .push((Instant::now(), event));
+            }
+        });
+        Self { events, task }
+    }
+
+    /// Wait for the first event after the sequence number `after` that
+    /// meets the test. The answer is its arrival time and its number.
+    /// `what` names the step in the failure text.
+    async fn wait_after(
+        &self,
+        what: &str,
+        after: u64,
+        test: impl Fn(&lptr_daemon::watch::Change) -> bool,
+    ) -> (Instant, u64) {
+        let deadline = Instant::now() + START_BOUND;
+        loop {
+            let found = self
+                .events
+                .lock()
+                .expect("the event list")
+                .iter()
+                .find(|(_, event)| event.seq > after && test(&event.change))
+                .map(|(at, event)| (*at, event.seq));
+            if let Some(found) = found {
+                return found;
+            }
+            if Instant::now() >= deadline {
+                let seen: Vec<String> = self
+                    .events
+                    .lock()
+                    .expect("the event list")
+                    .iter()
+                    .filter(|(_, event)| event.seq > after)
+                    .map(|(_, event)| format!("{} {:?}", event.seq, event.change))
+                    .collect();
+                panic!("{what}: the event inside {START_BOUND:?}; events {seen:#?}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(feature = "net-easytier")]
+impl Drop for EventClock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Read the next line of the watch, require its value, and require its
+/// arrival within one second of its event. The answer is the time from
+/// the event to the line.
+#[cfg(feature = "net-easytier")]
+fn expect_field(
+    watch: &mut WatchChild,
+    field: &str,
+    value: &serde_json::Value,
+    event_at: Instant,
+    what: &str,
+) -> Duration {
+    let (at, line) = watch.next(START_BOUND);
+    assert!(
+        is_field(&line, field, value),
+        "{what}: the next line is {field} {value}: {line}"
+    );
+    let late = at.saturating_duration_since(event_at);
+    assert!(
+        late <= LINE_BOUND,
+        "{what}: the {field} line arrives within one second of its event: {late:?}"
+    );
+    late
+}
+
+/// A change over an overlay reaches the watch within one second of its
+/// event on the Service. The case runs ten rounds, and the lines keep
+/// their order.
+///
+/// The Controller runs inside the test process. The Target runs as its
+/// own Service process. The two ends join one EasyTier network of the
+/// test and hold the records of each other. Neither end holds a
+/// discovery entry, so the overlay is the only path. `status --watch
+/// --json` runs on the Controller. A task of the test reads the change
+/// hub of the Controller and keeps the time of each event.
+///
+/// Each round opens a Session over the overlay with `terminal list
+/// --network`, and closes it. The Target then sends a link request:
+/// `control request` to the overlay address of the Controller. The
+/// Controller denies the request. A round thus gives six lines. The
+/// open gives `links` and `sessions`, and so does the close. The
+/// request and its end each give `requests`. The watch prints exactly
+/// these lines, with no line merged and no line added. Each line
+/// arrives within one second of its event.
+///
+/// Falsification: let `Feed::take` (`crates/lptr/src/watch.rs`) wait
+/// 1.5 s before each change line. The first one-second assertion goes
+/// RED.
+#[cfg(feature = "net-easytier")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "two Services join the test overlay on its fixed seed port; the evidence run executes it alone"]
+async fn overlay_within_one_second() {
+    use common::seeded::{Markers, write_trust_named};
+    use lptr_daemon::watch::{Change, Source};
+
+    // The listener gives the Controller its handshake materials. The
+    // overlay node of the Controller then accepts the link dial of the
+    // Target. No discovery entry names the loopback listener.
+    let mut controller = Service::start();
+    controller.listen().await;
+    controller.serve_ipc();
+    let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let _holder = common::holders::HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
+    common::write_identity(target_dir.path());
+    write_trust_named(
+        target_dir.path(),
+        &[(
+            controller.dir(),
+            Markers {
+                grant: Some(1_789_000_000),
+                link: None,
+            },
+            "desk",
+        )],
+    );
+    let _target_service = ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .start();
+    let target_id = controller.seed_peer_record(target_dir.path(), "target");
+    let target = target_id.short();
+
+    add_easytier_profile(controller.dir(), "et-a", SEED_ADDR, None);
+    assert!(
+        poll_seconds(15, || std::net::TcpStream::connect((
+            "127.0.0.1",
+            SEED_PORT
+        ))
+        .is_ok()),
+        "the seed profile must open a listener on port {SEED_PORT}"
+    );
+    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    add_easytier_profile(target_dir.path(), "et-b", JOIN_ADDR, Some(&peer_url));
+    for (dir, name, address) in [
+        (controller.dir(), "et-a", JOIN_ADDR),
+        (target_dir.path(), "et-b", SEED_ADDR),
+    ] {
+        assert!(
+            poll_seconds(30, || network_text(dir, &["network", "show", name])
+                .contains("joined")),
+            "the profile {name} must reach the joined state"
+        );
+        assert!(
+            poll_seconds(30, || network_text(dir, &["network", "peers", name])
+                .contains(address)),
+            "the peer list of {name} must hold {address}"
+        );
+    }
+    let profile = common::profile_id_of(controller.dir(), "easytier");
+    let mut hints = lptr_daemon::network::hints::HintStore::load(controller.dir());
+    hints.put(
+        &target_id.full(),
+        &profile,
+        JOIN_ADDR,
+        lptr_transport::DEFAULT_PORT,
+        1000,
+        1000,
+    );
+    hints.save().expect("the route hint must be saved");
+
+    let daemon = Arc::clone(controller.daemon());
+    assert!(
+        daemon
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache")
+            .all()
+            .is_empty(),
+        "the Controller holds no discovery entry: the overlay is the only path"
+    );
+    let clock = EventClock::start(&daemon, &[Source::Sessions, Source::Links]);
+    let mut watch = WatchChild::spawn(controller.dir(), &["status", "--watch", "--json"], "C");
+    let (_, first) = watch.next(START_BOUND);
+    let snapshot = json(&first);
+    assert_eq!(snapshot["event"], "snapshot", "{first}");
+    assert_eq!(snapshot["sessions"], 0, "{first}");
+    assert_eq!(snapshot["requests"]["pending"], 0, "{first}");
+    assert_eq!(snapshot["links"]["online"], 0, "{first}");
+    wait_watches(&daemon, 1, START_BOUND).await;
+
+    let online = |count: u64| serde_json::json!({"control": 1, "grant": 0, "online": count});
+    let pending = |count: u64| serde_json::json!({ "pending": count });
+    let mut last = daemon.changes().sequence();
+    let mut lates = Vec::new();
+    for round in 0..OVERLAY_ROUNDS {
+        // A Session opens over the overlay.
+        run_ok(
+            controller.dir(),
+            &["terminal", "list", &target, "--network", "et-a"],
+        )
+        .await;
+        let what = format!("round {round}, the open");
+        let (opened_at, opened) = clock
+            .wait_after(&what, last, |change| {
+                matches!(change, Change::Session { peer, active: Some(path), .. }
+                    if *peer == target_id && path.profile.as_deref() == Some(profile.as_str()))
+            })
+            .await;
+        lates.push(expect_field(
+            &mut watch,
+            "links",
+            &online(1),
+            opened_at,
+            &what,
+        ));
+        lates.push(expect_field(
+            &mut watch,
+            "sessions",
+            &serde_json::json!(1),
+            opened_at,
+            &what,
+        ));
+
+        // The Session closes.
+        let request = daemon
+            .session_request(&target_id)
+            .expect("the admission lock")
+            .expect("the open Session");
+        daemon
+            .invalidate_session(&request)
+            .expect("the Session ends");
+        let what = format!("round {round}, the close");
+        let (closed_at, closed) = clock
+            .wait_after(&what, opened, |change| {
+                matches!(change, Change::Session { peer, active: None, .. } if *peer == target_id)
+            })
+            .await;
+        lates.push(expect_field(
+            &mut watch,
+            "links",
+            &online(0),
+            closed_at,
+            &what,
+        ));
+        lates.push(expect_field(
+            &mut watch,
+            "sessions",
+            &serde_json::json!(0),
+            closed_at,
+            &what,
+        ));
+
+        // A link request comes from the Target over the overlay. The
+        // Target asks for control of the Controller, which it lacks.
+        let mut ask = Fixture::command(target_dir.path(), "C");
+        ask.args(["control", "request", SEED_ADDR, "--network", "et-b"]);
+        let ask = Guard::new(ask.spawn().expect("the lptr binary must start"));
+        let what = format!("round {round}, the request");
+        let (added_at, added) = clock
+            .wait_after(&what, closed, |change| {
+                matches!(change, Change::RequestAdded(facts)
+                    if facts.direction == lptr_trust::link::Direction::Inbound)
+            })
+            .await;
+        let id = clock
+            .events
+            .lock()
+            .expect("the event list")
+            .iter()
+            .find_map(|(_, event)| match &event.change {
+                Change::RequestAdded(facts) if event.seq == added => Some(facts.id.clone()),
+                _ => None,
+            })
+            .expect("the added request");
+        lates.push(expect_field(
+            &mut watch,
+            "requests",
+            &pending(1),
+            added_at,
+            &what,
+        ));
+
+        // The Controller denies the request, and the request ends.
+        run_ok(controller.dir(), &["grant", "deny", &id]).await;
+        let what = format!("round {round}, the end of the request");
+        let (ended_at, ended) = clock
+            .wait_after(&what, added, |change| {
+                matches!(change, Change::RequestUpdated(facts) | Change::RequestRemoved(facts)
+                    if facts.id == id && !facts.is_open())
+            })
+            .await;
+        lates.push(expect_field(
+            &mut watch,
+            "requests",
+            &pending(0),
+            ended_at,
+            &what,
+        ));
+        let asked = common::services::wait_for_output_within(ask, START_BOUND).await;
+        assert_ne!(
+            asked.code, 0,
+            "{what}: the denied request fails on the Target: {}",
+            asked.stderr
+        );
+        last = ended;
+    }
+    assert!(
+        watch.try_next(Duration::from_millis(500)).is_none(),
+        "no line beyond the six of each round: {:?}",
+        watch.seen
+    );
+    assert_eq!(
+        watch.seen.len(),
+        1 + 6 * OVERLAY_ROUNDS,
+        "the snapshot and six lines per round"
+    );
+    // The evidence log keeps the slowest line of the run.
+    eprintln!(
+        "{} change lines; the slowest came {:?} after its event",
+        lates.len(),
+        lates.iter().max()
+    );
+}
