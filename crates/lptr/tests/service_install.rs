@@ -1649,9 +1649,9 @@ fn launchd_start_of_a_loaded_agent_succeeds() {
     assert!(tools.launchd_loaded(), "the agent stays loaded");
 }
 
-/// A restart of an agent that is not loaded runs the calls of a start:
-/// `enable`, then `bootstrap` of the plist. It succeeds, and the agent is
-/// loaded.
+/// A restart of an agent that is not loaded runs the calls of a start.
+/// These are `enable`, then `bootstrap` of the plist. The restart
+/// succeeds, and the agent is loaded.
 ///
 /// Falsification: let `Launchd::restart` run `kickstart -k` without the
 /// `print` result. The fake refuses the `kickstart` of an unloaded agent,
