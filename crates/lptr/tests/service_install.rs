@@ -1434,10 +1434,13 @@ fn launchd_reinstall_boots_out_the_loaded_agent() {
 }
 
 /// A Service that answers while the agent is not loaded runs outside
-/// launchd. The install refuses with one line and writes no plist.
+/// launchd. The install refuses with one line and writes no plist. With a
+/// plist in place, the start refuses with the same line and calls only
+/// `print`.
 ///
 /// Falsification: drop the foreground check of `Launchd::install`. The
-/// exit code assertion goes RED.
+/// exit code assertion goes RED. Drop the foreground check of
+/// `Launchd::start`. The exit code assertion of the start step goes RED.
 #[test]
 fn launchd_install_refuses_a_foreground_service() {
     let case = LaunchdCase::new();
@@ -1464,6 +1467,27 @@ fn launchd_install_refuses_a_foreground_service() {
     );
     assert_eq!(tools.records(), [launchctl_service("print")]);
     assert!(!case.plist_path().exists(), "no plist is written");
+
+    // start: the same refusal after `print`, and no other call.
+    case.write_plist(&binary);
+    let from = tools.records().len();
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "start");
+    assert_eq!(
+        code,
+        Some(1),
+        "the start refuses: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        stderr,
+        "error: a service runs outside the service manager; stop that service first, \
+         then run the command again\n"
+    );
+    assert_eq!(
+        records_after(&tools, from),
+        [launchctl_service("print")],
+        "the start calls only print"
+    );
+    assert!(!tools.launchd_loaded(), "the agent stays out");
 }
 
 /// A failed `bootout` ends the uninstall with `manager_failed`. The plist
