@@ -1498,10 +1498,11 @@ impl FakeToolsBuilder {
     /// the caller. `loaded` is the state before the first call.
     /// `program` is the program path of the `print` output.
     ///
-    /// The script keeps the state in a file: `running` or `stopped`
-    /// while the agent is loaded, no file while it is not. `print` of the
-    /// service target exits 0 when the agent is loaded, else 113. It
-    /// prints [`fake_launchctl_print`] for a running agent and
+    /// The script keeps the state in a file. The file holds `running` or
+    /// `stopped` while the agent is loaded. It is absent while the agent
+    /// is not loaded. `print` of the service target exits 0 when the
+    /// agent is loaded, else 113. It prints [`fake_launchctl_print`] for
+    /// a running agent and
     /// [`fake_launchctl_print_stopped`] for a stopped agent. `bootstrap`
     /// of `gui/<uid>` loads the agent and runs it. It fails with 5 when
     /// the agent is loaded or when its plist path is not a file.
