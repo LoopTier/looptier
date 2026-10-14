@@ -1619,9 +1619,9 @@ fn service_keys_in_every_locale() {
     );
 }
 
-/// The catalog keys of the watch form: the kind words, the CHANGE
-/// header, the texts of the two `lost` ends, and the `terminal list
-/// --watch` texts.
+/// The catalog keys of the watch form. They are the kind words, the
+/// CHANGE header, and the texts of the two `lost` ends. The `terminal
+/// list --watch` texts follow.
 const WATCH_KEYS: &[&str] = &[
     "header-change",
     "kind-change-added",
@@ -1683,8 +1683,8 @@ fn watch_mirror_entry(id: &str) -> lptr_daemon::process::registry::HolderEntry {
 ///
 /// A JSON watch under `LANG=ja_JP.UTF-8` holds English keys and values
 /// only. The `process list` watch prints the same bytes as the same
-/// watch under the C locale: the snapshot, an `added` row, and a
-/// `removed` row. Every line holds ASCII text only and no Japanese kind
+/// watch under the C locale. The lines are the snapshot, an `added`
+/// row, and a `removed` row. Every line holds ASCII text only and no Japanese kind
 /// word. The `point paths` watch ends with the English `lost` line when
 /// a second CLI removes its Point.
 ///
