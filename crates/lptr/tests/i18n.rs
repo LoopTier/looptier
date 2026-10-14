@@ -1588,8 +1588,7 @@ const SERVICE_KEYS: &[&str] = &[
 /// step.
 ///
 /// Falsification: remove `error-service-not-installed` from the English
-/// catalog. The English assertion goes RED. On macOS remove
-/// `service-manager-not-installed` instead.
+/// catalog. The English assertion goes RED.
 #[test]
 fn service_keys_in_every_locale() {
     let en_keys = en_catalog_keys();
