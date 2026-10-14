@@ -7,7 +7,8 @@
 //! Each command reads `launchctl print` first and ends in the requested
 //! state, as systemd does. `bootout` of an unloaded agent and `bootstrap`
 //! of a loaded agent fail, so each command skips the call that its state
-//! makes wrong.
+//! makes wrong. A start of a loaded agent that does not run uses
+//! `kickstart` without `-k`.
 //!
 //! This module compiles on every target. The argument lists and the parse
 //! of the `launchctl print` output are plain code. The tests run them with
@@ -33,6 +34,9 @@ pub const LOADED: &str = "loaded";
 
 /// The state word of `service status` when `launchctl print` fails.
 pub const NOT_LOADED: &str = "not loaded";
+
+/// The `state` word of `launchctl print` for an agent that runs.
+pub const RUNNING: &str = "running";
 
 /// The `launchctl` argument lists of the agent of one user.
 ///
@@ -94,6 +98,12 @@ impl Calls {
     pub fn kickstart(&self) -> Vec<String> {
         vec!["kickstart".to_string(), "-k".to_string(), self.service()]
     }
+
+    /// `kickstart <service>`: start a loaded agent that does not run.
+    /// Without `-k` launchd does not kill a running agent.
+    pub fn kickstart_stopped(&self) -> Vec<String> {
+        vec!["kickstart".to_string(), self.service()]
+    }
 }
 
 /// The fields of one `launchctl print` output that `service status`
@@ -108,6 +118,14 @@ pub struct PrintFields {
     pub last_exit: Option<LastExit>,
     /// The program path of the agent.
     pub program: Option<PathBuf>,
+}
+
+impl PrintFields {
+    /// True when the `state` word is [`RUNNING`]. A missing state counts
+    /// as not running.
+    pub fn is_running(&self) -> bool {
+        self.state.as_deref() == Some(RUNNING)
+    }
 }
 
 /// Parse the output of `launchctl print <service>`.
@@ -239,12 +257,26 @@ impl Launchd {
         }
     }
 
-    /// `enable`, then `bootstrap` of the plist when the agent is not
-    /// loaded. A loaded agent refuses a second `bootstrap`.
-    fn enable_and_load(&self, plist: &Path, loaded: bool) -> Result<(), ManagerError> {
+    /// `enable`, then the call that makes the agent run.
+    ///
+    /// `fields` is the result of an earlier `print`. An agent that is not
+    /// loaded gets `bootstrap` of the plist. A loaded agent refuses a
+    /// second `bootstrap`. A loaded agent that does not run therefore gets
+    /// `kickstart` without `-k`. A running agent needs no other call.
+    fn enable_and_run(
+        &self,
+        plist: &Path,
+        fields: Option<&PrintFields>,
+    ) -> Result<(), ManagerError> {
         self.run_ok(&self.calls.enable())?;
-        if !loaded {
-            self.run_ok(&self.calls.bootstrap(plist))?;
+        match fields {
+            None => {
+                self.run_ok(&self.calls.bootstrap(plist))?;
+            }
+            Some(fields) if !fields.is_running() => {
+                self.run_ok(&self.calls.kickstart_stopped())?;
+            }
+            Some(_) => {}
         }
         Ok(())
     }
@@ -305,9 +337,9 @@ impl Manager for Launchd {
 
     fn start(&self, preflight: &Preflight) -> Result<(), ManagerError> {
         let path = preflight.require_installed()?;
-        let loaded = self.loaded()?;
-        self.refuse_foreground_service(loaded)?;
-        self.enable_and_load(path, loaded)
+        let fields = self.print()?;
+        self.refuse_foreground_service(fields.is_some())?;
+        self.enable_and_run(path, fields.as_ref())
     }
 
     fn stop(&self, preflight: &Preflight) -> Result<(), ManagerError> {
@@ -329,7 +361,7 @@ impl Manager for Launchd {
             self.run_ok(&self.calls.kickstart())?;
             Ok(())
         } else {
-            self.enable_and_load(path, false)
+            self.enable_and_run(path, None)
         }
     }
 
@@ -467,6 +499,10 @@ mod tests {
             calls.kickstart(),
             ["kickstart", "-k", "gui/501/dev.looptier.lptr"]
         );
+        assert_eq!(
+            calls.kickstart_stopped(),
+            ["kickstart", "gui/501/dev.looptier.lptr"]
+        );
     }
 
     /// The parse reads the state, the pid, the last exit, and the program
@@ -483,8 +519,11 @@ mod tests {
         assert_eq!(running.last_exit, Some(LastExit::Code(1)));
         assert_eq!(running.program, Some(PathBuf::from("/usr/local/bin/lptr")));
 
+        assert!(running.is_running());
+
         let stopped = parse_print(PRINT_STOPPED);
         assert_eq!(stopped.state.as_deref(), Some("not running"));
+        assert!(!stopped.is_running());
         assert_eq!(stopped.pid, None);
         assert_eq!(stopped.last_exit, None, "never exited is no exit");
         assert_eq!(parse_print(""), PrintFields::default());

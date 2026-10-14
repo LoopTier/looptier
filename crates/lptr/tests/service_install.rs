@@ -1616,8 +1616,8 @@ fn launchd_uninstall_of_an_unloaded_agent_succeeds() {
     );
 }
 
-/// A start of an agent that is loaded skips `bootstrap` and succeeds.
-/// It still runs `enable`.
+/// A start of an agent that is loaded and running skips `bootstrap` and
+/// succeeds. It still runs `enable`. It runs no `kickstart`.
 ///
 /// Falsification: let `Launchd::start` run `bootstrap` without the
 /// `print` result. The fake refuses the `bootstrap` of a loaded agent,
@@ -1646,7 +1646,50 @@ fn launchd_start_of_a_loaded_agent_succeeds() {
         stdout.contains("enabled and started dev.looptier.lptr"),
         "stdout: {stdout}"
     );
-    assert!(tools.launchd_loaded(), "the agent stays loaded");
+    assert!(
+        tools.launchd_running(),
+        "the agent stays loaded and running"
+    );
+}
+
+/// A start of an agent that is loaded and not running runs `enable`, then
+/// `kickstart` without `-k`. A second `bootstrap` would fail on the
+/// loaded agent. The start succeeds, and the agent runs.
+///
+/// Falsification: drop the `kickstart` of a stopped agent in
+/// `Launchd::enable_and_run`. The start then ends after `enable`, and the
+/// record assertion goes RED.
+#[test]
+fn launchd_start_of_a_loaded_stopped_agent_kickstarts_it() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_stopped()
+        .write();
+    assert!(
+        tools.launchd_loaded() && !tools.launchd_running(),
+        "the agent starts loaded and stopped"
+    );
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "start");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            launchctl_service("kickstart"),
+        ],
+        "the start row of a loaded, stopped agent"
+    );
+    assert!(
+        stdout.contains("enabled and started dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(tools.launchd_running(), "the agent runs after the start");
 }
 
 /// A restart of an agent that is not loaded runs the calls of a start.

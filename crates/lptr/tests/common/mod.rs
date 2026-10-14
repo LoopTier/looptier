@@ -1359,6 +1359,8 @@ pub struct FakeToolsBuilder {
 struct FakeLaunchctl {
     /// True when the agent is loaded before the first call.
     loaded: bool,
+    /// True when the loaded agent does not run before the first call.
+    stopped: bool,
     /// The `program` path of the `print` output.
     program: std::path::PathBuf,
     /// The argument lists that fail, with the exit code and the stderr
@@ -1400,6 +1402,31 @@ pub fn fake_launchctl_print(uid: u32, program: &Path) -> String {
          \t}}\n\
          \n\
          \tjob state = running\n\
+         }}"
+    )
+}
+
+/// The `print` output of the fake `launchctl` for a loaded agent that
+/// does not run.
+///
+/// The layout follows the same sample. The agent has no pid, and its
+/// last exit code is 0.
+#[allow(dead_code)]
+pub fn fake_launchctl_print_stopped(uid: u32, program: &Path) -> String {
+    let program = program.display();
+    format!(
+        "gui/{uid}/{FAKE_LAUNCHD_LABEL} = {{\n\
+         \tactive count = 0\n\
+         \ttype = LaunchAgent\n\
+         \tstate = not running\n\
+         \n\
+         \tprogram = {program}\n\
+         \truns = 1\n\
+         \tlast exit code = 0\n\
+         \n\
+         \tjetsam coalition = {{\n\
+         \t\tstate = active\n\
+         \t}}\n\
          }}"
     )
 }
@@ -1471,20 +1498,33 @@ impl FakeToolsBuilder {
     /// the caller. `loaded` is the state before the first call.
     /// `program` is the program path of the `print` output.
     ///
-    /// The script keeps the state in a file. `print` of the service
-    /// target exits 0 with [`fake_launchctl_print`] when the agent is
-    /// loaded, else 113. `bootstrap` of `gui/<uid>` loads the agent. It
-    /// fails with 5 when the agent is loaded or when its plist path is
-    /// not a file. `bootout` unloads it and fails
-    /// with 3 when it is not loaded. `kickstart -k` fails with 113 when
-    /// it is not loaded. `enable` and `disable` exit 0. Any other list
-    /// fails with exit 2.
+    /// The script keeps the state in a file: `running` or `stopped`
+    /// while the agent is loaded, no file while it is not. `print` of the
+    /// service target exits 0 when the agent is loaded, else 113. It
+    /// prints [`fake_launchctl_print`] for a running agent and
+    /// [`fake_launchctl_print_stopped`] for a stopped agent. `bootstrap`
+    /// of `gui/<uid>` loads the agent and runs it. It fails with 5 when
+    /// the agent is loaded or when its plist path is not a file.
+    /// `bootout` unloads it and fails with 3 when it is not loaded.
+    /// `kickstart -k` and `kickstart` run a loaded agent and fail with
+    /// 113 when it is not loaded. `enable` and `disable` exit 0. Any
+    /// other list fails with exit 2.
     pub fn launchctl(mut self, loaded: bool, program: &Path) -> Self {
         self.launchctl = Some(FakeLaunchctl {
             loaded,
+            stopped: false,
             program: program.to_path_buf(),
             failing: Vec::new(),
         });
+        self
+    }
+
+    /// The loaded agent of [`Self::launchctl`] does not run before the
+    /// first call. Call [`Self::launchctl`] with `loaded` true first.
+    pub fn launchctl_stopped(mut self) -> Self {
+        if let Some(fake) = self.launchctl.as_mut() {
+            fake.stopped = true;
+        }
         self
     }
 
@@ -1577,7 +1617,7 @@ impl FakeToolsBuilder {
 }
 
 /// The state file of the fake `launchctl` in `dir`. It exists while the
-/// agent is loaded.
+/// agent is loaded and holds `running` or `stopped`.
 fn launchctl_state(dir: &Path) -> std::path::PathBuf {
     dir.join("launchd-loaded")
 }
@@ -1586,11 +1626,13 @@ fn launchctl_state(dir: &Path) -> std::path::PathBuf {
 fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
     let state = launchctl_state(dir);
     if fake.loaded {
-        std::fs::write(&state, "").expect("write the loaded state");
+        let word = if fake.stopped { "stopped" } else { "running" };
+        std::fs::write(&state, word).expect("write the loaded state");
     }
     // SAFETY: `getuid` reads one value of the process and never fails.
     let uid = unsafe { libc::getuid() };
     let print = fake_launchctl_print(uid, &fake.program).replace('\'', "'\\''");
+    let print_stopped = fake_launchctl_print_stopped(uid, &fake.program).replace('\'', "'\\''");
     let failing: String = fake
         .failing
         .iter()
@@ -1611,17 +1653,18 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
              case \"$*\" in\n\
              {failing}\
              \"print|$service\")\n\
+             \x20 if [ \"$(cat \"$state\" 2>/dev/null)\" = stopped ]; then printf '%s\\n' '{print_stopped}'; exit 0; fi\n\
              \x20 if [ -e \"$state\" ]; then printf '%s\\n' '{print}'; exit 0; fi\n\
              \x20 echo \"Could not find service in domain for user gui: {uid}\" >&2; exit 113 ;;\n\
              \"bootstrap|gui/{uid}|\"*)\n\
              \x20 if [ -e \"$state\" ]; then echo 'fake launchctl: the agent is loaded' >&2; exit 5; fi\n\
              \x20 if [ ! -f \"$3\" ]; then echo 'fake launchctl: the plist is not a file' >&2; exit 5; fi\n\
-             \x20 : > \"$state\"; exit 0 ;;\n\
+             \x20 echo running > \"$state\"; exit 0 ;;\n\
              \"bootout|$service\")\n\
              \x20 if [ -e \"$state\" ]; then rm -f \"$state\"; exit 0; fi\n\
              \x20 echo 'fake launchctl: the agent is not loaded' >&2; exit 3 ;;\n\
-             \"kickstart|-k|$service\")\n\
-             \x20 if [ -e \"$state\" ]; then exit 0; fi\n\
+             \"kickstart|-k|$service\"|\"kickstart|$service\")\n\
+             \x20 if [ -e \"$state\" ]; then echo running > \"$state\"; exit 0; fi\n\
              \x20 echo 'fake launchctl: the agent is not loaded' >&2; exit 113 ;;\n\
              \"enable|$service\"|\"disable|$service\") exit 0 ;;\n\
              *) echo \"fake launchctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
@@ -1659,6 +1702,13 @@ impl FakeTools {
     /// True while the fake `launchctl` holds the agent as loaded.
     pub fn launchd_loaded(&self) -> bool {
         launchctl_state(self.dir.path()).exists()
+    }
+
+    /// True while the fake `launchctl` holds the agent as loaded and
+    /// running.
+    pub fn launchd_running(&self) -> bool {
+        std::fs::read_to_string(launchctl_state(self.dir.path()))
+            .is_ok_and(|word| word.trim() == "running")
     }
 
     /// The folder of the scripts.
