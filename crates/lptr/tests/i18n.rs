@@ -8,7 +8,9 @@
 
 mod common;
 
-use common::{FullBacklogService, lptr_cmd};
+#[cfg(target_os = "linux")]
+use common::FullBacklogService;
+use common::lptr_cmd;
 use tempfile::TempDir;
 
 /// Build an `lptr service status` command with `LC_ALL` set and the
@@ -167,7 +169,8 @@ fn unsupported_locale_selects_english() {
 /// A socket that accepts but stays silent triggers the not-responding
 /// exit code 1 within the read timeout (~2 s). A socket with a full
 /// backlog is a busy service. It gives the same line and exit code, not
-/// the stopped state.
+/// the stopped state. The busy step runs on Linux only: on macOS a full
+/// backlog refuses the connect (`FullBacklogService`).
 ///
 /// Falsification: read `ClientError::Busy` as `Stopped` in the probe of
 /// `service status`. The busy step then exits 3, and the test goes RED.
@@ -197,8 +200,15 @@ fn service_status_not_responding() {
 
     drop(_listener);
     std::fs::remove_file(&sock_path).unwrap();
-    let _busy = FullBacklogService::listen(tmp.path());
-    let output = lptr_cmd(tmp.path())
+    #[cfg(target_os = "linux")]
+    busy_service_is_not_responding(tmp.path());
+}
+
+/// The busy step of `service_status_not_responding`.
+#[cfg(target_os = "linux")]
+fn busy_service_is_not_responding(data_dir: &std::path::Path) {
+    let _busy = FullBacklogService::listen(data_dir);
+    let output = lptr_cmd(data_dir)
         .args(["service", "status"])
         .env("LC_ALL", "en_US.UTF-8")
         .env_remove("LC_MESSAGES")

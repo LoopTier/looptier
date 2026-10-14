@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{FullBacklogService, ServiceProcess, lptr_cmd};
+#[cfg(target_os = "linux")]
+use common::FullBacklogService;
+use common::{ServiceProcess, lptr_cmd};
 use tempfile::TempDir;
 
 /// Every command without a running service shows "lptr service run".
@@ -158,6 +160,7 @@ fn silent_service_reply_deadline() {
 
 /// The busy line of the German catalog: the German prefix and the
 /// German busy text.
+#[cfg(target_os = "linux")]
 fn german_busy_line() -> String {
     let german = lptr::i18n::Catalog::load(&["de".parse().expect("a valid language tag")]);
     let expected = format!(
@@ -190,6 +193,10 @@ fn german_busy_line() -> String {
 /// operating system, and the test goes RED. Print the `Debug` form of
 /// the error in one of the command printers. That command then prints
 /// another line, and the test goes RED.
+///
+/// The test runs on Linux only. On macOS a full backlog refuses the
+/// connect, so the client reads it as no Service (`FullBacklogService`).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_busy_service_prints_the_catalog_busy_line() {
     let tmp = TempDir::new().unwrap();
@@ -233,6 +240,9 @@ fn a_busy_service_prints_the_catalog_busy_line() {
 /// Falsification: print the `Debug` form of the error in the `report`
 /// function of the attach. The attach then prints another line, and the
 /// test goes RED.
+///
+/// The test runs on Linux only, for the reason of the test above.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_busy_service_prints_the_catalog_busy_line_on_attach() {
     let tmp = TempDir::new().unwrap();

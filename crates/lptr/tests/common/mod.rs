@@ -1269,6 +1269,9 @@ impl Drop for SilentService {
 /// The socket listens with a backlog of zero and never accepts. Held
 /// connections fill the queue, so the next connect fails at once with
 /// `EAGAIN`. That is a reachable Service that takes no connection.
+///
+/// The fixture works on Linux only. On macOS `unp_connect` refuses a
+/// connect to a full queue with `ECONNREFUSED`, so the fill loop panics.
 #[allow(dead_code)]
 pub struct FullBacklogService {
     _listener: socket2::Socket,
