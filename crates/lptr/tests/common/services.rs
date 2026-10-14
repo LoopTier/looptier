@@ -241,6 +241,26 @@ impl Service {
     /// file names its Device, and `port` is its listener. This service
     /// controls the peer.
     pub fn seed_peer_process(&self, peer_dir: &Path, name: &str, port: u16) {
+        let device_id = self.seed_peer_record(peer_dir, name);
+        self.daemon
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock must hold")
+            .insert(DiscoveredPoint {
+                device_id,
+                addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port,
+                target_capable: true,
+                seen_at: Instant::now(),
+            });
+    }
+
+    /// Write the record of a peer process, and no address.
+    ///
+    /// The peer runs as its own `lptr service run` process. Its identity
+    /// file names its Device. This service controls the peer. The call
+    /// returns the Device of the peer.
+    pub fn seed_peer_record(&self, peer_dir: &Path, name: &str) -> DeviceId {
         let (_, key) = super::seeded::identity_id(peer_dir);
         let spki = data_encoding::BASE64
             .decode(key.as_bytes())
@@ -263,18 +283,7 @@ impl Service {
         if store.get(&device_id).is_none() {
             store.insert(record).expect("the record must be written");
         }
-        drop(store);
-        self.daemon
-            .discovery_cache()
-            .lock()
-            .expect("the discovery cache lock must hold")
-            .insert(DiscoveredPoint {
-                device_id,
-                addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                port,
-                target_capable: true,
-                seen_at: Instant::now(),
-            });
+        device_id
     }
 
     /// Write the loopback address of a peer into the discovery cache.
