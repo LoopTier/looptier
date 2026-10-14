@@ -114,9 +114,10 @@ pub struct PrintFields {
 ///
 /// The output is one block `<service> = { ... }`. Each field of the
 /// service is one `key = value` line at the first level of the block.
-/// A value that ends with `{` opens a nested block, and a line that
-/// starts with `}` closes it. A nested block can repeat a key, such as
-/// `state` in a coalition. The parse therefore reads the first level only.
+/// A line that ends with `{` opens a nested block, and a line that starts
+/// with `}` closes it. The opening line can also have the form
+/// `key => {`. A nested block can repeat a key, such as `state` in a
+/// coalition. The parse therefore reads the first level only.
 ///
 /// `last exit code` holds a number, a number with a name such as
 /// `78: EX_CONFIG`, or `(never exited)`. The parse takes the number.
@@ -129,17 +130,17 @@ pub fn parse_print(text: &str) -> PrintFields {
             depth = depth.saturating_sub(1);
             continue;
         }
-        let Some((key, value)) = line.split_once(" = ") else {
-            continue;
-        };
-        let (key, value) = (key.trim(), value.trim());
-        if value.ends_with('{') {
+        if line.ends_with('{') {
             depth += 1;
             continue;
         }
         if depth != 1 {
             continue;
         }
+        let Some((key, value)) = line.split_once(" = ") else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
         match key {
             "state" => fields.state = Some(value.to_string()),
             "pid" => fields.pid = value.parse().ok(),
@@ -427,6 +428,21 @@ mod tests {
         \t}\n\
         }\n";
 
+    /// An output with a nested block that opens with `key => {`. The
+    /// first-level fields stand after that block. The layout and the
+    /// values are made up.
+    const PRINT_ARROW_BLOCK: &str = "gui/501/dev.looptier.lptr = {\n\
+        \tstate = running\n\
+        \tevent triggers = {\n\
+        \t\tdev.example.trigger => {\n\
+        \t\t\tstate = waiting\n\
+        \t\t}\n\
+        \t\tstate = armed\n\
+        \t}\n\
+        \tpid = 4242\n\
+        \tlast exit code = 0\n\
+        }\n";
+
     /// Each argument list matches the macOS column of the manager table.
     ///
     /// Falsification: let `bootstrap` take the service target. The
@@ -472,6 +488,20 @@ mod tests {
         assert_eq!(stopped.pid, None);
         assert_eq!(stopped.last_exit, None, "never exited is no exit");
         assert_eq!(parse_print(""), PrintFields::default());
+    }
+
+    /// A nested block that opens without ` = ` raises the depth. The
+    /// `state` lines inside it stay out, and the first-level fields after
+    /// it stay in.
+    ///
+    /// Falsification: let the depth rise only on a line with ` = ` that
+    /// ends with `{`. The pid assertion goes RED.
+    #[test]
+    fn print_parse_counts_a_block_without_an_equals_sign() {
+        let fields = parse_print(PRINT_ARROW_BLOCK);
+        assert_eq!(fields.pid, Some(4242), "the pid after the block");
+        assert_eq!(fields.state.as_deref(), Some("running"));
+        assert_eq!(fields.last_exit, Some(LastExit::Code(0)));
     }
 
     /// The exit code takes the number of each value form.
