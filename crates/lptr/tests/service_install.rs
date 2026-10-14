@@ -1363,6 +1363,7 @@ fn launchctl_calls_match_the_table() {
         stdout.contains(&format!("removed: {}", plist.display())),
         "stdout names the plist: {stdout}"
     );
+    assert!(case.data_dir().is_dir(), "the data directory stays");
     let entries = fs::read_dir(case.data_dir()).unwrap().count();
     assert!(entries > 0, "the data directory stays with its files");
 
