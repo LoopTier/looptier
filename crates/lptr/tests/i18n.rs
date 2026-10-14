@@ -1578,7 +1578,8 @@ const SERVICE_KEYS: &[&str] = &[
 /// step.
 ///
 /// Falsification: remove `error-service-not-installed` from the English
-/// catalog. The English assertion goes RED.
+/// catalog. The English assertion goes RED. On macOS remove
+/// `service-manager-not-installed` instead.
 #[test]
 fn service_keys_in_every_locale() {
     let en_keys = en_catalog_keys();
@@ -1605,16 +1606,23 @@ fn service_keys_in_every_locale() {
     assert_eq!(checked, 15, "the 15 other launch locales must be checked");
 
     let tmp = tempfile::TempDir::new().unwrap();
-    let output = common::lptr_cmd(tmp.path())
+    let mut command = common::lptr_cmd(tmp.path());
+    command
         .env("LANG", "xx_XX.UTF-8")
         .env("LC_ALL", "xx_XX.UTF-8")
-        .env_remove("XDG_RUNTIME_DIR")
-        .args(["service", "status"])
-        .output()
-        .unwrap();
+        .env_remove("XDG_RUNTIME_DIR");
+    // On macOS the manager is launchd. A HOME without the plist gives the
+    // launchd line with no tool call.
+    #[cfg(target_os = "macos")]
+    command.env("HOME", tmp.path());
+    #[cfg(target_os = "macos")]
+    let english = "manager: launchd, not installed";
+    #[cfg(not(target_os = "macos"))]
+    let english = "manager: unknown (XDG_RUNTIME_DIR is not set";
+    let output = command.args(["service", "status"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("manager: unknown (XDG_RUNTIME_DIR is not set"),
+        stdout.contains(english),
         "an unsupported locale shows English: {stdout}"
     );
 }
