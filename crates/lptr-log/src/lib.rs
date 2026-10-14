@@ -10,8 +10,9 @@
 //! test over that table checks that no such line names a person or a home
 //! path.
 //!
-//! On macOS the subscriber writes to the unified log instead ([`oslog`]).
-//! The stderr layer then runs only when stderr is a terminal.
+//! On macOS the subscriber writes to the unified log ([`oslog`]) and to
+//! stderr. The stderr lines carry no prefix. launchd connects the stdio of
+//! an agent to `/dev/null`, so only a terminal, a pipe, or a file reads them.
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod capture;
@@ -62,7 +63,8 @@ pub struct Installed {
 /// `<N>` priority prefix ([`prefix`]).
 ///
 /// On macOS the subscriber writes to the unified log ([`oslog`]). It
-/// writes to stderr too when stderr is a terminal, with no prefix.
+/// writes to stderr too, with no prefix. A caller that reads stderr
+/// through a pipe thus gets the ready line.
 pub fn install(selection: &LevelSelection) -> Result<Installed, InstallError> {
     let journal = cfg!(not(target_os = "macos")) && prefix::stderr_is_journal_stream();
     install_with(selection, journal)?;
@@ -91,17 +93,12 @@ fn install_with(selection: &LevelSelection, journal: bool) -> Result<(), Install
         .map_err(|error| InstallError::AlreadyInstalled(error.to_string()))
 }
 
-/// Install the subscriber of macOS: the unified log, and stderr when it is
-/// a terminal.
+/// Install the subscriber of macOS: the unified log and stderr.
 #[cfg(target_os = "macos")]
 fn install_with(selection: &LevelSelection, journal: bool) -> Result<(), InstallError> {
-    use std::io::IsTerminal;
-    let stderr = std::io::stderr()
-        .is_terminal()
-        .then(|| stderr_layer(journal));
     tracing_subscriber::registry()
         .with(env_filter(selection))
-        .with(stderr)
+        .with(stderr_layer(journal))
         .with(oslog::CategoryLoggers::new(oslog::SUBSYSTEM))
         .try_init()
         .map_err(|error| InstallError::AlreadyInstalled(error.to_string()))
