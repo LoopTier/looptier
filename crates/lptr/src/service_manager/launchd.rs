@@ -4,6 +4,11 @@
 //! login, `gui/<uid>`. The manager writes the plist under
 //! `~/Library/LaunchAgents/` and drives the agent with `launchctl`.
 //!
+//! Each command reads `launchctl print` first and ends in the requested
+//! state, as systemd does. `bootout` of an unloaded agent and `bootstrap`
+//! of a loaded agent fail, so each command skips the call that its state
+//! makes wrong.
+//!
 //! This module compiles on every target. The argument lists and the parse
 //! of the `launchctl print` output are plain code. The tests run them with
 //! a fake `launchctl` on `PATH`. Only the selection of launchd as the
@@ -216,24 +221,31 @@ impl Launchd {
         Ok(output.ok().then(|| parse_print(&output.stdout)))
     }
 
+    /// True when `launchctl print` finds the agent.
+    fn loaded(&self) -> Result<bool, ManagerError> {
+        Ok(self.print()?.is_some())
+    }
+
     /// A Service that answers while the agent is not loaded runs outside
     /// launchd. A managed start would then fail on the lock.
     ///
-    /// `loaded` is the result of an earlier `print`, or `None` when the
-    /// call still has to read it.
-    fn refuse_foreground_service(&self, loaded: Option<bool>) -> Result<(), ManagerError> {
-        if loaded == Some(true) || super::probe_service(&self.data_dir).is_none() {
-            return Ok(());
-        }
-        let loaded = match loaded {
-            Some(loaded) => loaded,
-            None => self.print()?.is_some(),
-        };
-        if loaded {
+    /// `loaded` is the result of an earlier `print`.
+    fn refuse_foreground_service(&self, loaded: bool) -> Result<(), ManagerError> {
+        if loaded || super::probe_service(&self.data_dir).is_none() {
             Ok(())
         } else {
             Err(ManagerError::ForegroundService)
         }
+    }
+
+    /// `enable`, then `bootstrap` of the plist when the agent is not
+    /// loaded. A loaded agent refuses a second `bootstrap`.
+    fn enable_and_load(&self, plist: &Path, loaded: bool) -> Result<(), ManagerError> {
+        self.run_ok(&self.calls.enable())?;
+        if !loaded {
+            self.run_ok(&self.calls.bootstrap(plist))?;
+        }
+        Ok(())
     }
 }
 
@@ -260,8 +272,8 @@ impl Manager for Launchd {
 
     fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError> {
         let path = preflight.path().to_path_buf();
-        let loaded = self.print()?.is_some();
-        self.refuse_foreground_service(Some(loaded))?;
+        let loaded = self.loaded()?;
+        self.refuse_foreground_service(loaded)?;
         if loaded {
             // A loaded label refuses a second `bootstrap`, so the old
             // agent goes first.
@@ -280,8 +292,10 @@ impl Manager for Launchd {
     fn uninstall(&self, preflight: &Preflight) -> Result<(), ManagerError> {
         let path = preflight.require_installed()?;
         // The plist stays until the agent is out, so a failed `bootout`
-        // can run again.
-        self.run_ok(&self.calls.bootout())?;
+        // can run again. An agent that is not loaded needs no `bootout`.
+        if self.loaded()? {
+            self.run_ok(&self.calls.bootout())?;
+        }
         fs::remove_file(path).map_err(|source| ManagerError::Io {
             operation: IoOperation::RemoveFile(path.to_path_buf()),
             source,
@@ -290,23 +304,32 @@ impl Manager for Launchd {
 
     fn start(&self, preflight: &Preflight) -> Result<(), ManagerError> {
         let path = preflight.require_installed()?;
-        self.refuse_foreground_service(None)?;
-        self.run_ok(&self.calls.enable())?;
-        self.run_ok(&self.calls.bootstrap(path))?;
-        Ok(())
+        let loaded = self.loaded()?;
+        self.refuse_foreground_service(loaded)?;
+        self.enable_and_load(path, loaded)
     }
 
     fn stop(&self, preflight: &Preflight) -> Result<(), ManagerError> {
         preflight.require_installed()?;
-        self.run_ok(&self.calls.bootout())?;
+        // An agent that is not loaded is already out; `disable` still
+        // keeps it down at the next login.
+        if self.loaded()? {
+            self.run_ok(&self.calls.bootout())?;
+        }
         self.run_ok(&self.calls.disable())?;
         Ok(())
     }
 
     fn restart(&self, preflight: &Preflight) -> Result<(), ManagerError> {
-        preflight.require_installed()?;
-        self.run_ok(&self.calls.kickstart())?;
-        Ok(())
+        let path = preflight.require_installed()?;
+        // `kickstart` needs a loaded agent. An agent that is not loaded
+        // gets the calls of a start instead.
+        if self.loaded()? {
+            self.run_ok(&self.calls.kickstart())?;
+            Ok(())
+        } else {
+            self.enable_and_load(path, false)
+        }
     }
 
     fn status(&self) -> Result<ManagerStatus, ManagerError> {

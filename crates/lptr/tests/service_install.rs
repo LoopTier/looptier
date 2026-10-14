@@ -1145,7 +1145,8 @@ const PLIST_KEEP_ALIVE_BLOCKS: [&str; 4] = [
 ];
 
 /// Each command calls `launchctl` as the macOS column of the manager
-/// table says, row by row. The install writes the plist with the keys of
+/// table says, row by row. Each command reads `print` first and skips the
+/// call that the state of the agent makes wrong. The install writes the plist with the keys of
 /// the agent and mode 0644. The status reads `print`. The uninstall
 /// removes the plist, and the data directory stays. A command without a
 /// plist then refuses with no call.
@@ -1224,7 +1225,7 @@ fn launchctl_calls_match_the_table() {
     );
     assert!(tools.launchd_loaded(), "the agent is loaded");
 
-    // stop: bootout, disable.
+    // stop: print (loaded), bootout, disable.
     let from = tools.records().len();
     let output = case
         .cmd(&tools, &binary)
@@ -1235,7 +1236,11 @@ fn launchctl_calls_match_the_table() {
     assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
     assert_eq!(
         records_after(&tools, from),
-        [launchctl_service("bootout"), launchctl_service("disable")],
+        [
+            launchctl_service("print"),
+            launchctl_service("bootout"),
+            launchctl_service("disable")
+        ],
         "the stop row"
     );
     assert!(
@@ -1245,7 +1250,7 @@ fn launchctl_calls_match_the_table() {
     // The agent is out, so its Service ends.
     drop(svc);
 
-    // start: enable, bootstrap.
+    // start: print (not loaded), enable, bootstrap.
     let from = tools.records().len();
     let output = case
         .cmd(&tools, &binary)
@@ -1257,7 +1262,11 @@ fn launchctl_calls_match_the_table() {
     assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
     assert_eq!(
         records_after(&tools, from),
-        [launchctl_service("enable"), bootstrap.clone()],
+        [
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            bootstrap.clone()
+        ],
         "the start row"
     );
     assert!(
@@ -1265,7 +1274,7 @@ fn launchctl_calls_match_the_table() {
         "stdout: {stdout}"
     );
 
-    // restart: kickstart -k, with no session warning.
+    // restart: print (loaded), kickstart -k, with no session warning.
     let from = tools.records().len();
     let output = case
         .cmd(&tools, &binary)
@@ -1277,10 +1286,10 @@ fn launchctl_calls_match_the_table() {
     assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
     assert_eq!(
         records_after(&tools, from),
-        [format!(
-            "launchctl kickstart -k gui/{}/dev.looptier.lptr",
-            uid()
-        )],
+        [
+            launchctl_service("print"),
+            format!("launchctl kickstart -k gui/{}/dev.looptier.lptr", uid())
+        ],
         "the restart row"
     );
     assert!(
@@ -1330,7 +1339,8 @@ fn launchctl_calls_match_the_table() {
     assert_eq!(manager["restarts"], serde_json::Value::Null);
     assert_eq!(manager["last_exit"]["code"], 1);
 
-    // uninstall: bootout, then the plist goes; the data stays.
+    // uninstall: print (loaded), bootout, then the plist goes; the data
+    // stays.
     let from = tools.records().len();
     let output = case
         .cmd(&tools, &binary)
@@ -1342,7 +1352,7 @@ fn launchctl_calls_match_the_table() {
     assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
     assert_eq!(
         records_after(&tools, from),
-        [launchctl_service("bootout")],
+        [launchctl_service("print"), launchctl_service("bootout")],
         "the uninstall row"
     );
     assert!(!plist.exists(), "the uninstall removes the plist");
@@ -1487,6 +1497,161 @@ fn launchd_uninstall_keeps_the_plist_when_bootout_fails() {
         stderr,
         "error: launchctl exited with code 5: fake launchctl: bootout failed\n"
     );
-    assert_eq!(tools.records(), [launchctl_service("bootout")]);
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print"), launchctl_service("bootout")]
+    );
     assert!(case.plist_path().is_file(), "the plist stays");
+}
+
+/// Run one `service` command of a launchd case and return the exit code,
+/// stdout, and stderr.
+fn launchd_command(
+    case: &LaunchdCase,
+    tools: &FakeTools,
+    binary: &Path,
+    command: &str,
+) -> (Option<i32>, String, String) {
+    let output = case
+        .cmd(tools, binary)
+        .args(["service", command])
+        .output()
+        .unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A stop of an agent that is not loaded skips `bootout` and succeeds.
+/// It still runs `disable`, so the agent stays down at the next login.
+///
+/// Falsification: let `Launchd::stop` run `bootout` without the `print`
+/// result. The fake refuses the `bootout`, and the exit code assertion
+/// goes RED.
+#[test]
+fn launchd_stop_of_an_unloaded_agent_succeeds() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "stop");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print"), launchctl_service("disable")],
+        "the stop row of an unloaded agent"
+    );
+    assert!(
+        stdout.contains("stopped and disabled dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(!tools.launchd_loaded(), "the agent stays out");
+    assert!(case.plist_path().is_file(), "the plist stays");
+}
+
+/// An uninstall of an agent that is not loaded skips `bootout`, removes
+/// the plist, and succeeds.
+///
+/// Falsification: let `Launchd::uninstall` run `bootout` without the
+/// `print` result. The fake refuses the `bootout`, and the exit code
+/// assertion goes RED.
+#[test]
+fn launchd_uninstall_of_an_unloaded_agent_succeeds() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "uninstall");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print")],
+        "the uninstall row of an unloaded agent"
+    );
+    assert!(
+        !case.plist_path().exists(),
+        "the uninstall removes the plist"
+    );
+    assert!(
+        stdout.contains(&format!("removed: {}", case.plist_path().display())),
+        "stdout names the plist: {stdout}"
+    );
+}
+
+/// A start of an agent that is loaded skips `bootstrap` and succeeds.
+/// It still runs `enable`.
+///
+/// Falsification: let `Launchd::start` run `bootstrap` without the
+/// `print` result. The fake refuses the `bootstrap` of a loaded agent,
+/// and the exit code assertion goes RED.
+#[test]
+fn launchd_start_of_a_loaded_agent_succeeds() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "start");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print"), launchctl_service("enable")],
+        "the start row of a loaded agent"
+    );
+    assert!(
+        stdout.contains("enabled and started dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(tools.launchd_loaded(), "the agent stays loaded");
+}
+
+/// A restart of an agent that is not loaded runs the calls of a start:
+/// `enable`, then `bootstrap` of the plist. It succeeds, and the agent is
+/// loaded.
+///
+/// Falsification: let `Launchd::restart` run `kickstart -k` without the
+/// `print` result. The fake refuses the `kickstart` of an unloaded agent,
+/// and the exit code assertion goes RED.
+#[test]
+fn launchd_restart_of_an_unloaded_agent_starts_it() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "restart");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            launchctl_bootstrap(&case.plist_path()),
+        ],
+        "the restart row of an unloaded agent"
+    );
+    assert!(
+        stdout.contains("restarted dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(tools.launchd_loaded(), "the agent is loaded");
 }
