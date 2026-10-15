@@ -458,7 +458,11 @@ pub struct ManagerStatus {
     pub pid: Option<u32>,
     /// The restart count of the manager, when it keeps one.
     pub restarts: Option<u64>,
-    /// The last exit, when the Service ran before.
+    /// The last exit, when the manager keeps one.
+    ///
+    /// systemd clears the exit record at each start of the main process,
+    /// an automatic restart too. A running unit thus has no last exit.
+    /// The exit of a failed start shows in the wait before the restart.
     pub last_exit: Option<LastExit>,
     /// The binary of the unit file or the plist.
     pub binary: Option<BinaryInfo>,

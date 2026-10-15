@@ -87,12 +87,29 @@ async fn run(mut cmd: Command) -> Output {
     wait_for_output(Guard::new(cmd.spawn().expect("the lptr binary must start"))).await
 }
 
-/// The `show` sample of a running unit that restarted three times and
-/// last exited with code 1, started from `binary`.
+/// The `show` sample of a running unit that restarted three times,
+/// started from `binary`.
+///
+/// systemd clears the exit record of the main process at each start, an
+/// automatic restart too. A running unit thus gives `ExecMainCode=0` and
+/// `ExecMainStatus=0`.
 fn running_sample(binary: &Path) -> String {
     format!(
         "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\n\
-         MainPID=4242\nNRestarts=3\nExecMainCode=exited\nExecMainStatus=1\n\
+         MainPID=4242\nNRestarts=3\nExecMainCode=0\nExecMainStatus=0\n\
+         ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
+        binary.display(),
+        binary.display()
+    )
+}
+
+/// The `show` sample of the same unit in the wait before restart 4: the
+/// start exited with code 1, and no main process runs. Only this wait
+/// shows the exit of the last start.
+fn restart_wait_sample(binary: &Path) -> String {
+    format!(
+        "LoadState=loaded\nUnitFileState=enabled\nActiveState=activating\n\
+         SubState=auto-restart\nMainPID=0\nNRestarts=3\nExecMainCode=1\nExecMainStatus=1\n\
          ExecStart={{ path={} ; argv[]={} service run ; ignore_errors=no }}\n",
         binary.display(),
         binary.display()
@@ -580,15 +597,18 @@ fn an_uncertain_session_count_refuses_without_force() {
 
 /// `service status` prints the service line, the manager line with
 /// every field, and the binary line with both versions. The `--json`
-/// form carries the keys of the interface. Without a unit file the manager line says
-/// `not installed` and the JSON fields are `null`.
+/// form carries the keys of the interface. A running unit has no last
+/// exit. Without a unit file the manager line says `not installed` and
+/// the JSON fields are `null`. In the wait before an automatic restart
+/// the manager line shows the last exit.
 ///
 /// Falsification: drop the `NRestarts` read of `Systemd::status`. The
-/// `restarts 3` assertion goes RED.
+/// `restarts 3` assertion goes RED. Let `parse_last_exit` read the code
+/// 0 as an exit. The manager line of the running unit goes RED.
 #[test]
 fn status_shows_manager_and_binary_lines() {
     let data = TempDir::new().unwrap();
-    let _svc = ServiceProcess::builder(data.path())
+    let svc = ServiceProcess::builder(data.path())
         .without_local_discovery()
         .start();
     let folders = Folders::new();
@@ -614,7 +634,7 @@ fn status_shows_manager_and_binary_lines() {
     );
     assert_eq!(
         lines[1],
-        "manager: systemd, installed, enabled, active (running), pid 4242, restarts 3, last exit 1"
+        "manager: systemd, installed, enabled, active (running), pid 4242, restarts 3"
     );
     assert_eq!(
         lines[2],
@@ -661,9 +681,10 @@ fn status_shows_manager_and_binary_lines() {
     assert_eq!(json["manager"]["sub_state"], "running");
     assert_eq!(json["manager"]["pid"], 4242);
     assert_eq!(json["manager"]["restarts"], 3);
-    assert_eq!(
-        json["manager"]["last_exit"],
-        serde_json::json!({ "code": 1, "signal": null })
+    assert!(
+        json["manager"]["last_exit"].is_null(),
+        "a running unit has no last exit: {}",
+        json["manager"]
     );
     assert_eq!(
         json["binary"]["path"],
@@ -715,6 +736,43 @@ fn status_shows_manager_and_binary_lines() {
     assert_eq!(
         json["binary"],
         serde_json::json!({ "path": null, "version_on_disk": null })
+    );
+
+    // The third setting: the unit waits before an automatic restart. No
+    // Service runs, so the exit code is 3.
+    drop(svc);
+    folders.write_unit(&lptr_bin(), data.path());
+    let tools = FakeTools::builder()
+        .show(&restart_wait_sample(&lptr_bin()))
+        .write();
+    let output = folders
+        .cmd(&tools, data.path())
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "stdout: {stdout}");
+    assert_eq!(
+        stdout.lines().nth(1),
+        Some(
+            "manager: systemd, installed, enabled, activating (auto-restart), restarts 3, last exit 1"
+        ),
+        "the manager line: {stdout}"
+    );
+
+    let output = folders
+        .cmd(&tools, data.path())
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["manager"]["sub_state"], "auto-restart");
+    assert!(json["manager"]["pid"].is_null(), "no pid: {json}");
+    assert_eq!(json["manager"]["restarts"], 3);
+    assert_eq!(
+        json["manager"]["last_exit"],
+        serde_json::json!({ "code": 1, "signal": null })
     );
 }
 
