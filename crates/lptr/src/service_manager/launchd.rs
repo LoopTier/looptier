@@ -403,9 +403,10 @@ impl Manager for Launchd {
 mod tests {
     use super::*;
 
-    /// A `launchctl print` output of a running agent. The layout follows
-    /// a sample of macOS 26.6.1: a tab per level, `key = value` fields,
-    /// and nested blocks that repeat `state`. The values are made up.
+    /// The `launchctl print` output of the running LoopTier agent. The text
+    /// is a copy of a sample of macOS 26.6.1. Only the home folder, the
+    /// data folder, the program path, and the socket name are replaced.
+    /// Nested blocks repeat `state`, and some use the form `key => value`.
     const PRINT_RUNNING: &str = "gui/501/dev.looptier.lptr = {\n\
         \tactive count = 1\n\
         \tpath = /Users/tester/Library/LaunchAgents/dev.looptier.lptr.plist\n\
@@ -419,29 +420,68 @@ mod tests {
         \t\trun\n\
         \t}\n\
         \n\
+        \tinherited environment = {\n\
+        \t\tSSH_AUTH_SOCK => /var/run/com.apple.launchd.AbCdEfGhIj/Listeners\n\
+        \t}\n\
+        \n\
         \tdefault environment = {\n\
         \t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\
         \t}\n\
         \n\
-        \tdomain = gui/501 [100002]\n\
+        \tenvironment = {\n\
+        \t\tOSLogRateLimit => 64\n\
+        \t\tLPTR_DATA_DIR => /Users/tester/lptr-data\n\
+        \t\tXPC_SERVICE_NAME => dev.looptier.lptr\n\
+        \t}\n\
+        \n\
+        \tdomain = gui/501 [100015]\n\
+        \tasid = 100015\n\
         \tminimum runtime = 10\n\
         \texit timeout = 5\n\
-        \truns = 2\n\
-        \tpid = 4242\n\
+        \truns = 1\n\
+        \tpid = 25950\n\
         \timmediate reason = speculative\n\
-        \tlast exit code = 1\n\
+        \tforks = 0\n\
+        \texecs = 1\n\
+        \tinitialized = 1\n\
+        \ttrampolined = 1\n\
+        \tstarted suspended = 0\n\
+        \tproxy started suspended = 0\n\
+        \tchecked allocations = 0 (queried = 1)\n\
+        \tchecked allocations reason = no host\n\
+        \tchecked allocations flags = 0x0\n\
+        \tlast exit code = (never exited)\n\
+        \n\
+        \tsemaphores = {\n\
+        \t\tsuccessful exit => 0\n\
+        \t}\n\
         \n\
         \tresource coalition = {\n\
-        \t\tID = 100\n\
+        \t\tID = 178880\n\
         \t\ttype = resource\n\
         \t\tstate = active\n\
         \t\tactive count = 1\n\
+        \t\tname = dev.looptier.lptr\n\
+        \t}\n\
+        \n\
+        \tjetsam coalition = {\n\
+        \t\tID = 178881\n\
+        \t\ttype = jetsam\n\
+        \t\tstate = active\n\
+        \t\tactive count = 1\n\
+        \t\tname = dev.looptier.lptr\n\
         \t}\n\
         \n\
         \tspawn type = interactive (4)\n\
+        \tjetsam priority = 40\n\
+        \tjetsam memory limit (active) = (unlimited)\n\
+        \tjetsam memory limit (inactive) = (unlimited)\n\
+        \tjetsamproperties category = daemon\n\
+        \tjetsam thread limit = 32\n\
+        \tcpumon = default\n\
         \tjob state = running\n\
         \n\
-        \tproperties = runatload | inferred program\n\
+        \tproperties = runatload | abandon process group | inferred program\n\
         }\n";
 
     /// The output of an agent that is loaded and not running. The layout
@@ -506,8 +546,8 @@ mod tests {
     }
 
     /// The parse reads the state, the pid, the last exit, and the program
-    /// of the first level. The `state` of a nested coalition does not
-    /// replace the state of the agent.
+    /// of the first level of the real sample. The `state` of a nested
+    /// coalition does not replace the state of the agent.
     ///
     /// Falsification: drop the depth check in `parse_print`. The nested
     /// `state = active` then wins, and the first assertion goes RED.
@@ -515,8 +555,8 @@ mod tests {
     fn print_parse_reads_the_first_level() {
         let running = parse_print(PRINT_RUNNING);
         assert_eq!(running.state.as_deref(), Some("running"));
-        assert_eq!(running.pid, Some(4242));
-        assert_eq!(running.last_exit, Some(LastExit::Code(1)));
+        assert_eq!(running.pid, Some(25950));
+        assert_eq!(running.last_exit, None, "never exited is no exit");
         assert_eq!(running.program, Some(PathBuf::from("/usr/local/bin/lptr")));
 
         assert!(running.is_running());
