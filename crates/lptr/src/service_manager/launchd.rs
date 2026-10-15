@@ -10,6 +10,9 @@
 //! makes wrong. A start of a loaded agent that does not run uses
 //! `kickstart` without `-k`.
 //!
+//! `bootout` returns before launchd removes the agent. Each `bootout`
+//! therefore waits until `print` fails, within [`BOOTOUT_WAIT`].
+//!
 //! This module compiles on every target. The argument lists and the parse
 //! of the `launchctl print` output are plain code. The tests run them with
 //! a fake `launchctl` on `PATH`. Only the selection of launchd as the
@@ -22,6 +25,7 @@ use super::{
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The tool that drives launchd.
 pub const LAUNCHCTL: &str = "launchctl";
@@ -37,6 +41,17 @@ pub const NOT_LOADED: &str = "not loaded";
 
 /// The `state` word of `launchctl print` for an agent that runs.
 pub const RUNNING: &str = "running";
+
+/// The bound for the removal of the agent after `bootout`.
+///
+/// `bootout` sends SIGTERM and returns at once. launchd keeps the label,
+/// with the state `SIGTERMed`, until the process exits. After the exit
+/// timeout of the agent, 5 seconds, launchd ends it with SIGKILL. The
+/// bound is twice that time, so a loaded host has a margin.
+pub const BOOTOUT_WAIT: Duration = Duration::from_secs(10);
+
+/// The pause between two `print` calls of the wait after `bootout`.
+const BOOTOUT_POLL_PAUSE: Duration = Duration::from_millis(100);
 
 /// The `launchctl` argument lists of the agent of one user.
 ///
@@ -240,6 +255,33 @@ impl Launchd {
         Ok(output.ok().then(|| parse_print(&output.stdout)))
     }
 
+    /// Run `bootout`, then wait until `print` fails.
+    ///
+    /// A `bootstrap` of the label fails with exit 5 while launchd still
+    /// holds the agent. The wait thus keeps the next call, or the next
+    /// command, from that failure. At [`BOOTOUT_WAIT`] the call fails with
+    /// `manager_failed`. The error holds the exit code of the last `print`
+    /// and its `state` line.
+    fn bootout(&self) -> Result<(), ManagerError> {
+        self.run_ok(&self.calls.bootout())?;
+        let deadline = Instant::now() + BOOTOUT_WAIT;
+        loop {
+            let output = self.run(&self.calls.print())?;
+            if !output.ok() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let state = parse_print(&output.stdout).state;
+                return Err(ManagerError::ManagerFailed {
+                    tool: LAUNCHCTL.to_string(),
+                    code: output.code,
+                    detail: state.map(|state| format!("state = {state}")),
+                });
+            }
+            std::thread::sleep(BOOTOUT_POLL_PAUSE);
+        }
+    }
+
     /// True when `launchctl print` finds the agent.
     fn loaded(&self) -> Result<bool, ManagerError> {
         Ok(self.print()?.is_some())
@@ -310,7 +352,7 @@ impl Manager for Launchd {
         if loaded {
             // A loaded label refuses a second `bootstrap`, so the old
             // agent goes first.
-            self.run_ok(&self.calls.bootout())?;
+            self.bootout()?;
         }
         write_manager_file(&path, &self.plist.text())?;
         self.run_ok(&self.calls.enable())?;
@@ -327,7 +369,7 @@ impl Manager for Launchd {
         // The plist stays until the agent is out, so a failed `bootout`
         // can run again. An agent that is not loaded needs no `bootout`.
         if self.loaded()? {
-            self.run_ok(&self.calls.bootout())?;
+            self.bootout()?;
         }
         fs::remove_file(path).map_err(|source| ManagerError::Io {
             operation: IoOperation::RemoveFile(path.to_path_buf()),
@@ -347,7 +389,7 @@ impl Manager for Launchd {
         // An agent that is not loaded is already out; `disable` still
         // keeps it down at the next login.
         if self.loaded()? {
-            self.run_ok(&self.calls.bootout())?;
+            self.bootout()?;
         }
         self.run_ok(&self.calls.disable())?;
         Ok(())

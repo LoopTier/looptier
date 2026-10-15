@@ -1369,6 +1369,9 @@ struct FakeLaunchctl {
     /// The argument lists that fail, with the exit code and the stderr
     /// line of each.
     failing: Vec<(String, i32, String)>,
+    /// The number of `print` calls that still find the agent after a
+    /// `bootout`.
+    linger: u32,
 }
 
 /// The label of the LaunchAgent.
@@ -1405,6 +1408,33 @@ pub fn fake_launchctl_print(uid: u32, program: &Path) -> String {
          \t}}\n\
          \n\
          \tjob state = running\n\
+         }}"
+    )
+}
+
+/// The `print` output of the fake `launchctl` for an agent after
+/// `bootout`, while its process has not exited.
+///
+/// The fields follow the `print` of the LoopTier agent after a `bootout`
+/// on macOS 26.6.1: launchd keeps the pid, and the state is `SIGTERMed`.
+#[allow(dead_code)]
+pub fn fake_launchctl_print_sigtermed(uid: u32, program: &Path) -> String {
+    let program = program.display();
+    format!(
+        "gui/{uid}/{FAKE_LAUNCHD_LABEL} = {{\n\
+         \tactive count = 1\n\
+         \ttype = LaunchAgent\n\
+         \tstate = SIGTERMed\n\
+         \n\
+         \tprogram = {program}\n\
+         \texit timeout = 5\n\
+         \truns = 1\n\
+         \tpid = 4242\n\
+         \tlast exit code = (never exited)\n\
+         \n\
+         \tresource coalition = {{\n\
+         \t\tstate = active\n\
+         \t}}\n\
          }}"
     )
 }
@@ -1522,7 +1552,21 @@ impl FakeToolsBuilder {
             stopped: false,
             program: program.to_path_buf(),
             failing: Vec::new(),
+            linger: 0,
         });
+        self
+    }
+
+    /// After each `bootout`, the next `prints` calls of `print` still find
+    /// the agent, as launchd does until the process exits. They print
+    /// [`fake_launchctl_print_sigtermed`]. The call after them fails with
+    /// 113 and unloads the agent. Until then `bootstrap` fails with 5,
+    /// and `bootout` and `kickstart` exit 0 with no change. Call
+    /// [`Self::launchctl`] first.
+    pub fn launchctl_bootout_linger(mut self, prints: u32) -> Self {
+        if let Some(fake) = self.launchctl.as_mut() {
+            fake.linger = prints;
+        }
         self
     }
 
@@ -1633,6 +1677,12 @@ fn launchctl_state(dir: &Path) -> std::path::PathBuf {
     dir.join("launchd-loaded")
 }
 
+/// The file of the fake `launchctl` in `dir` that counts the `print`
+/// calls that still find the agent after a `bootout`.
+fn launchctl_linger(dir: &Path) -> std::path::PathBuf {
+    dir.join("launchd-linger")
+}
+
 /// Write the fake `launchctl` of [`FakeToolsBuilder::launchctl`].
 fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
     let state = launchctl_state(dir);
@@ -1644,6 +1694,7 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
     let uid = unsafe { libc::getuid() };
     let print = fake_launchctl_print(uid, &fake.program).replace('\'', "'\\''");
     let print_stopped = fake_launchctl_print_stopped(uid, &fake.program).replace('\'', "'\\''");
+    let print_sigtermed = fake_launchctl_print_sigtermed(uid, &fake.program).replace('\'', "'\\''");
     let failing: String = fake
         .failing
         .iter()
@@ -1659,11 +1710,17 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
             "#!/bin/sh\n\
              echo \"launchctl $*\" >> '{record}'\n\
              state='{state}'\n\
+             linger='{linger_file}'\n\
              service='gui/{uid}/{FAKE_LAUNCHD_LABEL}'\n\
              IFS='|'\n\
              case \"$*\" in\n\
              {failing}\
              \"print|$service\")\n\
+             \x20 if [ \"$(cat \"$state\" 2>/dev/null)\" = sigtermed ]; then\n\
+             \x20   left=$(cat \"$linger\")\n\
+             \x20   if [ \"$left\" -gt 0 ]; then echo $((left - 1)) > \"$linger\"; printf '%s\\n' '{print_sigtermed}'; exit 0; fi\n\
+             \x20   rm -f \"$state\" \"$linger\"\n\
+             \x20 fi\n\
              \x20 if [ \"$(cat \"$state\" 2>/dev/null)\" = stopped ]; then printf '%s\\n' '{print_stopped}'; exit 0; fi\n\
              \x20 if [ -e \"$state\" ]; then printf '%s\\n' '{print}'; exit 0; fi\n\
              \x20 echo \"Could not find service in domain for user gui: {uid}\" >&2; exit 113 ;;\n\
@@ -1672,9 +1729,12 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
              \x20 if [ ! -f \"$3\" ]; then echo 'fake launchctl: the plist is not a file' >&2; exit 5; fi\n\
              \x20 echo running > \"$state\"; exit 0 ;;\n\
              \"bootout|$service\")\n\
+             \x20 if [ \"$(cat \"$state\" 2>/dev/null)\" = sigtermed ]; then exit 0; fi\n\
+             \x20 if [ -e \"$state\" ] && [ {linger} -gt 0 ]; then echo sigtermed > \"$state\"; echo {linger} > \"$linger\"; exit 0; fi\n\
              \x20 if [ -e \"$state\" ]; then rm -f \"$state\"; exit 0; fi\n\
              \x20 echo 'fake launchctl: the agent is not loaded' >&2; exit 3 ;;\n\
              \"kickstart|-k|$service\"|\"kickstart|$service\")\n\
+             \x20 if [ \"$(cat \"$state\" 2>/dev/null)\" = sigtermed ]; then exit 0; fi\n\
              \x20 if [ -e \"$state\" ]; then echo running > \"$state\"; exit 0; fi\n\
              \x20 echo 'fake launchctl: the agent is not loaded' >&2; exit 113 ;;\n\
              \"enable|$service\"|\"disable|$service\") exit 0 ;;\n\
@@ -1682,6 +1742,8 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
              esac\n",
             record = record.display(),
             state = state.display(),
+            linger_file = launchctl_linger(dir).display(),
+            linger = fake.linger,
         ),
     );
 }
