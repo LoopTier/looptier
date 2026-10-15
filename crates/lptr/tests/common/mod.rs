@@ -1469,8 +1469,11 @@ impl FakeToolsBuilder {
         self
     }
 
-    /// The answer of `loginctl`: `enable-linger` fails and the readback
-    /// prints `Linger=no` when `linger` is false.
+    /// The answer of `loginctl`: `--no-ask-password enable-linger`
+    /// fails with the polkit refusal text and the readback prints
+    /// `Linger=no` when `linger` is false. The script accepts the linger
+    /// call only with `--no-ask-password` first, as the one argument
+    /// list of the table.
     pub fn linger(mut self, linger: bool) -> Self {
         self.linger = linger;
         self
@@ -1581,7 +1584,11 @@ impl FakeToolsBuilder {
                 ),
             );
         }
-        let linger_exit = if self.linger { 0 } else { 1 };
+        let linger_answer = if self.linger {
+            "exit 0"
+        } else {
+            "echo 'Could not enable linger: Interactive authentication required.' >&2; exit 1"
+        };
         let linger_word = if self.linger { "yes" } else { "no" };
         write_script(
             &dir.path().join("loginctl"),
@@ -1591,7 +1598,7 @@ impl FakeToolsBuilder {
                  uid=$(id -u)\n\
                  IFS='|'\n\
                  case \"$*\" in\n\
-                 \"enable-linger\") exit {linger_exit} ;;\n\
+                 \"--no-ask-password|enable-linger\") {linger_answer} ;;\n\
                  \"show-user|$uid|-p|Linger\") echo 'Linger={linger_word}'; exit 0 ;;\n\
                  *) echo \"fake loginctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
                  esac\n"

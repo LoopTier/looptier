@@ -273,7 +273,7 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
             "systemctl --user daemon-reload",
             "systemctl --user enable --now lptr.service",
             "systemctl --user restart lptr.service",
-            "loginctl enable-linger",
+            "loginctl --no-ask-password enable-linger",
             linger_readback.as_str(),
         ],
         "the forced reinstall checks the manager and the active unit, rewrites, and restarts"

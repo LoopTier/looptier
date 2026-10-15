@@ -144,7 +144,8 @@ fn install_writes_enables_and_starts() {
     let reload = record_index(&records, "systemctl --user daemon-reload").expect("daemon-reload");
     let enable =
         record_index(&records, "systemctl --user enable --now lptr.service").expect("enable --now");
-    let linger = record_index(&records, "loginctl enable-linger").expect("enable-linger");
+    let linger =
+        record_index(&records, "loginctl --no-ask-password enable-linger").expect("enable-linger");
     let readback = record_index(&records, &format!("loginctl show-user {} -p Linger", uid()))
         .expect("show-user");
     assert!(
@@ -373,6 +374,53 @@ fn linger_refusal_warns_and_installs() {
         warnings[0].contains("last logout"),
         "the warning names the last-logout fact: {}",
         warnings[0]
+    );
+}
+
+/// The install calls `loginctl` with `--no-ask-password` before
+/// `enable-linger`, so that no password agent starts. The calls of
+/// `loginctl` are the linger call and the readback, nothing else. The
+/// fake refuses the call without the option, as a guard of the harness.
+///
+/// Falsification: drop `--no-ask-password` from the linger call of
+/// `Systemd::enable_linger`. The record assertion goes RED.
+#[test]
+fn install_asks_loginctl_for_no_password() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    let loginctl: Vec<String> = tools
+        .records()
+        .into_iter()
+        .filter(|line| line.starts_with("loginctl "))
+        .collect();
+    assert_eq!(
+        loginctl,
+        [
+            "loginctl --no-ask-password enable-linger".to_string(),
+            format!("loginctl show-user {} -p Linger", uid()),
+        ],
+        "the linger call carries the option, then the readback runs"
+    );
+
+    let bare = std::process::Command::new(tools.dir().join("loginctl"))
+        .arg("enable-linger")
+        .output()
+        .unwrap();
+    assert_eq!(
+        bare.status.code(),
+        Some(2),
+        "the fake refuses the call without the option"
     );
 }
 

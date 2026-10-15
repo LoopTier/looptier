@@ -98,11 +98,18 @@ impl Systemd {
         Ok(parse_properties(&output.stdout))
     }
 
-    /// Run `loginctl enable-linger` and read the result back.
+    /// Run `loginctl --no-ask-password enable-linger` and read the
+    /// result back.
+    ///
+    /// Without the option, `loginctl` starts a text password agent when
+    /// the process has a controlling terminal. The agent then waits for
+    /// a password that the install never sends.
     fn enable_linger(&self) -> Result<LingerState, ManagerError> {
         // The refusal of polkit is the expected failure here. The tool
         // exit code says nothing about the state; the readback does.
-        let _ = self.runner.run(LOGINCTL, &["enable-linger"])?;
+        let _ = self
+            .runner
+            .run(LOGINCTL, &["--no-ask-password", "enable-linger"])?;
         let uid = current_uid().to_string();
         let linger = self
             .runner
