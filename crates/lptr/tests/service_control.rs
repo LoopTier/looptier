@@ -103,9 +103,9 @@ fn running_sample(binary: &Path) -> String {
     )
 }
 
-/// The `show` sample of the same unit in the wait before restart 4: the
-/// start exited with code 1, and no main process runs. Only this wait
-/// shows the exit of the last start.
+/// The `show` sample of the same unit in the wait before restart 4.
+/// The last start exited with code 1, and no main process runs. Only
+/// this wait shows the exit of the last start.
 fn restart_wait_sample(binary: &Path) -> String {
     format!(
         "LoadState=loaded\nUnitFileState=enabled\nActiveState=activating\n\
