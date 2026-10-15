@@ -1640,8 +1640,8 @@ fn launchd_reinstall_waits_until_the_agent_is_out() {
 }
 
 /// A stop and an uninstall of a loaded agent wait after the `bootout`
-/// until `print` fails. Each command thus ends with the agent out, and a
-/// `start` or an `install` right after it finds no loaded label.
+/// until `print` fails. Each command thus ends with the agent out. A
+/// `start` or an `install` right after it then finds no loaded label.
 ///
 /// The fake `launchctl` keeps the label for two `print` calls after the
 /// `bootout`.

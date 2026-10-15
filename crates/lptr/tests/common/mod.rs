@@ -1416,7 +1416,7 @@ pub fn fake_launchctl_print(uid: u32, program: &Path) -> String {
 /// `bootout`, while its process has not exited.
 ///
 /// The fields follow the `print` of the LoopTier agent after a `bootout`
-/// on macOS 26.6.1: launchd keeps the pid, and the state is `SIGTERMed`.
+/// on macOS 26.6.1. launchd keeps the pid, and the state is `SIGTERMed`.
 #[allow(dead_code)]
 pub fn fake_launchctl_print_sigtermed(uid: u32, program: &Path) -> String {
     let program = program.display();
@@ -1677,8 +1677,8 @@ fn launchctl_state(dir: &Path) -> std::path::PathBuf {
     dir.join("launchd-loaded")
 }
 
-/// The file of the fake `launchctl` in `dir` that counts the `print`
-/// calls that still find the agent after a `bootout`.
+/// The counter file of the fake `launchctl` in `dir`. It holds the
+/// number of `print` calls that still find the agent after a `bootout`.
 fn launchctl_linger(dir: &Path) -> std::path::PathBuf {
     dir.join("launchd-linger")
 }
