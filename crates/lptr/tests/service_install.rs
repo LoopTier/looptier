@@ -3,7 +3,9 @@
 //!
 //! The fake tools record their calls and answer as each case sets them.
 //! A real Service of the harness answers `service_info` where a case
-//! needs one. Every case runs on Linux: the manager is systemd.
+//! needs one. Every case runs on Linux. The manager is systemd, except in
+//! the launchd cases at the end. A test build selects launchd there with
+//! a variable, and a fake `launchctl` answers.
 
 #![cfg(target_os = "linux")]
 
@@ -11,7 +13,8 @@ mod common;
 
 use assert_cmd::Command;
 use common::{FakeTools, ServiceProcess, SilentService, write_identity};
-use lptr::service_manager::files::UnitFile;
+use lptr::service_manager::files::{Plist, UnitFile};
+use lptr::service_manager::launchd::BOOTOUT_WAIT;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -142,7 +145,8 @@ fn install_writes_enables_and_starts() {
     let reload = record_index(&records, "systemctl --user daemon-reload").expect("daemon-reload");
     let enable =
         record_index(&records, "systemctl --user enable --now lptr.service").expect("enable --now");
-    let linger = record_index(&records, "loginctl enable-linger").expect("enable-linger");
+    let linger =
+        record_index(&records, "loginctl --no-ask-password enable-linger").expect("enable-linger");
     let readback = record_index(&records, &format!("loginctl show-user {} -p Linger", uid()))
         .expect("show-user");
     assert!(
@@ -371,6 +375,53 @@ fn linger_refusal_warns_and_installs() {
         warnings[0].contains("last logout"),
         "the warning names the last-logout fact: {}",
         warnings[0]
+    );
+}
+
+/// The install calls `loginctl` with `--no-ask-password` before
+/// `enable-linger`, so that no password agent starts. The calls of
+/// `loginctl` are the linger call and the readback, nothing else. The
+/// fake refuses the call without the option, as a guard of the harness.
+///
+/// Falsification: drop `--no-ask-password` from the linger call of
+/// `Systemd::enable_linger`. The record assertion goes RED.
+#[test]
+fn install_asks_loginctl_for_no_password() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    let loginctl: Vec<String> = tools
+        .records()
+        .into_iter()
+        .filter(|line| line.starts_with("loginctl "))
+        .collect();
+    assert_eq!(
+        loginctl,
+        [
+            "loginctl --no-ask-password enable-linger".to_string(),
+            format!("loginctl show-user {} -p Linger", uid()),
+        ],
+        "the linger call carries the option, then the readback runs"
+    );
+
+    let bare = std::process::Command::new(tools.dir().join("loginctl"))
+        .arg("enable-linger")
+        .output()
+        .unwrap();
+    assert_eq!(
+        bare.status.code(),
+        Some(2),
+        "the fake refuses the call without the option"
     );
 }
 
@@ -1053,4 +1104,965 @@ fn assert_probe_gone(pid_file: &Path, step: &str) {
         state, None,
         "{step}: the probe {pid} is gone and reaped when the call returns"
     );
+}
+
+// ---------------------------------------------------------------------------
+// launchd
+// ---------------------------------------------------------------------------
+
+/// The folders of one launchd case: the home and the data directory.
+struct LaunchdCase {
+    home: TempDir,
+    data: TempDir,
+}
+
+impl LaunchdCase {
+    fn new() -> Self {
+        Self {
+            home: TempDir::new().unwrap(),
+            data: TempDir::new().unwrap(),
+        }
+    }
+
+    fn data_dir(&self) -> &Path {
+        self.data.path()
+    }
+
+    fn plist_path(&self) -> PathBuf {
+        self.home
+            .path()
+            .join("Library")
+            .join("LaunchAgents")
+            .join("dev.looptier.lptr.plist")
+    }
+
+    /// An `lptr` process command that selects launchd, with the fake
+    /// tools first on `PATH`.
+    fn std_cmd(&self, tools: &FakeTools, binary: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new(binary);
+        cmd.env_clear()
+            .env("LPTR_DATA_DIR", self.data_dir())
+            .env("HOME", self.home.path())
+            .env("USER", "tester")
+            .env("PATH", tools.path_env(false))
+            .env("LPTR_TEST_SERVICE_MANAGER", "launchd");
+        cmd
+    }
+
+    /// The same command as [`Self::std_cmd`], bounded at 30 s.
+    fn cmd(&self, tools: &FakeTools, binary: &Path) -> Command {
+        let mut cmd = Command::from_std(self.std_cmd(tools, binary));
+        cmd.timeout(Duration::from_secs(30));
+        cmd
+    }
+
+    /// Write a plist with the given binary path, as an earlier install
+    /// left it.
+    fn write_plist(&self, binary: &Path) {
+        let path = self.plist_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let plist = Plist {
+            binary: binary.to_path_buf(),
+            data_dir: Some(self.data_dir().to_path_buf()),
+        };
+        fs::write(&path, plist.text()).unwrap();
+    }
+}
+
+/// The `launchctl` record of one call on the service target.
+fn launchctl_service(verb: &str) -> String {
+    format!("launchctl {verb} gui/{}/dev.looptier.lptr", uid())
+}
+
+/// The `launchctl` record of the `bootstrap` of `plist`.
+fn launchctl_bootstrap(plist: &Path) -> String {
+    format!("launchctl bootstrap gui/{} {}", uid(), plist.display())
+}
+
+/// The records that the calls after the first `from` records added.
+fn records_after(tools: &FakeTools, from: usize) -> Vec<String> {
+    tools.records().split_off(from)
+}
+
+/// The keep-alive key blocks of the plist. Each block must stand in the
+/// written file.
+const PLIST_KEEP_ALIVE_BLOCKS: [&str; 4] = [
+    "  <key>RunAtLoad</key>\n  <true/>\n",
+    "  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n",
+    "  <key>ProcessType</key>\n  <string>Interactive</string>\n",
+    "  <key>AbandonProcessGroup</key>\n  <true/>\n",
+];
+
+/// Each command calls `launchctl` as the macOS column of the manager
+/// table says, row by row. Each command reads `print` first and skips the
+/// call that the state of the agent makes wrong. The install writes the plist with the keys of
+/// the agent and mode 0644. The status reads `print`. The uninstall
+/// removes the plist, and the data directory stays. A command without a
+/// plist then refuses with no call.
+///
+/// The fake `launchctl` keeps the loaded state. A harness Service stands
+/// in for the agent. It starts after the `bootstrap` of the install. It
+/// stops after the `bootout` of the stop.
+///
+/// Falsification: drop the `AbandonProcessGroup` lines of `Plist::text`.
+/// The key block assertion goes RED. Drop `SuccessfulExit` from the
+/// `KeepAlive` dictionary. The same assertion goes RED. Swap `bootout`
+/// and `disable` in `Launchd::stop`. The stop row assertion goes RED.
+/// Write the plist after the `bootstrap` in `Launchd::install`. The fake
+/// refuses a `bootstrap` without a plist file, and the install exit code
+/// assertion goes RED.
+#[test]
+fn launchctl_calls_match_the_table() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+    let plist = case.plist_path();
+
+    // install: print (not loaded), write, enable, bootstrap.
+    let mut install = case
+        .std_cmd(&tools, &binary)
+        .args(["service", "install"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bootstrap = launchctl_bootstrap(&plist);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !tools.records().contains(&bootstrap) {
+        if Instant::now() >= until {
+            let _ = install.kill();
+            let _ = install.wait();
+            panic!("the install calls bootstrap: {:?}", tools.records());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let output = install.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        tools.records(),
+        [
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            bootstrap.clone(),
+        ],
+        "the install row"
+    );
+    let text = fs::read_to_string(&plist).unwrap();
+    for block in PLIST_KEEP_ALIVE_BLOCKS {
+        assert!(text.contains(block), "the plist holds {block:?}: {text}");
+    }
+    let expected = Plist {
+        binary: binary.clone(),
+        data_dir: Some(case.data_dir().to_path_buf()),
+    };
+    assert_eq!(text, expected.text());
+    let mode = fs::metadata(&plist).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "the plist mode must be 0644, got {mode:o}");
+    assert!(
+        stdout.contains(&format!("written: {}", plist.display()))
+            && stdout.contains("service: running"),
+        "stdout names the plist and the running service: {stdout}"
+    );
+    assert!(tools.launchd_loaded(), "the agent is loaded");
+
+    // stop: print (loaded), bootout, print until it fails, disable.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "stop"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
+    assert_eq!(
+        records_after(&tools, from),
+        [
+            launchctl_service("print"),
+            launchctl_service("bootout"),
+            launchctl_service("print"),
+            launchctl_service("disable")
+        ],
+        "the stop row"
+    );
+    assert!(
+        stdout.contains("stopped and disabled dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    // The agent is out, so its Service ends.
+    drop(svc);
+
+    // start: print (not loaded), enable, bootstrap.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "start"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(
+        records_after(&tools, from),
+        [
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            bootstrap.clone()
+        ],
+        "the start row"
+    );
+    assert!(
+        stdout.contains("enabled and started dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+
+    // restart: print (loaded), kickstart -k, with no session warning.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "restart"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(
+        records_after(&tools, from),
+        [
+            launchctl_service("print"),
+            format!("launchctl kickstart -k gui/{}/dev.looptier.lptr", uid())
+        ],
+        "the restart row"
+    );
+    assert!(
+        stdout.contains("restarted dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(!stderr.contains("session"), "no session warning: {stderr}");
+
+    // status: print, in the text and in the JSON.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "status"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "no Service runs: {stdout}");
+    assert_eq!(
+        records_after(&tools, from),
+        [launchctl_service("print")],
+        "the status row"
+    );
+    assert!(
+        stdout.contains("manager: launchd, installed, loaded (running), pid 4242, last exit 1\n"),
+        "the manager line: {stdout}"
+    );
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        stdout.contains(&format!(
+            "binary: {}, version on disk {version}, running unknown",
+            binary.display()
+        )),
+        "the binary line: {stdout}"
+    );
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manager = &json["manager"];
+    assert_eq!(manager["kind"], "launchd");
+    assert_eq!(manager["name"], "dev.looptier.lptr");
+    assert_eq!(manager["active_state"], "loaded");
+    assert_eq!(manager["sub_state"], "running");
+    assert_eq!(manager["pid"], 4242);
+    assert_eq!(manager["restarts"], serde_json::Value::Null);
+    assert_eq!(manager["last_exit"]["code"], 1);
+
+    // uninstall: print (loaded), bootout, print until it fails, then the
+    // plist goes; the data stays.
+    let from = tools.records().len();
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "uninstall"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(
+        records_after(&tools, from),
+        [
+            launchctl_service("print"),
+            launchctl_service("bootout"),
+            launchctl_service("print")
+        ],
+        "the uninstall row"
+    );
+    assert!(!plist.exists(), "the uninstall removes the plist");
+    assert!(
+        stdout.contains(&format!("removed: {}", plist.display())),
+        "stdout names the plist: {stdout}"
+    );
+    assert!(case.data_dir().is_dir(), "the data directory stays");
+    let entries = fs::read_dir(case.data_dir()).unwrap().count();
+    assert!(entries > 0, "the data directory stays with its files");
+
+    // Without a plist each command refuses with no call.
+    let from = tools.records().len();
+    for command in ["stop", "start", "restart", "uninstall"] {
+        let output = case
+            .cmd(&tools, &binary)
+            .args(["service", command])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
+        assert!(
+            stderr.contains("not installed"),
+            "{command} names the missing install: {stderr}"
+        );
+    }
+    assert_eq!(records_after(&tools, from), Vec::<String>::new());
+}
+
+/// A second install over a loaded agent boots it out first and waits
+/// until `print` fails. It then writes the plist with the new binary,
+/// enables, and bootstraps it.
+///
+/// Falsification: skip the `bootout` of a loaded agent in
+/// `Launchd::install`. The fake then refuses the `bootstrap` of the loaded
+/// agent, and the exit code assertion goes RED.
+#[test]
+fn launchd_reinstall_boots_out_the_loaded_agent() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(Path::new("/old/path/lptr"));
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .write();
+
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        tools.records(),
+        [
+            launchctl_service("print"),
+            launchctl_service("bootout"),
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            launchctl_bootstrap(&case.plist_path()),
+        ],
+        "the install row of a loaded agent"
+    );
+    let text = fs::read_to_string(case.plist_path()).unwrap();
+    assert!(
+        text.contains(&format!("<string>{}</string>", binary.display())),
+        "the plist names the new binary: {text}"
+    );
+    assert!(
+        stdout.contains("rewritten"),
+        "the output names the rewrite: {stdout}"
+    );
+}
+
+/// A Service that answers while the agent is not loaded runs outside
+/// launchd. The install refuses with one line and writes no plist. With a
+/// plist in place, the start refuses with the same line and calls only
+/// `print`.
+///
+/// Falsification: drop the foreground check of `Launchd::install`. The
+/// exit code assertion goes RED. Drop the foreground check of
+/// `Launchd::start`. The exit code assertion of the start step goes RED.
+#[test]
+fn launchd_install_refuses_a_foreground_service() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert_eq!(
+        stderr,
+        "error: a service runs outside the service manager; stop that service first, \
+         then run the command again\n"
+    );
+    assert_eq!(tools.records(), [launchctl_service("print")]);
+    assert!(!case.plist_path().exists(), "no plist is written");
+
+    // start: the same refusal after `print`, and no other call.
+    case.write_plist(&binary);
+    let from = tools.records().len();
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "start");
+    assert_eq!(
+        code,
+        Some(1),
+        "the start refuses: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        stderr,
+        "error: a service runs outside the service manager; stop that service first, \
+         then run the command again\n"
+    );
+    assert_eq!(
+        records_after(&tools, from),
+        [launchctl_service("print")],
+        "the start calls only print"
+    );
+    assert!(!tools.launchd_loaded(), "the agent stays out");
+}
+
+/// A failed `bootout` ends the uninstall with `manager_failed`. The plist
+/// stays, so the uninstall can run again.
+///
+/// Falsification: remove the plist before the `bootout` in
+/// `Launchd::uninstall`. The plist assertion goes RED.
+#[test]
+fn launchd_uninstall_keeps_the_plist_when_bootout_fails() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_fail(
+            &format!("bootout gui/{}/dev.looptier.lptr", uid()),
+            5,
+            "fake launchctl: bootout failed",
+        )
+        .write();
+
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "uninstall"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert_eq!(
+        stderr,
+        "error: launchctl exited with code 5: fake launchctl: bootout failed\n"
+    );
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print"), launchctl_service("bootout")]
+    );
+    assert!(case.plist_path().is_file(), "the plist stays");
+}
+
+/// `bootout` returns before launchd removes the agent. launchd keeps the
+/// label as `SIGTERMed` until the process exits, and a `bootstrap` in that
+/// time fails with exit 5. A second install therefore polls `print` after
+/// the `bootout`. It writes the plist and bootstraps only after `print`
+/// fails.
+///
+/// The fake `launchctl` keeps the label for three `print` calls after the
+/// `bootout`.
+///
+/// Falsification: let `Launchd::install` call `bootout` through `run_ok`
+/// without the wait. The fake refuses the `bootstrap` of the label that it
+/// still holds, and the exit code assertion goes RED.
+#[test]
+fn launchd_reinstall_waits_until_the_agent_is_out() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(Path::new("/old/path/lptr"));
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_bootout_linger(3)
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "install");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let print = launchctl_service("print");
+    assert_eq!(
+        tools.records(),
+        [
+            print.clone(),
+            launchctl_service("bootout"),
+            print.clone(),
+            print.clone(),
+            print.clone(),
+            print,
+            launchctl_service("enable"),
+            launchctl_bootstrap(&case.plist_path()),
+        ],
+        "three prints find the agent after the bootout, the fourth fails"
+    );
+    assert!(tools.launchd_running(), "the new agent runs");
+    let text = fs::read_to_string(case.plist_path()).unwrap();
+    assert!(
+        text.contains(&format!("<string>{}</string>", binary.display())),
+        "the plist names the new binary: {text}"
+    );
+}
+
+/// A stop and an uninstall of a loaded agent wait after the `bootout`
+/// until `print` fails. Each command thus ends with the agent out. A
+/// `start` or an `install` right after it then finds no loaded label.
+///
+/// The fake `launchctl` keeps the label for two `print` calls after the
+/// `bootout`.
+///
+/// Falsification: let `Launchd::stop` call `bootout` through `run_ok`
+/// without the wait. The stop row assertion goes RED, and the agent is
+/// still loaded. Do the same in `Launchd::uninstall`. The uninstall row
+/// assertion goes RED.
+#[test]
+fn launchd_stop_and_uninstall_wait_until_the_agent_is_out() {
+    let binary = lptr_bin();
+    let print = launchctl_service("print");
+    let waited = [
+        print.clone(),
+        launchctl_service("bootout"),
+        print.clone(),
+        print.clone(),
+        print.clone(),
+    ];
+    for command in ["stop", "uninstall"] {
+        let case = LaunchdCase::new();
+        case.write_plist(&binary);
+        let tools = FakeTools::builder()
+            .without_systemctl()
+            .launchctl(true, &binary)
+            .launchctl_bootout_linger(2)
+            .write();
+
+        let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, command);
+        assert_eq!(
+            code,
+            Some(0),
+            "{command}: stdout: {stdout}\nstderr: {stderr}"
+        );
+        let mut expected = waited.to_vec();
+        if command == "stop" {
+            expected.push(launchctl_service("disable"));
+        }
+        assert_eq!(tools.records(), expected, "the {command} row");
+        assert!(!tools.launchd_loaded(), "{command}: the agent is out");
+        assert_eq!(
+            case.plist_path().is_file(),
+            command == "stop",
+            "{command}: only the uninstall removes the plist"
+        );
+    }
+}
+
+/// The wait after `bootout` ends at its bound. The install then fails with
+/// `manager_failed` in the form of the other `launchctl` errors. The error
+/// holds the exit code and the `state` line of the last `print`. The
+/// install writes no plist and runs no `enable` and no `bootstrap`.
+///
+/// The fake `launchctl` keeps the label for more `print` calls than the
+/// bound permits.
+///
+/// Falsification: let `Launchd::bootout` return `Ok(())` at the bound. The
+/// install then runs `bootstrap`, the fake refuses it with exit 5, and the
+/// stderr assertion goes RED.
+#[test]
+fn launchd_bootout_wait_ends_at_the_bound() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(Path::new("/old/path/lptr"));
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_bootout_linger(10_000)
+        .write();
+
+    let started = Instant::now();
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "install");
+    let elapsed = started.elapsed();
+    assert_eq!(code, Some(1), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        stderr,
+        "error: launchctl exited with code 0: state = SIGTERMed\n"
+    );
+    assert!(
+        elapsed >= BOOTOUT_WAIT,
+        "the install waits for the bound: {elapsed:?}"
+    );
+    assert!(
+        elapsed < BOOTOUT_WAIT + Duration::from_secs(10),
+        "the install ends near the bound: {elapsed:?}"
+    );
+    let print = launchctl_service("print");
+    let records = tools.records();
+    assert_eq!(
+        records[..3],
+        [print.clone(), launchctl_service("bootout"), print.clone()]
+    );
+    assert!(
+        records[2..].iter().all(|record| *record == print),
+        "only print after the bootout: {records:?}"
+    );
+    assert!(
+        records.len() > 4,
+        "the wait polls more than once: {records:?}"
+    );
+    assert!(tools.launchd_loaded(), "launchd still holds the agent");
+    let text = fs::read_to_string(case.plist_path()).unwrap();
+    assert!(
+        text.contains("<string>/old/path/lptr</string>"),
+        "the install writes no plist: {text}"
+    );
+}
+
+/// Run one `service` command of a launchd case and return the exit code,
+/// stdout, and stderr.
+fn launchd_command(
+    case: &LaunchdCase,
+    tools: &FakeTools,
+    binary: &Path,
+    command: &str,
+) -> (Option<i32>, String, String) {
+    let output = case
+        .cmd(tools, binary)
+        .args(["service", command])
+        .output()
+        .unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A stop of an agent that is not loaded skips `bootout` and succeeds.
+/// It still runs `disable`, so the agent stays down at the next login.
+///
+/// Falsification: let `Launchd::stop` run `bootout` without the `print`
+/// result. The fake refuses the `bootout`, and the exit code assertion
+/// goes RED.
+#[test]
+fn launchd_stop_of_an_unloaded_agent_succeeds() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "stop");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print"), launchctl_service("disable")],
+        "the stop row of an unloaded agent"
+    );
+    assert!(
+        stdout.contains("stopped and disabled dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(!tools.launchd_loaded(), "the agent stays out");
+    assert!(case.plist_path().is_file(), "the plist stays");
+}
+
+/// An uninstall of an agent that is not loaded skips `bootout`, removes
+/// the plist, and succeeds.
+///
+/// Falsification: let `Launchd::uninstall` run `bootout` without the
+/// `print` result. The fake refuses the `bootout`, and the exit code
+/// assertion goes RED.
+#[test]
+fn launchd_uninstall_of_an_unloaded_agent_succeeds() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "uninstall");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print")],
+        "the uninstall row of an unloaded agent"
+    );
+    assert!(
+        !case.plist_path().exists(),
+        "the uninstall removes the plist"
+    );
+    assert!(
+        stdout.contains(&format!("removed: {}", case.plist_path().display())),
+        "stdout names the plist: {stdout}"
+    );
+}
+
+/// A start of an agent that is loaded and running skips `bootstrap` and
+/// succeeds. It still runs `enable`. It runs no `kickstart`.
+///
+/// Falsification: let `Launchd::start` run `bootstrap` without the
+/// `print` result. The fake refuses the `bootstrap` of a loaded agent,
+/// and the exit code assertion goes RED.
+#[test]
+fn launchd_start_of_a_loaded_agent_succeeds() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "start");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print"), launchctl_service("enable")],
+        "the start row of a loaded agent"
+    );
+    assert!(
+        stdout.contains("enabled and started dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        tools.launchd_running(),
+        "the agent stays loaded and running"
+    );
+}
+
+/// A start of an agent that is loaded and not running runs `enable`, then
+/// `kickstart` without `-k`. A second `bootstrap` would fail on the
+/// loaded agent. The start succeeds, and the agent runs.
+///
+/// Falsification: drop the `kickstart` of a stopped agent in
+/// `Launchd::enable_and_run`. The start then ends after `enable`, and the
+/// record assertion goes RED.
+#[test]
+fn launchd_start_of_a_loaded_stopped_agent_kickstarts_it() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_stopped()
+        .write();
+    assert!(
+        tools.launchd_loaded() && !tools.launchd_running(),
+        "the agent starts loaded and stopped"
+    );
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "start");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            launchctl_service("kickstart"),
+        ],
+        "the start row of a loaded, stopped agent"
+    );
+    assert!(
+        stdout.contains("enabled and started dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(tools.launchd_running(), "the agent runs after the start");
+}
+
+/// A Service that answers while the agent is loaded and does not run is
+/// outside launchd. The start refuses with the foreground line and calls
+/// only `print`. It runs no `kickstart`. The install refuses with the
+/// same line. It runs no `bootout` and keeps the plist.
+///
+/// Falsification: let `Launchd::refuse_foreground_service` take every
+/// loaded agent as managed. The exit code assertion of the start goes
+/// RED.
+#[test]
+fn launchd_refuses_a_foreground_service_beside_a_stopped_agent() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let plist_text = fs::read_to_string(case.plist_path()).unwrap();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_stopped()
+        .write();
+    assert!(
+        tools.launchd_loaded() && !tools.launchd_running(),
+        "the agent starts loaded and stopped"
+    );
+    let refusal = "error: a service runs outside the service manager; stop that service first, \
+                   then run the command again\n";
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "start");
+    assert_eq!(
+        code,
+        Some(1),
+        "the start refuses: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(stderr, refusal);
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print")],
+        "the start calls only print"
+    );
+    assert!(
+        tools.launchd_loaded() && !tools.launchd_running(),
+        "the agent stays loaded and stopped after the start"
+    );
+
+    let from = tools.records().len();
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "install");
+    assert_eq!(
+        code,
+        Some(1),
+        "the install refuses: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(stderr, refusal);
+    assert_eq!(
+        records_after(&tools, from),
+        [launchctl_service("print")],
+        "the install calls only print"
+    );
+    assert!(
+        tools.launchd_loaded() && !tools.launchd_running(),
+        "the agent stays loaded and stopped after the install"
+    );
+    assert_eq!(
+        fs::read_to_string(case.plist_path()).unwrap(),
+        plist_text,
+        "the install keeps the plist"
+    );
+}
+
+/// `service status` reads the `print` output of macOS after a SIGKILL of
+/// the agent. That output holds `last terminating signal = Killed: 9`.
+/// The text shows `last exit signal 9`, the form of a signal exit under
+/// systemd. The JSON last exit has a null code and the signal 9.
+///
+/// Falsification: drop the `last terminating signal` arm of
+/// `parse_print`. The manager line assertion goes RED.
+#[test]
+fn launchd_status_shows_a_terminating_signal() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_killed()
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "status");
+    assert_eq!(
+        code,
+        Some(3),
+        "no Service runs: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        stdout.lines().nth(1),
+        Some("manager: launchd, installed, loaded (running), pid 20034, last exit signal 9"),
+        "the manager line: {stdout}"
+    );
+
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manager = &json["manager"];
+    assert_eq!(manager["kind"], "launchd");
+    assert_eq!(manager["sub_state"], "running");
+    assert_eq!(manager["pid"], 20034);
+    assert_eq!(
+        manager["last_exit"],
+        serde_json::json!({ "code": null, "signal": 9 })
+    );
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print"), launchctl_service("print")],
+        "each status reads print once"
+    );
+}
+
+/// A restart of an agent that is not loaded runs the calls of a start.
+/// These are `enable`, then `bootstrap` of the plist. The restart
+/// succeeds, and the agent is loaded.
+///
+/// Falsification: let `Launchd::restart` run `kickstart -k` without the
+/// `print` result. The fake refuses the `kickstart` of an unloaded agent,
+/// and the exit code assertion goes RED.
+#[test]
+fn launchd_restart_of_an_unloaded_agent_starts_it() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "restart");
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        tools.records(),
+        [
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            launchctl_bootstrap(&case.plist_path()),
+        ],
+        "the restart row of an unloaded agent"
+    );
+    assert!(
+        stdout.contains("restarted dev.looptier.lptr"),
+        "stdout: {stdout}"
+    );
+    assert!(tools.launchd_loaded(), "the agent is loaded");
 }

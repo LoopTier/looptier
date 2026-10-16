@@ -1274,6 +1274,11 @@ async fn put_lost_session() {
     .await;
     assert!(dropped.elapsed() < CLEANUP_BOUND);
     assert!(files.write_held(), "the writer is still held");
+    // The Target removes the file before the counter rises, so wait for it.
+    wait_until(CLEANUP_BOUND, "the write counts as cancelled", || {
+        files.writes_cancelled() >= 1
+    })
+    .await;
     assert_eq!(transfer.files().writes_cancelled(), 1);
     transfer.files().release_write();
 }
@@ -1321,6 +1326,11 @@ async fn put_killed_client_with_a_slow_target() {
     .await;
     assert!(killed.elapsed() < CLEANUP_BOUND);
     assert!(files.write_held(), "the writer is still held");
+    // The Target removes the file before the counter rises, so wait for it.
+    wait_until(CLEANUP_BOUND, "the write counts as cancelled", || {
+        files.writes_cancelled() >= 1
+    })
+    .await;
     assert_eq!(files.writes_cancelled(), 1);
     files.release_write();
 }

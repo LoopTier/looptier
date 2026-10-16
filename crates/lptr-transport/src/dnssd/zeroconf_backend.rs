@@ -299,7 +299,11 @@ fn browse_continuous_loop(
         }
 
         if let Err(ref e) = result {
-            eprintln!("background browse: {e}; retry in {retry_secs}s");
+            lptr_log::emit!(
+                lptr_log::catalog::DISCOVERY_LOST,
+                error = e,
+                seconds = retry_secs
+            );
         }
 
         replaces_session = true;
@@ -469,6 +473,7 @@ pub(super) fn register(
     let txt_pairs = advert::encode_txt(device_id, target_capable);
 
     let first_attempt = build_and_register(&svc_type, &instance_name, &txt_pairs, port);
+    let first_cause = first_attempt.as_ref().err().map(ToString::to_string);
     let init_error = first_attempt
         .as_ref()
         .err()
@@ -494,7 +499,15 @@ pub(super) fn register(
                     port,
                 );
             } else {
-                retry_then_loop(&stop_clone, &svc_type, &instance_name, &txt_pairs, port);
+                let cause = first_cause.unwrap_or_default();
+                retry_then_loop(
+                    &cause,
+                    &stop_clone,
+                    &svc_type,
+                    &instance_name,
+                    &txt_pairs,
+                    port,
+                );
             }
         })
         .map_err(|e| TransportError::Io {
@@ -508,8 +521,11 @@ pub(super) fn register(
 /// Retry `build_and_register` with exponential backoff until it succeeds
 /// or the stop flag is set, then enter the normal `registration_loop`.
 ///
-/// Used when the first registration attempt fails at startup.
+/// Used when the first registration attempt fails at startup. `cause` is
+/// the text of that failure. Each retry line comes before its wait and
+/// names that wait, as on Linux.
 fn retry_then_loop(
+    cause: &str,
     stop: &Mutex<bool>,
     service_type: &ServiceType,
     instance_name: &str,
@@ -517,6 +533,11 @@ fn retry_then_loop(
     port: u16,
 ) {
     let mut retry_secs = REGISTRATION_RETRY_BASE_SECS;
+    lptr_log::emit!(
+        lptr_log::catalog::REGISTRATION_LOST,
+        cause = cause,
+        seconds = retry_secs
+    );
     loop {
         if should_stop(stop) {
             return;
@@ -542,8 +563,12 @@ fn retry_then_loop(
                 return;
             }
             Err(e) => {
-                eprintln!("DNS-SD registration rebuild failed: {e}; retrying in {retry_secs}s");
                 retry_secs = (retry_secs * 2).min(REGISTRATION_RETRY_MAX_SECS);
+                lptr_log::emit!(
+                    lptr_log::catalog::REGISTRATION_LOST,
+                    cause = format_args!("rebuild failed: {e}"),
+                    seconds = retry_secs
+                );
             }
         }
     }
@@ -577,7 +602,11 @@ fn registration_loop(
                 retry_secs = REGISTRATION_RETRY_BASE_SECS;
             }
             Err(e) => {
-                eprintln!("DNS-SD registration poll failed: {e}; retrying in {retry_secs}s");
+                lptr_log::emit!(
+                    lptr_log::catalog::REGISTRATION_LOST,
+                    cause = format_args!("poll failed: {e}"),
+                    seconds = retry_secs
+                );
                 drop(event_loop);
                 drop(service);
 
@@ -605,11 +634,12 @@ fn registration_loop(
                             break;
                         }
                         Err(rebuild_err) => {
-                            eprintln!(
-                                "DNS-SD registration rebuild failed: {rebuild_err}; \
-                                 retrying in {retry_secs}s"
-                            );
                             retry_secs = (retry_secs * 2).min(REGISTRATION_RETRY_MAX_SECS);
+                            lptr_log::emit!(
+                                lptr_log::catalog::REGISTRATION_LOST,
+                                cause = format_args!("rebuild failed: {rebuild_err}"),
+                                seconds = retry_secs
+                            );
                         }
                     }
                 }

@@ -18,8 +18,8 @@ use lptr_ipc::{
 };
 use std::path::Path;
 
-/// `lptr service install [--force]`: write the unit, enable linger, and
-/// start. The manager check comes first. A reinstall restarts the
+/// `lptr service install [--force]`: write the unit or the plist, enable
+/// linger on Linux, and start. The manager check comes first. A reinstall restarts the
 /// Service, so it then follows the terminal session rule.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
@@ -112,7 +112,7 @@ pub fn run_uninstall(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     }
     match manager.uninstall(&preflight) {
         Ok(()) => {
-            let path = unit_path_text();
+            let path = preflight.path().to_string_lossy();
             println!("{}", cat.service_uninstalled(&path));
             0
         }
@@ -132,10 +132,7 @@ pub fn run_start(cat: &Catalog, data_dir: &Path) -> i32 {
     };
     match manager.start(&preflight) {
         Ok(()) => {
-            println!(
-                "{}",
-                cat.service_manager_started(service_manager::UNIT_NAME)
-            );
+            println!("{}", cat.service_manager_started(manager.name()));
             0
         }
         Err(error) => report_error(cat, &error),
@@ -157,10 +154,7 @@ pub fn run_stop(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     }
     match manager.stop(&preflight) {
         Ok(()) => {
-            println!(
-                "{}",
-                cat.service_manager_stopped(service_manager::UNIT_NAME)
-            );
+            println!("{}", cat.service_manager_stopped(manager.name()));
             0
         }
         Err(error) => report_error(cat, &error),
@@ -183,10 +177,7 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     }
     match manager.restart(&preflight) {
         Ok(()) => {
-            println!(
-                "{}",
-                cat.service_manager_restarted(service_manager::UNIT_NAME)
-            );
+            println!("{}", cat.service_manager_restarted(manager.name()));
             0
         }
         Err(error) => report_error(cat, &error),
@@ -216,19 +207,14 @@ pub fn run_status(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
 /// log tool of the platform with the argument map of the specification.
 /// The exit code is the code of the tool.
 pub fn run_logs(cat: &Catalog, args: &LogsArgs) -> i32 {
-    #[cfg(target_os = "linux")]
-    let outcome = logs::run_journalctl(args);
-    #[cfg(not(target_os = "linux"))]
-    let outcome = {
-        let _ = args;
-        Err(ManagerError::Unsupported)
+    let Some(tool) = logs::platform_tool() else {
+        return report_error(cat, &ManagerError::Unsupported);
     };
-    match outcome {
+    match tool.run(args) {
         Ok(LogsOutcome::Exited(code)) => code,
-        Ok(LogsOutcome::ToolMissing) => report_error(
-            cat,
-            &ManagerError::ToolMissing(logs::JOURNALCTL.to_string()),
-        ),
+        Ok(LogsOutcome::ToolMissing) => {
+            report_error(cat, &ManagerError::ToolMissing(tool.name().to_string()))
+        }
         Err(error) => report_error(cat, &error),
     }
 }
@@ -450,14 +436,6 @@ fn manager_for(cat: &Catalog, data_dir: &Path) -> Result<Box<dyn Manager>, i32> 
     service_manager::current_binary()
         .and_then(|binary| service_manager::platform_manager(binary, data_dir))
         .map_err(|error| report_error(cat, &error))
-}
-
-/// The unit file path for the uninstall line.
-fn unit_path_text() -> String {
-    service_manager::files::unit_dir()
-        .map(|dir| dir.join(service_manager::UNIT_NAME))
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| service_manager::UNIT_NAME.to_string())
 }
 
 /// Print one error line and return the exit code 1.

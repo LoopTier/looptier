@@ -3,10 +3,12 @@
 //! On Linux the command wraps `journalctl --user -u lptr.service`. On
 //! macOS it wraps `log show` and `log stream` with the subsystem
 //! predicate. The builders here are pure functions over [`LogsArgs`], so
-//! their tests run on both platforms. The run of the tool is in
-//! [`run_journalctl`].
+//! their tests run on both platforms. [`platform_tool`] selects the tool,
+//! and [`LogTool::run`] runs it.
 
 use super::{IoOperation, ManagerError, UNIT_NAME};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 /// The Linux tool.
@@ -179,9 +181,11 @@ impl LogsArgs {
     /// The arguments of `log show` on macOS.
     ///
     /// The window is `--last 1h`, or the duration of `--since`, or
-    /// `--start <timestamp>`. The style is `compact`, or `ndjson` with
-    /// `--json`. The tool has no line count; the caller keeps the last
-    /// N lines ([`LogsArgs::kept_lines`]).
+    /// `--start <timestamp>`. A timestamp `YYYY-MM-DD HH:MM` gains `:00`,
+    /// because `log show` refuses it without seconds. The other forms
+    /// pass as given. The style is `compact`, or `ndjson` with `--json`.
+    /// The tool has no line count; the caller keeps the last N lines
+    /// ([`LogsArgs::show_lines`]).
     pub fn log_show_args(&self) -> Vec<String> {
         let mut args = vec![
             "show".to_string(),
@@ -194,7 +198,7 @@ impl LogsArgs {
             Some(Since::Duration { n, unit }) => {
                 args.extend(["--last".to_string(), Since::span(*n, *unit)]);
             }
-            Some(Since::Timestamp(text)) => args.extend(["--start".to_string(), text.clone()]),
+            Some(Since::Timestamp(text)) => args.extend(["--start".to_string(), log_start(text)]),
             None => args.extend(["--last".to_string(), "1h".to_string()]),
         }
         args.extend(["--style".to_string(), self.style().to_string()]);
@@ -214,10 +218,20 @@ impl LogsArgs {
         ]
     }
 
-    /// The number of `log show` lines that the CLI keeps on macOS: `-n`,
-    /// or 100 without it.
-    pub fn kept_lines(&self) -> u32 {
-        self.lines.unwrap_or(DEFAULT_LINES)
+    /// The `log show` part of a macOS run.
+    ///
+    /// Without `-f` the CLI keeps the last N lines: `-n`, or 100 without
+    /// it. With `-f`, `-n 0` and a call without `-n` and `--since` skip
+    /// `show`. `-n <N>` keeps the last N lines. `--since` without `-n`
+    /// prints every line of the window.
+    pub fn show_lines(&self) -> ShowLines {
+        match (self.follow, self.lines, &self.since) {
+            (false, lines, _) => ShowLines::Last(lines.unwrap_or(DEFAULT_LINES)),
+            (true, Some(0), _) => ShowLines::Skip,
+            (true, Some(n), _) => ShowLines::Last(n),
+            (true, None, Some(_)) => ShowLines::All,
+            (true, None, None) => ShowLines::Skip,
+        }
     }
 
     /// The `log` style word.
@@ -226,9 +240,31 @@ impl LogsArgs {
     }
 }
 
+/// The lines of `log show` that one macOS run prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowLines {
+    /// The run makes no `log show` call.
+    Skip,
+    /// The CLI prints the last N lines of the output.
+    Last(u32),
+    /// The CLI prints every line of the output.
+    All,
+}
+
 /// The predicate of the unified log for the Service.
 fn oslog_predicate() -> String {
     format!("subsystem == \"{OSLOG_SUBSYSTEM}\"")
+}
+
+/// The `--start` value of `log show` for a `--since` timestamp.
+///
+/// `log show` refuses `YYYY-MM-DD HH:MM` with exit 64, so that form gains
+/// `:00`. The date form and the form with seconds pass as given.
+fn log_start(timestamp: &str) -> String {
+    match timestamp.split_once(' ') {
+        Some((_, time)) if matches_pattern(time, &[2, 2], ':') => format!("{timestamp}:00"),
+        _ => timestamp.to_string(),
+    }
 }
 
 /// The end of one `service logs` run.
@@ -241,6 +277,69 @@ pub enum LogsOutcome {
     ToolMissing,
 }
 
+/// The log tool of a platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogTool {
+    /// `journalctl` of systemd on Linux.
+    Journalctl,
+    /// `log` of the unified log on macOS.
+    Log,
+}
+
+impl LogTool {
+    /// The name of the tool on `PATH`.
+    pub fn name(self) -> &'static str {
+        match self {
+            LogTool::Journalctl => JOURNALCTL,
+            LogTool::Log => LOG_TOOL,
+        }
+    }
+
+    /// Run the tool with the argument map of `args`.
+    ///
+    /// The exit code of the tool is the result. A tool that is not on
+    /// `PATH` is [`LogsOutcome::ToolMissing`]. Any other spawn failure is
+    /// an IO error with the tool name.
+    pub fn run(self, args: &LogsArgs) -> Result<LogsOutcome, ManagerError> {
+        match self {
+            LogTool::Journalctl => run_journalctl(args),
+            LogTool::Log => run_log(args),
+        }
+    }
+}
+
+/// The log tool of this platform, or `None` on a platform without a
+/// manager.
+///
+/// A build with the `test-util` feature reads
+/// [`super::MANAGER_OVERRIDE_VAR`]. The value `launchd` selects `log` on
+/// any platform, so the tests of the macOS map run on Linux.
+pub fn platform_tool() -> Option<LogTool> {
+    #[cfg(feature = "test-util")]
+    if std::env::var_os(super::MANAGER_OVERRIDE_VAR).is_some_and(|value| value == "launchd") {
+        return Some(LogTool::Log);
+    }
+    system_tool()
+}
+
+/// The log tool of the running Linux system.
+#[cfg(target_os = "linux")]
+fn system_tool() -> Option<LogTool> {
+    Some(LogTool::Journalctl)
+}
+
+/// The log tool of the running macOS system.
+#[cfg(target_os = "macos")]
+fn system_tool() -> Option<LogTool> {
+    Some(LogTool::Log)
+}
+
+/// This platform has no log tool.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn system_tool() -> Option<LogTool> {
+    None
+}
+
 /// Run `journalctl` with the arguments of `args` and inherited stdio.
 ///
 /// The exit code of the tool is the result. A tool that is not on
@@ -248,6 +347,38 @@ pub enum LogsOutcome {
 /// IO error with the tool name.
 pub fn run_journalctl(args: &LogsArgs) -> Result<LogsOutcome, ManagerError> {
     run_tool(JOURNALCTL, &args.journalctl_args())
+}
+
+/// Run `log show`, `log stream`, or both, with the arguments of `args`.
+///
+/// [`LogsArgs::show_lines`] gives the `show` part. The CLI reads the
+/// output of `show` and prints the lines that it keeps. Without `-f` the
+/// exit code of `show` is the result. With `-f` a `show` that fails ends
+/// the run with its code; else `stream` follows.
+///
+/// With `--json` the CLI reads the output of each call. It prints only
+/// the lines that hold one log event ([`is_log_event`]). `log stream`
+/// prints a text line before its events, and that line is not JSON.
+/// `log show` ends with a summary object, and that object is not an
+/// event. So `-n <N>` counts events only. Without `--json`, `stream`
+/// runs with inherited stdio.
+pub fn run_log(args: &LogsArgs) -> Result<LogsOutcome, ManagerError> {
+    let keep = match args.show_lines() {
+        ShowLines::Skip => None,
+        ShowLines::Last(n) => Some(Some(n)),
+        ShowLines::All => Some(None),
+    };
+    if let Some(keep) = keep {
+        let outcome = run_piped(LOG_TOOL, &args.log_show_args(), args.json, keep)?;
+        if !args.follow || outcome != LogsOutcome::Exited(0) {
+            return Ok(outcome);
+        }
+    }
+    if args.json {
+        run_piped(LOG_TOOL, &args.log_stream_args(), true, None)
+    } else {
+        run_tool(LOG_TOOL, &args.log_stream_args())
+    }
 }
 
 /// Run `tool` as a child with inherited stdio and wait for its end.
@@ -261,10 +392,125 @@ pub fn run_tool(tool: &str, args: &[String]) -> Result<LogsOutcome, ManagerError
     match status {
         Ok(status) => Ok(LogsOutcome::Exited(exit_code(status))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LogsOutcome::ToolMissing),
-        Err(error) => Err(ManagerError::Io {
-            operation: IoOperation::RunTool(tool.to_string()),
-            source: error,
-        }),
+        Err(error) => Err(run_error(tool, error)),
+    }
+}
+
+/// Run `tool` with stdout on a pipe, print its lines, and wait for its
+/// end.
+///
+/// With `json` the CLI prints only the lines that hold one log event.
+/// With `keep` the CLI prints the last `keep` lines after the end of the
+/// output. Without `keep` it prints each line when the line arrives.
+///
+/// A failed read or write stops the copy, and the CLI closes the pipe.
+/// The tool then gets `EPIPE` or `SIGPIPE` at its next write and ends.
+/// So a reader such as `head -3` ends a stream. The exit code of the tool
+/// is the result in each case.
+fn run_piped(
+    tool: &str,
+    args: &[String],
+    json: bool,
+    keep: Option<u32>,
+) -> Result<LogsOutcome, ManagerError> {
+    let spawned = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LogsOutcome::ToolMissing);
+        }
+        Err(error) => return Err(run_error(tool, error)),
+    };
+    if let Some(pipe) = child.stdout.take() {
+        // The copy owns the pipe and drops it at its end. A copy error
+        // needs no other action: the tool ends at its next write.
+        let _copy_end = copy_lines(
+            BufReader::new(pipe),
+            &mut std::io::stdout().lock(),
+            json,
+            keep,
+        );
+    }
+    let status = child.wait().map_err(|error| run_error(tool, error))?;
+    Ok(LogsOutcome::Exited(exit_code(status)))
+}
+
+/// Copy the lines of `reader` to `out`, as [`run_piped`] says.
+///
+/// Each printed line ends with one newline, also a last line without
+/// one. The bytes of a line pass as they are.
+fn copy_lines<R: BufRead, W: Write>(
+    mut reader: R,
+    out: &mut W,
+    json: bool,
+    keep: Option<u32>,
+) -> std::io::Result<()> {
+    let limit = keep.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    let mut kept: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if json && !is_log_event(&line) {
+            continue;
+        }
+        match limit {
+            None => write_line(out, &line)?,
+            Some(0) => {}
+            Some(limit) => {
+                if kept.len() == limit {
+                    kept.pop_front();
+                }
+                kept.push_back(std::mem::take(&mut line));
+            }
+        }
+    }
+    for line in &kept {
+        write_line(out, line)?;
+    }
+    out.flush()
+}
+
+/// Write one line and its newline, and flush, so a stream shows each
+/// event when it arrives.
+fn write_line<W: Write>(out: &mut W, line: &[u8]) -> std::io::Result<()> {
+    out.write_all(line)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+/// True when `line` holds one JSON object that is a log event.
+///
+/// `log show --style ndjson` ends with a summary object such as
+/// `{"count":120,"finished":1}`. An object with only the keys `count`
+/// and `finished` is that summary and not an event.
+fn is_log_event(line: &[u8]) -> bool {
+    match serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(line) {
+        Ok(object) => !is_show_summary(&object),
+        Err(_) => false,
+    }
+}
+
+/// True when `object` has the keys `count` and `finished` and no other.
+fn is_show_summary(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    object.len() == 2 && object.contains_key("count") && object.contains_key("finished")
+}
+
+/// The IO error of a failed run of `tool`.
+fn run_error(tool: &str, source: std::io::Error) -> ManagerError {
+    ManagerError::Io {
+        operation: IoOperation::RunTool(tool.to_string()),
+        source,
     }
 }
 
@@ -319,10 +565,12 @@ mod tests {
     /// Each row of the argument table gives the arguments of the
     /// specification for `journalctl`, `log show`, and `log stream`.
     /// The `--since` parser takes the three durations and the three
-    /// timestamp forms, and refuses `soon`.
+    /// timestamp forms, and refuses `soon`. `log show` gets `:00` after a
+    /// minute timestamp only; `journalctl` gets each timestamp as given.
     ///
     /// Falsification: pass a duration as `--since 10m` without the
-    /// minus. The duration row goes RED.
+    /// minus. The duration row goes RED. Pass the minute timestamp to
+    /// `log show` as given. The minute row of `log show` goes RED.
     #[test]
     fn argument_map_matches_the_spec() {
         let rows: [(LogsArgs, &[&str]); 8] = [
@@ -359,7 +607,7 @@ mod tests {
         );
 
         let show_base = ["show", "--predicate", PREDICATE, "--info", "--debug"];
-        let show_rows: [(LogsArgs, &[&str]); 5] = [
+        let show_rows: [(LogsArgs, &[&str]); 7] = [
             (
                 args(None, false, None, false),
                 &["--last", "1h", "--style", "compact"],
@@ -377,6 +625,14 @@ mod tests {
                 &["--start", "2026-10-10 12:00:00", "--style", "compact"],
             ),
             (
+                args(None, false, Some("2026-10-10 12:05"), false),
+                &["--start", "2026-10-10 12:05:00", "--style", "compact"],
+            ),
+            (
+                args(None, false, Some("2026-10-10"), false),
+                &["--start", "2026-10-10", "--style", "compact"],
+            ),
+            (
                 args(None, false, None, true),
                 &["--last", "1h", "--style", "ndjson"],
             ),
@@ -386,8 +642,20 @@ mod tests {
             expected.extend(words(tail));
             assert_eq!(logs.log_show_args(), expected, "{logs:?}");
         }
-        assert_eq!(args(None, false, None, false).kept_lines(), 100);
-        assert_eq!(args(Some(50), false, None, false).kept_lines(), 50);
+        let show_rows: [(LogsArgs, ShowLines); 9] = [
+            (args(None, false, None, false), ShowLines::Last(100)),
+            (args(Some(50), false, None, false), ShowLines::Last(50)),
+            (args(Some(0), false, None, false), ShowLines::Last(0)),
+            (args(None, false, Some("10m"), false), ShowLines::Last(100)),
+            (args(None, true, None, false), ShowLines::Skip),
+            (args(Some(0), true, None, false), ShowLines::Skip),
+            (args(Some(0), true, Some("2h"), false), ShowLines::Skip),
+            (args(Some(20), true, None, false), ShowLines::Last(20)),
+            (args(None, true, Some("2h"), true), ShowLines::All),
+        ];
+        for (logs, expected) in show_rows {
+            assert_eq!(logs.show_lines(), expected, "{logs:?}");
+        }
 
         assert_eq!(
             args(None, true, None, false).log_stream_args(),

@@ -22,5 +22,10 @@ toml = "1.1.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
+# The unified log of macOS. One logger per crate category writes each
+# line with the subsystem of the Service.
+[target.'cfg(target_os = "macos")'.dependencies]
+tracing-oslog = "=0.3.0"
+
 [dev-dependencies]
 tempfile = "3"
