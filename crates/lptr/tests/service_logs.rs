@@ -197,14 +197,18 @@ fn compact_stream() -> Vec<String> {
 /// argument list of each call. Without `-f` the CLI prints the last N
 /// lines of `show`: 100 without `-n`. With `-f`, `-n <N>` keeps the last
 /// N lines of `show` and `stream` follows. `-f` alone and `-n 0 -f` run
-/// `stream` only. `--since` with `-f` prints the whole window. With
-/// `--json` both calls take `--style ndjson`. Every printed line is then
-/// one JSON object. The text line of `stream` does not reach stdout.
-/// Each run exits 0 with an empty stderr.
+/// `stream` only. `--since` with `-f` prints the whole window. A minute
+/// timestamp reaches `--start` with `:00`; a timestamp with seconds
+/// reaches it as given. With `--json` both calls take `--style ndjson`.
+/// Every printed line is then one log event. The text line of `stream`
+/// and the summary object of `show` do not reach stdout. So `--json -n
+/// 2` prints the last two events. Each run exits 0 with an empty stderr.
 ///
 /// Falsification: keep the first N lines in `copy_lines`. The first row
 /// goes RED. Print every line with `--json`. The `--json -f` row goes
-/// RED. Return after `show` with `-f`. The `-n 3 -f` row goes RED.
+/// RED. Return after `show` with `-f`. The `-n 3 -f` row goes RED. Keep
+/// the summary object. The `--json -n 2` row goes RED. Pass the minute
+/// timestamp as given. The minute row goes RED.
 #[test]
 fn wraps_log_with_the_flags() {
     let data_dir = TempDir::new().unwrap();
@@ -246,13 +250,28 @@ fn wraps_log_with_the_flags() {
         (
             &["--since", "10m", "--json"],
             vec![show_call(&["--last", "10m", "--style", "ndjson"])],
-            [events("show", 22..=120, true), vec![fake_log_finished(120)]].concat(),
+            events("show", 21..=120, true),
+        ),
+        (
+            &["--json", "-n", "2"],
+            vec![show_call(&["--last", "1h", "--style", "ndjson"])],
+            events("show", 119..=120, true),
         ),
         (
             &["--since", "2026-10-10 12:00:00"],
             vec![show_call(&[
                 "--start",
                 "2026-10-10 12:00:00",
+                "--style",
+                "compact",
+            ])],
+            events("show", 21..=120, false),
+        ),
+        (
+            &["--since", "2026-10-10 12:05"],
+            vec![show_call(&[
+                "--start",
+                "2026-10-10 12:05:00",
                 "--style",
                 "compact",
             ])],
@@ -269,12 +288,7 @@ fn wraps_log_with_the_flags() {
                 show_call(&["--last", "2h", "--style", "ndjson"]),
                 stream_call("ndjson"),
             ],
-            [
-                events("show", 1..=120, true),
-                vec![fake_log_finished(120)],
-                events("stream", 1..=2, true),
-            ]
-            .concat(),
+            [events("show", 1..=120, true), events("stream", 1..=2, true)].concat(),
         ),
         (
             &["-f", "--since", "1d"],
@@ -307,7 +321,15 @@ fn wraps_log_with_the_flags() {
                 let value: serde_json::Value = serde_json::from_str(line)
                     .unwrap_or_else(|error| panic!("{args:?}: {line:?} is not JSON: {error}"));
                 assert!(value.is_object(), "{args:?}: {line:?} is one object");
+                assert!(
+                    value.get("eventMessage").is_some(),
+                    "{args:?}: {line:?} is a log event"
+                );
             }
+            assert!(
+                !stdout.lines().any(|line| line == fake_log_finished(120)),
+                "{args:?}: the summary object of show does not print"
+            );
         }
     }
 }

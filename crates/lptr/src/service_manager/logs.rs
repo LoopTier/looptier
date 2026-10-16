@@ -181,9 +181,11 @@ impl LogsArgs {
     /// The arguments of `log show` on macOS.
     ///
     /// The window is `--last 1h`, or the duration of `--since`, or
-    /// `--start <timestamp>`. The style is `compact`, or `ndjson` with
-    /// `--json`. The tool has no line count; the caller keeps the last
-    /// N lines ([`LogsArgs::kept_lines`]).
+    /// `--start <timestamp>`. A timestamp `YYYY-MM-DD HH:MM` gains `:00`,
+    /// because `log show` refuses it without seconds. The other forms
+    /// pass as given. The style is `compact`, or `ndjson` with `--json`.
+    /// The tool has no line count; the caller keeps the last N lines
+    /// ([`LogsArgs::show_lines`]).
     pub fn log_show_args(&self) -> Vec<String> {
         let mut args = vec![
             "show".to_string(),
@@ -196,7 +198,7 @@ impl LogsArgs {
             Some(Since::Duration { n, unit }) => {
                 args.extend(["--last".to_string(), Since::span(*n, *unit)]);
             }
-            Some(Since::Timestamp(text)) => args.extend(["--start".to_string(), text.clone()]),
+            Some(Since::Timestamp(text)) => args.extend(["--start".to_string(), log_start(text)]),
             None => args.extend(["--last".to_string(), "1h".to_string()]),
         }
         args.extend(["--style".to_string(), self.style().to_string()]);
@@ -252,6 +254,17 @@ pub enum ShowLines {
 /// The predicate of the unified log for the Service.
 fn oslog_predicate() -> String {
     format!("subsystem == \"{OSLOG_SUBSYSTEM}\"")
+}
+
+/// The `--start` value of `log show` for a `--since` timestamp.
+///
+/// `log show` refuses `YYYY-MM-DD HH:MM` with exit 64, so that form gains
+/// `:00`. The date form and the form with seconds pass as given.
+fn log_start(timestamp: &str) -> String {
+    match timestamp.split_once(' ') {
+        Some((_, time)) if matches_pattern(time, &[2, 2], ':') => format!("{timestamp}:00"),
+        _ => timestamp.to_string(),
+    }
 }
 
 /// The end of one `service logs` run.
@@ -344,9 +357,11 @@ pub fn run_journalctl(args: &LogsArgs) -> Result<LogsOutcome, ManagerError> {
 /// the run with its code; else `stream` follows.
 ///
 /// With `--json` the CLI reads the output of each call and prints only
-/// the lines that hold one JSON object. `log stream` prints a text line
-/// before its events, and that line is not JSON. Without `--json`,
-/// `stream` runs with inherited stdio.
+/// the lines that hold one log event ([`is_log_event`]). `log stream`
+/// prints a text line before its events, and that line is not JSON.
+/// `log show` ends with a summary object, and that object is not an
+/// event. So `-n <N>` counts events only. Without `--json`, `stream`
+/// runs with inherited stdio.
 pub fn run_log(args: &LogsArgs) -> Result<LogsOutcome, ManagerError> {
     let keep = match args.show_lines() {
         ShowLines::Skip => None,
@@ -384,7 +399,7 @@ pub fn run_tool(tool: &str, args: &[String]) -> Result<LogsOutcome, ManagerError
 /// Run `tool` with stdout on a pipe, print its lines, and wait for its
 /// end.
 ///
-/// With `json` the CLI prints only the lines that hold one JSON object.
+/// With `json` the CLI prints only the lines that hold one log event.
 /// With `keep` the CLI prints the last `keep` lines after the end of the
 /// output. Without `keep` it prints each line when the line arrives.
 ///
@@ -446,7 +461,7 @@ fn copy_lines<R: BufRead, W: Write>(
         if line.last() == Some(&b'\n') {
             line.pop();
         }
-        if json && !is_json_object(&line) {
+        if json && !is_log_event(&line) {
             continue;
         }
         match limit {
@@ -474,9 +489,21 @@ fn write_line<W: Write>(out: &mut W, line: &[u8]) -> std::io::Result<()> {
     out.flush()
 }
 
-/// True when `line` holds one JSON object.
-fn is_json_object(line: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(line).is_ok()
+/// True when `line` holds one JSON object that is a log event.
+///
+/// `log show --style ndjson` ends with a summary object such as
+/// `{"count":120,"finished":1}`. An object with only the keys `count`
+/// and `finished` is that summary and not an event.
+fn is_log_event(line: &[u8]) -> bool {
+    match serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(line) {
+        Ok(object) => !is_show_summary(&object),
+        Err(_) => false,
+    }
+}
+
+/// True when `object` has the keys `count` and `finished` and no other.
+fn is_show_summary(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    object.len() == 2 && object.contains_key("count") && object.contains_key("finished")
 }
 
 /// The IO error of a failed run of `tool`.
@@ -538,10 +565,12 @@ mod tests {
     /// Each row of the argument table gives the arguments of the
     /// specification for `journalctl`, `log show`, and `log stream`.
     /// The `--since` parser takes the three durations and the three
-    /// timestamp forms, and refuses `soon`.
+    /// timestamp forms, and refuses `soon`. `log show` gets `:00` after a
+    /// minute timestamp only; `journalctl` gets each timestamp as given.
     ///
     /// Falsification: pass a duration as `--since 10m` without the
-    /// minus. The duration row goes RED.
+    /// minus. The duration row goes RED. Pass the minute timestamp to
+    /// `log show` as given. The minute row of `log show` goes RED.
     #[test]
     fn argument_map_matches_the_spec() {
         let rows: [(LogsArgs, &[&str]); 8] = [
@@ -578,7 +607,7 @@ mod tests {
         );
 
         let show_base = ["show", "--predicate", PREDICATE, "--info", "--debug"];
-        let show_rows: [(LogsArgs, &[&str]); 5] = [
+        let show_rows: [(LogsArgs, &[&str]); 7] = [
             (
                 args(None, false, None, false),
                 &["--last", "1h", "--style", "compact"],
@@ -594,6 +623,14 @@ mod tests {
             (
                 args(None, false, Some("2026-10-10 12:00:00"), false),
                 &["--start", "2026-10-10 12:00:00", "--style", "compact"],
+            ),
+            (
+                args(None, false, Some("2026-10-10 12:05"), false),
+                &["--start", "2026-10-10 12:05:00", "--style", "compact"],
+            ),
+            (
+                args(None, false, Some("2026-10-10"), false),
+                &["--start", "2026-10-10", "--style", "compact"],
             ),
             (
                 args(None, false, None, true),
