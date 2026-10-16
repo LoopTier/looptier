@@ -207,19 +207,14 @@ pub fn run_status(cat: &Catalog, data_dir: &Path, json: bool) -> i32 {
 /// log tool of the platform with the argument map of the specification.
 /// The exit code is the code of the tool.
 pub fn run_logs(cat: &Catalog, args: &LogsArgs) -> i32 {
-    #[cfg(target_os = "linux")]
-    let outcome = logs::run_journalctl(args);
-    #[cfg(not(target_os = "linux"))]
-    let outcome = {
-        let _ = args;
-        Err(ManagerError::Unsupported)
+    let Some(tool) = logs::platform_tool() else {
+        return report_error(cat, &ManagerError::Unsupported);
     };
-    match outcome {
+    match tool.run(args) {
         Ok(LogsOutcome::Exited(code)) => code,
-        Ok(LogsOutcome::ToolMissing) => report_error(
-            cat,
-            &ManagerError::ToolMissing(logs::JOURNALCTL.to_string()),
-        ),
+        Ok(LogsOutcome::ToolMissing) => {
+            report_error(cat, &ManagerError::ToolMissing(tool.name().to_string()))
+        }
         Err(error) => report_error(cat, &error),
     }
 }

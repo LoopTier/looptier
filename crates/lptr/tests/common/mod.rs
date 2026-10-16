@@ -1318,8 +1318,8 @@ impl Drop for FullBacklogService {
 // Fake manager tools
 // ---------------------------------------------------------------------------
 
-/// Fake `systemctl`, `loginctl`, `journalctl`, and `launchctl` scripts on
-/// a folder for `PATH`.
+/// Fake `systemctl`, `loginctl`, `journalctl`, `launchctl`, and `log`
+/// scripts on a folder for `PATH`.
 ///
 /// Each script appends its name and its arguments as one line to a
 /// record file. It then answers as the builder set it. A manager script
@@ -1331,8 +1331,9 @@ impl Drop for FullBacklogService {
 /// would. The `journalctl` script prints two JSON lines and
 /// exits with the code of the builder. The `launchctl` script keeps the
 /// loaded state of the agent in a file of the folder; see
-/// [`FakeToolsBuilder::launchctl`]. A test puts the folder first on
-/// `PATH` and reads [`FakeTools::records`].
+/// [`FakeToolsBuilder::launchctl`]. The `log` script answers as
+/// [`FakeLog`] says. A test puts the folder first on `PATH` and reads
+/// [`FakeTools::records`].
 #[allow(dead_code)]
 pub struct FakeTools {
     dir: tempfile::TempDir,
@@ -1355,6 +1356,73 @@ pub struct FakeToolsBuilder {
     journalctl_exit: Option<i32>,
     /// The fake `launchctl`; `None` writes no `launchctl`.
     launchctl: Option<FakeLaunchctl>,
+    /// The fake `log`; `None` writes no `log`.
+    log: Option<FakeLog>,
+}
+
+/// The answers of the fake `log` of macOS.
+///
+/// The script records its call as `log` and each argument in brackets,
+/// such as `log [show] [--last] [1h]`. It reads the word after `--style`.
+/// `show` prints the column header with `compact`, then `show_events`
+/// events of [`fake_log_event`], then the trailing record with `ndjson`.
+/// `stream` prints [`FAKE_LOG_FILTERING`] first, then the column header
+/// with `compact`, then `stream_events` events. These lines follow the
+/// output of `log` on macOS 26.6.1. With `stream_pause` the script
+/// waits 50 ms after each stream event.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct FakeLog {
+    /// The number of `show` events.
+    pub show_events: u32,
+    /// The exit code of `show`.
+    pub show_exit: i32,
+    /// The number of `stream` events.
+    pub stream_events: u32,
+    /// The exit code of `stream`.
+    pub stream_exit: i32,
+    /// A 50 ms wait after each `stream` event.
+    pub stream_pause: bool,
+}
+
+impl Default for FakeLog {
+    fn default() -> Self {
+        Self {
+            show_events: 120,
+            show_exit: 0,
+            stream_events: 2,
+            stream_exit: 0,
+            stream_pause: false,
+        }
+    }
+}
+
+/// The column header of `log show` and `log stream` with `--style compact`.
+#[allow(dead_code)]
+pub const FAKE_LOG_COLUMNS: &str = "Timestamp               Ty Process[PID:TID]";
+
+/// The first line of `log stream` on stdout, a text line in each style.
+#[allow(dead_code)]
+pub const FAKE_LOG_FILTERING: &str =
+    r#"Filtering the log data using "subsystem == "dev.looptier.lptr"""#;
+
+/// The event `index` of the fake `log`. `source` is `show` or `stream`.
+/// With `json` the event is one JSON object, as `--style ndjson` gives.
+#[allow(dead_code)]
+pub fn fake_log_event(source: &str, index: u32, json: bool) -> String {
+    if json {
+        format!(r#"{{"eventMessage":"{source} line {index}","category":"lptr"}}"#)
+    } else {
+        format!(
+            "2026-10-15 12:00:00.000 I  lptr[1:2] [dev.looptier.lptr:lptr] {source} line {index}"
+        )
+    }
+}
+
+/// The trailing record of `log show --style ndjson` after `count` events.
+#[allow(dead_code)]
+pub fn fake_log_finished(count: u32) -> String {
+    format!(r#"{{"count":{count},"finished":1}}"#)
 }
 
 /// The answers of the fake `launchctl`.
@@ -1589,6 +1657,12 @@ impl FakeToolsBuilder {
         self
     }
 
+    /// Write a fake `log` that answers as `fake` says.
+    pub fn log_tool(mut self, fake: FakeLog) -> Self {
+        self.log = Some(fake);
+        self
+    }
+
     /// Write the scripts.
     pub fn write(self) -> FakeTools {
         let dir = tempfile::TempDir::new().expect("a folder for the fake tools");
@@ -1666,6 +1740,9 @@ impl FakeToolsBuilder {
         }
         if let Some(fake) = &self.launchctl {
             write_launchctl(dir.path(), &record, fake);
+        }
+        if let Some(fake) = &self.log {
+            write_log(dir.path(), &record, fake);
         }
         FakeTools { dir, record }
     }
@@ -1748,6 +1825,57 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
     );
 }
 
+/// Write the fake `log` of [`FakeToolsBuilder::log_tool`].
+fn write_log(dir: &Path, record: &Path, fake: &FakeLog) {
+    let pause = if fake.stream_pause {
+        "sleep 0.05; "
+    } else {
+        ""
+    };
+    write_script(
+        &dir.join("log"),
+        &format!(
+            "#!/bin/sh\n\
+             {{ printf 'log'; printf ' [%s]' \"$@\"; printf '\\n'; }} >> '{record}'\n\
+             style=compact\n\
+             prev=\n\
+             for arg in \"$@\"; do\n\
+             \x20 if [ \"$prev\" = --style ]; then style=$arg; fi\n\
+             \x20 prev=$arg\n\
+             done\n\
+             event() {{\n\
+             \x20 if [ \"$style\" = ndjson ]; then\n\
+             \x20   printf '{{\"eventMessage\":\"%s line %d\",\"category\":\"lptr\"}}\\n' \"$1\" \"$2\"\n\
+             \x20 else\n\
+             \x20   printf '2026-10-15 12:00:00.000 I  lptr[1:2] [dev.looptier.lptr:lptr] %s line %d\\n' \"$1\" \"$2\"\n\
+             \x20 fi\n\
+             }}\n\
+             case \"$1\" in\n\
+             show)\n\
+             \x20 if [ \"$style\" = compact ]; then printf '%s\\n' '{columns}'; fi\n\
+             \x20 i=1\n\
+             \x20 while [ $i -le {show_events} ]; do event show $i; i=$((i + 1)); done\n\
+             \x20 if [ \"$style\" = ndjson ]; then printf '{{\"count\":%d,\"finished\":1}}\\n' {show_events}; fi\n\
+             \x20 exit {show_exit} ;;\n\
+             stream)\n\
+             \x20 printf '%s\\n' '{filtering}'\n\
+             \x20 if [ \"$style\" = compact ]; then printf '%s\\n' '{columns}'; fi\n\
+             \x20 i=1\n\
+             \x20 while [ $i -le {stream_events} ]; do event stream $i; {pause}i=$((i + 1)); done\n\
+             \x20 exit {stream_exit} ;;\n\
+             *) echo \"fake log: unknown arguments: $*\" >&2; exit 64 ;;\n\
+             esac\n",
+            record = record.display(),
+            columns = FAKE_LOG_COLUMNS,
+            filtering = FAKE_LOG_FILTERING,
+            show_events = fake.show_events,
+            show_exit = fake.show_exit,
+            stream_events = fake.stream_events,
+            stream_exit = fake.stream_exit,
+        ),
+    );
+}
+
 /// Write one executable script.
 fn write_script(path: &Path, text: &str) {
     std::fs::write(path, text).expect("write the fake tool");
@@ -1769,6 +1897,7 @@ impl FakeTools {
             failing: Vec::new(),
             journalctl_exit: Some(0),
             launchctl: None,
+            log: None,
         }
     }
 
