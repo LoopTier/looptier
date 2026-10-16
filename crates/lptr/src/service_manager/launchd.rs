@@ -154,10 +154,10 @@ impl PrintFields {
 ///
 /// `last exit code` holds a number, a number with a name such as
 /// `78: EX_CONFIG`, or `(never exited)`. The parse takes the number.
-/// After an end by a signal, launchd prints `last terminating signal`
-/// with the name and the number of the signal, such as `Killed: 9`. The
-/// parse takes the number as a signal exit. A signal wins over an exit
-/// code.
+/// After an end by a signal, launchd prints `last terminating signal`.
+/// Its value holds the name and the number of the signal, such as
+/// `Killed: 9`. The parse takes the number as a signal exit. A signal
+/// wins over an exit code.
 pub fn parse_print(text: &str) -> PrintFields {
     let mut fields = PrintFields::default();
     let mut exit_code = None;
