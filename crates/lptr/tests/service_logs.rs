@@ -198,8 +198,8 @@ fn compact_stream() -> Vec<String> {
 /// lines of `show`: 100 without `-n`. With `-f`, `-n <N>` keeps the last
 /// N lines of `show` and `stream` follows. `-f` alone and `-n 0 -f` run
 /// `stream` only. `--since` with `-f` prints the whole window. With
-/// `--json` both calls take `--style ndjson`, and every printed line is
-/// one JSON object: the text line of `stream` does not reach stdout.
+/// `--json` both calls take `--style ndjson`. Every printed line is then
+/// one JSON object. The text line of `stream` does not reach stdout.
 /// Each run exits 0 with an empty stderr.
 ///
 /// Falsification: keep the first N lines in `copy_lines`. The first row
@@ -318,8 +318,8 @@ fn wraps_log_with_the_flags() {
 /// A `show` that fails with 3 gives exit 3, also with `-f`, and no
 /// `stream` call follows. A `stream` that fails with 4 gives exit 4,
 /// with and without `--json`. Without `log` on `PATH` the command exits
-/// 1, names the tool on stderr, prints nothing on stdout, and calls no
-/// tool. That holds for the `show` and the `stream` form.
+/// 1 and names the tool on stderr. It prints nothing on stdout and calls
+/// no tool. That holds for the `show` and the `stream` form.
 ///
 /// Falsification: name `journalctl` in the `tool_missing` error of
 /// `run_logs`. The missing tool assertion goes RED. Stream after a
@@ -391,8 +391,8 @@ fn log_exit_codes_and_missing_tool() {
 
 /// A reader that closes the pipe ends `service logs -f --json`.
 ///
-/// The fake `stream` prints 600 events with a 50 ms wait after each, so
-/// its own end comes after 30 s. The test reads three lines and closes
+/// The fake `stream` prints 600 events with a 50 ms wait after each.
+/// Its own end thus comes after 30 s. The test reads three lines and closes
 /// the pipe. The command then ends within 10 s. Its exit code is 141,
 /// the code of the tool that `SIGPIPE` ended. The one call is `stream`.
 ///
