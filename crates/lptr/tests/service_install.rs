@@ -1910,6 +1910,128 @@ fn launchd_start_of_a_loaded_stopped_agent_kickstarts_it() {
     assert!(tools.launchd_running(), "the agent runs after the start");
 }
 
+/// A Service that answers while the agent is loaded and does not run is
+/// outside launchd. The start refuses with the foreground line and calls
+/// only `print`. It runs no `kickstart`. The install refuses with the
+/// same line. It runs no `bootout` and keeps the plist.
+///
+/// Falsification: let `Launchd::refuse_foreground_service` take every
+/// loaded agent as managed. The exit code assertion of the start goes
+/// RED.
+#[test]
+fn launchd_refuses_a_foreground_service_beside_a_stopped_agent() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let plist_text = fs::read_to_string(case.plist_path()).unwrap();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_stopped()
+        .write();
+    assert!(
+        tools.launchd_loaded() && !tools.launchd_running(),
+        "the agent starts loaded and stopped"
+    );
+    let refusal = "error: a service runs outside the service manager; stop that service first, \
+                   then run the command again\n";
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "start");
+    assert_eq!(
+        code,
+        Some(1),
+        "the start refuses: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(stderr, refusal);
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print")],
+        "the start calls only print"
+    );
+    assert!(
+        tools.launchd_loaded() && !tools.launchd_running(),
+        "the agent stays loaded and stopped after the start"
+    );
+
+    let from = tools.records().len();
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "install");
+    assert_eq!(
+        code,
+        Some(1),
+        "the install refuses: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(stderr, refusal);
+    assert_eq!(
+        records_after(&tools, from),
+        [launchctl_service("print")],
+        "the install calls only print"
+    );
+    assert!(
+        tools.launchd_loaded() && !tools.launchd_running(),
+        "the agent stays loaded and stopped after the install"
+    );
+    assert_eq!(
+        fs::read_to_string(case.plist_path()).unwrap(),
+        plist_text,
+        "the install keeps the plist"
+    );
+}
+
+/// `service status` reads the `print` output of macOS after a SIGKILL of
+/// the agent. That output holds `last terminating signal = Killed: 9`.
+/// The text shows `last exit signal 9`, the form of a signal exit under
+/// systemd. The JSON last exit has a null code and the signal 9.
+///
+/// Falsification: drop the `last terminating signal` arm of
+/// `parse_print`. The manager line assertion goes RED.
+#[test]
+fn launchd_status_shows_a_terminating_signal() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    case.write_plist(&binary);
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(true, &binary)
+        .launchctl_killed()
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "status");
+    assert_eq!(
+        code,
+        Some(3),
+        "no Service runs: stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        stdout.lines().nth(1),
+        Some("manager: launchd, installed, loaded (running), pid 20034, last exit signal 9"),
+        "the manager line: {stdout}"
+    );
+
+    let output = case
+        .cmd(&tools, &binary)
+        .args(["service", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manager = &json["manager"];
+    assert_eq!(manager["kind"], "launchd");
+    assert_eq!(manager["sub_state"], "running");
+    assert_eq!(manager["pid"], 20034);
+    assert_eq!(
+        manager["last_exit"],
+        serde_json::json!({ "code": null, "signal": 9 })
+    );
+    assert_eq!(
+        tools.records(),
+        [launchctl_service("print"), launchctl_service("print")],
+        "each status reads print once"
+    );
+}
+
 /// A restart of an agent that is not loaded runs the calls of a start.
 /// These are `enable`, then `bootstrap` of the plist. The restart
 /// succeeds, and the agent is loaded.

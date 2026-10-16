@@ -1432,6 +1432,9 @@ struct FakeLaunchctl {
     loaded: bool,
     /// True when the loaded agent does not run before the first call.
     stopped: bool,
+    /// True when `print` of a running agent gives
+    /// [`fake_launchctl_print_killed`].
+    killed: bool,
     /// The `program` path of the `print` output.
     program: std::path::PathBuf,
     /// The argument lists that fail, with the exit code and the stderr
@@ -1532,6 +1535,97 @@ pub fn fake_launchctl_print_stopped(uid: u32, program: &Path) -> String {
     )
 }
 
+/// The `print` output of the fake `launchctl` after a SIGKILL of the
+/// agent.
+///
+/// The text is a copy of a sample of macOS 26.6.1. launchd started the
+/// agent again, so it runs with a new pid. Only the uid, the home folder,
+/// the data folder, the program path, and the socket name are replaced.
+/// The output holds `last terminating signal = Killed: 9` and no `last
+/// exit code` line.
+#[allow(dead_code)]
+pub fn fake_launchctl_print_killed(uid: u32, program: &Path) -> String {
+    let program = program.display();
+    format!(
+        "gui/{uid}/{FAKE_LAUNCHD_LABEL} = {{\n\
+         \tactive count = 1\n\
+         \tpath = /Users/tester/Library/LaunchAgents/{FAKE_LAUNCHD_LABEL}.plist\n\
+         \ttype = LaunchAgent\n\
+         \tstate = running\n\
+         \n\
+         \tprogram = {program}\n\
+         \targuments = {{\n\
+         \t\t{program}\n\
+         \t\tservice\n\
+         \t\trun\n\
+         \t}}\n\
+         \n\
+         \tinherited environment = {{\n\
+         \t\tSSH_AUTH_SOCK => /var/run/com.apple.launchd.AbCdEfGhIj/Listeners\n\
+         \t}}\n\
+         \n\
+         \tdefault environment = {{\n\
+         \t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\
+         \t}}\n\
+         \n\
+         \tenvironment = {{\n\
+         \t\tOSLogRateLimit => 64\n\
+         \t\tLPTR_DATA_DIR => /Users/tester/lptr-data\n\
+         \t\tXPC_SERVICE_NAME => {FAKE_LAUNCHD_LABEL}\n\
+         \t}}\n\
+         \n\
+         \tdomain = gui/{uid} [100015]\n\
+         \tasid = 100015\n\
+         \tminimum runtime = 10\n\
+         \texit timeout = 5\n\
+         \truns = 3\n\
+         \tpid = 20034\n\
+         \timmediate reason = semaphore\n\
+         \tforks = 0\n\
+         \texecs = 1\n\
+         \tinitialized = 1\n\
+         \ttrampolined = 1\n\
+         \tstarted suspended = 0\n\
+         \tproxy started suspended = 0\n\
+         \tchecked allocations = 0 (queried = 1)\n\
+         \tchecked allocations reason = no host\n\
+         \tchecked allocations flags = 0x0\n\
+         \tlast terminating signal = Killed: 9\n\
+         \n\
+         \tsemaphores = {{\n\
+         \t\tsuccessful exit => 0\n\
+         \t}}\n\
+         \n\
+         \tresource coalition = {{\n\
+         \t\tID = 178752\n\
+         \t\ttype = resource\n\
+         \t\tstate = active\n\
+         \t\tactive count = 1\n\
+         \t\tname = {FAKE_LAUNCHD_LABEL}\n\
+         \t}}\n\
+         \n\
+         \tjetsam coalition = {{\n\
+         \t\tID = 178753\n\
+         \t\ttype = jetsam\n\
+         \t\tstate = active\n\
+         \t\tactive count = 1\n\
+         \t\tname = {FAKE_LAUNCHD_LABEL}\n\
+         \t}}\n\
+         \n\
+         \tspawn type = interactive (4)\n\
+         \tjetsam priority = 40\n\
+         \tjetsam memory limit (active) = (unlimited)\n\
+         \tjetsam memory limit (inactive) = (unlimited)\n\
+         \tjetsamproperties category = daemon\n\
+         \tjetsam thread limit = 32\n\
+         \tcpumon = default\n\
+         \tjob state = running\n\
+         \n\
+         \tproperties = runatload | abandon process group | inferred program\n\
+         }}"
+    )
+}
+
 /// The two lines that the fake `journalctl` prints, as `-o json` would.
 #[allow(dead_code)]
 pub const FAKE_JOURNAL_LINES: [&str; 2] = [
@@ -1618,6 +1712,7 @@ impl FakeToolsBuilder {
         self.launchctl = Some(FakeLaunchctl {
             loaded,
             stopped: false,
+            killed: false,
             program: program.to_path_buf(),
             failing: Vec::new(),
             linger: 0,
@@ -1643,6 +1738,15 @@ impl FakeToolsBuilder {
     pub fn launchctl_stopped(mut self) -> Self {
         if let Some(fake) = self.launchctl.as_mut() {
             fake.stopped = true;
+        }
+        self
+    }
+
+    /// `print` of a running agent gives [`fake_launchctl_print_killed`],
+    /// the output after a SIGKILL. Call [`Self::launchctl`] first.
+    pub fn launchctl_killed(mut self) -> Self {
+        if let Some(fake) = self.launchctl.as_mut() {
+            fake.killed = true;
         }
         self
     }
@@ -1769,7 +1873,12 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
     }
     // SAFETY: `getuid` reads one value of the process and never fails.
     let uid = unsafe { libc::getuid() };
-    let print = fake_launchctl_print(uid, &fake.program).replace('\'', "'\\''");
+    let print = if fake.killed {
+        fake_launchctl_print_killed(uid, &fake.program)
+    } else {
+        fake_launchctl_print(uid, &fake.program)
+    };
+    let print = print.replace('\'', "'\\''");
     let print_stopped = fake_launchctl_print_stopped(uid, &fake.program).replace('\'', "'\\''");
     let print_sigtermed = fake_launchctl_print_sigtermed(uid, &fake.program).replace('\'', "'\\''");
     let failing: String = fake

@@ -356,7 +356,7 @@ pub fn run_journalctl(args: &LogsArgs) -> Result<LogsOutcome, ManagerError> {
 /// exit code of `show` is the result. With `-f` a `show` that fails ends
 /// the run with its code; else `stream` follows.
 ///
-/// With `--json` the CLI reads the output of each call and prints only
+/// With `--json` the CLI reads the output of each call. It prints only
 /// the lines that hold one log event ([`is_log_event`]). `log stream`
 /// prints a text line before its events, and that line is not JSON.
 /// `log show` ends with a summary object, and that object is not an

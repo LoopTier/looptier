@@ -154,8 +154,14 @@ impl PrintFields {
 ///
 /// `last exit code` holds a number, a number with a name such as
 /// `78: EX_CONFIG`, or `(never exited)`. The parse takes the number.
+/// After an end by a signal, launchd prints `last terminating signal`
+/// with the name and the number of the signal, such as `Killed: 9`. The
+/// parse takes the number as a signal exit. A signal wins over an exit
+/// code.
 pub fn parse_print(text: &str) -> PrintFields {
     let mut fields = PrintFields::default();
+    let mut exit_code = None;
+    let mut signal = None;
     let mut depth = 0usize;
     for line in text.lines() {
         let line = line.trim();
@@ -177,17 +183,27 @@ pub fn parse_print(text: &str) -> PrintFields {
         match key {
             "state" => fields.state = Some(value.to_string()),
             "pid" => fields.pid = value.parse().ok(),
-            "last exit code" => fields.last_exit = parse_exit_code(value).map(LastExit::Code),
+            "last exit code" => exit_code = parse_exit_code(value),
+            "last terminating signal" => signal = parse_signal(value),
             "program" => fields.program = Some(PathBuf::from(value)),
             _ => {}
         }
     }
+    fields.last_exit = signal
+        .map(LastExit::Signal)
+        .or(exit_code.map(LastExit::Code));
     fields
 }
 
 /// The number at the start of a `last exit code` value.
 fn parse_exit_code(value: &str) -> Option<i32> {
     value.split(':').next()?.trim().parse().ok()
+}
+
+/// The number at the end of a `last terminating signal` value, such as
+/// the 9 of `Killed: 9`.
+fn parse_signal(value: &str) -> Option<i32> {
+    value.rsplit(':').next()?.trim().parse().ok()
 }
 
 /// The launchd manager of one Service.
@@ -287,12 +303,15 @@ impl Launchd {
         Ok(self.print()?.is_some())
     }
 
-    /// A Service that answers while the agent is not loaded runs outside
-    /// launchd. A managed start would then fail on the lock.
+    /// A Service that answers while the agent does not run is outside
+    /// launchd. This is true for an agent that is not loaded. It is also
+    /// true for a loaded agent that does not run. A managed start would
+    /// then fail on the lock.
     ///
-    /// `loaded` is the result of an earlier `print`.
-    fn refuse_foreground_service(&self, loaded: bool) -> Result<(), ManagerError> {
-        if loaded || super::probe_service(&self.data_dir).is_none() {
+    /// `fields` is the result of an earlier `print`.
+    fn refuse_foreground_service(&self, fields: Option<&PrintFields>) -> Result<(), ManagerError> {
+        let managed = fields.is_some_and(PrintFields::is_running);
+        if managed || super::probe_service(&self.data_dir).is_none() {
             Ok(())
         } else {
             Err(ManagerError::ForegroundService)
@@ -347,9 +366,9 @@ impl Manager for Launchd {
 
     fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError> {
         let path = preflight.path().to_path_buf();
-        let loaded = self.loaded()?;
-        self.refuse_foreground_service(loaded)?;
-        if loaded {
+        let fields = self.print()?;
+        self.refuse_foreground_service(fields.as_ref())?;
+        if fields.is_some() {
             // A loaded label refuses a second `bootstrap`, so the old
             // agent goes first.
             self.bootout()?;
@@ -380,7 +399,7 @@ impl Manager for Launchd {
     fn start(&self, preflight: &Preflight) -> Result<(), ManagerError> {
         let path = preflight.require_installed()?;
         let fields = self.print()?;
-        self.refuse_foreground_service(fields.is_some())?;
+        self.refuse_foreground_service(fields.as_ref())?;
         self.enable_and_run(path, fields.as_ref())
     }
 
@@ -542,6 +561,88 @@ mod tests {
         \t}\n\
         }\n";
 
+    /// The `launchctl print` output of the LoopTier agent after a SIGKILL.
+    /// launchd started the agent again, so it runs with a new pid. The text
+    /// is a copy of a sample of macOS 26.6.1. Only the home folder, the
+    /// data folder, the program path, and the socket name are replaced.
+    /// The output has no `last exit code` line.
+    const PRINT_KILLED: &str = "gui/501/dev.looptier.lptr = {\n\
+        \tactive count = 1\n\
+        \tpath = /Users/tester/Library/LaunchAgents/dev.looptier.lptr.plist\n\
+        \ttype = LaunchAgent\n\
+        \tstate = running\n\
+        \n\
+        \tprogram = /usr/local/bin/lptr\n\
+        \targuments = {\n\
+        \t\t/usr/local/bin/lptr\n\
+        \t\tservice\n\
+        \t\trun\n\
+        \t}\n\
+        \n\
+        \tinherited environment = {\n\
+        \t\tSSH_AUTH_SOCK => /var/run/com.apple.launchd.AbCdEfGhIj/Listeners\n\
+        \t}\n\
+        \n\
+        \tdefault environment = {\n\
+        \t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\
+        \t}\n\
+        \n\
+        \tenvironment = {\n\
+        \t\tOSLogRateLimit => 64\n\
+        \t\tLPTR_DATA_DIR => /Users/tester/lptr-data\n\
+        \t\tXPC_SERVICE_NAME => dev.looptier.lptr\n\
+        \t}\n\
+        \n\
+        \tdomain = gui/501 [100015]\n\
+        \tasid = 100015\n\
+        \tminimum runtime = 10\n\
+        \texit timeout = 5\n\
+        \truns = 3\n\
+        \tpid = 20034\n\
+        \timmediate reason = semaphore\n\
+        \tforks = 0\n\
+        \texecs = 1\n\
+        \tinitialized = 1\n\
+        \ttrampolined = 1\n\
+        \tstarted suspended = 0\n\
+        \tproxy started suspended = 0\n\
+        \tchecked allocations = 0 (queried = 1)\n\
+        \tchecked allocations reason = no host\n\
+        \tchecked allocations flags = 0x0\n\
+        \tlast terminating signal = Killed: 9\n\
+        \n\
+        \tsemaphores = {\n\
+        \t\tsuccessful exit => 0\n\
+        \t}\n\
+        \n\
+        \tresource coalition = {\n\
+        \t\tID = 178752\n\
+        \t\ttype = resource\n\
+        \t\tstate = active\n\
+        \t\tactive count = 1\n\
+        \t\tname = dev.looptier.lptr\n\
+        \t}\n\
+        \n\
+        \tjetsam coalition = {\n\
+        \t\tID = 178753\n\
+        \t\ttype = jetsam\n\
+        \t\tstate = active\n\
+        \t\tactive count = 1\n\
+        \t\tname = dev.looptier.lptr\n\
+        \t}\n\
+        \n\
+        \tspawn type = interactive (4)\n\
+        \tjetsam priority = 40\n\
+        \tjetsam memory limit (active) = (unlimited)\n\
+        \tjetsam memory limit (inactive) = (unlimited)\n\
+        \tjetsamproperties category = daemon\n\
+        \tjetsam thread limit = 32\n\
+        \tcpumon = default\n\
+        \tjob state = running\n\
+        \n\
+        \tproperties = runatload | abandon process group | inferred program\n\
+        }\n";
+
     /// An output with a nested block that opens with `key => {`. The
     /// first-level fields stand after that block. The layout and the
     /// values are made up.
@@ -587,9 +688,10 @@ mod tests {
         );
     }
 
-    /// The parse reads the state, the pid, the last exit, and the program
-    /// of the first level of the real sample. The `state` of a nested
-    /// coalition does not replace the state of the agent.
+    /// The parse reads four fields of the first level of the real sample.
+    /// These are the state, the pid, the last exit, and the program. The
+    /// `state` of a nested coalition does not replace the state of the
+    /// agent.
     ///
     /// Falsification: drop the depth check in `parse_print`. The nested
     /// `state = active` then wins, and the first assertion goes RED.
@@ -632,5 +734,41 @@ mod tests {
         assert_eq!(parse_exit_code("78: EX_CONFIG"), Some(78));
         assert_eq!(parse_exit_code("(never exited)"), None);
         assert_eq!(parse_exit_code(""), None);
+    }
+
+    /// The real sample after a SIGKILL holds `last terminating signal =
+    /// Killed: 9` and no exit code. The parse gives the signal exit 9,
+    /// with the state and the pid of the new process.
+    ///
+    /// Falsification: drop the `last terminating signal` arm of
+    /// `parse_print`. The last exit assertion goes RED.
+    #[test]
+    fn print_parse_reads_the_terminating_signal() {
+        let killed = parse_print(PRINT_KILLED);
+        assert_eq!(killed.last_exit, Some(LastExit::Signal(9)));
+        assert_eq!(killed.state.as_deref(), Some("running"));
+        assert_eq!(killed.pid, Some(20034));
+
+        // A signal wins over an exit code in either order.
+        let both = "gui/501/dev.looptier.lptr = {\n\
+            \tlast exit code = 1\n\
+            \tlast terminating signal = Terminated: 15\n\
+            }\n";
+        assert_eq!(parse_print(both).last_exit, Some(LastExit::Signal(15)));
+        let both = "gui/501/dev.looptier.lptr = {\n\
+            \tlast terminating signal = Terminated: 15\n\
+            \tlast exit code = 1\n\
+            }\n";
+        assert_eq!(parse_print(both).last_exit, Some(LastExit::Signal(15)));
+    }
+
+    /// The signal takes the number after the name of the signal.
+    #[test]
+    fn signal_reads_the_number_after_the_name() {
+        assert_eq!(parse_signal("Killed: 9"), Some(9));
+        assert_eq!(parse_signal("Abort trap: 6"), Some(6));
+        assert_eq!(parse_signal("9"), Some(9));
+        assert_eq!(parse_signal("Killed"), None);
+        assert_eq!(parse_signal(""), None);
     }
 }
