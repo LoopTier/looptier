@@ -474,11 +474,11 @@ fn log_stream_ends_when_the_reader_closes() {
 /// A reader that closes the pipe ends `service logs -f --json` after one
 /// more event.
 ///
-/// The fake `stream` prints 10 events with a 2 s wait after each, and it
+/// The fake `stream` prints 10 events with a 2 s wait after each. It
 /// records each event before its print. The test reads three lines and
 /// closes the pipe. The write of the fourth event then fails in the CLI.
-/// The CLI sends the tool the signal of a closed pipe, so the tool ends
-/// in its wait and prints no fifth event. The command ends within 10 s
+/// The CLI sends the tool the signal of a closed pipe. The tool ends in
+/// its wait and prints no fifth event. The command ends within 10 s
 /// after the close with exit 141, the code of the tool that `SIGPIPE`
 /// ended. The record of the tool holds four events.
 ///

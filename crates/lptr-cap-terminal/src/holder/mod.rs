@@ -2315,7 +2315,7 @@ mod tests {
     /// The case holds a first start of session `gone` at its child start.
     /// A second start of the same session reserves its IDs and panics in
     /// place of its child start. The session then stops and leaves the
-    /// table. The first start still holds the ID: a draw of the table
+    /// table. The first start still holds the ID. A draw of the table
     /// with the ID as its hint gives another ID. The first start passes
     /// after its release and finds its session gone. No hold of the ID
     /// stays after both starts ended: the draw with the hint then gives
@@ -2325,8 +2325,8 @@ mod tests {
     /// The hold of the panicked start then stays, and the assertion on
     /// the last draw goes RED. Give the places back on the drop of a
     /// registered entry too. The held start then gives its hold back
-    /// twice, the count of the ID goes to zero early, and the assertion
-    /// on the draw under the hold goes RED.
+    /// twice. The count of the ID goes to zero early. The assertion on
+    /// the draw under the hold goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_panicked_start_gives_back_one_hold() {
         const HELD: &str = "echo held";

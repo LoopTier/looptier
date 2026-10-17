@@ -999,8 +999,8 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
 /// probe, so the test ends it.
 ///
 /// The sleep ends before the 30 s timeout of `Case::cmd`. A status that
-/// waits for the streams thus ends with exit 0 after 20 s, and the time
-/// assertion is the one that goes RED.
+/// waits for the streams thus ends with exit 0 after 20 s. The time
+/// assertion is then the one that goes RED.
 ///
 /// Falsification: let `read_until` wait with no deadline. The status of
 /// the waiting fake then ends with the sleep, and its time assertion

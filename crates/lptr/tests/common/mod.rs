@@ -1936,8 +1936,8 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
     );
 }
 
-/// The file of the fake `log` in `dir` with the index of each stream
-/// event that the script printed, one line each.
+/// The file of the fake `log` in `dir`. It holds the index of each
+/// stream event that the script printed, one line each.
 fn log_stream_printed(dir: &Path) -> std::path::PathBuf {
     dir.join("log-stream-printed")
 }

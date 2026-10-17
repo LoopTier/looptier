@@ -1870,9 +1870,10 @@ mod tests {
     /// After a feed break the mirror holds session 1. Each confirmation of
     /// this test then meets a broken pipe, as on a connection that the
     /// holder closed. The next feed sends a complete list with session 2
-    /// and one end record, then the lag notice, and the holder closes the
-    /// feed. The feed reads on after the closed confirmation and finds the
-    /// notice. The mirror keeps session 2 and the holder state `running`.
+    /// and one end record, then the lag notice. The holder then closes
+    /// the feed. The feed reads on after the closed confirmation and
+    /// finds the notice. The mirror keeps session 2 and the holder state
+    /// `running`.
     /// It connects again at once, and the ID of the end record waits for
     /// its confirmation. The call gives no answer before the new list: it
     /// waits through the second connect. The new list then runs the feed,

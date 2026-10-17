@@ -404,8 +404,8 @@ pub fn run_tool(tool: &str, args: &[String]) -> Result<LogsOutcome, ManagerError
 /// output. Without `keep` it prints each line when the line arrives.
 ///
 /// A failed read or write stops the copy. The CLI then sends the tool the
-/// signal of a closed pipe and drops its pipe, so the tool ends at once.
-/// A reader such as `head -3` thus ends a stream after one more event:
+/// signal of a closed pipe and drops its pipe. The tool ends at once. A
+/// reader such as `head -3` thus ends a stream after one more event:
 /// the one whose write failed. The exit code of the tool is the result in
 /// each case.
 fn run_piped(
@@ -458,7 +458,7 @@ fn end_tool(child: &mut std::process::Child) {
         return;
     };
     // SAFETY: the pid is the one of this child. The caller has not reaped
-    // it, so the kernel keeps the pid for it, and no other process gets
+    // it. The kernel thus keeps the pid for it, and no other process gets
     // the signal.
     unsafe {
         libc::kill(pid, libc::SIGPIPE);
