@@ -426,7 +426,7 @@ fn log_stream_ends_when_the_reader_closes() {
     let tools = FakeTools::builder()
         .log_tool(FakeLog {
             stream_events: 600,
-            stream_pause: true,
+            stream_pause_ms: 50,
             ..FakeLog::default()
         })
         .write();
@@ -463,6 +463,76 @@ fn log_stream_ends_when_the_reader_closes() {
         status.code(),
         Some(128 + libc::SIGPIPE),
         "the code of the tool"
+    );
+    assert_eq!(
+        tools.records(),
+        vec![stream_call("ndjson")],
+        "one stream call"
+    );
+}
+
+/// A reader that closes the pipe ends `service logs -f --json` after one
+/// more event.
+///
+/// The fake `stream` prints 10 events with a 2 s wait after each, and it
+/// records each event before its print. The test reads three lines and
+/// closes the pipe. The write of the fourth event then fails in the CLI.
+/// The CLI sends the tool the signal of a closed pipe, so the tool ends
+/// in its wait and prints no fifth event. The command ends within 10 s
+/// after the close with exit 141, the code of the tool that `SIGPIPE`
+/// ended. The record of the tool holds four events.
+///
+/// Falsification: in `run_piped`, send no signal after a failed copy.
+/// The tool then ends at its own next write, after one more wait, and the
+/// record holds five events.
+#[test]
+fn log_stream_ends_after_one_more_event_when_the_reader_closes() {
+    let data_dir = TempDir::new().unwrap();
+    let tools = FakeTools::builder()
+        .log_tool(FakeLog {
+            stream_events: 10,
+            stream_pause_ms: 2_000,
+            ..FakeLog::default()
+        })
+        .write();
+    let mut cmd = macos_cmd(&tools, false, data_dir.path());
+    let mut child = cmd
+        .args(["-f", "--json"])
+        .spawn()
+        .expect("the lptr binary must start");
+    let stdout = child.stdout.take().expect("stdout is a pipe");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("read a stream line");
+        assert!(read > 0, "the stream ended early: {lines:?}");
+        lines.push(line.trim_end().to_string());
+    }
+    assert_eq!(lines, events("stream", 1..=3, true), "the first lines");
+    drop(reader);
+
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the command") {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the command did not end within 10 s after the pipe closed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        status.code(),
+        Some(128 + libc::SIGPIPE),
+        "the code of the tool"
+    );
+    assert_eq!(
+        tools.stream_events_printed(),
+        4,
+        "the tool prints the failed event and no more"
     );
     assert_eq!(
         tools.records(),

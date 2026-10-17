@@ -1368,8 +1368,10 @@ pub struct FakeToolsBuilder {
 /// events of [`fake_log_event`], then the trailing record with `ndjson`.
 /// `stream` prints [`FAKE_LOG_FILTERING`] first, then the column header
 /// with `compact`, then `stream_events` events. These lines follow the
-/// output of `log` on macOS 26.6.1. With `stream_pause` the script
-/// waits 50 ms after each stream event.
+/// output of `log` on macOS 26.6.1. With `stream_pause_ms` the script
+/// waits that many milliseconds after each stream event. The script
+/// records the index of each stream event before its print; see
+/// [`FakeTools::stream_events_printed`].
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FakeLog {
@@ -1381,8 +1383,8 @@ pub struct FakeLog {
     pub stream_events: u32,
     /// The exit code of `stream`.
     pub stream_exit: i32,
-    /// A 50 ms wait after each `stream` event.
-    pub stream_pause: bool,
+    /// The wait after each `stream` event, in milliseconds; 0 is no wait.
+    pub stream_pause_ms: u64,
 }
 
 impl Default for FakeLog {
@@ -1392,7 +1394,7 @@ impl Default for FakeLog {
             show_exit: 0,
             stream_events: 2,
             stream_exit: 0,
-            stream_pause: false,
+            stream_pause_ms: 0,
         }
     }
 }
@@ -1934,12 +1936,18 @@ fn write_launchctl(dir: &Path, record: &Path, fake: &FakeLaunchctl) {
     );
 }
 
+/// The file of the fake `log` in `dir` with the index of each stream
+/// event that the script printed, one line each.
+fn log_stream_printed(dir: &Path) -> std::path::PathBuf {
+    dir.join("log-stream-printed")
+}
+
 /// Write the fake `log` of [`FakeToolsBuilder::log_tool`].
 fn write_log(dir: &Path, record: &Path, fake: &FakeLog) {
-    let pause = if fake.stream_pause {
-        "sleep 0.05; "
+    let pause = if fake.stream_pause_ms > 0 {
+        format!("sleep {}; ", fake.stream_pause_ms as f64 / 1000.0)
     } else {
-        ""
+        String::new()
     };
     write_script(
         &dir.join("log"),
@@ -1970,11 +1978,12 @@ fn write_log(dir: &Path, record: &Path, fake: &FakeLog) {
              \x20 printf '%s\\n' '{filtering}'\n\
              \x20 if [ \"$style\" = compact ]; then printf '%s\\n' '{columns}'; fi\n\
              \x20 i=1\n\
-             \x20 while [ $i -le {stream_events} ]; do event stream $i; {pause}i=$((i + 1)); done\n\
+             \x20 while [ $i -le {stream_events} ]; do echo $i >> '{printed}'; event stream $i; {pause}i=$((i + 1)); done\n\
              \x20 exit {stream_exit} ;;\n\
              *) echo \"fake log: unknown arguments: $*\" >&2; exit 64 ;;\n\
              esac\n",
             record = record.display(),
+            printed = log_stream_printed(dir).display(),
             columns = FAKE_LOG_COLUMNS,
             filtering = FAKE_LOG_FILTERING,
             show_events = fake.show_events,
@@ -2049,5 +2058,13 @@ impl FakeTools {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    /// The number of stream events that the fake `log` printed.
+    pub fn stream_events_printed(&self) -> usize {
+        std::fs::read_to_string(log_stream_printed(self.dir.path()))
+            .unwrap_or_default()
+            .lines()
+            .count()
     }
 }
