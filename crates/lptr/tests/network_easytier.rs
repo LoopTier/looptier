@@ -2255,10 +2255,10 @@ fn duplicate_peer_is_a_usage_error() {
     );
 }
 
-/// A Point pair over the lifecycle network. The Controller is the
-/// seed, and the Target is the joiner. The Target offered control over
-/// the network.
-struct LinkedPair {
+/// Two Points over the lifecycle network. The Controller is the seed,
+/// and the Target is the joiner. The Target offered control over the
+/// network.
+struct LinkedPoints {
     controller: tempfile::TempDir,
     target: tempfile::TempDir,
     controller_service: ServiceProcess,
@@ -2266,8 +2266,8 @@ struct LinkedPair {
     target_short: String,
 }
 
-/// Start the pair, join the network, and run the ceremony over it.
-fn linked_pair() -> LinkedPair {
+/// Start the two Points, join the network, and run the ceremony over it.
+fn linked_points() -> LinkedPoints {
     let controller = tempfile::TempDir::new().unwrap();
     let target = tempfile::TempDir::new().unwrap();
     let controller_service = isolated_debug_service(controller.path());
@@ -2301,7 +2301,7 @@ fn linked_pair() -> LinkedPair {
     let target_short = lptr_identity::DeviceId::parse(&target_id)
         .expect("the Device ID of the Target must parse")
         .short();
-    LinkedPair {
+    LinkedPoints {
         controller,
         target,
         controller_service,
@@ -2310,7 +2310,7 @@ fn linked_pair() -> LinkedPair {
     }
 }
 
-impl LinkedPair {
+impl LinkedPoints {
     /// Start one long exec of the Controller over the network path.
     fn start_exec(&self) -> common::watch::WatchChild {
         common::watch::WatchChild::spawn(
@@ -2375,14 +2375,14 @@ fn assert_exec_lost(exec: &mut common::watch::WatchChild) {
 /// count assertion goes RED.
 #[test]
 fn lan_down_ends_the_instance_and_the_sessions() {
-    let pair = linked_pair();
+    let points = linked_points();
     let _holder = common::holders::HolderGuard {
-        data_dir: pair.target.path().to_path_buf(),
+        data_dir: points.target.path().to_path_buf(),
     };
-    let mut exec = pair.start_exec();
+    let mut exec = points.start_exec();
     wait_for_exec_start(&mut exec);
 
-    let down = network(pair.target.path(), &["down", "et-b"]);
+    let down = network(points.target.path(), &["down", "et-b"]);
     let (stdout, stderr) = texts(&down);
     assert!(down.status.success(), "the down must succeed: {stderr}");
     assert!(stdout.contains("stopped"), "the state word: {stdout}");
@@ -2393,21 +2393,21 @@ fn lan_down_ends_the_instance_and_the_sessions() {
     );
     assert_exec_lost(&mut exec);
 
-    let shown = common::easytier::show_json(pair.target.path(), "et-b").expect("the show");
+    let shown = common::easytier::show_json(points.target.path(), "et-b").expect("the show");
     assert_eq!(common::easytier::shown_state(&shown), "stopped", "{shown}");
     assert_eq!(
         shown["virtual_ipv4"],
         serde_json::Value::String(String::new()),
         "{shown}"
     );
-    let entry = common::easytier::registry_entry(pair.target.path(), "et-b").expect("the entry");
+    let entry = common::easytier::registry_entry(points.target.path(), "et-b").expect("the entry");
     assert_eq!(entry["enabled"], serde_json::Value::Bool(false), "{entry}");
     assert!(
-        common::easytier::wait_for_peer_gone(pair.controller.path(), "et-a", JOIN_ADDR, 30),
+        common::easytier::wait_for_peer_gone(points.controller.path(), "et-a", JOIN_ADDR, 30),
         "the seed loses the joiner row"
     );
 
-    let again = network(pair.target.path(), &["down", "et-b"]);
+    let again = network(points.target.path(), &["down", "et-b"]);
     let (stdout, _) = texts(&again);
     assert!(again.status.success(), "a second down exits 0");
     assert!(stdout.contains("stopped"), "{stdout}");
@@ -2416,8 +2416,8 @@ fn lan_down_ends_the_instance_and_the_sessions() {
         Some(0),
         "{stdout}"
     );
-    drop(pair.controller_service);
-    drop(pair.target_service);
+    drop(points.controller_service);
+    drop(points.target_service);
 }
 
 /// A stopped profile stays stopped across a Service restart, and `up`
@@ -2435,20 +2435,20 @@ fn lan_down_ends_the_instance_and_the_sessions() {
 /// RED.
 #[test]
 fn lan_a_stopped_profile_stays_stopped_across_a_restart() {
-    let pair = linked_pair();
-    let down = network(pair.target.path(), &["down", "et-b"]);
+    let points = linked_points();
+    let down = network(points.target.path(), &["down", "et-b"]);
     assert!(down.status.success(), "the down must succeed");
     assert!(
-        common::easytier::wait_for_peer_gone(pair.controller.path(), "et-a", JOIN_ADDR, 30),
+        common::easytier::wait_for_peer_gone(points.controller.path(), "et-a", JOIN_ADDR, 30),
         "the seed loses the joiner row"
     );
-    drop(pair.target_service);
-    let target_service = isolated_debug_service(pair.target.path());
+    drop(points.target_service);
+    let target_service = isolated_debug_service(points.target.path());
     target_service
         .wait_for_log_line("skipped: stopped", std::time::Duration::from_secs(10))
         .expect("the Service logs the skipped profile");
 
-    let list = network(pair.target.path(), &["list"]);
+    let list = network(points.target.path(), &["list"]);
     let (stdout, _) = texts(&list);
     let row = stdout
         .lines()
@@ -2458,7 +2458,7 @@ fn lan_a_stopped_profile_stays_stopped_across_a_restart() {
     assert_eq!(cells.get(2), Some(&"stopped"), "the state cell: {row}");
     assert_eq!(cells.get(3), Some(&"-"), "the address cell: {row}");
     std::thread::sleep(std::time::Duration::from_secs(5));
-    let peers = network(pair.controller.path(), &["peers", "et-a"]);
+    let peers = network(points.controller.path(), &["peers", "et-a"]);
     let (stdout, _) = texts(&peers);
     assert!(
         !stdout.contains(JOIN_ADDR),
@@ -2466,32 +2466,32 @@ fn lan_a_stopped_profile_stays_stopped_across_a_restart() {
     );
 
     // The up starts the stopped profile.
-    let up = network(pair.target.path(), &["up", "et-b"]);
+    let up = network(points.target.path(), &["up", "et-b"]);
     let (stdout, stderr) = texts(&up);
     assert!(
         up.status.success(),
         "the up must succeed: {stdout} {stderr}"
     );
-    let shown = common::easytier::wait_for_state(pair.target.path(), "et-b", &["joined"], 10)
+    let shown = common::easytier::wait_for_state(points.target.path(), "et-b", &["joined"], 10)
         .expect("the show");
     assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
-    let entry = common::easytier::registry_entry(pair.target.path(), "et-b").expect("the entry");
+    let entry = common::easytier::registry_entry(points.target.path(), "et-b").expect("the entry");
     assert_eq!(entry["enabled"], serde_json::Value::Bool(true), "{entry}");
     assert!(
-        common::easytier::wait_for_peer_address(pair.controller.path(), "et-a", JOIN_ADDR, 30),
+        common::easytier::wait_for_peer_address(points.controller.path(), "et-a", JOIN_ADDR, 30),
         "the seed lists the joiner again"
     );
-    let again = network(pair.target.path(), &["up", "et-b"]);
+    let again = network(points.target.path(), &["up", "et-b"]);
     let (stdout, _) = texts(&again);
     assert!(again.status.success(), "a second up exits 0");
     assert!(
         stdout.contains("joined") || stdout.contains("joining"),
         "the second up prints the state word: {stdout}"
     );
-    let after = common::easytier::registry_entry(pair.target.path(), "et-b").expect("the entry");
+    let after = common::easytier::registry_entry(points.target.path(), "et-b").expect("the entry");
     assert_eq!(after, entry, "the second up changes nothing in the file");
     drop(target_service);
-    drop(pair.controller_service);
+    drop(points.controller_service);
 }
 
 /// `up` of a stopped profile starts it; the case of the restart above
@@ -2554,12 +2554,12 @@ fn lan_up_starts_a_stopped_profile() {
 /// name in use, and the exit assertion goes RED.
 #[test]
 fn lan_reconnect_restarts_the_instance() {
-    let pair = linked_pair();
+    let points = linked_points();
     let _holder = common::holders::HolderGuard {
-        data_dir: pair.target.path().to_path_buf(),
+        data_dir: points.target.path().to_path_buf(),
     };
     let mut watch = common::watch::WatchChild::spawn(
-        pair.controller.path(),
+        points.controller.path(),
         &["network", "peers", "et-a", "--watch", "--json"],
         "C",
     );
@@ -2568,10 +2568,10 @@ fn lan_reconnect_restarts_the_instance() {
         snapshot.contains(JOIN_ADDR),
         "the snapshot holds the joiner: {snapshot}"
     );
-    let mut exec = pair.start_exec();
+    let mut exec = points.start_exec();
     wait_for_exec_start(&mut exec);
 
-    let reconnect = network(pair.target.path(), &["reconnect", "et-b"]);
+    let reconnect = network(points.target.path(), &["reconnect", "et-b"]);
     let (stdout, stderr) = texts(&reconnect);
     assert!(
         reconnect.status.success(),
@@ -2594,11 +2594,11 @@ fn lan_reconnect_restarts_the_instance() {
         line.contains("\"added\"") && line.contains(JOIN_ADDR)
     });
     assert!(added.contains("\"added\""), "{added}");
-    let shown = common::easytier::wait_for_state(pair.target.path(), "et-b", &["joined"], 10)
+    let shown = common::easytier::wait_for_state(points.target.path(), "et-b", &["joined"], 10)
         .expect("the show");
     assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
-    drop(pair.controller_service);
-    drop(pair.target_service);
+    drop(points.controller_service);
+    drop(points.target_service);
 }
 
 /// `reconnect` of a stopped profile is refused.
