@@ -3229,8 +3229,8 @@ impl Daemon {
     ///
     /// A profile with the enabled flag off is stopped. The loop records
     /// the stopped state and one `info` line, and it starts no stack.
-    /// That check comes before the type check, so a stopped profile of a
-    /// type that this build left out reads stopped, not error.
+    /// That check comes before the type check. A stopped profile of a
+    /// type that this build left out therefore reads stopped, not error.
     ///
     /// Each join runs on its own blocking thread under
     /// [`NETWORK_JOIN_DEADLINE`]. A profile that never answers records
@@ -3321,7 +3321,7 @@ impl Daemon {
     ///
     /// The join runs on a blocking thread under [`NETWORK_JOIN_DEADLINE`].
     /// On success the stack is in the overlay state with its accept task
-    /// and its peer watch, and the profile state reads joining. A failure
+    /// and its peer watch. The profile state then reads joining. A failure
     /// names its cause; the caller records the state. A type that this
     /// build left out fails as `network add` does.
     ///
@@ -3442,7 +3442,7 @@ impl Daemon {
         let profile_id = profile.id.clone();
         // Give the Tailscale rejoin its own node log record.
         // The blocking rejoin thread offers no cancel point of
-        // its own, so this handle, not the thread result,
+        // its own. This handle, not the thread result, therefore
         // carries the cause after the deadline. The deadline
         // arm also closes the node through this handle. The
         // rejoin needs no secret, so the record holds the
@@ -3458,8 +3458,8 @@ impl Daemon {
         #[cfg(feature = "net-tailscale")]
         let join_log = node_log.clone();
         // Both join calls block the calling thread. Give each
-        // profile its own blocking thread and its own deadline,
-        // so one dead profile cannot hold back the next one.
+        // profile its own blocking thread and its own deadline.
+        // One dead profile then cannot hold back the next one.
         let handle = tokio::task::spawn_blocking(
             move || -> Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> {
                 match network_type {
@@ -3511,8 +3511,8 @@ impl Daemon {
             },
         );
         // The vendored Tailscale up call offers no cancel
-        // point of its own, so the deadline arm closes the node
-        // of the abandoned rejoin.
+        // point of its own. The deadline arm therefore closes
+        // the node of the abandoned rejoin.
         Ok(
             match tokio::time::timeout(NETWORK_JOIN_DEADLINE, handle).await {
                 Ok(Ok(r)) => r,
@@ -3599,8 +3599,9 @@ impl Daemon {
     /// enabled flag, and record the stopped state.
     ///
     /// The Session close waits for the end of the connections under
-    /// [`SESSION_STOP_WAIT`], so the peer reads the end before the stack
-    /// goes. The answer is the number of Sessions that the stop closed. A
+    /// [`SESSION_STOP_WAIT`]. The peer then reads the end before the
+    /// stack goes. The answer is the number of Sessions that the stop
+    /// closed. A
     /// profile without a stack keeps the same path, so a profile in the
     /// error state stops too.
     pub async fn stop_profile(self: &Arc<Self>, profile_id: &str) -> Result<u32, String> {
@@ -3663,8 +3664,9 @@ impl Daemon {
         }
     }
 
-    /// Restart one profile in three steps: close its Sessions, close
-    /// its stack, and start a new stack with a fresh instance.
+    /// Restart one profile in three steps. One: close its Sessions.
+    /// Two: close its stack. Three: start a new stack with a fresh
+    /// instance.
     ///
     /// The answer is the number of Sessions that the restart closed. A
     /// failed start leaves the flag set, records the error state, and
@@ -7503,10 +7505,11 @@ mod tests {
 
     /// The rejoin loop skips a stopped profile before the type check.
     ///
-    /// Two stopped profiles enter the registry: an EasyTier profile and
-    /// a profile of a type that this build does not know. The loop
-    /// records the stopped state for both, calls no join, and writes one
-    /// `info` line per profile with its ID. The injected join result of
+    /// Two stopped profiles enter the registry. One is an EasyTier
+    /// profile. The other has a type that this build does not know. The
+    /// loop records the stopped state for both and calls no join. It
+    /// writes one `info` line per profile with its ID. The injected join
+    /// result of
     /// the EasyTier profile stays in place, so the loop never took it.
     ///
     /// Falsification: move the enabled check of `rejoin_saved_profiles`

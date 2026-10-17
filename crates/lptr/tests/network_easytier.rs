@@ -2045,11 +2045,11 @@ fn wait_for_port_bound(bound: std::time::Duration) -> bool {
 /// The tracer bullet of the lifecycle: `down` then `up` of a seed.
 ///
 /// The seed binds the listener of the lane. The `down` ends the
-/// instance: the command prints the stopped state and zero closed
-/// Sessions, the port no longer accepts, the file holds the flag off,
-/// and `show` reads stopped. The `up` starts a new instance: the
-/// command exits 0, the port accepts again, the file holds the flag
-/// on, and `show` reads joining or joined within 10 s. The case
+/// instance. The command prints the stopped state and zero closed
+/// Sessions. The port no longer accepts, the file holds the flag off,
+/// and `show` reads stopped. The `up` starts a new instance. The
+/// command exits 0, and the port accepts again. The file holds the
+/// flag on, and `show` reads joining or joined within 10 s. The case
 /// records the time from the `up` call to the new bind. That time is
 /// the port release time of the deleted instance plus the start.
 ///
@@ -2197,7 +2197,7 @@ fn lan_add_with_two_peers_dials_both() {
 
 /// A duplicate peer URL is a usage error of the command line.
 ///
-/// Without a Service the command exits 2 with the usage line: a
+/// Without a Service the command exits 2 with the usage line. A
 /// command that sent an IPC request would fail on the socket with
 /// exit 1 instead. With a Service the exit is the same, and the list
 /// shows no profile.
@@ -2255,9 +2255,9 @@ fn duplicate_peer_is_a_usage_error() {
     );
 }
 
-/// A Point pair over the lifecycle network: the Controller is the seed,
-/// the Target is the joiner, and the Target offered control over the
-/// network.
+/// A Point pair over the lifecycle network. The Controller is the
+/// seed, and the Target is the joiner. The Target offered control over
+/// the network.
 struct LinkedPair {
     controller: tempfile::TempDir,
     target: tempfile::TempDir,
@@ -2313,7 +2313,7 @@ fn linked_pair() -> LinkedPair {
 impl LinkedPair {
     /// Start one long exec of the Controller over the network path.
     fn start_exec(&self) -> common::watch::WatchChild {
-        let child = common::watch::WatchChild::spawn(
+        common::watch::WatchChild::spawn(
             self.controller.path(),
             &[
                 "terminal",
@@ -2325,8 +2325,7 @@ impl LinkedPair {
                 "echo started; sleep 30",
             ],
             "C",
-        );
-        child
+        )
     }
 }
 
@@ -2339,7 +2338,7 @@ fn wait_for_exec_start(exec: &mut common::watch::WatchChild) {
 /// The bound of the end of an exec after the Session of its path ends.
 ///
 /// The data plane of the vendored stack sends no FIN when a stream
-/// drops: the socket leaves the interface in silence. The Controller
+/// drops. The socket leaves the interface in silence. The Controller
 /// therefore learns the end through the liveness of the Session, three
 /// idle periods of 15 s. A restart gives a reset from the new instance
 /// at the next ping instead. The bound covers the liveness form.
@@ -2426,8 +2425,8 @@ fn lan_down_ends_the_instance_and_the_sessions() {
 ///
 /// After the `down` the Target Service restarts on the same folder.
 /// `network list` reads stopped with `-` as the address, and the seed
-/// sees no joiner row. `network up` exits 0, the state reads joined
-/// within 10 s, the file holds the flag on, and the seed lists the
+/// sees no joiner row. `network up` exits 0, and the state reads joined
+/// within 10 s. The file holds the flag on, and the seed lists the
 /// joiner again. A second `up` exits 0 with the state word.
 ///
 /// Falsification: move the enabled check of `rejoin_saved_profiles`
@@ -2634,8 +2633,8 @@ fn reconnect_of_a_stopped_profile_is_refused() {
 /// A second seed on the lane port fails its add on the port in use.
 ///
 /// The first Service holds the port. The add of a seed on the second
-/// Service exits 1 with `join_failed` and the address error, and it
-/// leaves no profile.
+/// Service exits 1 with `join_failed` and the address error. It leaves
+/// no profile.
 #[test]
 fn a_second_seed_fails_on_the_port_in_use() {
     let first = tempfile::TempDir::new().unwrap();
@@ -2711,7 +2710,7 @@ fn up_of_a_seed_fails_on_the_port_in_use() {
 /// Two EasyTier profiles in one Service run together.
 ///
 /// Service A holds the seed. Service B holds a joiner toward A under
-/// the network of A, and a second joiner toward A under another
+/// the network of A. It holds a second joiner toward A under another
 /// network ID. Both profiles of B read joining or joined. The first
 /// lists A; the second has no peer, because A is not in that network.
 /// Only A holds a listener: after A stops, nobody holds the port.
@@ -2793,8 +2792,8 @@ fn exit_codes_of_the_management_commands() {
 ///
 /// A Service with `LPTR_TEST_EASYTIER_SEED_PORT` binds the seed
 /// listener on that port, and a joiner that dials it reaches joined.
-/// The case takes the next port after the lane port, so it never
-/// meets the seed of another case of this lane.
+/// The case takes the next port after the lane port. It therefore
+/// never meets the seed of another case of this lane.
 #[test]
 fn the_seed_port_comes_from_the_lane() {
     let port = common::easytier::seed_port() + 1;

@@ -165,9 +165,10 @@ impl HintStore {
 
     /// Save the hint store to disk with mode 0600.
     ///
-    /// The save takes the form of [`replace_file`]: a temporary file in
-    /// the directory of the store, a flush, and one rename over the
-    /// store. A reader of the store therefore sees the old file or the
+    /// The save takes the form of [`replace_file`]. It writes a
+    /// temporary file in the directory of the store, flushes it, and
+    /// renames it over the store. A reader of the store therefore sees
+    /// the old file or the
     /// new file, and never a part of one.
     pub fn save(&self) -> Result<(), std::io::Error> {
         let content = serde_json::to_string_pretty(&self.data)?;

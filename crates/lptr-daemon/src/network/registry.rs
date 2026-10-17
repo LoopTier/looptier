@@ -90,9 +90,10 @@ pub fn read_registry_file(data_dir: &Path) -> Result<Vec<FileProfile>, std::io::
 
 /// Write the registry file to the data directory.
 ///
-/// The write takes the form of the hint store: a temporary file in
-/// the data directory with mode 0600, a flush, and one rename over
-/// the registry file. A reader sees the old file or the new file. A
+/// The write takes the form of the hint store. It writes a temporary
+/// file in the data directory with mode 0600, flushes it, and renames
+/// it over the registry file. A reader sees the old file or the new
+/// file. A
 /// failed write leaves the old file and no temporary file.
 fn write_registry_file(data_dir: &Path, profiles: &[FileProfile]) -> Result<(), std::io::Error> {
     let file = RegistryFile {
@@ -348,7 +349,8 @@ impl Registry {
     ///
     /// Order: Local first, then configured profiles in add order. A
     /// profile without a runtime state reads `stopped` when its flag
-    /// is off, `unsupported` for an unknown type, and `joining` else.
+    /// is off. It reads `unsupported` for an unknown type, and
+    /// `joining` else.
     pub fn profiles(&self) -> Vec<NetworkProfile> {
         let mut result = vec![self.local.clone()];
         for fp in &self.file_profiles {
@@ -610,8 +612,9 @@ mod tests {
         assert_eq!(reloaded.profiles()[1].state, NetworkState::Stopped);
     }
 
-    /// The old `peer` string, the old `peer` array, and the `peers`
-    /// list each give one peer list in the order of the file.
+    /// Each stored form gives one peer list in the order of the file.
+    /// The forms are the old `peer` string, the old `peer` array, and
+    /// the `peers` list.
     #[test]
     fn a_peer_string_and_a_peer_array_both_read() {
         let string = serde_json::json!({ "peer": "tcp://a:21010" });

@@ -42,7 +42,7 @@ close-test-hooks = []
 # of `LPTR_TEST_EASYTIER_DISABLE_P2P`, so a test reaches a peer
 # through a relay. A build without this feature never reads either
 # variable. The `lptr` crate turns the feature on for its own CLI
-# tests, so the service process of a test reads them.
+# tests. The service process of a test then reads them.
 easytier-test-hooks = []
 
 [lints]

@@ -1757,8 +1757,9 @@ impl Daemon {
     /// Close every Session that runs over one network profile.
     ///
     /// The call captures each Session of the profile under the table
-    /// lock, with its command channel, its admission slot, and its
-    /// tracked connections. It then retires each capture as a peer
+    /// lock. A capture holds the command channel, the admission slot,
+    /// and the tracked connections. The call then retires each capture
+    /// as a peer
     /// removal does. A later Session of the same peer with another
     /// identifier stays open. The call then waits for the end of the
     /// captured connections, for `bound` at most. The peer thus reads

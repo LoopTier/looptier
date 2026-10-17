@@ -241,8 +241,8 @@ fn test_seed_port() -> Option<u16> {
 ///
 /// A relay case needs two nodes that reach each other through a third
 /// one only. This hook reads `LPTR_TEST_EASYTIER_DISABLE_P2P`. A value
-/// of `1` sets the `disable_p2p` flag of the instance config, so the
-/// node opens no direct connection to a peer that it learned about.
+/// of `1` sets the `disable_p2p` flag of the instance config. The node
+/// then opens no direct connection to a peer that it learned about.
 ///
 /// The hook stands behind the cargo feature `easytier-test-hooks`, as
 /// [`test_seed_port`] does. A build without that feature never reads
@@ -504,8 +504,8 @@ fn collect_info_sync(inst_name: &str) -> Option<serde_json::Value> {
 /// Build the instance config of one node.
 ///
 /// `peers` holds the URLs that the node dials, in order. A node with
-/// one or more peers binds no listener, so a joiner and a seed can run
-/// on one host together. A node without a peer is a seed: it listens
+/// one or more peers binds no listener. A joiner and a seed can then
+/// run on one host together. A node without a peer is a seed: it listens
 /// on the seed port for the first connection.
 fn instance_config(
     inst_name: &str,
@@ -526,8 +526,8 @@ fn instance_config(
     );
     // The config schema keeps the network name and the secret in a
     // `network_identity` table. The parser ignores an unknown
-    // top-level key, so a top-level name or secret makes the node
-    // join the default network with an empty secret.
+    // top-level key. A top-level name or secret therefore makes the
+    // node join the default network with an empty secret.
     let mut identity = toml::map::Map::new();
     identity.insert(
         "network_name".into(),
@@ -538,9 +538,9 @@ fn instance_config(
     if peers.is_empty() {
         // A seed has no peer to dial, so it must listen for the
         // first connection. The config schema has no listener
-        // default; the port 11010 default belongs to the
-        // command-line launcher only, and the embedded stack
-        // uses its own port.
+        // default. The port 11010 default belongs to the
+        // command-line launcher only. The embedded stack uses
+        // its own port.
         //
         // Caveat: two seeds on one host contend for this port.
         // The bind happens after the start call returns, so the
