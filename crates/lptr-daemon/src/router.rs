@@ -2329,15 +2329,17 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     };
     // Clone the profile data under the lock, then drop the guard
     // before any .await point.
-    let (profile, file_profile_params) = {
+    let (profile, file_profile_params, enabled) = {
         let reg = match daemon.network_registry().lock() {
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
         match reg.find_by_name(&sp.network) {
             Some(p) => {
-                let fp_params = reg.file_profile(&p.id).and_then(|fp| fp.params.clone());
-                (p, fp_params)
+                let entry = reg.file_profile(&p.id);
+                let fp_params = entry.and_then(|fp| fp.params.clone());
+                let enabled = entry.is_none_or(|fp| fp.enabled);
+                (p, fp_params, enabled)
             }
             None => {
                 let known = reg.known_names().join(", ");
@@ -2456,13 +2458,27 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 .unwrap_or_else(|_| (fallback_ip, fallback_st, String::new(), String::new())),
                 None => (fallback_ip, fallback_st, String::new(), String::new()),
             };
-            // Read the network name from the stored config params.
-            let network_name = file_profile_params
-                .as_ref()
-                .and_then(|p| p.get("network_id"))
+            // Read the network name, the address setting, and the
+            // peer list from the stored config params.
+            let params = file_profile_params.unwrap_or_default();
+            let network_name = params
+                .get("network_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let address = params
+                .get("address")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .to_string();
+            let peers = crate::network::registry::peer_urls(&params)
+                .into_iter()
+                .map(|url| lptr_ipc::NetworkPeerDial {
+                    url,
+                    status: None,
+                    cause: None,
+                })
+                .collect();
             lptr_ipc::NetworkShowResult::Easytier(lptr_ipc::NetworkShowEasytier {
                 network_type: "easytier".to_string(),
                 state: state_word,
@@ -2470,6 +2486,9 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 hostname,
                 network_name,
                 node_version,
+                enabled,
+                address,
+                peers,
             })
         }
         crate::network::NetworkType::Unknown(_) => {
@@ -2592,6 +2611,9 @@ pub(crate) fn peer_rows(
             name: p.name,
             address: p.address,
             presence: p.presence,
+            path: None,
+            relay: None,
+            latency_ms: None,
         })
         .collect()
 }

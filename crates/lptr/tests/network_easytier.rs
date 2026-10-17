@@ -1401,6 +1401,7 @@ fn lan_add_failure_reports_the_stack_reason() {
             hostname: None,
             network_id: Some(network_name.to_string()),
             peer: Some("not-a-url".to_string()),
+            peers: None,
             address: Some("auto".to_string()),
         }),
     })
@@ -1491,6 +1492,7 @@ fn lan_occupied_listener_port_fails_the_add() {
             hostname: None,
             network_id: Some(network_name.to_string()),
             peer: None,
+            peers: None,
             address: Some(SEED_ADDR.to_string()),
         }),
     })

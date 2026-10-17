@@ -3589,6 +3589,9 @@ mod tests {
             name: "node".to_string(),
             address: address.to_string(),
             presence: presence.to_string(),
+            path: None,
+            relay: None,
+            latency_ms: None,
         };
         let before = [row("100.64.0.1", "online"), row("100.64.0.2", "online")];
         let after = [row("100.64.0.2", "offline"), row("100.64.0.3", "online")];

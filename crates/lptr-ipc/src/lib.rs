@@ -407,6 +407,9 @@ pub const ERR_PEERS_LOCAL: &str = "peers_local";
 pub const ERR_DUPLICATE_NAME: &str = "duplicate_name";
 /// Error code: the network add join failed.
 pub const ERR_JOIN_FAILED: &str = "join_failed";
+/// Error code: the command needs a network profile with its enabled
+/// flag, and the profile is stopped.
+pub const ERR_NETWORK_STOPPED: &str = "network_stopped";
 /// Error code: the working directory of the command does not exist.
 pub const ERR_CWD_MISSING: &str = "cwd_missing";
 /// Error code: the Service user cannot read the working directory.
@@ -619,6 +622,18 @@ pub const CMD_NETWORK_SHOW: &str = "network_show";
 pub const CMD_NETWORK_PEERS: &str = "network_peers";
 /// Command name: add a network profile.
 pub const CMD_NETWORK_ADD: &str = "network_add";
+/// Command name: change the settings of a network profile.
+///
+/// A change on a profile with the enabled flag restarts its instance.
+pub const CMD_NETWORK_SET: &str = "network_set";
+/// Command name: start the instance of a stopped network profile.
+pub const CMD_NETWORK_UP: &str = "network_up";
+/// Command name: stop the instance of a network profile and mark it.
+pub const CMD_NETWORK_DOWN: &str = "network_down";
+/// Command name: restart the instance of an enabled network profile.
+pub const CMD_NETWORK_RECONNECT: &str = "network_reconnect";
+/// Command name: remove a network profile with its state and hints.
+pub const CMD_NETWORK_REMOVE: &str = "network_remove";
 /// Command name: run one command on a Point.
 ///
 /// The reply is a stream: zero or more updates and one final.
@@ -772,6 +787,11 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_NETWORK_SHOW,
     CMD_NETWORK_PEERS,
     CMD_NETWORK_ADD,
+    CMD_NETWORK_SET,
+    CMD_NETWORK_UP,
+    CMD_NETWORK_DOWN,
+    CMD_NETWORK_RECONNECT,
+    CMD_NETWORK_REMOVE,
     CMD_TERMINAL_EXEC,
     CMD_TERMINAL_NEW,
     CMD_TERMINAL_ATTACH,
@@ -1176,12 +1196,83 @@ pub struct NetworkAddExtraParams {
     /// The EasyTier network ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_id: Option<String>,
-    /// The EasyTier peer URL.
+    /// The EasyTier peer URL of an older client.
+    ///
+    /// A client of this version sends `peers`. The Service reads
+    /// `peers` first, and this field when `peers` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
+    /// The EasyTier peer URLs, in the order of the command line.
+    ///
+    /// An empty list makes the profile a seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Vec<String>>,
     /// The EasyTier virtual address (auto or a CIDR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+}
+
+/// Parameters for the `network_set` command.
+///
+/// Every field but `network` is optional. A request without a field
+/// to change gets the invalid-params error. The `secret` crosses the
+/// IPC socket one time, as the `network_add` secret does.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NetworkSetParams {
+    /// The network profile ID or display name.
+    pub network: String,
+    /// The new display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The new network secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// The new peer list. It replaces the whole list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Vec<String>>,
+    /// The new virtual address (auto or a CIDR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+impl std::fmt::Debug for NetworkSetParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkSetParams")
+            .field("network", &self.network)
+            .field("name", &self.name)
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
+            .field("peers", &self.peers)
+            .field("address", &self.address)
+            .finish()
+    }
+}
+
+/// Parameters for `network_up`, `network_down`, `network_reconnect`,
+/// and `network_remove`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkLifecycleParams {
+    /// The network profile ID or display name.
+    pub network: String,
+}
+
+/// The result of `network_set`, `network_up`, `network_down`,
+/// `network_reconnect`, and `network_remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkLifecycleResult {
+    /// The profile ID.
+    pub id: String,
+    /// The display name after the command.
+    pub name: String,
+    /// The state word after the command. A removed profile has none.
+    pub state: String,
+    /// The number of Sessions over the profile that the command closed.
+    pub sessions_closed: u32,
+    /// Whether the command restarted the instance.
+    pub restarted: bool,
+    /// The fields that `network_set` changed. Empty for the other
+    /// commands.
+    #[serde(default)]
+    pub changed: Vec<String>,
 }
 
 /// The result of `network_add`.
@@ -1289,6 +1380,39 @@ pub struct NetworkShowEasytier {
     pub network_name: String,
     /// The node version.
     pub node_version: String,
+    /// The enabled flag of the profile.
+    ///
+    /// An older Service sends no flag, and the profile then reads as
+    /// enabled.
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
+    /// The address setting of the profile: `auto` or a CIDR.
+    #[serde(default)]
+    pub address: String,
+    /// One row per peer URL of the profile, in the order of the file.
+    #[serde(default)]
+    pub peers: Vec<NetworkPeerDial>,
+}
+
+/// The value of an absent `enabled` field.
+fn enabled_default() -> bool {
+    true
+}
+
+/// One peer URL of an EasyTier profile with its dial status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkPeerDial {
+    /// The peer URL of the profile.
+    pub url: String,
+    /// The connector word of the URL while the instance runs:
+    /// `connected`, `connecting`, or `disconnected`. Absent without an
+    /// instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The error text of the newest connect error of the URL. Absent
+    /// for a URL without such an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 /// The result of `network_show`. The variant depends on the network type.
@@ -1315,6 +1439,18 @@ pub struct NetworkPeerRow {
     pub address: String,
     /// A presence hint word.
     pub presence: String,
+    /// The path kind: `direct` or `relay`. `None` when the node gives
+    /// no path.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The host name of the next hop of a relayed peer. `None` for a
+    /// direct peer and for a node that gives no path.
+    #[serde(default)]
+    pub relay: Option<String>,
+    /// The latency to the peer in whole milliseconds. `None` without
+    /// a value.
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
 }
 
 /// The result of `network_peers`.
@@ -2988,12 +3124,54 @@ mod tests {
             ERR_PEERS_LOCAL,
             ERR_DUPLICATE_NAME,
             ERR_JOIN_FAILED,
+            ERR_NETWORK_STOPPED,
         ];
         for code in codes {
             for word in retired {
                 assert!(!code.contains(word), "code holds {word}: {code}");
             }
         }
+    }
+
+    /// The five network management commands are in the request kinds.
+    ///
+    /// The router dispatches from [`REQUEST_KINDS`]. A kind outside the
+    /// list gets the unknown-command error, so the five names must be
+    /// in it. The names carry the `network_` stem.
+    ///
+    /// Falsification: drop `CMD_NETWORK_RECONNECT` from `REQUEST_KINDS`.
+    /// The list assertion then goes RED.
+    #[test]
+    fn request_kinds_hold_the_network_management_commands() {
+        let kinds = [
+            CMD_NETWORK_SET,
+            CMD_NETWORK_UP,
+            CMD_NETWORK_DOWN,
+            CMD_NETWORK_RECONNECT,
+            CMD_NETWORK_REMOVE,
+        ];
+        assert_eq!(
+            kinds,
+            [
+                "network_set",
+                "network_up",
+                "network_down",
+                "network_reconnect",
+                "network_remove",
+            ]
+        );
+        for kind in kinds {
+            assert!(
+                REQUEST_KINDS.contains(&kind),
+                "the IPC surface must serve {kind}"
+            );
+        }
+        let network_kinds = REQUEST_KINDS
+            .iter()
+            .filter(|kind| kind.starts_with("network_"))
+            .count();
+        assert_eq!(network_kinds, 10, "the network group holds ten kinds");
+        assert_eq!(ERR_NETWORK_STOPPED, "network_stopped");
     }
 
     /// Encode and decode a Request envelope through the frame codec.
@@ -3374,6 +3552,9 @@ mod tests {
                 name: "node".to_string(),
                 address: "198.51.100.2".to_string(),
                 presence: "online".to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             }],
         };
         let body = encode_body(&old).expect("the old payload must encode");
@@ -3397,6 +3578,9 @@ mod tests {
                 name: "node".to_string(),
                 address: "198.51.100.2".to_string(),
                 presence: "online".to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             }],
             state: "joined".to_string(),
         };
@@ -3424,6 +3608,9 @@ mod tests {
                 name: "node".to_string(),
                 address: "198.51.100.2".to_string(),
                 presence: "online".to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             }],
             state: "joined".to_string(),
         };
