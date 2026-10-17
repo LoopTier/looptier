@@ -166,6 +166,7 @@ error-peers-local = `network peers` does not apply to local. Use `point discover
 error-secret-empty = the secret is empty; pipe it to stdin
 error-duplicate-name = a profile named "{ $name }" already exists
 error-join-failed = join failed: { $detail }
+usage-network-duplicate-peer = the peer URL { $url } appears twice
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = dog

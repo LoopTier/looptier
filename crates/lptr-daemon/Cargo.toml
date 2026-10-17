@@ -23,6 +23,8 @@ test-util = [
 ]
 # Pass the slow-close test hook of the transport crate through.
 close-test-hooks = ["lptr-transport/close-test-hooks"]
+# Pass the EasyTier test knobs of the transport crate through.
+easytier-test-hooks = ["lptr-transport/easytier-test-hooks"]
 
 [lints]
 workspace = true

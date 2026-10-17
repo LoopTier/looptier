@@ -18,6 +18,15 @@ close-test-hooks = [
     "lptr-daemon/close-test-hooks",
     "lptr-transport/close-test-hooks",
 ]
+# Pass the EasyTier test knobs of the transport crate through. The
+# dev dependency below turns the feature on for the tests of this
+# crate, and for no other build. The `lptr` binary of a release build
+# therefore never reads `LPTR_TEST_EASYTIER_SEED_PORT` or
+# `LPTR_TEST_EASYTIER_DISABLE_P2P`.
+easytier-test-hooks = [
+    "lptr-daemon/easytier-test-hooks",
+    "lptr-transport/easytier-test-hooks",
+]
 # Pass the slow-save test hook of the trust crate through. The dev
 # dependency below turns the feature on for the tests of this crate,
 # and for no other build. The `lptr` binary of a release build
@@ -97,6 +106,7 @@ assert_cmd = "2"
 lptr-grid = { path = "../lptr-grid", features = ["test-util"] }
 lptr = { path = ".", default-features = false, features = [
     "close-test-hooks",
+    "easytier-test-hooks",
     "test-util",
 ] }
 fluent-bundle = "0.16.0"

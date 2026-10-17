@@ -76,10 +76,6 @@ pub enum NetworkState {
     /// The node needs an auth key (first start or expired key).
     NeedsAuth,
 
-    // -- EasyTier embedded states --
-    /// The instance is connecting to its peer(s).
-    Connecting,
-
     // -- Local states --
     /// Wi-Fi path is active.
     Wifi,
@@ -110,7 +106,6 @@ impl std::fmt::Display for NetworkState {
             Self::Joining => "joining",
             Self::WaitingForApproval => "waiting-for-approval",
             Self::NeedsAuth => "needs-auth",
-            Self::Connecting => "connecting",
             Self::Wifi => "wifi",
             Self::Ethernet => "ethernet",
             Self::NoPointNearby => "no-point-nearby",
@@ -179,7 +174,7 @@ mod tests {
             "waiting-for-approval"
         );
         assert_eq!(NetworkState::NeedsAuth.to_string(), "needs-auth");
-        assert_eq!(NetworkState::Connecting.to_string(), "connecting");
+        assert_eq!(NetworkState::Stopped.to_string(), "stopped");
         assert_eq!(NetworkState::Error.to_string(), "error");
         assert_eq!(NetworkState::Unsupported.to_string(), "unsupported");
     }

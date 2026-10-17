@@ -3389,19 +3389,13 @@ impl Daemon {
                                     .get("network_id")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("");
-                                let peer = params.get("peer").and_then(|v| {
-                                    v.as_str().or_else(|| {
-                                        v.as_array()
-                                            .and_then(|a| a.first())
-                                            .and_then(|v| v.as_str())
-                                    })
-                                });
+                                let peers = network::registry::peer_urls(&params);
                                 let addr = params.get("address").and_then(|v| v.as_str());
                                 lptr_transport::easytier::EasytierNode::join(
                                     &profile_id,
                                     net_id,
                                     &secret,
-                                    peer,
+                                    &peers,
                                     addr,
                                 )
                                 .map(|n| {

@@ -1616,8 +1616,8 @@ fn assert_profiles_stay_isolated(seed: Identity<'_>, joiner: Identity<'_>) {
     // route and no peer.
     let show1_out = show_output(tmp1.path(), seed.name);
     assert!(
-        show1_out.contains("connecting"),
-        "the seed must stay connecting: {show1_out}"
+        show1_out.contains("joining"),
+        "the seed must stay joining: {show1_out}"
     );
     let peers1 = lptr_cmd(tmp1.path())
         .env("LC_ALL", "C")

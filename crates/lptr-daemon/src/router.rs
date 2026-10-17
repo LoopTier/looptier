@@ -1825,12 +1825,39 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             .collect::<String>()
     );
 
-    // Add to the registry.
-    let extra_params = ap
+    // The peer list of an EasyTier profile. A client of this version
+    // sends `peers`; an older client sends one `peer`. The file holds
+    // the list form. A URL that appears twice is a parameter error.
+    let peers: Vec<String> = ap
         .params
         .as_ref()
-        .and_then(|p| serde_json::to_value(p).ok());
+        .and_then(|p| {
+            p.peers
+                .clone()
+                .or_else(|| p.peer.clone().map(|url| vec![url]))
+        })
+        .unwrap_or_default();
+    if let Some(url) = duplicate_peer(&peers) {
+        let mut args = BTreeMap::new();
+        args.insert("detail".to_string(), format!("duplicate peer {url}"));
+        return ServerMsg::err(IpcError::with_args(
+            "invalid_params",
+            "error-invalid-params",
+            args,
+        ));
+    }
+    let stored_params = ap.params.clone().map(|mut p| {
+        if ap.network_type == "easytier" {
+            p.peer = None;
+            p.peers = Some(peers.clone());
+        }
+        p
+    });
 
+    // Add to the registry.
+    let extra_params = stored_params
+        .as_ref()
+        .and_then(|p| serde_json::to_value(p).ok());
     {
         let mut reg = match daemon.network_registry().lock() {
             Ok(g) => g,
@@ -2004,10 +2031,9 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                         .and_then(|p| p.network_id.as_deref())
                         .unwrap_or("");
                     let secret = join_secret.as_deref().unwrap_or("");
-                    let peer = join_params.as_ref().and_then(|p| p.peer.as_deref());
                     let address = join_params.as_ref().and_then(|p| p.address.as_deref());
                     lptr_transport::easytier::EasytierNode::join(
-                        &join_id, network_id, secret, peer, address,
+                        &join_id, network_id, secret, &peers, address,
                     )
                     .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
                 }
@@ -2015,7 +2041,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                     // The type was validated earlier; this arm handles
                     // the case when the feature is compiled out. The
                     // discard keeps the captures live in that build.
-                    let _ = (&join_params, &join_secret, &join_id, &state_dir);
+                    let _ = (&join_params, &join_secret, &join_id, &state_dir, &peers);
                     Err(lptr_transport::TransportError::UnknownNetwork {
                         name: join_type.clone(),
                     })
@@ -2129,6 +2155,15 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             ))
         }
     }
+}
+
+/// The first peer URL that appears twice in a list, if any.
+pub(crate) fn duplicate_peer(peers: &[String]) -> Option<&str> {
+    peers
+        .iter()
+        .enumerate()
+        .find(|(index, url)| peers[..*index].contains(url))
+        .map(|(_, url)| url.as_str())
 }
 
 /// Build the detail text of a failed network join.

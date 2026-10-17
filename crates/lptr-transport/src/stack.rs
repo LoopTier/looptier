@@ -31,14 +31,12 @@ pub struct OverlayPeer {
 pub enum StackState {
     /// The node has joined the network and is reachable.
     Joined,
-    /// The node is connecting to the control server or peer.
+    /// The node is connecting to the control server or to its peers.
     Joining,
     /// The node awaits admin approval.
     WaitingForApproval,
     /// The node needs an auth key.
     NeedsAuth,
-    /// The node is connecting to its peers (EasyTier).
-    Connecting,
     /// The stack hit an error.
     Error(String),
 }
@@ -197,7 +195,6 @@ impl std::fmt::Display for StackState {
             Self::Joining => write!(f, "joining"),
             Self::WaitingForApproval => write!(f, "waiting-for-approval"),
             Self::NeedsAuth => write!(f, "needs-auth"),
-            Self::Connecting => write!(f, "connecting"),
             Self::Error(msg) => write!(f, "error: {msg}"),
         }
     }

@@ -796,9 +796,10 @@ enum NetworkAddKind {
         /// Read the network secret from stdin.
         #[arg(long)]
         secret_stdin: bool,
-        /// A peer URL to connect to.
-        #[arg(long)]
-        peer: Option<String>,
+        /// A peer URL to connect to. Repeat the flag for more peers.
+        /// Without a peer the profile is the first node of the network.
+        #[arg(long, value_name = "url")]
+        peer: Vec<String>,
         /// The virtual address: "auto" or a CIDR.
         #[arg(long, default_value = "auto")]
         address: String,
@@ -3710,6 +3711,15 @@ fn cmd_grant_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliEr
     })
 }
 
+/// The first peer URL that appears twice in a list, if any.
+fn duplicate_peer(peers: &[String]) -> Option<&str> {
+    peers
+        .iter()
+        .enumerate()
+        .find(|(index, url)| peers[..*index].contains(url))
+        .map(|(_, url)| url.as_str())
+}
+
 /// `lptr network add tailscale|easytier`: read the secret from stdin,
 /// send `network_add` over IPC.
 fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Result<(), CliError> {
@@ -3741,19 +3751,31 @@ fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Resu
             secret_stdin,
             peer,
             address,
-        } => (
-            "easytier".to_string(),
-            name.clone(),
-            *secret_stdin,
-            NetworkAddExtraParams {
-                control_server: None,
-                hostname: None,
-                network_id: Some(network_id.clone()),
-                peer: None,
-                peers: Some(peer.iter().cloned().collect()),
-                address: Some(address.clone()),
-            },
-        ),
+        } => {
+            // A URL that appears twice is a usage error. The check
+            // runs before any IPC call.
+            if let Some(url) = duplicate_peer(peer) {
+                eprintln!(
+                    "{}: {}",
+                    cat.error_prefix(),
+                    cat.get1("usage-network-duplicate-peer", "url", url)
+                );
+                process::exit(lptr_ipc::EXIT_CODE_USAGE);
+            }
+            (
+                "easytier".to_string(),
+                name.clone(),
+                *secret_stdin,
+                NetworkAddExtraParams {
+                    control_server: None,
+                    hostname: None,
+                    network_id: Some(network_id.clone()),
+                    peer: None,
+                    peers: Some(peer.clone()),
+                    address: Some(address.clone()),
+                },
+            )
+        }
     };
 
     // Read the secret from stdin when requested.

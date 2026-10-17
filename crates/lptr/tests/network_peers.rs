@@ -682,10 +682,10 @@ fn lan_connecting_state_empty_peers() {
     assert!(show.status.success(), "show must succeed");
     let show_out = String::from_utf8_lossy(&show.stdout);
     // The peer is unreachable by construction, so the state must be
-    // connecting -- not joined.
+    // joining -- not joined.
     assert!(
-        show_out.contains("connecting"),
-        "profile with unreachable peer must show connecting: {show_out}"
+        show_out.contains("joining"),
+        "profile with unreachable peer must show joining: {show_out}"
     );
 
     // network peers must return an empty list together with the state.
@@ -709,8 +709,8 @@ fn lan_connecting_state_empty_peers() {
     // reason for the empty list in the same output.
     assert_eq!(
         detail_field(&peers_out, "State").as_deref(),
-        Some("connecting"),
-        "the empty peer list must carry the connecting state: {peers_out}"
+        Some("joining"),
+        "the empty peer list must carry the joining state: {peers_out}"
     );
     assert!(
         peers_out.contains("no network peers"),

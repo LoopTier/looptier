@@ -194,14 +194,69 @@ const START_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// The poll step of the start check.
 const START_CHECK_STEP: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// The listener URL of a seed instance.
+/// The listener port of a seed instance.
 ///
 /// A seed waits for the first connection, so it must listen. The port
 /// is 21010, not the EasyTier default port 11010. A host can run an
 /// EasyTier tool of its own on the default port, and the two listeners
 /// contend for it. The embedded stack owns its port instead. A joiner
 /// dials the seed by URL, so the port choice breaks no interop.
-const SEED_LISTENER: &str = "tcp://0.0.0.0:21010";
+const SEED_PORT: u16 = 21010;
+
+/// The listener URL of a seed instance.
+///
+/// The port is [`SEED_PORT`], or the port of the test lane under the
+/// test feature (see [`test_seed_port`]).
+fn seed_listener() -> String {
+    format!("tcp://0.0.0.0:{}", test_seed_port().unwrap_or(SEED_PORT))
+}
+
+/// The seed port of a test lane (test hook).
+///
+/// Two test lanes on one host each need a seed of their own, and two
+/// seeds cannot share one port. This hook reads the port of the lane
+/// from `LPTR_TEST_EASYTIER_SEED_PORT`. The seed listener of the
+/// instance then binds that port.
+///
+/// The hook stands behind the cargo feature `easytier-test-hooks`. A
+/// build without that feature holds the empty function below. It
+/// never reads the variable. The feature is a test feature. A shipped
+/// build must leave it off.
+#[cfg(any(test, feature = "easytier-test-hooks"))]
+fn test_seed_port() -> Option<u16> {
+    std::env::var("LPTR_TEST_EASYTIER_SEED_PORT")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The seed port hook of a build without the test feature.
+#[cfg(not(any(test, feature = "easytier-test-hooks")))]
+fn test_seed_port() -> Option<u16> {
+    None
+}
+
+/// Report whether a test turned the direct connections off (test hook).
+///
+/// A relay case needs two nodes that reach each other through a third
+/// one only. This hook reads `LPTR_TEST_EASYTIER_DISABLE_P2P`. A value
+/// of `1` sets the `disable_p2p` flag of the instance config, so the
+/// node opens no direct connection to a peer that it learned about.
+///
+/// The hook stands behind the cargo feature `easytier-test-hooks`, as
+/// [`test_seed_port`] does. A build without that feature never reads
+/// the variable.
+#[cfg(any(test, feature = "easytier-test-hooks"))]
+fn test_disable_p2p() -> bool {
+    std::env::var("LPTR_TEST_EASYTIER_DISABLE_P2P").is_ok_and(|value| value.trim() == "1")
+}
+
+/// The p2p hook of a build without the test feature.
+#[cfg(not(any(test, feature = "easytier-test-hooks")))]
+fn test_disable_p2p() -> bool {
+    false
+}
 
 /// Read the last FFI error message.
 ///
@@ -365,7 +420,7 @@ fn peer_row(
 fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate {
     PeerUpdate {
         state: if routes.is_empty() {
-            StackState::Connecting
+            StackState::Joining
         } else {
             StackState::Joined
         },
@@ -446,13 +501,108 @@ fn collect_info_sync(inst_name: &str) -> Option<serde_json::Value> {
     .flatten()
 }
 
+/// Build the instance config of one node.
+///
+/// `peers` holds the URLs that the node dials, in order. A node with
+/// one or more peers binds no listener, so a joiner and a seed can run
+/// on one host together. A node without a peer is a seed: it listens
+/// on the seed port for the first connection.
+fn instance_config(
+    inst_name: &str,
+    instance_id: &[u8; 16],
+    network_name: &str,
+    secret: &str,
+    peers: &[String],
+    virtual_addr: Option<&str>,
+) -> toml::map::Map<String, toml::Value> {
+    let mut config = toml::map::Map::new();
+    config.insert(
+        "instance_name".into(),
+        toml::Value::String(inst_name.into()),
+    );
+    config.insert(
+        "instance_id".into(),
+        toml::Value::String(uuid_text(instance_id)),
+    );
+    // The config schema keeps the network name and the secret in a
+    // `network_identity` table. The parser ignores an unknown
+    // top-level key, so a top-level name or secret makes the node
+    // join the default network with an empty secret.
+    let mut identity = toml::map::Map::new();
+    identity.insert(
+        "network_name".into(),
+        toml::Value::String(network_name.into()),
+    );
+    identity.insert("network_secret".into(), toml::Value::String(secret.into()));
+    config.insert("network_identity".into(), toml::Value::Table(identity));
+    if peers.is_empty() {
+        // A seed has no peer to dial, so it must listen for the
+        // first connection. The config schema has no listener
+        // default; the port 11010 default belongs to the
+        // command-line launcher only, and the embedded stack
+        // uses its own port.
+        //
+        // Caveat: two seeds on one host contend for this port.
+        // The bind happens after the start call returns, so the
+        // second seed fails later. The start check of the join
+        // reads that failure and turns it into a join error.
+        config.insert(
+            "listeners".into(),
+            toml::Value::Array(vec![toml::Value::String(seed_listener())]),
+        );
+    } else {
+        // The schema wants an array of peer tables, each with a
+        // `uri` key. An array of strings fails to parse. The node
+        // dials every URL of the list.
+        let tables = peers
+            .iter()
+            .map(|url| {
+                let mut peer = toml::map::Map::new();
+                peer.insert("uri".into(), toml::Value::String(url.clone()));
+                toml::Value::Table(peer)
+            })
+            .collect();
+        config.insert("peer".into(), toml::Value::Array(tables));
+        // A joiner dials out only. It binds no listener, so a
+        // joiner and a seed can run on one host together.
+        config.insert("listeners".into(), toml::Value::Array(Vec::new()));
+    }
+    match virtual_addr {
+        // A CIDR or a plain address pins the virtual address.
+        Some(addr) if addr != "auto" => {
+            config.insert("ipv4".into(), toml::Value::String(addr.into()));
+        }
+        // "auto" asks for automatic assignment. The stack assigns
+        // an address through its own DHCP mechanism, which stays
+        // off by default.
+        _ => {
+            config.insert("dhcp".into(), toml::Value::Boolean(true));
+        }
+    }
+    let mut flags = toml::map::Map::new();
+    flags.insert("no_tun".into(), toml::Value::Boolean(true));
+    flags.insert("use_smoltcp".into(), toml::Value::Boolean(true));
+    // The stack binds every outgoing socket to the physical
+    // interface when this flag stays at its default. That bind
+    // makes a loopback dial time out.
+    flags.insert("bind_device".into(), toml::Value::Boolean(false));
+    if test_disable_p2p() {
+        flags.insert("disable_p2p".into(), toml::Value::Boolean(true));
+    }
+    config.insert("flags".into(), toml::Value::Table(flags));
+    config
+}
+
 impl EasytierNode {
     /// Start a new embedded EasyTier instance.
+    ///
+    /// `peers` holds the URLs that the instance dials, in order. An
+    /// empty list makes the instance a seed with the seed listener.
     pub fn join(
         inst_name: &str,
         network_name: &str,
         secret: &str,
-        peer_url: Option<&str>,
+        peers: &[String],
         virtual_addr: Option<&str>,
     ) -> Result<Self, TransportError> {
         if inst_name.contains('\0') || network_name.contains('\0') || secret.contains('\0') {
@@ -466,77 +616,14 @@ impl EasytierNode {
         }
 
         let instance_id = new_instance_id()?;
-        let mut config = toml::map::Map::new();
-        config.insert(
-            "instance_name".into(),
-            toml::Value::String(inst_name.into()),
+        let config = instance_config(
+            inst_name,
+            &instance_id,
+            network_name,
+            secret,
+            peers,
+            virtual_addr,
         );
-        config.insert(
-            "instance_id".into(),
-            toml::Value::String(uuid_text(&instance_id)),
-        );
-        // The config schema keeps the network name and the secret in a
-        // `network_identity` table. The parser ignores an unknown
-        // top-level key, so a top-level name or secret makes the node
-        // join the default network with an empty secret.
-        let mut identity = toml::map::Map::new();
-        identity.insert(
-            "network_name".into(),
-            toml::Value::String(network_name.into()),
-        );
-        identity.insert("network_secret".into(), toml::Value::String(secret.into()));
-        config.insert("network_identity".into(), toml::Value::Table(identity));
-        match peer_url {
-            Some(url) => {
-                // The schema wants an array of peer tables, each with a
-                // `uri` key. An array of strings fails to parse.
-                let mut peer = toml::map::Map::new();
-                peer.insert("uri".into(), toml::Value::String(url.into()));
-                config.insert(
-                    "peer".into(),
-                    toml::Value::Array(vec![toml::Value::Table(peer)]),
-                );
-                // A joiner dials out only. It binds no listener, so a
-                // joiner and a seed can run on one host together.
-                config.insert("listeners".into(), toml::Value::Array(Vec::new()));
-            }
-            None => {
-                // A seed has no peer to dial, so it must listen for the
-                // first connection. The config schema has no listener
-                // default; the port 11010 default belongs to the
-                // command-line launcher only, and the embedded stack
-                // uses its own port.
-                //
-                // Caveat: two seeds on one host contend for this port.
-                // The bind happens after the start call returns, so the
-                // second seed fails later. The start check below reads
-                // that failure and turns it into a join error.
-                config.insert(
-                    "listeners".into(),
-                    toml::Value::Array(vec![toml::Value::String(SEED_LISTENER.into())]),
-                );
-            }
-        }
-        match virtual_addr {
-            // A CIDR or a plain address pins the virtual address.
-            Some(addr) if addr != "auto" => {
-                config.insert("ipv4".into(), toml::Value::String(addr.into()));
-            }
-            // "auto" asks for automatic assignment. The stack assigns
-            // an address through its own DHCP mechanism, which stays
-            // off by default.
-            _ => {
-                config.insert("dhcp".into(), toml::Value::Boolean(true));
-            }
-        }
-        let mut flags = toml::map::Map::new();
-        flags.insert("no_tun".into(), toml::Value::Boolean(true));
-        flags.insert("use_smoltcp".into(), toml::Value::Boolean(true));
-        // The stack binds every outgoing socket to the physical
-        // interface when this flag stays at its default. That bind
-        // makes a loopback dial time out.
-        flags.insert("bind_device".into(), toml::Value::Boolean(false));
-        config.insert("flags".into(), toml::Value::Table(flags));
 
         let toml_str =
             toml::to_string(&toml::Value::Table(config)).map_err(|e| TransportError::Io {
@@ -682,7 +769,7 @@ fn state_from_info(info: &serde_json::Value, secret: &str) -> StackState {
     if routed {
         StackState::Joined
     } else {
-        StackState::Connecting
+        StackState::Joining
     }
 }
 
@@ -716,7 +803,7 @@ impl NetworkStack for EasytierNode {
     fn state_sync(&self) -> StackState {
         match collect_info_sync(&self.inst_name) {
             Some(info) => state_from_info(&info, &self.secret),
-            None => StackState::Connecting,
+            None => StackState::Joining,
         }
     }
 
@@ -1471,7 +1558,10 @@ fn parse_ipv4_addr(addr: &str, port: u16) -> Result<DataPlaneSocketAddr, Transpo
 
 #[cfg(test)]
 mod tests {
-    use super::{EasytierNode, collect_info_sync, follow_notices, peers_from_info, scrub_secret};
+    use super::{
+        EasytierNode, SEED_PORT, collect_info_sync, follow_notices, instance_config,
+        peers_from_info, scrub_secret, test_seed_port,
+    };
     use crate::stack::{NetworkStack, PeerSink, PeerUpdate, StackState};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
@@ -1501,7 +1591,7 @@ mod tests {
             CLOSE_MARK_INSTANCE,
             "lptr-close-mark-net",
             "the-secret-of-the-close-mark-test",
-            Some("tcp://127.0.0.1:1"),
+            &["tcp://127.0.0.1:1".to_string()],
             Some("198.51.100.9"),
         )
         .expect("the instance must start");
@@ -1588,9 +1678,9 @@ mod tests {
         assert_eq!(
             *updates.lock().expect("the updates"),
             [
-                (StackState::Connecting, Vec::<String>::new()),
+                (StackState::Joining, Vec::<String>::new()),
                 (StackState::Joined, vec!["198.51.100.2".to_string()]),
-                (StackState::Connecting, Vec::new()),
+                (StackState::Joining, Vec::new()),
             ],
             "one update per route notice of the node, in order"
         );
@@ -1630,7 +1720,7 @@ mod tests {
             WATCH_SEED_INSTANCE,
             "lptr-peer-watch-net",
             "the-secret-of-the-peer-watch-test",
-            None,
+            &[],
             Some("198.51.100.31"),
         )
         .expect("the seed must start");
@@ -1647,7 +1737,10 @@ mod tests {
             WATCH_JOIN_INSTANCE,
             "lptr-peer-watch-net",
             "the-secret-of-the-peer-watch-test",
-            Some("tcp://127.0.0.1:21010"),
+            &[format!(
+                "tcp://127.0.0.1:{}",
+                test_seed_port().unwrap_or(SEED_PORT)
+            )],
             Some(WATCH_JOIN_ADDR),
         )
         .expect("the joiner must start");
@@ -1746,5 +1839,65 @@ mod tests {
     #[test]
     fn scrub_keeps_the_message_for_an_empty_secret() {
         assert_eq!(scrub_secret("plain message", ""), "plain message");
+    }
+
+    /// The peer tables of the config, in the order of the list.
+    fn peer_uris(config: &toml::map::Map<String, toml::Value>) -> Vec<String> {
+        config
+            .get("peer")
+            .and_then(|value| value.as_array())
+            .map(|tables| {
+                tables
+                    .iter()
+                    .filter_map(|table| table.get("uri").and_then(|uri| uri.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The listeners of the config.
+    fn listeners(config: &toml::map::Map<String, toml::Value>) -> Vec<String> {
+        config
+            .get("listeners")
+            .and_then(|value| value.as_array())
+            .map(|urls| {
+                urls.iter()
+                    .filter_map(|url| url.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Two peers give two peer tables in order and no listener.
+    ///
+    /// Falsification: keep the first URL alone in `instance_config`.
+    /// The table assertion then goes RED.
+    #[test]
+    fn two_peers_give_two_peer_tables() {
+        let peers = ["tcp://a:21010".to_string(), "tcp://b:21010".to_string()];
+        let config = instance_config("inst", &[7; 16], "net", "secret", &peers, Some("auto"));
+        assert_eq!(peer_uris(&config), peers, "one table per URL, in order");
+        assert!(listeners(&config).is_empty(), "a joiner binds no listener");
+        // The config parses as a toml document with the array form of
+        // the peer tables.
+        let text = toml::to_string(&toml::Value::Table(config)).expect("the config serializes");
+        assert!(text.contains("[[peer]]"), "{text}");
+    }
+
+    /// No peer gives no peer table and the seed listener.
+    ///
+    /// The listener is the seed port of the embedded stack, not the
+    /// EasyTier default port. Under the test feature the port of the
+    /// lane replaces it. The case leaves the variable to the lane, so
+    /// it asserts the lane port when one is set.
+    #[test]
+    fn no_peer_gives_the_seed_listener() {
+        let config = instance_config("inst", &[7; 16], "net", "secret", &[], Some("auto"));
+        assert!(config.get("peer").is_none(), "a seed dials no peer");
+        let expected = format!("tcp://0.0.0.0:{}", test_seed_port().unwrap_or(SEED_PORT));
+        assert_eq!(listeners(&config), vec![expected], "the seed listener");
+        assert_eq!(SEED_PORT, 21010, "the seed port of the embedded stack");
     }
 }
