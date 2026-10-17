@@ -992,20 +992,22 @@ fn status_shows_an_unknown_disk_version_when_the_binary_hangs() {
 
 /// A child of the version probe that holds both output streams does not
 /// hold `service status`. Each fake binary at the unit path starts a
-/// `sleep 30` that keeps the streams, and records both pids. One fake
+/// `sleep 20` that keeps the streams, and records both pids. One fake
 /// waits for the sleep. The other prints a version and exits at once.
 /// Each status ends at the version bound, and the disk version reads as
 /// unknown. The fake is gone and reaped. The sleep is out of scope of the
 /// probe, so the test ends it.
 ///
+/// The sleep ends before the 30 s timeout of `Case::cmd`. A status that
+/// waits for the streams thus ends with exit 0 after 20 s, and the time
+/// assertion is the one that goes RED.
+///
 /// Falsification: let `read_until` wait with no deadline. The status of
-/// the waiting fake then runs until the 30 s timeout of `Case::cmd`
-/// ends it. The fake is then still alive, and the process assertion
-/// goes RED before the time assertion. In `read_tool`, read with no
-/// deadline once the tool exits. The status of the exiting fake then
-/// runs until the timeout, and the exit-code assertion goes RED. In
-/// `stop_and_reap`, send no kill. The process assertion of the waiting
-/// fake goes RED.
+/// the waiting fake then ends with the sleep, and its time assertion
+/// goes RED. In `read_tool`, read with no deadline once the tool exits.
+/// The status of the exiting fake then ends with the sleep too, and its
+/// time assertion goes RED. In `stop_and_reap`, send no kill. The
+/// process assertion of the waiting fake goes RED.
 #[test]
 fn status_ends_at_the_bound_when_a_version_probe_child_holds_the_streams() {
     let case = Case::new();
@@ -1020,7 +1022,7 @@ fn status_ends_at_the_bound_when_a_version_probe_child_holds_the_streams() {
         let fake_bin = bin_dir.path().join(name).join("lptr");
         fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
         let script =
-            format!("#!/bin/sh\necho $$ > \"$0.pid\"\nsleep 30 &\necho $! > \"$0.child\"\n{tail}");
+            format!("#!/bin/sh\necho $$ > \"$0.pid\"\nsleep 20 &\necho $! > \"$0.child\"\n{tail}");
         fs::write(&fake_bin, script).unwrap();
         fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
         case.write_unit(&fake_bin);
