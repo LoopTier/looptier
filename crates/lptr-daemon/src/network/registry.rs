@@ -91,9 +91,9 @@ pub fn read_registry_file(data_dir: &Path) -> Result<Vec<FileProfile>, std::io::
 /// Write the registry file to the data directory.
 ///
 /// The write takes the form of the hint store. It writes a temporary
-/// file in the data directory with mode 0600, flushes it, and renames
-/// it over the registry file. A reader sees the old file or the new
-/// file. A
+/// file in the data directory with mode 0600 and flushes it. It then
+/// renames the file over the registry file. A reader sees the old file
+/// or the new file. A
 /// failed write leaves the old file and no temporary file.
 fn write_registry_file(data_dir: &Path, profiles: &[FileProfile]) -> Result<(), std::io::Error> {
     let file = RegistryFile {
