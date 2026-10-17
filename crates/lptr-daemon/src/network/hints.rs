@@ -37,6 +37,66 @@ pub struct AddressHint {
 /// files.
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Replace one file of the data folder with new content, mode 0600.
+///
+/// The write goes to a temporary file in the directory of `path`
+/// first. The file takes the mode of the store at its creation. The
+/// write flushes the bytes to the disk. It then renames the file over
+/// `path`. A reader therefore sees the old file or the new file, and
+/// never a part of one. A failed write leaves the old file and no
+/// temporary file.
+///
+/// The rename needs the same directory, because a rename works inside
+/// one file system alone.
+pub(crate) fn replace_file(path: &Path, content: &[u8]) -> Result<(), std::io::Error> {
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    // The counter keeps the name of one save to that save. Two saves
+    // of one process therefore never share a file.
+    let mark = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = directory.join(format!("{name}.{}.{mark}.tmp", std::process::id()));
+    let result = write_temp(&temp, content).and_then(|()| {
+        // The rename replaces the file in one step.
+        std::fs::rename(&temp, path)
+    });
+    if result.is_err() {
+        // The file keeps its old content, so the temporary file has
+        // no reader.
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Write the bytes of a store into one temporary file.
+///
+/// The file takes the mode of the store at its creation. No other
+/// user therefore reads it between the two steps. The flush puts the
+/// bytes on the disk before the rename.
+fn write_temp(temp: &Path, content: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temp)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    // A file that the process made before keeps its own mode. The
+    // call sets the mode of the store on every path.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// The runtime hint store.
 pub struct HintStore {
     path: PathBuf,
@@ -105,58 +165,13 @@ impl HintStore {
 
     /// Save the hint store to disk with mode 0600.
     ///
-    /// The save writes a temporary file in the directory of the store
-    /// first. It gives that file the mode of the store. It flushes the
-    /// bytes to the disk. It then renames the file over the store. A
-    /// reader of the store therefore sees the old file or the new
-    /// file, and never a part of one.
-    ///
-    /// The rename needs the same directory, because a rename works
-    /// inside one file system alone.
+    /// The save takes the form of [`replace_file`]: a temporary file in
+    /// the directory of the store, a flush, and one rename over the
+    /// store. A reader of the store therefore sees the old file or the
+    /// new file, and never a part of one.
     pub fn save(&self) -> Result<(), std::io::Error> {
         let content = serde_json::to_string_pretty(&self.data)?;
-        let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
-        // The counter keeps the name of one save to that save. Two
-        // saves of one process therefore never share a file.
-        let mark = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temp = directory.join(format!("paths.json.{}.{mark}.tmp", std::process::id()));
-        let result = Self::write_temp(&temp, content.as_bytes()).and_then(|()| {
-            // The rename replaces the store in one step.
-            std::fs::rename(&temp, &self.path)
-        });
-        if result.is_err() {
-            // The store keeps its old content, so the temporary file
-            // has no reader.
-            let _ = std::fs::remove_file(&temp);
-        }
-        result
-    }
-
-    /// Write the bytes of the store into one temporary file.
-    ///
-    /// The file takes the mode of the store at its creation. No other
-    /// user therefore reads it between the two steps. The flush puts
-    /// the bytes on the disk before the rename.
-    fn write_temp(temp: &Path, content: &[u8]) -> Result<(), std::io::Error> {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(temp)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        // A file that the process made before keeps its own mode. The
-        // call sets the mode of the store on every path.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
+        replace_file(&self.path, content.as_bytes())
     }
 
     /// Return the Device ID that a hint of one profile names.

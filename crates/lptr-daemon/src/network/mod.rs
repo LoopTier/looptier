@@ -97,6 +97,10 @@ pub enum NetworkState {
     Error,
     /// The profile type is not known to this build.
     Unsupported,
+    /// The profile is disabled and holds no instance.
+    ///
+    /// `network down` sets the state. It stays across a Service restart.
+    Stopped,
 }
 
 impl std::fmt::Display for NetworkState {
@@ -114,6 +118,7 @@ impl std::fmt::Display for NetworkState {
             Self::NoInterface => "no-interface",
             Self::Error => "error",
             Self::Unsupported => "unsupported",
+            Self::Stopped => "stopped",
         };
         write!(f, "{word}")
     }

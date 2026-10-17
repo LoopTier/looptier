@@ -189,6 +189,11 @@ pub enum Change {
         /// The state word of the profile.
         state: String,
     },
+    /// One overlay profile left the network registry.
+    ProfileRemoved {
+        /// The profile ID.
+        id: String,
+    },
     /// The network registry took a new reading of the host interfaces.
     LocalInterface(LocalProbe),
     /// The follower of the host interfaces failed. Every `network local`
@@ -230,9 +235,10 @@ impl Change {
             | Change::MirrorReplaced(_)
             | Change::MirrorStopping { .. }
             | Change::HolderState(_) => Source::Mirror,
-            Change::ProfileState { .. } | Change::LocalInterface(_) | Change::LocalLagged => {
-                Source::Network
-            }
+            Change::ProfileState { .. }
+            | Change::ProfileRemoved { .. }
+            | Change::LocalInterface(_)
+            | Change::LocalLagged => Source::Network,
             Change::Hints { .. } => Source::Hints,
             Change::OverlayPeers { .. } => Source::Peers,
         }
@@ -678,6 +684,7 @@ pub(crate) fn install_sinks(
             hub.publish(match event {
                 RegistryEvent::LocalRefreshed(probe) => Change::LocalInterface(probe),
                 RegistryEvent::ProfileState { id, state } => Change::ProfileState { id, state },
+                RegistryEvent::ProfileRemoved { id } => Change::ProfileRemoved { id },
             });
         }));
     }
@@ -925,6 +932,7 @@ impl StatusSets {
             Change::MirrorStopping { .. }
             | Change::HolderState(_)
             | Change::ProfileState { .. }
+            | Change::ProfileRemoved { .. }
             | Change::LocalInterface(_)
             | Change::LocalLagged
             | Change::Hints { .. }
