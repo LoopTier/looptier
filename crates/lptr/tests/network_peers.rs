@@ -319,19 +319,8 @@ fn create_key(bin: &std::path::Path, cfg: &str) -> String {
 
 // -- EasyTier peers tests --------------------------------------------------
 
-/// The virtual address of the seed profile.
 #[cfg(feature = "net-easytier")]
-const SEED_ADDR: &str = "198.51.100.1";
-/// The virtual address of the joiner profile.
-#[cfg(feature = "net-easytier")]
-const JOIN_ADDR: &str = "198.51.100.2";
-/// The overlay port of a seed profile.
-///
-/// The value matches the listener port of the embedded stack. It is
-/// not the EasyTier default port 11010, which a local EasyTier tool
-/// can already own on a validation host.
-#[cfg(feature = "net-easytier")]
-const SEED_PORT: u16 = 21010;
+use common::easytier::{JOIN_ADDR, SEED_ADDR, seed_port, wait_for_listener};
 
 /// Two EasyTier instances on localhost: `network peers` shows the
 /// Network Peers label, the NAME column, and the other peer with a
@@ -376,20 +365,13 @@ fn lan_easytier_peers() {
     //
     // Falsification: drop the listeners key from the seed config -> no
     // process binds the overlay port and this assertion fails.
-    let mut listening = false;
-    for _ in 0..15 {
-        if std::net::TcpStream::connect(("127.0.0.1", SEED_PORT)).is_ok() {
-            listening = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
     assert!(
-        listening,
-        "the seed profile must open a listener on port {SEED_PORT}"
+        wait_for_listener(15),
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
 
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -576,7 +558,7 @@ fn lan_easytier_peers_watch() {
     assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
     assert_eq!(snapshot["peers"], serde_json::json!([]), "{snapshot}");
 
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     run_ok(
         tmp2.path(),
         &[

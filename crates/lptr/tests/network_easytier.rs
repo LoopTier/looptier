@@ -4,6 +4,7 @@
 
 mod common;
 
+use common::easytier::{JOIN_ADDR, SEED_ADDR, seed_port, wait_for_listener};
 use common::link::{Pick, drive_grant_add_network, self_device_id};
 use common::{
     ServiceProcess, address_hint, holds_local_row, lptr_cmd, profile_id_of, record_of, request_ids,
@@ -17,23 +18,6 @@ use lptr_ipc::{
 use std::hash::Hasher;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-
-/// The virtual address of the seed profile.
-const SEED_ADDR: &str = "198.51.100.1";
-/// The virtual address of the joiner profile.
-const JOIN_ADDR: &str = "198.51.100.2";
-/// The overlay port of a seed profile.
-///
-/// The value matches the listener port of the embedded stack. It is
-/// not the EasyTier default port 11010, which a local EasyTier tool
-/// can already own on a validation host.
-///
-/// One process owns the port at a time. The test runner gives each
-/// case its own process, so no two cases of this file share the port.
-/// A run of this file in one process, as `cargo test` does, meets a
-/// port in use. The log capture of `common::log_sink` makes the same
-/// assumption.
-const SEED_PORT: u16 = 21010;
 
 /// A synthetic credential with escaped and non-ASCII characters.
 const DEBUG_SECRET: &str = "credential-\"quoted\"\\path-雪-9c42";
@@ -349,20 +333,6 @@ fn wait_for_maintenance(service: &ServiceProcess, network_name: &str, label: &st
     );
 }
 
-/// Wait until the seed listener accepts a connection.
-///
-/// The stack binds the listener after the add command returns, so the
-/// check polls.
-fn wait_for_listener(secs: u64) -> bool {
-    for _ in 0..secs {
-        if std::net::TcpStream::connect(("127.0.0.1", SEED_PORT)).is_ok() {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
-    false
-}
-
 /// Run `network show` for one profile and return its output.
 fn show_output(dir: &std::path::Path, name: &str) -> String {
     let show = lptr_cmd(dir)
@@ -519,9 +489,10 @@ fn lan_grant_add_over_easytier_then_ping() {
     add_grant_profile(tmp_a.path(), "et-a", SEED_ADDR, None);
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     add_grant_profile(tmp_b.path(), "et-b", JOIN_ADDR, Some(&peer_url));
 
     assert!(
@@ -763,9 +734,10 @@ fn lan_exec_over_easytier() {
     add_grant_profile(controller_dir.path(), "et-a", SEED_ADDR, None);
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     add_grant_profile(target_dir.path(), "et-b", JOIN_ADDR, Some(&peer_url));
 
     assert!(
@@ -939,7 +911,7 @@ fn lan_easytier_network_debug_output_redacts_secrets() {
         "the seed must open the overlay listener"
     );
 
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let joiner_add = lptr_cmd(joiner_dir.path())
         .env("LC_ALL", "C")
         .args([
@@ -1178,12 +1150,13 @@ fn two_profiles() {
     // no process binds the overlay port and this assertion fails.
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
 
     // Add service 2 WITH --peer pointing at service 1. A joiner binds
     // no listener, so the two profiles coexist on one host.
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -1441,7 +1414,7 @@ fn lan_occupied_listener_port_fails_the_add() {
     let mut captures = Vec::new();
     // Hold the overlay port before the service starts, so the seed
     // listener cannot bind it.
-    let blocker = std::net::TcpListener::bind(("0.0.0.0", SEED_PORT))
+    let blocker = std::net::TcpListener::bind(("0.0.0.0", seed_port()))
         .expect("the test must hold the overlay port");
 
     let mut service = debug_overlay_service(tmp.path());
@@ -1473,7 +1446,7 @@ fn lan_occupied_listener_port_fails_the_add() {
     let stderr = String::from_utf8_lossy(&add.stderr);
     assert!(
         stderr.to_lowercase().contains("address")
-            || stderr.contains(&SEED_PORT.to_string())
+            || stderr.contains(&seed_port().to_string())
             || stderr.to_lowercase().contains("listener"),
         "the error must carry the bind reason from the stack: {stderr}"
     );
@@ -1579,11 +1552,12 @@ fn assert_profiles_stay_isolated(seed: Identity<'_>, joiner: Identity<'_>) {
     );
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
 
     // The joiner dials the seed port with its own identity.
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -1764,10 +1738,11 @@ fn auto_address_assigns_a_virtual_address() {
     );
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
 
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -1870,7 +1845,8 @@ fn stop_bound_with_one_joined_profile() {
     // The listener proves the instance and its data plane are up.
     assert!(
         wait_for_listener(15),
-        "the profile must open a listener on port {SEED_PORT} before the stop"
+        "the profile must open a listener on port {} before the stop",
+        seed_port()
     );
 
     // The margin covers the fixed tail of the stop. That tail holds
@@ -1955,7 +1931,8 @@ fn stop_bound_with_a_slow_close() {
     // The listener proves the instance and its data plane are up.
     assert!(
         wait_for_listener(15),
-        "the profile must open a listener on port {SEED_PORT} before the stop"
+        "the profile must open a listener on port {} before the stop",
+        seed_port()
     );
 
     // The margin covers the tail of the stop after the deadline. That

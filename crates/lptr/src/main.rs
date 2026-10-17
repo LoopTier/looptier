@@ -748,6 +748,9 @@ enum NetworkAction {
     Show {
         /// The network name.
         network: String,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// List the overlay peers of a network profile.
     Peers {
@@ -1254,7 +1257,7 @@ fn main() {
                     Ok(())
                 })
             }
-            NetworkAction::Show { network } => {
+            NetworkAction::Show { network, json } => {
                 let params = encode_body(&NetworkShowParams { network }).ok();
                 cmd_ipc_with_params(
                     &cat,
@@ -1263,7 +1266,11 @@ fn main() {
                     params.as_deref().unwrap_or(&[]),
                     |body| {
                         let result: NetworkShowResult = decode_body(body)?;
-                        commands::network::print_network_show(&cat, &result);
+                        if json {
+                            commands::network::print_network_show_json(&result);
+                        } else {
+                            commands::network::print_network_show(&cat, &result);
+                        }
                         Ok(())
                     },
                 )

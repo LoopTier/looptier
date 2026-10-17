@@ -165,6 +165,18 @@ impl WatchView for NetworkLocalWatch {
     }
 }
 
+/// Print the `network show` output as JSON.
+///
+/// The document holds the keys of the reply, as stable English words,
+/// with the `kind` of the profile. The state words stay English.
+pub fn print_network_show_json(result: &NetworkShowResult) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::to_value(result).unwrap_or_default())
+            .unwrap_or_default()
+    );
+}
+
 /// Print the `network show` output.
 pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
     match result {
