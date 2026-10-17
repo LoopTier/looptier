@@ -209,9 +209,10 @@ impl HolderMirror {
     /// joins it. The call takes the answer of that connect and starts no
     /// connect of its own. No call thus waits longer than one connect:
     /// the hello bound of the holder client, then [`LIST_BOUND`]. That
-    /// bound covers the list and the confirmations of its end records. The
-    /// connect runs in its task, so a caller that goes away does not stop
-    /// it.
+    /// bound covers the list and the confirmations of its end records. A
+    /// lag notice after a closed list confirmation adds one more connect.
+    /// The connect runs in its task, so a caller that goes away does not
+    /// stop it.
     ///
     /// The answer is true when a feed runs after the call.
     pub async fn ensure(&self) -> bool {
@@ -1860,6 +1861,90 @@ mod tests {
             processes.holder_state(),
             HolderState::Absent,
             "a close after a closed list confirmation names the holder absent"
+        );
+    }
+
+    /// A lag notice after a closed list confirmation keeps the rows, and
+    /// the call waits through one more connect.
+    ///
+    /// After a feed break the mirror holds session 1. Each confirmation of
+    /// this test then meets a broken pipe, as on a connection that the
+    /// holder closed. The next feed sends a complete list with session 2
+    /// and one end record, then the lag notice, and the holder closes the
+    /// feed. The feed reads on after the closed confirmation and finds the
+    /// notice. The mirror keeps session 2 and the holder state `running`.
+    /// It connects again at once, and the ID of the end record waits for
+    /// its confirmation. The call gives no answer before the new list: it
+    /// waits through the second connect. The new list then runs the feed,
+    /// and the call answers true.
+    ///
+    /// Falsification: in the closed arm of `follow_holder`, read the lag
+    /// notice as the close of the holder. The mirror then empties, and the
+    /// assertion of the rows goes RED.
+    #[tokio::test]
+    async fn a_lag_notice_after_a_closed_list_confirmation_keeps_the_rows() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let mut scripts = scripted_holder(&data_dir);
+        a_broken_feed(&mirror, &processes, &mut scripts).await;
+
+        CONFIRM_FAULT.with(|fault| fault.set(Some(std::io::ErrorKind::BrokenPipe)));
+        let (ensure, script) = start_feed(&mirror, &mut scripts).await;
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000002")],
+            children: vec![feed_child("0000000e", "p", None, Some(ChildEnd::Code(3)))],
+            more: false,
+        }));
+        let _ = script.send(Some(SessionMsg::Error {
+            code: ERR_WATCH_LAGGED.to_string(),
+            id: None,
+        }));
+        let _ = script.send(None);
+        let next = tokio::time::timeout(Duration::from_secs(5), scripts.recv()).await;
+        CONFIRM_FAULT.with(|fault| fault.set(None));
+        assert_eq!(
+            mirrored(&processes),
+            ["00000002"],
+            "a lag notice after a closed list confirmation keeps the rows"
+        );
+        assert_eq!(
+            processes.holder_state(),
+            HolderState::Running,
+            "a lag notice after a closed list confirmation keeps the holder running"
+        );
+        assert!(
+            mirror
+                .unconfirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains("0000000e"),
+            "the confirmation found the feed closed"
+        );
+        let script = next
+            .expect("the mirror must read the list again at once")
+            .expect("the holder must run");
+        assert!(
+            !ensure.is_finished(),
+            "the call waits through the second connect"
+        );
+        let _ = script.send(Some(SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary("00000002")],
+            children: Vec::new(),
+            more: false,
+        }));
+        let feed = tokio::time::timeout(Duration::from_secs(5), ensure)
+            .await
+            .expect("the call must end with the new list")
+            .expect("the task must end");
+        assert!(feed, "the new list runs the feed");
+        assert_eq!(
+            mirrored(&processes),
+            ["00000002"],
+            "the rows of the new list"
         );
     }
 
