@@ -321,6 +321,19 @@ pub const PROFILE_REJOINED: Line = Line::new(Level::INFO, "rejoined profile: {pr
 /// A saved profile failed to rejoin.
 pub const PROFILE_REJOIN_FAILED: Line =
     Line::new(Level::WARN, "profile {profile} failed to rejoin: {error}");
+/// A saved profile is stopped, so the start skipped it.
+pub const PROFILE_SKIPPED_STOPPED: Line =
+    Line::new(Level::INFO, "profile {profile} skipped: stopped");
+/// A profile stopped on request, with the count of its closed Sessions.
+pub const PROFILE_STOPPED: Line = Line::new(
+    Level::INFO,
+    "stopped profile: {profile} ({sessions} sessions closed)",
+);
+/// A profile started on request.
+pub const PROFILE_STARTED: Line = Line::new(Level::INFO, "started profile: {profile}");
+/// A profile failed to start on request.
+pub const PROFILE_START_FAILED: Line =
+    Line::new(Level::WARN, "profile {profile} failed to start: {error}");
 /// The close of an overlay stack ran past its deadline.
 pub const OVERLAY_STACK_PAST_DEADLINE: Line = Line::new(
     Level::WARN,
@@ -559,6 +572,10 @@ pub const LINES: &[&Line] = &[
     &PROFILE_DISPLAY_NAME,
     &PROFILE_REJOINED,
     &PROFILE_REJOIN_FAILED,
+    &PROFILE_SKIPPED_STOPPED,
+    &PROFILE_STOPPED,
+    &PROFILE_STARTED,
+    &PROFILE_START_FAILED,
     &OVERLAY_STACK_PAST_DEADLINE,
     &OVERLAY_STACK_CLOSE_STOPPED,
     &KEY_UPDATE_FAILED,

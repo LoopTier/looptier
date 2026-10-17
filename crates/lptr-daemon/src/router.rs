@@ -57,6 +57,9 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_NETWORK_LOCAL => handle_network_local(daemon).await,
         CMD_NETWORK_SHOW => handle_network_show(daemon, params).await,
         CMD_NETWORK_PEERS => handle_network_peers(daemon, params).await,
+        CMD_NETWORK_UP => handle_network_up(daemon, params).await,
+        CMD_NETWORK_DOWN => handle_network_down(daemon, params).await,
+        CMD_NETWORK_RECONNECT => handle_network_reconnect(daemon, params).await,
         CMD_PROCESS_LIST => handle_process_list(daemon, params).await,
         CMD_PROCESS_SHOW => handle_process_show(daemon, params).await,
         CMD_PROCESS_STOP => handle_process_stop(daemon, params).await,
@@ -2545,6 +2548,174 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
+/// The profile of one lifecycle command, with its enabled flag.
+///
+/// An unknown name gives the unknown-network error with the known
+/// names. The Local profile has no instance, so it gives the
+/// invalid-params error.
+fn lifecycle_profile(
+    daemon: &Daemon,
+    name: &str,
+) -> Result<(crate::network::NetworkProfile, bool), ServerMsg> {
+    let reg = daemon
+        .network_registry()
+        .lock()
+        .map_err(|_| internal_error("lock poisoned"))?;
+    let Some(profile) = reg.find_by_name(name) else {
+        let known = reg.known_names().join(", ");
+        let mut args = BTreeMap::new();
+        args.insert("name".to_string(), name.to_string());
+        args.insert("known".to_string(), known);
+        return Err(ServerMsg::err(IpcError::with_args(
+            ERR_UNKNOWN_NETWORK,
+            "error-unknown-network-name",
+            args,
+        )));
+    };
+    if profile.network_type == crate::network::NetworkType::Local {
+        let mut args = BTreeMap::new();
+        args.insert("detail".to_string(), LOCAL_NETWORK.to_string());
+        return Err(ServerMsg::err(IpcError::with_args(
+            "invalid_params",
+            "error-invalid-params",
+            args,
+        )));
+    }
+    let enabled = reg.file_profile(&profile.id).is_none_or(|fp| fp.enabled);
+    Ok((profile, enabled))
+}
+
+/// The live state word of one profile: the word of its stack, else the
+/// word of the registry.
+async fn live_state_word(daemon: &Daemon, profile: &crate::network::NetworkProfile) -> String {
+    let stack = daemon
+        .overlay_state()
+        .lock()
+        .ok()
+        .and_then(|os| os.stacks.get(&profile.id).cloned());
+    let fallback = profile.state.to_string();
+    match stack {
+        // The _sync call blocks, so it runs on a blocking thread.
+        Some(stack) => tokio::task::spawn_blocking(move || stack.state_sync().to_string())
+            .await
+            .unwrap_or(fallback),
+        None => fallback,
+    }
+}
+
+/// The reply of one lifecycle command.
+fn lifecycle_reply(
+    profile: &crate::network::NetworkProfile,
+    state: &str,
+    sessions_closed: u32,
+    restarted: bool,
+) -> ServerMsg {
+    let result = lptr_ipc::NetworkLifecycleResult {
+        id: profile.id.clone(),
+        name: profile.display_name.clone(),
+        state: state.to_string(),
+        sessions_closed,
+        restarted,
+        changed: Vec::new(),
+    };
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// The join-failed reply with the cause of a failed start.
+fn join_failed(detail: String) -> ServerMsg {
+    let mut args = BTreeMap::new();
+    args.insert("detail".to_string(), detail);
+    ServerMsg::err(IpcError::with_args(
+        ERR_JOIN_FAILED,
+        "error-join-failed",
+        args,
+    ))
+}
+
+/// Handle the `network_down` command.
+///
+/// The stop closes the Sessions of the profile and its stack, clears
+/// the enabled flag, and records the stopped state. A stopped profile
+/// without a stack changes nothing and answers the stopped state.
+async fn handle_network_down(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let (profile, enabled) = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    let has_stack = daemon
+        .overlay_state()
+        .lock()
+        .is_ok_and(|os| os.stacks.contains_key(&profile.id));
+    if !enabled && !has_stack {
+        return lifecycle_reply(&profile, "stopped", 0, false);
+    }
+    match daemon.stop_profile(&profile.id).await {
+        Ok(closed) => lifecycle_reply(&profile, "stopped", closed, false),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `network_up` command.
+///
+/// The start sets the enabled flag and starts the stack from the
+/// profile and its stored secret. A profile with the flag changes
+/// nothing and answers its live state. A failed start answers the
+/// join-failed error with the cause; the flag stays set.
+async fn handle_network_up(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let (profile, enabled) = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    if enabled {
+        let state = live_state_word(daemon, &profile).await;
+        return lifecycle_reply(&profile, &state, 0, false);
+    }
+    match daemon.start_profile(&profile.id).await {
+        Ok(()) => lifecycle_reply(&profile, "joining", 0, false),
+        Err(e) => join_failed(e),
+    }
+}
+
+/// Handle the `network_reconnect` command.
+///
+/// The restart closes the Sessions of the profile and its stack, and
+/// it starts a new stack. A stopped profile is refused with the
+/// network-stopped error. A failed start answers the join-failed error.
+async fn handle_network_reconnect(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let (profile, enabled) = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    if !enabled {
+        let mut args = BTreeMap::new();
+        args.insert("name".to_string(), profile.display_name);
+        return ServerMsg::err(IpcError::with_args(
+            lptr_ipc::ERR_NETWORK_STOPPED,
+            "error-network-stopped",
+            args,
+        ));
+    }
+    match daemon.restart_profile(&profile.id).await {
+        Ok(closed) => lifecycle_reply(&profile, "joining", closed, true),
+        Err(e) => join_failed(e),
+    }
+}
+
 /// Handle the `network_peers` command.
 async fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let pp: lptr_ipc::NetworkPeersParams = match decode_params(params) {
@@ -2815,6 +2986,64 @@ pub(crate) fn validate_point_prefix(prefix: &str) -> Option<IpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A duplicate peer URL over IPC is a parameter error.
+    ///
+    /// The request carries one URL twice under `peers`. The reply is
+    /// `invalid_params`, and no profile enters the registry.
+    ///
+    /// Falsification: drop the `duplicate_peer` check of
+    /// `handle_network_add`. The add then runs, and the code goes RED.
+    #[tokio::test]
+    async fn a_duplicate_peer_over_ipc_is_invalid_params() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let params = lptr_ipc::encode_body(&lptr_ipc::NetworkAddParams {
+            network_type: "easytier".to_string(),
+            name: "n".to_string(),
+            secret: Some("s".to_string()),
+            params: Some(lptr_ipc::NetworkAddExtraParams {
+                control_server: None,
+                hostname: None,
+                network_id: Some("x".to_string()),
+                peer: None,
+                peers: Some(vec!["tcp://a:1".to_string(), "tcp://a:1".to_string()]),
+                address: Some("auto".to_string()),
+            }),
+        })
+        .expect("the params encode");
+        let reply = route(&daemon, CMD_NETWORK_ADD, &params).await;
+        assert_eq!(reply_code(reply), "invalid_params");
+        let profiles = daemon.network_registry().lock().unwrap().profiles();
+        assert_eq!(profiles.len(), 1, "the Local profile alone: {profiles:?}");
+    }
+
+    /// The lifecycle commands dispatch to their handlers.
+    ///
+    /// Each command with an unknown network name answers
+    /// `unknown_network`, not `unknown_command`. A sixth name answers
+    /// `unknown_command`. The Local profile answers `invalid_params`.
+    #[tokio::test]
+    async fn the_lifecycle_commands_dispatch() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let unknown = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+            network: "nothing".to_string(),
+        })
+        .expect("the params encode");
+        for cmd in [CMD_NETWORK_UP, CMD_NETWORK_DOWN, CMD_NETWORK_RECONNECT] {
+            let reply = route(&daemon, cmd, &unknown).await;
+            assert_eq!(reply_code(reply), ERR_UNKNOWN_NETWORK, "{cmd}");
+        }
+        let reply = route(&daemon, "network_sixth", &unknown).await;
+        assert_eq!(reply_code(reply), ERR_UNKNOWN_COMMAND);
+        let local = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+            network: "local".to_string(),
+        })
+        .expect("the params encode");
+        let reply = route(&daemon, CMD_NETWORK_DOWN, &local).await;
+        assert_eq!(reply_code(reply), "invalid_params");
+    }
 
     /// A version mismatch returns an error naming both versions and the
     /// restart hint.

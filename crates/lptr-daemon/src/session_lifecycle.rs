@@ -1754,6 +1754,63 @@ impl Daemon {
         Ok(Some(removed))
     }
 
+    /// Close every Session that runs over one network profile.
+    ///
+    /// The call captures each Session of the profile under the table
+    /// lock, with its command channel, its admission slot, and its
+    /// tracked connections. It then retires each capture as a peer
+    /// removal does. A later Session of the same peer with another
+    /// identifier stays open. The call then waits for the end of the
+    /// captured connections, for `bound` at most. The peer thus reads
+    /// the end of the connection while the stack still carries it.
+    ///
+    /// The answer is the number of Sessions that the call closed.
+    pub(crate) async fn close_sessions_of_profile(
+        &self,
+        profile_id: &str,
+        bound: std::time::Duration,
+    ) -> Result<u32, PeerRemovalError> {
+        let captured = {
+            let table = self
+                .sessions
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            let channels = self
+                .session_channels
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            let mut slots = self
+                .session_admissions
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            self.reclaim_completed_admissions(&mut slots);
+            table
+                .iter()
+                .filter(|session| session.connected_profile() == Some(profile_id))
+                .map(|session| CapturedSession {
+                    peer: session.peer().clone(),
+                    row: TableRow {
+                        session_id: Some(session.id()),
+                        channel: channels.get(session.peer()).cloned(),
+                    },
+                    slot: slots.get(session.peer()).cloned(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut connections = Vec::new();
+        let mut closed = 0;
+        for capture in captured {
+            connections.extend(self.capture_connections(&capture.peer)?);
+            self.retire_captured(capture).await?;
+            closed += 1;
+        }
+        let deadline = tokio::time::Instant::now() + bound;
+        for connection in connections {
+            let _ = tokio::time::timeout_at(deadline, connection.ended()).await;
+        }
+        Ok(closed)
+    }
+
     /// Resolve a prefix to the peer of one grant, under a short trust
     /// lock.
     ///

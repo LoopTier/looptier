@@ -769,6 +769,21 @@ enum NetworkAction {
         #[command(subcommand)]
         kind: NetworkAddKind,
     },
+    /// Start the instance of a stopped network profile.
+    Up {
+        /// The network name.
+        network: String,
+    },
+    /// Stop the instance of a network profile and keep it stopped.
+    Down {
+        /// The network name.
+        network: String,
+    },
+    /// Restart the instance of a network profile.
+    Reconnect {
+        /// The network name.
+        network: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1089,6 +1104,9 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
                 _ => action,
             });
         }
+        if group.get_name() == "network" {
+            return localize_network_help(group, cat);
+        }
         if group.get_name() != "service" {
             return group;
         }
@@ -1101,6 +1119,23 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
             "logs" => localize_logs_help(action, cat),
             _ => action,
         })
+    })
+}
+
+/// Set the help texts of the `network` rows from the catalog.
+///
+/// The summaries of `up`, `down`, and `reconnect` come from the
+/// catalog. So does the help of `--peer` of `add easytier`.
+fn localize_network_help(group: clap::Command, cat: &Catalog) -> clap::Command {
+    group.mut_subcommands(|action| match action.get_name() {
+        "up" => action.about(cat.get("msg-network-up-help")),
+        "down" => action.about(cat.get("msg-network-down-help")),
+        "reconnect" => action.about(cat.get("msg-network-reconnect-help")),
+        "add" => action.mut_subcommands(|kind| match kind.get_name() {
+            "easytier" => set_arg_help(kind, "peer", cat.get("msg-network-add-peer-help")),
+            _ => kind,
+        }),
+        _ => action,
     })
 }
 
@@ -1308,6 +1343,15 @@ fn main() {
                 )
             }
             NetworkAction::Add { kind } => cmd_network_add(&cat, &data_dir, kind),
+            NetworkAction::Up { network } => {
+                cmd_network_lifecycle(&cat, &data_dir, CMD_NETWORK_UP, network, false)
+            }
+            NetworkAction::Down { network } => {
+                cmd_network_lifecycle(&cat, &data_dir, CMD_NETWORK_DOWN, network, true)
+            }
+            NetworkAction::Reconnect { network } => {
+                cmd_network_lifecycle(&cat, &data_dir, CMD_NETWORK_RECONNECT, network, true)
+            }
         },
         Command::Clipboard { action } => match action {
             ClipboardAction::Get {
@@ -3715,6 +3759,25 @@ fn cmd_grant_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliEr
                 cat.error_unexpected_reply(),
             ))),
         }
+    })
+}
+
+/// `lptr network up|down|reconnect <network>`: send the lifecycle
+/// command over IPC and print the state. `with_sessions` adds the line
+/// with the count of the closed Sessions.
+fn cmd_network_lifecycle(
+    cat: &Catalog,
+    data_dir: &Path,
+    cmd: &str,
+    network: String,
+    with_sessions: bool,
+) -> Result<(), CliError> {
+    let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams { network })
+        .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+    cmd_ipc_with_params(cat, data_dir, cmd, &params, |body| {
+        let result: lptr_ipc::NetworkLifecycleResult = decode_body(body)?;
+        commands::network::print_network_lifecycle(cat, &result, with_sessions);
+        Ok(())
     })
 }
 

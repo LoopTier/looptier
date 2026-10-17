@@ -167,6 +167,14 @@ error-secret-empty = the secret is empty; pipe it to stdin
 error-duplicate-name = a profile named "{ $name }" already exists
 error-join-failed = join failed: { $detail }
 usage-network-duplicate-peer = the peer URL { $url } appears twice
+msg-network-state = "{ $name }": { $state }
+msg-network-restarted = restarted "{ $name }" ({ $state })
+msg-network-sessions-closed = sessions closed: { $count }
+error-network-stopped = the network "{ $name }" is stopped. Run `lptr network up { $name }` to start it.
+msg-network-up-help = Start the instance of a stopped network profile.
+msg-network-down-help = Stop the instance of a network profile and keep it stopped. Sessions over the network end.
+msg-network-reconnect-help = Restart the instance of a network profile. Sessions over the network end.
+msg-network-add-peer-help = A peer URL to dial. Repeat the flag for more peers. Without a peer the profile is the first node of the network.
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = dog

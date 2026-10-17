@@ -9,12 +9,15 @@ use lptr::client::ClientError;
 use lptr::i18n::Catalog;
 use lptr::watch::{ListForm, WatchView, decode};
 use lptr_ipc::{
-    ChangeBody, NetworkAddResult, NetworkListResult, NetworkLocalResult, NetworkPeerRow,
-    NetworkPeersResult, NetworkShowResult,
+    ChangeBody, NetworkAddResult, NetworkLifecycleResult, NetworkListResult, NetworkLocalResult,
+    NetworkPeerRow, NetworkPeersResult, NetworkShowResult,
 };
 use std::fmt::Write;
 
 /// Print the `network list` output.
+///
+/// A profile without an address, such as a stopped one, prints `-` in
+/// the ADDRESS column.
 pub fn print_network_list(cat: &Catalog, result: &NetworkListResult) {
     println!(
         "{:<16} {:<12} {:<24} {}",
@@ -24,9 +27,14 @@ pub fn print_network_list(cat: &Catalog, result: &NetworkListResult) {
         cat.header_address()
     );
     for row in &result.networks {
+        let address = if row.address.is_empty() {
+            "-"
+        } else {
+            row.address.as_str()
+        };
         println!(
             "{:<16} {:<12} {:<24} {}",
-            row.id, row.network_type, row.state, row.address
+            row.id, row.network_type, row.state, address
         );
     }
 }
@@ -359,6 +367,38 @@ pub fn format_network_peers(cat: &Catalog, result: &NetworkPeersResult) -> Strin
         );
     }
     buf
+}
+
+/// Print the result of `network up`, `network down`, or `network
+/// reconnect`.
+///
+/// The first line names the profile and its state word. A restart
+/// says so. With `with_sessions` the line with the count of the closed
+/// Sessions follows.
+pub fn print_network_lifecycle(
+    cat: &Catalog,
+    result: &NetworkLifecycleResult,
+    with_sessions: bool,
+) {
+    let key = if result.restarted {
+        "msg-network-restarted"
+    } else {
+        "msg-network-state"
+    };
+    println!(
+        "{}",
+        cat.get2(key, "name", &result.name, "state", &result.state)
+    );
+    if with_sessions {
+        println!(
+            "{}",
+            cat.get1(
+                "msg-network-sessions-closed",
+                "count",
+                &result.sessions_closed.to_string()
+            )
+        );
+    }
 }
 
 /// Print the `network add` result.
