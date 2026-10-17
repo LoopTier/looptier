@@ -1240,7 +1240,17 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "usage-network-duplicate-peer",
+    "msg-network-state",
+    "msg-network-restarted",
+    "msg-network-sessions-closed",
+    "error-network-stopped",
+    "msg-network-up-help",
+    "msg-network-down-help",
+    "msg-network-reconnect-help",
+    "msg-network-add-peer-help",
+];
 
 /// Collect the message keys of one Fluent catalog.
 ///

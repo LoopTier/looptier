@@ -903,6 +903,85 @@ fn default_point_keys_in_every_locale() {
     );
 }
 
+/// The catalog keys of the network management commands.
+const NETWORK_MANAGEMENT_KEYS: &[&str] = &[
+    "usage-network-duplicate-peer",
+    "msg-network-state",
+    "msg-network-restarted",
+    "msg-network-sessions-closed",
+    "error-network-stopped",
+    "msg-network-up-help",
+    "msg-network-down-help",
+    "msg-network-reconnect-help",
+    "msg-network-add-peer-help",
+];
+
+/// Every network management key exists in English and in each other
+/// launch locale, unless it waits for its translation. An unsupported
+/// locale shows the English refusal line of `network reconnect`.
+///
+/// The strict form of the first clause is
+/// `pending_translation_list_is_empty`: it passes after the translation
+/// step.
+///
+/// Falsification: remove `error-network-stopped` from the English
+/// catalog. The English assertion goes RED.
+#[test]
+fn network_management_keys_in_every_locale() {
+    let en_keys = en_catalog_keys();
+    for key in NETWORK_MANAGEMENT_KEYS {
+        assert!(en_keys.contains(*key), "English misses {key}");
+    }
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in NETWORK_MANAGEMENT_KEYS {
+            if lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key) {
+                continue;
+            }
+            assert!(keys.contains(*key), "{locale} misses {key}");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+
+    // A stopped profile without a stack: the file holds the flag off.
+    let tmp = TempDir::new().unwrap();
+    let file = serde_json::json!({
+        "v": 1,
+        "profiles": [{
+            "id": "easytier-0123456789abcdef",
+            "type": "easytier",
+            "display_name": "n",
+            "origin": "configured",
+            "enabled": false,
+            "params": { "network_id": "x", "peers": [], "address": "auto" },
+            "added_utc": 0
+        }]
+    });
+    std::fs::write(tmp.path().join("networks.json"), file.to_string()).unwrap();
+    let _svc = common::ServiceProcess::start(tmp.path());
+    let output = lptr_cmd(tmp.path())
+        .env("LC_ALL", "xx_XX.UTF-8")
+        .env("LANG", "xx_XX.UTF-8")
+        .args(["network", "reconnect", "n"])
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .expect("network reconnect must run");
+    assert_eq!(output.status.code(), Some(1), "the refusal exits 1");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the network \"n\" is stopped. Run `lptr network up n` to start it."),
+        "the unsupported locale shows the English refusal: {stderr}"
+    );
+}
+
 /// The help output names the link commands and no retired command.
 ///
 /// The top-level help names `control` and `grant`. No help line of the
