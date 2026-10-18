@@ -189,8 +189,8 @@ pub struct EasytierNode {
     ///
     /// The worker of [`NetworkStack::peers_within`] can outlive the
     /// bound of its caller. A later bounded read finds the mark and
-    /// starts no second worker, so a stalled instance holds one thread
-    /// and not one per dial. The worker clears the mark when it ends.
+    /// starts no second worker. A stalled instance thus holds one thread,
+    /// not one per dial. The worker clears the mark when it ends.
     peer_read_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -2034,8 +2034,8 @@ mod tests {
     ///
     /// Falsification: let `read_once` clear the mark when the wait of
     /// the caller ends, not when the worker ends. The second read then
-    /// starts a worker and gives its result, and the `None` and the
-    /// worker count assertions go RED.
+    /// starts a worker and gives its result. The mark, the `None`, and
+    /// the worker count assertions go RED.
     #[test]
     fn a_stalled_peer_read_blocks_a_second_worker_until_it_ends() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
