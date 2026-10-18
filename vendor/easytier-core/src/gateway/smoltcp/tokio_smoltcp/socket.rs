@@ -753,4 +753,57 @@ mod tests {
         assert_eq!(socket.state(), tcp::State::CloseWait);
         assert_eq!(socket.timeout(), Some(Duration::from_secs(60)));
     }
+
+    // LoopTier patch: the drop of an open stream tells the peer with one RST.
+    #[tokio::test]
+    async fn dropping_an_open_stream_sends_one_rst_and_frees_the_socket() {
+        let (net, ingress, mut egress) = test_net();
+        let mut listener = net
+            .tcp_bind("10.126.126.1:34569".parse().unwrap())
+            .await
+            .unwrap();
+        let client_addr = Ipv4Address::new(10, 126, 126, 2);
+
+        let server_sequence =
+            begin_handshake(&ingress, &mut egress, client_addr, 40000, 1000).await;
+        finish_handshake(&ingress, client_addr, 40000, 1000, server_sequence).await;
+        let (stream, _) = tokio::time::timeout(StdDuration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let reactor = stream.reactor.clone();
+        assert_eq!(
+            reactor.get_socket::<tcp::Socket>(*stream.handle).state(),
+            tcp::State::Established
+        );
+
+        drop(stream);
+
+        let reset = recv_tcp_for_port(&mut egress, 40000).await;
+        assert_eq!(reset.control, TcpControl::Rst);
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(1);
+        loop {
+            let tcp_sockets = reactor
+                .socket_allocator()
+                .sockets()
+                .lock()
+                .iter()
+                .filter(|(_, socket)| matches!(socket, smoltcp::socket::Socket::Tcp(_)))
+                .count();
+            if tcp_sockets == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the aborted socket stays in the set"
+            );
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+        assert!(
+            tokio::time::timeout(StdDuration::from_millis(200), egress.recv())
+                .await
+                .is_err(),
+            "a second packet left after the RST"
+        );
+    }
 }

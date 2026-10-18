@@ -2368,20 +2368,21 @@ fn wait_for_exec_start(exec: &mut common::watch::WatchChild) {
     assert_eq!(line.trim(), "started", "the exec runs over the path");
 }
 
-/// The bound of the end of an exec after the Session of its path ends.
+/// The bound of the end of an exec after the command that ends its
+/// Session.
 ///
-/// The data plane of the vendored stack sends no FIN when a stream
-/// drops. The socket leaves the interface in silence. The Controller
-/// therefore learns the end through the liveness of the Session, three
-/// idle periods of 15 s. A restart gives a reset from the new instance
-/// at the next ping instead. The bound covers the liveness form.
-const EXEC_LOST_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+/// The data plane of the vendored stack aborts the socket of a dropped
+/// stream and sends one RST. The Controller's read then fails at once.
+/// Without the RST the Controller learns the end only through the
+/// liveness of the Session, three idle periods of 15 s.
+const EXEC_LOST_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The exec ends with the lost-Session line and exit 1.
-fn assert_exec_lost(exec: &mut common::watch::WatchChild) {
-    let started = std::time::Instant::now();
-    let status = exec.wait(EXEC_LOST_BOUND);
-    eprintln!("the exec ended after {:?}", started.elapsed());
+/// The exec ends with the lost-Session line and exit 1, inside the
+/// bound from `since`, the start of the command that closed the Session.
+fn assert_exec_lost(exec: &mut common::watch::WatchChild, since: std::time::Instant) {
+    let left = EXEC_LOST_BOUND.saturating_sub(since.elapsed());
+    let status = exec.wait(left);
+    eprintln!("the exec ended {:?} after the command", since.elapsed());
     assert_eq!(
         status.code(),
         Some(1),
@@ -2398,7 +2399,9 @@ fn assert_exec_lost(exec: &mut common::watch::WatchChild) {
 ///
 /// The Target runs `network down`. The command prints the stopped
 /// state and one closed Session. The exec of the Controller ends with
-/// the lost-Session line and exit 1. `show` reads stopped with no
+/// the lost-Session line and exit 1 within 5 s of the `down`. The
+/// vendored data plane sends an RST on the stream drop for this end.
+/// `show` reads stopped with no
 /// address, the file holds the flag off, and the seed loses the
 /// joiner row. A second `down` exits 0 with the state word and zero
 /// closed Sessions.
@@ -2415,6 +2418,7 @@ fn lan_down_ends_the_instance_and_the_sessions() {
     let mut exec = points.start_exec();
     wait_for_exec_start(&mut exec);
 
+    let since = std::time::Instant::now();
     let down = network(points.target.path(), &["down", "et-b"]);
     let (stdout, stderr) = texts(&down);
     assert!(down.status.success(), "the down must succeed: {stderr}");
@@ -2424,7 +2428,7 @@ fn lan_down_ends_the_instance_and_the_sessions() {
         Some(1),
         "one Session closed: {stdout}"
     );
-    assert_exec_lost(&mut exec);
+    assert_exec_lost(&mut exec, since);
 
     let shown = common::easytier::show_json(points.target.path(), "et-b").expect("the show");
     assert_eq!(common::easytier::shown_state(&shown), "stopped", "{shown}");
@@ -2604,6 +2608,7 @@ fn lan_reconnect_restarts_the_instance() {
     let mut exec = points.start_exec();
     wait_for_exec_start(&mut exec);
 
+    let since = std::time::Instant::now();
     let reconnect = network(points.target.path(), &["reconnect", "et-b"]);
     let (stdout, stderr) = texts(&reconnect);
     assert!(
@@ -2617,7 +2622,7 @@ fn lan_reconnect_restarts_the_instance() {
         Some(1),
         "one Session closed: {stdout}"
     );
-    assert_exec_lost(&mut exec);
+    assert_exec_lost(&mut exec, since);
 
     let (_, removed) = watch.until(std::time::Duration::from_secs(30), |line| {
         line.contains("\"removed\"") && line.contains(JOIN_ADDR)
@@ -3146,6 +3151,7 @@ fn lan_set_restarts_the_instance() {
     };
 
     // The peer list.
+    let since = std::time::Instant::now();
     let set = network(
         points.target.path(),
         &["set", "et-b", "--peer", &seed_url, "--peer", &dead_url],
@@ -3157,7 +3163,7 @@ fn lan_set_restarts_the_instance() {
         "the exec ran over the profile: {}",
         texts(&set).0
     );
-    assert_exec_lost(&mut exec);
+    assert_exec_lost(&mut exec, since);
     let shown = common::easytier::wait_for_state(points.target.path(), "et-b", &["joined"], 10)
         .expect("the show");
     assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
@@ -3333,6 +3339,7 @@ fn lan_remove_drops_the_profile_the_state_and_the_hints() {
     let mut exec = points.start_exec();
     wait_for_exec_start(&mut exec);
 
+    let since = std::time::Instant::now();
     let remove = network(points.target.path(), &["remove", "et-b"]);
     let (stdout, stderr) = texts(&remove);
     assert!(remove.status.success(), "the remove must succeed: {stderr}");
@@ -3342,7 +3349,7 @@ fn lan_remove_drops_the_profile_the_state_and_the_hints() {
         Some(1),
         "one Session closed: {stdout}"
     );
-    assert_exec_lost(&mut exec);
+    assert_exec_lost(&mut exec, since);
     assert!(
         common::easytier::registry_entry(points.target.path(), "et-b").is_none(),
         "the profile is gone"
