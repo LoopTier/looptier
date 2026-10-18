@@ -3808,6 +3808,7 @@ impl Daemon {
         if let Some(url) = changes.peers.as_deref().and_then(duplicate_url) {
             return Err(SetError::DuplicatePeer(url.to_string()));
         }
+        changes.check_values()?;
         let lock = self.profile_lock(profile_id);
         let _guard = lock.lock().await;
         let mut changed = Vec::new();
@@ -3826,9 +3827,13 @@ impl Daemon {
                 changed.push("name".to_string());
             }
             if changes.peers.is_some() || changes.address.is_some() {
+                // A file entry can hold params of another shape. An
+                // object takes their place, so the field writes below
+                // cannot panic.
                 let mut params = reg
                     .file_profile(profile_id)
                     .and_then(|fp| fp.params.clone())
+                    .filter(serde_json::Value::is_object)
                     .unwrap_or_else(|| serde_json::json!({}));
                 if let Some(peers) = changes.peers {
                     params["peers"] = serde_json::Value::from(peers);
@@ -7341,6 +7346,46 @@ impl ProfileChanges {
             && self.peers.is_none()
             && self.address.is_none()
     }
+
+    /// Check the new values before any write.
+    ///
+    /// A secret with a NUL byte cannot enter the stack configuration.
+    /// An address is `auto`, an IPv4 address, or an IPv4 address with a
+    /// prefix length of 32 or less. The error names the field and
+    /// never holds the secret.
+    fn check_values(&self) -> Result<(), SetError> {
+        if self.secret.as_deref().is_some_and(|s| s.contains('\0')) {
+            return Err(SetError::InvalidValue {
+                field: "secret",
+                detail: "the value holds a NUL byte".to_string(),
+            });
+        }
+        if let Some(address) = self.address.as_deref()
+            && !is_virtual_address(address)
+        {
+            return Err(SetError::InvalidValue {
+                field: "address",
+                detail: format!("{address} is not auto, an IPv4 address, or an IPv4 CIDR"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Report whether `text` is a virtual address form of a profile.
+///
+/// The forms are `auto`, an IPv4 address, and an IPv4 address with a
+/// prefix length from 0 to 32.
+fn is_virtual_address(text: &str) -> bool {
+    if text == "auto" {
+        return true;
+    }
+    let (address, prefix) = match text.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (text, None),
+    };
+    address.parse::<std::net::Ipv4Addr>().is_ok()
+        && prefix.is_none_or(|p| p.parse::<u8>().is_ok_and(|len| len <= 32))
 }
 
 impl std::fmt::Debug for ProfileChanges {
@@ -7376,6 +7421,15 @@ pub enum SetError {
     /// The new name belongs to another profile.
     #[error("a profile named {0} exists")]
     DuplicateName(String),
+    /// A new value has a form that the stack cannot take. Nothing
+    /// changed.
+    #[error("{field}: {detail}")]
+    InvalidValue {
+        /// The name of the field.
+        field: &'static str,
+        /// Why the value is refused.
+        detail: String,
+    },
     /// The file or the secret write failed.
     #[error("{0}")]
     Failed(String),
@@ -8479,6 +8533,126 @@ mod tests {
             registry.file_profile(&id).unwrap().enabled,
             "the flag is on"
         );
+    }
+
+    /// A change of an entry whose params are no object writes an
+    /// object.
+    ///
+    /// A loadable file entry holds `"params": []`. A change of the peer
+    /// list and the address must not panic. The file then holds both
+    /// fields in an object, and the registry lock is not poisoned.
+    ///
+    /// Falsification: drop the object filter of `set_profile`. The
+    /// field write then panics on the array, and the test goes RED.
+    #[tokio::test]
+    async fn a_set_of_an_entry_with_array_params_writes_an_object() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = "easytier-00112233445566e4".to_string();
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.clone(),
+                network::NetworkType::Easytier,
+                "n".to_string(),
+                Some(serde_json::json!([])),
+            )
+            .unwrap();
+        let changes = ProfileChanges {
+            peers: Some(vec!["tcp://b:1".to_string()]),
+            address: Some("10.1.2.3/24".to_string()),
+            ..ProfileChanges::default()
+        };
+        let outcome = daemon.set_profile(&id, changes).await.expect("the change");
+        assert_eq!(outcome.changed, vec!["peers", "address"]);
+        let registry = daemon.network_registry().lock().expect("no poison");
+        let params = registry.file_profile(&id).unwrap().params.clone().unwrap();
+        assert_eq!(
+            params,
+            serde_json::json!({ "peers": ["tcp://b:1"], "address": "10.1.2.3/24" })
+        );
+    }
+
+    /// A change with a NUL byte in the secret or an unparsable address
+    /// changes nothing, and the error names the field.
+    ///
+    /// The profile runs a stack and holds a secret file. Each refused
+    /// change leaves the stack, the secret, and the params as they
+    /// were. The error of the secret does not hold the secret.
+    ///
+    /// Falsification: drop the `check_values` call of `set_profile`.
+    /// The secret then reaches the file, and the content assertion
+    /// goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test]
+    async fn a_set_with_a_nul_secret_or_a_bad_address_changes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = add_overlay_profile(&daemon, "00112233445566e5");
+        let folder = tmp.path().join("net").join(&id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("secret"), "old").unwrap();
+        daemon.set_rejoin_result(&id, Ok(Arc::new(IdleStack)));
+        daemon.start_profile(&id).await.expect("the start");
+
+        let secret = ProfileChanges {
+            secret: Some("bad\0secret".to_string()),
+            ..ProfileChanges::default()
+        };
+        match daemon.set_profile(&id, secret).await {
+            Err(SetError::InvalidValue { field, detail }) => {
+                assert_eq!(field, "secret");
+                assert!(!detail.contains("bad"), "no secret: {detail}");
+            }
+            other => panic!("the secret is refused: {other:?}"),
+        }
+        let address = ProfileChanges {
+            address: Some("not-an-address".to_string()),
+            ..ProfileChanges::default()
+        };
+        match daemon.set_profile(&id, address).await {
+            Err(SetError::InvalidValue { field, detail }) => {
+                assert_eq!(field, "address");
+                assert!(detail.contains("not-an-address"), "{detail}");
+            }
+            other => panic!("the address is refused: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(folder.join("secret")).unwrap(),
+            "old"
+        );
+        assert!(daemon.has_stack(&id), "the stack still runs");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(registry.file_profile(&id).unwrap().params.is_none());
+    }
+
+    /// The address forms of a profile: `auto`, an IPv4 address, and an
+    /// IPv4 address with a prefix length from 0 to 32.
+    #[test]
+    fn the_virtual_address_forms() {
+        for good in [
+            "auto",
+            "10.0.0.1",
+            "10.0.0.1/24",
+            "10.0.0.1/0",
+            "10.0.0.1/32",
+        ] {
+            assert!(is_virtual_address(good), "{good}");
+        }
+        for bad in [
+            "",
+            "Auto",
+            "not-an-address",
+            "10.0.0.1/33",
+            "10.0.0.1/",
+            "10.0.0/24",
+            "fd00::1/64",
+            "10.0.0.1/24/1",
+        ] {
+            assert!(!is_virtual_address(bad), "{bad}");
+        }
     }
 
     /// The rejoin loop names each profile by its ID in the outcome lines

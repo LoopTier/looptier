@@ -2830,6 +2830,7 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
         Err(crate::SetError::NoField) => invalid_params("no field to change".to_string()),
         Err(crate::SetError::DuplicatePeer(url)) => invalid_params(format!("duplicate peer {url}")),
+        Err(e @ crate::SetError::InvalidValue { .. }) => invalid_params(e.to_string()),
         Err(crate::SetError::DuplicateName(name)) => {
             let mut args = BTreeMap::new();
             args.insert("name".to_string(), name);
@@ -3320,6 +3321,83 @@ mod tests {
         assert_eq!(
             registry.find_by_name("race-dn").unwrap().state,
             crate::network::NetworkState::Stopped
+        );
+    }
+
+    /// The set params of one network with no field.
+    fn set_params(network: &str) -> lptr_ipc::NetworkSetParams {
+        lptr_ipc::NetworkSetParams {
+            network: network.to_string(),
+            name: None,
+            secret: None,
+            peers: None,
+            address: None,
+        }
+    }
+
+    /// The detail of a failed reply.
+    fn reply_detail(msg: ServerMsg) -> (String, String) {
+        match msg {
+            ServerMsg::Final {
+                ok: false,
+                error: Some(error),
+                ..
+            } => (
+                error.code,
+                error.args.get("detail").cloned().unwrap_or_default(),
+            ),
+            other => panic!("the command must fail: {other:?}"),
+        }
+    }
+
+    /// A NUL byte in the secret and an unparsable address are refused
+    /// over IPC, and the detail names the field.
+    ///
+    /// The secret file keeps its old content. The detail of the secret
+    /// does not hold the secret.
+    ///
+    /// Falsification: drop the `check_values` call of `set_profile`.
+    /// The secret then reaches the file, and the code assertion goes
+    /// RED.
+    #[tokio::test]
+    async fn a_nul_secret_and_a_bad_address_name_the_field() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let id = "easytier-00112233445566f2";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                crate::network::NetworkType::Easytier,
+                "n".to_string(),
+                None,
+            )
+            .unwrap();
+        let folder = tmp.path().join("net").join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("secret"), "old").unwrap();
+        let secret = lptr_ipc::NetworkSetParams {
+            secret: Some("bad\0secret".to_string()),
+            ..set_params("n")
+        };
+        let body = lptr_ipc::encode_body(&secret).expect("the params encode");
+        let (code, detail) = reply_detail(route(&daemon, CMD_NETWORK_SET, &body).await);
+        assert_eq!(code, "invalid_params");
+        assert!(detail.starts_with("secret: "), "{detail}");
+        assert!(!detail.contains("bad"), "no secret: {detail}");
+        let address = lptr_ipc::NetworkSetParams {
+            address: Some("not-an-address".to_string()),
+            ..set_params("n")
+        };
+        let body = lptr_ipc::encode_body(&address).expect("the params encode");
+        let (code, detail) = reply_detail(route(&daemon, CMD_NETWORK_SET, &body).await);
+        assert_eq!(code, "invalid_params");
+        assert!(detail.starts_with("address: "), "{detail}");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("secret")).unwrap(),
+            "old"
         );
     }
 
