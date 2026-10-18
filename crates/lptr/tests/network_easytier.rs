@@ -3029,16 +3029,14 @@ fn wait_for_peer_rows(
 ///
 /// The joiner holds the network ID of the seed and another secret.
 /// The state stays `joining` for 15 s. The peer line of the seed URL
-/// reads `disconnected`. Neither secret appears in any output or in
-/// any log line of the joiner.
+/// reads `disconnected` with no cause. Neither secret appears in any
+/// output or in any log line of the joiner.
 ///
 /// The seed finds the mismatch after the handshake and drops the
-/// connection: its own journal holds `secret key error: network
-/// identity not match`. The joiner gets no connect error for the URL,
-/// so its journal holds no cause of this case. The line therefore
-/// carries the connector word alone. A cause for this case needs the
-/// seed to name the reason to the joiner. The embedded stack does not
-/// do that.
+/// connection. The log of the seed names the rejection: `secret key
+/// error: network identity not match`. The joiner gets no connect
+/// error for the URL, so its journal holds no cause of this case. The
+/// line therefore carries the connector word alone.
 ///
 /// Falsification: drop the status of `peer_dial_rows` in
 /// `lptr-daemon/src/router.rs`. The status assertion goes RED.
@@ -3464,14 +3462,14 @@ fn remove_of_an_unknown_name_is_refused() {
 
 /// `point remove` drops the hints of the Device.
 ///
-/// The Target removes the Controller. The trust record and the hints
-/// of the Controller are gone, and a planted hint of another Device
-/// stays. A paths watch of the Controller on a second client ends
-/// with `lost` and `no_link`.
+/// The Target removes the Controller. A paths watch of the Controller
+/// on a second client ends with `lost` and `no_link` and exit 1.
+/// Afterwards the trust record and the hints of the Controller are
+/// gone, and a planted hint of another Device stays.
 ///
 /// The trust record goes first, and the watch ends at that event.
-/// The hint rows therefore leave with the watch, not as `removed`
-/// lines before the lost line.
+/// The hints go after the record, so the watch prints no `removed`
+/// row of them.
 ///
 /// Falsification: skip `remove_device_hints` in `remove_peer_by_prefix`
 /// of `lptr-daemon/src/session_lifecycle.rs`. The hint assertion
