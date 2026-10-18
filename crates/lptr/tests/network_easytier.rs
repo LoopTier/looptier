@@ -3031,11 +3031,11 @@ fn wait_for_peer_rows(
 /// The joiner holds the network ID of the seed and another secret.
 /// The state stays `joining` for 15 s. The peer line of the seed URL
 /// reads `disconnected` with no cause. Neither secret appears in any
-/// output or in any log line of the joiner.
+/// output or in any log line of the joiner and the seed.
 ///
 /// The seed finds the mismatch after the handshake and drops the
-/// connection. The log of the seed names the rejection: `secret key
-/// error: network identity not match`. The joiner gets no connect
+/// connection. The log of the seed names the rejection: `network
+/// identity not match`. The joiner gets no connect
 /// error for the URL, so its journal holds no cause of this case. The
 /// line therefore carries the connector word alone.
 ///
@@ -3045,7 +3045,7 @@ fn wait_for_peer_rows(
 fn lan_a_wrong_secret_shows_the_cause() {
     let seed_dir = tempfile::TempDir::new().unwrap();
     let join_dir = tempfile::TempDir::new().unwrap();
-    let _seed = isolated_debug_service(seed_dir.path());
+    let seed = isolated_debug_service(seed_dir.path());
     let joiner = isolated_debug_service(join_dir.path());
     add_lifecycle_profile(seed_dir.path(), "seed", SEED_ADDR, &[]);
     assert!(wait_for_listener(15), "the seed must open the listener");
@@ -3100,6 +3100,17 @@ fn lan_a_wrong_secret_shows_the_cause() {
         .flat_map(|line| line.into_bytes().into_iter().chain(std::iter::once(b'\n')))
         .collect();
     captures.push(("the joiner log".to_string(), log));
+    let seed_log: Vec<u8> = seed
+        .captured_stdout()
+        .into_iter()
+        .chain(seed.captured_stderr())
+        .flat_map(|line| line.into_bytes().into_iter().chain(std::iter::once(b'\n')))
+        .collect();
+    assert!(
+        holds_bytes(&seed_log, b"network identity not match"),
+        "the seed log names the rejection"
+    );
+    captures.push(("the seed log".to_string(), seed_log));
     assert_no_network_credential(&captures, LIFECYCLE_NETWORK_ID, wrong_secret);
     assert_no_network_credential(&captures, LIFECYCLE_NETWORK_ID, LIFECYCLE_SECRET);
 }
