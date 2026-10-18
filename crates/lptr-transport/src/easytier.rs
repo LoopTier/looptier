@@ -545,9 +545,9 @@ fn peer_row(
 /// route has joined.
 ///
 /// The hop count gives the path kind, and the next hop gives the relay
-/// name, as in [`peers_from_info`]. The latency of every row is the path
-/// latency of the latency-first table, because the notice holds no
-/// connection latency.
+/// name, as in [`peers_from_info`]. A relayed row takes the path latency
+/// of the latency-first table. The notice holds no connection latency,
+/// so a direct row carries no latency.
 fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate {
     let names: HashMap<u32, &str> = routes
         .iter()
@@ -563,11 +563,16 @@ fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate
             .iter()
             .filter_map(|route| {
                 let path = PathKind::of_cost(i64::from(route.cost));
-                let relay = match path {
-                    PathKind::Direct => None,
-                    PathKind::Relay => names
-                        .get(&route.next_hop_peer_id)
-                        .and_then(|name| relay_name(name)),
+                let (relay, latency_ms) = match path {
+                    PathKind::Direct => (None, None),
+                    PathKind::Relay => (
+                        names
+                            .get(&route.next_hop_peer_id)
+                            .and_then(|name| relay_name(name)),
+                        route
+                            .path_latency_latency_first
+                            .and_then(|ms| u32::try_from(ms).ok()),
+                    ),
                 };
                 peer_row(
                     &route.hostname,
@@ -580,9 +585,7 @@ fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate
                     RowPath {
                         path,
                         relay,
-                        latency_ms: route
-                            .path_latency_latency_first
-                            .and_then(|ms| u32::try_from(ms).ok()),
+                        latency_ms,
                     },
                 )
             })
@@ -2415,8 +2418,8 @@ mod tests {
     }
 
     /// The route notice of the same routes gives the same path kinds
-    /// and relay names. Its latency is the latency-first value, because
-    /// the notice holds no connection latency.
+    /// and relay names. A relayed row takes the latency-first value. The
+    /// notice holds no connection latency, so the direct row has none.
     ///
     /// Falsification: give every notice row the `direct` kind in
     /// `update_from_routes`. The relayed rows then go RED.
@@ -2447,7 +2450,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("direct-node".to_string(), (Some("direct"), None, Some(7))),
+                ("direct-node".to_string(), (Some("direct"), None, None)),
                 (
                     "relayed-node".to_string(),
                     (Some("relay"), Some("public-node"), Some(41))
