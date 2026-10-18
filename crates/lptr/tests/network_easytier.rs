@@ -457,7 +457,9 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 /// 1. B offers control of itself to A. No record exists, so the
 ///    ceremony runs and the person at A picks the card. The ceremony
 ///    gives A the route back to B before the command ends. The case
-///    reads that route at once, and it writes no route by hand.
+///    reads that route at once, and it writes no route by hand. Both
+///    commands end with the link: `grant allow` at A prints
+///    `linked with` and exits 0.
 /// 2. A pings B over the recorded route. No step of the case touches
 ///    the file of the routes.
 /// 3. The Service of A restarts and the route file moves aside. No
@@ -477,7 +479,10 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 /// request count at B grows, and the assertion goes RED. Drop the
 /// route of the link-only branch in `spawn_overlay_accept` of
 /// `lptr-daemon/src/lib.rs`. Step 1 then records no route, and the
-/// ping of step 2 fails.
+/// ping of step 2 fails. Remove the close of the stream in
+/// `run_grant_initiator` of `lptr-trust/src/wire.rs`. The allow side
+/// of step 1 then holds to its window, the driver kills it, and the
+/// allow assertion goes RED.
 #[test]
 fn lan_grant_add_over_easytier_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
@@ -528,6 +533,20 @@ fn lan_grant_add_over_easytier_then_ping() {
         run.request.stdout_text().contains("can now control"),
         "the offer must report the grant: {}",
         run.request.stdout_text()
+    );
+    // The allow side ends with the link too. The dialer closes its
+    // stream after the ack, so the hold of A ends at once over the
+    // overlay. The driver kills an allow side that still runs.
+    assert!(
+        run.allow.success(),
+        "the allow side must complete the link: {} {}",
+        run.allow.stdout_text(),
+        run.allow.stderr_text()
+    );
+    assert!(
+        run.allow.stdout_text().contains("linked with"),
+        "the allow side must report the link: {}",
+        run.allow.stdout_text()
     );
     let grant_on_b = record_of(tmp_b.path(), &id_a).expect("B must hold a record of A");
     assert!(

@@ -3576,10 +3576,14 @@ where
         }
     }
 
-    // The window of the pick bounds the wait. A wire task that ends
-    // without a result gives the failed state.
-    let result_timeout =
-        tokio::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS);
+    // The wire task always sends its outcome, inside its own safety
+    // bound. This bound has the same length and starts later, at the
+    // symbols. It also sits above the longest wait of the responder. The
+    // handler therefore never answers from a tie with that wait. A wire
+    // task that ends without a result gives the failed state.
+    let result_timeout = tokio::time::Duration::from_secs(
+        lptr_trust::link::PENDING_WINDOW_SECS + lptr_trust::link::VERIFICATION_WINDOW_SECS + 30,
+    );
     let outcome = match tokio::time::timeout(result_timeout, result_rx).await {
         Ok(Ok(outcome)) => outcome,
         _ => crate::ResponderOutcome {
