@@ -197,6 +197,12 @@ pub struct LevelSelection {
 /// unset. A value that is no filter gives a warning, and the next source
 /// applies. `flag` is `--log-level`. `config` is the key of the file. The
 /// order is `RUST_LOG`, the flag, the key, then `info`.
+///
+/// `RUST_LOG` replaces the whole filter, with no floor for the lines of
+/// the Service. A value such as `lptr_daemon=debug` thus hides the start
+/// and the ready line of the target `lptr`. The form
+/// `RUST_LOG=lptr=info,<target>=debug` keeps those lines and turns one
+/// target to `debug`.
 pub fn select(
     env_filter: Option<&str>,
     flag: Option<LogLevel>,

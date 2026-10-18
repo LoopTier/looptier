@@ -2855,7 +2855,10 @@ fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 /// the Service then reaches stderr through it. Under the journal stream
 /// each line carries the `<N>` priority prefix. The level comes from
 /// `RUST_LOG`, then `log_level`, then the `log_level` key of
-/// `service.toml`, then `info`.
+/// `service.toml`, then `info`. `RUST_LOG` replaces the whole filter,
+/// with no floor for the lines of the Service. The form
+/// `RUST_LOG=lptr=info,<target>=debug` keeps those lines and turns one
+/// target to `debug`.
 ///
 /// An error after the install goes through the sink as one `error`
 /// line ([`log_service_error`]). The command then returns
