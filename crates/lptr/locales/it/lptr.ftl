@@ -494,3 +494,27 @@ error-service-io-write-file = impossibile scrivere { $path }: { $error }
 error-service-io-remove-file = impossibile rimuovere { $path }: { $error }
 error-service-tool-missing = { $tool } non è in PATH; il log del servizio viene letto tramite questo strumento
 error-service-busy = il servizio non ha accettato la connessione. Riavviarlo con: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = l'URL del peer { $url } compare due volte
+msg-network-state = "{ $name }": { $state }
+msg-network-restarted = rete "{ $name }" riavviata ({ $state })
+msg-network-sessions-closed = sessioni chiuse: { $count }
+error-network-stopped = la rete "{ $name }" è nello stato stopped. Eseguire `lptr network up { $name }` per avviarla.
+msg-network-up-help = Avviare l'istanza di un profilo di rete nello stato stopped.
+msg-network-down-help = Arrestare l'istanza di un profilo di rete e mantenere il profilo nello stato stopped. Le sessioni sulla rete terminano.
+msg-network-reconnect-help = Riavviare l'istanza di un profilo di rete. Le sessioni sulla rete terminano.
+msg-network-add-peer-help = Un URL del peer da contattare. Ripetere l'opzione per aggiungere altri peer. Senza un peer, il profilo è il primo nodo della rete.
+msg-network-set-help = Modificare i campi di un profilo di rete. Un'istanza in esecuzione viene riavviata e le sue sessioni terminano.
+msg-network-set-name-help = Il nuovo nome visualizzato del profilo.
+msg-network-set-secret-help = Leggere il nuovo segreto di rete da stdin.
+msg-network-set-peer-help = Un URL di un peer nel nuovo elenco. Ripetere l'opzione per aggiungere altri peer. L'elenco sostituisce quello memorizzato.
+msg-network-set-address-help = Il nuovo indirizzo virtuale: "auto" o un CIDR.
+msg-network-remove-help = Rimuovere un profilo di rete con la sua istanza, la sua cartella di stato e i suoi record di instradamento. Le sessioni sulla rete terminano.
+usage-network-set-no-field = network set richiede almeno un campo: --name, --secret-stdin, --peer o --address
+msg-network-changed = campi modificati: { $fields }
+msg-network-peer-url = Peer: { $url }
+msg-network-peer-status = Peer: { $url } ({ $status })
+msg-network-peer-cause = Peer: { $url } ({ $status }: { $cause })
+label-enabled = Abilitato
+header-path = PERCORSO

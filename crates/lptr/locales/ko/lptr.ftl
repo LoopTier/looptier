@@ -494,3 +494,27 @@ error-service-io-write-file = { $path }에 쓸 수 없습니다: { $error }
 error-service-io-remove-file = { $path }을(를) 제거할 수 없습니다: { $error }
 error-service-tool-missing = PATH에 { $tool }이(가) 없습니다. 서비스 로그는 해당 도구를 통해 읽습니다
 error-service-busy = 서비스가 연결을 수락하지 않았습니다. 다음 명령으로 다시 시작하세요: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = 상대방 URL { $url }이(가) 두 번 나타납니다
+msg-network-state = "{ $name }": { $state }
+msg-network-restarted = "{ $name }"을(를) 다시 시작했습니다 ({ $state })
+msg-network-sessions-closed = 종료한 세션: { $count }개
+error-network-stopped = 네트워크 "{ $name }"이(가) stopped 상태입니다. 시작하려면 `lptr network up { $name }`를 실행하세요.
+msg-network-up-help = stopped 상태인 네트워크 프로필의 인스턴스를 시작합니다.
+msg-network-down-help = 네트워크 프로필의 인스턴스를 중지하고 stopped 상태로 유지합니다. 이 네트워크를 통한 세션은 종료됩니다.
+msg-network-reconnect-help = 네트워크 프로필의 인스턴스를 다시 시작합니다. 이 네트워크를 통한 세션은 종료됩니다.
+msg-network-add-peer-help = 연결할 상대방 URL입니다. 상대방을 더 추가하려면 플래그를 반복하세요. 상대방을 지정하지 않으면 이 프로필이 네트워크의 첫 노드가 됩니다.
+msg-network-set-help = 네트워크 프로필의 필드를 변경합니다. 실행 중인 인스턴스가 다시 시작되고 해당 세션이 종료됩니다.
+msg-network-set-name-help = 프로필의 새 표시 이름입니다.
+msg-network-set-secret-help = 새 네트워크 비밀 값을 표준 입력에서 읽습니다.
+msg-network-set-peer-help = 새 목록에 포함할 상대방 URL입니다. 상대방을 더 추가하려면 플래그를 반복하세요. 이 목록이 저장된 목록을 대체합니다.
+msg-network-set-address-help = 새 가상 주소입니다: "auto" 또는 CIDR.
+msg-network-remove-help = 네트워크 프로필, 해당 인스턴스, 상태 폴더 및 경로 레코드를 제거합니다. 이 네트워크를 통한 세션은 종료됩니다.
+usage-network-set-no-field = network set에는 최소한 하나의 필드가 필요합니다: --name, --secret-stdin, --peer 또는 --address
+msg-network-changed = 변경됨: { $fields }
+msg-network-peer-url = 상대방: { $url }
+msg-network-peer-status = 상대방: { $url } ({ $status })
+msg-network-peer-cause = 상대방: { $url } ({ $status }: { $cause })
+label-enabled = 활성화됨
+header-path = 경로

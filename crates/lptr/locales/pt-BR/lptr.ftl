@@ -495,3 +495,27 @@ error-service-io-write-file = não foi possível gravar { $path }: { $error }
 error-service-io-remove-file = não foi possível remover { $path }: { $error }
 error-service-tool-missing = { $tool } não está no PATH; o log do serviço é lido por essa ferramenta
 error-service-busy = o serviço não aceitou a conexão. Reinicie-o com: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = a URL do peer { $url } aparece duas vezes
+msg-network-state = "{ $name }": { $state }
+msg-network-restarted = rede "{ $name }" reiniciada ({ $state })
+msg-network-sessions-closed = sessões encerradas: { $count }
+error-network-stopped = a rede "{ $name }" está no estado stopped. Para iniciá-la, execute `lptr network up { $name }`.
+msg-network-up-help = inicie a instância de um perfil de rede no estado stopped.
+msg-network-down-help = pare a instância de um perfil de rede e mantenha-a no estado stopped. As sessões pela rede terminam.
+msg-network-reconnect-help = reinicie a instância de um perfil de rede. As sessões pela rede terminam.
+msg-network-add-peer-help = uma URL de peer para conexão. Repita a opção para adicionar mais peers. Sem um peer, o perfil é o primeiro nó da rede.
+msg-network-set-help = altere os campos de um perfil de rede. Uma instância em execução reinicia, e suas sessões terminam.
+msg-network-set-name-help = o novo nome de exibição do perfil.
+msg-network-set-secret-help = leia o novo segredo da rede na entrada padrão.
+msg-network-set-peer-help = uma URL de peer da nova lista. Repita a opção para adicionar mais peers. A lista substitui a lista armazenada.
+msg-network-set-address-help = o novo endereço virtual: "auto" ou um CIDR.
+msg-network-remove-help = remova um perfil de rede com sua instância, sua pasta de estado e seus registros de rota. As sessões pela rede terminam.
+usage-network-set-no-field = network set precisa de pelo menos um campo: --name, --secret-stdin, --peer ou --address
+msg-network-changed = alterados: { $fields }
+msg-network-peer-url = Peer: { $url }
+msg-network-peer-status = Peer: { $url } ({ $status })
+msg-network-peer-cause = Peer: { $url } ({ $status }: { $cause })
+label-enabled = Habilitado
+header-path = CAMINHO

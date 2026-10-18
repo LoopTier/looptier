@@ -486,3 +486,27 @@ error-service-io-write-file = { $path } に書き込めません: { $error }
 error-service-io-remove-file = { $path } を削除できません: { $error }
 error-service-tool-missing = PATH に { $tool } がありません。サービスログはそのツールを使って読み取ります
 error-service-busy = サービスは接続を受け付けませんでした。次のコマンドで再起動してください: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = 相手の URL { $url } が 2 回指定されています
+msg-network-state = 「{ $name }」: { $state }
+msg-network-restarted = 「{ $name }」を再起動しました（{ $state }）
+msg-network-sessions-closed = 終了したセッション: { $count }
+error-network-stopped = ネットワーク「{ $name }」は stopped 状態です。開始するには `lptr network up { $name }` を実行してください。
+msg-network-up-help = stopped 状態のネットワークプロファイルのインスタンスを開始します。
+msg-network-down-help = ネットワークプロファイルのインスタンスを停止し、stopped 状態のままにします。このネットワーク上のセッションは終了します。
+msg-network-reconnect-help = ネットワークプロファイルのインスタンスを再起動します。このネットワーク上のセッションは終了します。
+msg-network-add-peer-help = 接続する相手の URL です。相手を追加するには、このフラグを繰り返します。相手がない場合、このプロファイルがネットワークの最初のノードになります。
+msg-network-set-help = ネットワークプロファイルのフィールドを変更します。実行中のインスタンスは再起動し、そのセッションは終了します。
+msg-network-set-name-help = プロファイルの新しい表示名です。
+msg-network-set-secret-help = 新しいネットワークシークレットを標準入力から読み取ります。
+msg-network-set-peer-help = 新しいリストに含める相手の URL です。相手を追加するには、このフラグを繰り返します。このリストは保存済みのリストを置き換えます。
+msg-network-set-address-help = 新しい仮想アドレスです: "auto" または CIDR。
+msg-network-remove-help = ネットワークプロファイルを、そのインスタンス、状態フォルダ、経路レコードとともに削除します。このネットワーク上のセッションは終了します。
+usage-network-set-no-field = network set には少なくとも 1 つのフィールドが必要です: --name、--secret-stdin、--peer、--address
+msg-network-changed = 変更しました: { $fields }
+msg-network-peer-url = 相手: { $url }
+msg-network-peer-status = 相手: { $url }（{ $status }）
+msg-network-peer-cause = 相手: { $url }（{ $status }: { $cause }）
+label-enabled = 有効
+header-path = パス
