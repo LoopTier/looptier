@@ -1150,8 +1150,8 @@ where
 ///
 /// A panic under the lock poisons it. The state of the manager stays
 /// readable: every transition writes whole values. The responder flow
-/// therefore takes the state as it is. One panic thus never stops every
-/// later ceremony of the Service.
+/// therefore takes the state as it is. A flow that passed the gate thus
+/// ends its own request after a panic under the lock.
 ///
 /// The recovery is one-sided. The steps of [`respond`] and the request
 /// guard recover. Every other holder of the lock refuses a poisoned

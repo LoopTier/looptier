@@ -81,7 +81,9 @@ lptr-secure = { path = "../lptr-secure" }
 serde = { workspace = true }
 lptr-transport = { path = "../lptr-transport", default-features = false }
 lptr-trust = { path = "../lptr-trust" }
-rust-embed = "8"
+# The locale files go into every binary, a debug build included. A debug
+# binary that runs away from its source tree then still has its catalog.
+rust-embed = { version = "8", features = ["debug-embed"] }
 serde_json = "1"
 # `file get` hashes the received bytes and compares with the Target.
 # The clipboard command checks the hash of each item.

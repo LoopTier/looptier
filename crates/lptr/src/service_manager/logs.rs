@@ -403,10 +403,11 @@ pub fn run_tool(tool: &str, args: &[String]) -> Result<LogsOutcome, ManagerError
 /// With `keep` the CLI prints the last `keep` lines after the end of the
 /// output. Without `keep` it prints each line when the line arrives.
 ///
-/// A failed read or write stops the copy, and the CLI closes the pipe.
-/// The tool then gets `EPIPE` or `SIGPIPE` at its next write and ends.
-/// So a reader such as `head -3` ends a stream. The exit code of the tool
-/// is the result in each case.
+/// A failed read or write stops the copy. The CLI drops its pipe at the
+/// end of the copy. It then sends the tool the signal of a closed pipe.
+/// The tool ends at once. A reader such as `head -3` thus ends a stream
+/// after one more event: the one whose write failed. The exit code of the
+/// tool is the result in each case.
 fn run_piped(
     tool: &str,
     args: &[String],
@@ -427,17 +428,47 @@ fn run_piped(
         Err(error) => return Err(run_error(tool, error)),
     };
     if let Some(pipe) = child.stdout.take() {
-        // The copy owns the pipe and drops it at its end. A copy error
-        // needs no other action: the tool ends at its next write.
-        let _copy_end = copy_lines(
+        // The copy owns the pipe and drops it at its end.
+        let copied = copy_lines(
             BufReader::new(pipe),
             &mut std::io::stdout().lock(),
             json,
             keep,
         );
+        // A reader that closed stdout fails the next write. The tool gets
+        // the signal of a closed pipe now, not at its own next write.
+        if copied.is_err() {
+            end_tool(&mut child);
+        }
     }
     let status = child.wait().map_err(|error| run_error(tool, error))?;
     Ok(LogsOutcome::Exited(exit_code(status)))
+}
+
+/// Send `child` the signal of a closed pipe, `SIGPIPE`.
+///
+/// A tool that writes to a closed pipe gets this signal from the kernel.
+/// The call gives it at once, so the tool ends with the same code and
+/// prints no further event. A tool that ignores the signal gets a failed
+/// write next. The CLI then waits for the end of the tool. A signal to a
+/// child that already exited has no effect.
+#[cfg(unix)]
+fn end_tool(child: &mut std::process::Child) {
+    let Ok(pid) = libc::pid_t::try_from(child.id()) else {
+        return;
+    };
+    // SAFETY: the pid is the one of this child. The caller has not reaped
+    // it. The kernel thus keeps the pid for it, and no other process gets
+    // the signal.
+    unsafe {
+        libc::kill(pid, libc::SIGPIPE);
+    }
+}
+
+/// End `child`, the one form of the end on this platform.
+#[cfg(not(unix))]
+fn end_tool(child: &mut std::process::Child) {
+    let _ = child.kill();
 }
 
 /// Copy the lines of `reader` to `out`, as [`run_piped`] says.

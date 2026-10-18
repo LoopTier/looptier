@@ -1900,10 +1900,21 @@ mod tests {
             .filter(|pause| pause.command == key)
     }
 
+    /// The command text of an exec start that panics after its first step.
+    ///
+    /// A start of this command reserves its IDs and then panics in place
+    /// of its child start. The drop of its reservation runs on the unwind.
+    /// No other test uses the text, and each test runs in a process of
+    /// its own.
+    const PANIC_AFTER_RESERVE: &str = "panic after the reservation";
+
     /// Hold one exec start before its child starts, until the test opens
     /// the hold. The wait has a bound, so a test that fails never stops
-    /// the start.
+    /// the start. A start of [`PANIC_AFTER_RESERVE`] panics here.
     pub(super) async fn pause_before_start(command: &str) {
+        if command == PANIC_AFTER_RESERVE {
+            panic!("the start panics after its first step, as the test asks");
+        }
         let Some(pause) = start_pause_of(command) else {
             return;
         };
@@ -2296,6 +2307,91 @@ mod tests {
         );
         *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         holder.close_all().await;
+    }
+
+    /// A start that panics after its first step gives back its one hold
+    /// of the session ID.
+    ///
+    /// The case holds a first start of session `gone` at its child start.
+    /// A second start of the same session reserves its IDs and panics in
+    /// place of its child start. The session then stops and leaves the
+    /// table. The first start still holds the ID. A draw of the table
+    /// with the ID as its hint gives another ID. The first start passes
+    /// after its release and finds its session gone. No hold of the ID
+    /// stays after both starts ended: the draw with the hint then gives
+    /// the ID.
+    ///
+    /// Falsification: in the drop of the reservation, give nothing back.
+    /// The hold of the panicked start then stays, and the assertion on
+    /// the last draw goes RED. Give the places back on the drop of a
+    /// registered entry too. The held start then gives its hold back
+    /// twice. The count of the ID goes to zero early. The assertion on
+    /// the draw under the hold goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panicked_start_gives_back_one_hold() {
+        const HELD: &str = "echo held";
+        let holder = Holder::for_tests();
+        let gone = start(&holder, "gone");
+        let (waiting, open) = arm_start_pause(HELD);
+        let held = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec(&holder, "gone", false, HELD).await }
+        });
+        wait_for_a_held_start(&waiting).await;
+        let prepared = PreparedChild {
+            place: Place::Session {
+                id: gone.clone(),
+                shell: holder.user.shell.clone(),
+            },
+            run_async: false,
+            cwd: PathBuf::from("/"),
+            command: PANIC_AFTER_RESERVE.to_string(),
+            controller: controller("desk"),
+        };
+        let panicked = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { holder.admit(prepared).await.map(|started| started.id) }
+        })
+        .await;
+        assert!(
+            panicked.as_ref().is_err_and(|error| error.is_panic()),
+            "the second start panics: {panicked:?}"
+        );
+        holder
+            .stop_session("gone")
+            .await
+            .expect("the session must stop");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while holder.table().find_mut("gone").is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the ended session must leave the table"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        holder.table().set_id_hint(&gone);
+        let drawn_while_held = holder.table().free_id();
+        open.send_replace(true);
+        let answers = held.await.expect("the exec must run");
+        holder.table().set_id_hint(&gone);
+        let drawn_after = holder.table().free_id();
+        *START_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        holder.close_all().await;
+        assert_ne!(
+            drawn_while_held.as_deref(),
+            Some(gone.as_str()),
+            "the held start keeps its hold after the panic of the other start"
+        );
+        assert_eq!(
+            answers,
+            vec![error(ERR_SESSION_NOT_FOUND)],
+            "the held start finds its session gone"
+        );
+        assert_eq!(
+            drawn_after.as_deref(),
+            Some(gone.as_str()),
+            "no hold of the ID stays after both starts ended"
+        );
     }
 
     /// The number of attached clients of one session in the list.
