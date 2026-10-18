@@ -2001,7 +2001,7 @@ impl WatchView for NetworkPeersView {
                     self.reported = true;
                     // The rows and the state are those of the last report.
                     // The latency comes from a live read, as in `network
-                    // peers`: a report can be old, and it holds no
+                    // peers`. A report can be old, and it holds no
                     // measured value of a direct peer.
                     let live = router::peers_of_profile(daemon, &profile).await;
                     NetworkPeersResult {

@@ -1091,8 +1091,8 @@ fn state_from_info(info: &serde_json::Value, secret: &str) -> StackState {
 /// gives the notices of every instance in the process. Only a notice that
 /// names `instance_id` belongs to the node. A route notice of the node
 /// carries a copy of its route list. The call builds the rows and the
-/// state of one update from that copy, so a later list never stands in
-/// for an earlier notice. The latency of each row comes from `read_live`,
+/// state of one update from that copy. A later list thus never stands
+/// in for an earlier notice. The latency of each row comes from `read_live`,
 /// the live read of the node, through [`with_live_latency`]. Other
 /// notices give no update: the peer rows come from the route list. The
 /// call returns when every sender of `notices` is gone. It blocks, so a
@@ -2579,8 +2579,8 @@ mod tests {
 
     /// The update of a route notice takes the live latency of each row.
     ///
-    /// The notice lists a direct peer with no latency and a relayed peer
-    /// with the placeholder value 501 of an unmeasured edge. A third row
+    /// The notice lists a direct peer with no latency. It also lists a
+    /// relayed peer with 501, the placeholder of an unmeasured edge. A third row
     /// has no row in the live read. The live read is the route snapshot
     /// of `network peers`. The direct row then reads 3, and the relayed
     /// row reads 41, the values of `network peers`. The third row keeps

@@ -21,8 +21,8 @@ pub const VERIFICATION_WINDOW_SECS: u64 = 30;
 /// The longest wait for the outcome of one responder flow, in seconds.
 ///
 /// The bound covers the pending window, the verification window, and a
-/// margin of 30 s. It sits above the longest wait of the responder, so
-/// a holder of the bound never answers from a tie with that wait. The
+/// margin of 30 s. It sits above the longest wait of the responder. A
+/// holder of the bound thus never answers from a tie with that wait. The
 /// bounds inside the responder are the primary guards.
 pub const RESPONDER_FLOW_BOUND_SECS: u64 = PENDING_WINDOW_SECS + VERIFICATION_WINDOW_SECS + 30;
 

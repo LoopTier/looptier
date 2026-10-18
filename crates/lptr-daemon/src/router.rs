@@ -3465,7 +3465,7 @@ mod tests {
     }
 
     /// An add with a NUL byte in the secret or an unparsable address is
-    /// refused before any write, and the detail names the field.
+    /// refused before any write. The detail names the field.
     ///
     /// Each refused add leaves the Local profile alone in the registry
     /// and no profile folder. The detail of the secret does not hold
