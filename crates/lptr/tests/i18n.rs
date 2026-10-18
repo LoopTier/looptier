@@ -926,6 +926,7 @@ const NETWORK_MANAGEMENT_KEYS: &[&str] = &[
     "msg-network-peer-status",
     "msg-network-peer-cause",
     "label-enabled",
+    "header-path",
 ];
 
 /// Every network management key exists in English and in each other

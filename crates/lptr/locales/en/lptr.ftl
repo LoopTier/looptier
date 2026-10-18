@@ -143,6 +143,7 @@ header-type = TYPE
 header-state = STATE
 header-peer-name = NAME
 header-presence = PRESENCE
+header-path = PATH
 label-state = State
 label-type = Type
 label-interface-type = Interface type

@@ -2932,6 +2932,10 @@ pub(crate) async fn peers_of_profile(
 }
 
 /// The rows of `network peers` from the peers of one node.
+///
+/// The path kind goes out as its English word. A node that gives no
+/// path, such as a Tailscale node today, gives `None` in all three
+/// path fields.
 pub(crate) fn peer_rows(
     peers: Vec<lptr_transport::stack::OverlayPeer>,
 ) -> Vec<lptr_ipc::NetworkPeerRow> {
@@ -2941,9 +2945,9 @@ pub(crate) fn peer_rows(
             name: p.name,
             address: p.address,
             presence: p.presence,
-            path: None,
-            relay: None,
-            latency_ms: None,
+            path: p.path.map(|kind| kind.word().to_string()),
+            relay: p.relay,
+            latency_ms: p.latency_ms,
         })
         .collect()
 }

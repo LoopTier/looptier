@@ -303,24 +303,40 @@ pub fn network_peer_json(peer: &NetworkPeerRow) -> serde_json::Value {
     serde_json::to_value(peer).unwrap_or_default()
 }
 
-/// The headers of the columns of a peer: NAME, ADDRESS, and PRESENCE.
+/// The headers of the columns of a peer: NAME, ADDRESS, PRESENCE,
+/// PATH, and LATENCY.
 pub fn peer_headers(cat: &Catalog) -> Vec<String> {
     vec![
         cat.get("header-peer-name"),
         cat.header_address(),
         cat.get("header-presence"),
+        cat.get("header-path"),
+        cat.header_latency(),
     ]
 }
 
 /// The cells of one peer, in the order of [`peer_headers`].
 ///
 /// Every cell comes from the daemon of the network, so every cell holds
-/// its visible form.
+/// its visible form. The PATH cell reads `direct`, `relay`, or `relay`
+/// and the name of the next hop. The LATENCY cell reads the whole
+/// milliseconds. A row without a value reads `-` in that cell.
 pub fn peer_cells(_cat: &Catalog, peer: &NetworkPeerRow) -> Vec<String> {
+    let path = match (peer.path.as_deref(), peer.relay.as_deref()) {
+        (None, _) => "-".to_string(),
+        (Some(kind), Some(relay)) if kind == "relay" => format!("relay {relay}"),
+        (Some(kind), _) => kind.to_string(),
+    };
+    let latency = match peer.latency_ms {
+        Some(ms) => format!("{ms} ms"),
+        None => "-".to_string(),
+    };
     vec![
         visible_one_line(&peer.name),
         visible_one_line(&peer.address),
         visible_one_line(&peer.presence),
+        visible_one_line(&path),
+        latency,
     ]
 }
 
@@ -379,44 +395,40 @@ pub fn format_network_peers(cat: &Catalog, result: &NetworkPeersResult) -> Strin
         return buf;
     }
 
-    let header_name = cat.get("header-peer-name");
-    let header_address = cat.header_address();
-    let header_presence = cat.get("header-presence");
-
-    let cells: Vec<(String, String, String)> = result
+    let headers = peer_headers(cat);
+    let rows: Vec<Vec<String>> = result
         .peers
         .iter()
-        .map(|peer| {
-            (
-                visible_one_line(&peer.name),
-                visible_one_line(&peer.address),
-                visible_one_line(&peer.presence),
-            )
-        })
+        .map(|peer| peer_cells(cat, peer))
         .collect();
 
-    let mut w_name = width_of(&header_name);
-    let mut w_address = width_of(&header_address);
-    for (name, address, _) in &cells {
-        w_name = w_name.max(width_of(name));
-        w_address = w_address.max(width_of(address));
+    // Each column but the last keeps the width of its widest cell.
+    let mut widths: Vec<usize> = headers.iter().map(|header| width_of(header)).collect();
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(width_of(cell));
+        }
     }
 
     let gap = " ".repeat(COLUMN_GAP);
-    let _ = writeln!(
-        buf,
-        "{}{gap}{}{gap}{}",
-        pad_to(&header_name, w_name),
-        pad_to(&header_address, w_address),
-        header_presence,
-    );
-    for (name, address, presence) in &cells {
-        let _ = writeln!(
-            buf,
-            "{}{gap}{}{gap}{presence}",
-            pad_to(name, w_name),
-            pad_to(address, w_address),
-        );
+    let line = |cells: &[String]| -> String {
+        let last = cells.len().saturating_sub(1);
+        cells
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| {
+                if index == last {
+                    cell.clone()
+                } else {
+                    pad_to(cell, widths[index])
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(&gap)
+    };
+    let _ = writeln!(buf, "{}", line(&headers));
+    for row in &rows {
+        let _ = writeln!(buf, "{}", line(row));
     }
     buf
 }
@@ -485,6 +497,56 @@ mod tests {
             }],
             state: state.to_string(),
         }
+    }
+
+    /// The PATH and LATENCY cells of a direct, a relayed, and a row
+    /// without a path. A Tailscale row carries no path, so both cells
+    /// read `-`.
+    ///
+    /// Falsification: print the kind alone in the PATH cell of
+    /// `peer_cells`. The relayed row then reads `relay` and goes RED.
+    #[test]
+    fn peer_cells_show_the_path_and_the_latency() {
+        let cat = Catalog::english();
+        let row = |path: Option<&str>, relay: Option<&str>, latency_ms| NetworkPeerRow {
+            name: "node".to_string(),
+            address: "198.51.100.2".to_string(),
+            presence: "online".to_string(),
+            path: path.map(str::to_string),
+            relay: relay.map(str::to_string),
+            latency_ms,
+        };
+        let tail = |peer: &NetworkPeerRow| peer_cells(&cat, peer)[3..].to_vec();
+        assert_eq!(
+            tail(&row(Some("direct"), None, Some(3))),
+            ["direct", "3 ms"]
+        );
+        assert_eq!(
+            tail(&row(Some("relay"), Some("public-node"), Some(41))),
+            ["relay public-node", "41 ms"]
+        );
+        assert_eq!(tail(&row(None, None, None)), ["-", "-"]);
+        assert_eq!(
+            peer_headers(&cat)[3..],
+            ["PATH".to_string(), "LATENCY".to_string()],
+            "the two columns follow PRESENCE"
+        );
+        let text = format_network_peers(
+            &cat,
+            &NetworkPeersResult {
+                peers: vec![row(Some("relay"), Some("public-node"), Some(41))],
+                state: "joined".to_string(),
+            },
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[2].ends_with("PATH               LATENCY"),
+            "the header names both columns: {text}"
+        );
+        assert!(
+            lines[3].ends_with("relay public-node  41 ms"),
+            "the row holds both cells: {text}"
+        );
     }
 
     /// An older daemon sends no state. The state is then empty, and the

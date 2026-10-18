@@ -1262,6 +1262,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-network-peer-status",
     "msg-network-peer-cause",
     "label-enabled",
+    "header-path",
 ];
 
 /// Collect the message keys of one Fluent catalog.
