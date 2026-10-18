@@ -4,6 +4,7 @@
 
 mod common;
 
+use common::easytier::{JOIN_ADDR, SEED_ADDR, seed_port, wait_for_listener};
 use common::link::{Pick, drive_grant_add_network, self_device_id};
 use common::{
     ServiceProcess, address_hint, holds_local_row, lptr_cmd, profile_id_of, record_of, request_ids,
@@ -17,23 +18,6 @@ use lptr_ipc::{
 use std::hash::Hasher;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-
-/// The virtual address of the seed profile.
-const SEED_ADDR: &str = "198.51.100.1";
-/// The virtual address of the joiner profile.
-const JOIN_ADDR: &str = "198.51.100.2";
-/// The overlay port of a seed profile.
-///
-/// The value matches the listener port of the embedded stack. It is
-/// not the EasyTier default port 11010, which a local EasyTier tool
-/// can already own on a validation host.
-///
-/// One process owns the port at a time. The test runner gives each
-/// case its own process, so no two cases of this file share the port.
-/// A run of this file in one process, as `cargo test` does, meets a
-/// port in use. The log capture of `common::log_sink` makes the same
-/// assumption.
-const SEED_PORT: u16 = 21010;
 
 /// A synthetic credential with escaped and non-ASCII characters.
 const DEBUG_SECRET: &str = "credential-\"quoted\"\\path-雪-9c42";
@@ -349,20 +333,6 @@ fn wait_for_maintenance(service: &ServiceProcess, network_name: &str, label: &st
     );
 }
 
-/// Wait until the seed listener accepts a connection.
-///
-/// The stack binds the listener after the add command returns, so the
-/// check polls.
-fn wait_for_listener(secs: u64) -> bool {
-    for _ in 0..secs {
-        if std::net::TcpStream::connect(("127.0.0.1", SEED_PORT)).is_ok() {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
-    false
-}
-
 /// Run `network show` for one profile and return its output.
 fn show_output(dir: &std::path::Path, name: &str) -> String {
     let show = lptr_cmd(dir)
@@ -487,7 +457,9 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 /// 1. B offers control of itself to A. No record exists, so the
 ///    ceremony runs and the person at A picks the card. The ceremony
 ///    gives A the route back to B before the command ends. The case
-///    reads that route at once, and it writes no route by hand.
+///    reads that route at once, and it writes no route by hand. Both
+///    commands end with the link: `grant allow` at A prints
+///    `linked with` and exits 0.
 /// 2. A pings B over the recorded route. No step of the case touches
 ///    the file of the routes.
 /// 3. The Service of A restarts and the route file moves aside. No
@@ -508,6 +480,13 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 /// route of the link-only branch in `spawn_overlay_accept` of
 /// `lptr-daemon/src/lib.rs`. Step 1 then records no route, and the
 /// ping of step 2 fails.
+///
+/// The allow assertion of step 1 guards the end of the allow side with
+/// the link, by any cause. The close of the stream in
+/// `run_grant_initiator` is one cause. The reset of a dropped overlay
+/// stream is another, so this case does not protect the close alone.
+/// The wire test `a_linked_grant_ends_the_responder_without_a_fin` of
+/// `lptr-trust` protects it.
 #[test]
 fn lan_grant_add_over_easytier_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
@@ -519,9 +498,10 @@ fn lan_grant_add_over_easytier_then_ping() {
     add_grant_profile(tmp_a.path(), "et-a", SEED_ADDR, None);
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     add_grant_profile(tmp_b.path(), "et-b", JOIN_ADDR, Some(&peer_url));
 
     assert!(
@@ -557,6 +537,20 @@ fn lan_grant_add_over_easytier_then_ping() {
         run.request.stdout_text().contains("can now control"),
         "the offer must report the grant: {}",
         run.request.stdout_text()
+    );
+    // The allow side ends with the link too. The dialer closes its
+    // stream after the ack, so the hold of A ends at once over the
+    // overlay. The driver kills an allow side that still runs.
+    assert!(
+        run.allow.success(),
+        "the allow side must complete the link: {} {}",
+        run.allow.stdout_text(),
+        run.allow.stderr_text()
+    );
+    assert!(
+        run.allow.stdout_text().contains("linked with"),
+        "the allow side must report the link: {}",
+        run.allow.stdout_text()
     );
     let grant_on_b = record_of(tmp_b.path(), &id_a).expect("B must hold a record of A");
     assert!(
@@ -763,9 +757,10 @@ fn lan_exec_over_easytier() {
     add_grant_profile(controller_dir.path(), "et-a", SEED_ADDR, None);
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     add_grant_profile(target_dir.path(), "et-b", JOIN_ADDR, Some(&peer_url));
 
     assert!(
@@ -939,7 +934,7 @@ fn lan_easytier_network_debug_output_redacts_secrets() {
         "the seed must open the overlay listener"
     );
 
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let joiner_add = lptr_cmd(joiner_dir.path())
         .env("LC_ALL", "C")
         .args([
@@ -1178,12 +1173,13 @@ fn two_profiles() {
     // no process binds the overlay port and this assertion fails.
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
 
     // Add service 2 WITH --peer pointing at service 1. A joiner binds
     // no listener, so the two profiles coexist on one host.
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -1401,6 +1397,7 @@ fn lan_add_failure_reports_the_stack_reason() {
             hostname: None,
             network_id: Some(network_name.to_string()),
             peer: Some("not-a-url".to_string()),
+            peers: None,
             address: Some("auto".to_string()),
         }),
     })
@@ -1440,7 +1437,7 @@ fn lan_occupied_listener_port_fails_the_add() {
     let mut captures = Vec::new();
     // Hold the overlay port before the service starts, so the seed
     // listener cannot bind it.
-    let blocker = std::net::TcpListener::bind(("0.0.0.0", SEED_PORT))
+    let blocker = std::net::TcpListener::bind(("0.0.0.0", seed_port()))
         .expect("the test must hold the overlay port");
 
     let mut service = debug_overlay_service(tmp.path());
@@ -1472,7 +1469,7 @@ fn lan_occupied_listener_port_fails_the_add() {
     let stderr = String::from_utf8_lossy(&add.stderr);
     assert!(
         stderr.to_lowercase().contains("address")
-            || stderr.contains(&SEED_PORT.to_string())
+            || stderr.contains(&seed_port().to_string())
             || stderr.to_lowercase().contains("listener"),
         "the error must carry the bind reason from the stack: {stderr}"
     );
@@ -1491,6 +1488,7 @@ fn lan_occupied_listener_port_fails_the_add() {
             hostname: None,
             network_id: Some(network_name.to_string()),
             peer: None,
+            peers: None,
             address: Some(SEED_ADDR.to_string()),
         }),
     })
@@ -1577,11 +1575,12 @@ fn assert_profiles_stay_isolated(seed: Identity<'_>, joiner: Identity<'_>) {
     );
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
 
     // The joiner dials the seed port with its own identity.
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -1614,8 +1613,8 @@ fn assert_profiles_stay_isolated(seed: Identity<'_>, joiner: Identity<'_>) {
     // route and no peer.
     let show1_out = show_output(tmp1.path(), seed.name);
     assert!(
-        show1_out.contains("connecting"),
-        "the seed must stay connecting: {show1_out}"
+        show1_out.contains("joining"),
+        "the seed must stay joining: {show1_out}"
     );
     let peers1 = lptr_cmd(tmp1.path())
         .env("LC_ALL", "C")
@@ -1762,10 +1761,11 @@ fn auto_address_assigns_a_virtual_address() {
     );
     assert!(
         wait_for_listener(15),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
 
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -1868,7 +1868,8 @@ fn stop_bound_with_one_joined_profile() {
     // The listener proves the instance and its data plane are up.
     assert!(
         wait_for_listener(15),
-        "the profile must open a listener on port {SEED_PORT} before the stop"
+        "the profile must open a listener on port {} before the stop",
+        seed_port()
     );
 
     // The margin covers the fixed tail of the stop. That tail holds
@@ -1953,7 +1954,8 @@ fn stop_bound_with_a_slow_close() {
     // The listener proves the instance and its data plane are up.
     assert!(
         wait_for_listener(15),
-        "the profile must open a listener on port {SEED_PORT} before the stop"
+        "the profile must open a listener on port {} before the stop",
+        seed_port()
     );
 
     // The margin covers the tail of the stop after the deadline. That
@@ -1989,5 +1991,1712 @@ fn stop_bound_with_a_slow_close() {
         warning.is_some(),
         "the service must warn about the abandoned close: {}",
         svc.captured_stderr().join("\n")
+    );
+}
+
+// -- The lifecycle of a network -----------------------------------------------
+
+/// The network ID of the lifecycle cases.
+const LIFECYCLE_NETWORK_ID: &str = "lifecycle-net";
+
+/// The network secret of the lifecycle cases.
+const LIFECYCLE_SECRET: &str = "lifecycle-secret";
+
+/// An unreachable peer URL on this lane: TEST-NET-1 (RFC 5737).
+fn unreachable_peer_url() -> String {
+    format!("tcp://192.0.2.1:{}", common::easytier::seed_port())
+}
+
+/// Add one lifecycle profile with a peer list and require success.
+fn add_lifecycle_profile(data_dir: &std::path::Path, name: &str, address: &str, peers: &[&str]) {
+    common::easytier::add_profile(
+        data_dir,
+        name,
+        LIFECYCLE_NETWORK_ID,
+        LIFECYCLE_SECRET,
+        address,
+        peers,
+    );
+}
+
+/// Run one network command and return its output.
+fn network(data_dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    common::easytier::network_command(data_dir, args)
+}
+
+/// The text of both streams of one output.
+fn texts(output: &std::process::Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Report whether the seed port of the lane accepts a connection now.
+fn port_accepts() -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], common::easytier::seed_port())),
+        std::time::Duration::from_millis(200),
+    )
+    .is_ok()
+}
+
+/// Wait until the seed port of the lane refuses a connection, or not.
+fn wait_for_port_free(bound: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < deadline {
+        if !port_accepts() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// Wait until the seed port of the lane accepts a connection, or not.
+fn wait_for_port_bound(bound: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < deadline {
+        if port_accepts() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// The tracer bullet of the lifecycle: `down` then `up` of a seed.
+///
+/// The seed binds the listener of the lane. The `down` ends the
+/// instance. The command prints the stopped state and zero closed
+/// Sessions. The port no longer accepts, the file holds the flag off,
+/// and `show` reads stopped. The `up` starts a new instance. The
+/// command exits 0, and the port accepts again. The file holds the
+/// flag on, and `show` reads joining or joined within 10 s. The case
+/// records the time from the `up` call to the new bind. That time is
+/// the port release time of the deleted instance plus the start.
+///
+/// Falsification: skip the stack close in `stop_profile` of
+/// `lptr-daemon/src/lib.rs`. The port then still accepts after the
+/// `down`, and the port assertion goes RED.
+#[test]
+fn lan_down_then_up_of_a_seed_rebinds() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = isolated_debug_service(tmp.path());
+    add_lifecycle_profile(tmp.path(), "seed", SEED_ADDR, &[]);
+    assert!(
+        wait_for_listener(15),
+        "the seed must open the listener of the lane before the down"
+    );
+
+    let down_at = std::time::Instant::now();
+    let down = network(tmp.path(), &["down", "seed"]);
+    let (stdout, stderr) = texts(&down);
+    assert!(down.status.success(), "the down must succeed: {stderr}");
+    assert!(
+        stdout.contains("stopped"),
+        "the down prints the state word: {stdout}"
+    );
+    assert_eq!(
+        common::easytier::sessions_closed(&stdout),
+        Some(0),
+        "no Session ran over the seed: {stdout}"
+    );
+    assert!(
+        wait_for_port_free(std::time::Duration::from_secs(10)),
+        "the port must not accept after the down"
+    );
+    let release = down_at.elapsed();
+    let entry = common::easytier::registry_entry(tmp.path(), "seed").expect("the entry");
+    assert_eq!(entry["enabled"], serde_json::Value::Bool(false), "{entry}");
+    let shown = common::easytier::show_json(tmp.path(), "seed").expect("the show document");
+    assert_eq!(common::easytier::shown_state(&shown), "stopped", "{shown}");
+    assert_eq!(shown["enabled"], serde_json::Value::Bool(false), "{shown}");
+
+    let up_at = std::time::Instant::now();
+    let up = network(tmp.path(), &["up", "seed"]);
+    let (stdout, stderr) = texts(&up);
+    assert!(
+        up.status.success(),
+        "the up must succeed: {stdout} {stderr}"
+    );
+    let up_took = up_at.elapsed();
+    assert!(
+        wait_for_port_bound(std::time::Duration::from_secs(10)),
+        "the port must accept again after the up"
+    );
+    let rebind = up_at.elapsed();
+    let entry = common::easytier::registry_entry(tmp.path(), "seed").expect("the entry");
+    assert_eq!(entry["enabled"], serde_json::Value::Bool(true), "{entry}");
+    let shown = common::easytier::wait_for_state(tmp.path(), "seed", &["joining", "joined"], 10)
+        .expect("the show document");
+    let state = common::easytier::shown_state(&shown);
+    assert!(
+        state == "joining" || state == "joined",
+        "the seed runs again: {shown}"
+    );
+    eprintln!(
+        "tracer: down-to-port-release {release:?}, up-command {up_took:?}, up-to-new-bind {rebind:?}"
+    );
+}
+
+/// `add` with two peers dials both; one is unreachable.
+///
+/// The seed runs on the lane port. The joiner adds a profile with the
+/// seed URL and an unreachable URL. The file holds both URLs in order
+/// under `peers` with the flag on. The state reads joining or joined
+/// within 10 s. The seed lists the joiner, so the reachable URL was
+/// dialed. A raw IPC request with `peers` is accepted, so the body of
+/// the command carries the list.
+///
+/// Falsification: keep the first URL alone in `instance_config` of
+/// `lptr-transport/src/easytier.rs`, with the unreachable URL first in
+/// this case. The seed then never lists the joiner, and the peer
+/// assertion goes RED.
+#[test]
+fn lan_add_with_two_peers_dials_both() {
+    let seed_dir = tempfile::TempDir::new().unwrap();
+    let join_dir = tempfile::TempDir::new().unwrap();
+    let _seed = isolated_debug_service(seed_dir.path());
+    let _joiner = isolated_debug_service(join_dir.path());
+    add_lifecycle_profile(seed_dir.path(), "seed", SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the seed must open the listener");
+
+    let dead = unreachable_peer_url();
+    let seed_url = common::easytier::seed_url();
+    add_lifecycle_profile(join_dir.path(), "n", JOIN_ADDR, &[&dead, &seed_url]);
+
+    let entry = common::easytier::registry_entry(join_dir.path(), "n").expect("the entry");
+    assert_eq!(
+        common::easytier::entry_peers(&entry),
+        vec![dead.clone(), seed_url.clone()],
+        "the file holds both URLs in order: {entry}"
+    );
+    assert_eq!(entry["enabled"], serde_json::Value::Bool(true), "{entry}");
+    let shown = common::easytier::wait_for_state(join_dir.path(), "n", &["joining", "joined"], 10)
+        .expect("the show document");
+    let state = common::easytier::shown_state(&shown);
+    assert!(
+        state == "joining" || state == "joined",
+        "the joiner starts: {shown}"
+    );
+    assert!(
+        common::easytier::wait_for_peer_address(seed_dir.path(), "seed", JOIN_ADDR, 30),
+        "the seed must list the joiner, so the reachable URL was dialed"
+    );
+    let urls: Vec<String> = shown["peers"]
+        .as_array()
+        .expect("the peer rows")
+        .iter()
+        .map(|row| row["url"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        urls,
+        vec![dead.clone(), seed_url.clone()],
+        "show lists both URLs: {shown}"
+    );
+    // The peer lines: the seed URL connected, the unreachable URL not
+    // connected with a cause text.
+    let shown = wait_for_peer_rows(join_dir.path(), "n", 15, |rows| {
+        rows.iter()
+            .any(|(url, status, _)| *url == seed_url && status.as_deref() == Some("connected"))
+            && rows.iter().any(|(url, status, cause)| {
+                *url == dead
+                    && status
+                        .as_deref()
+                        .is_some_and(|status| status != "connected")
+                    && cause.is_some()
+            })
+    })
+    .expect("the show");
+    let rows = peer_rows(&shown);
+    let seed_row = rows.iter().find(|(url, _, _)| *url == seed_url).unwrap();
+    assert_eq!(seed_row.1.as_deref(), Some("connected"), "{shown}");
+    let dead_row = rows.iter().find(|(url, _, _)| *url == dead).unwrap();
+    assert!(
+        matches!(
+            dead_row.1.as_deref(),
+            Some("connecting") | Some("disconnected")
+        ),
+        "the unreachable URL reads connecting or disconnected: {shown}"
+    );
+    assert!(
+        dead_row.2.as_deref().is_some_and(|cause| !cause.is_empty()),
+        "the unreachable URL carries a cause text: {shown}"
+    );
+
+    // The IPC body carries the list: a raw request with `peers` is
+    // accepted and lands as a second profile.
+    let params = encode_body(&NetworkAddParams {
+        network_type: "easytier".to_string(),
+        name: "raw".to_string(),
+        secret: Some(LIFECYCLE_SECRET.to_string()),
+        params: Some(NetworkAddExtraParams {
+            control_server: None,
+            hostname: None,
+            network_id: Some("raw-net".to_string()),
+            peer: None,
+            peers: Some(vec![unreachable_peer_url()]),
+            address: Some("auto".to_string()),
+        }),
+    })
+    .expect("the add parameters must encode");
+    let reply = ipc_reply(join_dir.path(), CMD_NETWORK_ADD, params, true);
+    assert!(!reply.is_empty(), "the add over IPC answers a result");
+    let raw = common::easytier::registry_entry(join_dir.path(), "raw").expect("the raw entry");
+    assert_eq!(
+        common::easytier::entry_peers(&raw),
+        vec![unreachable_peer_url()],
+        "the body carried the peer list: {raw}"
+    );
+}
+
+/// A duplicate peer URL is a usage error of the command line.
+///
+/// Without a Service the command exits 2 with the usage line. A
+/// command that sent an IPC request would fail on the socket with
+/// exit 1 instead. With a Service the exit is the same, and the list
+/// shows no profile.
+///
+/// Falsification: drop the duplicate check of `cmd_network_add` in
+/// `lptr/src/main.rs`. The first run then exits 1 on the socket, and
+/// the exit assertion goes RED.
+#[test]
+fn duplicate_peer_is_a_usage_error() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let args = [
+        "add",
+        "easytier",
+        "--name",
+        "n",
+        "--network-id",
+        "x",
+        "--secret-stdin",
+        "--peer",
+        "tcp://a:1",
+        "--peer",
+        "tcp://a:1",
+    ];
+    let run = |dir: &std::path::Path| {
+        lptr_cmd(dir)
+            .env("LC_ALL", "C")
+            .arg("network")
+            .args(args)
+            .write_stdin("s\n")
+            .timeout(std::time::Duration::from_secs(20))
+            .output()
+            .expect("the add must run")
+    };
+    let without = run(tmp.path());
+    let (_, stderr) = texts(&without);
+    assert_eq!(
+        without.status.code(),
+        Some(2),
+        "a usage error before any IPC call: {stderr}"
+    );
+    assert!(
+        stderr.contains("the peer URL tcp://a:1 appears twice"),
+        "the usage line names the URL: {stderr}"
+    );
+
+    let _svc = ServiceProcess::start(tmp.path());
+    let with = run(tmp.path());
+    assert_eq!(with.status.code(), Some(2), "the same exit with a Service");
+    let list = network(tmp.path(), &["list"]);
+    let (stdout, _) = texts(&list);
+    assert!(list.status.success(), "the list must run");
+    assert!(
+        !stdout.contains("easytier"),
+        "no profile exists after the refusal: {stdout}"
+    );
+}
+
+/// Two Points over the lifecycle network. The Controller is the seed,
+/// and the Target is the joiner. The Target offered control over the
+/// network.
+struct LinkedPoints {
+    controller: tempfile::TempDir,
+    target: tempfile::TempDir,
+    controller_service: ServiceProcess,
+    target_service: ServiceProcess,
+    target_short: String,
+}
+
+/// Start the two Points, join the network, and run the ceremony over it.
+fn linked_points() -> LinkedPoints {
+    let controller = tempfile::TempDir::new().unwrap();
+    let target = tempfile::TempDir::new().unwrap();
+    let controller_service = isolated_debug_service(controller.path());
+    let target_service = isolated_debug_service(target.path());
+    add_lifecycle_profile(controller.path(), "et-a", SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the seed must open the listener");
+    let seed_url = common::easytier::seed_url();
+    add_lifecycle_profile(target.path(), "et-b", JOIN_ADDR, &[&seed_url]);
+    assert!(
+        common::easytier::wait_for_peer_address(controller.path(), "et-a", JOIN_ADDR, 30),
+        "the seed must list the joiner"
+    );
+    assert!(
+        common::easytier::wait_for_peer_address(target.path(), "et-b", SEED_ADDR, 30),
+        "the joiner must list the seed"
+    );
+    let run = drive_grant_add_network(
+        target.path(),
+        controller.path(),
+        SEED_ADDR,
+        "et-b",
+        Pick::True,
+    );
+    assert!(
+        run.request.success(),
+        "the offer must complete: {} {}",
+        run.request.stdout_text(),
+        run.request.stderr_text()
+    );
+    let target_id = self_device_id(target.path());
+    let target_short = lptr_identity::DeviceId::parse(&target_id)
+        .expect("the Device ID of the Target must parse")
+        .short();
+    LinkedPoints {
+        controller,
+        target,
+        controller_service,
+        target_service,
+        target_short,
+    }
+}
+
+impl LinkedPoints {
+    /// Start one long exec of the Controller over the network path.
+    fn start_exec(&self) -> common::watch::WatchChild {
+        common::watch::WatchChild::spawn(
+            self.controller.path(),
+            &[
+                "terminal",
+                "exec",
+                &self.target_short,
+                "--network",
+                "et-a",
+                "--",
+                "echo started; sleep 30",
+            ],
+            "C",
+        )
+    }
+}
+
+/// Wait for the first output line of an exec, so the Session is open.
+fn wait_for_exec_start(exec: &mut common::watch::WatchChild) {
+    let (_, line) = exec.next(std::time::Duration::from_secs(60));
+    assert_eq!(line.trim(), "started", "the exec runs over the path");
+}
+
+/// The bound of the end of an exec after the command that ends its
+/// Session.
+///
+/// The data plane of the vendored stack aborts the socket of a dropped
+/// stream and sends one RST. The Controller's read then fails at once.
+/// Without the RST the Controller learns the end only through the
+/// liveness of the Session. That takes three idle periods of 15 s.
+const EXEC_LOST_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The exec ends with the lost-Session line and exit 1, inside the
+/// bound from `since`. That is the start of the command that closed the
+/// Session.
+fn assert_exec_lost(exec: &mut common::watch::WatchChild, since: std::time::Instant) {
+    let left = EXEC_LOST_BOUND.saturating_sub(since.elapsed());
+    let status = exec.wait(left);
+    eprintln!("the exec ended {:?} after the command", since.elapsed());
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the exec exits 1 on the lost Session"
+    );
+    let stderr = exec.stderr_text();
+    assert!(
+        stderr.contains("the connection to the target point ended"),
+        "the exec prints the lost-Session line: {stderr}"
+    );
+}
+
+/// `down` ends the instance and the Sessions over it.
+///
+/// The Target runs `network down`. The command prints the stopped
+/// state and one closed Session. The exec of the Controller ends with
+/// the lost-Session line and exit 1 within 5 s of the `down`. The
+/// vendored data plane sends an RST on the stream drop for this end.
+/// `show` reads stopped with no
+/// address, the file holds the flag off, and the seed loses the
+/// joiner row. A second `down` exits 0 with the state word and zero
+/// closed Sessions.
+///
+/// Falsification: skip `close_sessions_of_profile` in `stop_profile`
+/// of `lptr-daemon/src/lib.rs`. The count then reads 0, and the
+/// count assertion goes RED.
+#[test]
+fn lan_down_ends_the_instance_and_the_sessions() {
+    let points = linked_points();
+    let _holder = common::holders::HolderGuard {
+        data_dir: points.target.path().to_path_buf(),
+    };
+    let mut exec = points.start_exec();
+    wait_for_exec_start(&mut exec);
+
+    let since = std::time::Instant::now();
+    let down = network(points.target.path(), &["down", "et-b"]);
+    let (stdout, stderr) = texts(&down);
+    assert!(down.status.success(), "the down must succeed: {stderr}");
+    assert!(stdout.contains("stopped"), "the state word: {stdout}");
+    assert_eq!(
+        common::easytier::sessions_closed(&stdout),
+        Some(1),
+        "one Session closed: {stdout}"
+    );
+    assert_exec_lost(&mut exec, since);
+
+    let shown = common::easytier::show_json(points.target.path(), "et-b").expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "stopped", "{shown}");
+    assert_eq!(
+        shown["virtual_ipv4"],
+        serde_json::Value::String(String::new()),
+        "{shown}"
+    );
+    let entry = common::easytier::registry_entry(points.target.path(), "et-b").expect("the entry");
+    assert_eq!(entry["enabled"], serde_json::Value::Bool(false), "{entry}");
+    assert!(
+        common::easytier::wait_for_peer_gone(points.controller.path(), "et-a", JOIN_ADDR, 30),
+        "the seed loses the joiner row"
+    );
+
+    let again = network(points.target.path(), &["down", "et-b"]);
+    let (stdout, _) = texts(&again);
+    assert!(again.status.success(), "a second down exits 0");
+    assert!(stdout.contains("stopped"), "{stdout}");
+    assert_eq!(
+        common::easytier::sessions_closed(&stdout),
+        Some(0),
+        "{stdout}"
+    );
+    drop(points.controller_service);
+    drop(points.target_service);
+}
+
+/// A stopped profile stays stopped across a Service restart, and `up`
+/// starts it again.
+///
+/// After the `down` the Target Service restarts on the same folder.
+/// `network list` reads stopped with `-` as the address, and the seed
+/// sees no joiner row. `network up` exits 0, and the state reads joined
+/// within 10 s. The file holds the flag on, and the seed lists the
+/// joiner again. A second `up` exits 0 with the state word.
+///
+/// Falsification: move the enabled check of `rejoin_saved_profiles`
+/// in `lptr-daemon/src/lib.rs` after the join. The profile then
+/// rejoins, the seed lists the joiner, and the no-row assertion goes
+/// RED.
+#[test]
+fn lan_a_stopped_profile_stays_stopped_across_a_restart() {
+    let points = linked_points();
+    let down = network(points.target.path(), &["down", "et-b"]);
+    assert!(down.status.success(), "the down must succeed");
+    assert!(
+        common::easytier::wait_for_peer_gone(points.controller.path(), "et-a", JOIN_ADDR, 30),
+        "the seed loses the joiner row"
+    );
+    drop(points.target_service);
+    let target_service = isolated_debug_service(points.target.path());
+    target_service
+        .wait_for_log_line("skipped: stopped", std::time::Duration::from_secs(10))
+        .expect("the Service logs the skipped profile");
+
+    let list = network(points.target.path(), &["list"]);
+    let (stdout, _) = texts(&list);
+    let row = stdout
+        .lines()
+        .find(|line| line.contains("easytier"))
+        .unwrap_or_else(|| panic!("the list holds the profile: {stdout}"));
+    let cells: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(cells.get(2), Some(&"stopped"), "the state cell: {row}");
+    assert_eq!(cells.get(3), Some(&"-"), "the address cell: {row}");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let peers = network(points.controller.path(), &["peers", "et-a"]);
+    let (stdout, _) = texts(&peers);
+    assert!(
+        !stdout.contains(JOIN_ADDR),
+        "the seed sees no joiner row after the restart: {stdout}"
+    );
+
+    // The up starts the stopped profile.
+    let up = network(points.target.path(), &["up", "et-b"]);
+    let (stdout, stderr) = texts(&up);
+    assert!(
+        up.status.success(),
+        "the up must succeed: {stdout} {stderr}"
+    );
+    let shown = common::easytier::wait_for_state(points.target.path(), "et-b", &["joined"], 10)
+        .expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
+    let entry = common::easytier::registry_entry(points.target.path(), "et-b").expect("the entry");
+    assert_eq!(entry["enabled"], serde_json::Value::Bool(true), "{entry}");
+    assert!(
+        common::easytier::wait_for_peer_address(points.controller.path(), "et-a", JOIN_ADDR, 30),
+        "the seed lists the joiner again"
+    );
+    let again = network(points.target.path(), &["up", "et-b"]);
+    let (stdout, _) = texts(&again);
+    assert!(again.status.success(), "a second up exits 0");
+    assert!(
+        stdout.contains("joined") || stdout.contains("joining"),
+        "the second up prints the state word: {stdout}"
+    );
+    let after = common::easytier::registry_entry(points.target.path(), "et-b").expect("the entry");
+    assert_eq!(after, entry, "the second up changes nothing in the file");
+    drop(target_service);
+    drop(points.controller_service);
+}
+
+/// `up` of a stopped profile starts it; the case of the restart above
+/// holds the full readback. This case stands alone: a stopped joiner
+/// without a restart reaches joined within 10 s after `up`.
+#[test]
+fn lan_up_starts_a_stopped_profile() {
+    let seed_dir = tempfile::TempDir::new().unwrap();
+    let join_dir = tempfile::TempDir::new().unwrap();
+    let _seed = isolated_debug_service(seed_dir.path());
+    let _joiner = isolated_debug_service(join_dir.path());
+    add_lifecycle_profile(seed_dir.path(), "seed", SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the seed must open the listener");
+    let seed_url = common::easytier::seed_url();
+    add_lifecycle_profile(join_dir.path(), "n", JOIN_ADDR, &[&seed_url]);
+    assert!(
+        common::easytier::wait_for_peer_address(seed_dir.path(), "seed", JOIN_ADDR, 30),
+        "the seed lists the joiner"
+    );
+    assert!(network(join_dir.path(), &["down", "n"]).status.success());
+    assert!(
+        common::easytier::wait_for_peer_gone(seed_dir.path(), "seed", JOIN_ADDR, 30),
+        "the seed loses the joiner row"
+    );
+
+    let up = network(join_dir.path(), &["up", "n"]);
+    let (stdout, stderr) = texts(&up);
+    assert!(
+        up.status.success(),
+        "the up must succeed: {stdout} {stderr}"
+    );
+    assert!(
+        stdout.contains("joining"),
+        "the up prints the state word: {stdout}"
+    );
+    let shown =
+        common::easytier::wait_for_state(join_dir.path(), "n", &["joined"], 10).expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
+    assert_eq!(shown["enabled"], serde_json::Value::Bool(true), "{shown}");
+    assert!(
+        common::easytier::wait_for_peer_address(seed_dir.path(), "seed", JOIN_ADDR, 30),
+        "the seed lists the joiner again"
+    );
+    let again = network(join_dir.path(), &["up", "n"]);
+    assert!(again.status.success(), "a second up exits 0");
+    assert!(texts(&again).0.contains("joined"), "the live state word");
+}
+
+/// `reconnect` restarts the instance.
+///
+/// The Target runs `network reconnect` with one exec of the Controller
+/// over the path and one peers watch on the seed. The command prints
+/// the restart line, one closed Session, and the state word. The exec
+/// ends with the lost-Session line. The watch of the seed shows the
+/// joiner row removed and then added within 30 s. The state reads
+/// joined within 10 s.
+///
+/// Falsification: skip `close_profile_stack` in `restart_profile` of
+/// `lptr-daemon/src/lib.rs`. The start then fails on the instance
+/// name in use, and the exit assertion goes RED.
+#[test]
+fn lan_reconnect_restarts_the_instance() {
+    let points = linked_points();
+    let _holder = common::holders::HolderGuard {
+        data_dir: points.target.path().to_path_buf(),
+    };
+    let mut watch = common::watch::WatchChild::spawn(
+        points.controller.path(),
+        &["network", "peers", "et-a", "--watch", "--json"],
+        "C",
+    );
+    let (_, snapshot) = watch.next(std::time::Duration::from_secs(20));
+    assert!(
+        snapshot.contains(JOIN_ADDR),
+        "the snapshot holds the joiner: {snapshot}"
+    );
+    let mut exec = points.start_exec();
+    wait_for_exec_start(&mut exec);
+
+    let since = std::time::Instant::now();
+    let reconnect = network(points.target.path(), &["reconnect", "et-b"]);
+    let (stdout, stderr) = texts(&reconnect);
+    assert!(
+        reconnect.status.success(),
+        "the reconnect must succeed: {stdout} {stderr}"
+    );
+    assert!(stdout.contains("restarted"), "the restart line: {stdout}");
+    assert!(stdout.contains("joining"), "the state word: {stdout}");
+    assert_eq!(
+        common::easytier::sessions_closed(&stdout),
+        Some(1),
+        "one Session closed: {stdout}"
+    );
+    assert_exec_lost(&mut exec, since);
+
+    let (_, removed) = watch.until(std::time::Duration::from_secs(30), |line| {
+        line.contains("\"removed\"") && line.contains(JOIN_ADDR)
+    });
+    assert!(removed.contains("\"removed\""), "{removed}");
+    let (_, added) = watch.until(std::time::Duration::from_secs(30), |line| {
+        line.contains("\"added\"") && line.contains(JOIN_ADDR)
+    });
+    assert!(added.contains("\"added\""), "{added}");
+    let shown = common::easytier::wait_for_state(points.target.path(), "et-b", &["joined"], 10)
+        .expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
+    drop(points.controller_service);
+    drop(points.target_service);
+}
+
+/// `reconnect` of a stopped profile is refused.
+///
+/// The refusal exits 1 with `network_stopped`. The line names the
+/// stopped state and `network up`. The state stays stopped, and the
+/// file keeps the flag off.
+///
+/// Falsification: drop the enabled check of `handle_network_reconnect`
+/// in `lptr-daemon/src/router.rs`. The restart then runs, and the
+/// exit assertion goes RED.
+#[test]
+fn reconnect_of_a_stopped_profile_is_refused() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = isolated_debug_service(tmp.path());
+    add_lifecycle_profile(tmp.path(), "n", SEED_ADDR, &[]);
+    assert!(network(tmp.path(), &["down", "n"]).status.success());
+
+    let reconnect = network(tmp.path(), &["reconnect", "n"]);
+    let (_, stderr) = texts(&reconnect);
+    assert_eq!(reconnect.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is stopped") && stderr.contains("network up n"),
+        "the line names the state and the command: {stderr}"
+    );
+    let shown = common::easytier::show_json(tmp.path(), "n").expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "stopped", "{shown}");
+    let entry = common::easytier::registry_entry(tmp.path(), "n").expect("the entry");
+    assert_eq!(entry["enabled"], serde_json::Value::Bool(false), "{entry}");
+}
+
+/// A second seed on the lane port fails its add on the port in use.
+///
+/// The first Service holds the port. The add of a seed on the second
+/// Service exits 1 with `join_failed` and the address error. It leaves
+/// no profile.
+#[test]
+fn a_second_seed_fails_on_the_port_in_use() {
+    let first = tempfile::TempDir::new().unwrap();
+    let second = tempfile::TempDir::new().unwrap();
+    let _first = isolated_debug_service(first.path());
+    let _second = isolated_debug_service(second.path());
+    add_lifecycle_profile(first.path(), "seed", SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the first seed holds the port");
+
+    let add = common::easytier::try_add_profile(
+        second.path(),
+        "other",
+        LIFECYCLE_NETWORK_ID,
+        LIFECYCLE_SECRET,
+        JOIN_ADDR,
+        &[],
+    );
+    let (_, stderr) = texts(&add);
+    assert_eq!(add.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("join failed"),
+        "the join-failed line: {stderr}"
+    );
+    assert!(
+        stderr.contains("in use") || stderr.contains(&common::easytier::seed_port().to_string()),
+        "the address error of the instance: {stderr}"
+    );
+    assert!(
+        common::easytier::registry_entry(second.path(), "other").is_none(),
+        "the failed add leaves no profile"
+    );
+}
+
+/// `up` of a stopped seed fails on the port in use.
+///
+/// The profile keeps the flag on and reads error. The exit is 1 with
+/// `join_failed` and the address error of the instance.
+///
+/// Falsification: clear the flag on a failed start in `start_profile`
+/// of `lptr-daemon/src/lib.rs`. The flag assertion then goes RED.
+#[test]
+fn up_of_a_seed_fails_on_the_port_in_use() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = isolated_debug_service(tmp.path());
+    add_lifecycle_profile(tmp.path(), "seed", SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the seed holds the port");
+    assert!(network(tmp.path(), &["down", "seed"]).status.success());
+    assert!(
+        wait_for_port_free(std::time::Duration::from_secs(10)),
+        "the port is free after the down"
+    );
+    let blocker = std::net::TcpListener::bind(("0.0.0.0", common::easytier::seed_port()))
+        .expect("the blocker binds the free port");
+
+    let up = network(tmp.path(), &["up", "seed"]);
+    let (_, stderr) = texts(&up);
+    assert_eq!(up.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("join failed"),
+        "the join-failed line: {stderr}"
+    );
+    assert!(
+        stderr.contains("in use") || stderr.contains(&common::easytier::seed_port().to_string()),
+        "the address error of the instance: {stderr}"
+    );
+    let entry = common::easytier::registry_entry(tmp.path(), "seed").expect("the entry");
+    assert_eq!(entry["enabled"], serde_json::Value::Bool(true), "{entry}");
+    let shown = common::easytier::show_json(tmp.path(), "seed").expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "error", "{shown}");
+    drop(blocker);
+}
+
+/// Two EasyTier profiles in one Service run together.
+///
+/// Service A holds the seed. Service B holds a joiner toward A under
+/// the network of A. It holds a second joiner toward A under another
+/// network ID. Both profiles of B read joining or joined. The first
+/// lists A; the second has no peer, because A is not in that network.
+/// Only A holds a listener: after A stops, nobody holds the port.
+#[test]
+fn lan_two_profiles_in_one_service_run_together() {
+    let a = tempfile::TempDir::new().unwrap();
+    let b = tempfile::TempDir::new().unwrap();
+    let svc_a = isolated_debug_service(a.path());
+    let _svc_b = isolated_debug_service(b.path());
+    add_lifecycle_profile(a.path(), "seed", SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the seed holds the port");
+    let seed_url = common::easytier::seed_url();
+    add_lifecycle_profile(b.path(), "first", JOIN_ADDR, &[&seed_url]);
+    common::easytier::add_profile(
+        b.path(),
+        "second",
+        "other-net",
+        LIFECYCLE_SECRET,
+        common::easytier::THIRD_ADDR,
+        &[&seed_url],
+    );
+
+    for name in ["first", "second"] {
+        let shown = common::easytier::wait_for_state(b.path(), name, &["joining", "joined"], 10)
+            .expect("the show");
+        let state = common::easytier::shown_state(&shown);
+        assert!(
+            state == "joining" || state == "joined",
+            "{name} runs: {shown}"
+        );
+    }
+    assert!(
+        common::easytier::wait_for_peer_address(b.path(), "first", SEED_ADDR, 30),
+        "the first profile lists A under its network"
+    );
+    let peers = network(b.path(), &["peers", "second"]);
+    let (stdout, _) = texts(&peers);
+    assert!(
+        !stdout.contains(SEED_ADDR),
+        "the second network holds no A: {stdout}"
+    );
+    drop(svc_a);
+    assert!(
+        wait_for_port_free(std::time::Duration::from_secs(15)),
+        "only A held a listener"
+    );
+}
+
+/// The exit codes of the management commands.
+///
+/// An unknown name exits 1. A reconnect of a stopped profile exits 1.
+/// A `set` without a field exits 2. A `--watch` on `up` exits 2. A
+/// `down` of a stopped profile exits 0.
+#[test]
+fn exit_codes_of_the_management_commands() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = isolated_debug_service(tmp.path());
+    add_lifecycle_profile(tmp.path(), "n", SEED_ADDR, &[]);
+    assert!(network(tmp.path(), &["down", "n"]).status.success());
+
+    let unknown = network(tmp.path(), &["up", "nothing"]);
+    assert_eq!(unknown.status.code(), Some(1), "{}", texts(&unknown).1);
+    assert!(
+        texts(&unknown).1.contains("unknown network"),
+        "{}",
+        texts(&unknown).1
+    );
+    let stopped = network(tmp.path(), &["reconnect", "n"]);
+    assert_eq!(stopped.status.code(), Some(1), "{}", texts(&stopped).1);
+    let no_field = network(tmp.path(), &["set", "n"]);
+    assert_eq!(no_field.status.code(), Some(2), "{}", texts(&no_field).1);
+    assert!(
+        texts(&no_field).1.contains("needs at least one field"),
+        "the usage line of set: {}",
+        texts(&no_field).1
+    );
+    let watch = network(tmp.path(), &["up", "n", "--watch"]);
+    assert_eq!(watch.status.code(), Some(2), "{}", texts(&watch).1);
+    let down = network(tmp.path(), &["down", "n"]);
+    assert_eq!(down.status.code(), Some(0), "{}", texts(&down).1);
+}
+
+/// The seed port comes from the lane.
+///
+/// A Service with `LPTR_TEST_EASYTIER_SEED_PORT` binds the seed
+/// listener on that port, and a joiner that dials it reaches joined.
+/// The case takes the next port after the lane port. It therefore
+/// never meets the seed of another case of this lane.
+#[test]
+fn the_seed_port_comes_from_the_lane() {
+    let port = common::easytier::seed_port() + 1;
+    let seed_dir = tempfile::TempDir::new().unwrap();
+    let join_dir = tempfile::TempDir::new().unwrap();
+    let _seed = ServiceProcess::builder(seed_dir.path())
+        .env(common::easytier::SEED_PORT_VAR, &port.to_string())
+        .without_local_discovery()
+        .start();
+    let _joiner = isolated_debug_service(join_dir.path());
+    add_lifecycle_profile(seed_dir.path(), "seed", SEED_ADDR, &[]);
+    let mut bound = false;
+    for _ in 0..15 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            bound = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    assert!(bound, "the seed listens on the port of the lane {port}");
+    assert!(
+        !port_accepts(),
+        "the seed does not listen on the default port of the stack"
+    );
+    let url = format!("tcp://127.0.0.1:{port}");
+    add_lifecycle_profile(join_dir.path(), "n", JOIN_ADDR, &[&url]);
+    let shown =
+        common::easytier::wait_for_state(join_dir.path(), "n", &["joined"], 30).expect("the show");
+    assert_eq!(
+        common::easytier::shown_state(&shown),
+        "joined",
+        "the joiner reaches the seed on the lane port: {shown}"
+    );
+}
+
+// -- Settings and removal -----------------------------------------------------
+
+/// Write a hint store with two Devices. The first Device holds the
+/// hints `profiles` at `address`. The second, a planted Device, holds
+/// the same profiles at addresses of its own.
+///
+/// The file replaces the store of the data directory. It keeps the
+/// mode of the store.
+fn plant_hint_store(data_dir: &std::path::Path, device: &str, address: &str, profiles: &[&str]) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut hints = serde_json::Map::new();
+    for (index, id) in [device, PLANTED_DEVICE].iter().enumerate() {
+        let mut rows = serde_json::Map::new();
+        for (slot, profile) in profiles.iter().enumerate() {
+            let row_address = if index == 0 {
+                address.to_string()
+            } else {
+                format!("198.51.100.{}", 60 + slot)
+            };
+            rows.insert(
+                (*profile).to_string(),
+                serde_json::json!({
+                    "address": row_address,
+                    "port": 47100,
+                    "last_success_utc": 1_789_000_000u64,
+                    "profile_added_utc": 1_789_000_000u64,
+                }),
+            );
+        }
+        hints.insert((*id).to_string(), serde_json::Value::Object(rows));
+    }
+    let file = serde_json::json!({ "v": 1, "hints": hints });
+    let path = data_dir.join("paths.json");
+    std::fs::write(&path, file.to_string()).expect("the hint file must be written");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("the hint file must hold the store mode");
+}
+
+/// A Device ID of a planted hint that belongs to no Point of a case.
+const PLANTED_DEVICE: &str = "planted-device-0000000000000000000000000000000000";
+
+/// The hint profiles of one Device of the hint store, sorted.
+fn hint_profiles(data_dir: &std::path::Path, device: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(data_dir.join("paths.json")).unwrap_or_default();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let mut profiles: Vec<String> = file["hints"][device]
+        .as_object()
+        .map(|rows| rows.keys().cloned().collect())
+        .unwrap_or_default();
+    profiles.sort();
+    profiles
+}
+
+/// The names of the files of the state folder of one profile.
+fn state_files(data_dir: &std::path::Path, profile_id: &str) -> Vec<String> {
+    let folder = data_dir.join("net").join(profile_id);
+    let mut names: Vec<String> = std::fs::read_dir(&folder)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The mode of the secret file of one profile.
+fn secret_mode(data_dir: &std::path::Path, profile_id: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(data_dir.join("net").join(profile_id).join("secret"))
+        .expect("the secret file")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// Run `network set` with a secret on stdin and return the output.
+fn set_with_secret(
+    data_dir: &std::path::Path,
+    args: &[&str],
+    secret: &str,
+) -> std::process::Output {
+    lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(["network", "set"])
+        .args(args)
+        .write_stdin(format!("{secret}\n"))
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("the set must run")
+}
+
+/// The peer rows of one show document: the URL, the status, and the
+/// cause.
+fn peer_rows(shown: &serde_json::Value) -> Vec<(String, Option<String>, Option<String>)> {
+    shown["peers"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    (
+                        row["url"].as_str().unwrap_or_default().to_string(),
+                        row["status"].as_str().map(str::to_string),
+                        row["cause"].as_str().map(str::to_string),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Poll `show --json` until `ready` holds for its peer rows, or not.
+fn wait_for_peer_rows(
+    data_dir: &std::path::Path,
+    name: &str,
+    secs: u64,
+    ready: impl Fn(&[(String, Option<String>, Option<String>)]) -> bool,
+) -> Option<serde_json::Value> {
+    let mut last = None;
+    for _ in 0..secs {
+        if let Some(shown) = common::easytier::show_json(data_dir, name) {
+            let rows = peer_rows(&shown);
+            last = Some(shown);
+            if ready(&rows) {
+                return last;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    last
+}
+
+/// A wrong secret keeps the joiner out, and the peer line shows it.
+///
+/// The joiner holds the network ID of the seed and another secret.
+/// The state stays `joining` for 15 s. The peer line of the seed URL
+/// reads `disconnected` with no cause. Neither secret appears in any
+/// output or in any log line of the joiner and the seed.
+///
+/// The seed finds the mismatch after the handshake and drops the
+/// connection. The log of the seed names the rejection: `network
+/// identity not match`. The joiner gets no connect
+/// error for the URL, so its journal holds no cause of this case. The
+/// line therefore carries the connector word alone.
+///
+/// Falsification: drop the status of `peer_dial_rows` in
+/// `lptr-daemon/src/router.rs`. The status assertion goes RED.
+#[test]
+fn lan_a_wrong_secret_shows_the_cause() {
+    let seed_dir = tempfile::TempDir::new().unwrap();
+    let join_dir = tempfile::TempDir::new().unwrap();
+    let seed = isolated_debug_service(seed_dir.path());
+    let joiner = isolated_debug_service(join_dir.path());
+    add_lifecycle_profile(seed_dir.path(), "seed", SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the seed must open the listener");
+    let seed_url = common::easytier::seed_url();
+    let wrong_secret = "another-secret-of-the-wrong-case";
+    let mut captures = Vec::<(String, Vec<u8>)>::new();
+    let add = common::easytier::try_add_profile(
+        join_dir.path(),
+        "n",
+        LIFECYCLE_NETWORK_ID,
+        wrong_secret,
+        JOIN_ADDR,
+        &[&seed_url],
+    );
+    capture_command(&mut captures, "add", &add);
+    assert!(add.status.success(), "{}", texts(&add).1);
+
+    let mut shown = None;
+    for _ in 0..15 {
+        let show = network(join_dir.path(), &["show", "n", "--json"]);
+        capture_command(&mut captures, "show", &show);
+        let document: serde_json::Value =
+            serde_json::from_slice(&show.stdout).expect("the show document");
+        assert_eq!(
+            common::easytier::shown_state(&document),
+            "joining",
+            "the state stays joining with a wrong secret: {document}"
+        );
+        shown = Some(document);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    let shown = shown.expect("one show document");
+    let rows = peer_rows(&shown);
+    let seed_row = rows
+        .iter()
+        .find(|(url, _, _)| *url == seed_url)
+        .unwrap_or_else(|| panic!("the peer line of the seed URL: {shown}"));
+    assert_eq!(
+        seed_row.1.as_deref(),
+        Some("disconnected"),
+        "the seed URL is not connected: {shown}"
+    );
+    assert_eq!(
+        seed_row.2, None,
+        "the joiner holds no connect error of a wrong secret: {shown}"
+    );
+
+    let log: Vec<u8> = joiner
+        .captured_stdout()
+        .into_iter()
+        .chain(joiner.captured_stderr())
+        .flat_map(|line| line.into_bytes().into_iter().chain(std::iter::once(b'\n')))
+        .collect();
+    captures.push(("the joiner log".to_string(), log));
+    let seed_log: Vec<u8> = seed
+        .captured_stdout()
+        .into_iter()
+        .chain(seed.captured_stderr())
+        .flat_map(|line| line.into_bytes().into_iter().chain(std::iter::once(b'\n')))
+        .collect();
+    assert!(
+        holds_bytes(&seed_log, b"network identity not match"),
+        "the seed log names the rejection"
+    );
+    captures.push(("the seed log".to_string(), seed_log));
+    assert_no_network_credential(&captures, LIFECYCLE_NETWORK_ID, wrong_secret);
+    assert_no_network_credential(&captures, LIFECYCLE_NETWORK_ID, LIFECYCLE_SECRET);
+}
+
+/// `set` restarts the instance of a running profile.
+///
+/// The Target changes its peer list, its address, its name, and its
+/// secret, one command each. Each command prints the changed fields,
+/// the restart line, and `sessions closed: <N>`. The first exec gets
+/// the lost-Session line. The watch of the seed shows `removed` and
+/// then `added` for each restart. `show` reads the new values within
+/// 10 s. The state reads `joined` after each step.
+///
+/// The secret takes two steps. The file turns 0644 before each one.
+/// Only a write through a temporary file and a rename then gives 0600
+/// back.
+/// A new secret goes first. The file then holds it with mode 0600, and
+/// no temporary file stays. The seed keeps the old secret, so the
+/// watch shows `removed`, and the joiner reads `joining`. The old
+/// secret then comes back, and the joiner reads `joined` again.
+///
+/// Falsification: skip `restart_locked` in `set_profile` of
+/// `lptr-daemon/src/lib.rs`. The restart line then never prints, and
+/// the first command assertion goes RED. Write the secret with
+/// `std::fs::write`, and the mode assertion goes RED. Skip the write,
+/// and the content assertion goes RED.
+#[test]
+fn lan_set_restarts_the_instance() {
+    let points = linked_points();
+    let _holder = common::holders::HolderGuard {
+        data_dir: points.target.path().to_path_buf(),
+    };
+    let mut watch = common::watch::WatchChild::spawn(
+        points.controller.path(),
+        &["network", "peers", "et-a", "--watch", "--json"],
+        "C",
+    );
+    let (_, snapshot) = watch.next(std::time::Duration::from_secs(20));
+    assert!(
+        snapshot.contains(JOIN_ADDR),
+        "the snapshot holds the joiner: {snapshot}"
+    );
+    let mut exec = points.start_exec();
+    wait_for_exec_start(&mut exec);
+    let profile_id = common::easytier::registry_entry(points.target.path(), "et-b")
+        .expect("the entry")["id"]
+        .as_str()
+        .expect("the profile ID")
+        .to_string();
+    let seed_url = common::easytier::seed_url();
+    let dead_url = unreachable_peer_url();
+
+    let restart_lines = |output: &std::process::Output, fields: &str| {
+        let (stdout, stderr) = texts(output);
+        assert!(
+            output.status.success(),
+            "the set must succeed: {stdout} {stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("changed: {fields}")),
+            "the changed fields: {stdout}"
+        );
+        assert!(stdout.contains("restarted"), "the restart line: {stdout}");
+        assert!(
+            common::easytier::sessions_closed(&stdout).is_some(),
+            "the Session count: {stdout}"
+        );
+    };
+    let mut check_restart = |output: &std::process::Output, fields: &str, address: &str| {
+        restart_lines(output, fields);
+        let (_, removed) = watch.until(std::time::Duration::from_secs(30), |line| {
+            line.contains("\"removed\"")
+        });
+        assert!(removed.contains("\"removed\""), "{removed}");
+        let (_, added) = watch.until(std::time::Duration::from_secs(30), |line| {
+            line.contains("\"added\"") && line.contains(address)
+        });
+        assert!(added.contains("\"added\""), "{added}");
+    };
+
+    // The peer list.
+    let since = std::time::Instant::now();
+    let set = network(
+        points.target.path(),
+        &["set", "et-b", "--peer", &seed_url, "--peer", &dead_url],
+    );
+    check_restart(&set, "peers", JOIN_ADDR);
+    assert_eq!(
+        common::easytier::sessions_closed(&texts(&set).0),
+        Some(1),
+        "the exec ran over the profile: {}",
+        texts(&set).0
+    );
+    assert_exec_lost(&mut exec, since);
+    let shown = common::easytier::wait_for_state(points.target.path(), "et-b", &["joined"], 10)
+        .expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
+    let urls: Vec<String> = peer_rows(&shown).into_iter().map(|row| row.0).collect();
+    assert_eq!(urls, vec![seed_url.clone(), dead_url.clone()], "{shown}");
+
+    // The address.
+    let new_address = "198.51.100.9";
+    let set = network(
+        points.target.path(),
+        &["set", "et-b", "--address", "198.51.100.9/24"],
+    );
+    check_restart(&set, "address", new_address);
+    let shown = common::easytier::wait_for_state(points.target.path(), "et-b", &["joined"], 10)
+        .expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
+    assert_eq!(shown["address"], "198.51.100.9/24", "{shown}");
+    assert_eq!(shown["virtual_ipv4"], new_address, "{shown}");
+
+    // The name.
+    let set = network(points.target.path(), &["set", "et-b", "--name", "m"]);
+    check_restart(&set, "name", new_address);
+    let shown = common::easytier::wait_for_state(points.target.path(), "m", &["joined"], 10)
+        .expect("the show by the new name");
+    assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
+    assert!(
+        common::easytier::show_json(points.target.path(), "et-b").is_none(),
+        "the old name is gone"
+    );
+
+    // A new secret, over a file of mode 0644.
+    let secret_path = points
+        .target
+        .path()
+        .join("net")
+        .join(&profile_id)
+        .join("secret");
+    let open_secret = || {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644))
+            .expect("the secret file turns 0644");
+    };
+    let new_secret = "a-new-secret-of-the-set-case";
+    open_secret();
+    let set = set_with_secret(points.target.path(), &["m", "--secret-stdin"], new_secret);
+    restart_lines(&set, "secret");
+    let (_, removed) = watch.until(std::time::Duration::from_secs(30), |line| {
+        line.contains("\"removed\"")
+    });
+    assert!(removed.contains("\"removed\""), "{removed}");
+    assert_eq!(
+        std::fs::read_to_string(&secret_path).expect("the secret"),
+        new_secret,
+        "the file holds the new secret"
+    );
+    assert_eq!(
+        secret_mode(points.target.path(), &profile_id),
+        0o600,
+        "the rename gives mode 0600"
+    );
+    assert_eq!(
+        state_files(points.target.path(), &profile_id),
+        ["secret"],
+        "no temporary file stays"
+    );
+    let shown = common::easytier::wait_for_state(points.target.path(), "m", &["joining"], 10)
+        .expect("the show");
+    assert_eq!(
+        common::easytier::shown_state(&shown),
+        "joining",
+        "the seed refuses the new secret: {shown}"
+    );
+
+    // The old secret again, over a file of mode 0644.
+    open_secret();
+    let set = set_with_secret(
+        points.target.path(),
+        &["m", "--secret-stdin"],
+        LIFECYCLE_SECRET,
+    );
+    restart_lines(&set, "secret");
+    let (_, added) = watch.until(std::time::Duration::from_secs(30), |line| {
+        line.contains("\"added\"") && line.contains(new_address)
+    });
+    assert!(added.contains("\"added\""), "{added}");
+    let shown = common::easytier::wait_for_state(points.target.path(), "m", &["joined"], 10)
+        .expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
+    assert_eq!(secret_mode(points.target.path(), &profile_id), 0o600);
+    assert_eq!(
+        state_files(points.target.path(), &profile_id),
+        ["secret"],
+        "no temporary file stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&secret_path).expect("the secret"),
+        LIFECYCLE_SECRET
+    );
+    drop(points.controller_service);
+    drop(points.target_service);
+}
+
+/// `set` of a stopped profile changes the file only.
+///
+/// The file holds the new values, the output names the fields and no
+/// restart, and the state stays `stopped`. `set` with no field exits
+/// 2. `--name taken` exits 1 with `duplicate_name`.
+///
+/// Falsification: let `set_profile` restart a profile without a stack.
+/// The start then fails on the dead peer, the command exits 1, and
+/// the first assertion goes RED.
+#[test]
+fn set_of_a_stopped_profile_changes_the_file_only() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = isolated_debug_service(tmp.path());
+    add_lifecycle_profile(tmp.path(), "n", SEED_ADDR, &[]);
+    let dead = unreachable_peer_url();
+    common::easytier::add_profile(
+        tmp.path(),
+        "taken",
+        "other-net",
+        LIFECYCLE_SECRET,
+        common::easytier::THIRD_ADDR,
+        &[&dead],
+    );
+    assert!(network(tmp.path(), &["down", "n"]).status.success());
+
+    let set = network(
+        tmp.path(),
+        &["set", "n", "--peer", "tcp://b:1", "--address", "auto"],
+    );
+    let (stdout, stderr) = texts(&set);
+    assert!(
+        set.status.success(),
+        "the set must succeed: {stdout} {stderr}"
+    );
+    assert!(
+        stdout.contains("changed: peers, address"),
+        "the fields: {stdout}"
+    );
+    assert!(!stdout.contains("restarted"), "no restart: {stdout}");
+    let entry = common::easytier::registry_entry(tmp.path(), "n").expect("the entry");
+    assert_eq!(
+        common::easytier::entry_peers(&entry),
+        ["tcp://b:1"],
+        "{entry}"
+    );
+    assert_eq!(entry["params"]["address"], "auto", "{entry}");
+    assert_eq!(entry["enabled"], serde_json::Value::Bool(false), "{entry}");
+    let shown = common::easytier::show_json(tmp.path(), "n").expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "stopped", "{shown}");
+    assert_eq!(
+        peer_rows(&shown),
+        [("tcp://b:1".to_string(), None, None)],
+        "{shown}"
+    );
+
+    let none = network(tmp.path(), &["set", "n"]);
+    let (_, stderr) = texts(&none);
+    assert_eq!(none.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("needs at least one field"),
+        "the usage line: {stderr}"
+    );
+    let taken = network(tmp.path(), &["set", "n", "--name", "taken"]);
+    let (_, stderr) = texts(&taken);
+    assert_eq!(taken.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("already exists"),
+        "the duplicate-name line: {stderr}"
+    );
+    let shown = common::easytier::show_json(tmp.path(), "n").expect("the show");
+    assert_eq!(common::easytier::shown_state(&shown), "stopped", "{shown}");
+}
+
+/// `remove` drops the profile, the state folder, and the hints.
+///
+/// The joiner removes its profile with one exec over the path and a
+/// peers watch of the profile. The command prints the removal and
+/// `sessions closed: 1`. The exec gets the lost-Session line. The
+/// profile, its folder, and its hints of every Device are gone; the
+/// hints of the other profile stay. The watch prints the lost line
+/// with `unknown_network` and exits 1. `network list` no longer
+/// lists the profile.
+///
+/// Falsification: skip `remove_profile_hints` in `remove_profile` of
+/// `lptr-daemon/src/lib.rs`. The hint assertion goes RED.
+#[test]
+fn lan_remove_drops_the_profile_the_state_and_the_hints() {
+    let points = linked_points();
+    let _holder = common::holders::HolderGuard {
+        data_dir: points.target.path().to_path_buf(),
+    };
+    let profile_id = common::easytier::registry_entry(points.target.path(), "et-b")
+        .expect("the entry")["id"]
+        .as_str()
+        .expect("the profile ID")
+        .to_string();
+    let controller_id = self_device_id(points.controller.path());
+    plant_hint_store(
+        points.target.path(),
+        &controller_id,
+        SEED_ADDR,
+        &[&profile_id, "other-profile"],
+    );
+    let mut watch = common::watch::WatchChild::spawn(
+        points.target.path(),
+        &["network", "peers", "et-b", "--watch", "--json"],
+        "C",
+    );
+    let (_, snapshot) = watch.next(std::time::Duration::from_secs(20));
+    assert!(snapshot.contains("snapshot"), "{snapshot}");
+    let mut exec = points.start_exec();
+    wait_for_exec_start(&mut exec);
+
+    let since = std::time::Instant::now();
+    let remove = network(points.target.path(), &["remove", "et-b"]);
+    let (stdout, stderr) = texts(&remove);
+    assert!(remove.status.success(), "the remove must succeed: {stderr}");
+    assert!(stdout.contains("removed"), "the removal line: {stdout}");
+    assert_eq!(
+        common::easytier::sessions_closed(&stdout),
+        Some(1),
+        "one Session closed: {stdout}"
+    );
+    assert_exec_lost(&mut exec, since);
+    assert!(
+        common::easytier::registry_entry(points.target.path(), "et-b").is_none(),
+        "the profile is gone"
+    );
+    assert!(
+        !points.target.path().join("net").join(&profile_id).exists(),
+        "the state folder is gone"
+    );
+    assert_eq!(
+        hint_profiles(points.target.path(), &controller_id),
+        ["other-profile"]
+    );
+    assert_eq!(
+        hint_profiles(points.target.path(), PLANTED_DEVICE),
+        ["other-profile"]
+    );
+    let (_, lost) = watch.until(std::time::Duration::from_secs(10), |line| {
+        line.contains("\"lost\"")
+    });
+    assert_eq!(
+        lost.trim(),
+        "{\"event\":\"lost\",\"reason\":\"unknown_network\"}"
+    );
+    assert_eq!(
+        watch.wait(std::time::Duration::from_secs(10)).code(),
+        Some(1),
+        "the lost end exits 1"
+    );
+    let list = network(points.target.path(), &["list"]);
+    let (stdout, _) = texts(&list);
+    assert!(
+        !stdout.contains(&profile_id),
+        "the list has no row: {stdout}"
+    );
+    drop(points.controller_service);
+    drop(points.target_service);
+}
+
+/// `remove` of a stopped profile drops the file and the hints.
+///
+/// No instance and no Session exist. The command prints `sessions
+/// closed: 0`. The profile, its folder, and its hints are gone.
+#[test]
+fn remove_of_a_stopped_profile_drops_the_file_and_the_hints() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = isolated_debug_service(tmp.path());
+    add_lifecycle_profile(tmp.path(), "n", SEED_ADDR, &[]);
+    let profile_id = common::easytier::registry_entry(tmp.path(), "n").expect("the entry")["id"]
+        .as_str()
+        .expect("the profile ID")
+        .to_string();
+    assert!(network(tmp.path(), &["down", "n"]).status.success());
+    plant_hint_store(
+        tmp.path(),
+        "some-device",
+        "198.51.100.50",
+        &[&profile_id, "other-profile"],
+    );
+
+    let remove = network(tmp.path(), &["remove", "n"]);
+    let (stdout, stderr) = texts(&remove);
+    assert!(remove.status.success(), "the remove must succeed: {stderr}");
+    assert_eq!(
+        common::easytier::sessions_closed(&stdout),
+        Some(0),
+        "{stdout}"
+    );
+    assert!(common::easytier::registry_entry(tmp.path(), "n").is_none());
+    assert!(!tmp.path().join("net").join(&profile_id).exists());
+    assert_eq!(hint_profiles(tmp.path(), "some-device"), ["other-profile"]);
+    assert_eq!(hint_profiles(tmp.path(), PLANTED_DEVICE), ["other-profile"]);
+}
+
+/// `remove` of an unknown name is refused with the known names.
+#[test]
+fn remove_of_an_unknown_name_is_refused() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = isolated_debug_service(tmp.path());
+    add_lifecycle_profile(tmp.path(), "n", SEED_ADDR, &[]);
+    let remove = network(tmp.path(), &["remove", "nothing"]);
+    let (_, stderr) = texts(&remove);
+    assert_eq!(remove.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("unknown network") && stderr.contains("known profiles:"),
+        "the refusal names the known names: {stderr}"
+    );
+    assert!(
+        stderr.to_ascii_lowercase().contains("local") && stderr.contains(", n"),
+        "{stderr}"
+    );
+    assert!(common::easytier::registry_entry(tmp.path(), "n").is_some());
+}
+
+/// `point remove` drops the hints of the Device.
+///
+/// The Target removes the Controller. A paths watch of the Controller
+/// on a second client ends with `lost` and `no_link` and exit 1.
+/// Afterwards the trust record and the hints of the Controller are
+/// gone, and a planted hint of another Device stays.
+///
+/// The trust record goes first, and the watch ends at that event.
+/// The hints go after the record, so the watch prints no `removed`
+/// row of them.
+///
+/// Falsification: skip `remove_device_hints` in `remove_peer_by_prefix`
+/// of `lptr-daemon/src/session_lifecycle.rs`. The hint assertion
+/// goes RED.
+#[test]
+fn lan_point_remove_drops_the_hints() {
+    let points = linked_points();
+    let profile_id = common::easytier::registry_entry(points.target.path(), "et-b")
+        .expect("the entry")["id"]
+        .as_str()
+        .expect("the profile ID")
+        .to_string();
+    let controller_id = self_device_id(points.controller.path());
+    plant_hint_store(
+        points.target.path(),
+        &controller_id,
+        SEED_ADDR,
+        &[&profile_id],
+    );
+    let controller_prefix = controller_id[..12].to_string();
+    let mut paths = common::watch::WatchChild::spawn(
+        points.target.path(),
+        &["point", "paths", &controller_prefix, "--watch", "--json"],
+        "C",
+    );
+    let (_, snapshot) = paths.next(std::time::Duration::from_secs(60));
+    assert!(snapshot.contains("\"snapshot\""), "{snapshot}");
+    assert!(
+        snapshot.contains(&profile_id),
+        "the snapshot holds the overlay row of the hint: {snapshot}"
+    );
+
+    let remove = lptr_cmd(points.target.path())
+        .env("LC_ALL", "C")
+        .args(["point", "remove", &controller_prefix])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("the point remove must run");
+    assert!(remove.status.success(), "{}", texts(&remove).1);
+    assert!(
+        record_of(points.target.path(), &controller_id).is_none(),
+        "the trust record is gone"
+    );
+    assert!(hint_profiles(points.target.path(), &controller_id).is_empty());
+    assert_eq!(
+        hint_profiles(points.target.path(), PLANTED_DEVICE),
+        [profile_id.as_str()]
+    );
+    let (_, lost) = paths.until(std::time::Duration::from_secs(10), |line| {
+        line.contains("\"lost\"")
+    });
+    assert_eq!(lost.trim(), "{\"event\":\"lost\",\"reason\":\"no_link\"}");
+    assert_eq!(
+        paths.wait(std::time::Duration::from_secs(10)).code(),
+        Some(1),
+        "the lost end exits 1"
+    );
+    drop(points.controller_service);
+    drop(points.target_service);
+}
+
+/// An unreachable public peer shows its cause beside a joined LAN peer.
+///
+/// The joiner dials the seed and an unreachable public URL. Within
+/// 15 s the state reads `joined` and the seed URL reads `connected`.
+/// The public URL is not `connected`, and it carries a one-line cause
+/// with no outer quotes. The seed lists the joiner.
+///
+/// The text form of `show` holds one `Peer:` line per URL. It also
+/// holds the line `Enabled: true` and the address line.
+///
+/// Falsification: drop the status of `peer_dial_rows` in
+/// `lptr-daemon/src/router.rs`. The seed URL then has no status, and
+/// the status assertion goes RED. Drop the `Peer:` loop of the text
+/// form in `lptr/src/commands/network.rs`, and the line count goes
+/// RED.
+#[test]
+fn lan_an_unreachable_public_peer_shows_its_cause() {
+    let seed_dir = tempfile::TempDir::new().unwrap();
+    let join_dir = tempfile::TempDir::new().unwrap();
+    let _seed = isolated_debug_service(seed_dir.path());
+    let _joiner = isolated_debug_service(join_dir.path());
+    add_lifecycle_profile(seed_dir.path(), "seed", SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the seed must open the listener");
+    let seed_url = common::easytier::seed_url();
+    let public_url = "tcp://203.0.113.1:11010";
+    add_lifecycle_profile(join_dir.path(), "n", JOIN_ADDR, &[&seed_url, public_url]);
+
+    let shown = wait_for_peer_rows(join_dir.path(), "n", 15, |rows| {
+        let seed_connected = rows
+            .iter()
+            .any(|(url, status, _)| *url == seed_url && status.as_deref() == Some("connected"));
+        let public_failed = rows.iter().any(|(url, status, cause)| {
+            url == public_url
+                && status
+                    .as_deref()
+                    .is_some_and(|status| status != "connected")
+                && cause.is_some()
+        });
+        seed_connected && public_failed
+    })
+    .expect("the show");
+    let rows = peer_rows(&shown);
+    assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
+    assert!(
+        rows.iter()
+            .any(|(url, status, _)| *url == seed_url && status.as_deref() == Some("connected")),
+        "the seed URL reads connected: {shown}"
+    );
+    let public = rows
+        .iter()
+        .find(|(url, _, _)| url == public_url)
+        .unwrap_or_else(|| panic!("the public URL row: {shown}"));
+    assert!(
+        public
+            .1
+            .as_deref()
+            .is_some_and(|status| status != "connected"),
+        "the public URL is not connected: {shown}"
+    );
+    let cause = public.2.as_deref().unwrap_or_default();
+    assert!(!cause.is_empty(), "the public URL carries a cause: {shown}");
+    assert!(
+        !cause.contains('\n') && !cause.starts_with('"'),
+        "the cause is one line with no outer quotes: {cause:?}"
+    );
+
+    let text = network(join_dir.path(), &["show", "n"]);
+    let (stdout, stderr) = texts(&text);
+    assert!(text.status.success(), "the text show: {stdout} {stderr}");
+    let peer_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("Peer: "))
+        .collect();
+    assert_eq!(peer_lines.len(), 2, "one Peer line per URL: {stdout}");
+    assert!(
+        peer_lines
+            .iter()
+            .any(|line| *line == format!("Peer: {seed_url} (connected)")),
+        "the Peer line of the seed URL: {stdout}"
+    );
+    assert!(
+        peer_lines.iter().any(|line| {
+            line.starts_with(&format!("Peer: {public_url} (")) && line.ends_with(')')
+        }),
+        "the Peer line of the public URL ends on its own line: {stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "Enabled: true"),
+        "the enabled line: {stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == format!("Address: {JOIN_ADDR}")),
+        "the address line: {stdout}"
+    );
+    assert!(
+        common::easytier::wait_for_peer_address(seed_dir.path(), "seed", JOIN_ADDR, 30),
+        "the seed lists the joiner"
     );
 }

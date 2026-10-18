@@ -830,12 +830,6 @@ const OVERLAY_SEED_ADDR: &str = "198.51.100.11";
 #[cfg(all(feature = "net-easytier", target_os = "linux"))]
 const OVERLAY_JOIN_ADDR: &str = "198.51.100.12";
 
-/// The overlay port of a seed profile.
-///
-/// The value matches the listener port of the embedded stack.
-#[cfg(all(feature = "net-easytier", target_os = "linux"))]
-const OVERLAY_SEED_PORT: u16 = 21_010;
-
 /// The network identifier of the overlay case.
 #[cfg(all(feature = "net-easytier", target_os = "linux"))]
 const OVERLAY_NETWORK_ID: &str = "discover-link-net";
@@ -939,7 +933,7 @@ fn lan_discover_network_link_column() {
     let _joiner_service = overlay_service(joiner);
 
     add_overlay_profile(seed, "et-discover-seed", OVERLAY_SEED_ADDR, None);
-    let peer_url = format!("tcp://127.0.0.1:{OVERLAY_SEED_PORT}");
+    let peer_url = common::easytier::seed_url();
     add_overlay_profile(
         joiner,
         "et-discover-join",

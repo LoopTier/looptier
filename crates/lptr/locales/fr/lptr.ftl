@@ -494,3 +494,27 @@ error-service-io-write-file = impossible d'écrire { $path } : { $error }
 error-service-io-remove-file = impossible de supprimer { $path } : { $error }
 error-service-tool-missing = { $tool } n'est pas dans PATH ; le journal du service est lu avec cet outil
 error-service-busy = le service n'a pas accepté la connexion. Redémarrez-le avec : lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = l'URL du pair { $url } apparaît deux fois
+msg-network-state = "{ $name }" : { $state }
+msg-network-restarted = réseau "{ $name }" redémarré ({ $state })
+msg-network-sessions-closed = sessions fermées : { $count }
+error-network-stopped = le réseau "{ $name }" est à l'état stopped. Exécutez `lptr network up { $name }` pour le démarrer.
+msg-network-up-help = Démarrez l'instance d'un profil réseau à l'état stopped.
+msg-network-down-help = Arrêtez l'instance d'un profil réseau et maintenez le profil à l'état stopped. Les sessions sur le réseau se terminent.
+msg-network-reconnect-help = Redémarrez l'instance d'un profil réseau. Les sessions sur le réseau se terminent.
+msg-network-add-peer-help = Une URL de pair à contacter. Répétez l'option pour ajouter des pairs. Sans pair, le profil est le premier nœud du réseau.
+msg-network-set-help = Modifiez les champs d'un profil réseau. Une instance en cours d'exécution redémarre et ses sessions se terminent.
+msg-network-set-name-help = Le nouveau nom d'affichage du profil.
+msg-network-set-secret-help = Lisez le nouveau secret du réseau depuis l'entrée standard.
+msg-network-set-peer-help = Une URL de pair de la nouvelle liste. Répétez l'option pour ajouter des pairs. La liste remplace la liste enregistrée.
+msg-network-set-address-help = La nouvelle adresse virtuelle : "auto" ou un CIDR.
+msg-network-remove-help = Supprimez un profil réseau avec son instance, son dossier d'état et ses enregistrements de route. Les sessions sur le réseau se terminent.
+usage-network-set-no-field = network set exige au moins un champ : --name, --secret-stdin, --peer ou --address
+msg-network-changed = champs modifiés : { $fields }
+msg-network-peer-url = Pair : { $url }
+msg-network-peer-status = Pair : { $url } ({ $status })
+msg-network-peer-cause = Pair : { $url } ({ $status } : { $cause })
+label-enabled = Activé
+header-path = CHEMIN

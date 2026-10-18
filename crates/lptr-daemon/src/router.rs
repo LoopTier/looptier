@@ -57,6 +57,11 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_NETWORK_LOCAL => handle_network_local(daemon).await,
         CMD_NETWORK_SHOW => handle_network_show(daemon, params).await,
         CMD_NETWORK_PEERS => handle_network_peers(daemon, params).await,
+        CMD_NETWORK_UP => handle_network_up(daemon, params).await,
+        CMD_NETWORK_DOWN => handle_network_down(daemon, params).await,
+        CMD_NETWORK_RECONNECT => handle_network_reconnect(daemon, params).await,
+        CMD_NETWORK_SET => handle_network_set(daemon, params).await,
+        CMD_NETWORK_REMOVE => handle_network_remove(daemon, params).await,
         CMD_PROCESS_LIST => handle_process_list(daemon, params).await,
         CMD_PROCESS_SHOW => handle_process_show(daemon, params).await,
         CMD_PROCESS_STOP => handle_process_stop(daemon, params).await,
@@ -1789,7 +1794,8 @@ pub(crate) fn probe_failure_to_msg(failure: crate::ProbeFailure) -> ServerMsg {
 /// Handle the `network_add` command.
 ///
 /// Creates a registry entry, then starts the embedded stack. On join
-/// failure the profile is removed (no half-written profile).
+/// failure the profile is removed (no half-written profile). The call
+/// holds the lifecycle lock of the new profile to the end.
 async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let ap: lptr_ipc::NetworkAddParams = match decode_params(params) {
         Ok(v) => v,
@@ -1825,12 +1831,55 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             .collect::<String>()
     );
 
-    // Add to the registry.
-    let extra_params = ap
+    // The peer list of an EasyTier profile. A client of this version
+    // sends `peers`; an older client sends one `peer`. The file holds
+    // the list form. A URL that appears twice is a parameter error.
+    let peers: Vec<String> = ap
         .params
         .as_ref()
-        .and_then(|p| serde_json::to_value(p).ok());
+        .and_then(|p| {
+            p.peers
+                .clone()
+                .or_else(|| p.peer.clone().map(|url| vec![url]))
+        })
+        .unwrap_or_default();
+    if let Some(url) = duplicate_peer(&peers) {
+        let mut args = BTreeMap::new();
+        args.insert("detail".to_string(), format!("duplicate peer {url}"));
+        return ServerMsg::err(IpcError::with_args(
+            "invalid_params",
+            "error-invalid-params",
+            args,
+        ));
+    }
+    // The secret and the address of an EasyTier profile pass the check
+    // of `network set` before any write.
+    if profile_type == crate::network::NetworkType::Easytier
+        && let Err((field, detail)) = crate::check_stack_values(
+            ap.secret.as_deref(),
+            ap.params.as_ref().and_then(|p| p.address.as_deref()),
+        )
+    {
+        return invalid_params(format!("{field}: {detail}"));
+    }
+    let stored_params = ap.params.clone().map(|mut p| {
+        if ap.network_type == "easytier" {
+            p.peer = None;
+            p.peers = Some(peers.clone());
+        }
+        p
+    });
 
+    // The lifecycle lock of the new profile stands from the registry
+    // add to the stack insert or the rollback. A command on the name
+    // waits for it, so a stop or a removal never crosses the join.
+    let lock = daemon.profile_lock(&profile_id);
+    let _guard = lock.lock().await;
+
+    // Add to the registry.
+    let extra_params = stored_params
+        .as_ref()
+        .and_then(|p| serde_json::to_value(p).ok());
     {
         let mut reg = match daemon.network_registry().lock() {
             Ok(g) => g,
@@ -1939,136 +1988,22 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         .map(|d| d.join("net").join(&profile_id))
         .unwrap_or_default();
 
-    // Give the Tailscale join its own node log record. The blocking
-    // join thread stays alive after the deadline, so this handle, not
-    // the thread result, carries the cause of a failed join. The
-    // record also holds the join secret, so no log line can carry it.
-    #[cfg(feature = "net-tailscale")]
-    let node_log = (ap.network_type == "tailscale").then(|| {
-        let control_url = ap
-            .params
-            .as_ref()
-            .and_then(|p| p.control_server.as_deref())
-            .unwrap_or("");
-        Arc::new(lptr_transport::tailscale::NodeLog::with_secret(
-            control_url,
-            ap.secret.as_deref().unwrap_or(""),
-        ))
-    });
-
-    // Both join calls block the calling thread. Run them on a blocking
-    // thread and bound the wait. A join that never returns must not
-    // stop the IPC accept loop.
-    let join_type = ap.network_type.clone();
-    let join_params = ap.params.clone();
-    let join_secret = ap.secret.clone();
-    let join_id = profile_id.clone();
-    #[cfg(feature = "net-tailscale")]
-    let join_log = node_log.clone();
-    let join_task = tokio::task::spawn_blocking(
-        move || -> Result<
-            Arc<dyn lptr_transport::stack::NetworkStack>,
-            lptr_transport::TransportError,
-        > {
-            match join_type.as_str() {
-                #[cfg(feature = "net-tailscale")]
-                "tailscale" => {
-                    let control_url = join_params
-                        .as_ref()
-                        .and_then(|p| p.control_server.as_deref())
-                        .unwrap_or("");
-                    let hostname = join_params
-                        .as_ref()
-                        .and_then(|p| p.hostname.as_deref())
-                        .unwrap_or("looptier");
-                    let auth_key = join_secret.as_deref().unwrap_or("");
-                    let log = join_log.unwrap_or_else(|| {
-                        Arc::new(lptr_transport::tailscale::NodeLog::with_secret(
-                            control_url,
-                            auth_key,
-                        ))
-                    });
-                    lptr_transport::tailscale::TailscaleNode::join_with_log(
-                        state_dir,
-                        control_url,
-                        auth_key,
-                        hostname,
-                        log,
-                    )
-                    .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
-                }
-                #[cfg(feature = "net-easytier")]
-                "easytier" => {
-                    let network_id = join_params
-                        .as_ref()
-                        .and_then(|p| p.network_id.as_deref())
-                        .unwrap_or("");
-                    let secret = join_secret.as_deref().unwrap_or("");
-                    let peer = join_params.as_ref().and_then(|p| p.peer.as_deref());
-                    let address = join_params.as_ref().and_then(|p| p.address.as_deref());
-                    lptr_transport::easytier::EasytierNode::join(
-                        &join_id, network_id, secret, peer, address,
-                    )
-                    .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
-                }
-                _ => {
-                    // The type was validated earlier; this arm handles
-                    // the case when the feature is compiled out. The
-                    // discard keeps the captures live in that build.
-                    let _ = (&join_params, &join_secret, &join_id, &state_dir);
-                    Err(lptr_transport::TransportError::UnknownNetwork {
-                        name: join_type.clone(),
-                    })
-                }
-            }
-        },
-    );
-
-    // The vendored Tailscale up call retries the control server and
-    // offers no cancel point of its own, so the deadline arm closes the
-    // node of the abandoned join. The task result of an EasyTier join
-    // drops when the call returns, and the stack Drop impl closes that
-    // node.
-    let join_result = match tokio::time::timeout(crate::NETWORK_JOIN_DEADLINE, join_task).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(e)) => {
-            // The blocking task stopped, so nothing owns the node of
-            // the join. Close it through the record.
-            #[cfg(feature = "net-tailscale")]
-            if let Some(log) = node_log.clone() {
-                crate::abandon_tailscale_join(log, &profile_id).await;
-            }
-            Err(lptr_transport::TransportError::Io {
-                context: "join task".into(),
-                source: std::io::Error::other(format!("the join task stopped: {e}")),
-            })
-        }
-        Err(_) => {
-            let detail = format!(
-                "the network did not answer within {} seconds",
-                crate::NETWORK_JOIN_DEADLINE.as_secs()
-            );
-            // The join thread still runs: the vendored up call offers
-            // no cancel point of its own. Read the shared node log
-            // record for the cause instead of waiting for the thread.
-            #[cfg(feature = "net-tailscale")]
-            let detail = match node_log.as_deref() {
-                Some(log) => lptr_transport::tailscale::with_cause(&detail, log),
-                None => detail,
-            };
-            // Close the node of the abandoned join. The overlay
-            // cancels the join call, so the blocking thread and its
-            // log reader end.
-            #[cfg(feature = "net-tailscale")]
-            if let Some(log) = node_log.clone() {
-                crate::abandon_tailscale_join(log, &profile_id).await;
-            }
-            Err(lptr_transport::TransportError::Io {
+    // A unit test hands the add the result of a join, by the display
+    // name: the profile ID is random. It can also park the join at a
+    // hold.
+    #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+    let join_result = match daemon.take_rejoin_result(&ap.name) {
+        Some(result) => {
+            daemon.wait_at_join_hold(&ap.name).await;
+            result.map_err(|e| lptr_transport::TransportError::Io {
                 context: "join".into(),
-                source: std::io::Error::other(detail),
+                source: std::io::Error::other(e),
             })
         }
+        None => join_added_profile(&ap, &profile_id, peers, state_dir).await,
     };
+    #[cfg(not(all(test, any(feature = "net-tailscale", feature = "net-easytier"))))]
+    let join_result = join_added_profile(&ap, &profile_id, peers, state_dir).await;
 
     match join_result {
         Ok(stack) => {
@@ -2116,9 +2051,9 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             let net_dir = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
             rollback_profile(daemon, &profile_id, net_dir.as_deref());
 
-            // Propagate the real error message with secret hygiene:
-            // scrub the join secret value so an error that echoes
-            // config content cannot leak it.
+            // Propagate the real error message with secret hygiene.
+            // The scrub removes the join secret value, so an error that
+            // echoes the config cannot leak it.
             let detail = join_failure_detail(e.to_string(), ap.secret.as_deref());
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), detail);
@@ -2129,6 +2064,157 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             ))
         }
     }
+}
+
+/// Run the blocking join of a new profile under the join deadline.
+///
+/// The answer is the stack of the joined node, or the cause of the
+/// failure. A join past the deadline closes the node of an abandoned
+/// Tailscale join.
+async fn join_added_profile(
+    ap: &lptr_ipc::NetworkAddParams,
+    profile_id: &str,
+    peers: Vec<String>,
+    state_dir: std::path::PathBuf,
+) -> Result<Arc<dyn lptr_transport::stack::NetworkStack>, lptr_transport::TransportError> {
+    // Give the Tailscale join its own node log record. The blocking
+    // join thread stays alive after the deadline, so this handle, not
+    // the thread result, carries the cause of a failed join. The
+    // record also holds the join secret, so no log line can carry it.
+    #[cfg(feature = "net-tailscale")]
+    let node_log = (ap.network_type == "tailscale").then(|| {
+        let control_url = ap
+            .params
+            .as_ref()
+            .and_then(|p| p.control_server.as_deref())
+            .unwrap_or("");
+        Arc::new(lptr_transport::tailscale::NodeLog::with_secret(
+            control_url,
+            ap.secret.as_deref().unwrap_or(""),
+        ))
+    });
+
+    // Both join calls block the calling thread. Run them on a blocking
+    // thread and bound the wait. A join that never returns must not
+    // stop the IPC accept loop.
+    let join_type = ap.network_type.clone();
+    let join_params = ap.params.clone();
+    let join_secret = ap.secret.clone();
+    let join_id = profile_id.to_string();
+    #[cfg(feature = "net-tailscale")]
+    let join_log = node_log.clone();
+    let join_task = tokio::task::spawn_blocking(
+        move || -> Result<
+            Arc<dyn lptr_transport::stack::NetworkStack>,
+            lptr_transport::TransportError,
+        > {
+            match join_type.as_str() {
+                #[cfg(feature = "net-tailscale")]
+                "tailscale" => {
+                    let control_url = join_params
+                        .as_ref()
+                        .and_then(|p| p.control_server.as_deref())
+                        .unwrap_or("");
+                    let hostname = join_params
+                        .as_ref()
+                        .and_then(|p| p.hostname.as_deref())
+                        .unwrap_or("looptier");
+                    let auth_key = join_secret.as_deref().unwrap_or("");
+                    let log = join_log.unwrap_or_else(|| {
+                        Arc::new(lptr_transport::tailscale::NodeLog::with_secret(
+                            control_url,
+                            auth_key,
+                        ))
+                    });
+                    lptr_transport::tailscale::TailscaleNode::join_with_log(
+                        state_dir,
+                        control_url,
+                        auth_key,
+                        hostname,
+                        log,
+                    )
+                    .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
+                }
+                #[cfg(feature = "net-easytier")]
+                "easytier" => {
+                    let network_id = join_params
+                        .as_ref()
+                        .and_then(|p| p.network_id.as_deref())
+                        .unwrap_or("");
+                    let secret = join_secret.as_deref().unwrap_or("");
+                    let address = join_params.as_ref().and_then(|p| p.address.as_deref());
+                    lptr_transport::easytier::EasytierNode::join(
+                        &join_id, network_id, secret, &peers, address,
+                    )
+                    .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
+                }
+                _ => {
+                    // The type was validated earlier; this arm handles
+                    // the case when the feature is compiled out. The
+                    // discard keeps the captures live in that build.
+                    let _ = (&join_params, &join_secret, &join_id, &state_dir, &peers);
+                    Err(lptr_transport::TransportError::UnknownNetwork {
+                        name: join_type.clone(),
+                    })
+                }
+            }
+        },
+    );
+
+    // The vendored Tailscale up call retries the control server and
+    // offers no cancel point of its own, so the deadline arm closes the
+    // node of the abandoned join. The task result of an EasyTier join
+    // drops when the call returns, and the stack Drop impl closes that
+    // node.
+    match tokio::time::timeout(crate::NETWORK_JOIN_DEADLINE, join_task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => {
+            // The blocking task stopped, so nothing owns the node of
+            // the join. Close it through the record.
+            #[cfg(feature = "net-tailscale")]
+            if let Some(log) = node_log.clone() {
+                crate::abandon_tailscale_join(log, profile_id).await;
+            }
+            Err(lptr_transport::TransportError::Io {
+                context: "join task".into(),
+                source: std::io::Error::other(format!("the join task stopped: {e}")),
+            })
+        }
+        Err(_) => {
+            let detail = format!(
+                "the network did not answer within {} seconds",
+                crate::NETWORK_JOIN_DEADLINE.as_secs()
+            );
+            // The join thread still runs: the vendored up call offers
+            // no cancel point of its own. Read the shared node log
+            // record for the cause instead of waiting for the thread.
+            #[cfg(feature = "net-tailscale")]
+            let detail = match node_log.as_deref() {
+                Some(log) => lptr_transport::tailscale::with_cause(&detail, log),
+                None => detail,
+            };
+            // Close the node of the abandoned join. The overlay
+            // cancels the join call, so the blocking thread and its
+            // log reader end.
+            #[cfg(feature = "net-tailscale")]
+            if let Some(log) = node_log.clone() {
+                crate::abandon_tailscale_join(log, profile_id).await;
+            }
+            Err(lptr_transport::TransportError::Io {
+                context: "join".into(),
+                source: std::io::Error::other(detail),
+            })
+        }
+    }
+}
+
+/// The first peer URL that appears twice in a list, if any.
+pub(crate) fn duplicate_peer(peers: &[String]) -> Option<&str> {
+    peers
+        .iter()
+        .enumerate()
+        .find(|(index, url)| peers[..*index].contains(url))
+        .map(|(_, url)| url.as_str())
 }
 
 /// Build the detail text of a failed network join.
@@ -2329,15 +2415,17 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     };
     // Clone the profile data under the lock, then drop the guard
     // before any .await point.
-    let (profile, file_profile_params) = {
+    let (profile, file_profile_params, enabled) = {
         let reg = match daemon.network_registry().lock() {
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
         match reg.find_by_name(&sp.network) {
             Some(p) => {
-                let fp_params = reg.file_profile(&p.id).and_then(|fp| fp.params.clone());
-                (p, fp_params)
+                let entry = reg.file_profile(&p.id);
+                let fp_params = entry.and_then(|fp| fp.params.clone());
+                let enabled = entry.is_none_or(|fp| fp.enabled);
+                (p, fp_params, enabled)
             }
             None => {
                 let known = reg.known_names().join(", ");
@@ -2428,10 +2516,11 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             let fallback_ip = profile.self_addr.clone().unwrap_or_default();
             let fallback_st = profile.state.to_string();
             let fb_ip = fallback_ip.clone();
-            let (virtual_ipv4, state_word, hostname, node_version) = match et_stack {
+            let (virtual_ipv4, state_word, hostname, node_version, dials) = match et_stack {
                 Some(stack) => tokio::task::spawn_blocking(move || {
                     let addrs = stack.self_addrs_sync();
                     let ip = addrs.first().map(|a| a.to_string()).unwrap_or(fb_ip);
+                    let dials = stack.peer_dials_sync();
                     let st = stack.state_sync().to_string();
                     let (h, v) = stack
                         .status_detail()
@@ -2450,19 +2539,40 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                             (hn, ver)
                         })
                         .unwrap_or_default();
-                    (ip, st, h, v)
+                    (ip, st, h, v, dials)
                 })
                 .await
-                .unwrap_or_else(|_| (fallback_ip, fallback_st, String::new(), String::new())),
-                None => (fallback_ip, fallback_st, String::new(), String::new()),
+                .unwrap_or_else(|_| {
+                    (
+                        fallback_ip,
+                        fallback_st,
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                    )
+                }),
+                None => (
+                    fallback_ip,
+                    fallback_st,
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                ),
             };
-            // Read the network name from the stored config params.
-            let network_name = file_profile_params
-                .as_ref()
-                .and_then(|p| p.get("network_id"))
+            // Read the network name, the address setting, and the
+            // peer list from the stored config params.
+            let params = file_profile_params.unwrap_or_default();
+            let network_name = params
+                .get("network_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let address = params
+                .get("address")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .to_string();
+            let peers = peer_dial_rows(crate::network::registry::peer_urls(&params), &dials);
             lptr_ipc::NetworkShowResult::Easytier(lptr_ipc::NetworkShowEasytier {
                 network_type: "easytier".to_string(),
                 state: state_word,
@@ -2470,6 +2580,9 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 hostname,
                 network_name,
                 node_version,
+                enabled,
+                address,
+                peers,
             })
         }
         crate::network::NetworkType::Unknown(_) => {
@@ -2489,6 +2602,289 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
     }
+}
+
+/// The profile of one lifecycle command.
+///
+/// An unknown name gives the unknown-network error with the known
+/// names. The Local profile has no instance, so it gives the
+/// invalid-params error. The daemon reads the enabled flag under the
+/// lifecycle lock of the profile.
+fn lifecycle_profile(
+    daemon: &Daemon,
+    name: &str,
+) -> Result<crate::network::NetworkProfile, ServerMsg> {
+    let reg = daemon
+        .network_registry()
+        .lock()
+        .map_err(|_| internal_error("lock poisoned"))?;
+    let Some(profile) = reg.find_by_name(name) else {
+        let known = reg.known_names().join(", ");
+        let mut args = BTreeMap::new();
+        args.insert("name".to_string(), name.to_string());
+        args.insert("known".to_string(), known);
+        return Err(ServerMsg::err(IpcError::with_args(
+            ERR_UNKNOWN_NETWORK,
+            "error-unknown-network-name",
+            args,
+        )));
+    };
+    if profile.network_type == crate::network::NetworkType::Local {
+        let mut args = BTreeMap::new();
+        args.insert("detail".to_string(), LOCAL_NETWORK.to_string());
+        return Err(ServerMsg::err(IpcError::with_args(
+            "invalid_params",
+            "error-invalid-params",
+            args,
+        )));
+    }
+    Ok(profile)
+}
+
+/// The live state word of one profile: the word of its stack, else the
+/// word of the registry.
+async fn live_state_word(daemon: &Daemon, profile: &crate::network::NetworkProfile) -> String {
+    let stack = daemon
+        .overlay_state()
+        .lock()
+        .ok()
+        .and_then(|os| os.stacks.get(&profile.id).cloned());
+    let fallback = profile.state.to_string();
+    match stack {
+        // The _sync call blocks, so it runs on a blocking thread.
+        Some(stack) => tokio::task::spawn_blocking(move || stack.state_sync().to_string())
+            .await
+            .unwrap_or(fallback),
+        None => fallback,
+    }
+}
+
+/// The reply of one lifecycle command.
+fn lifecycle_reply(
+    profile: &crate::network::NetworkProfile,
+    state: &str,
+    sessions_closed: u32,
+    restarted: bool,
+) -> ServerMsg {
+    let result = lptr_ipc::NetworkLifecycleResult {
+        id: profile.id.clone(),
+        name: profile.display_name.clone(),
+        state: state.to_string(),
+        sessions_closed,
+        restarted,
+        changed: Vec::new(),
+    };
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// The network-stopped reply of a command on a stopped profile.
+fn network_stopped(name: &str) -> ServerMsg {
+    let mut args = BTreeMap::new();
+    args.insert("name".to_string(), name.to_string());
+    ServerMsg::err(IpcError::with_args(
+        lptr_ipc::ERR_NETWORK_STOPPED,
+        "error-network-stopped",
+        args,
+    ))
+}
+
+/// The join-failed reply with the cause of a failed start.
+fn join_failed(detail: String) -> ServerMsg {
+    let mut args = BTreeMap::new();
+    args.insert("detail".to_string(), detail);
+    ServerMsg::err(IpcError::with_args(
+        ERR_JOIN_FAILED,
+        "error-join-failed",
+        args,
+    ))
+}
+
+/// Handle the `network_down` command.
+///
+/// The stop closes the Sessions of the profile and its stack, clears
+/// the enabled flag, and records the stopped state. A stopped profile
+/// without a stack changes nothing and answers the stopped state.
+async fn handle_network_down(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let profile = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    match daemon.stop_profile(&profile.id).await {
+        Ok(closed) => lifecycle_reply(&profile, "stopped", closed, false),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `network_up` command.
+///
+/// The start sets the enabled flag and starts the stack from the
+/// profile and its stored secret. A profile with the flag changes
+/// nothing and answers its live state. A failed start answers the
+/// join-failed error with the cause; the flag stays set.
+async fn handle_network_up(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let profile = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    match daemon.start_profile(&profile.id).await {
+        Ok(crate::StartOutcome::Started) => lifecycle_reply(&profile, "joining", 0, false),
+        Ok(crate::StartOutcome::Running) => {
+            let state = live_state_word(daemon, &profile).await;
+            lifecycle_reply(&profile, &state, 0, false)
+        }
+        Err(e) => join_failed(e),
+    }
+}
+
+/// Handle the `network_reconnect` command.
+///
+/// The restart closes the Sessions of the profile and its stack, and
+/// it starts a new stack. A stopped profile is refused with the
+/// network-stopped error. A failed start answers the join-failed error.
+async fn handle_network_reconnect(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let profile = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    match daemon.restart_profile(&profile.id).await {
+        Ok(Some(closed)) => lifecycle_reply(&profile, "joining", closed, true),
+        Ok(None) => network_stopped(&profile.display_name),
+        Err(e) => join_failed(e),
+    }
+}
+
+/// The peer rows of `network show`, one per stored URL. A row carries
+/// the dial state of the node when it reports one for that URL.
+///
+/// A URL of the node matches a stored URL without its trailing slash.
+fn peer_dial_rows(
+    urls: Vec<String>,
+    dials: &[lptr_transport::stack::PeerDial],
+) -> Vec<lptr_ipc::NetworkPeerDial> {
+    urls.into_iter()
+        .map(|url| {
+            let dial = dials
+                .iter()
+                .find(|dial| dial.url.trim_end_matches('/') == url.trim_end_matches('/'));
+            lptr_ipc::NetworkPeerDial {
+                url,
+                status: dial.map(|dial| dial.status.clone()),
+                cause: dial.and_then(|dial| dial.cause.clone()),
+            }
+        })
+        .collect()
+}
+
+/// Handle the `network_set` command.
+///
+/// The change goes to the file and the secret. A profile with a
+/// running instance restarts. No field, a duplicate peer URL, and a
+/// stack field of a profile that is not EasyTier are parameter errors.
+/// A name in use is the duplicate-name error. A failed restart is the
+/// join-failed error; the file keeps the change.
+async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let sp: lptr_ipc::NetworkSetParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let profile = match lifecycle_profile(daemon, &sp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    let stack_field = sp.secret.is_some() || sp.peers.is_some() || sp.address.is_some();
+    if stack_field && profile.network_type != crate::network::NetworkType::Easytier {
+        return invalid_params(format!(
+            "{} takes the name field only",
+            profile.network_type
+        ));
+    }
+    let changes = crate::ProfileChanges {
+        name: sp.name.clone(),
+        secret: sp.secret,
+        peers: sp.peers,
+        address: sp.address,
+    };
+    match daemon.set_profile(&profile.id, changes).await {
+        Ok(outcome) => {
+            let state = match outcome.restarted {
+                Some(_) => "joining".to_string(),
+                None => live_state_word(daemon, &profile).await,
+            };
+            let result = lptr_ipc::NetworkLifecycleResult {
+                id: profile.id,
+                name: sp.name.unwrap_or(profile.display_name),
+                state,
+                sessions_closed: outcome.restarted.unwrap_or(0),
+                restarted: outcome.restarted.is_some(),
+                changed: outcome.changed,
+            };
+            match encode_result(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(e) => internal_error(&e),
+            }
+        }
+        Err(crate::SetError::NoField) => invalid_params("no field to change".to_string()),
+        Err(crate::SetError::DuplicatePeer(url)) => invalid_params(format!("duplicate peer {url}")),
+        Err(e @ crate::SetError::InvalidValue { .. }) => invalid_params(e.to_string()),
+        Err(crate::SetError::DuplicateName(name)) => {
+            let mut args = BTreeMap::new();
+            args.insert("name".to_string(), name);
+            ServerMsg::err(IpcError::with_args(
+                ERR_DUPLICATE_NAME,
+                "error-duplicate-name",
+                args,
+            ))
+        }
+        Err(crate::SetError::Failed(detail)) => internal_error(&detail),
+        Err(crate::SetError::JoinFailed(detail)) => join_failed(detail),
+    }
+}
+
+/// Handle the `network_remove` command.
+///
+/// The removal closes the Sessions and the stack of the profile. It
+/// drops its entry and its folder, and it deletes its hints. The reply
+/// carries
+/// the Session count. The state word of the reply is `removed`.
+async fn handle_network_remove(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let profile = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    match daemon.remove_profile(&profile.id).await {
+        Ok(closed) => lifecycle_reply(&profile, "removed", closed, false),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// The invalid-params reply with a detail.
+fn invalid_params(detail: String) -> ServerMsg {
+    let mut args = BTreeMap::new();
+    args.insert("detail".to_string(), detail);
+    ServerMsg::err(IpcError::with_args(
+        "invalid_params",
+        "error-invalid-params",
+        args,
+    ))
 }
 
 /// Handle the `network_peers` command.
@@ -2583,6 +2979,10 @@ pub(crate) async fn peers_of_profile(
 }
 
 /// The rows of `network peers` from the peers of one node.
+///
+/// The path kind goes out as its English word. A node that gives no
+/// path, such as a Tailscale node today, gives `None` in all three
+/// path fields.
 pub(crate) fn peer_rows(
     peers: Vec<lptr_transport::stack::OverlayPeer>,
 ) -> Vec<lptr_ipc::NetworkPeerRow> {
@@ -2592,6 +2992,9 @@ pub(crate) fn peer_rows(
             name: p.name,
             address: p.address,
             presence: p.presence,
+            path: p.path.map(|kind| kind.word().to_string()),
+            relay: p.relay,
+            latency_ms: p.latency_ms,
         })
         .collect()
 }
@@ -2758,6 +3161,397 @@ pub(crate) fn validate_point_prefix(prefix: &str) -> Option<IpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A duplicate peer URL over IPC is a parameter error.
+    ///
+    /// The request carries one URL twice under `peers`. The reply is
+    /// `invalid_params`, and no profile enters the registry.
+    ///
+    /// Falsification: drop the `duplicate_peer` check of
+    /// `handle_network_add`. The add then runs, and the code goes RED.
+    #[tokio::test]
+    async fn a_duplicate_peer_over_ipc_is_invalid_params() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let params = lptr_ipc::encode_body(&lptr_ipc::NetworkAddParams {
+            network_type: "easytier".to_string(),
+            name: "n".to_string(),
+            secret: Some("s".to_string()),
+            params: Some(lptr_ipc::NetworkAddExtraParams {
+                control_server: None,
+                hostname: None,
+                network_id: Some("x".to_string()),
+                peer: None,
+                peers: Some(vec!["tcp://a:1".to_string(), "tcp://a:1".to_string()]),
+                address: Some("auto".to_string()),
+            }),
+        })
+        .expect("the params encode");
+        let reply = route(&daemon, CMD_NETWORK_ADD, &params).await;
+        assert_eq!(reply_code(reply), "invalid_params");
+        let profiles = daemon.network_registry().lock().unwrap().profiles();
+        assert_eq!(profiles.len(), 1, "the Local profile alone: {profiles:?}");
+    }
+
+    /// The add params of one EasyTier profile with one peer URL.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    fn easytier_add_params(name: &str) -> Vec<u8> {
+        lptr_ipc::encode_body(&lptr_ipc::NetworkAddParams {
+            network_type: "easytier".to_string(),
+            name: name.to_string(),
+            secret: Some("s".to_string()),
+            params: Some(lptr_ipc::NetworkAddExtraParams {
+                control_server: None,
+                hostname: None,
+                network_id: Some("x".to_string()),
+                peer: None,
+                peers: Some(vec!["tcp://a:1".to_string()]),
+                address: Some("auto".to_string()),
+            }),
+        })
+        .expect("the params encode")
+    }
+
+    /// Race one lifecycle command against the join of an add.
+    ///
+    /// The add parks at the join hold. The command starts when the
+    /// registry holds the new name. The answer is the profile ID, the
+    /// add reply, and the command reply. The command must still wait
+    /// 200 ms after its start.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    async fn race_against_the_add(
+        daemon: &Arc<crate::Daemon>,
+        name: &str,
+        cmd: &'static str,
+    ) -> (String, ServerMsg, ServerMsg) {
+        daemon.set_rejoin_result(name, Ok(Arc::new(crate::tests::IdleStack)));
+        let release = daemon.hold_join(name);
+        let add = {
+            let daemon = Arc::clone(daemon);
+            let params = easytier_add_params(name);
+            tokio::spawn(async move { route(&daemon, CMD_NETWORK_ADD, &params).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let id = loop {
+            let found = daemon
+                .network_registry()
+                .lock()
+                .unwrap()
+                .find_by_name(name)
+                .map(|p| p.id.clone());
+            if let Some(id) = found {
+                break id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the add enters the registry within 5 s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let command = {
+            let daemon = Arc::clone(daemon);
+            let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+                network: name.to_string(),
+            })
+            .expect("the params encode");
+            tokio::spawn(async move { route(&daemon, cmd, &params).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !command.is_finished(),
+            "{cmd} waits for the lock while the join of the add runs"
+        );
+        drop(release);
+        let added = add.await.expect("the add task ends");
+        let commanded = command.await.expect("the command task ends");
+        (id, added, commanded)
+    }
+
+    /// A removal during the join of an add waits for the join, and it
+    /// then closes the new stack.
+    ///
+    /// The end state is the one that the removal asked for: no stack
+    /// and no profile. No instance stays behind a removed name.
+    ///
+    /// Falsification: drop the lock guard of `handle_network_add`. The
+    /// removal then runs during the join and ends at once. The wait
+    /// assertion goes RED. Past it, the add inserts the stack after
+    /// the removal, and the stack assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remove_during_the_join_of_an_add_closes_the_new_stack() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let (id, added, removed) =
+            race_against_the_add(&daemon, "race-rm", CMD_NETWORK_REMOVE).await;
+        assert!(
+            matches!(added, ServerMsg::Final { ok: true, .. }),
+            "the add succeeds: {added:?}"
+        );
+        assert!(
+            matches!(removed, ServerMsg::Final { ok: true, .. }),
+            "the removal succeeds: {removed:?}"
+        );
+        assert!(!daemon.has_stack(&id), "no stack runs after the removal");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(
+            registry.find_by_name("race-rm").is_none(),
+            "the profile is gone"
+        );
+    }
+
+    /// A stop during the join of an add waits for the join, and it then
+    /// closes the new stack.
+    ///
+    /// The end state is the one that the stop asked for: no stack, the
+    /// flag off, the state stopped.
+    ///
+    /// Falsification: drop the lock guard of `handle_network_add`. The
+    /// stop then runs during the join and ends at once. The wait
+    /// assertion goes RED. Past it, the add inserts the stack after
+    /// the stop, and the stack assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_the_join_of_an_add_ends_in_the_stopped_state() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let (id, added, stopped) = race_against_the_add(&daemon, "race-dn", CMD_NETWORK_DOWN).await;
+        assert!(
+            matches!(added, ServerMsg::Final { ok: true, .. }),
+            "the add succeeds: {added:?}"
+        );
+        assert!(
+            matches!(stopped, ServerMsg::Final { ok: true, .. }),
+            "the stop succeeds: {stopped:?}"
+        );
+        assert!(!daemon.has_stack(&id), "no stack runs after the stop");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(
+            !registry.file_profile(&id).unwrap().enabled,
+            "the flag is off"
+        );
+        assert_eq!(
+            registry.find_by_name("race-dn").unwrap().state,
+            crate::network::NetworkState::Stopped
+        );
+    }
+
+    /// The set params of one network with no field.
+    fn set_params(network: &str) -> lptr_ipc::NetworkSetParams {
+        lptr_ipc::NetworkSetParams {
+            network: network.to_string(),
+            name: None,
+            secret: None,
+            peers: None,
+            address: None,
+        }
+    }
+
+    /// The detail of a failed reply.
+    fn reply_detail(msg: ServerMsg) -> (String, String) {
+        match msg {
+            ServerMsg::Final {
+                ok: false,
+                error: Some(error),
+                ..
+            } => (
+                error.code,
+                error.args.get("detail").cloned().unwrap_or_default(),
+            ),
+            other => panic!("the command must fail: {other:?}"),
+        }
+    }
+
+    /// A stack field on a profile of another type is a parameter error.
+    ///
+    /// A Tailscale profile takes the name field only. Each of the
+    /// secret, the peer list, and the address answers `invalid_params`
+    /// with the type in the detail. The file keeps the entry as it was,
+    /// and no secret file appears.
+    ///
+    /// Falsification: disable the type check of `handle_network_set`.
+    /// The change then reaches the file, and the code assertion goes
+    /// RED.
+    #[tokio::test]
+    async fn the_stack_fields_of_a_tailscale_profile_are_refused() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let id = "tailscale-00112233445566f1";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                crate::network::NetworkType::Tailscale,
+                "ts".to_string(),
+                None,
+            )
+            .unwrap();
+        let fields = [
+            lptr_ipc::NetworkSetParams {
+                secret: Some("s".to_string()),
+                ..set_params("ts")
+            },
+            lptr_ipc::NetworkSetParams {
+                peers: Some(vec!["tcp://a:1".to_string()]),
+                ..set_params("ts")
+            },
+            lptr_ipc::NetworkSetParams {
+                address: Some("10.0.0.1/24".to_string()),
+                ..set_params("ts")
+            },
+        ];
+        for params in fields {
+            let body = lptr_ipc::encode_body(&params).expect("the params encode");
+            let (code, detail) = reply_detail(route(&daemon, CMD_NETWORK_SET, &body).await);
+            assert_eq!(code, "invalid_params", "{params:?}");
+            assert!(detail.contains("tailscale"), "{detail}");
+        }
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(registry.file_profile(id).unwrap().params.is_none());
+        assert!(!tmp.path().join("net").join(id).join("secret").exists());
+    }
+
+    /// A NUL byte in the secret and an unparsable address are refused
+    /// over IPC, and the detail names the field.
+    ///
+    /// The secret file keeps its old content. The detail of the secret
+    /// does not hold the secret.
+    ///
+    /// Falsification: drop the `check_values` call of `set_profile`.
+    /// The secret then reaches the file, and the code assertion goes
+    /// RED.
+    #[tokio::test]
+    async fn a_nul_secret_and_a_bad_address_name_the_field() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let id = "easytier-00112233445566f2";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                crate::network::NetworkType::Easytier,
+                "n".to_string(),
+                None,
+            )
+            .unwrap();
+        let folder = tmp.path().join("net").join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("secret"), "old").unwrap();
+        let secret = lptr_ipc::NetworkSetParams {
+            secret: Some("bad\0secret".to_string()),
+            ..set_params("n")
+        };
+        let body = lptr_ipc::encode_body(&secret).expect("the params encode");
+        let (code, detail) = reply_detail(route(&daemon, CMD_NETWORK_SET, &body).await);
+        assert_eq!(code, "invalid_params");
+        assert!(detail.starts_with("secret: "), "{detail}");
+        assert!(!detail.contains("bad"), "no secret: {detail}");
+        let address = lptr_ipc::NetworkSetParams {
+            address: Some("not-an-address".to_string()),
+            ..set_params("n")
+        };
+        let body = lptr_ipc::encode_body(&address).expect("the params encode");
+        let (code, detail) = reply_detail(route(&daemon, CMD_NETWORK_SET, &body).await);
+        assert_eq!(code, "invalid_params");
+        assert!(detail.starts_with("address: "), "{detail}");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("secret")).unwrap(),
+            "old"
+        );
+    }
+
+    /// An add with a NUL byte in the secret or an unparsable address is
+    /// refused before any write. The detail names the field.
+    ///
+    /// Each refused add leaves the Local profile alone in the registry
+    /// and no profile folder. The detail of the secret does not hold
+    /// the secret. A seam answers a join that the check fails to stop,
+    /// so no real node starts.
+    ///
+    /// Falsification: drop the value check of `handle_network_add`. The
+    /// add then reaches the join and answers `join_failed`, and the
+    /// code assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test]
+    async fn an_add_with_a_nul_secret_or_a_bad_address_names_the_field() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let add = |name: &str, secret: &str, address: &str| {
+            lptr_ipc::encode_body(&lptr_ipc::NetworkAddParams {
+                network_type: "easytier".to_string(),
+                name: name.to_string(),
+                secret: Some(secret.to_string()),
+                params: Some(lptr_ipc::NetworkAddExtraParams {
+                    control_server: None,
+                    hostname: None,
+                    network_id: Some("x".to_string()),
+                    peer: None,
+                    peers: Some(vec!["tcp://a:1".to_string()]),
+                    address: Some(address.to_string()),
+                }),
+            })
+            .expect("the params encode")
+        };
+        for (name, secret, address, field) in [
+            ("nul", "bad\0secret", "auto", "secret: "),
+            ("addr", "s", "not-an-address", "address: "),
+        ] {
+            daemon.set_rejoin_result(name, Err("no join in this test".to_string()));
+            let (code, detail) =
+                reply_detail(route(&daemon, CMD_NETWORK_ADD, &add(name, secret, address)).await);
+            assert_eq!(code, "invalid_params", "{name}: {detail}");
+            assert!(detail.starts_with(field), "{name}: {detail}");
+            assert!(!detail.contains("bad"), "no secret: {detail}");
+        }
+        let profiles = daemon.network_registry().lock().unwrap().profiles();
+        assert_eq!(profiles.len(), 1, "the Local profile alone: {profiles:?}");
+        assert!(
+            !tmp.path().join("net").exists()
+                || std::fs::read_dir(tmp.path().join("net"))
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or(true),
+            "no profile folder"
+        );
+    }
+
+    /// The five network management commands dispatch to their handlers.
+    ///
+    /// Each command with an unknown network name answers
+    /// `unknown_network`, not `unknown_command`. A sixth name answers
+    /// `unknown_command`. The Local profile answers `invalid_params`.
+    /// The params of `set` carry the network name under the same key,
+    /// so one body serves every command.
+    #[tokio::test]
+    async fn the_five_network_commands_dispatch() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let unknown = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+            network: "nothing".to_string(),
+        })
+        .expect("the params encode");
+        for cmd in [
+            CMD_NETWORK_UP,
+            CMD_NETWORK_DOWN,
+            CMD_NETWORK_RECONNECT,
+            CMD_NETWORK_SET,
+            CMD_NETWORK_REMOVE,
+        ] {
+            let reply = route(&daemon, cmd, &unknown).await;
+            assert_eq!(reply_code(reply), ERR_UNKNOWN_NETWORK, "{cmd}");
+        }
+        let reply = route(&daemon, "network_sixth", &unknown).await;
+        assert_eq!(reply_code(reply), ERR_UNKNOWN_COMMAND);
+        let local = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+            network: "local".to_string(),
+        })
+        .expect("the params encode");
+        let reply = route(&daemon, CMD_NETWORK_DOWN, &local).await;
+        assert_eq!(reply_code(reply), "invalid_params");
+    }
 
     /// A version mismatch returns an error naming both versions and the
     /// restart hint.

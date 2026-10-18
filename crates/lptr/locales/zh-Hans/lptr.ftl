@@ -486,3 +486,27 @@ error-service-io-write-file = 无法写入 { $path }：{ $error }
 error-service-io-remove-file = 无法移除 { $path }：{ $error }
 error-service-tool-missing = PATH 中没有 { $tool }；服务日志通过该工具读取
 error-service-busy = 服务未接受连接。请使用以下命令重新启动：lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = 对方 URL { $url } 出现了两次
+msg-network-state = “{ $name }”：{ $state }
+msg-network-restarted = 已重新启动“{ $name }”（{ $state }）
+msg-network-sessions-closed = 已关闭的会话数：{ $count }
+error-network-stopped = 网络“{ $name }”处于 stopped 状态。请运行 `lptr network up { $name }` 启动该网络。
+msg-network-up-help = 启动处于 stopped 状态的网络配置实例。
+msg-network-down-help = 停止网络配置实例，并让其保持 stopped 状态。该网络上的会话将结束。
+msg-network-reconnect-help = 重新启动网络配置实例。该网络上的会话将结束。
+msg-network-add-peer-help = 用于拨号的对方 URL。要添加更多对方，请重复使用此选项。如果未指定对方，该配置将成为网络中的第一个节点。
+msg-network-set-help = 更改网络配置的字段。正在运行的实例将重新启动，其会话将结束。
+msg-network-set-name-help = 配置的新显示名称。
+msg-network-set-secret-help = 从 stdin 读取新的网络密钥。
+msg-network-set-peer-help = 新列表中的一个对方 URL。要添加更多对方，请重复使用此选项。新列表将替换已存储的列表。
+msg-network-set-address-help = 新的虚拟地址："auto" 或 CIDR。
+msg-network-remove-help = 删除网络配置及其实例、状态文件夹和路由记录。该网络上的会话将结束。
+usage-network-set-no-field = network set 至少需要一个字段：--name、--secret-stdin、--peer 或 --address
+msg-network-changed = 已更改：{ $fields }
+msg-network-peer-url = 对方：{ $url }
+msg-network-peer-status = 对方：{ $url }（{ $status }）
+msg-network-peer-cause = 对方：{ $url }（{ $status }：{ $cause }）
+label-enabled = 已启用
+header-path = 路径

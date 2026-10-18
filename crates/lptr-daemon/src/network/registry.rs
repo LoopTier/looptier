@@ -30,12 +30,47 @@ pub struct FileProfile {
     pub display_name: String,
     /// The origin of the entry.
     pub origin: ProfileOrigin,
+    /// Whether the profile runs an instance.
+    ///
+    /// `network down` clears the flag, and `network up` sets it. A
+    /// file of an older Service holds no key, and the entry then reads
+    /// as enabled.
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
     /// Configuration parameters (type-specific, no secrets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
     /// The creation timestamp (UTC Unix seconds).
     #[serde(default)]
     pub added_utc: u64,
+}
+
+/// The value of `enabled` for an entry without the key.
+fn enabled_default() -> bool {
+    true
+}
+
+/// The peer URLs of the params of an EasyTier profile.
+///
+/// A profile of this Service stores the list under `peers`. A file of
+/// an older Service holds `peer`: one string, or an array with one
+/// URL. Every form gives one list, in the order of the file.
+pub fn peer_urls(params: &serde_json::Value) -> Vec<String> {
+    let value = match params.get("peers") {
+        Some(peers) => peers,
+        None => match params.get("peer") {
+            Some(peer) => peer,
+            None => return Vec::new(),
+        },
+    };
+    match value {
+        serde_json::Value::String(url) => vec![url.clone()],
+        serde_json::Value::Array(urls) => urls
+            .iter()
+            .filter_map(|url| url.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Read the registry file from the data directory.
@@ -54,13 +89,19 @@ pub fn read_registry_file(data_dir: &Path) -> Result<Vec<FileProfile>, std::io::
 }
 
 /// Write the registry file to the data directory.
+///
+/// The write takes the form of the hint store. It writes a temporary
+/// file in the data directory with mode 0600 and flushes it. It then
+/// renames the file over the registry file. A reader sees the old file
+/// or the new file. A
+/// failed write leaves the old file and no temporary file.
 fn write_registry_file(data_dir: &Path, profiles: &[FileProfile]) -> Result<(), std::io::Error> {
     let file = RegistryFile {
         v: 1,
         profiles: profiles.to_vec(),
     };
     let content = serde_json::to_string_pretty(&file)?;
-    std::fs::write(data_dir.join("networks.json"), content)
+    super::hints::replace_file(&data_dir.join("networks.json"), content.as_bytes())
 }
 
 /// One change of the runtime state of the registry.
@@ -74,6 +115,11 @@ pub enum RegistryEvent {
         id: String,
         /// The state word of the profile.
         state: String,
+    },
+    /// One configured profile left the registry.
+    ProfileRemoved {
+        /// The profile ID.
+        id: String,
     },
 }
 
@@ -206,6 +252,7 @@ impl Registry {
             profile_type: network_type,
             display_name,
             origin: ProfileOrigin::Configured,
+            enabled: true,
             params,
             added_utc,
         };
@@ -218,11 +265,82 @@ impl Registry {
         Ok(())
     }
 
-    /// Remove a profile by ID (for rollback on join failure).
+    /// Remove a profile by ID and save.
+    ///
+    /// The rollback of a failed join and `network remove` both use the
+    /// call. The file takes the change before memory does. A failed
+    /// write leaves memory unchanged. The sink gets the removal when
+    /// the entry existed.
     pub fn remove_by_id(&mut self, id: &str) -> Result<(), std::io::Error> {
-        self.file_profiles.retain(|fp| fp.id != id);
+        let without: Vec<FileProfile> = self
+            .file_profiles
+            .iter()
+            .filter(|fp| fp.id != id)
+            .cloned()
+            .collect();
+        let existed = without.len() != self.file_profiles.len();
+        write_registry_file(&self.data_dir, &without)?;
+        self.file_profiles = without;
         self.runtime_states.remove(id);
-        write_registry_file(&self.data_dir, &self.file_profiles)
+        if existed {
+            self.emit(RegistryEvent::ProfileRemoved { id: id.to_string() });
+        }
+        Ok(())
+    }
+
+    /// Set the enabled flag of a profile and save.
+    ///
+    /// The call changes the file alone. The caller sets the runtime
+    /// state. An unknown ID changes nothing.
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), std::io::Error> {
+        self.change_entry(id, |entry| entry.enabled = enabled)
+    }
+
+    /// Replace the params of a profile and save.
+    ///
+    /// An unknown ID changes nothing.
+    pub fn update_params(
+        &mut self,
+        id: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<(), std::io::Error> {
+        self.change_entry(id, |entry| entry.params = params)
+    }
+
+    /// Give a profile a new display name and save.
+    ///
+    /// A name that another profile holds, or the name of the Local
+    /// profile, is a duplicate. An unknown ID changes nothing.
+    pub fn rename(&mut self, id: &str, display_name: String) -> Result<(), RegistryError> {
+        if display_name.eq_ignore_ascii_case("local")
+            || self
+                .file_profiles
+                .iter()
+                .any(|fp| fp.id != id && fp.display_name.eq_ignore_ascii_case(&display_name))
+        {
+            return Err(RegistryError::DuplicateName(display_name));
+        }
+        self.change_entry(id, |entry| entry.display_name = display_name)?;
+        Ok(())
+    }
+
+    /// Change one entry of the file and save.
+    ///
+    /// The file takes the change before memory does. A failed write
+    /// leaves memory unchanged.
+    fn change_entry(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut FileProfile),
+    ) -> Result<(), std::io::Error> {
+        let Some(index) = self.file_profiles.iter().position(|fp| fp.id == id) else {
+            return Ok(());
+        };
+        let mut with_change = self.file_profiles.clone();
+        change(&mut with_change[index]);
+        write_registry_file(&self.data_dir, &with_change)?;
+        self.file_profiles = with_change;
+        Ok(())
     }
 
     /// Update the runtime state for a profile.
@@ -237,16 +355,23 @@ impl Registry {
 
     /// Return all profiles in the registry.
     ///
-    /// Order: Local first, then configured profiles in add order.
+    /// Order: Local first, then configured profiles in add order. A
+    /// profile without a runtime state reads `stopped` when its flag
+    /// is off. It reads `unsupported` for an unknown type, and
+    /// `joining` else.
     pub fn profiles(&self) -> Vec<NetworkProfile> {
         let mut result = vec![self.local.clone()];
         for fp in &self.file_profiles {
             let (state, addr) = self.runtime_states.get(&fp.id).cloned().unwrap_or_else(|| {
-                let s = match &fp.profile_type {
-                    NetworkType::Local | NetworkType::Tailscale | NetworkType::Easytier => {
-                        NetworkState::Joining
+                let s = if !fp.enabled {
+                    NetworkState::Stopped
+                } else {
+                    match &fp.profile_type {
+                        NetworkType::Local | NetworkType::Tailscale | NetworkType::Easytier => {
+                            NetworkState::Joining
+                        }
+                        NetworkType::Unknown(_) => NetworkState::Unsupported,
                     }
-                    NetworkType::Unknown(_) => NetworkState::Unsupported,
                 };
                 (s, None)
             });
@@ -340,6 +465,7 @@ mod tests {
                 profile_type: NetworkType::Unknown("frobnet".to_string()),
                 display_name: "FrobNet".to_string(),
                 origin: ProfileOrigin::Configured,
+                enabled: true,
                 params: None,
                 added_utc: 0,
             }],
@@ -364,6 +490,7 @@ mod tests {
                 profile_type: NetworkType::Unknown("frobnet".to_string()),
                 display_name: "FrobNet".to_string(),
                 origin: ProfileOrigin::Configured,
+                enabled: true,
                 params: None,
                 added_utc: 0,
             }],
@@ -435,5 +562,164 @@ mod tests {
         // Reload from disk to confirm.
         let registry2 = Registry::new(tmp.path().to_path_buf());
         assert_eq!(registry2.profiles().len(), 1);
+    }
+
+    /// The registry file takes mode 0600 and lands by a rename.
+    ///
+    /// An add writes the file. The file then has the mode of the
+    /// store, and no temporary file stays in the data directory.
+    ///
+    /// Falsification: write the file with `std::fs::write` in
+    /// `write_registry_file`. The mode assertion then goes RED.
+    #[test]
+    fn the_registry_file_is_written_0600_by_rename() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut registry = Registry::new(tmp.path().to_path_buf());
+        registry
+            .add(
+                "easytier-001".to_string(),
+                NetworkType::Easytier,
+                "n".to_string(),
+                None,
+            )
+            .unwrap();
+        let path = tmp.path().join("networks.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the registry file has the mode of the store");
+        }
+        let names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["networks.json"], "no temporary file stays");
+    }
+
+    /// An entry of an older file holds no `enabled` key and reads as
+    /// enabled. The write adds the key.
+    #[test]
+    fn an_entry_without_enabled_reads_enabled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let old = r#"{"v":1,"profiles":[{"id":"easytier-001","type":"easytier","display_name":"n","origin":"configured","params":{"network_id":"x","peer":"tcp://a:21010","address":"auto"},"added_utc":7}]}"#;
+        std::fs::write(tmp.path().join("networks.json"), old).unwrap();
+
+        let mut registry = Registry::new(tmp.path().to_path_buf());
+        let entry = registry.file_profile("easytier-001").unwrap();
+        assert!(entry.enabled, "an entry without the key is enabled");
+        assert_eq!(registry.profiles()[1].state, NetworkState::Joining);
+
+        registry.set_enabled("easytier-001", false).unwrap();
+        assert_eq!(registry.profiles()[1].state, NetworkState::Stopped);
+        let written = std::fs::read_to_string(tmp.path().join("networks.json")).unwrap();
+        assert!(written.contains("\"enabled\": false"), "{written}");
+        let reloaded = Registry::new(tmp.path().to_path_buf());
+        assert!(!reloaded.file_profile("easytier-001").unwrap().enabled);
+        assert_eq!(reloaded.profiles()[1].state, NetworkState::Stopped);
+    }
+
+    /// Each stored form gives one peer list in the order of the file.
+    /// The forms are the old `peer` string, the old `peer` array, and
+    /// the `peers` list.
+    #[test]
+    fn a_peer_string_and_a_peer_array_both_read() {
+        let string = serde_json::json!({ "peer": "tcp://a:21010" });
+        assert_eq!(peer_urls(&string), vec!["tcp://a:21010".to_string()]);
+        let array = serde_json::json!({ "peer": ["tcp://a:21010", "tcp://b:21010"] });
+        assert_eq!(
+            peer_urls(&array),
+            vec!["tcp://a:21010".to_string(), "tcp://b:21010".to_string()]
+        );
+        let list = serde_json::json!({ "peers": ["tcp://b:21010", "tcp://a:21010"] });
+        assert_eq!(
+            peer_urls(&list),
+            vec!["tcp://b:21010".to_string(), "tcp://a:21010".to_string()]
+        );
+        assert!(peer_urls(&serde_json::json!({ "network_id": "x" })).is_empty());
+    }
+
+    /// A rename refuses the name of another profile and the Local
+    /// name. The removal of an entry reaches the sink.
+    #[test]
+    fn rename_refuses_a_taken_name_and_removal_reaches_the_sink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut registry = Registry::new(tmp.path().to_path_buf());
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&events);
+        registry.set_sink(RegistrySink::new(move |event| {
+            if let RegistryEvent::ProfileRemoved { id } = event {
+                seen.lock().unwrap().push(id);
+            }
+        }));
+        for (id, name) in [("easytier-001", "n"), ("easytier-002", "taken")] {
+            registry
+                .add(
+                    id.to_string(),
+                    NetworkType::Easytier,
+                    name.to_string(),
+                    None,
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            registry.rename("easytier-001", "Taken".to_string()),
+            Err(RegistryError::DuplicateName(_))
+        ));
+        assert!(matches!(
+            registry.rename("easytier-001", "Local".to_string()),
+            Err(RegistryError::DuplicateName(_))
+        ));
+        registry.rename("easytier-001", "n".to_string()).unwrap();
+        registry.rename("easytier-001", "m".to_string()).unwrap();
+        assert_eq!(registry.find_by_name("m").unwrap().id, "easytier-001");
+
+        registry.remove_by_id("easytier-002").unwrap();
+        registry.remove_by_id("easytier-002").unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["easytier-002".to_string()]);
+    }
+
+    /// A removal whose file write fails keeps the profile in memory.
+    ///
+    /// The data folder turns read-only after the add, so the write of
+    /// the file fails. The removal answers the error. The profile, its
+    /// state, and the file stay, and the sink gets no removal.
+    ///
+    /// Falsification: change memory before the write in
+    /// `remove_by_id`. The profile then leaves the list, and the
+    /// lookup assertion goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_removal_write_keeps_the_profile_in_memory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut registry = Registry::new(tmp.path().to_path_buf());
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&events);
+        registry.set_sink(RegistrySink::new(move |event| {
+            if let RegistryEvent::ProfileRemoved { id } = event {
+                seen.lock().unwrap().push(id);
+            }
+        }));
+        registry
+            .add(
+                "easytier-001".to_string(),
+                NetworkType::Easytier,
+                "s".to_string(),
+                None,
+            )
+            .unwrap();
+        registry.set_state("easytier-001", NetworkState::Joined, None);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = registry.remove_by_id("easytier-001");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(result.is_err(), "the removal answers the write error");
+        let profile = registry.find_by_name("s").expect("the profile stays");
+        assert_eq!(profile.state, NetworkState::Joined, "the state stays");
+        let written = std::fs::read_to_string(tmp.path().join("networks.json")).unwrap();
+        assert!(written.contains("easytier-001"), "the file keeps it");
+        assert!(events.lock().unwrap().is_empty(), "the sink got no removal");
     }
 }

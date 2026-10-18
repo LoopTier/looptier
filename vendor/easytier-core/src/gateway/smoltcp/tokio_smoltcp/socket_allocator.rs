@@ -9,6 +9,7 @@ use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
 };
+use tokio::sync::Notify;
 
 pub(super) const TCP_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const TCP_LISTENER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,18 +42,30 @@ impl Default for BufferSize {
 
 type SharedSocketSet = Arc<Mutex<SocketSet<'static>>>;
 
+// LoopTier patch: the TCP sockets that a handle drop aborted. Each one stays
+// in the set until the reactor has sent its RST, then the reactor removes it.
+struct ResetSockets {
+    handles: Mutex<Vec<InnerSocketHandle>>,
+    notify: Arc<Notify>,
+}
+
 #[derive(Clone)]
 pub struct SocketAlloctor {
     sockets: SharedSocketSet,
     buffer_size: BufferSize,
+    resets: Arc<ResetSockets>,
 }
 
 impl SocketAlloctor {
-    pub(crate) fn new(buffer_size: BufferSize) -> SocketAlloctor {
+    pub(crate) fn new(buffer_size: BufferSize, notify: Arc<Notify>) -> SocketAlloctor {
         let sockets = Arc::new(Mutex::new(SocketSet::new(Vec::new())));
         SocketAlloctor {
             sockets,
             buffer_size,
+            resets: Arc::new(ResetSockets {
+                handles: Mutex::new(Vec::new()),
+                notify,
+            }),
         }
     }
     pub(crate) fn sockets(&self) -> &SharedSocketSet {
@@ -61,7 +74,23 @@ impl SocketAlloctor {
     pub fn new_tcp_socket(&self) -> SocketHandle {
         let mut set = self.sockets.lock();
         let handle = set.add(self.alloc_tcp_socket());
-        SocketHandle::new(handle, self.sockets.clone())
+        SocketHandle::new_tcp(handle, self.sockets.clone(), self.resets.clone())
+    }
+    /// LoopTier patch: removes each aborted socket whose RST has left.
+    ///
+    /// smoltcp forgets the remote endpoint of an aborted socket after it
+    /// dispatches the single RST. The reactor calls this after its poll.
+    pub(super) fn remove_reset_sockets(&self, sockets: &mut SocketSet<'static>) {
+        self.resets.handles.lock().retain(|&handle| {
+            let sent = sockets
+                .get::<tcp::Socket>(handle)
+                .remote_endpoint()
+                .is_none();
+            if sent {
+                sockets.remove(handle);
+            }
+            !sent
+        });
     }
     pub(super) fn add_tcp_listener_socket(
         &self,
@@ -74,7 +103,7 @@ impl SocketAlloctor {
         Ok(sockets.add(socket))
     }
     pub(super) fn own_socket(&self, handle: InnerSocketHandle) -> SocketHandle {
-        SocketHandle::new(handle, self.sockets.clone())
+        SocketHandle::new_tcp(handle, self.sockets.clone(), self.resets.clone())
     }
     fn alloc_tcp_socket(&self) -> tcp::Socket<'static> {
         let rx_buffer = tcp::SocketBuffer::new(vec![0; self.buffer_size.tcp_rx_size]);
@@ -107,18 +136,43 @@ impl SocketAlloctor {
     }
 }
 
-pub struct SocketHandle(InnerSocketHandle, SharedSocketSet);
+// LoopTier patch: the third field is set for a TCP socket only.
+pub struct SocketHandle(
+    InnerSocketHandle,
+    SharedSocketSet,
+    Option<Arc<ResetSockets>>,
+);
 
 impl SocketHandle {
     fn new(inner: InnerSocketHandle, set: SharedSocketSet) -> SocketHandle {
-        SocketHandle(inner, set)
+        SocketHandle(inner, set, None)
+    }
+    fn new_tcp(
+        inner: InnerSocketHandle,
+        set: SharedSocketSet,
+        resets: Arc<ResetSockets>,
+    ) -> SocketHandle {
+        SocketHandle(inner, set, Some(resets))
     }
 }
 
+// LoopTier patch: an open connection is aborted, not removed in silence.
+// The removal waits for the reactor, so smoltcp sends one RST to the peer.
+// A socket in TIME-WAIT or without a remote endpoint goes at once.
 impl Drop for SocketHandle {
     fn drop(&mut self) {
-        let mut iface = self.1.lock();
-        iface.remove(self.0);
+        let mut sockets = self.1.lock();
+        if let Some(resets) = &self.2 {
+            let socket = sockets.get_mut::<tcp::Socket>(self.0);
+            if socket.remote_endpoint().is_some() && socket.state() != tcp::State::TimeWait {
+                socket.abort();
+                resets.handles.lock().push(self.0);
+                drop(sockets);
+                resets.notify.notify_one();
+                return;
+            }
+        }
+        sockets.remove(self.0);
     }
 }
 

@@ -498,3 +498,27 @@ error-service-io-write-file = не вдалося записати { $path }: { 
 error-service-io-remove-file = не вдалося видалити { $path }: { $error }
 error-service-tool-missing = { $tool } немає в PATH; журнал служби читається за допомогою цього засобу
 error-service-busy = служба не прийняла з'єднання. Перезапустіть її за допомогою: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = URL вузла { $url } указано двічі
+msg-network-state = "{ $name }": { $state }
+msg-network-restarted = перезапущено "{ $name }" ({ $state })
+msg-network-sessions-closed = закрито сеансів: { $count }
+error-network-stopped = мережа "{ $name }" має стан stopped. Виконайте `lptr network up { $name }`, щоб запустити її.
+msg-network-up-help = Запустити екземпляр мережевого профілю зі станом stopped.
+msg-network-down-help = Зупинити екземпляр мережевого профілю та залишити його у стані stopped. Сеанси в цій мережі завершаться.
+msg-network-reconnect-help = Перезапустити екземпляр мережевого профілю. Сеанси в цій мережі завершаться.
+msg-network-add-peer-help = URL вузла для підключення. Повторіть параметр, щоб додати інші вузли. Без вузла цей профіль є першим вузлом мережі.
+msg-network-set-help = Змінити поля мережевого профілю. Запущений екземпляр перезапуститься, а його сеанси завершаться.
+msg-network-set-name-help = Нова відображувана назва профілю.
+msg-network-set-secret-help = Прочитати новий секрет мережі зі stdin.
+msg-network-set-peer-help = URL вузла в новому списку. Повторіть параметр, щоб додати інші вузли. Цей список замінить збережений список.
+msg-network-set-address-help = Нова віртуальна адреса: "auto" або CIDR.
+msg-network-remove-help = Вилучити мережевий профіль разом із його екземпляром, текою стану та записами маршрутів. Сеанси в цій мережі завершаться.
+usage-network-set-no-field = Для network set потрібно вказати щонайменше одне поле: --name, --secret-stdin, --peer або --address
+msg-network-changed = змінено: { $fields }
+msg-network-peer-url = Вузол: { $url }
+msg-network-peer-status = Вузол: { $url } ({ $status })
+msg-network-peer-cause = Вузол: { $url } ({ $status }: { $cause })
+label-enabled = Увімкнено
+header-path = ШЛЯХ

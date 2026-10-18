@@ -35,11 +35,17 @@ impl NetworkStack for MixedPeerStack {
                 name: "node".to_string(),
                 address: PEER_ADDR.to_string(),
                 presence: "online".to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             },
             OverlayPeer {
                 name: "relay".to_string(),
                 address: String::new(),
                 presence: "online".to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             },
         ]
     }

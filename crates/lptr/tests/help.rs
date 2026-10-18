@@ -220,3 +220,64 @@ fn service_run_and_logs_help_come_from_the_catalog() {
         assert!(stderr.contains(&flat(&text)), "{args:?}: {text}: {stderr}");
     }
 }
+
+/// The help of the network management rows comes from the catalog.
+///
+/// The short help of `network` lists the summary of `up`, `down`, and
+/// `reconnect`. The long help of `add easytier` shows the help of
+/// `--peer`.
+///
+/// Falsification: let `localize_network_help` in `main.rs` match the
+/// group name `networks`. The summaries then come from the doc
+/// comments, and the first assertion goes RED.
+#[test]
+fn network_management_help_comes_from_the_catalog() {
+    let tmp = TempDir::new().expect("a data directory");
+    let cat = lptr::i18n::Catalog::english();
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let run = |args: &[&str]| {
+        lptr_cmd(tmp.path())
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .args(args)
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("the command must run")
+    };
+    let group = run(&["network", "--help"]);
+    assert_eq!(group.status.code(), Some(0), "the help exits 0");
+    let group = flat(&String::from_utf8_lossy(&group.stdout));
+    for key in [
+        "msg-network-up-help",
+        "msg-network-down-help",
+        "msg-network-reconnect-help",
+        "msg-network-set-help",
+        "msg-network-remove-help",
+    ] {
+        let about = cat.get(key);
+        assert!(
+            ["Start", "Stop", "Restart", "Change", "Remove"]
+                .iter()
+                .any(|word| about.starts_with(word)),
+            "{key}: a catalog text: {about}"
+        );
+        assert!(group.contains(&about), "{key}: {about}: {group}");
+    }
+    let add = run(&["network", "add", "easytier", "--help"]);
+    assert_eq!(add.status.code(), Some(0), "the add help exits 0");
+    let add = flat(&String::from_utf8_lossy(&add.stdout));
+    let peer_help = cat.get("msg-network-add-peer-help");
+    assert!(add.contains(&peer_help), "the help of --peer: {add}");
+    let set = run(&["network", "set", "--help"]);
+    assert_eq!(set.status.code(), Some(0), "the set help exits 0");
+    let set = flat(&String::from_utf8_lossy(&set.stdout));
+    for key in [
+        "msg-network-set-name-help",
+        "msg-network-set-secret-help",
+        "msg-network-set-peer-help",
+        "msg-network-set-address-help",
+    ] {
+        let help = cat.get(key);
+        assert!(set.contains(&help), "{key}: {help}: {set}");
+    }
+}

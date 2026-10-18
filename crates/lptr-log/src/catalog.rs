@@ -321,6 +321,35 @@ pub const PROFILE_REJOINED: Line = Line::new(Level::INFO, "rejoined profile: {pr
 /// A saved profile failed to rejoin.
 pub const PROFILE_REJOIN_FAILED: Line =
     Line::new(Level::WARN, "profile {profile} failed to rejoin: {error}");
+/// A saved profile is stopped, so the start skipped it.
+pub const PROFILE_SKIPPED_STOPPED: Line =
+    Line::new(Level::INFO, "profile {profile} skipped: stopped");
+/// A profile stopped on request, with the count of its closed Sessions.
+pub const PROFILE_STOPPED: Line = Line::new(
+    Level::INFO,
+    "stopped profile: {profile} ({sessions} sessions closed)",
+);
+/// A profile started on request.
+pub const PROFILE_STARTED: Line = Line::new(Level::INFO, "started profile: {profile}");
+/// A profile failed to start on request.
+pub const PROFILE_START_FAILED: Line =
+    Line::new(Level::WARN, "profile {profile} failed to start: {error}");
+/// A profile changed on request, with the names of the changed fields.
+pub const PROFILE_CHANGED: Line = Line::new(Level::INFO, "changed profile: {profile} ({fields})");
+/// A profile left the registry on request, with the count of its
+/// closed Sessions.
+pub const PROFILE_REMOVED: Line = Line::new(
+    Level::INFO,
+    "removed profile: {profile} ({sessions} sessions closed)",
+);
+/// The removal of a profile could not delete the folder of the
+/// profile. The folder can still hold the secret.
+pub const PROFILE_FOLDER_REMOVE_FAILED: Line = Line::new(
+    Level::WARN,
+    "the removal of the folder {folder} of profile {profile} failed: {error}",
+);
+/// The hint removal of a profile or a Device failed.
+pub const HINT_REMOVE_FAILED: Line = Line::new(Level::WARN, "the hint removal failed: {error}");
 /// The close of an overlay stack ran past its deadline.
 pub const OVERLAY_STACK_PAST_DEADLINE: Line = Line::new(
     Level::WARN,
@@ -359,6 +388,12 @@ pub const OVERLAY_HINT_SAVE_FAILED: Line = Line::new(Level::WARN, "overlay hint 
 pub const SESSION_DIALED: Line = Line::new(
     Level::INFO,
     "session dialed (peer {peer}, network {network})",
+);
+/// The dial walk tries one candidate of a peer: its source and its
+/// network. The line names no address.
+pub const DIAL_CANDIDATE: Line = Line::new(
+    Level::DEBUG,
+    "dial candidate (peer {peer}, source {source}, network {network})",
 );
 /// An IPC connection ended with an error.
 pub const IPC_CONNECTION_ERROR: Line = Line::new(Level::WARN, "IPC connection error: {error}");
@@ -408,6 +443,11 @@ pub const CLIENT_CONNECT_FAILED: Line = Line::new(
 /// The close of an overlay node stopped with an error.
 pub const NODE_CLOSE_STOPPED: Line =
     Line::new(Level::WARN, "the close of the node stopped: {error}");
+/// A management call of the EasyTier node failed.
+pub const EASYTIER_RPC_FAILED: Line = Line::new(
+    Level::DEBUG,
+    "the {method} call of the node failed: {error}",
+);
 /// The background browse lost its daemon and retries. A retry line is
 /// `debug`: a start before the daemon is up is normal under a manager.
 pub const DISCOVERY_LOST: Line = Line::new(
@@ -559,6 +599,14 @@ pub const LINES: &[&Line] = &[
     &PROFILE_DISPLAY_NAME,
     &PROFILE_REJOINED,
     &PROFILE_REJOIN_FAILED,
+    &PROFILE_SKIPPED_STOPPED,
+    &PROFILE_STOPPED,
+    &PROFILE_STARTED,
+    &PROFILE_START_FAILED,
+    &PROFILE_CHANGED,
+    &PROFILE_REMOVED,
+    &PROFILE_FOLDER_REMOVE_FAILED,
+    &HINT_REMOVE_FAILED,
     &OVERLAY_STACK_PAST_DEADLINE,
     &OVERLAY_STACK_CLOSE_STOPPED,
     &KEY_UPDATE_FAILED,
@@ -569,6 +617,7 @@ pub const LINES: &[&Line] = &[
     &STREAM_BODY_WITHOUT_FRAME,
     &OVERLAY_HINT_SAVE_FAILED,
     &SESSION_DIALED,
+    &DIAL_CANDIDATE,
     &IPC_CONNECTION_ERROR,
     &IPC_CLIENT_LEFT_OVERLAY_LINK,
     &IPC_CLIENT_DATA_IN_OVERLAY_LINK,
@@ -578,6 +627,7 @@ pub const LINES: &[&Line] = &[
     &IPC_CLIENT_ENDED_LINK,
     &HOLDER_UNAVAILABLE,
     &NODE_CLOSE_STOPPED,
+    &EASYTIER_RPC_FAILED,
     &DISCOVERY_LOST,
     &DISCOVERY_RESTORED,
     &REGISTRATION_LOST,

@@ -34,6 +34,16 @@ tsnet-test-hooks = []
 # `lptr` crate turns the feature on for its own CLI tests, so the
 # service process of a test can hold its close.
 close-test-hooks = []
+# Test only. Never turn this feature on for a shipped build.
+#
+# The test knobs of the EasyTier stack. The seed listener then binds
+# the port in `LPTR_TEST_EASYTIER_SEED_PORT`, so each test lane runs
+# its own seed. The instance config then also carries the p2p switch
+# of `LPTR_TEST_EASYTIER_DISABLE_P2P`, so a test reaches a peer
+# through a relay. A build without this feature never reads either
+# variable. The `lptr` crate turns the feature on for its own CLI
+# tests. The service process of a test then reads them.
+easytier-test-hooks = []
 
 [lints]
 workspace = true

@@ -1368,6 +1368,13 @@ mod tests {
             (CMD_NETWORK_SHOW, SIMPLE),
             (CMD_NETWORK_PEERS, SIMPLE),
             (CMD_NETWORK_ADD, SIMPLE),
+            // The lifecycle commands wait for the join deadline, the
+            // Session close, and the stack close: 38 seconds at most.
+            (CMD_NETWORK_SET, SIMPLE),
+            (CMD_NETWORK_UP, SIMPLE),
+            (CMD_NETWORK_DOWN, SIMPLE),
+            (CMD_NETWORK_RECONNECT, SIMPLE),
+            (CMD_NETWORK_REMOVE, SIMPLE),
             (CMD_TERMINAL_EXEC, TERMINAL),
             (CMD_TERMINAL_NEW, TERMINAL),
             (CMD_TERMINAL_ATTACH, TERMINAL),

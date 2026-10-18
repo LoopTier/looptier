@@ -141,8 +141,15 @@ fn lan_tailscale_peers() {
     let columns: Vec<&str> = rows[0].split_whitespace().collect();
     assert_eq!(
         columns.len(),
-        3,
-        "the peer row must carry a name, an address, and a presence hint: {}",
+        5,
+        "the peer row must carry a name, an address, a presence hint, and two path cells: {}",
+        rows[0]
+    );
+    // A Tailscale node gives no path yet, so both path cells read a dash.
+    assert_eq!(
+        columns[3..],
+        ["-", "-"],
+        "the PATH and LATENCY cells of a Tailscale row: {}",
         rows[0]
     );
     assert_eq!(
@@ -319,19 +326,8 @@ fn create_key(bin: &std::path::Path, cfg: &str) -> String {
 
 // -- EasyTier peers tests --------------------------------------------------
 
-/// The virtual address of the seed profile.
 #[cfg(feature = "net-easytier")]
-const SEED_ADDR: &str = "198.51.100.1";
-/// The virtual address of the joiner profile.
-#[cfg(feature = "net-easytier")]
-const JOIN_ADDR: &str = "198.51.100.2";
-/// The overlay port of a seed profile.
-///
-/// The value matches the listener port of the embedded stack. It is
-/// not the EasyTier default port 11010, which a local EasyTier tool
-/// can already own on a validation host.
-#[cfg(feature = "net-easytier")]
-const SEED_PORT: u16 = 21010;
+use common::easytier::{JOIN_ADDR, SEED_ADDR, seed_port, wait_for_listener};
 
 /// Two EasyTier instances on localhost: `network peers` shows the
 /// Network Peers label, the NAME column, and the other peer with a
@@ -376,20 +372,13 @@ fn lan_easytier_peers() {
     //
     // Falsification: drop the listeners key from the seed config -> no
     // process binds the overlay port and this assertion fails.
-    let mut listening = false;
-    for _ in 0..15 {
-        if std::net::TcpStream::connect(("127.0.0.1", SEED_PORT)).is_ok() {
-            listening = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
     assert!(
-        listening,
-        "the seed profile must open a listener on port {SEED_PORT}"
+        wait_for_listener(15),
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
 
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -464,10 +453,9 @@ fn lan_easytier_peers() {
     );
     let row = data_lines[0];
     let columns: Vec<&str> = row.split_whitespace().collect();
-    assert_eq!(
-        columns.len(),
-        3,
-        "the peer row must carry a name, an address, and a presence hint: {row}"
+    assert!(
+        columns.len() >= 5,
+        "the peer row must carry a name, an address, a presence hint, a path, and a latency: {row}"
     );
     // Both instances run on this host, so the NAME column must carry
     // the host name.
@@ -576,7 +564,7 @@ fn lan_easytier_peers_watch() {
     assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
     assert_eq!(snapshot["peers"], serde_json::json!([]), "{snapshot}");
 
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     run_ok(
         tmp2.path(),
         &[
@@ -682,10 +670,10 @@ fn lan_connecting_state_empty_peers() {
     assert!(show.status.success(), "show must succeed");
     let show_out = String::from_utf8_lossy(&show.stdout);
     // The peer is unreachable by construction, so the state must be
-    // connecting -- not joined.
+    // joining -- not joined.
     assert!(
-        show_out.contains("connecting"),
-        "profile with unreachable peer must show connecting: {show_out}"
+        show_out.contains("joining"),
+        "profile with unreachable peer must show joining: {show_out}"
     );
 
     // network peers must return an empty list together with the state.
@@ -709,8 +697,8 @@ fn lan_connecting_state_empty_peers() {
     // reason for the empty list in the same output.
     assert_eq!(
         detail_field(&peers_out, "State").as_deref(),
-        Some("connecting"),
-        "the empty peer list must carry the connecting state: {peers_out}"
+        Some("joining"),
+        "the empty peer list must carry the joining state: {peers_out}"
     );
     assert!(
         peers_out.contains("no network peers"),
@@ -719,5 +707,349 @@ fn lan_connecting_state_empty_peers() {
     assert!(
         peer_rows(&peers_out).is_empty(),
         "connecting profile must show no peer row: {peers_out}"
+    );
+}
+
+/// The network ID and the secret of the path cases.
+#[cfg(feature = "net-easytier")]
+const PATH_NETWORK: (&str, &str) = ("path-net", "path-secret");
+
+/// Start a seed and one joiner toward it on the lane port.
+///
+/// The seed runs in `seed_dir` as `n` at the seed address. The joiner
+/// runs in `join_dir` as `n` at the join address.
+#[cfg(feature = "net-easytier")]
+fn start_seed_and_joiner(
+    seed_dir: &std::path::Path,
+    join_dir: &std::path::Path,
+) -> (ServiceProcess, ServiceProcess) {
+    let seed = ServiceProcess::start(seed_dir);
+    let joiner = ServiceProcess::start(join_dir);
+    let (network_id, secret) = PATH_NETWORK;
+    common::easytier::add_profile(seed_dir, "n", network_id, secret, SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the seed must open the listener");
+    let seed_url = common::easytier::seed_url();
+    common::easytier::add_profile(join_dir, "n", network_id, secret, JOIN_ADDR, &[&seed_url]);
+    (seed, joiner)
+}
+
+/// The JSON rows of `network peers n --json` in one data folder.
+#[cfg(feature = "net-easytier")]
+fn peers_json_rows(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let output = lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(["network", "peers", "n", "--json"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("network peers must run");
+    assert!(
+        output.status.success(),
+        "network peers --json must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("a JSON document");
+    document["peers"].as_array().cloned().unwrap_or_default()
+}
+
+/// Poll the JSON rows of one data folder until one row of `address`
+/// meets `ready`, inside `secs` seconds. Returns that row, or the last
+/// row of the address.
+#[cfg(feature = "net-easytier")]
+fn wait_for_row(
+    data_dir: &std::path::Path,
+    address: &str,
+    secs: u64,
+    ready: impl Fn(&serde_json::Value) -> bool,
+) -> Option<serde_json::Value> {
+    let mut last = None;
+    for _ in 0..secs {
+        let row = peers_json_rows(data_dir)
+            .into_iter()
+            .find(|row| row["address"] == address);
+        if let Some(row) = row {
+            if ready(&row) {
+                return Some(row);
+            }
+            last = Some(row);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    last
+}
+
+/// The LAN peer of a seed is direct, with an integer latency.
+///
+/// A seed and a joiner run on this host. Within 30 s the table of the
+/// seed shows the joiner with PATH `direct` and an integer LATENCY. The
+/// JSON row carries `"path":"direct"`, `"relay":null`, and an integer
+/// `latency_ms`. The row keeps the keys of the baseline beside the
+/// three new keys, and its key stays the address.
+///
+/// Falsification: return `PathKind::Relay` for every hop count in
+/// `PathKind::of_cost` of `lptr-transport/src/stack.rs`. The path
+/// assertions go RED.
+#[cfg(feature = "net-easytier")]
+#[test]
+fn lan_easytier_peers_show_a_direct_path() {
+    let seed_dir = tempfile::TempDir::new().unwrap();
+    let join_dir = tempfile::TempDir::new().unwrap();
+    let _services = start_seed_and_joiner(seed_dir.path(), join_dir.path());
+
+    let row = wait_for_row(seed_dir.path(), JOIN_ADDR, 30, |row| {
+        row["latency_ms"].is_u64()
+    })
+    .expect("the seed lists the joiner");
+    eprintln!("the row of the joiner on the seed: {row}");
+    assert_eq!(row["path"], "direct", "{row}");
+    assert_eq!(row["relay"], serde_json::Value::Null, "{row}");
+    assert!(row["latency_ms"].is_u64(), "an integer latency: {row}");
+    let mut keys: Vec<&str> = row
+        .as_object()
+        .expect("a row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["address", "latency_ms", "name", "path", "presence", "relay"],
+        "the baseline keys and the three new keys: {row}"
+    );
+
+    let table = lptr_cmd(seed_dir.path())
+        .env("LC_ALL", "C")
+        .args(["network", "peers", "n"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("network peers must run");
+    let text = String::from_utf8_lossy(&table.stdout).into_owned();
+    let header = text
+        .lines()
+        .find(|line| line.starts_with("NAME"))
+        .unwrap_or_else(|| panic!("the column header: {text}"));
+    let header_columns: Vec<&str> = header.split_whitespace().collect();
+    assert_eq!(
+        header_columns,
+        ["NAME", "ADDRESS", "PRESENCE", "PATH", "LATENCY"],
+        "{text}"
+    );
+    let line = peer_rows(&text)
+        .into_iter()
+        .find(|line| line.contains(JOIN_ADDR))
+        .unwrap_or_else(|| panic!("the joiner row: {text}"));
+    let cells: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(cells[3], "direct", "the PATH cell: {line}");
+    assert!(
+        cells[4].parse::<u32>().is_ok() && cells.len() == 5,
+        "the LATENCY cell holds the bare whole milliseconds: {line}"
+    );
+}
+
+/// A third node relays two joiners that open no direct connection.
+///
+/// A seed A and two joiners B and C toward A run on this host. B and C
+/// set `LPTR_TEST_EASYTIER_DISABLE_P2P=1` (the flag default is
+/// `disable_p2p = false`, `toml.rs:42` of the vendored core). Within
+/// 30 s the JSON row of C on B carries `"path":"relay"`. Its relay is
+/// the host name of A, and its `latency_ms` is an integer. The row of A reads
+/// `direct`. All three nodes run on this host, so the host name of A is
+/// the host name of this host.
+///
+/// Falsification: read the relay name from the route itself, not from
+/// its next hop, in `peers_from_info` of
+/// `lptr-transport/src/easytier.rs`. The relay then names C. Both run
+/// here, so that mutant names the same host. The path kind is the
+/// strong clause: return `PathKind::Direct` in `PathKind::of_cost`, and
+/// the path assertion goes RED.
+#[cfg(feature = "net-easytier")]
+#[test]
+fn lan_easytier_peers_show_a_relay_path() {
+    let seed_dir = tempfile::TempDir::new().unwrap();
+    let b_dir = tempfile::TempDir::new().unwrap();
+    let c_dir = tempfile::TempDir::new().unwrap();
+    let _seed = ServiceProcess::start(seed_dir.path());
+    let _b = ServiceProcess::builder(b_dir.path())
+        .env("LPTR_TEST_EASYTIER_DISABLE_P2P", "1")
+        .start();
+    let _c = ServiceProcess::builder(c_dir.path())
+        .env("LPTR_TEST_EASYTIER_DISABLE_P2P", "1")
+        .start();
+    let (network_id, secret) = PATH_NETWORK;
+    common::easytier::add_profile(seed_dir.path(), "n", network_id, secret, SEED_ADDR, &[]);
+    assert!(wait_for_listener(15), "the seed must open the listener");
+    let seed_url = common::easytier::seed_url();
+    common::easytier::add_profile(
+        b_dir.path(),
+        "n",
+        network_id,
+        secret,
+        JOIN_ADDR,
+        &[&seed_url],
+    );
+    common::easytier::add_profile(
+        c_dir.path(),
+        "n",
+        network_id,
+        secret,
+        common::easytier::THIRD_ADDR,
+        &[&seed_url],
+    );
+
+    let host_name = hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .expect("the test host must have a readable hostname");
+    let relayed = wait_for_row(b_dir.path(), common::easytier::THIRD_ADDR, 30, |row| {
+        row["path"] == "relay" && row["latency_ms"].is_u64()
+    })
+    .expect("B lists C");
+    eprintln!("the row of C on B: {relayed}");
+    assert_eq!(relayed["path"], "relay", "C is relayed: {relayed}");
+    assert_eq!(
+        relayed["relay"].as_str(),
+        Some(host_name.as_str()),
+        "the relay is A: {relayed}"
+    );
+    assert!(
+        relayed["latency_ms"].is_u64(),
+        "an integer latency: {relayed}"
+    );
+    let seed_row = peers_json_rows(b_dir.path())
+        .into_iter()
+        .find(|row| row["address"] == SEED_ADDR)
+        .expect("B lists A");
+    assert_eq!(seed_row["path"], "direct", "A is direct: {seed_row}");
+}
+
+/// One JSON line of a watch.
+#[cfg(feature = "net-easytier")]
+fn watch_line(line: &str) -> serde_json::Value {
+    serde_json::from_str(line).unwrap_or_else(|_| panic!("a JSON line: {line}"))
+}
+
+/// The watch of the joiner sees `down`, `up`, and `reconnect`.
+///
+/// After `down` the watch prints the seed row `removed` and then the
+/// `state` line with `stopped`. After `up` it prints a `state` line and
+/// the seed row `added` within 30 s, in either order. After `reconnect`
+/// it prints
+/// `removed` and then `added` for the seed row. The watch prints no
+/// `updated` line: the path stays direct, and a latency change alone
+/// prints nothing.
+///
+/// The seed row of the snapshot and of each `added` line carries an
+/// integer `latency_ms`, the live value of `network peers`.
+///
+/// Falsification: drop the publish of the empty peer set in
+/// `close_profile_stack` of `lptr-daemon/src/lib.rs`. The `removed`
+/// line after `down` never comes, and the wait goes RED. Send the
+/// notice rows alone in `follow_notices` of
+/// `lptr-transport/src/easytier.rs`. The `added` row then has no
+/// latency, and the latency assertion goes RED.
+#[cfg(feature = "net-easytier")]
+#[test]
+fn lan_easytier_peers_watch_sees_down_and_reconnect() {
+    use std::time::Duration;
+    let seed_dir = tempfile::TempDir::new().unwrap();
+    let join_dir = tempfile::TempDir::new().unwrap();
+    let _services = start_seed_and_joiner(seed_dir.path(), join_dir.path());
+    wait_for_row(join_dir.path(), SEED_ADDR, 30, |_| true).expect("the joiner lists the seed");
+
+    let mut watch = common::watch::WatchChild::spawn(
+        join_dir.path(),
+        &["network", "peers", "n", "--watch", "--json"],
+        "C",
+    );
+    let snapshot = watch_line(&watch.next(Duration::from_secs(30)).1);
+    assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+    let measured = |row: &serde_json::Value| row["latency_ms"].is_u64();
+    let seed_row = snapshot["peers"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["address"] == SEED_ADDR))
+        .unwrap_or_else(|| panic!("the seed row of the snapshot: {snapshot}"));
+    assert!(
+        measured(seed_row),
+        "the snapshot row carries an integer latency: {snapshot}"
+    );
+    let mut lines = Vec::new();
+    let mut until = |watch: &mut common::watch::WatchChild,
+                     want: &dyn Fn(&serde_json::Value) -> bool|
+     -> serde_json::Value {
+        loop {
+            let (_, line) = watch.next(Duration::from_secs(30));
+            let value = watch_line(&line);
+            lines.push(value.clone());
+            if want(&value) {
+                return value;
+            }
+        }
+    };
+    let row_of = |kind: &'static str| {
+        move |value: &serde_json::Value| {
+            value["kind"] == kind && value["row"]["address"] == SEED_ADDR
+        }
+    };
+    let state_of = |state: &'static str| {
+        move |value: &serde_json::Value| value["field"] == "state" && value["value"] == state
+    };
+
+    let down = common::easytier::network_command(join_dir.path(), &["down", "n"]);
+    assert!(down.status.success(), "the down must succeed");
+    until(&mut watch, &row_of("removed"));
+    let stopped = until(&mut watch, &|value| value["field"] == "state");
+    assert!(
+        state_of("stopped")(&stopped),
+        "the state line after the removed row: {stopped}"
+    );
+
+    // The view gives the rows of one report before its state line.
+    let up = common::easytier::network_command(join_dir.path(), &["up", "n"]);
+    assert!(up.status.success(), "the up must succeed");
+    let mut state_seen = None;
+    let mut added_seen = None;
+    while state_seen.is_none() || added_seen.is_none() {
+        let value = until(&mut watch, &|value| {
+            value["field"] == "state" || row_of("added")(value)
+        });
+        if value["field"] == "state" {
+            state_seen = Some(value);
+        } else {
+            added_seen = Some(value);
+        }
+    }
+    let state = state_seen.expect("a state line after the up");
+    let added = added_seen.expect("the added row after the up");
+    assert!(
+        measured(&added["row"]),
+        "the added row after the up carries an integer latency: {added}"
+    );
+    assert_ne!(
+        state["value"], "stopped",
+        "a new state after the up: {state}"
+    );
+
+    let reconnect = common::easytier::network_command(join_dir.path(), &["reconnect", "n"]);
+    assert!(reconnect.status.success(), "the reconnect must succeed");
+    until(&mut watch, &row_of("removed"));
+    let added = until(&mut watch, &row_of("added"));
+    assert!(
+        measured(&added["row"]),
+        "the added row after the reconnect carries an integer latency: {added}"
+    );
+
+    while let Some((_, line)) = watch.try_next(Duration::from_secs(2)) {
+        lines.push(watch_line(&line));
+    }
+    let updated: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|value| value["kind"] == "updated")
+        .collect();
+    assert!(updated.is_empty(), "no updated line: {updated:?}");
+    let field = |value: &serde_json::Value| value["field"] == "state";
+    let row = |value: &serde_json::Value| value["row"]["address"] == SEED_ADDR;
+    assert!(
+        lines.iter().any(field) && lines.iter().any(row),
+        "the lines hold the state and the rows: {lines:?}"
     );
 }

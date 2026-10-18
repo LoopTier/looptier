@@ -444,19 +444,8 @@ fn lan_exec_one_gib_over_headscale() {
 
 // -- Over an EasyTier network ------------------------------------------------
 
-/// The virtual address of the seed profile.
 #[cfg(feature = "net-easytier")]
-const SEED_ADDR: &str = "198.51.100.1";
-
-/// The virtual address of the joiner profile.
-#[cfg(feature = "net-easytier")]
-const JOIN_ADDR: &str = "198.51.100.2";
-
-/// The overlay port of a seed profile.
-///
-/// The value matches the listener port of the embedded stack.
-#[cfg(feature = "net-easytier")]
-const SEED_PORT: u16 = 21010;
+use common::easytier::{JOIN_ADDR, SEED_ADDR, seed_port};
 
 /// Add one EasyTier profile and check that the command succeeded.
 ///
@@ -548,12 +537,13 @@ fn lan_session_over_easytier() {
     assert!(
         poll_seconds(15, || std::net::TcpStream::connect((
             "127.0.0.1",
-            SEED_PORT
+            seed_port()
         ))
         .is_ok()),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     add_easytier_profile(target_dir.path(), "et-b", JOIN_ADDR, Some(&peer_url));
     for (dir, name) in [(controller_dir.path(), "et-a"), (target_dir.path(), "et-b")] {
         assert!(
@@ -893,12 +883,13 @@ impl TwoPaths {
         assert!(
             poll_seconds(15, || std::net::TcpStream::connect((
                 "127.0.0.1",
-                SEED_PORT
+                seed_port()
             ))
             .is_ok()),
-            "the seed profile must open a listener on port {SEED_PORT}"
+            "the seed profile must open a listener on port {}",
+            seed_port()
         );
-        let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+        let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
         add_easytier_profile(target_dir.path(), "et-b", JOIN_ADDR, Some(&peer_url));
         for (dir, name, address) in [
             (controller.dir(), "et-a", JOIN_ADDR),

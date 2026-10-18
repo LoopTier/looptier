@@ -37,6 +37,66 @@ pub struct AddressHint {
 /// files.
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Replace one file of the data folder with new content, mode 0600.
+///
+/// The write goes to a temporary file in the directory of `path`
+/// first. The file takes the mode of the store at its creation. The
+/// write flushes the bytes to the disk. It then renames the file over
+/// `path`. A reader therefore sees the old file or the new file, and
+/// never a part of one. A failed write leaves the old file and no
+/// temporary file.
+///
+/// The rename needs the same directory, because a rename works inside
+/// one file system alone.
+pub(crate) fn replace_file(path: &Path, content: &[u8]) -> Result<(), std::io::Error> {
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    // The counter keeps the name of one save to that save. Two saves
+    // of one process therefore never share a file.
+    let mark = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = directory.join(format!("{name}.{}.{mark}.tmp", std::process::id()));
+    let result = write_temp(&temp, content).and_then(|()| {
+        // The rename replaces the file in one step.
+        std::fs::rename(&temp, path)
+    });
+    if result.is_err() {
+        // The file keeps its old content, so the temporary file has
+        // no reader.
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Write the bytes of a store into one temporary file.
+///
+/// The file takes the mode of the store at its creation. No other
+/// user therefore reads it between the two steps. The flush puts the
+/// bytes on the disk before the rename.
+fn write_temp(temp: &Path, content: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temp)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    // A file that the process made before keeps its own mode. The
+    // call sets the mode of the store on every path.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// The runtime hint store.
 pub struct HintStore {
     path: PathBuf,
@@ -105,58 +165,36 @@ impl HintStore {
 
     /// Save the hint store to disk with mode 0600.
     ///
-    /// The save writes a temporary file in the directory of the store
-    /// first. It gives that file the mode of the store. It flushes the
-    /// bytes to the disk. It then renames the file over the store. A
-    /// reader of the store therefore sees the old file or the new
-    /// file, and never a part of one.
-    ///
-    /// The rename needs the same directory, because a rename works
-    /// inside one file system alone.
+    /// The save takes the form of [`replace_file`]. It writes a
+    /// temporary file in the directory of the store, flushes it, and
+    /// renames it over the store. A reader of the store therefore sees
+    /// the old file or the
+    /// new file, and never a part of one.
     pub fn save(&self) -> Result<(), std::io::Error> {
         let content = serde_json::to_string_pretty(&self.data)?;
-        let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
-        // The counter keeps the name of one save to that save. Two
-        // saves of one process therefore never share a file.
-        let mark = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temp = directory.join(format!("paths.json.{}.{mark}.tmp", std::process::id()));
-        let result = Self::write_temp(&temp, content.as_bytes()).and_then(|()| {
-            // The rename replaces the store in one step.
-            std::fs::rename(&temp, &self.path)
-        });
-        if result.is_err() {
-            // The store keeps its old content, so the temporary file
-            // has no reader.
-            let _ = std::fs::remove_file(&temp);
-        }
-        result
+        replace_file(&self.path, content.as_bytes())
     }
 
-    /// Write the bytes of the store into one temporary file.
+    /// Drop every hint of one profile, for every Device.
     ///
-    /// The file takes the mode of the store at its creation. No other
-    /// user therefore reads it between the two steps. The flush puts
-    /// the bytes on the disk before the rename.
-    fn write_temp(temp: &Path, content: &[u8]) -> Result<(), std::io::Error> {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(temp)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        // A file that the process made before keeps its own mode. The
-        // call sets the mode of the store on every path.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
+    /// The answer names each Device that lost a hint, in no fixed
+    /// order. A Device without another hint leaves the store.
+    pub fn remove_profile(&mut self, profile_id: &str) -> Vec<String> {
+        let mut changed = Vec::new();
+        self.data.hints.retain(|device, profiles| {
+            if profiles.remove(profile_id).is_some() {
+                changed.push(device.clone());
+            }
+            !profiles.is_empty()
+        });
+        changed
+    }
+
+    /// Drop every hint of one Device.
+    ///
+    /// The answer is whether the Device held a hint.
+    pub fn remove_device(&mut self, device_id: &str) -> bool {
+        self.data.hints.remove(device_id).is_some()
     }
 
     /// Return the Device ID that a hint of one profile names.
@@ -336,5 +374,109 @@ mod tests {
         // later success time (5000 > 1000).
         assert_eq!(hints[0].0, "beta");
         assert_eq!(hints[1].0, "alpha");
+    }
+
+    /// A store with two Devices and two profiles each.
+    fn two_by_two(data_dir: &std::path::Path) -> HintStore {
+        let mut store = HintStore::load(data_dir);
+        store.put("device-a", "easytier-1", "198.51.100.1", 47100, 1000, 100);
+        store.put("device-a", "easytier-2", "198.51.100.2", 47100, 1000, 200);
+        store.put("device-b", "easytier-1", "198.51.100.3", 47100, 1000, 100);
+        store.put("device-b", "easytier-2", "198.51.100.4", 47100, 1000, 200);
+        store
+    }
+
+    /// The mode of the store file.
+    #[cfg(unix)]
+    fn store_mode(data_dir: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(data_dir.join("paths.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// The removal of one profile drops its hint of every Device. The
+    /// other profile stays, and the saved file keeps mode 0600.
+    ///
+    /// Falsification: let `remove_profile` keep the entry of the second
+    /// Device. The second assertion goes RED.
+    #[test]
+    fn remove_profile_drops_the_hints_of_one_profile() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = two_by_two(tmp.path());
+        let mut changed = store.remove_profile("easytier-1");
+        changed.sort();
+        assert_eq!(changed, ["device-a", "device-b"]);
+        store.save().unwrap();
+
+        let store = HintStore::load(tmp.path());
+        assert!(store.get("device-a", "easytier-1").is_none());
+        assert!(store.get("device-b", "easytier-1").is_none());
+        assert_eq!(
+            store.get("device-a", "easytier-2").unwrap().address,
+            "198.51.100.2"
+        );
+        assert_eq!(
+            store.get("device-b", "easytier-2").unwrap().address,
+            "198.51.100.4"
+        );
+        #[cfg(unix)]
+        assert_eq!(store_mode(tmp.path()), 0o600);
+    }
+
+    /// A Device whose last hint goes leaves the store.
+    ///
+    /// Device A holds a hint of one profile, and Device B of two. The
+    /// removal of the shared profile leaves no entry of A in the saved
+    /// file. B keeps its entry with the other profile.
+    ///
+    /// Falsification: let `remove_profile` keep a Device with no hint.
+    /// The saved file then holds an empty entry of A, and the key
+    /// assertion goes RED.
+    #[test]
+    fn a_device_without_a_hint_leaves_the_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = HintStore::load(tmp.path());
+        store.put("device-a", "easytier-1", "198.51.100.1", 47100, 1000, 100);
+        store.put("device-b", "easytier-1", "198.51.100.3", 47100, 1000, 100);
+        store.put("device-b", "easytier-2", "198.51.100.4", 47100, 1000, 200);
+        let mut changed = store.remove_profile("easytier-1");
+        changed.sort();
+        assert_eq!(changed, ["device-a", "device-b"]);
+        store.save().unwrap();
+
+        let text = std::fs::read_to_string(tmp.path().join("paths.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let devices: Vec<&String> = saved["hints"]
+            .as_object()
+            .expect("the hints object")
+            .keys()
+            .collect();
+        assert_eq!(devices, ["device-b"], "{text}");
+    }
+
+    /// The removal of one Device drops its hints of both profiles. The
+    /// other Device keeps both, and the saved file keeps mode 0600.
+    ///
+    /// Falsification: let `remove_device` drop one profile of the
+    /// Device alone. The first assertion goes RED.
+    #[test]
+    fn remove_device_drops_every_hint_of_a_device() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = two_by_two(tmp.path());
+        assert!(store.remove_device("device-a"));
+        assert!(
+            !store.remove_device("device-a"),
+            "a second removal finds nothing"
+        );
+        store.save().unwrap();
+
+        let store = HintStore::load(tmp.path());
+        assert!(store.hints_for_device("device-a").is_empty());
+        assert_eq!(store.hints_for_device("device-b").len(), 2);
+        #[cfg(unix)]
+        assert_eq!(store_mode(tmp.path()), 0o600);
     }
 }

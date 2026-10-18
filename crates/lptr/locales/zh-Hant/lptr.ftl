@@ -485,3 +485,27 @@ error-service-io-write-file = 無法寫入 { $path }：{ $error }
 error-service-io-remove-file = 無法移除 { $path }：{ $error }
 error-service-tool-missing = PATH 中沒有 { $tool }；服務日誌透過該工具讀取
 error-service-busy = 服務未接受連線。請使用以下命令重新啟動：lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = 對方 URL { $url } 出現兩次
+msg-network-state = 「{ $name }」：{ $state }
+msg-network-restarted = 已重新啟動「{ $name }」（{ $state }）
+msg-network-sessions-closed = 已關閉的工作階段數：{ $count }
+error-network-stopped = 網路「{ $name }」處於 stopped 狀態。請執行 `lptr network up { $name }` 以啟動該網路。
+msg-network-up-help = 啟動處於 stopped 狀態的網路設定檔執行個體。
+msg-network-down-help = 停止網路設定檔的執行個體，並讓它維持 stopped 狀態。該網路上的工作階段將結束。
+msg-network-reconnect-help = 重新啟動網路設定檔的執行個體。該網路上的工作階段將結束。
+msg-network-add-peer-help = 用於撥號的對方 URL。若要加入更多對方，請重複使用此選項。若未指定對方，此設定檔會成為網路中的第一個節點。
+msg-network-set-help = 變更網路設定檔的欄位。正在執行的執行個體會重新啟動，其工作階段會結束。
+msg-network-set-name-help = 設定檔的新顯示名稱。
+msg-network-set-secret-help = 從 stdin 讀取新的網路密鑰。
+msg-network-set-peer-help = 新清單中的一個對方 URL。若要加入更多對方，請重複使用此選項。新清單會取代已儲存的清單。
+msg-network-set-address-help = 新的虛擬位址："auto" 或 CIDR。
+msg-network-remove-help = 移除網路設定檔及其執行個體、狀態資料夾和路由記錄。該網路上的工作階段將結束。
+usage-network-set-no-field = network set 至少需要一個欄位：--name、--secret-stdin、--peer 或 --address
+msg-network-changed = 已變更：{ $fields }
+msg-network-peer-url = 對方：{ $url }
+msg-network-peer-status = 對方：{ $url }（{ $status }）
+msg-network-peer-cause = 對方：{ $url }（{ $status }：{ $cause }）
+label-enabled = 已啟用
+header-path = 路徑

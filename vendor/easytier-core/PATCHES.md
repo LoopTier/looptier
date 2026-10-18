@@ -38,6 +38,8 @@ Each patched block carries a "LoopTier patch" comment.
 - `PeerNotice` holds the instance identifier, the network name of the instance, and the kind of change.
 - `PeerNoticeKind` holds the four peer events and `RoutesChanged`, which carries a copy of the route list.
 - `PeerRoute` holds the peer id, host name, IPv4 address, hop count, and public-server flag of one route.
+- `PeerRoute` also holds the next-hop peer id and the latency-first path latency (`path_latency_latency_first`).
+- The next hop names the relay of a route with a hop count above 1.
 - `observe_peer_notices` registers an observer and returns its drop handle and its receiver.
 - `publish_peer_notice`, `route_list_key`, `publish_route_list`, and `forget_route_list` are crate-private.
 
@@ -50,6 +52,7 @@ It maps each peer event to a notice and publishes it after the send on the peer 
 - `PeerRouteServiceImpl` gains two fields: `notified_route_peers` and `route_list_key`.
 - `update_route_table` ends with a call of `notify_route_change`.
 - `notify_route_change` gives one notice when the listed peers or their info versions changed.
+- The notice copies `next_hop_peer_id` and `path_latency_latency_first` from `list_routes`.
 - The first rebuild of a route service always gives one.
 - It reads the table, compares, and sends under one lock.
 - The `Drop` of `PeerRouteServiceImpl` forgets the kept list of the service.
@@ -79,6 +82,37 @@ The host then cannot keep the notices of its own instance apart from the others.
 A host that cannot install the instance event sink uses these notices.
 The instance event sink, the peer event channel, and the route table remain unchanged.
 The patch adds no timer, no protocol message, and no network behavior.
+
+## An RST on the drop of a data plane stream
+
+The patch touches three files of `src/gateway/smoltcp/tokio_smoltcp/`.
+Each patched block carries a "LoopTier patch" comment.
+
+Upstream, the drop of a `SocketHandle` removes the smoltcp socket from the set.
+smoltcp documents that removal as state-neutral, so no FIN and no RST leave.
+The peer of a dropped stream then learns the end only through its own timeouts.
+
+`socket_allocator.rs`:
+
+- `ResetSockets` holds the handles of aborted sockets and the notify of the reactor.
+- `SocketAlloctor::new` takes that notify; `Reactor::new` passes its own.
+- A TCP handle (`new_tcp_socket`, `own_socket`) carries the reset list. A UDP handle carries none.
+- The drop of a TCP handle with a remote endpoint aborts the socket, outside TIME-WAIT.
+- It then queues the handle and notifies the reactor. Other sockets go at once, as before.
+- `remove_reset_sockets` removes a queued socket when it has no remote endpoint.
+- smoltcp clears that endpoint after it dispatches the single RST of an aborted socket.
+
+`reactor.rs` calls `remove_reset_sockets` after each poll, under the socket set lock.
+The lock order stays the socket set, then the reset list.
+
+`socket.rs` adds the test `dropping_an_open_stream_sends_one_rst_and_frees_the_socket`.
+It also adds `dropping_a_stream_in_time_wait_sends_no_rst_and_frees_the_socket` for the TIME-WAIT exception.
+
+The patch adds no timer and no protocol message. An open stream ends with one RST, not a FIN.
+The upstream path: commit f26c2aa14 added `submit_tcp_shutdown_write` to the data plane session.
+The native FFI has no export of it at that commit.
+After a re-pin with such an export, the host can send a FIN before the resource close.
+A stream that drops without that call still needs this patch.
 
 ## Standalone manifest
 

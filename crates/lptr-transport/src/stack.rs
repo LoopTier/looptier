@@ -24,6 +24,54 @@ pub struct OverlayPeer {
     pub address: String,
     /// A presence hint word (e.g. "online", "offline").
     pub presence: String,
+    /// The path kind of the route to the peer. `None` when the node
+    /// gives no path.
+    pub path: Option<PathKind>,
+    /// The host name of the next hop of a relayed peer. `None` for a
+    /// direct peer and for a node that gives no path.
+    pub relay: Option<String>,
+    /// The latency to the peer in whole milliseconds. `None` without a
+    /// value.
+    pub latency_ms: Option<u32>,
+}
+
+/// How the route of a node reaches one overlay peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// The route has one hop: the node reaches the peer itself.
+    Direct,
+    /// The route has more than one hop: another node relays the traffic.
+    Relay,
+}
+
+impl PathKind {
+    /// The kind of a route with this hop count.
+    ///
+    /// A hop count above 1 is a relay. Every other count is direct.
+    pub fn of_cost(cost: i64) -> Self {
+        if cost > 1 { Self::Relay } else { Self::Direct }
+    }
+
+    /// The English word of the kind: `direct` or `relay`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+        }
+    }
+}
+
+/// The dial state of one configured peer URL of a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerDial {
+    /// The peer URL, as the node reports it.
+    pub url: String,
+    /// The connector word: `connected`, `connecting`, or `disconnected`.
+    pub status: String,
+    /// The error text of the newest connect error of the URL. It is
+    /// present when the URL is not connected and the node holds such
+    /// an error.
+    pub cause: Option<String>,
 }
 
 /// The runtime state of an embedded network stack.
@@ -31,14 +79,12 @@ pub struct OverlayPeer {
 pub enum StackState {
     /// The node has joined the network and is reachable.
     Joined,
-    /// The node is connecting to the control server or peer.
+    /// The node is connecting to the control server or to its peers.
     Joining,
     /// The node awaits admin approval.
     WaitingForApproval,
     /// The node needs an auth key.
     NeedsAuth,
-    /// The node is connecting to its peers (EasyTier).
-    Connecting,
     /// The stack hit an error.
     Error(String),
 }
@@ -197,7 +243,6 @@ impl std::fmt::Display for StackState {
             Self::Joining => write!(f, "joining"),
             Self::WaitingForApproval => write!(f, "waiting-for-approval"),
             Self::NeedsAuth => write!(f, "needs-auth"),
-            Self::Connecting => write!(f, "connecting"),
             Self::Error(msg) => write!(f, "error: {msg}"),
         }
     }
@@ -220,6 +265,21 @@ pub trait NetworkStack: Send + Sync {
 
     /// Return the overlay peers (sync, non-blocking).
     fn peers_sync(&self) -> Vec<OverlayPeer>;
+
+    /// Return the overlay peers, or `None` when the read does not end
+    /// within `bound` (sync, blocking up to the bound).
+    ///
+    /// The dial walk calls this method with the remaining time of its
+    /// budget. A stack whose peer read can block overrides it. The
+    /// override returns at the bound and drops a later result. It holds
+    /// no lock of the caller past the bound.
+    ///
+    /// The default calls [`NetworkStack::peers_sync`] and ignores the
+    /// bound. The caller then bounds its own wait.
+    fn peers_within(&self, bound: std::time::Duration) -> Option<Vec<OverlayPeer>> {
+        let _ = bound;
+        Some(self.peers_sync())
+    }
 
     /// Dial a peer address through the overlay and return a byte stream.
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult>;
@@ -268,6 +328,14 @@ pub trait NetworkStack: Send + Sync {
     /// caller then reads the peers with [`NetworkStack::peers_sync`].
     fn watch_peers(&self, _sink: PeerSink) -> bool {
         false
+    }
+
+    /// Return the dial state of each configured peer URL (sync, blocking).
+    ///
+    /// The default answers an empty list: the stack dials no configured
+    /// URL, or it does not report the dials.
+    fn peer_dials_sync(&self) -> Vec<PeerDial> {
+        Vec::new()
     }
 
     /// Return the raw status as a JSON value for detailed queries.
@@ -333,6 +401,9 @@ mod tests {
                             name: "node".to_string(),
                             address: address.to_string(),
                             presence: "online".to_string(),
+                            path: None,
+                            relay: None,
+                            latency_ms: None,
                         })
                         .collect(),
                 })

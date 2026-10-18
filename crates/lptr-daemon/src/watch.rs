@@ -189,6 +189,11 @@ pub enum Change {
         /// The state word of the profile.
         state: String,
     },
+    /// One overlay profile left the network registry.
+    ProfileRemoved {
+        /// The profile ID.
+        id: String,
+    },
     /// The network registry took a new reading of the host interfaces.
     LocalInterface(LocalProbe),
     /// The follower of the host interfaces failed. Every `network local`
@@ -230,9 +235,10 @@ impl Change {
             | Change::MirrorReplaced(_)
             | Change::MirrorStopping { .. }
             | Change::HolderState(_) => Source::Mirror,
-            Change::ProfileState { .. } | Change::LocalInterface(_) | Change::LocalLagged => {
-                Source::Network
-            }
+            Change::ProfileState { .. }
+            | Change::ProfileRemoved { .. }
+            | Change::LocalInterface(_)
+            | Change::LocalLagged => Source::Network,
             Change::Hints { .. } => Source::Hints,
             Change::OverlayPeers { .. } => Source::Peers,
         }
@@ -678,6 +684,7 @@ pub(crate) fn install_sinks(
             hub.publish(match event {
                 RegistryEvent::LocalRefreshed(probe) => Change::LocalInterface(probe),
                 RegistryEvent::ProfileState { id, state } => Change::ProfileState { id, state },
+                RegistryEvent::ProfileRemoved { id } => Change::ProfileRemoved { id },
             });
         }));
     }
@@ -925,6 +932,7 @@ impl StatusSets {
             Change::MirrorStopping { .. }
             | Change::HolderState(_)
             | Change::ProfileState { .. }
+            | Change::ProfileRemoved { .. }
             | Change::LocalInterface(_)
             | Change::LocalLagged
             | Change::Hints { .. }
@@ -1141,8 +1149,13 @@ impl WatchRow for NetworkPeerRow {
         self.address.clone()
     }
 
+    /// The latency is a measurement, so a change of it alone changes no
+    /// line. The row of a line carries its value at the event.
     fn changed_from(&self, before: &Self) -> bool {
-        self != before
+        self.name != before.name
+            || self.presence != before.presence
+            || self.path != before.path
+            || self.relay != before.relay
     }
 }
 
@@ -1986,8 +1999,13 @@ impl WatchView for NetworkPeersView {
             let result = match reported {
                 Some(set) => {
                     self.reported = true;
+                    // The rows and the state are those of the last report.
+                    // The latency comes from a live read, as in `network
+                    // peers`. A report can be old, and it holds no
+                    // measured value of a direct peer.
+                    let live = router::peers_of_profile(daemon, &profile).await;
                     NetworkPeersResult {
-                        peers: router::peer_rows(set.peers),
+                        peers: with_live_latency(router::peer_rows(set.peers), &live.peers),
                         state: set.state,
                     }
                 }
@@ -2022,9 +2040,37 @@ impl WatchView for NetworkPeersView {
                 lines.extend(self.state_line(state));
                 Ok(lines)
             }
+            // The profile left the registry. The watch ends as a watch
+            // of an unknown network does.
+            Change::ProfileRemoved { id: removed } if *removed == id => {
+                let mut args = std::collections::BTreeMap::new();
+                args.insert("name".to_string(), id);
+                args.insert("known".to_string(), String::new());
+                Err(ServerMsg::err(IpcError::with_args(
+                    ERR_UNKNOWN_NETWORK,
+                    "error-unknown-network-name",
+                    args,
+                )))
+            }
             _ => Ok(Vec::new()),
         }
     }
+}
+
+/// The rows of a peer report with the latency of a live read.
+///
+/// A row takes the latency of the live row with its address. A row
+/// without a live row keeps its own value.
+fn with_live_latency(
+    mut rows: Vec<lptr_ipc::NetworkPeerRow>,
+    live: &[lptr_ipc::NetworkPeerRow],
+) -> Vec<lptr_ipc::NetworkPeerRow> {
+    for row in &mut rows {
+        if let Some(measured) = live.iter().find(|peer| peer.address == row.address) {
+            row.latency_ms = measured.latency_ms;
+        }
+    }
+    rows
 }
 
 /// The view of one command name, or `None` outside the nine.
@@ -3581,6 +3627,9 @@ mod tests {
             name: "node".to_string(),
             address: address.to_string(),
             presence: presence.to_string(),
+            path: None,
+            relay: None,
+            latency_ms: None,
         };
         let before = [row("100.64.0.1", "online"), row("100.64.0.2", "online")];
         let after = [row("100.64.0.2", "offline"), row("100.64.0.3", "online")];
@@ -3618,6 +3667,144 @@ mod tests {
         );
     }
 
+    /// One peer of the profile `et-x` at one path.
+    fn path_peer(
+        path: lptr_transport::stack::PathKind,
+        relay: Option<&str>,
+        latency_ms: u32,
+    ) -> OverlayPeer {
+        OverlayPeer {
+            name: "node-b".to_string(),
+            address: "100.64.0.7".to_string(),
+            presence: "online".to_string(),
+            path: Some(path),
+            relay: relay.map(str::to_string),
+            latency_ms: Some(latency_ms),
+        }
+    }
+
+    /// The peers view of `et-x` after a snapshot with one relayed peer.
+    ///
+    /// The fields hold what the snapshot of a reporting node leaves.
+    fn view_after_a_relayed_snapshot() -> NetworkPeersView {
+        let relayed = path_peer(
+            lptr_transport::stack::PathKind::Relay,
+            Some("public-node"),
+            41,
+        );
+        NetworkPeersView {
+            params: Vec::new(),
+            profile: Some("et-x".to_string()),
+            reported: true,
+            state: "joined".to_string(),
+            rows: router::peer_rows(vec![relayed]),
+        }
+    }
+
+    /// The peer change of `et-x` with this state and these peers.
+    fn peers_change(state: &str, peers: Vec<OverlayPeer>) -> Change {
+        Change::OverlayPeers {
+            profile: "et-x".to_string(),
+            state: state.to_string(),
+            peers,
+        }
+    }
+
+    /// The lines of one apply. A row line gives its kind and its row. A
+    /// field line gives its name and its text value.
+    fn applied(
+        view: &mut NetworkPeersView,
+        change: &Change,
+    ) -> Vec<Result<(ChangeKind, NetworkPeerRow), (String, String)>> {
+        view.apply(change)
+            .expect("the change applies")
+            .into_iter()
+            .map(|line| match line {
+                ChangeBody::Row { kind, row } => Ok((kind, decode_body(&row).expect("a row"))),
+                ChangeBody::Field { field, value } => {
+                    Err((field, decode_body(&value).expect("a text value")))
+                }
+            })
+            .collect()
+    }
+
+    /// A relayed peer that turns direct gives one `updated` row.
+    ///
+    /// Falsification: compare the address alone in the `changed_from` of
+    /// `NetworkPeerRow`. The path change then gives no line and goes RED.
+    #[test]
+    fn a_path_change_gives_one_updated_row() {
+        let mut view = view_after_a_relayed_snapshot();
+        let direct = path_peer(lptr_transport::stack::PathKind::Direct, None, 3);
+        let lines = applied(&mut view, &peers_change("joined", vec![direct]));
+        assert_eq!(lines.len(), 1, "one line: {lines:?}");
+        let Ok((kind, row)) = &lines[0] else {
+            panic!("a row line: {lines:?}");
+        };
+        assert_eq!(*kind, ChangeKind::Updated);
+        assert_eq!(row.path.as_deref(), Some("direct"));
+        assert_eq!(row.relay, None);
+        assert_eq!(
+            row.latency_ms,
+            Some(3),
+            "the row carries the latency of the event"
+        );
+    }
+
+    /// A change of the latency alone gives no line. The next line then
+    /// carries the latency of its own event.
+    ///
+    /// Falsification: compare the whole row in the `changed_from` of
+    /// `NetworkPeerRow`. The latency change then gives a line and goes RED.
+    #[test]
+    fn a_latency_change_alone_gives_no_row() {
+        let mut view = view_after_a_relayed_snapshot();
+        let slower = path_peer(
+            lptr_transport::stack::PathKind::Relay,
+            Some("public-node"),
+            97,
+        );
+        let lines = applied(&mut view, &peers_change("joined", vec![slower]));
+        assert!(lines.is_empty(), "a latency change alone: {lines:?}");
+
+        let other_relay = path_peer(lptr_transport::stack::PathKind::Relay, Some("node-c"), 55);
+        let lines = applied(&mut view, &peers_change("joined", vec![other_relay]));
+        let rows: Vec<(ChangeKind, Option<String>, Option<u32>)> = lines
+            .into_iter()
+            .filter_map(Result::ok)
+            .map(|(kind, row)| (kind, row.relay, row.latency_ms))
+            .collect();
+        assert_eq!(
+            rows,
+            [(ChangeKind::Updated, Some("node-c".to_string()), Some(55))],
+            "a relay change gives one row with the latency of its event"
+        );
+    }
+
+    /// A `down` gives one `removed` row per peer and then the `state`
+    /// line with `stopped`.
+    ///
+    /// Falsification: emit the state line before the rows in the
+    /// `apply` of `NetworkPeersView`. The order assertion goes RED.
+    #[test]
+    fn a_down_gives_removed_rows_and_the_stopped_state() {
+        let mut view = view_after_a_relayed_snapshot();
+        let lines = applied(&mut view, &peers_change("stopped", Vec::new()));
+        assert_eq!(lines.len(), 2, "a removed row and a state line: {lines:?}");
+        match &lines[0] {
+            Ok((ChangeKind::Removed, row)) => {
+                assert_eq!(row.address, "100.64.0.7");
+                assert_eq!(row.path.as_deref(), Some("relay"), "the last values");
+            }
+            other => panic!("the removed row first: {other:?}"),
+        }
+        assert_eq!(
+            lines[1],
+            Err(("state".to_string(), "stopped".to_string())),
+            "the state line follows the rows"
+        );
+    }
+
     /// A stack whose node reports its peers gives the Service one change
     /// per report. The peer table of the Service holds the last report.
     pub(crate) struct ReportingStack {
@@ -3634,6 +3821,9 @@ mod tests {
                     name: format!("node-{address}"),
                     address: (*address).to_string(),
                     presence: "online".to_string(),
+                    path: None,
+                    relay: None,
+                    latency_ms: None,
                 })
                 .collect();
             let sink = self.sink.lock().expect("the sink");
@@ -3725,6 +3915,136 @@ mod tests {
             Some(1),
             "the table holds the last report"
         );
+    }
+
+    /// A stack whose live read gives fixed peers and that reports none.
+    struct LiveStack(Vec<OverlayPeer>);
+
+    impl lptr_transport::stack::NetworkStack for LiveStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+
+        fn peers_sync(&self) -> Vec<OverlayPeer> {
+            self.0.clone()
+        }
+
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async {
+                Err(lptr_transport::TransportError::Io {
+                    context: "dial".into(),
+                    source: std::io::Error::other("no dial in this stack"),
+                })
+            })
+        }
+
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(std::future::pending())
+        }
+
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// The snapshot of a reporting node takes the live latency.
+    ///
+    /// The last report holds the direct peer with no latency and a
+    /// relayed peer with the placeholder 501. The live read of the node
+    /// gives 3 and 2. The snapshot rows keep the kinds and the relay of
+    /// the report and carry the live values. A peer of the report that
+    /// the live read lacks keeps its own value.
+    ///
+    /// Falsification: take the rows of the report alone in the snapshot
+    /// of `NetworkPeersView`. The direct row then has no latency, and
+    /// the assertion goes RED.
+    #[tokio::test]
+    async fn the_peers_snapshot_takes_the_live_latency() {
+        use lptr_transport::stack::PathKind;
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let id = "easytier-00112233445566a1".to_string();
+        daemon
+            .network_registry()
+            .lock()
+            .expect("the registry")
+            .add(
+                id.clone(),
+                crate::network::NetworkType::Easytier,
+                "et-x".to_string(),
+                None,
+            )
+            .expect("the add");
+        let peer = |address: &str, path, relay: Option<&str>, latency_ms| OverlayPeer {
+            name: format!("node-{address}"),
+            address: address.to_string(),
+            presence: "online".to_string(),
+            path: Some(path),
+            relay: relay.map(str::to_string),
+            latency_ms,
+        };
+        let live = vec![
+            peer("100.64.0.7", PathKind::Direct, None, Some(3)),
+            peer("100.64.0.8", PathKind::Relay, Some("node-a"), Some(2)),
+        ];
+        assert!(daemon.insert_test_stack(id.clone(), Arc::new(LiveStack(live))));
+        daemon
+            .overlay_peers()
+            .lock()
+            .expect("the peer table")
+            .insert(
+                id.clone(),
+                PeerSet {
+                    state: "joined".to_string(),
+                    peers: vec![
+                        peer("100.64.0.7", PathKind::Direct, None, None),
+                        peer("100.64.0.8", PathKind::Relay, Some("node-a"), Some(501)),
+                        peer("100.64.0.9", PathKind::Relay, Some("node-a"), Some(9)),
+                    ],
+                },
+            );
+        let params = encode_body(&NetworkPeersParams {
+            network: "et-x".to_string(),
+        })
+        .expect("the params");
+        let mut view = NetworkPeersView::new(params);
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        let body = view
+            .snapshot(&daemon, &mut marks)
+            .await
+            .expect("the snapshot");
+        let result: NetworkPeersResult = decode_body(&body).expect("the peers");
+        let rows: Vec<(String, Option<String>, Option<u32>)> = result
+            .peers
+            .into_iter()
+            .map(|row| (row.address, row.path, row.latency_ms))
+            .collect();
+        let relay = Some("relay".to_string());
+        assert_eq!(
+            rows,
+            [
+                (
+                    "100.64.0.7".to_string(),
+                    Some("direct".to_string()),
+                    Some(3)
+                ),
+                ("100.64.0.8".to_string(), relay.clone(), Some(2)),
+                ("100.64.0.9".to_string(), relay, Some(9)),
+            ],
+            "the report rows with the live latency"
+        );
+        assert_eq!(result.state, "joined");
     }
 
     /// The follower of the host interfaces takes one reading at its start

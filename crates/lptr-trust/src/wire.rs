@@ -2564,10 +2564,24 @@ where
     }
     guard.disarm();
 
+    // The flow is complete at this end. The peer holds its stream until
+    // this end closes it. The close alert of the secure channel tells the
+    // peer on every transport. A transport that sends no FIN on a drop
+    // still carries the alert.
+    // A failed or slow close changes no record, so its result goes.
+    let close = tokio::io::AsyncWriteExt::shutdown(stream);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(CLOSE_WAIT_SECS), close).await;
+
     Ok(InitiatorResult::ended(request_id, FlowEnd::Linked)
         .with_triple(triple)
         .with_pick(true))
 }
+
+/// The bound of the close of the stream after a linked grant.
+///
+/// The close writes one short alert. A peer that reads nothing can hold
+/// that write, so the wait ends here and the flow still reports linked.
+const CLOSE_WAIT_SECS: u64 = 5;
 
 /// Run the initiator flow and record the first frame of the target.
 ///

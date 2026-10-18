@@ -485,3 +485,27 @@ error-service-io-write-file = tidak dapat menulis { $path }: { $error }
 error-service-io-remove-file = tidak dapat menghapus { $path }: { $error }
 error-service-tool-missing = { $tool } tidak ada di PATH; log layanan dibaca melalui alat tersebut
 error-service-busy = layanan tidak menerima koneksi. Mulai ulang dengan: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = URL rekan { $url } muncul dua kali
+msg-network-state = "{ $name }": { $state }
+msg-network-restarted = "{ $name }" dimulai ulang ({ $state })
+msg-network-sessions-closed = sesi ditutup: { $count }
+error-network-stopped = jaringan "{ $name }" berstatus stopped. Jalankan `lptr network up { $name }` untuk memulainya.
+msg-network-up-help = Mulai instans profil jaringan berstatus stopped.
+msg-network-down-help = Hentikan instans profil jaringan dan biarkan profil tetap berstatus stopped. Sesi melalui jaringan berakhir.
+msg-network-reconnect-help = Mulai ulang instans profil jaringan. Sesi melalui jaringan berakhir.
+msg-network-add-peer-help = URL rekan yang akan dihubungi. Ulangi opsi untuk menambahkan rekan lain. Tanpa rekan, profil menjadi simpul pertama jaringan.
+msg-network-set-help = Ubah bidang profil jaringan. Instans yang berjalan dimulai ulang, dan sesinya berakhir.
+msg-network-set-name-help = Nama tampilan baru profil.
+msg-network-set-secret-help = Baca rahasia jaringan baru dari stdin.
+msg-network-set-peer-help = URL rekan dalam daftar baru. Ulangi opsi untuk menambahkan rekan lain. Daftar ini menggantikan daftar yang tersimpan.
+msg-network-set-address-help = Alamat virtual baru: "auto" atau CIDR.
+msg-network-remove-help = Hapus profil jaringan beserta instans, folder status, dan catatan rutenya. Sesi melalui jaringan berakhir.
+usage-network-set-no-field = network set memerlukan setidaknya satu bidang: --name, --secret-stdin, --peer, atau --address
+msg-network-changed = diubah: { $fields }
+msg-network-peer-url = Rekan: { $url }
+msg-network-peer-status = Rekan: { $url } ({ $status })
+msg-network-peer-cause = Rekan: { $url } ({ $status }: { $cause })
+label-enabled = Diaktifkan
+header-path = JALUR

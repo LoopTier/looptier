@@ -9,12 +9,15 @@ use lptr::client::ClientError;
 use lptr::i18n::Catalog;
 use lptr::watch::{ListForm, WatchView, decode};
 use lptr_ipc::{
-    ChangeBody, NetworkAddResult, NetworkListResult, NetworkLocalResult, NetworkPeerRow,
-    NetworkPeersResult, NetworkShowResult,
+    ChangeBody, NetworkAddResult, NetworkLifecycleResult, NetworkListResult, NetworkLocalResult,
+    NetworkPeerDial, NetworkPeerRow, NetworkPeersResult, NetworkShowResult,
 };
 use std::fmt::Write;
 
 /// Print the `network list` output.
+///
+/// A profile without an address, such as a stopped one, prints `-` in
+/// the ADDRESS column.
 pub fn print_network_list(cat: &Catalog, result: &NetworkListResult) {
     println!(
         "{:<16} {:<12} {:<24} {}",
@@ -24,9 +27,14 @@ pub fn print_network_list(cat: &Catalog, result: &NetworkListResult) {
         cat.header_address()
     );
     for row in &result.networks {
+        let address = if row.address.is_empty() {
+            "-"
+        } else {
+            row.address.as_str()
+        };
         println!(
             "{:<16} {:<12} {:<24} {}",
-            row.id, row.network_type, row.state, row.address
+            row.id, row.network_type, row.state, address
         );
     }
 }
@@ -165,6 +173,18 @@ impl WatchView for NetworkLocalWatch {
     }
 }
 
+/// Print the `network show` output as JSON.
+///
+/// The document holds the keys of the reply, as stable English words,
+/// with the `kind` of the profile. The state words stay English.
+pub fn print_network_show_json(result: &NetworkShowResult) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::to_value(result).unwrap_or_default())
+            .unwrap_or_default()
+    );
+}
+
 /// Print the `network show` output.
 pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
     match result {
@@ -195,7 +215,59 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
             if !et.node_version.is_empty() {
                 println!("{}: {}", cat.get("label-version"), et.node_version);
             }
+            println!(
+                "{}: {}",
+                cat.get("label-enabled"),
+                if et.enabled { "true" } else { "false" }
+            );
+            if !et.address.is_empty() {
+                println!("{}: {}", cat.get("label-address"), et.address);
+            }
+            for peer in &et.peers {
+                println!("{}", peer_line(cat, peer));
+            }
         }
+    }
+}
+
+/// The line of one peer URL of `network show`.
+///
+/// The line carries the URL. With a running instance it carries the
+/// connector word of the URL. A URL that is not connected also carries
+/// its cause. The connector words stay English, as the state words do.
+fn peer_line(cat: &Catalog, peer: &NetworkPeerDial) -> String {
+    match (&peer.status, &peer.cause) {
+        (Some(status), Some(cause)) => cat.get3(
+            "msg-network-peer-cause",
+            "url",
+            &peer.url,
+            "status",
+            status,
+            "cause",
+            cause,
+        ),
+        (Some(status), None) => cat.get2(
+            "msg-network-peer-status",
+            "url",
+            &peer.url,
+            "status",
+            status,
+        ),
+        (None, _) => cat.get1("msg-network-peer-url", "url", &peer.url),
+    }
+}
+
+/// Print the result of `network set`.
+///
+/// The first line names the changed fields. A restart adds the restart
+/// line and the count of the closed Sessions.
+pub fn print_network_set(cat: &Catalog, result: &NetworkLifecycleResult) {
+    println!(
+        "{}",
+        cat.get1("msg-network-changed", "fields", &result.changed.join(", "))
+    );
+    if result.restarted {
+        print_network_lifecycle(cat, result, true);
     }
 }
 
@@ -231,24 +303,41 @@ pub fn network_peer_json(peer: &NetworkPeerRow) -> serde_json::Value {
     serde_json::to_value(peer).unwrap_or_default()
 }
 
-/// The headers of the columns of a peer: NAME, ADDRESS, and PRESENCE.
+/// The headers of the columns of a peer: NAME, ADDRESS, PRESENCE,
+/// PATH, and LATENCY.
 pub fn peer_headers(cat: &Catalog) -> Vec<String> {
     vec![
         cat.get("header-peer-name"),
         cat.header_address(),
         cat.get("header-presence"),
+        cat.get("header-path"),
+        cat.header_latency(),
     ]
 }
 
 /// The cells of one peer, in the order of [`peer_headers`].
 ///
 /// Every cell comes from the daemon of the network, so every cell holds
-/// its visible form.
+/// its visible form. The PATH cell reads `direct`, `relay`, or `relay`
+/// and the name of the next hop. The LATENCY cell reads the whole
+/// milliseconds as a bare integer, with no unit. A row without a value
+/// reads `-` in that cell.
 pub fn peer_cells(_cat: &Catalog, peer: &NetworkPeerRow) -> Vec<String> {
+    let path = match (peer.path.as_deref(), peer.relay.as_deref()) {
+        (None, _) => "-".to_string(),
+        (Some("relay"), Some(relay)) => format!("relay {relay}"),
+        (Some(kind), _) => kind.to_string(),
+    };
+    let latency = match peer.latency_ms {
+        Some(ms) => ms.to_string(),
+        None => "-".to_string(),
+    };
     vec![
         visible_one_line(&peer.name),
         visible_one_line(&peer.address),
         visible_one_line(&peer.presence),
+        visible_one_line(&path),
+        latency,
     ]
 }
 
@@ -307,46 +396,74 @@ pub fn format_network_peers(cat: &Catalog, result: &NetworkPeersResult) -> Strin
         return buf;
     }
 
-    let header_name = cat.get("header-peer-name");
-    let header_address = cat.header_address();
-    let header_presence = cat.get("header-presence");
-
-    let cells: Vec<(String, String, String)> = result
+    let headers = peer_headers(cat);
+    let rows: Vec<Vec<String>> = result
         .peers
         .iter()
-        .map(|peer| {
-            (
-                visible_one_line(&peer.name),
-                visible_one_line(&peer.address),
-                visible_one_line(&peer.presence),
-            )
-        })
+        .map(|peer| peer_cells(cat, peer))
         .collect();
 
-    let mut w_name = width_of(&header_name);
-    let mut w_address = width_of(&header_address);
-    for (name, address, _) in &cells {
-        w_name = w_name.max(width_of(name));
-        w_address = w_address.max(width_of(address));
+    // Each column but the last keeps the width of its widest cell.
+    let mut widths: Vec<usize> = headers.iter().map(|header| width_of(header)).collect();
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(width_of(cell));
+        }
     }
 
     let gap = " ".repeat(COLUMN_GAP);
-    let _ = writeln!(
-        buf,
-        "{}{gap}{}{gap}{}",
-        pad_to(&header_name, w_name),
-        pad_to(&header_address, w_address),
-        header_presence,
-    );
-    for (name, address, presence) in &cells {
-        let _ = writeln!(
-            buf,
-            "{}{gap}{}{gap}{presence}",
-            pad_to(name, w_name),
-            pad_to(address, w_address),
-        );
+    let line = |cells: &[String]| -> String {
+        let last = cells.len().saturating_sub(1);
+        cells
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| {
+                if index == last {
+                    cell.clone()
+                } else {
+                    pad_to(cell, widths[index])
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(&gap)
+    };
+    let _ = writeln!(buf, "{}", line(&headers));
+    for row in &rows {
+        let _ = writeln!(buf, "{}", line(row));
     }
     buf
+}
+
+/// Print the result of `network up`, `network down`, or `network
+/// reconnect`.
+///
+/// The first line names the profile and its state word. A restart
+/// says so. With `with_sessions` the line with the count of the closed
+/// Sessions follows.
+pub fn print_network_lifecycle(
+    cat: &Catalog,
+    result: &NetworkLifecycleResult,
+    with_sessions: bool,
+) {
+    let key = if result.restarted {
+        "msg-network-restarted"
+    } else {
+        "msg-network-state"
+    };
+    println!(
+        "{}",
+        cat.get2(key, "name", &result.name, "state", &result.state)
+    );
+    if with_sessions {
+        println!(
+            "{}",
+            cat.get1(
+                "msg-network-sessions-closed",
+                "count",
+                &result.sessions_closed.to_string()
+            )
+        );
+    }
 }
 
 /// Print the `network add` result.
@@ -375,9 +492,60 @@ mod tests {
                 name: "node".to_string(),
                 address: "198.51.100.2".to_string(),
                 presence: "online".to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             }],
             state: state.to_string(),
         }
+    }
+
+    /// The PATH and LATENCY cells of a direct, a relayed, and a row
+    /// without a path. A Tailscale row carries no path, so both cells
+    /// read `-`. The LATENCY cell holds the bare integer, with no unit.
+    ///
+    /// Falsification: print the kind alone in the PATH cell of
+    /// `peer_cells`. The relayed row then reads `relay` and goes RED.
+    /// Add the unit to the LATENCY cell, and the direct row goes RED.
+    #[test]
+    fn peer_cells_show_the_path_and_the_latency() {
+        let cat = Catalog::english();
+        let row = |path: Option<&str>, relay: Option<&str>, latency_ms| NetworkPeerRow {
+            name: "node".to_string(),
+            address: "198.51.100.2".to_string(),
+            presence: "online".to_string(),
+            path: path.map(str::to_string),
+            relay: relay.map(str::to_string),
+            latency_ms,
+        };
+        let tail = |peer: &NetworkPeerRow| peer_cells(&cat, peer)[3..].to_vec();
+        assert_eq!(tail(&row(Some("direct"), None, Some(3))), ["direct", "3"]);
+        assert_eq!(
+            tail(&row(Some("relay"), Some("public-node"), Some(41))),
+            ["relay public-node", "41"]
+        );
+        assert_eq!(tail(&row(None, None, None)), ["-", "-"]);
+        assert_eq!(
+            peer_headers(&cat)[3..],
+            ["PATH".to_string(), "LATENCY".to_string()],
+            "the two columns follow PRESENCE"
+        );
+        let text = format_network_peers(
+            &cat,
+            &NetworkPeersResult {
+                peers: vec![row(Some("relay"), Some("public-node"), Some(41))],
+                state: "joined".to_string(),
+            },
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[2].ends_with("PATH               LATENCY"),
+            "the header names both columns: {text}"
+        );
+        assert!(
+            lines[3].ends_with("relay public-node  41"),
+            "the row holds both cells: {text}"
+        );
     }
 
     /// An older daemon sends no state. The state is then empty, and the
@@ -434,11 +602,17 @@ mod tests {
                     name: "节点".to_string(),
                     address: "198.51.100.2".to_string(),
                     presence: "online".to_string(),
+                    path: None,
+                    relay: None,
+                    latency_ms: None,
                 },
                 NetworkPeerRow {
                     name: "node\u{1b}[31m".to_string(),
                     address: "198.51.100.3".to_string(),
                     presence: "offline".to_string(),
+                    path: None,
+                    relay: None,
+                    latency_ms: None,
                 },
             ],
             state: "joined".to_string(),
@@ -489,6 +663,9 @@ mod tests {
                 name: "node\u{1b}[31m\u{202e}A\nB".to_string(),
                 address: "198.51.100.2\u{1b}[32m\nC".to_string(),
                 presence: "online\u{1b}[33m\u{202e}D".to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             }],
             state: "joined".to_string(),
         };

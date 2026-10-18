@@ -298,6 +298,8 @@ async fn run(
                 tcp.abort();
             }
         }
+        // LoopTier patch: the aborted sockets of dropped handles go after their RST.
+        socket_allocator.remove_reset_sockets(&mut sockets);
         drop(sockets);
         drop(listeners);
         drop(iface);
@@ -319,7 +321,7 @@ impl Reactor {
     ) -> (Self, impl Future<Output = io::Result<()>> + Send) {
         let iface = Arc::new(Mutex::new(iface));
         let notify = Arc::new(Notify::new());
-        let socket_allocator = SocketAlloctor::new(buffer_size);
+        let socket_allocator = SocketAlloctor::new(buffer_size, notify.clone());
         let tcp_listeners = Arc::new(Mutex::new(TcpListenerRegistry::default()));
         let fut = run(
             async_device,

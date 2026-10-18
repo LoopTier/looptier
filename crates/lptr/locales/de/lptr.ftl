@@ -494,3 +494,27 @@ error-service-io-write-file = { $path } kann nicht geschrieben werden: { $error 
 error-service-io-remove-file = { $path } kann nicht entfernt werden: { $error }
 error-service-tool-missing = { $tool } ist nicht im PATH; das Dienstprotokoll wird mit diesem Werkzeug gelesen
 error-service-busy = der Dienst hat die Verbindung nicht angenommen. Starte ihn neu mit: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = die Peer-URL { $url } wird zweimal angegeben
+msg-network-state = "{ $name }": { $state }
+msg-network-restarted = Netzwerk "{ $name }" neu gestartet ({ $state })
+msg-network-sessions-closed = geschlossene Sitzungen: { $count }
+error-network-stopped = das Netzwerk "{ $name }" ist im Zustand stopped. Führe `lptr network up { $name }` aus, um es zu starten.
+msg-network-up-help = Starte die Instanz eines Netzwerkprofils im Zustand stopped.
+msg-network-down-help = Stoppe die Instanz eines Netzwerkprofils und lasse das Profil im Zustand stopped. Sitzungen über das Netzwerk werden beendet.
+msg-network-reconnect-help = Starte die Instanz eines Netzwerkprofils neu. Sitzungen über das Netzwerk werden beendet.
+msg-network-add-peer-help = Eine Peer-URL, zu der eine Verbindung hergestellt werden soll. Wiederhole die Option für weitere Peers. Ohne einen Peer ist das Profil der erste Knoten im Netzwerk.
+msg-network-set-help = Ändere die Felder eines Netzwerkprofils. Eine laufende Instanz wird neu gestartet und ihre Sitzungen werden beendet.
+msg-network-set-name-help = Der neue Anzeigename des Profils.
+msg-network-set-secret-help = Lies das neue Netzwerk-Secret von stdin.
+msg-network-set-peer-help = Eine Peer-URL der neuen Liste. Wiederhole die Option für weitere Peers. Die Liste ersetzt die gespeicherte Liste.
+msg-network-set-address-help = Die neue virtuelle Adresse: "auto" oder ein CIDR.
+msg-network-remove-help = Entferne ein Netzwerkprofil, seine Instanz, seinen Zustandsordner und seine Routeneinträge. Sitzungen über das Netzwerk werden beendet.
+usage-network-set-no-field = network set benötigt mindestens ein Feld: --name, --secret-stdin, --peer oder --address
+msg-network-changed = geändert: { $fields }
+msg-network-peer-url = Peer: { $url }
+msg-network-peer-status = Peer: { $url } ({ $status })
+msg-network-peer-cause = Peer: { $url } ({ $status }: { $cause })
+label-enabled = Aktiviert
+header-path = PFAD

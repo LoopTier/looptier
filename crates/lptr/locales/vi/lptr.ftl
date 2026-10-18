@@ -493,3 +493,27 @@ error-service-io-write-file = không thể ghi { $path }: { $error }
 error-service-io-remove-file = không thể xóa { $path }: { $error }
 error-service-tool-missing = { $tool } không có trong PATH; nhật ký dịch vụ được đọc qua công cụ đó
 error-service-busy = dịch vụ không chấp nhận kết nối. Hãy khởi động lại bằng: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = URL thiết bị ngang hàng { $url } xuất hiện hai lần
+msg-network-state = "{ $name }": { $state }
+msg-network-restarted = đã khởi động lại "{ $name }" ({ $state })
+msg-network-sessions-closed = số phiên đã kết thúc: { $count }
+error-network-stopped = mạng "{ $name }" đang ở trạng thái stopped. Hãy chạy `lptr network up { $name }` để khởi động mạng.
+msg-network-up-help = Khởi động thực thể của hồ sơ mạng đang ở trạng thái stopped.
+msg-network-down-help = Dừng thực thể của hồ sơ mạng và giữ nó ở trạng thái stopped. Các phiên qua mạng sẽ kết thúc.
+msg-network-reconnect-help = Khởi động lại thực thể của hồ sơ mạng. Các phiên qua mạng sẽ kết thúc.
+msg-network-add-peer-help = Một URL thiết bị ngang hàng để kết nối. Lặp lại cờ để thêm thiết bị ngang hàng. Nếu không có thiết bị ngang hàng, hồ sơ là nút đầu tiên của mạng.
+msg-network-set-help = Thay đổi các trường của hồ sơ mạng. Thực thể đang chạy sẽ khởi động lại và các phiên của nó sẽ kết thúc.
+msg-network-set-name-help = Tên hiển thị mới của hồ sơ.
+msg-network-set-secret-help = Đọc bí mật mạng mới từ stdin.
+msg-network-set-peer-help = Một URL thiết bị ngang hàng trong danh sách mới. Lặp lại cờ để thêm thiết bị ngang hàng. Danh sách mới thay thế danh sách đã lưu.
+msg-network-set-address-help = Địa chỉ ảo mới: "auto" hoặc CIDR.
+msg-network-remove-help = Xóa hồ sơ mạng cùng với thực thể, thư mục trạng thái và các bản ghi định tuyến. Các phiên qua mạng sẽ kết thúc.
+usage-network-set-no-field = network set cần ít nhất một trường: --name, --secret-stdin, --peer hoặc --address
+msg-network-changed = đã thay đổi: { $fields }
+msg-network-peer-url = Thiết bị ngang hàng: { $url }
+msg-network-peer-status = Thiết bị ngang hàng: { $url } ({ $status })
+msg-network-peer-cause = Thiết bị ngang hàng: { $url } ({ $status }: { $cause })
+label-enabled = Đã bật
+header-path = ĐƯỜNG DẪN

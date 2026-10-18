@@ -979,19 +979,8 @@ async fn closed_pipe_plain_forms() {
 
 // -- Over an EasyTier network ------------------------------------------------
 
-/// The virtual address of the seed profile.
 #[cfg(feature = "net-easytier")]
-const SEED_ADDR: &str = "198.51.100.1";
-
-/// The virtual address of the joiner profile.
-#[cfg(feature = "net-easytier")]
-const JOIN_ADDR: &str = "198.51.100.2";
-
-/// The overlay port of a seed profile.
-///
-/// The value matches the listener port of the embedded stack.
-#[cfg(feature = "net-easytier")]
-const SEED_PORT: u16 = 21010;
+use common::easytier::{JOIN_ADDR, SEED_ADDR, seed_port};
 
 /// The rounds of the overlay case.
 #[cfg(feature = "net-easytier")]
@@ -1217,12 +1206,13 @@ async fn overlay_within_one_second() {
     assert!(
         poll_seconds(15, || std::net::TcpStream::connect((
             "127.0.0.1",
-            SEED_PORT
+            seed_port()
         ))
         .is_ok()),
-        "the seed profile must open a listener on port {SEED_PORT}"
+        "the seed profile must open a listener on port {}",
+        seed_port()
     );
-    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let peer_url = format!("tcp://127.0.0.1:{}", seed_port());
     add_easytier_profile(target_dir.path(), "et-b", JOIN_ADDR, Some(&peer_url));
     for (dir, name, address) in [
         (controller.dir(), "et-a", JOIN_ADDR),

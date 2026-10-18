@@ -2856,3 +2856,168 @@ async fn a_closed_peer_at_a_write_names_the_end() {
         failures.join("\n")
     );
 }
+
+// ---------------------------------------------------------------------------
+// The end of a grant over a transport without a FIN
+// ---------------------------------------------------------------------------
+
+/// A connection whose drop tells the peer nothing.
+///
+/// The drop forgets the connection under the wrapper, so the peer reads
+/// no end of stream. A data plane that removes its socket in silence
+/// behaves so. A `shutdown` still reaches the peer as an end of stream.
+/// It stands for the close alert that a flow sends on purpose.
+struct NoFinOnDrop {
+    /// The connection under the wrapper, until the drop.
+    inner: Option<DuplexStream>,
+}
+
+impl NoFinOnDrop {
+    /// The connection under the wrapper.
+    fn inner(&mut self) -> std::pin::Pin<&mut DuplexStream> {
+        std::pin::Pin::new(
+            self.inner
+                .as_mut()
+                .expect("the connection stays until the drop"),
+        )
+    }
+}
+
+impl Drop for NoFinOnDrop {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            std::mem::forget(inner);
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for NoFinOnDrop {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().inner().poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for NoFinOnDrop {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.get_mut().inner().poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().inner().poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().inner().poll_shutdown(cx)
+    }
+}
+
+/// A linked grant ends the responder at once over a transport without
+/// a FIN.
+///
+/// Both production runners take part: the responder allows, and the
+/// dialer picks the true card. The dialer end of the connection forgets
+/// itself on the drop. The verification window is 8 s. The responder
+/// must end `linked` within 2 s of the end of the dialer.
+///
+/// Falsification: remove the close of the stream in
+/// `run_grant_initiator` of `lptr-trust/src/wire.rs`. The responder then
+/// holds the stream to the end of its window, and the time assertion
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_grant_ends_the_responder_without_a_fin() {
+    /// The window of the verification of this case.
+    const WINDOW: Duration = Duration::from_secs(8);
+    /// The longest time from the end of the dialer to the responder end.
+    const END_BOUND: Duration = Duration::from_secs(2);
+
+    let responder_point = make_point();
+    let dialer_point = make_point();
+    let responder_stores = make_stores(&responder_point.id);
+    let dialer_stores = make_stores(&dialer_point.id);
+    for stores in [&responder_stores, &dialer_stores] {
+        stores
+            .manager
+            .lock()
+            .expect("the manager lock must hold")
+            .set_verification_window(WINDOW);
+    }
+    let (mut responder_io, dialer_io) = duplex(DUPLEX_SIZE);
+    let mut dialer_io = NoFinOnDrop {
+        inner: Some(dialer_io),
+    };
+    let responder_outcome = outcome_with(&dialer_point, Some(MATERIAL));
+    let dialer_outcome = outcome_with(&responder_point, Some(MATERIAL));
+    let responder_manager = Arc::clone(&responder_stores.manager);
+
+    let responder = tokio::spawn(async move {
+        let flow = wire::run_responder_with_verify_hook(
+            &mut responder_io,
+            responder_outcome,
+            "Responder",
+            &responder_manager,
+            async { ResponderDecision::Allow },
+            |_id, _cards, _true_index| std::future::pending::<Option<usize>>(),
+            |_id: &str| Ok(()),
+            |_id, _triple| {},
+            || async {},
+            || async { Ok(()) },
+        )
+        .await;
+        (std::time::Instant::now(), flow.map(|result| result.end))
+    });
+
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let dialer = tokio::time::timeout(
+        WINDOW + END_BOUND,
+        wire::run_initiator_with_pick(
+            &mut dialer_io,
+            dialer_outcome,
+            &responder_point.id,
+            "Dialer",
+            LinkKind::Grant,
+            &dialer_stores.manager,
+            cancel_rx,
+            |_| {},
+            |_, _| {},
+            |_id, _cards, true_index| async move { Some(true_index) },
+        ),
+    )
+    .await;
+    let dialer_end = std::time::Instant::now();
+    drop(dialer_io);
+    let dialer = dialer
+        .expect("the dialer ends inside the window")
+        .map(|result| result.end);
+    assert!(
+        matches!(dialer, Ok(FlowEnd::Linked)),
+        "the dialer ends linked: {dialer:?}"
+    );
+
+    let (responder_end, responder) = tokio::time::timeout(WINDOW + END_BOUND, responder)
+        .await
+        .expect("the responder ends inside the window")
+        .expect("the responder task must not panic");
+    let after = responder_end.saturating_duration_since(dialer_end);
+    assert!(
+        matches!(responder, Ok(FlowEnd::Linked)),
+        "the responder ends linked: {responder:?}"
+    );
+    assert!(
+        after < END_BOUND,
+        "the responder ends {after:?} after the dialer, not within {END_BOUND:?}"
+    );
+}

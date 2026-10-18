@@ -496,3 +496,27 @@ error-service-io-write-file = nie można zapisać { $path }: { $error }
 error-service-io-remove-file = nie można usunąć { $path }: { $error }
 error-service-tool-missing = { $tool } nie znajduje się w PATH; dziennik usługi jest odczytywany za pomocą tego narzędzia
 error-service-busy = usługa nie przyjęła połączenia. Uruchom ją ponownie za pomocą: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = adres URL węzła { $url } występuje dwukrotnie
+msg-network-state = „{ $name }”: { $state }
+msg-network-restarted = uruchomiono ponownie „{ $name }” ({ $state })
+msg-network-sessions-closed = zamknięte sesje: { $count }
+error-network-stopped = sieć „{ $name }” ma stan stopped. Aby ją uruchomić, wykonaj `lptr network up { $name }`.
+msg-network-up-help = uruchom instancję profilu sieciowego o stanie stopped.
+msg-network-down-help = zatrzymaj instancję profilu sieciowego i pozostaw ją w stanie stopped. Sesje przez tę sieć zostaną zakończone.
+msg-network-reconnect-help = uruchom ponownie instancję profilu sieciowego. Sesje przez tę sieć zostaną zakończone.
+msg-network-add-peer-help = adres URL węzła, z którym należy się połączyć. Powtórz flagę, aby dodać kolejne węzły. Bez węzła profil jest pierwszym węzłem sieci.
+msg-network-set-help = zmień pola profilu sieciowego. Działająca instancja zostanie uruchomiona ponownie, a jej sesje zostaną zakończone.
+msg-network-set-name-help = nowa nazwa wyświetlana profilu.
+msg-network-set-secret-help = odczytaj nowy sekret sieci ze standardowego wejścia.
+msg-network-set-peer-help = adres URL węzła na nowej liście. Powtórz flagę, aby dodać kolejne węzły. Ta lista zastąpi zapisaną listę.
+msg-network-set-address-help = nowy adres wirtualny: "auto" albo CIDR.
+msg-network-remove-help = usuń profil sieciowy wraz z jego instancją, folderem stanu i wpisami tras. Sesje przez tę sieć zostaną zakończone.
+usage-network-set-no-field = network set wymaga co najmniej jednego pola: --name, --secret-stdin, --peer lub --address
+msg-network-changed = zmieniono: { $fields }
+msg-network-peer-url = Węzeł: { $url }
+msg-network-peer-status = Węzeł: { $url } ({ $status })
+msg-network-peer-cause = Węzeł: { $url } ({ $status }: { $cause })
+label-enabled = Włączony
+header-path = ŚCIEŻKA

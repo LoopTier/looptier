@@ -522,6 +522,9 @@ impl ReportingStack {
                 name: format!("node-{}", address.rsplit('.').next().unwrap_or("x")),
                 address: (*address).to_string(),
                 presence: "online".to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             })
             .collect::<Vec<_>>();
         *self.node.lock().expect("the node") = (state.clone(), peers.clone());
@@ -960,7 +963,7 @@ async fn six_commands_form() {
             assert_eq!(change["row"]["address"], new.as_str(), "{change}");
             assert_eq!(
                 object_keys(&change["row"]),
-                keys(&["name", "address", "presence"]),
+                keys(&["name", "address", "presence", "path", "relay", "latency_ms"]),
                 "the row of the one-shot --json"
             );
             let state = check_change_line(&watch.next(START_BOUND).1);

@@ -487,3 +487,27 @@ error-service-io-write-file = { $path } yazılamıyor: { $error }
 error-service-io-remove-file = { $path } kaldırılamıyor: { $error }
 error-service-tool-missing = { $tool } PATH üzerinde değil; hizmet günlüğü bu araç üzerinden okunur
 error-service-busy = hizmet bağlantıyı kabul etmedi. Şununla yeniden başlatın: lptr service run
+
+# The management of an EasyTier network
+usage-network-duplicate-peer = eş URL'si { $url } iki kez görünüyor
+msg-network-state = "{ $name }": { $state }
+msg-network-restarted = "{ $name }" yeniden başlatıldı ({ $state })
+msg-network-sessions-closed = sonlandırılan oturum sayısı: { $count }
+error-network-stopped = "{ $name }" ağı stopped durumunda. Başlatmak için `lptr network up { $name }` komutunu çalıştırın.
+msg-network-up-help = stopped durumundaki bir ağ profilinin örneğini başlatın.
+msg-network-down-help = Bir ağ profilinin örneğini durdurun ve stopped durumunda tutun. Ağdaki oturumlar sona erer.
+msg-network-reconnect-help = Bir ağ profilinin örneğini yeniden başlatın. Ağdaki oturumlar sona erer.
+msg-network-add-peer-help = Bağlanılacak bir eş URL'si. Daha fazla eş için seçeneği tekrarlayın. Eş yoksa profil, ağın ilk düğümüdür.
+msg-network-set-help = Bir ağ profilinin alanlarını değiştirin. Çalışan örnek yeniden başlatılır ve oturumları sona erer.
+msg-network-set-name-help = Profilin yeni görünen adı.
+msg-network-set-secret-help = Yeni ağ gizli değerini stdin üzerinden okuyun.
+msg-network-set-peer-help = Yeni listedeki bir eş URL'si. Daha fazla eş için seçeneği tekrarlayın. Liste, kayıtlı listenin yerini alır.
+msg-network-set-address-help = Yeni sanal adres: "auto" veya bir CIDR.
+msg-network-remove-help = Bir ağ profilini örneği, durum klasörü ve rota kayıtlarıyla birlikte kaldırın. Ağdaki oturumlar sona erer.
+usage-network-set-no-field = network set için en az bir alan gerekir: --name, --secret-stdin, --peer veya --address
+msg-network-changed = değiştirildi: { $fields }
+msg-network-peer-url = Eş: { $url }
+msg-network-peer-status = Eş: { $url } ({ $status })
+msg-network-peer-cause = Eş: { $url } ({ $status }: { $cause })
+label-enabled = Etkin
+header-path = YOL
