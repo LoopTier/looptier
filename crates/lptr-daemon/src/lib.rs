@@ -741,6 +741,18 @@ pub struct Daemon {
     /// A node with a peer subscription fills its entry. The lock guards
     /// the entry and the publish of its change event.
     overlay_peers: Arc<Mutex<HashMap<String, watch::PeerSet>>>,
+    /// The lifecycle locks of the network profiles, one per profile ID.
+    ///
+    /// A stop, a start, a restart, a removal, and the rejoin of one
+    /// profile hold its lock from the read of the enabled flag to the
+    /// insert or the removal of the stack. Two commands on one profile
+    /// therefore run one after the other, and a command never crosses
+    /// the rejoin of the profile.
+    profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The holds of a join, by profile ID. A unit test parks the join
+    /// of a profile at the hold until it drops the sender.
+    #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+    join_holds: Mutex<HashMap<String, tokio::sync::oneshot::Receiver<()>>>,
     /// The next open of the kernel source of the host interface events
     /// fails. Test use only.
     #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
@@ -2132,6 +2144,9 @@ impl Daemon {
             probe_count: std::sync::atomic::AtomicU64::new(0),
             local_watch: Mutex::new(std::sync::Weak::new()),
             overlay_peers: Arc::new(Mutex::new(HashMap::new())),
+            profile_locks: Mutex::new(HashMap::new()),
+            #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+            join_holds: Mutex::new(HashMap::new()),
             #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
             local_open_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
@@ -3265,6 +3280,11 @@ impl Daemon {
                 break;
             }
             log_profile_name(&profile.id, &profile.display_name);
+            // The lock of the profile stands from the flag read to the
+            // insert of the stack. A command on the profile waits for
+            // it, so a stop never crosses the join.
+            let lock = self.profile_lock(&profile.id);
+            let _guard = lock.lock().await;
 
             // A stopped profile starts no stack. The check comes before
             // the type check.
@@ -3353,13 +3373,18 @@ impl Daemon {
         }
         #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
         {
-            // A unit test hands the path the result of a join.
+            // A unit test hands the path the result of a join. It can
+            // also park the join at a hold.
             #[cfg(test)]
             let injected = self.take_rejoin_result(&profile.id);
             #[cfg(not(test))]
             let injected: Option<RejoinResult> = None;
             let result: RejoinResult = match injected {
-                Some(result) => result,
+                Some(result) => {
+                    #[cfg(test)]
+                    self.wait_at_join_hold(&profile.id).await;
+                    result
+                }
                 None => self.join_from_file(profile, data_dir).await?,
             };
             match result {
@@ -3595,16 +3620,52 @@ impl Daemon {
         true
     }
 
-    /// Stop one profile: close its Sessions, close its stack, clear the
-    /// enabled flag, and record the stopped state.
+    /// The lifecycle lock of one profile.
     ///
-    /// The Session close waits for the end of the connections under
+    /// The first call of a profile ID makes its lock. The lock stays
+    /// until the removal of the profile.
+    fn profile_lock(&self, profile_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .profile_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(locks.entry(profile_id.to_string()).or_default())
+    }
+
+    /// Read the enabled flag of one profile from its file entry.
+    ///
+    /// A profile without a file entry reads as enabled.
+    fn profile_enabled(&self, profile_id: &str) -> Result<bool, String> {
+        let reg = self
+            .network_registry()
+            .lock()
+            .map_err(|_| "lock poisoned".to_string())?;
+        Ok(reg.file_profile(profile_id).is_none_or(|fp| fp.enabled))
+    }
+
+    /// Report whether the overlay state holds a stack of one profile.
+    fn has_stack(&self, profile_id: &str) -> bool {
+        self.overlay_state
+            .lock()
+            .is_ok_and(|os| os.stacks.contains_key(profile_id))
+    }
+
+    /// Stop one profile: close its Sessions, close its stack, record
+    /// the stopped state, and clear the enabled flag.
+    ///
+    /// The call holds the lifecycle lock of the profile. A stopped
+    /// profile without a stack changes nothing. The Session close
+    /// waits for the end of the connections under
     /// [`SESSION_STOP_WAIT`]. The peer then reads the end before the
     /// stack goes. The answer is the number of Sessions that the stop
-    /// closed. A
-    /// profile without a stack keeps the same path, so a profile in the
-    /// error state stops too.
+    /// closed. A profile without a stack keeps the same path, so a
+    /// profile in the error state stops too.
     pub async fn stop_profile(self: &Arc<Self>, profile_id: &str) -> Result<u32, String> {
+        let lock = self.profile_lock(profile_id);
+        let _guard = lock.lock().await;
+        if !self.profile_enabled(profile_id)? && !self.has_stack(profile_id) {
+            return Ok(0);
+        }
         let closed = self
             .close_sessions_of_profile(profile_id, SESSION_STOP_WAIT)
             .await
@@ -3614,9 +3675,11 @@ impl Daemon {
             .network_registry()
             .lock()
             .map_err(|_| "lock poisoned".to_string())?;
+        // The state is the truth of the memory: no stack runs. The
+        // flag write can fail, and the state still reads stopped.
+        reg.set_state(profile_id, network::NetworkState::Stopped, None);
         reg.set_enabled(profile_id, false)
             .map_err(|e| format!("registry write: {e}"))?;
-        reg.set_state(profile_id, network::NetworkState::Stopped, None);
         lptr_log::emit!(
             lptr_log::catalog::PROFILE_STOPPED,
             profile = profile_id,
@@ -3627,16 +3690,34 @@ impl Daemon {
 
     /// Start one profile: set the enabled flag and start its stack.
     ///
+    /// The call holds the lifecycle lock of the profile. A profile with
+    /// the flag changes nothing and answers [`StartOutcome::Running`].
     /// On success the state reads joining. On failure the flag stays
     /// set, the state reads error, and the answer names the cause.
-    pub async fn start_profile(self: &Arc<Self>, profile_id: &str) -> Result<(), String> {
+    pub async fn start_profile(self: &Arc<Self>, profile_id: &str) -> Result<StartOutcome, String> {
+        let lock = self.profile_lock(profile_id);
+        let _guard = lock.lock().await;
+        if self.profile_enabled(profile_id)? {
+            return Ok(StartOutcome::Running);
+        }
+        self.start_stack_locked(profile_id).await?;
+        Ok(StartOutcome::Started)
+    }
+
+    /// Set the enabled flag and start the stack of one profile.
+    ///
+    /// The caller holds the lifecycle lock of the profile. A flag that
+    /// is set gets no write.
+    async fn start_stack_locked(self: &Arc<Self>, profile_id: &str) -> Result<(), String> {
         let (profile, data_dir) = {
             let mut reg = self
                 .network_registry()
                 .lock()
                 .map_err(|_| "lock poisoned".to_string())?;
-            reg.set_enabled(profile_id, true)
-                .map_err(|e| format!("registry write: {e}"))?;
+            if reg.file_profile(profile_id).is_some_and(|fp| !fp.enabled) {
+                reg.set_enabled(profile_id, true)
+                    .map_err(|e| format!("registry write: {e}"))?;
+            }
             let profile = reg
                 .profiles()
                 .into_iter()
@@ -3668,16 +3749,33 @@ impl Daemon {
     /// Two: close its stack. Three: start a new stack with a fresh
     /// instance.
     ///
-    /// The answer is the number of Sessions that the restart closed. A
-    /// failed start leaves the flag set, records the error state, and
-    /// names the cause. The peers see a leave and a join.
-    pub async fn restart_profile(self: &Arc<Self>, profile_id: &str) -> Result<u32, String> {
+    /// The call holds the lifecycle lock of the profile. A stopped
+    /// profile changes nothing and answers `None`. The answer is else
+    /// the number of Sessions that the restart closed. A failed start
+    /// leaves the flag set, records the error state, and names the
+    /// cause. The peers see a leave and a join.
+    pub async fn restart_profile(
+        self: &Arc<Self>,
+        profile_id: &str,
+    ) -> Result<Option<u32>, String> {
+        let lock = self.profile_lock(profile_id);
+        let _guard = lock.lock().await;
+        if !self.profile_enabled(profile_id)? {
+            return Ok(None);
+        }
+        self.restart_locked(profile_id).await.map(Some)
+    }
+
+    /// Run the three steps of a restart.
+    ///
+    /// The caller holds the lifecycle lock of the profile.
+    async fn restart_locked(self: &Arc<Self>, profile_id: &str) -> Result<u32, String> {
         let closed = self
             .close_sessions_of_profile(profile_id, SESSION_STOP_WAIT)
             .await
             .map_err(|e| e.to_string())?;
         self.close_profile_stack(profile_id, "joining").await;
-        self.start_profile(profile_id).await?;
+        self.start_stack_locked(profile_id).await?;
         Ok(closed)
     }
 
@@ -6873,9 +6971,22 @@ type RejoinResult = Result<Arc<dyn lptr_transport::stack::NetworkStack>, String>
 #[derive(Debug)]
 enum ProfileStartError {
     /// The service shuts down, so no stack enters the overlay state.
+    #[cfg_attr(
+        not(any(feature = "net-tailscale", feature = "net-easytier")),
+        allow(dead_code)
+    )]
     ShuttingDown,
     /// The join failed, with its cause.
     Failed(String),
+}
+
+/// The outcome of [`Daemon::start_profile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartOutcome {
+    /// The profile was stopped, and its stack started.
+    Started,
+    /// The profile had the enabled flag, so nothing changed.
+    Running,
 }
 
 /// Whether this build can start a stack of one network type.
@@ -6916,6 +7027,28 @@ impl Daemon {
     /// Take the result that a unit test set for `profile_id`.
     fn take_rejoin_result(&self, profile_id: &str) -> Option<RejoinResult> {
         self.rejoin_results.lock().ok()?.remove(profile_id)
+    }
+
+    /// Park the next injected join of `profile_id` until the answer
+    /// drops.
+    fn hold_join(&self, profile_id: &str) -> tokio::sync::oneshot::Sender<()> {
+        let (release, hold) = tokio::sync::oneshot::channel();
+        if let Ok(mut holds) = self.join_holds.lock() {
+            holds.insert(profile_id.to_string(), hold);
+        }
+        release
+    }
+
+    /// Wait at the hold of `profile_id`, when a test armed one.
+    async fn wait_at_join_hold(&self, profile_id: &str) {
+        let hold = self
+            .join_holds
+            .lock()
+            .ok()
+            .and_then(|mut holds| holds.remove(profile_id));
+        if let Some(hold) = hold {
+            let _ = hold.await;
+        }
     }
 }
 
@@ -7568,6 +7701,168 @@ mod tests {
                 .iter()
                 .any(|(level, _)| *level == tracing::Level::WARN),
             "no profile failed: {lines:?}"
+        );
+    }
+
+    /// A stack double that holds no node. Every call answers the empty
+    /// or the closed form.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    struct IdleStack;
+
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    impl lptr_transport::stack::NetworkStack for IdleStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn is_closed(&self) -> bool {
+            true
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// Add one enabled EasyTier or Tailscale profile and return its ID.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    fn add_overlay_profile(daemon: &Daemon, suffix: &str) -> String {
+        let (network_type, kind) = if cfg!(feature = "net-easytier") {
+            (network::NetworkType::Easytier, "easytier")
+        } else {
+            (network::NetworkType::Tailscale, "tailscale")
+        };
+        let id = format!("{kind}-{suffix}");
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(id.clone(), network_type, format!("net-{suffix}"), None)
+            .unwrap();
+        id
+    }
+
+    /// A stop during the join of the rejoin waits for the join, and it
+    /// then closes the new stack.
+    ///
+    /// The rejoin of one enabled profile parks at the join hold. A stop
+    /// of the profile starts while the join waits. The stop must take
+    /// the lifecycle lock of the profile, so it runs after the join
+    /// lands. The end state is the one that the stop asked for: no
+    /// stack, the flag off, the state stopped.
+    ///
+    /// Falsification: drop the lock guard of `rejoin_saved_profiles`.
+    /// The stop then runs during the join, and the join inserts the
+    /// stack after the stop. The stack assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_the_rejoin_ends_in_the_stopped_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = add_overlay_profile(&daemon, "00112233445566cc");
+        daemon.set_rejoin_result(&id, Ok(Arc::new(IdleStack)));
+        let release = daemon.hold_join(&id);
+
+        let rejoin = {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move { daemon.rejoin_saved_profiles().await })
+        };
+        // The rejoin holds the lock and waits at the hold. The stop
+        // then queues behind the lock.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let stop = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            tokio::spawn(async move { daemon.stop_profile(&id).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !stop.is_finished(),
+            "the stop waits for the lock while the join runs"
+        );
+        drop(release);
+        rejoin.await.unwrap();
+        let closed = stop.await.unwrap().expect("the stop succeeds");
+        assert_eq!(closed, 0, "no Session ran over the profile");
+
+        assert!(
+            !daemon.has_stack(&id),
+            "the stop closed the stack of the join"
+        );
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(
+            !registry.file_profile(&id).unwrap().enabled,
+            "the flag is off"
+        );
+        assert_eq!(
+            registry.find_by_name(&id).unwrap().state,
+            network::NetworkState::Stopped
+        );
+    }
+
+    /// Two starts of one stopped profile start one stack.
+    ///
+    /// Both calls begin at once. One takes the lock, sets the flag, and
+    /// joins. The other waits, reads the flag, and changes nothing.
+    ///
+    /// Falsification: drop the lock guard of `start_profile`. Both
+    /// calls then read the flag off and both join. The second join has
+    /// no injected result, so it runs the real join and fails. The
+    /// outcome assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_starts_of_one_stopped_profile_start_one_stack() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = add_overlay_profile(&daemon, "00112233445566dd");
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .set_enabled(&id, false)
+            .unwrap();
+        daemon.set_rejoin_result(&id, Ok(Arc::new(IdleStack)));
+        let release = daemon.hold_join(&id);
+
+        let first = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            tokio::spawn(async move { daemon.start_profile(&id).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let second = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            tokio::spawn(async move { daemon.start_profile(&id).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(release);
+        let first = first.await.unwrap().expect("the first start succeeds");
+        let second = second.await.unwrap().expect("the second start succeeds");
+        assert_eq!(first, StartOutcome::Started);
+        assert_eq!(second, StartOutcome::Running);
+        assert!(daemon.has_stack(&id), "one stack runs");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(
+            registry.file_profile(&id).unwrap().enabled,
+            "the flag is on"
         );
     }
 

@@ -177,10 +177,23 @@ pub struct EasytierNode {
     /// close a second time, on its own thread. The service would then
     /// wait for the full close at the end of the process.
     close_started: std::sync::atomic::AtomicBool,
-    /// The peer observers of the peer watches of this node.
+    /// The peer watches of this node: the observer and the thread of
+    /// each watch.
     ///
-    /// The close drops them. The thread of each watch then ends.
-    peer_observers: Mutex<Vec<easytier_core::events::PeerObserverHandle>>,
+    /// The close drops the observers and joins the threads. A notice
+    /// that waits in a channel at the close still reaches its sink
+    /// before the join ends. No report of a watch therefore comes
+    /// after the close.
+    peer_observers: Mutex<Vec<PeerWatch>>,
+}
+
+/// One peer watch of a node: its observer and the thread that follows
+/// the notices.
+struct PeerWatch {
+    /// The observer of the core. Its drop closes the channel.
+    observer: easytier_core::events::PeerObserverHandle,
+    /// The thread that carries the notices to the sink.
+    thread: std::thread::JoinHandle<()>,
 }
 
 /// The bound for the start check in [`EasytierNode::join`].
@@ -825,13 +838,13 @@ impl NetworkStack for EasytierNode {
             .spawn(move || {
                 follow_notices(&notices, instance_id, &sink);
             });
-        if spawned.is_err() {
+        let Ok(thread) = spawned else {
             return false;
-        }
+        };
         self.peer_observers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(observer);
+            .push(PeerWatch { observer, thread });
         true
     }
 
@@ -1097,14 +1110,23 @@ impl NetworkStack for EasytierNode {
         Box::pin(async move {
             self.close_started
                 .store(true, std::sync::atomic::Ordering::Release);
-            // The peer watches end with their observers.
-            self.peer_observers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            let closed =
-                tokio::task::spawn_blocking(move || close_node_resources(&inst_name, &session))
-                    .await;
+            // The peer watches end with their observers. The join of
+            // each thread waits for the drain of its channel, so no
+            // report comes after this close.
+            let watches = std::mem::take(
+                &mut *self
+                    .peer_observers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let closed = tokio::task::spawn_blocking(move || {
+                for watch in watches {
+                    drop(watch.observer);
+                    let _ = watch.thread.join();
+                }
+                close_node_resources(&inst_name, &session)
+            })
+            .await;
             if let Err(e) = closed {
                 // The blocking task did not finish the close: it
                 // panicked, or the runtime stopped before the task
@@ -1771,6 +1793,20 @@ mod tests {
                 break;
             }
         }
+
+        // The close joins the thread of the watch. No report therefore
+        // comes after the close returns: the channel of the case stays
+        // quiet once the reports of the close are drained.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the runtime of the close");
+        runtime.block_on(seed.close());
+        while updates.try_recv().is_ok() {}
+        assert!(
+            updates.recv_timeout(Duration::from_millis(500)).is_err(),
+            "no report comes after the close"
+        );
         drop(seed);
     }
 

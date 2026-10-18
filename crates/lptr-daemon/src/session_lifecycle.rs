@@ -1758,8 +1758,9 @@ impl Daemon {
     ///
     /// The call captures each Session of the profile under the table
     /// lock. A capture holds the command channel, the admission slot,
-    /// and the tracked connections. The call then retires each capture
-    /// as a peer
+    /// and the tracked connections. The slot comes from the slots lock
+    /// after the table guards drop, as a peer removal reads it. The
+    /// call then retires each capture as a peer
     /// removal does. A later Session of the same peer with another
     /// identifier stays open. The call then waits for the end of the
     /// captured connections, for `bound` at most. The peer thus reads
@@ -1771,7 +1772,7 @@ impl Daemon {
         profile_id: &str,
         bound: std::time::Duration,
     ) -> Result<u32, PeerRemovalError> {
-        let captured = {
+        let rows = {
             let table = self
                 .sessions
                 .lock()
@@ -1780,21 +1781,31 @@ impl Daemon {
                 .session_channels
                 .lock()
                 .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            table
+                .iter()
+                .filter(|session| session.connected_profile() == Some(profile_id))
+                .map(|session| {
+                    (
+                        session.peer().clone(),
+                        TableRow {
+                            session_id: Some(session.id()),
+                            channel: channels.get(session.peer()).cloned(),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let captured = {
             let mut slots = self
                 .session_admissions
                 .lock()
                 .map_err(|_| PeerRemovalError::LockPoisoned)?;
             self.reclaim_completed_admissions(&mut slots);
-            table
-                .iter()
-                .filter(|session| session.connected_profile() == Some(profile_id))
-                .map(|session| CapturedSession {
-                    peer: session.peer().clone(),
-                    row: TableRow {
-                        session_id: Some(session.id()),
-                        channel: channels.get(session.peer()).cloned(),
-                    },
-                    slot: slots.get(session.peer()).cloned(),
+            rows.into_iter()
+                .map(|(peer, row)| CapturedSession {
+                    slot: slots.get(&peer).cloned(),
+                    peer,
+                    row,
                 })
                 .collect::<Vec<_>>()
         };

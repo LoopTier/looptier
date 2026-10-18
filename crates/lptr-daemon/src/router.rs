@@ -2548,15 +2548,16 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
-/// The profile of one lifecycle command, with its enabled flag.
+/// The profile of one lifecycle command.
 ///
 /// An unknown name gives the unknown-network error with the known
 /// names. The Local profile has no instance, so it gives the
-/// invalid-params error.
+/// invalid-params error. The daemon reads the enabled flag under the
+/// lifecycle lock of the profile.
 fn lifecycle_profile(
     daemon: &Daemon,
     name: &str,
-) -> Result<(crate::network::NetworkProfile, bool), ServerMsg> {
+) -> Result<crate::network::NetworkProfile, ServerMsg> {
     let reg = daemon
         .network_registry()
         .lock()
@@ -2581,8 +2582,7 @@ fn lifecycle_profile(
             args,
         )));
     }
-    let enabled = reg.file_profile(&profile.id).is_none_or(|fp| fp.enabled);
-    Ok((profile, enabled))
+    Ok(profile)
 }
 
 /// The live state word of one profile: the word of its stack, else the
@@ -2624,6 +2624,17 @@ fn lifecycle_reply(
     }
 }
 
+/// The network-stopped reply of a command on a stopped profile.
+fn network_stopped(name: &str) -> ServerMsg {
+    let mut args = BTreeMap::new();
+    args.insert("name".to_string(), name.to_string());
+    ServerMsg::err(IpcError::with_args(
+        lptr_ipc::ERR_NETWORK_STOPPED,
+        "error-network-stopped",
+        args,
+    ))
+}
+
 /// The join-failed reply with the cause of a failed start.
 fn join_failed(detail: String) -> ServerMsg {
     let mut args = BTreeMap::new();
@@ -2645,17 +2656,10 @@ async fn handle_network_down(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         Ok(v) => v,
         Err(msg) => return msg,
     };
-    let (profile, enabled) = match lifecycle_profile(daemon, &lp.network) {
+    let profile = match lifecycle_profile(daemon, &lp.network) {
         Ok(found) => found,
         Err(msg) => return msg,
     };
-    let has_stack = daemon
-        .overlay_state()
-        .lock()
-        .is_ok_and(|os| os.stacks.contains_key(&profile.id));
-    if !enabled && !has_stack {
-        return lifecycle_reply(&profile, "stopped", 0, false);
-    }
     match daemon.stop_profile(&profile.id).await {
         Ok(closed) => lifecycle_reply(&profile, "stopped", closed, false),
         Err(e) => internal_error(&e),
@@ -2673,16 +2677,16 @@ async fn handle_network_up(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         Ok(v) => v,
         Err(msg) => return msg,
     };
-    let (profile, enabled) = match lifecycle_profile(daemon, &lp.network) {
+    let profile = match lifecycle_profile(daemon, &lp.network) {
         Ok(found) => found,
         Err(msg) => return msg,
     };
-    if enabled {
-        let state = live_state_word(daemon, &profile).await;
-        return lifecycle_reply(&profile, &state, 0, false);
-    }
     match daemon.start_profile(&profile.id).await {
-        Ok(()) => lifecycle_reply(&profile, "joining", 0, false),
+        Ok(crate::StartOutcome::Started) => lifecycle_reply(&profile, "joining", 0, false),
+        Ok(crate::StartOutcome::Running) => {
+            let state = live_state_word(daemon, &profile).await;
+            lifecycle_reply(&profile, &state, 0, false)
+        }
         Err(e) => join_failed(e),
     }
 }
@@ -2697,21 +2701,13 @@ async fn handle_network_reconnect(daemon: &Arc<Daemon>, params: &[u8]) -> Server
         Ok(v) => v,
         Err(msg) => return msg,
     };
-    let (profile, enabled) = match lifecycle_profile(daemon, &lp.network) {
+    let profile = match lifecycle_profile(daemon, &lp.network) {
         Ok(found) => found,
         Err(msg) => return msg,
     };
-    if !enabled {
-        let mut args = BTreeMap::new();
-        args.insert("name".to_string(), profile.display_name);
-        return ServerMsg::err(IpcError::with_args(
-            lptr_ipc::ERR_NETWORK_STOPPED,
-            "error-network-stopped",
-            args,
-        ));
-    }
     match daemon.restart_profile(&profile.id).await {
-        Ok(closed) => lifecycle_reply(&profile, "joining", closed, true),
+        Ok(Some(closed)) => lifecycle_reply(&profile, "joining", closed, true),
+        Ok(None) => network_stopped(&profile.display_name),
         Err(e) => join_failed(e),
     }
 }
