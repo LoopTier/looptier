@@ -320,7 +320,8 @@ pub fn peer_headers(cat: &Catalog) -> Vec<String> {
 /// Every cell comes from the daemon of the network, so every cell holds
 /// its visible form. The PATH cell reads `direct`, `relay`, or `relay`
 /// and the name of the next hop. The LATENCY cell reads the whole
-/// milliseconds. A row without a value reads `-` in that cell.
+/// milliseconds as a bare integer, with no unit. A row without a value
+/// reads `-` in that cell.
 pub fn peer_cells(_cat: &Catalog, peer: &NetworkPeerRow) -> Vec<String> {
     let path = match (peer.path.as_deref(), peer.relay.as_deref()) {
         (None, _) => "-".to_string(),
@@ -328,7 +329,7 @@ pub fn peer_cells(_cat: &Catalog, peer: &NetworkPeerRow) -> Vec<String> {
         (Some(kind), _) => kind.to_string(),
     };
     let latency = match peer.latency_ms {
-        Some(ms) => format!("{ms} ms"),
+        Some(ms) => ms.to_string(),
         None => "-".to_string(),
     };
     vec![
@@ -501,10 +502,11 @@ mod tests {
 
     /// The PATH and LATENCY cells of a direct, a relayed, and a row
     /// without a path. A Tailscale row carries no path, so both cells
-    /// read `-`.
+    /// read `-`. The LATENCY cell holds the bare integer, with no unit.
     ///
     /// Falsification: print the kind alone in the PATH cell of
     /// `peer_cells`. The relayed row then reads `relay` and goes RED.
+    /// Add the unit to the LATENCY cell, and the direct row goes RED.
     #[test]
     fn peer_cells_show_the_path_and_the_latency() {
         let cat = Catalog::english();
@@ -517,13 +519,10 @@ mod tests {
             latency_ms,
         };
         let tail = |peer: &NetworkPeerRow| peer_cells(&cat, peer)[3..].to_vec();
-        assert_eq!(
-            tail(&row(Some("direct"), None, Some(3))),
-            ["direct", "3 ms"]
-        );
+        assert_eq!(tail(&row(Some("direct"), None, Some(3))), ["direct", "3"]);
         assert_eq!(
             tail(&row(Some("relay"), Some("public-node"), Some(41))),
-            ["relay public-node", "41 ms"]
+            ["relay public-node", "41"]
         );
         assert_eq!(tail(&row(None, None, None)), ["-", "-"]);
         assert_eq!(
@@ -544,7 +543,7 @@ mod tests {
             "the header names both columns: {text}"
         );
         assert!(
-            lines[3].ends_with("relay public-node  41 ms"),
+            lines[3].ends_with("relay public-node  41"),
             "the row holds both cells: {text}"
         );
     }

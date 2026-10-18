@@ -841,8 +841,8 @@ fn lan_easytier_peers_show_a_direct_path() {
     let cells: Vec<&str> = line.split_whitespace().collect();
     assert_eq!(cells[3], "direct", "the PATH cell: {line}");
     assert!(
-        cells[4].parse::<u32>().is_ok() && cells.get(5) == Some(&"ms"),
-        "the LATENCY cell holds whole milliseconds: {line}"
+        cells[4].parse::<u32>().is_ok() && cells.len() == 5,
+        "the LATENCY cell holds the bare whole milliseconds: {line}"
     );
 }
 
