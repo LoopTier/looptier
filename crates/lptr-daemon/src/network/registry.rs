@@ -268,13 +268,21 @@ impl Registry {
     /// Remove a profile by ID and save.
     ///
     /// The rollback of a failed join and `network remove` both use the
-    /// call. The sink gets the removal when the entry existed.
+    /// call. The file takes the change before memory does. A failed
+    /// write leaves memory unchanged. The sink gets the removal when
+    /// the entry existed.
     pub fn remove_by_id(&mut self, id: &str) -> Result<(), std::io::Error> {
-        let before = self.file_profiles.len();
-        self.file_profiles.retain(|fp| fp.id != id);
+        let without: Vec<FileProfile> = self
+            .file_profiles
+            .iter()
+            .filter(|fp| fp.id != id)
+            .cloned()
+            .collect();
+        let existed = without.len() != self.file_profiles.len();
+        write_registry_file(&self.data_dir, &without)?;
+        self.file_profiles = without;
         self.runtime_states.remove(id);
-        write_registry_file(&self.data_dir, &self.file_profiles)?;
-        if self.file_profiles.len() != before {
+        if existed {
             self.emit(RegistryEvent::ProfileRemoved { id: id.to_string() });
         }
         Ok(())
@@ -670,5 +678,48 @@ mod tests {
         registry.remove_by_id("easytier-002").unwrap();
         registry.remove_by_id("easytier-002").unwrap();
         assert_eq!(*events.lock().unwrap(), vec!["easytier-002".to_string()]);
+    }
+
+    /// A removal whose file write fails keeps the profile in memory.
+    ///
+    /// The data folder turns read-only after the add, so the write of
+    /// the file fails. The removal answers the error. The profile, its
+    /// state, and the file stay, and the sink gets no removal.
+    ///
+    /// Falsification: change memory before the write in
+    /// `remove_by_id`. The profile then leaves the list, and the
+    /// lookup assertion goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_removal_write_keeps_the_profile_in_memory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut registry = Registry::new(tmp.path().to_path_buf());
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&events);
+        registry.set_sink(RegistrySink::new(move |event| {
+            if let RegistryEvent::ProfileRemoved { id } = event {
+                seen.lock().unwrap().push(id);
+            }
+        }));
+        registry
+            .add(
+                "easytier-001".to_string(),
+                NetworkType::Easytier,
+                "s".to_string(),
+                None,
+            )
+            .unwrap();
+        registry.set_state("easytier-001", NetworkState::Joined, None);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = registry.remove_by_id("easytier-001");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(result.is_err(), "the removal answers the write error");
+        let profile = registry.find_by_name("s").expect("the profile stays");
+        assert_eq!(profile.state, NetworkState::Joined, "the state stays");
+        let written = std::fs::read_to_string(tmp.path().join("networks.json")).unwrap();
+        assert!(written.contains("easytier-001"), "the file keeps it");
+        assert!(events.lock().unwrap().is_empty(), "the sink got no removal");
     }
 }
