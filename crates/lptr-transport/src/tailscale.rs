@@ -453,10 +453,15 @@ fn peers_from_status(status: &serde_json::Value) -> Vec<OverlayPeer> {
                 .get("Online")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            // The path and the latency of a Tailscale peer are not read
+            // yet, so the row carries none.
             Some(OverlayPeer {
                 name,
                 address,
                 presence: if online { "online" } else { "offline" }.to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             })
         })
         .collect()

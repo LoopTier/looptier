@@ -522,6 +522,9 @@ impl ReportingStack {
                 name: format!("node-{}", address.rsplit('.').next().unwrap_or("x")),
                 address: (*address).to_string(),
                 presence: "online".to_string(),
+                path: None,
+                relay: None,
+                latency_ms: None,
             })
             .collect::<Vec<_>>();
         *self.node.lock().expect("the node") = (state.clone(), peers.clone());

@@ -13,7 +13,7 @@
 #![cfg(feature = "net-easytier")]
 
 use crate::TransportError;
-use crate::stack::{NetworkStack, OverlayPeer, PeerSink, PeerUpdate, StackState};
+use crate::stack::{NetworkStack, OverlayPeer, PathKind, PeerSink, PeerUpdate, StackState};
 use easytier_ffi::{DataPlaneCompletion, DataPlaneSocketAddr};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -365,11 +365,26 @@ fn inet_to_ip(inet: &serde_json::Value) -> Option<IpAddr> {
 /// The hostname, the address, and the cost live on the route, not on
 /// the peer. The stack publishes the join of the two tables as
 /// `peer_route_pairs`.
+///
+/// The hop count gives the path kind. The relay of a relayed peer is
+/// the host name of the route of its next hop, also of a public server.
+/// A direct peer takes the latency of its default connection. A
+/// relayed peer takes the path latency of the latency-first table, the
+/// value that `easytier-cli peer list` prints.
 fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
     let pairs = match info.get("peer_route_pairs").and_then(|v| v.as_array()) {
         Some(p) => p,
         None => return Vec::new(),
     };
+    let names: HashMap<u64, &str> = pairs
+        .iter()
+        .filter_map(|entry| {
+            let route = entry.get("route")?;
+            let peer_id = route.get("peer_id")?.as_u64()?;
+            let name = route.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
+            Some((peer_id, name))
+        })
+        .collect();
     let mut result = Vec::new();
     for entry in pairs {
         let route = match entry.get("route") {
@@ -381,24 +396,118 @@ fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let name = route.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
+        // The proto JSON leaves a zero value out, so a missing cost is 0.
+        let cost = route.get("cost").and_then(|v| v.as_i64()).unwrap_or(0);
         // An entry carries a live route, so the peer is reachable. A
         // direct connection or a relay hop both count as online.
         let direct = entry
             .pointer("/peer/conns")
             .and_then(|v| v.as_array())
             .is_some_and(|conns| !conns.is_empty());
-        let routed = route
-            .get("cost")
-            .and_then(|v| v.as_i64())
-            .is_some_and(|cost| cost > 0);
+        let path = PathKind::of_cost(cost);
+        let (relay, latency_ms) = match path {
+            PathKind::Direct => (None, entry.get("peer").and_then(connection_latency_ms)),
+            PathKind::Relay => (
+                route
+                    .get("next_hop_peer_id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|hop| names.get(&hop))
+                    .and_then(|name| relay_name(name)),
+                route
+                    .get("path_latency_latency_first")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|ms| u32::try_from(ms).ok()),
+            ),
+        };
         result.extend(peer_row(
             name,
             route.get("ipv4_addr").and_then(inet_to_ip),
             public_server,
-            direct || routed,
+            direct || cost > 0,
+            RowPath {
+                path,
+                relay,
+                latency_ms,
+            },
         ));
     }
     result
+}
+
+/// The relay name of a next hop: its host name, or none when it is empty.
+fn relay_name(hostname: &str) -> Option<String> {
+    (!hostname.is_empty()).then(|| hostname.to_string())
+}
+
+/// The latency of the default connection of one peer, in whole
+/// milliseconds.
+///
+/// The rule follows `PeerRoutePair::get_latency_ms` of the EasyTier
+/// proto crate. The default connection gives the value. Without it, the
+/// lowest latency of the connections gives it. A connection without
+/// stats carries no value. The proto JSON writes a `uint64` as a
+/// string and leaves a zero value out.
+fn connection_latency_ms(peer: &serde_json::Value) -> Option<u32> {
+    let conns = peer.get("conns")?.as_array()?;
+    let default_id = peer.get("default_conn_id").and_then(proto_uuid_text);
+    let mut lowest: Option<u64> = None;
+    for conn in conns {
+        let Some(stats) = conn.get("stats") else {
+            continue;
+        };
+        let latency_us = stats.get("latency_us").and_then(json_u64).unwrap_or(0);
+        let conn_id = conn.get("conn_id").and_then(|v| v.as_str());
+        if default_id.is_some()
+            && conn_id.map(str::to_ascii_lowercase).as_deref() == default_id.as_deref()
+        {
+            return u32::try_from(latency_us / 1000).ok();
+        }
+        lowest = Some(lowest.map_or(latency_us, |low| low.min(latency_us)));
+    }
+    lowest.and_then(|us| u32::try_from(us / 1000).ok())
+}
+
+/// A `uint64` of the proto JSON: a string of digits or a number.
+fn json_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+}
+
+/// The text form of a proto `UUID` message, as the connection ID reads.
+///
+/// The four parts hold the 128 bits from the high end. A missing part
+/// is zero.
+fn proto_uuid_text(uuid: &serde_json::Value) -> Option<String> {
+    let part = |key: &str| -> Option<u32> {
+        match uuid.get(key) {
+            None => Some(0),
+            Some(value) => u32::try_from(value.as_u64()?).ok(),
+        }
+    };
+    let (p1, p2, p3, p4) = (
+        part("part1")?,
+        part("part2")?,
+        part("part3")?,
+        part("part4")?,
+    );
+    Some(format!(
+        "{p1:08x}-{:04x}-{:04x}-{:04x}-{:04x}{p4:08x}",
+        p2 >> 16,
+        p2 & 0xffff,
+        p3 >> 16,
+        p3 & 0xffff
+    ))
+}
+
+/// The path fields of one peer row.
+struct RowPath {
+    /// The path kind.
+    path: PathKind,
+    /// The host name of the next hop of a relayed peer.
+    relay: Option<String>,
+    /// The latency in whole milliseconds.
+    latency_ms: Option<u32>,
 }
 
 /// Build one overlay peer row from the fields of one route.
@@ -411,6 +520,7 @@ fn peer_row(
     address: Option<IpAddr>,
     public_server: bool,
     online: bool,
+    path: RowPath,
 ) -> Option<OverlayPeer> {
     if public_server {
         return None;
@@ -420,6 +530,9 @@ fn peer_row(
         name: name.to_string(),
         address: address.to_string(),
         presence: if online { "online" } else { "offline" }.to_string(),
+        path: Some(path.path),
+        relay: path.relay,
+        latency_ms: path.latency_ms,
     })
 }
 
@@ -430,7 +543,16 @@ fn peer_row(
 /// peer online. A route in the list always has a hop count above zero.
 /// The state follows the rule of [`state_from_info`]: a node with a
 /// route has joined.
+///
+/// The hop count gives the path kind, and the next hop gives the relay
+/// name, as in [`peers_from_info`]. The latency of every row is the path
+/// latency of the latency-first table, because the notice holds no
+/// connection latency.
 fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate {
+    let names: HashMap<u32, &str> = routes
+        .iter()
+        .map(|route| (route.peer_id, route.hostname.as_str()))
+        .collect();
     PeerUpdate {
         state: if routes.is_empty() {
             StackState::Joining
@@ -440,6 +562,13 @@ fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate
         peers: routes
             .iter()
             .filter_map(|route| {
+                let path = PathKind::of_cost(i64::from(route.cost));
+                let relay = match path {
+                    PathKind::Direct => None,
+                    PathKind::Relay => names
+                        .get(&route.next_hop_peer_id)
+                        .and_then(|name| relay_name(name)),
+                };
                 peer_row(
                     &route.hostname,
                     route
@@ -448,6 +577,13 @@ fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate
                         .map(IpAddr::V4),
                     route.public_server,
                     route.cost > 0,
+                    RowPath {
+                        path,
+                        relay,
+                        latency_ms: route
+                            .path_latency_latency_first
+                            .and_then(|ms| u32::try_from(ms).ok()),
+                    },
                 )
             })
             .collect(),
@@ -1728,9 +1864,9 @@ mod tests {
     use super::{
         EasytierNode, SEED_PORT, collect_info_sync, connector_request, connector_rows,
         follow_notices, instance_config, newest_connect_error, peers_from_info, scrub_secret,
-        test_seed_port,
+        test_seed_port, update_from_routes,
     };
-    use crate::stack::{NetworkStack, PeerSink, PeerUpdate, StackState};
+    use crate::stack::{NetworkStack, OverlayPeer, PathKind, PeerSink, PeerUpdate, StackState};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
@@ -2130,6 +2266,199 @@ mod tests {
         let rows = peers_from_info(&info);
         assert_eq!(rows.len(), 1, "only the member must remain: {rows:?}");
         assert_eq!(rows[0].name, "node-two");
+    }
+
+    /// The facts of one route pair of the snapshot fixture.
+    struct Pair {
+        peer_id: u32,
+        hostname: &'static str,
+        addr: Option<u32>,
+        cost: i64,
+        next_hop: u32,
+        latency_first: Option<i64>,
+        public_server: bool,
+        peer: serde_json::Value,
+    }
+
+    /// Build one `peer_route_pairs` entry in the proto JSON form.
+    fn pair(facts: Pair) -> serde_json::Value {
+        let mut route = serde_json::json!({
+            "peer_id": facts.peer_id,
+            "hostname": facts.hostname,
+            "cost": facts.cost,
+            "next_hop_peer_id": facts.next_hop,
+            "feature_flag": { "is_public_server": facts.public_server },
+        });
+        if let Some(bits) = facts.addr {
+            route["ipv4_addr"] = serde_json::json!({
+                "address": { "addr": bits },
+                "network_length": 24,
+            });
+        }
+        if let Some(ms) = facts.latency_first {
+            route["path_latency_latency_first"] = serde_json::json!(ms);
+        }
+        serde_json::json!({ "route": route, "peer": facts.peer })
+    }
+
+    /// The peer of a direct pair: two connections, the default one at
+    /// 3200 us. The proto JSON writes the `uint64` as a string.
+    fn direct_peer() -> serde_json::Value {
+        serde_json::json!({
+            "conns": [
+                { "conn_id": "00000001-0000-0002-0000-000300000004",
+                  "stats": { "latency_us": "900" } },
+                { "conn_id": "0000000a-0000-000b-0000-000c0000000d",
+                  "stats": { "latency_us": "3200" } },
+            ],
+            "default_conn_id": { "part1": 10, "part2": 11, "part3": 12, "part4": 13 },
+        })
+    }
+
+    /// The path fields of one row: the kind word, the relay, the latency.
+    type PathFields<'a> = (Option<&'static str>, Option<&'a str>, Option<u32>);
+
+    /// The path fields of one row.
+    fn path_of(row: &OverlayPeer) -> PathFields<'_> {
+        (
+            row.path.map(PathKind::word),
+            row.relay.as_deref(),
+            row.latency_ms,
+        )
+    }
+
+    /// The snapshot of a direct pair, a relayed pair, and the public
+    /// server that relays, plus two pairs without a latency value.
+    fn route_pair_snapshot() -> serde_json::Value {
+        serde_json::json!({ "peer_route_pairs": [
+            pair(Pair { peer_id: 2, hostname: "direct-node", addr: Some(3325256706), cost: 1,
+                next_hop: 2, latency_first: Some(7), public_server: false, peer: direct_peer() }),
+            pair(Pair { peer_id: 3, hostname: "relayed-node", addr: Some(3325256707), cost: 2,
+                next_hop: 9, latency_first: Some(41), public_server: false,
+                peer: serde_json::json!({}) }),
+            pair(Pair { peer_id: 9, hostname: "public-node", addr: Some(3325256709), cost: 1,
+                next_hop: 9, latency_first: Some(20), public_server: true,
+                peer: serde_json::json!({ "conns": [ { "conn_id": "c" } ] }) }),
+            pair(Pair { peer_id: 4, hostname: "quiet-direct", addr: Some(3325256708), cost: 1,
+                next_hop: 4, latency_first: None, public_server: false,
+                peer: serde_json::json!({ "conns": [ { "conn_id": "c" } ] }) }),
+            pair(Pair { peer_id: 5, hostname: "quiet-relayed", addr: Some(3325256710), cost: 3,
+                next_hop: 9, latency_first: None, public_server: false,
+                peer: serde_json::json!({}) }),
+        ]})
+    }
+
+    /// A direct pair reads `direct` with the latency of its default
+    /// connection. A relayed pair reads `relay` with the host name of
+    /// the public server and the latency-first value. The public server
+    /// is no row. A pair without a value gives no latency.
+    ///
+    /// Falsification: take the lowest connection latency in
+    /// `connection_latency_ms`, not the default one. The direct row then
+    /// reads 0 and goes RED.
+    #[test]
+    fn path_and_latency_of_a_route_pair() {
+        let rows = peers_from_info(&route_pair_snapshot());
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "direct-node",
+                "relayed-node",
+                "quiet-direct",
+                "quiet-relayed"
+            ],
+            "the public server is no row"
+        );
+        assert_eq!(path_of(&rows[0]), (Some("direct"), None, Some(3)));
+        assert_eq!(
+            path_of(&rows[1]),
+            (Some("relay"), Some("public-node"), Some(41))
+        );
+        assert_eq!(path_of(&rows[2]), (Some("direct"), None, None));
+        assert_eq!(
+            path_of(&rows[3]),
+            (Some("relay"), Some("public-node"), None)
+        );
+    }
+
+    /// A relayed route names the host name of its next hop, also when
+    /// that hop is a member of the network.
+    ///
+    /// Falsification: read the relay name from the route itself in
+    /// `peers_from_info`. The relayed row then names itself and goes RED.
+    #[test]
+    fn a_relayed_route_names_its_next_hop() {
+        let info = serde_json::json!({ "peer_route_pairs": [
+            pair(Pair { peer_id: 2, hostname: "hop-node", addr: Some(3325256706), cost: 1,
+                next_hop: 2, latency_first: Some(2), public_server: false,
+                peer: direct_peer() }),
+            pair(Pair { peer_id: 3, hostname: "far-node", addr: Some(3325256707), cost: 2,
+                next_hop: 2, latency_first: Some(5), public_server: false,
+                peer: serde_json::json!({}) }),
+            pair(Pair { peer_id: 4, hostname: "lost-hop", addr: Some(3325256708), cost: 2,
+                next_hop: 77, latency_first: Some(5), public_server: false,
+                peer: serde_json::json!({}) }),
+        ]});
+        let rows = peers_from_info(&info);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[1].name, "far-node");
+        assert_eq!(
+            path_of(&rows[1]),
+            (Some("relay"), Some("hop-node"), Some(5))
+        );
+        assert_eq!(
+            path_of(&rows[2]),
+            (Some("relay"), None, Some(5)),
+            "an unknown next hop gives no relay name"
+        );
+    }
+
+    /// The route notice of the same routes gives the same path kinds
+    /// and relay names. Its latency is the latency-first value, because
+    /// the notice holds no connection latency.
+    ///
+    /// Falsification: give every notice row the `direct` kind in
+    /// `update_from_routes`. The relayed rows then go RED.
+    #[test]
+    fn a_route_notice_gives_the_path_and_the_relay() {
+        let route = |peer_id, hostname: &str, last: u8, cost, next_hop, latency, public_server| {
+            easytier_core::events::PeerRoute {
+                peer_id,
+                hostname: hostname.to_string(),
+                ipv4_addr: Some(std::net::Ipv4Addr::new(198, 51, 100, last)),
+                cost,
+                public_server,
+                next_hop_peer_id: next_hop,
+                path_latency_latency_first: latency,
+            }
+        };
+        let update = update_from_routes(&[
+            route(2, "direct-node", 2, 1, 2, Some(7), false),
+            route(3, "relayed-node", 3, 2, 9, Some(41), false),
+            route(9, "public-node", 9, 1, 9, Some(20), true),
+            route(5, "quiet-relayed", 10, 3, 9, None, false),
+        ]);
+        let rows: Vec<(String, PathFields<'_>)> = update
+            .peers
+            .iter()
+            .map(|row| (row.name.clone(), path_of(row)))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("direct-node".to_string(), (Some("direct"), None, Some(7))),
+                (
+                    "relayed-node".to_string(),
+                    (Some("relay"), Some("public-node"), Some(41))
+                ),
+                (
+                    "quiet-relayed".to_string(),
+                    (Some("relay"), Some("public-node"), None)
+                ),
+            ],
+            "the notice rows of the three member routes"
+        );
     }
 
     /// The scrub must remove every copy of the secret.

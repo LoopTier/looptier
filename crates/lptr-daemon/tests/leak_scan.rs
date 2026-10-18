@@ -193,6 +193,9 @@ impl NetworkStack for ScanStack {
             name: "scan-node".to_string(),
             address: SCAN_PEER_ADDR.to_string(),
             presence: "online".to_string(),
+            path: None,
+            relay: None,
+            latency_ms: None,
         }]
     }
 

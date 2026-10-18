@@ -24,6 +24,41 @@ pub struct OverlayPeer {
     pub address: String,
     /// A presence hint word (e.g. "online", "offline").
     pub presence: String,
+    /// The path kind of the route to the peer. `None` when the node
+    /// gives no path.
+    pub path: Option<PathKind>,
+    /// The host name of the next hop of a relayed peer. `None` for a
+    /// direct peer and for a node that gives no path.
+    pub relay: Option<String>,
+    /// The latency to the peer in whole milliseconds. `None` without a
+    /// value.
+    pub latency_ms: Option<u32>,
+}
+
+/// How the route of a node reaches one overlay peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// The route has one hop: the node reaches the peer itself.
+    Direct,
+    /// The route has more than one hop: another node relays the traffic.
+    Relay,
+}
+
+impl PathKind {
+    /// The kind of a route with this hop count.
+    ///
+    /// A hop count above 1 is a relay. Every other count is direct.
+    pub fn of_cost(cost: i64) -> Self {
+        if cost > 1 { Self::Relay } else { Self::Direct }
+    }
+
+    /// The English word of the kind: `direct` or `relay`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+        }
+    }
 }
 
 /// The dial state of one configured peer URL of a node.
@@ -351,6 +386,9 @@ mod tests {
                             name: "node".to_string(),
                             address: address.to_string(),
                             presence: "online".to_string(),
+                            path: None,
+                            relay: None,
+                            latency_ms: None,
                         })
                         .collect(),
                 })

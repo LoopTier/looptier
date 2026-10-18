@@ -3657,6 +3657,9 @@ mod tests {
                     name: format!("node-{address}"),
                     address: (*address).to_string(),
                     presence: "online".to_string(),
+                    path: None,
+                    relay: None,
+                    latency_ms: None,
                 })
                 .collect();
             let sink = self.sink.lock().expect("the sink");

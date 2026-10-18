@@ -1468,6 +1468,9 @@ impl NetworkStack for DialStack {
             name: "peer-node".to_string(),
             address: PEER_ADDRESS.to_string(),
             presence: "online".to_string(),
+            path: None,
+            relay: None,
+            latency_ms: None,
         }]
     }
 
@@ -1530,6 +1533,9 @@ impl NetworkStack for AcceptStack {
             name: "dialer-node".to_string(),
             address: DIALER_ADDRESS.to_string(),
             presence: "online".to_string(),
+            path: None,
+            relay: None,
+            latency_ms: None,
         }]
     }
 
