@@ -474,7 +474,7 @@ fn log_stream_ends_when_the_reader_closes() {
 /// A reader that closes the pipe ends `service logs -f --json` after one
 /// more event.
 ///
-/// The fake `stream` prints 10 events with a 2 s wait after each. It
+/// The fake `stream` prints 10 events with a 5 s wait after each. It
 /// records each event before its print. The test reads three lines and
 /// closes the pipe. The write of the fourth event then fails in the CLI.
 /// The CLI sends the tool the signal of a closed pipe. The tool ends in
@@ -491,7 +491,7 @@ fn log_stream_ends_after_one_more_event_when_the_reader_closes() {
     let tools = FakeTools::builder()
         .log_tool(FakeLog {
             stream_events: 10,
-            stream_pause_ms: 2_000,
+            stream_pause_ms: 5_000,
             ..FakeLog::default()
         })
         .write();

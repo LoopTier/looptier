@@ -209,8 +209,9 @@ impl HolderMirror {
     /// joins it. The call takes the answer of that connect and starts no
     /// connect of its own. No call thus waits longer than one connect:
     /// the hello bound of the holder client, then [`LIST_BOUND`]. That
-    /// bound covers the list and the confirmations of its end records. A
-    /// lag notice after a closed list confirmation adds one more connect.
+    /// bound covers the list and the confirmations of its end records.
+    /// Each lag notice after a closed list confirmation adds one more
+    /// connect.
     /// The connect runs in its task, so a caller that goes away does not
     /// stop it.
     ///

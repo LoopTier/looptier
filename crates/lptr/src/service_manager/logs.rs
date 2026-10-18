@@ -403,11 +403,11 @@ pub fn run_tool(tool: &str, args: &[String]) -> Result<LogsOutcome, ManagerError
 /// With `keep` the CLI prints the last `keep` lines after the end of the
 /// output. Without `keep` it prints each line when the line arrives.
 ///
-/// A failed read or write stops the copy. The CLI then sends the tool the
-/// signal of a closed pipe and drops its pipe. The tool ends at once. A
-/// reader such as `head -3` thus ends a stream after one more event:
-/// the one whose write failed. The exit code of the tool is the result in
-/// each case.
+/// A failed read or write stops the copy. The CLI drops its pipe at the
+/// end of the copy. It then sends the tool the signal of a closed pipe.
+/// The tool ends at once. A reader such as `head -3` thus ends a stream
+/// after one more event: the one whose write failed. The exit code of the
+/// tool is the result in each case.
 fn run_piped(
     tool: &str,
     args: &[String],
@@ -449,9 +449,9 @@ fn run_piped(
 ///
 /// A tool that writes to a closed pipe gets this signal from the kernel.
 /// The call gives it at once, so the tool ends with the same code and
-/// prints no further event. A tool that ignores the signal ends at its
-/// next write, as the kernel ends it. A signal to a child that already
-/// exited has no effect.
+/// prints no further event. A tool that ignores the signal gets a failed
+/// write next. The CLI then waits for the end of the tool. A signal to a
+/// child that already exited has no effect.
 #[cfg(unix)]
 fn end_tool(child: &mut std::process::Child) {
     let Ok(pid) = libc::pid_t::try_from(child.id()) else {
