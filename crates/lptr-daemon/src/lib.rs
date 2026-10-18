@@ -7170,37 +7170,119 @@ impl Candidate {
     }
 }
 
-/// One running profile and the live peer list of its node.
-struct PeerListSource {
+/// One running profile whose live peer list can give candidates.
+struct PeerListProfile {
     /// The profile ID.
     profile_id: String,
     /// The add time of the profile, for the walk order.
     added_utc: u64,
     /// The enabled flag of the profile.
     enabled: bool,
-    /// The overlay addresses of the live peer list, in its order.
-    addresses: Vec<String>,
+    /// The stack of the profile.
+    stack: Arc<dyn lptr_transport::stack::NetworkStack>,
 }
 
-/// The peer-list candidates of the dial walk of one peer.
+/// The profiles whose peer lists the walk reads, in the walk order.
 ///
 /// A profile with a hint of the peer gives none: the hint serves it. A
 /// profile with the flag off gives none. The later-added profile comes
-/// first, as the hints do. Inside one profile the addresses keep the
-/// order of the peer list. Every candidate dials the service port of
-/// the overlay listener.
-fn peer_list_candidates(mut sources: Vec<PeerListSource>, hinted: &[&str]) -> Vec<Candidate> {
-    sources.retain(|source| source.enabled && !hinted.contains(&source.profile_id.as_str()));
-    sources.sort_by_key(|source| std::cmp::Reverse(source.added_utc));
-    sources
+/// first, as the hints do.
+fn peer_list_order(mut profiles: Vec<PeerListProfile>, hinted: &[&str]) -> Vec<PeerListProfile> {
+    profiles.retain(|profile| profile.enabled && !hinted.contains(&profile.profile_id.as_str()));
+    profiles.sort_by_key(|profile| std::cmp::Reverse(profile.added_utc));
+    profiles
+}
+
+/// The candidates of the peer list of one profile.
+///
+/// The addresses keep the order of the peer list. Every candidate dials
+/// the service port of the overlay listener.
+fn peer_list_candidates(profile_id: &str, addresses: Vec<String>) -> Vec<Candidate> {
+    addresses
         .into_iter()
-        .flat_map(|source| {
-            let profile_id = source.profile_id;
-            source.addresses.into_iter().map(move |address| {
-                Candidate::PeerList(profile_id.clone(), address, lptr_transport::DEFAULT_PORT)
-            })
+        .map(|address| {
+            Candidate::PeerList(
+                profile_id.to_string(),
+                address,
+                lptr_transport::DEFAULT_PORT,
+            )
         })
         .collect()
+}
+
+/// The peer-list read of one profile.
+///
+/// The read runs on a blocking thread beside the walk. Its result is
+/// the address list, or `None` when the stack gave no list within the
+/// bound of the read.
+struct PeerListRead {
+    /// The profile ID.
+    profile_id: String,
+    /// The blocking read.
+    read: tokio::task::JoinHandle<Option<Vec<String>>>,
+}
+
+/// Start the peer-list read of each profile, in the given order.
+///
+/// Each read takes the time left until `deadline` as its bound. The
+/// bound starts when the blocking thread runs the read.
+fn start_peer_list_reads(
+    profiles: Vec<PeerListProfile>,
+    deadline: std::time::Instant,
+) -> Vec<PeerListRead> {
+    profiles
+        .into_iter()
+        .map(|profile| {
+            let stack = profile.stack;
+            let read = tokio::task::spawn_blocking(move || {
+                let bound = deadline.saturating_duration_since(std::time::Instant::now());
+                stack
+                    .peers_within(bound)
+                    .map(|peers| peers.into_iter().map(|peer| peer.address).collect())
+            });
+            PeerListRead {
+                profile_id: profile.profile_id,
+                read,
+            }
+        })
+        .collect()
+}
+
+/// Wait for the next peer list of the walk.
+///
+/// The first read in the walk order that ended gives its list. When no
+/// read ended, the call waits for the first read that ends. A read
+/// that gave no list in time, or whose thread failed, gives an empty
+/// list. The deadline of the walk ends a wait for a read that never
+/// ends. No read is left gives `None`.
+async fn next_peer_list(reads: &mut Vec<PeerListRead>) -> Option<(String, Vec<String>)> {
+    if reads.is_empty() {
+        return None;
+    }
+    let (index, result) = std::future::poll_fn(|cx| {
+        reads
+            .iter_mut()
+            .enumerate()
+            .find_map(
+                |(index, read)| match std::pin::Pin::new(&mut read.read).poll(cx) {
+                    std::task::Poll::Ready(result) => Some((index, result)),
+                    std::task::Poll::Pending => None,
+                },
+            )
+            .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+    })
+    .await;
+    let read = reads.remove(index);
+    Some((read.profile_id, result.ok().flatten().unwrap_or_default()))
+}
+
+/// The candidates of the dial walk of one peer.
+struct WalkPlan {
+    /// The Local addresses and the route hints, in the walk order.
+    fixed: Vec<Candidate>,
+    /// The peer-list reads of the profiles without a hint of the peer,
+    /// in the walk order.
+    reads: Vec<PeerListRead>,
 }
 
 /// The connection of the walk that reached a candidate.
@@ -7212,12 +7294,12 @@ enum WalkHit<T> {
 }
 
 impl Daemon {
-    /// Read the peer-list sources of the dial walk.
+    /// The running profiles whose peer lists can serve the dial walk.
     ///
-    /// Each running stack gives its profile, the flag and the add time of
-    /// the profile, and its live peer list. The peer list is a blocking
-    /// read, so it runs on a blocking thread.
-    async fn peer_list_sources(&self) -> Vec<PeerListSource> {
+    /// Each running stack gives its profile, the flag, and the add time
+    /// of the profile. A profile with the flag off stays out. The call
+    /// reads no peer list.
+    fn peer_list_profiles(&self) -> Vec<PeerListProfile> {
         let stacks: Vec<(String, Arc<dyn lptr_transport::stack::NetworkStack>)> = self
             .overlay_state()
             .lock()
@@ -7228,7 +7310,7 @@ impl Daemon {
                     .collect()
             })
             .unwrap_or_default();
-        let mut sources = Vec::with_capacity(stacks.len());
+        let mut profiles = Vec::with_capacity(stacks.len());
         for (profile_id, stack) in stacks {
             let (enabled, added_utc) = self
                 .network_registry()
@@ -7242,23 +7324,14 @@ impl Daemon {
             if !enabled {
                 continue;
             }
-            let addresses = tokio::task::spawn_blocking(move || {
-                stack
-                    .peers_sync()
-                    .into_iter()
-                    .map(|peer| peer.address)
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_default();
-            sources.push(PeerListSource {
+            profiles.push(PeerListProfile {
                 profile_id,
                 added_utc,
                 enabled,
-                addresses,
+                stack,
             });
         }
-        sources
+        profiles
     }
 }
 
@@ -7557,12 +7630,13 @@ impl Daemon {
     }
 }
 
-/// The ordered candidates of the dial walk of one peer.
+/// The candidates of the dial walk of one peer.
 ///
 /// The Local addresses of the discovery cache come first. The route
 /// hints follow, the later-added profile first. The peer lists of the
-/// running profiles without a hint of the peer come last.
-async fn walk_candidates(daemon: &Daemon, peer_id: &DeviceId) -> Vec<Candidate> {
+/// running profiles without a hint of the peer come last. Their reads
+/// start here, each bounded by `deadline`, and run beside the walk.
+fn walk_plan(daemon: &Daemon, peer_id: &DeviceId, deadline: std::time::Instant) -> WalkPlan {
     let mut candidates: Vec<Candidate> = Vec::new();
 
     // Local candidates from the discovery cache.
@@ -7592,11 +7666,11 @@ async fn walk_candidates(daemon: &Daemon, peer_id: &DeviceId) -> Vec<Candidate> 
     // The peer lists of the profiles without a hint of the peer. A late
     // join of both Points gives no hint, so the walk asks the nodes.
     let hinted: Vec<&str> = hinted.iter().map(String::as_str).collect();
-    candidates.extend(peer_list_candidates(
-        daemon.peer_list_sources().await,
-        &hinted,
-    ));
-    candidates
+    let profiles = peer_list_order(daemon.peer_list_profiles(), &hinted);
+    WalkPlan {
+        fixed: candidates,
+        reads: start_peer_list_reads(profiles, deadline),
+    }
 }
 
 /// Dial a linked peer, over one network when the caller names it.
@@ -7625,37 +7699,50 @@ pub async fn dial_session_on(
         }
     }
 
-    let candidates = walk_candidates(daemon, peer_id).await;
+    // One deadline covers the whole walk: the peer-list reads and every
+    // candidate. An offline peer or a stalled peer read must not hold
+    // the caller past the client reply deadline.
+    let budget = daemon.dial_walk_deadline();
+    let deadline = std::time::Instant::now() + budget;
+    let plan = walk_plan(daemon, peer_id, deadline);
 
-    let (candidates, others) = filter_candidates(candidates, network);
-    let no_path = |network: &PathNetwork| DialError::NoPathOnNetwork {
+    let (fixed, mut others) = filter_candidates(plan.fixed, network);
+    let mut reads = plan.reads;
+    let no_path = |network: &PathNetwork, others: &[PathNetwork]| DialError::NoPathOnNetwork {
         network: daemon.network_name(network),
         available: others.iter().map(|n| daemon.network_name(n)).collect(),
     };
-    if let Some(wanted) = network
-        && candidates.is_empty()
-    {
-        return Err(no_path(wanted));
-    }
 
     // The TLS policy pins the key of the linked peer on every candidate.
     let config = daemon
         .dial_config(lptr_secure::ClientPolicy::Target(peer_id.clone()))
         .map_err(|e| DialError::HandshakeFailed(e.to_string()))?;
 
-    // Try each candidate in order until one connects. The whole walk
-    // carries one budget: an offline peer must not hold the caller
-    // past the client reply deadline. On expiry the walk future is
-    // dropped. A Tailscale dial that already runs on the blocking pool
-    // stays alive there and closes its socket when it returns, the same
-    // way as a timed-out network join.
+    // Try each candidate in order until one connects. The Local and the
+    // hint candidates go first. A peer list joins the walk when its
+    // read ends. A read that has not ended does not hold back a list
+    // that ended.
+    //
+    // On expiry the walk future is dropped. A Tailscale dial that
+    // already runs on the blocking pool stays alive there and closes
+    // its socket when it returns, the same way as a timed-out network
+    // join. An EasyTier peer read that still runs ends at its bound.
     let peer_short = peer_id.short();
     let walk = async {
-        let mut stream = None;
-        let mut connected_profile: Option<String> = None;
-        let mut connected_addr: Option<(String, u16)> = None;
-
-        for candidate in &candidates {
+        let mut queue: std::collections::VecDeque<Candidate> = fixed.into();
+        loop {
+            let Some(candidate) = queue.pop_front() else {
+                let (profile_id, addresses) = next_peer_list(&mut reads).await?;
+                let (kept, dropped) =
+                    filter_candidates(peer_list_candidates(&profile_id, addresses), network);
+                for other in dropped {
+                    if !others.contains(&other) {
+                        others.push(other);
+                    }
+                }
+                queue.extend(kept);
+                continue;
+            };
             lptr_log::emit!(
                 lptr_log::catalog::DIAL_CANDIDATE,
                 peer = lptr_log::ShortId::new(peer_short.clone()),
@@ -7666,14 +7753,13 @@ pub async fn dial_session_on(
                 Candidate::Local(addr, port) => {
                     use std::net::SocketAddr;
                     use tokio::net::TcpStream;
-                    let sock_addr = SocketAddr::new(*addr, *port);
+                    let sock_addr = SocketAddr::new(addr, port);
                     let timeout = Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
                     if let Ok(Ok(tcp)) =
                         tokio::time::timeout(timeout, TcpStream::connect(sock_addr)).await
                     {
                         let _ = tcp.set_nodelay(true);
-                        stream = Some(WalkHit::Raw(Box::new(tcp)));
-                        break;
+                        return Some((WalkHit::Raw(Box::new(tcp)), None, None));
                     }
                     // This Local candidate failed. The walk tries the next
                     // candidate of the kept list.
@@ -7685,12 +7771,9 @@ pub async fn dial_session_on(
                         .ok()
                         .and_then(|os| os.stacks.get(profile_id.as_str()).cloned());
                     if let Some(stack) = stack
-                        && let Ok(conn) = stack.dial(addr, *port).await
+                        && let Ok(conn) = stack.dial(&addr, port).await
                     {
-                        connected_profile = Some(profile_id.clone());
-                        connected_addr = Some((addr.clone(), *port));
-                        stream = Some(WalkHit::Raw(conn));
-                        break;
+                        return Some((WalkHit::Raw(conn), Some(profile_id), Some((addr, port))));
                     }
                 }
                 Candidate::PeerList(profile_id, addr, port) => {
@@ -7702,7 +7785,7 @@ pub async fn dial_session_on(
                     let Some(stack) = stack else {
                         continue;
                     };
-                    let Ok(conn) = stack.dial(addr, *port).await else {
+                    let Ok(conn) = stack.dial(&addr, port).await else {
                         continue;
                     };
                     // A node of another key fails the pin here. The
@@ -7711,33 +7794,31 @@ pub async fn dial_session_on(
                         lptr_secure::connect(conn, config.clone(), lptr_secure::DialKind::Linked)
                             .await
                     {
-                        connected_profile = Some(profile_id.clone());
-                        connected_addr = Some((addr.clone(), *port));
-                        stream = Some(WalkHit::Secured(tls, outcome));
-                        break;
+                        return Some((
+                            WalkHit::Secured(tls, outcome),
+                            Some(profile_id),
+                            Some((addr, port)),
+                        ));
                     }
                 }
             }
         }
-
-        (stream, connected_profile, connected_addr)
     };
 
-    let budget = daemon.dial_walk_deadline();
-    let (stream, connected_profile, connected_addr) = match tokio::time::timeout(budget, walk).await
-    {
-        Ok(v) => v,
-        Err(_) => {
-            return Err(match network {
-                Some(wanted) => no_path(wanted),
-                None => DialError::WalkTimeout(budget.as_secs()),
-            });
-        }
-    };
+    let reached =
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), walk).await {
+            Ok(reached) => reached,
+            Err(_) => {
+                return Err(match network {
+                    Some(wanted) => no_path(wanted, &others),
+                    None => DialError::WalkTimeout(budget.as_secs()),
+                });
+            }
+        };
 
-    let Some(stream) = stream else {
+    let Some((stream, connected_profile, connected_addr)) = reached else {
         return Err(match network {
-            Some(wanted) => no_path(wanted),
+            Some(wanted) => no_path(wanted, &others),
             None => DialError::NoAddress,
         });
     };
@@ -8230,10 +8311,8 @@ mod tests {
 
     /// A stack double that holds no node. Every call answers the empty
     /// or the closed form.
-    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
     pub(crate) struct IdleStack;
 
-    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
     impl lptr_transport::stack::NetworkStack for IdleStack {
         fn state_sync(&self) -> lptr_transport::stack::StackState {
             lptr_transport::stack::StackState::Joined
@@ -8334,9 +8413,9 @@ mod tests {
     /// list. S gives none. With `--network` of Q only the peers of Q
     /// stay. Without the hint the peers of P join the walk.
     ///
-    /// Falsification: pass no hinted profile to `peer_list_candidates`
-    /// in `walk_candidates`. The peers of P then stand beside its hint,
-    /// and the first assertion goes RED.
+    /// Falsification: pass no hinted profile to `peer_list_order` in
+    /// `walk_plan`. The peers of P then stand beside its hint, and the
+    /// second walk assertion goes RED.
     #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
     #[tokio::test]
     async fn the_walk_adds_peer_list_candidates_only_without_a_hint() {
@@ -8368,7 +8447,7 @@ mod tests {
         };
 
         // No hint: both enabled profiles give their peers.
-        let walk = walk_candidates(&daemon, &peer).await;
+        let walk = all_candidates(walk_plan(&daemon, &peer, far_deadline())).await;
         for candidate in peers_of(&hinted, &["198.51.100.11", "198.51.100.12"])
             .into_iter()
             .chain(peers_of(&other, &["198.51.100.21", "198.51.100.22"]))
@@ -8386,7 +8465,7 @@ mod tests {
             .record_overlay_peer(&hinted, &peer, "198.51.100.12", 7001)
             .await
             .unwrap();
-        let walk = walk_candidates(&daemon, &peer).await;
+        let walk = all_candidates(walk_plan(&daemon, &peer, far_deadline())).await;
         let mut expected = vec![Candidate::Overlay(
             hinted.clone(),
             "198.51.100.12".to_string(),
@@ -8403,40 +8482,65 @@ mod tests {
         );
     }
 
-    /// The peer-list candidates follow the profile order.
+    /// The peer-list profiles follow the profile order.
     ///
-    /// The later-added profile comes first. Inside one profile the
-    /// addresses keep the order of the list. A profile with the flag off
-    /// gives none, also when it is the newest.
+    /// The later-added profile comes first. A profile with the flag off
+    /// gives none, also when it is the newest. A profile with a hint
+    /// gives none. Inside one profile the addresses keep the order of
+    /// the list, at the service port.
     ///
-    /// Falsification: sort the sources by the add time upward in
-    /// `peer_list_candidates`. The order assertion goes RED.
+    /// Falsification: sort the profiles by the add time upward in
+    /// `peer_list_order`. The order assertion goes RED.
     #[test]
     fn the_peer_list_candidates_follow_the_profile_order() {
-        let source = |id: &str, added_utc: u64, enabled: bool, addresses: &[&str]| PeerListSource {
+        let profile = |id: &str, added_utc: u64, enabled: bool| PeerListProfile {
             profile_id: id.to_string(),
             added_utc,
             enabled,
-            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+            stack: Arc::new(IdleStack),
         };
-        let candidates = peer_list_candidates(
+        let order: Vec<String> = peer_list_order(
             vec![
-                source("old", 100, true, &["198.51.100.2", "198.51.100.1"]),
-                source("new", 200, true, &["198.51.100.9"]),
-                source("off", 300, false, &["198.51.100.5"]),
+                profile("old", 100, true),
+                profile("new", 200, true),
+                profile("off", 300, false),
+                profile("hinted", 400, true),
             ],
-            &[],
-        );
-        let port = lptr_transport::DEFAULT_PORT;
-        let walk: Vec<Candidate> = [
-            ("new", "198.51.100.9"),
-            ("old", "198.51.100.2"),
-            ("old", "198.51.100.1"),
-        ]
+            &["hinted"],
+        )
         .into_iter()
-        .map(|(id, address)| Candidate::PeerList(id.to_string(), address.to_string(), port))
+        .map(|profile| profile.profile_id)
         .collect();
-        assert_eq!(candidates, walk);
+        assert_eq!(order, ["new", "old"], "the later-added profile first");
+
+        let port = lptr_transport::DEFAULT_PORT;
+        let addresses = vec!["198.51.100.2".to_string(), "198.51.100.1".to_string()];
+        assert_eq!(
+            peer_list_candidates("old", addresses),
+            vec![
+                Candidate::PeerList("old".to_string(), "198.51.100.2".to_string(), port),
+                Candidate::PeerList("old".to_string(), "198.51.100.1".to_string(), port),
+            ],
+            "the addresses keep the order of the list"
+        );
+    }
+
+    /// A deadline far enough away that no read of a test ends at it.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    fn far_deadline() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(60)
+    }
+
+    /// Every candidate of a walk plan: the fixed ones, then each peer
+    /// list as its read ends.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    async fn all_candidates(plan: WalkPlan) -> Vec<Candidate> {
+        let mut candidates = plan.fixed;
+        let mut reads = plan.reads;
+        while let Some((profile_id, addresses)) = next_peer_list(&mut reads).await {
+            candidates.extend(peer_list_candidates(&profile_id, addresses));
+        }
+        candidates
     }
 
     /// A stop during the join of the rejoin waits for the join, and it

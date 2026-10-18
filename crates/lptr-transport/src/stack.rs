@@ -266,6 +266,21 @@ pub trait NetworkStack: Send + Sync {
     /// Return the overlay peers (sync, non-blocking).
     fn peers_sync(&self) -> Vec<OverlayPeer>;
 
+    /// Return the overlay peers, or `None` when the read does not end
+    /// within `bound` (sync, blocking up to the bound).
+    ///
+    /// The dial walk calls this method with the remaining time of its
+    /// budget. A stack whose peer read can block overrides it. The
+    /// override returns at the bound and drops a later result. It holds
+    /// no lock of the caller past the bound.
+    ///
+    /// The default calls [`NetworkStack::peers_sync`] and ignores the
+    /// bound. The caller then bounds its own wait.
+    fn peers_within(&self, bound: std::time::Duration) -> Option<Vec<OverlayPeer>> {
+        let _ = bound;
+        Some(self.peers_sync())
+    }
+
     /// Dial a peer address through the overlay and return a byte stream.
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult>;
 

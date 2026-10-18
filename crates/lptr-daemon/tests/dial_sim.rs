@@ -9,6 +9,9 @@
 //! One scenario for the walk budget: a candidate that never answers
 //! must not hold the walk past `DIAL_WALK_DEADLINE`. The same budget
 //! ends the walk of a named network with the no-path error.
+//!
+//! Two scenarios for a stalled peer read: the budget covers the read,
+//! and the walk takes the peer list of another profile meanwhile.
 
 mod common;
 
@@ -513,5 +516,230 @@ async fn named_walk_stops_at_the_budget_with_no_path() {
     assert!(
         elapsed < std::time::Duration::from_secs(5),
         "the walk must end at the budget, took {elapsed:?}"
+    );
+}
+
+/// A fake overlay stack whose peer read stalls until the test releases
+/// it, or for ten seconds at most. The read then lists one node. The
+/// dial of the node always fails.
+struct StallStack {
+    released: std::sync::atomic::AtomicBool,
+    reads: AtomicUsize,
+}
+
+impl StallStack {
+    fn new() -> Self {
+        Self {
+            released: std::sync::atomic::AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    /// End the stalled read, so that its blocking thread ends.
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait up to two seconds for the first peer read.
+    async fn wait_for_read(&self) -> usize {
+        let end = Instant::now() + std::time::Duration::from_secs(2);
+        while self.reads.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl NetworkStack for StallStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        while !self.released.load(Ordering::SeqCst) && Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        vec![node("10.99.0.66")]
+    }
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "stall".into(),
+                source: std::io::Error::other("no answer"),
+            })
+        })
+    }
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+        Box::pin(std::future::pending())
+    }
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// A fake overlay stack whose peer list names one node. The dial of
+/// the node connects to a loopback listener.
+struct ListedStack {
+    inner: LoopbackStack,
+    address: &'static str,
+}
+
+impl NetworkStack for ListedStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        self.inner.self_addrs_sync()
+    }
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        vec![node(self.address)]
+    }
+    fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult> {
+        self.inner.dial(addr, port)
+    }
+    fn listen(&self, port: u16) -> BoxFut<'_, AcceptResult> {
+        self.inner.listen(port)
+    }
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// One online node of a peer list.
+fn node(address: &str) -> OverlayPeer {
+    OverlayPeer {
+        name: format!("node-{address}"),
+        address: address.to_string(),
+        presence: "online".to_string(),
+        path: None,
+        relay: None,
+        latency_ms: None,
+    }
+}
+
+/// Write enabled EasyTier profiles with fixed add times into the
+/// registry file, before the daemon starts.
+fn write_profiles(data_dir: &std::path::Path, profiles: &[(&str, u64)]) {
+    let profiles: Vec<serde_json::Value> = profiles
+        .iter()
+        .map(|(id, added_utc)| {
+            serde_json::json!({
+                "id": id,
+                "type": "easytier",
+                "display_name": format!("net-{id}"),
+                "origin": "configured",
+                "enabled": true,
+                "added_utc": added_utc,
+            })
+        })
+        .collect();
+    let file = serde_json::json!({ "v": 1, "profiles": profiles });
+    std::fs::write(data_dir.join("networks.json"), file.to_string()).unwrap();
+}
+
+/// A peer read that stalls past the budget does not hold the dial.
+///
+/// One running profile without a hint has a peer read that stalls for
+/// ten seconds. The budget is one second, and no other candidate
+/// exists. The dial must end at the budget with the walk-timeout error
+/// that names the budget. The read must have started, so the stall was
+/// part of the walk.
+///
+/// Falsification: start the deadline of `dial_session_on` after every
+/// peer read ended. The dial then waits out the stall, and the elapsed
+/// and the error assertions go RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_peer_read_ends_the_dial_at_the_budget() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_profiles(tmp.path(), &[("stall-net", 100)]);
+    let (daemon, _peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    let budget = std::time::Duration::from_secs(1);
+    daemon.set_dial_walk_deadline(budget);
+    let stall = Arc::new(StallStack::new());
+    assert!(daemon.insert_test_stack("stall-net".to_string(), Arc::clone(&stall) as _));
+
+    let start = Instant::now();
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
+    let elapsed = start.elapsed();
+    let reads = stall.wait_for_read().await;
+    stall.release();
+
+    match result {
+        Err(error @ lptr_daemon::DialError::WalkTimeout(_)) => {
+            assert_eq!(
+                error.to_string(),
+                "no candidate answered within 1 seconds",
+                "the error must name the budget"
+            );
+        }
+        other => panic!("the dial must stop at the budget, got: {other:?}"),
+    }
+    assert_eq!(reads, 1, "the walk must have started the peer read");
+    assert!(
+        elapsed < budget + std::time::Duration::from_millis(500),
+        "the dial must end at the budget, not at the stalled read, took {elapsed:?}"
+    );
+}
+
+/// A stalled peer read of one profile leaves the peer list of the other
+/// profile to the walk.
+///
+/// Two running profiles without a hint: the later-added one has a peer
+/// read that stalls for ten seconds, so it ranks first. The other one
+/// lists the peer at a live loopback listener. The dial must succeed
+/// through the second profile inside the budget, and the new hint must
+/// name that profile.
+///
+/// Falsification: start the deadline of `dial_session_on` after every
+/// peer read ended. The dial then waits out the stall, and the elapsed
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_peer_read_leaves_the_other_profile_to_the_walk() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_profiles(tmp.path(), &[("stall-net", 300), ("live-net", 100)]);
+    let (daemon, peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    let local_key = daemon.identity().public_key().clone();
+    let budget = std::time::Duration::from_secs(3);
+    daemon.set_dial_walk_deadline(budget);
+    let stall = Arc::new(StallStack::new());
+    assert!(daemon.insert_test_stack("stall-net".to_string(), Arc::clone(&stall) as _));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let live = Arc::new(ListedStack {
+        inner: LoopbackStack::new(port),
+        address: "10.99.0.1",
+    });
+    assert!(daemon.insert_test_stack("live-net".to_string(), Arc::clone(&live) as _));
+    let responder = spawn_responder(listener, Arc::clone(&peer), vec![local_key]);
+
+    let start = Instant::now();
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
+    let elapsed = start.elapsed();
+    let reads = stall.wait_for_read().await;
+    stall.release();
+    responder.abort();
+
+    assert!(result.is_ok(), "the dial must succeed: {:?}", result.err());
+    assert_eq!(reads, 1, "the walk must have started the stalled read");
+    assert_eq!(live.inner.dials(), 1, "the walk dials the listed node once");
+    assert!(
+        elapsed < budget,
+        "the dial must not wait for the stalled read, took {elapsed:?}"
+    );
+    let reg = daemon.network_registry().lock().unwrap();
+    let hints = lptr_daemon::network::hints::HintStore::load(reg.data_dir());
+    let profiles: Vec<&str> = hints
+        .hints_for_device(&id_b.full())
+        .into_iter()
+        .map(|(profile, _)| profile)
+        .collect();
+    assert_eq!(
+        profiles,
+        ["live-net"],
+        "the path runs through the second profile"
     );
 }

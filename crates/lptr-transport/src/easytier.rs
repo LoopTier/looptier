@@ -790,8 +790,22 @@ fn journal_events(info: &serde_json::Value) -> Vec<String> {
 
 /// Collect instance info on a plain OS thread.
 fn collect_info_sync(inst_name: &str) -> Option<serde_json::Value> {
+    collect_info_within(inst_name, None).flatten()
+}
+
+/// Collect instance info on a plain OS thread, with a bound on the
+/// wait.
+///
+/// The outer `None` means that the read gave no result within `bound`.
+/// The inner value is the info of the instance, as
+/// [`collect_info_sync`] gives it. Without a bound the call waits for
+/// the read.
+fn collect_info_within(
+    inst_name: &str,
+    bound: Option<std::time::Duration>,
+) -> Option<Option<serde_json::Value>> {
     let name = inst_name.to_string();
-    std::thread::spawn(move || {
+    run_on_thread(bound, move || {
         let mut pairs = vec![
             easytier_ffi::KeyValuePair {
                 key: std::ptr::null(),
@@ -828,9 +842,27 @@ fn collect_info_sync(inst_name: &str) -> Option<serde_json::Value> {
         }
         result
     })
-    .join()
-    .ok()
-    .flatten()
+}
+
+/// Run `read` on a plain OS thread and wait for its result.
+///
+/// With a bound, the wait ends at the bound. The thread then runs on
+/// alone, and the send of its late result fails, so the result drops.
+/// The waiting caller and the thread share no lock: the channel is the
+/// only link. `None` means that no result came within the bound, or
+/// that the thread panicked.
+fn run_on_thread<T: Send + 'static>(
+    bound: Option<std::time::Duration>,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = sender.send(read());
+    });
+    match bound {
+        Some(bound) => receiver.recv_timeout(bound).ok(),
+        None => receiver.recv().ok(),
+    }
 }
 
 /// Build the instance config of one node.
@@ -1191,6 +1223,16 @@ impl NetworkStack for EasytierNode {
             Some(info) => peers_from_info(&info),
             None => Vec::new(),
         }
+    }
+
+    /// Read the peers with a bound on the wait for the instance info.
+    ///
+    /// The info read runs on its own OS thread. At the bound the call
+    /// returns `None` and leaves the thread to end alone. A read that
+    /// ends in time gives the rows of [`NetworkStack::peers_sync`].
+    fn peers_within(&self, bound: std::time::Duration) -> Option<Vec<OverlayPeer>> {
+        collect_info_within(&self.inst_name, Some(bound))
+            .map(|info| info.map(|info| peers_from_info(&info)).unwrap_or_default())
     }
 
     fn status_detail(&self) -> Option<serde_json::Value> {
@@ -1937,7 +1979,7 @@ mod tests {
     use super::{
         EasytierNode, SEED_PORT, collect_info_sync, connector_request, connector_rows,
         follow_notices, instance_config, newest_connect_error, one_line_cause, peers_from_info,
-        relayed_latency_ms, scrub_secret, test_seed_port, update_from_routes,
+        relayed_latency_ms, run_on_thread, scrub_secret, test_seed_port, update_from_routes,
     };
     use crate::stack::{NetworkStack, OverlayPeer, PathKind, PeerSink, PeerUpdate, StackState};
     use std::sync::{Arc, Mutex, mpsc};
@@ -1945,6 +1987,61 @@ mod tests {
 
     /// The instance name of the close mark test.
     const CLOSE_MARK_INSTANCE: &str = "lptr-close-mark-test";
+
+    /// The bounded wait of a blocking read ends at its bound.
+    ///
+    /// A read that sleeps past the bound gives `None` at the bound, not
+    /// at its end. Its later result never reaches the caller: the send
+    /// fails, and the value drops on the thread. A read that ends in
+    /// time gives its result.
+    ///
+    /// Falsification: make `run_on_thread` wait with `recv()` also when
+    /// a bound is set. The call then returns after the read, with the
+    /// result, and the elapsed and the `None` assertions go RED.
+    #[test]
+    fn a_bounded_read_returns_at_its_bound_and_drops_the_late_result() {
+        /// A result that records its drop.
+        struct Late(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Late {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&dropped);
+        let bound = Duration::from_millis(200);
+        let start = Instant::now();
+        let result = run_on_thread(Some(bound), move || {
+            std::thread::sleep(Duration::from_secs(2));
+            Late(flag)
+        });
+        let elapsed = start.elapsed();
+        assert!(result.is_none(), "a late read gives no result");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the wait ends at the bound, took {elapsed:?}"
+        );
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the read still runs at the bound"
+        );
+        let wait_end = Instant::now() + Duration::from_secs(10);
+        while !dropped.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < wait_end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the late result drops on the thread"
+        );
+
+        assert_eq!(
+            run_on_thread(Some(Duration::from_secs(5)), || 7),
+            Some(7),
+            "a read in time gives its result"
+        );
+        assert_eq!(run_on_thread(None, || 8), Some(8), "no bound waits");
+    }
 
     /// A close future that no caller polls leaves the close to the
     /// drop.
