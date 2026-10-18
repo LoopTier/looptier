@@ -2971,9 +2971,7 @@ impl Daemon {
         // The safety bound covers the pending window, the verification
         // window, and a margin. The bounds inside the responder are the
         // primary guards.
-        let safety_bound = Duration::from_secs(
-            lptr_trust::link::PENDING_WINDOW_SECS + lptr_trust::link::VERIFICATION_WINDOW_SECS + 30,
-        );
+        let safety_bound = Duration::from_secs(lptr_trust::link::RESPONDER_FLOW_BOUND_SECS);
 
         // The first hook of the ceremony. A test can stop the flow
         // here, after the right pick and before the write of this end.

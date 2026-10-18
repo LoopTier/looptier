@@ -3581,9 +3581,8 @@ where
     // symbols. It also sits above the longest wait of the responder. The
     // handler therefore never answers from a tie with that wait. A wire
     // task that ends without a result gives the failed state.
-    let result_timeout = tokio::time::Duration::from_secs(
-        lptr_trust::link::PENDING_WINDOW_SECS + lptr_trust::link::VERIFICATION_WINDOW_SECS + 30,
-    );
+    let result_timeout =
+        tokio::time::Duration::from_secs(lptr_trust::link::RESPONDER_FLOW_BOUND_SECS);
     let outcome = match tokio::time::timeout(result_timeout, result_rx).await {
         Ok(Ok(outcome)) => outcome,
         _ => crate::ResponderOutcome {
@@ -5143,6 +5142,67 @@ fn grant_add_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offer handler answers the outcome of a flow that runs past
+    /// the verification window.
+    ///
+    /// The clock of the test is paused, so the virtual seconds pass at
+    /// once. The flow sends its outcome, `linked`, 31 s after the
+    /// symbols, one second past the verification window. The handler
+    /// writes the symbols update and then the final result. The final
+    /// must read `linked`, not the failed state of a bound that ran out.
+    ///
+    /// Falsification: bound the result wait of
+    /// `send_offer_symbols_and_result` by the verification window. The
+    /// wait then ends at 30 s, the final reads `failed`, and the test
+    /// goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_offer_result_outlives_the_verification_window() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts");
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let late = lptr_trust::link::VERIFICATION_WINDOW_SECS + 1;
+        let flow = tokio::spawn(async move {
+            tokio::time::sleep(tokio::time::Duration::from_secs(late)).await;
+            let _ = result_tx.send(crate::ResponderOutcome {
+                linked: true,
+                end: lptr_trust::wire::FlowEnd::Linked,
+            });
+        });
+        let symbols = crate::SymbolsPayload {
+            request_id: "0a1b2c3d".to_string(),
+            triple: vec![1, 2, 3],
+            remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
+        };
+        let started = tokio::time::Instant::now();
+        send_offer_symbols_and_result(&daemon, &mut server, "0a1b2c3d", symbols, result_rx)
+            .await
+            .expect("the handler writes");
+        assert!(
+            started.elapsed() >= tokio::time::Duration::from_secs(late),
+            "the handler waited for the flow"
+        );
+        flow.await.expect("the flow task ends");
+        drop(server);
+        let update: ServerMsg = read_msg(&mut client).await.expect("the update");
+        assert!(
+            matches!(update, ServerMsg::Update { .. }),
+            "the symbols first: {update:?}"
+        );
+        let last: ServerMsg = read_msg(&mut client).await.expect("the final");
+        let ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } = last
+        else {
+            panic!("an ok final: {last:?}");
+        };
+        let result: ControlRequestResult = decode_body(&body).expect("the result");
+        assert!(result.linked, "the outcome of the flow: {result:?}");
+        assert_eq!(result.state, "linked");
+    }
 
     /// A legal large reply (300 KiB) passes end to end through
     /// `timed_write_msg`. The old cumulative BoundedWriter cap would
