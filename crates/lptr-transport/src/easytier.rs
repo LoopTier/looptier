@@ -445,8 +445,8 @@ const UNMEASURED_EDGE_MS: u32 = 500;
 
 /// The latency of a relayed peer from its latency-first path latency.
 ///
-/// A value of [`UNMEASURED_EDGE_MS`] or more gives no value, because it
-/// can hold the cost of an edge that the core did not measure yet. A
+/// A value of [`UNMEASURED_EDGE_MS`] or more gives no value. It can hold
+/// the cost of an edge that the core did not measure yet. A
 /// real relayed path of that size also gives no value. A negative value
 /// gives none. The latency of a direct peer never passes here.
 fn relayed_latency_ms(path_latency: i64) -> Option<u32> {
@@ -2696,9 +2696,9 @@ mod tests {
     /// latency keeps its value.
     ///
     /// The core counts an edge that it did not measure yet as 500 ms. The
-    /// live read and the route notice give relayed rows of 501 and 1000,
-    /// which read no value, and a relayed row of 499, which keeps 499. A
-    /// direct peer whose connection reads 600 ms keeps 600.
+    /// live read and the route notice give relayed rows of 501 and 1000.
+    /// These read no value. A relayed row of 499 keeps 499. A direct peer
+    /// whose connection reads 600 ms keeps 600.
     ///
     /// Falsification: let `relayed_latency_ms` keep every value. The
     /// relayed rows of 501 and 1000 then keep their values, and the
