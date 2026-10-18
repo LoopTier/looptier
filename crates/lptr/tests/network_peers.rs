@@ -141,8 +141,15 @@ fn lan_tailscale_peers() {
     let columns: Vec<&str> = rows[0].split_whitespace().collect();
     assert_eq!(
         columns.len(),
-        3,
-        "the peer row must carry a name, an address, and a presence hint: {}",
+        5,
+        "the peer row must carry a name, an address, a presence hint, and two path cells: {}",
+        rows[0]
+    );
+    // A Tailscale node gives no path yet, so both path cells read a dash.
+    assert_eq!(
+        columns[3..],
+        ["-", "-"],
+        "the PATH and LATENCY cells of a Tailscale row: {}",
         rows[0]
     );
     assert_eq!(

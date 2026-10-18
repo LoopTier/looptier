@@ -2272,8 +2272,8 @@ mod tests {
         assert_eq!(rows[0].name, "node-two");
     }
 
-    /// The facts of one route pair of the snapshot fixture.
-    struct Pair {
+    /// The facts of one route entry of the snapshot fixture.
+    struct RouteFacts {
         peer_id: u32,
         hostname: &'static str,
         addr: Option<u32>,
@@ -2285,7 +2285,7 @@ mod tests {
     }
 
     /// Build one `peer_route_pairs` entry in the proto JSON form.
-    fn pair(facts: Pair) -> serde_json::Value {
+    fn route_facts_entry(facts: RouteFacts) -> serde_json::Value {
         let mut route = serde_json::json!({
             "peer_id": facts.peer_id,
             "hostname": facts.hostname,
@@ -2305,7 +2305,7 @@ mod tests {
         serde_json::json!({ "route": route, "peer": facts.peer })
     }
 
-    /// The peer of a direct pair: two connections, the default one at
+    /// The peer of a direct route: two connections, the default one at
     /// 3200 us. The proto JSON writes the `uint64` as a string.
     fn direct_peer() -> serde_json::Value {
         serde_json::json!({
@@ -2331,38 +2331,38 @@ mod tests {
         )
     }
 
-    /// The snapshot of a direct pair, a relayed pair, and the public
-    /// server that relays. Two pairs without a latency value follow.
-    fn route_pair_snapshot() -> serde_json::Value {
+    /// The snapshot of a direct route, a relayed route, and the public
+    /// server that relays. Two routes without a latency value follow.
+    fn route_snapshot() -> serde_json::Value {
         serde_json::json!({ "peer_route_pairs": [
-            pair(Pair { peer_id: 2, hostname: "direct-node", addr: Some(3325256706), cost: 1,
+            route_facts_entry(RouteFacts { peer_id: 2, hostname: "direct-node", addr: Some(3325256706), cost: 1,
                 next_hop: 2, latency_first: Some(7), public_server: false, peer: direct_peer() }),
-            pair(Pair { peer_id: 3, hostname: "relayed-node", addr: Some(3325256707), cost: 2,
+            route_facts_entry(RouteFacts { peer_id: 3, hostname: "relayed-node", addr: Some(3325256707), cost: 2,
                 next_hop: 9, latency_first: Some(41), public_server: false,
                 peer: serde_json::json!({}) }),
-            pair(Pair { peer_id: 9, hostname: "public-node", addr: Some(3325256709), cost: 1,
+            route_facts_entry(RouteFacts { peer_id: 9, hostname: "public-node", addr: Some(3325256709), cost: 1,
                 next_hop: 9, latency_first: Some(20), public_server: true,
                 peer: serde_json::json!({ "conns": [ { "conn_id": "c" } ] }) }),
-            pair(Pair { peer_id: 4, hostname: "quiet-direct", addr: Some(3325256708), cost: 1,
+            route_facts_entry(RouteFacts { peer_id: 4, hostname: "quiet-direct", addr: Some(3325256708), cost: 1,
                 next_hop: 4, latency_first: None, public_server: false,
                 peer: serde_json::json!({ "conns": [ { "conn_id": "c" } ] }) }),
-            pair(Pair { peer_id: 5, hostname: "quiet-relayed", addr: Some(3325256710), cost: 3,
+            route_facts_entry(RouteFacts { peer_id: 5, hostname: "quiet-relayed", addr: Some(3325256710), cost: 3,
                 next_hop: 9, latency_first: None, public_server: false,
                 peer: serde_json::json!({}) }),
         ]})
     }
 
-    /// A direct pair reads `direct` with the latency of its default
-    /// connection. A relayed pair reads `relay` with the host name of
+    /// A direct route reads `direct` with the latency of its default
+    /// connection. A relayed route reads `relay` with the host name of
     /// the public server and the latency-first value. The public server
-    /// is no row. A pair without a value gives no latency.
+    /// is no row. A route without a value gives no latency.
     ///
     /// Falsification: take the lowest connection latency in
     /// `connection_latency_ms`, not the default one. The direct row then
     /// reads 0 and goes RED.
     #[test]
     fn path_and_latency_of_a_route_pair() {
-        let rows = peers_from_info(&route_pair_snapshot());
+        let rows = peers_from_info(&route_snapshot());
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(
             names,
@@ -2394,13 +2394,13 @@ mod tests {
     #[test]
     fn a_relayed_route_names_its_next_hop() {
         let info = serde_json::json!({ "peer_route_pairs": [
-            pair(Pair { peer_id: 2, hostname: "hop-node", addr: Some(3325256706), cost: 1,
+            route_facts_entry(RouteFacts { peer_id: 2, hostname: "hop-node", addr: Some(3325256706), cost: 1,
                 next_hop: 2, latency_first: Some(2), public_server: false,
                 peer: direct_peer() }),
-            pair(Pair { peer_id: 3, hostname: "far-node", addr: Some(3325256707), cost: 2,
+            route_facts_entry(RouteFacts { peer_id: 3, hostname: "far-node", addr: Some(3325256707), cost: 2,
                 next_hop: 2, latency_first: Some(5), public_server: false,
                 peer: serde_json::json!({}) }),
-            pair(Pair { peer_id: 4, hostname: "lost-hop", addr: Some(3325256708), cost: 2,
+            route_facts_entry(RouteFacts { peer_id: 4, hostname: "lost-hop", addr: Some(3325256708), cost: 2,
                 next_hop: 77, latency_first: Some(5), public_server: false,
                 peer: serde_json::json!({}) }),
         ]});
