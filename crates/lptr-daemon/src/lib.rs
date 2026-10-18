@@ -3905,8 +3905,10 @@ impl Daemon {
                 && let Err(e) = std::fs::remove_dir_all(&folder)
             {
                 lptr_log::emit!(
-                    lptr_log::catalog::ROLLBACK_DIRECTORY_REMOVE_FAILED,
-                    error = e
+                    lptr_log::catalog::PROFILE_FOLDER_REMOVE_FAILED,
+                    folder = lptr_log::RelPath::new(&data_dir, &folder),
+                    profile = profile_id,
+                    error = lptr_log::RelText::new(&data_dir, &e)
                 );
             }
             self.remove_profile_hints(profile_id).await;
@@ -8653,6 +8655,67 @@ mod tests {
         ] {
             assert!(!is_virtual_address(bad), "{bad}");
         }
+    }
+
+    /// A failed folder removal of `network remove` gives one `warn` line.
+    /// The line names the profile and the folder relative to the data
+    /// directory.
+    ///
+    /// The folder of the profile turns read-only, so the secret inside
+    /// cannot go. The removal still succeeds on the registry.
+    ///
+    /// Falsification: emit the old rollback line in `remove_profile`.
+    /// That line names no profile, and the test goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_folder_removal_names_the_profile_and_the_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = "easytier-00112233445566e6".to_string();
+        {
+            let mut registry = daemon.network_registry().lock().unwrap();
+            registry
+                .add(
+                    id.clone(),
+                    network::NetworkType::Easytier,
+                    "n".to_string(),
+                    None,
+                )
+                .unwrap();
+            registry.set_enabled(&id, false).unwrap();
+        }
+        let folder = tmp.path().join("net").join(&id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("secret"), "s").unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (result, lines) =
+            lptr_log::capture::lines(|| runtime.block_on(daemon.remove_profile(&id)));
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(result, Ok(0), "the removal succeeds on the registry");
+        assert!(folder.join("secret").exists(), "the secret stays");
+        let relative = format!("net/{id}");
+        let warned: Vec<&String> = lines
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .map(|(_, text)| text)
+            .collect();
+        assert!(
+            warned
+                .iter()
+                .any(|text| text.contains(&relative) && text.contains(&format!("profile {id}"))),
+            "one warn line names the profile and the folder: {lines:?}"
+        );
+        let home = tmp.path().display().to_string();
+        assert!(
+            !warned.iter().any(|text| text.contains(&home)),
+            "no warn line holds the data directory: {warned:?}"
+        );
     }
 
     /// The rejoin loop names each profile by its ID in the outcome lines

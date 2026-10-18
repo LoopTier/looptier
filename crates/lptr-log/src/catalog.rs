@@ -342,6 +342,12 @@ pub const PROFILE_REMOVED: Line = Line::new(
     Level::INFO,
     "removed profile: {profile} ({sessions} sessions closed)",
 );
+/// The removal of a profile could not delete the folder of the
+/// profile. The folder can still hold the secret.
+pub const PROFILE_FOLDER_REMOVE_FAILED: Line = Line::new(
+    Level::WARN,
+    "the removal of the folder {folder} of profile {profile} failed: {error}",
+);
 /// The hint removal of a profile or a Device failed.
 pub const HINT_REMOVE_FAILED: Line = Line::new(Level::WARN, "the hint removal failed: {error}");
 /// The close of an overlay stack ran past its deadline.
@@ -599,6 +605,7 @@ pub const LINES: &[&Line] = &[
     &PROFILE_START_FAILED,
     &PROFILE_CHANGED,
     &PROFILE_REMOVED,
+    &PROFILE_FOLDER_REMOVE_FAILED,
     &HINT_REMOVE_FAILED,
     &OVERLAY_STACK_PAST_DEADLINE,
     &OVERLAY_STACK_CLOSE_STOPPED,
