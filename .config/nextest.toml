@@ -84,16 +84,19 @@ filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_mi
 test-group = "dnssd"
 threads-required = "num-test-threads"
 
-# EasyTier seed profiles bind the fixed overlay port 21010. Two seeds
-# on one host contend for that port, and the bind failure surfaces only
-# later, so the tests that start a seed must run one at a time. The
-# whole binary joins the group. Every one of its tests starts a stack,
-# and one binary entry replaces the name list.
+# EasyTier seed profiles bind the seed port of the lane (21010 without
+# a lane port). Two seeds on one host contend for that port, and the
+# bind failure surfaces only later, so the tests that start a seed must
+# run one at a time. Every binary that starts a seed joins the group as
+# a whole: the lifecycle cases, the peer list cases, the overlay cases
+# of the terminal, the status watch cases, and the discover cases. A
+# member of the DNS-SD group reserves every slot of the runner, so no
+# seed of this group runs beside it.
 [test-groups.easytier-seed]
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "binary_id(=lptr::network_easytier)"
+filter = "binary_id(=lptr::network_easytier) | binary_id(=lptr::network_peers) | binary_id(=lptr::terminal_overlay) | binary_id(=lptr::watch_status) | binary_id(=lptr::point_discover)"
 test-group = "easytier-seed"
 
 [profile.evidence]
@@ -115,7 +118,7 @@ test-group = "dnssd"
 threads-required = "num-test-threads"
 
 [[profile.evidence.overrides]]
-filter = "binary_id(=lptr::network_easytier)"
+filter = "binary_id(=lptr::network_easytier) | binary_id(=lptr::network_peers) | binary_id(=lptr::terminal_overlay) | binary_id(=lptr::watch_status) | binary_id(=lptr::point_discover)"
 test-group = "easytier-seed"
 
 [profile.evidence.junit]

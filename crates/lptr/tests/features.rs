@@ -126,3 +126,148 @@ fn planted_tailscale_shows_error() {
         "the planted profile must show the error state in a Local-only build: {list_out}"
     );
 }
+
+/// Plant one EasyTier profile with its secret file in a data directory.
+///
+/// The entry carries the enabled flag. The answer is the profile ID.
+fn plant_easytier_profile(data_dir: &std::path::Path, name: &str, enabled: bool) -> String {
+    let id = format!("easytier-planted-{name}");
+    let path = data_dir.join("networks.json");
+    let mut file: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({ "v": 1, "profiles": [] }));
+    file["profiles"]
+        .as_array_mut()
+        .expect("the profile list")
+        .push(serde_json::json!({
+            "id": id,
+            "type": "easytier",
+            "display_name": name,
+            "origin": "configured",
+            "enabled": enabled,
+            "params": { "network_id": "planted-net", "peers": [], "address": "auto" },
+            "added_utc": 1000
+        }));
+    std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    let folder = data_dir.join("net").join(&id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("secret"), "planted-secret\n").unwrap();
+    id
+}
+
+/// Run one network command against a data directory.
+fn network(data_dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .arg("network")
+        .args(args)
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("the network command must run")
+}
+
+/// Poll `network list` until it holds `needle`, or not.
+fn list_shows(data_dir: &std::path::Path, needle: &str) -> String {
+    let mut out = String::new();
+    for _ in 0..10 {
+        let list = network(data_dir, &["list"]);
+        assert!(list.status.success(), "network list must succeed");
+        out = String::from_utf8_lossy(&list.stdout).to_string();
+        if out.contains(needle) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    out
+}
+
+/// The management commands keep the file profile on a Local-only
+/// build.
+///
+/// The enabled profile reads `error` after the rejoin. `up` and
+/// `reconnect` exit 1 with `join_failed` and the absent type. `set`,
+/// `down`, and `remove` succeed on the file, and the folder of the
+/// removed profile is gone.
+///
+/// Falsification: let `set_profile` of `lptr-daemon/src/lib.rs`
+/// restart a profile without a stack. The set then fails on the
+/// absent type, and the set assertion goes RED.
+#[test]
+fn planted_easytier_commands_on_a_local_only_build() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let id = plant_easytier_profile(tmp.path(), "enabled-net", true);
+    let _svc = ServiceProcess::start(tmp.path());
+    let list = list_shows(tmp.path(), "error");
+    assert!(
+        list.contains(&id) && list.contains("error"),
+        "the enabled profile reads error: {list}"
+    );
+
+    for command in ["up", "reconnect"] {
+        let output = network(tmp.path(), &[command, "enabled-net"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
+        assert!(
+            stderr.contains("join failed") && stderr.contains("easytier"),
+            "{command} names the absent type: {stderr}"
+        );
+    }
+    let set = network(tmp.path(), &["set", "enabled-net", "--address", "auto"]);
+    let stdout = String::from_utf8_lossy(&set.stdout);
+    assert!(
+        set.status.success(),
+        "the set works on the file: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert!(stdout.contains("changed: address"), "{stdout}");
+    assert!(!stdout.contains("restarted"), "{stdout}");
+    let down = network(tmp.path(), &["down", "enabled-net"]);
+    assert!(
+        down.status.success(),
+        "the down works on the file: {}",
+        String::from_utf8_lossy(&down.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&down.stdout).contains("stopped"),
+        "the state word"
+    );
+    let remove = network(tmp.path(), &["remove", "enabled-net"]);
+    assert!(
+        remove.status.success(),
+        "the remove works on the file: {}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    assert!(
+        !tmp.path().join("net").join(&id).exists(),
+        "the folder of the removed profile is gone"
+    );
+    let list = network(tmp.path(), &["list"]);
+    assert!(
+        !String::from_utf8_lossy(&list.stdout).contains(&id),
+        "the list has no row of the removed profile"
+    );
+}
+
+/// A planted stopped profile reads `stopped` on a Local-only build.
+///
+/// The rejoin skips it before the type check, so it never reads
+/// `error`.
+///
+/// Falsification: move the enabled check of `rejoin_saved_profiles`
+/// after the type check. The profile then reads error, and the
+/// assertion goes RED.
+#[test]
+fn a_planted_stopped_easytier_profile_reads_stopped() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let id = plant_easytier_profile(tmp.path(), "stopped-net", false);
+    let _svc = ServiceProcess::start(tmp.path());
+    let list = list_shows(tmp.path(), "stopped");
+    let row = list
+        .lines()
+        .find(|line| line.contains(&id))
+        .unwrap_or_else(|| panic!("the list holds the profile: {list}"));
+    let cells: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(cells.get(2), Some(&"stopped"), "the state cell: {row}");
+    assert_eq!(cells.get(3), Some(&"-"), "the address cell: {row}");
+}

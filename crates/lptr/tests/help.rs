@@ -251,10 +251,14 @@ fn network_management_help_comes_from_the_catalog() {
         "msg-network-up-help",
         "msg-network-down-help",
         "msg-network-reconnect-help",
+        "msg-network-set-help",
+        "msg-network-remove-help",
     ] {
         let about = cat.get(key);
         assert!(
-            about.starts_with("Start") || about.starts_with("Stop") || about.starts_with("Restart"),
+            ["Start", "Stop", "Restart", "Change", "Remove"]
+                .iter()
+                .any(|word| about.starts_with(word)),
             "{key}: a catalog text: {about}"
         );
         assert!(group.contains(&about), "{key}: {about}: {group}");
@@ -264,4 +268,16 @@ fn network_management_help_comes_from_the_catalog() {
     let add = flat(&String::from_utf8_lossy(&add.stdout));
     let peer_help = cat.get("msg-network-add-peer-help");
     assert!(add.contains(&peer_help), "the help of --peer: {add}");
+    let set = run(&["network", "set", "--help"]);
+    assert_eq!(set.status.code(), Some(0), "the set help exits 0");
+    let set = flat(&String::from_utf8_lossy(&set.stdout));
+    for key in [
+        "msg-network-set-name-help",
+        "msg-network-set-secret-help",
+        "msg-network-set-peer-help",
+        "msg-network-set-address-help",
+    ] {
+        let help = cat.get(key);
+        assert!(set.contains(&help), "{key}: {help}: {set}");
+    }
 }
