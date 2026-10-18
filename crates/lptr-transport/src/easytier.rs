@@ -548,7 +548,8 @@ fn peer_row(
 /// The hop count gives the path kind, and the next hop gives the relay
 /// name, as in [`peers_from_info`]. A relayed row takes the path latency
 /// of the latency-first table. The notice holds no connection latency,
-/// so a direct row carries no latency.
+/// so a direct row carries no latency. [`with_live_latency`] then puts
+/// the live values in.
 fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate {
     let names: HashMap<u32, &str> = routes
         .iter()
@@ -592,6 +593,31 @@ fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate
             })
             .collect(),
     }
+}
+
+/// Put the live latency of each peer into the update of a route notice.
+///
+/// A route notice holds no connection latency. Its latency-first value
+/// can also hold the cost of an edge that the core did not measure yet.
+/// The live read of the node gives the values of `network peers`. A row
+/// takes the latency of the live row with its address. The kind, the
+/// relay, and the rows themselves stay those of the notice. A row keeps
+/// the value of the notice when the read failed or has no row of its
+/// address.
+fn with_live_latency(mut update: PeerUpdate, live: Option<&serde_json::Value>) -> PeerUpdate {
+    let Some(info) = live else {
+        return update;
+    };
+    let measured: HashMap<String, Option<u32>> = peers_from_info(info)
+        .into_iter()
+        .map(|peer| (peer.address, peer.latency_ms))
+        .collect();
+    for peer in &mut update.peers {
+        if let Some(latency_ms) = measured.get(&peer.address) {
+            peer.latency_ms = *latency_ms;
+        }
+    }
+    update
 }
 
 /// Delete an EasyTier instance on a plain OS thread (the FFI calls
@@ -1064,23 +1090,26 @@ fn state_from_info(info: &serde_json::Value, secret: &str) -> StackState {
 /// Each message on `notices` is one peer notice of the core. The core
 /// gives the notices of every instance in the process. Only a notice that
 /// names `instance_id` belongs to the node. A route notice of the node
-/// carries a copy of its route list. The call builds one update from that
-/// copy alone and gives it to the sink. It never reads the node, so a
-/// later state never stands in for an earlier notice. Other notices give
-/// no update: the peer rows come from the route list. The call returns
-/// when every sender of `notices` is gone. It blocks, so a caller runs it
-/// on its own thread.
+/// carries a copy of its route list. The call builds the rows and the
+/// state of one update from that copy, so a later list never stands in
+/// for an earlier notice. The latency of each row comes from `read_live`,
+/// the live read of the node, through [`with_live_latency`]. Other
+/// notices give no update: the peer rows come from the route list. The
+/// call returns when every sender of `notices` is gone. It blocks, so a
+/// caller runs it on its own thread.
 fn follow_notices(
     notices: &std::sync::mpsc::Receiver<easytier_core::events::PeerNotice>,
     instance_id: [u8; 16],
     sink: &PeerSink,
+    read_live: &dyn Fn() -> Option<serde_json::Value>,
 ) {
     for notice in notices.iter() {
         if notice.instance_id != instance_id {
             continue;
         }
         if let easytier_core::events::PeerNoticeKind::RoutesChanged(routes) = &notice.kind {
-            sink.send(update_from_routes(routes));
+            let live = read_live();
+            sink.send(with_live_latency(update_from_routes(routes), live.as_ref()));
         }
     }
 }
@@ -1099,17 +1128,21 @@ impl NetworkStack for EasytierNode {
     /// to its observers. A route notice carries a copy of the route list.
     /// A new observer first gets the last list of each running instance.
     /// A thread turns each route notice of this node into one update for
-    /// the sink. It never reads the node. The close of the node drops
-    /// the observer. The thread then ends.
+    /// the sink. The rows come from the notice. The latency of each row
+    /// comes from a live read of the node, as in `network peers`. The
+    /// close of the node drops the observer. The thread then ends.
     fn watch_peers(&self, sink: PeerSink) -> bool {
         // The core sends each notice into the channel of the observer. A
         // send never blocks a core task.
         let (observer, notices) = easytier_core::events::observe_peer_notices();
         let instance_id = self.instance_id;
+        let inst_name = self.inst_name.clone();
         let spawned = std::thread::Builder::new()
             .name("et-peers".into())
             .spawn(move || {
-                follow_notices(&notices, instance_id, &sink);
+                follow_notices(&notices, instance_id, &sink, &|| {
+                    collect_info_sync(&inst_name)
+                });
             });
         let Ok(thread) = spawned else {
             return false;
@@ -2000,7 +2033,7 @@ mod tests {
             sender.send(notice).expect("a notice");
         }
         drop(sender);
-        follow_notices(&notices, [1; 16], &sink);
+        follow_notices(&notices, [1; 16], &sink, &|| None);
         assert_eq!(
             *updates.lock().expect("the updates"),
             [
@@ -2541,6 +2574,100 @@ mod tests {
                 ),
             ],
             "the notice rows of the three member routes"
+        );
+    }
+
+    /// The update of a route notice takes the live latency of each row.
+    ///
+    /// The notice lists a direct peer with no latency and a relayed peer
+    /// with the placeholder value 501 of an unmeasured edge. A third row
+    /// has no row in the live read. The live read is the route snapshot
+    /// of `network peers`. The direct row then reads 3, and the relayed
+    /// row reads 41, the values of `network peers`. The third row keeps
+    /// the value of its notice. The kind and the relay stay those of the
+    /// notice. A failed read keeps every value of the notice.
+    ///
+    /// Falsification: send `update_from_routes` alone in
+    /// `follow_notices`. The direct row then reads no latency, and the
+    /// first assertion goes RED.
+    #[test]
+    fn a_route_notice_takes_the_live_latency() {
+        let route = |peer_id, last: u8, cost, next_hop, latency| easytier_core::events::PeerRoute {
+            peer_id,
+            hostname: format!("node-{last}"),
+            ipv4_addr: Some(std::net::Ipv4Addr::new(198, 51, 100, last)),
+            cost,
+            public_server: false,
+            next_hop_peer_id: next_hop,
+            path_latency_latency_first: latency,
+        };
+        let notice = || easytier_core::events::PeerNotice {
+            instance_id: [1; 16],
+            network_name: "net".to_string(),
+            kind: easytier_core::events::PeerNoticeKind::RoutesChanged(vec![
+                route(2, 2, 1, 2, None),
+                route(3, 3, 2, 2, Some(501)),
+                route(6, 20, 2, 2, Some(9)),
+            ]),
+        };
+        let follow = |read_live: &dyn Fn() -> Option<serde_json::Value>| {
+            let (sender, notices) = mpsc::channel();
+            sender.send(notice()).expect("a notice");
+            drop(sender);
+            let updates = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&updates);
+            let sink = PeerSink::new(move |update: PeerUpdate| {
+                seen.lock().expect("the updates").push(update);
+            });
+            follow_notices(&notices, [1; 16], &sink, read_live);
+            let updates = updates.lock().expect("the updates");
+            assert_eq!(updates.len(), 1, "one update per notice");
+            updates[0]
+                .peers
+                .iter()
+                .map(|row| {
+                    (
+                        row.address.clone(),
+                        row.path.map(PathKind::word),
+                        row.relay.clone(),
+                        row.latency_ms,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let relay = Some("node-2".to_string());
+        assert_eq!(
+            follow(&|| Some(route_snapshot())),
+            [
+                ("198.51.100.2".to_string(), Some("direct"), None, Some(3)),
+                (
+                    "198.51.100.3".to_string(),
+                    Some("relay"),
+                    relay.clone(),
+                    Some(41)
+                ),
+                (
+                    "198.51.100.20".to_string(),
+                    Some("relay"),
+                    relay.clone(),
+                    Some(9)
+                ),
+            ],
+            "the live latency of each row"
+        );
+        assert_eq!(
+            follow(&|| None),
+            [
+                ("198.51.100.2".to_string(), Some("direct"), None, None),
+                (
+                    "198.51.100.3".to_string(),
+                    Some("relay"),
+                    relay.clone(),
+                    Some(501)
+                ),
+                ("198.51.100.20".to_string(), Some("relay"), relay, Some(9)),
+            ],
+            "a failed read keeps the values of the notice"
         );
     }
 

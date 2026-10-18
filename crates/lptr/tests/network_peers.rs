@@ -938,9 +938,15 @@ fn watch_line(line: &str) -> serde_json::Value {
 /// `updated` line: the path stays direct, and a latency change alone
 /// prints nothing.
 ///
+/// The seed row of the snapshot and of each `added` line carries an
+/// integer `latency_ms`, the live value of `network peers`.
+///
 /// Falsification: drop the publish of the empty peer set in
 /// `close_profile_stack` of `lptr-daemon/src/lib.rs`. The `removed`
-/// line after `down` never comes, and the wait goes RED.
+/// line after `down` never comes, and the wait goes RED. Send the
+/// notice rows alone in `follow_notices` of
+/// `lptr-transport/src/easytier.rs`. The `added` row then has no
+/// latency, and the latency assertion goes RED.
 #[cfg(feature = "net-easytier")]
 #[test]
 fn lan_easytier_peers_watch_sees_down_and_reconnect() {
@@ -957,6 +963,15 @@ fn lan_easytier_peers_watch_sees_down_and_reconnect() {
     );
     let snapshot = watch_line(&watch.next(Duration::from_secs(30)).1);
     assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+    let measured = |row: &serde_json::Value| row["latency_ms"].is_u64();
+    let seed_row = snapshot["peers"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["address"] == SEED_ADDR))
+        .unwrap_or_else(|| panic!("the seed row of the snapshot: {snapshot}"));
+    assert!(
+        measured(seed_row),
+        "the snapshot row carries an integer latency: {snapshot}"
+    );
     let mut lines = Vec::new();
     let mut until = |watch: &mut common::watch::WatchChild,
                      want: &dyn Fn(&serde_json::Value) -> bool|
@@ -992,18 +1007,23 @@ fn lan_easytier_peers_watch_sees_down_and_reconnect() {
     let up = common::easytier::network_command(join_dir.path(), &["up", "n"]);
     assert!(up.status.success(), "the up must succeed");
     let mut state_seen = None;
-    let mut added_seen = false;
-    while state_seen.is_none() || !added_seen {
+    let mut added_seen = None;
+    while state_seen.is_none() || added_seen.is_none() {
         let value = until(&mut watch, &|value| {
             value["field"] == "state" || row_of("added")(value)
         });
         if value["field"] == "state" {
             state_seen = Some(value);
         } else {
-            added_seen = true;
+            added_seen = Some(value);
         }
     }
     let state = state_seen.expect("a state line after the up");
+    let added = added_seen.expect("the added row after the up");
+    assert!(
+        measured(&added["row"]),
+        "the added row after the up carries an integer latency: {added}"
+    );
     assert_ne!(
         state["value"], "stopped",
         "a new state after the up: {state}"
@@ -1012,7 +1032,11 @@ fn lan_easytier_peers_watch_sees_down_and_reconnect() {
     let reconnect = common::easytier::network_command(join_dir.path(), &["reconnect", "n"]);
     assert!(reconnect.status.success(), "the reconnect must succeed");
     until(&mut watch, &row_of("removed"));
-    until(&mut watch, &row_of("added"));
+    let added = until(&mut watch, &row_of("added"));
+    assert!(
+        measured(&added["row"]),
+        "the added row after the reconnect carries an integer latency: {added}"
+    );
 
     while let Some((_, line)) = watch.try_next(Duration::from_secs(2)) {
         lines.push(watch_line(&line));

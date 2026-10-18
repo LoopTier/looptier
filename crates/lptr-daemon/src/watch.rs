@@ -1999,8 +1999,13 @@ impl WatchView for NetworkPeersView {
             let result = match reported {
                 Some(set) => {
                     self.reported = true;
+                    // The rows and the state are those of the last report.
+                    // The latency comes from a live read, as in `network
+                    // peers`: a report can be old, and it holds no
+                    // measured value of a direct peer.
+                    let live = router::peers_of_profile(daemon, &profile).await;
                     NetworkPeersResult {
-                        peers: router::peer_rows(set.peers),
+                        peers: with_live_latency(router::peer_rows(set.peers), &live.peers),
                         state: set.state,
                     }
                 }
@@ -2050,6 +2055,22 @@ impl WatchView for NetworkPeersView {
             _ => Ok(Vec::new()),
         }
     }
+}
+
+/// The rows of a peer report with the latency of a live read.
+///
+/// A row takes the latency of the live row with its address. A row
+/// without a live row keeps its own value.
+fn with_live_latency(
+    mut rows: Vec<lptr_ipc::NetworkPeerRow>,
+    live: &[lptr_ipc::NetworkPeerRow],
+) -> Vec<lptr_ipc::NetworkPeerRow> {
+    for row in &mut rows {
+        if let Some(measured) = live.iter().find(|peer| peer.address == row.address) {
+            row.latency_ms = measured.latency_ms;
+        }
+    }
+    rows
 }
 
 /// The view of one command name, or `None` outside the nine.
@@ -3894,6 +3915,136 @@ mod tests {
             Some(1),
             "the table holds the last report"
         );
+    }
+
+    /// A stack whose live read gives fixed peers and that reports none.
+    struct LiveStack(Vec<OverlayPeer>);
+
+    impl lptr_transport::stack::NetworkStack for LiveStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+
+        fn peers_sync(&self) -> Vec<OverlayPeer> {
+            self.0.clone()
+        }
+
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async {
+                Err(lptr_transport::TransportError::Io {
+                    context: "dial".into(),
+                    source: std::io::Error::other("no dial in this stack"),
+                })
+            })
+        }
+
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(std::future::pending())
+        }
+
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// The snapshot of a reporting node takes the live latency.
+    ///
+    /// The last report holds the direct peer with no latency and a
+    /// relayed peer with the placeholder 501. The live read of the node
+    /// gives 3 and 2. The snapshot rows keep the kinds and the relay of
+    /// the report and carry the live values. A peer of the report that
+    /// the live read lacks keeps its own value.
+    ///
+    /// Falsification: take the rows of the report alone in the snapshot
+    /// of `NetworkPeersView`. The direct row then has no latency, and
+    /// the assertion goes RED.
+    #[tokio::test]
+    async fn the_peers_snapshot_takes_the_live_latency() {
+        use lptr_transport::stack::PathKind;
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let id = "easytier-00112233445566a1".to_string();
+        daemon
+            .network_registry()
+            .lock()
+            .expect("the registry")
+            .add(
+                id.clone(),
+                crate::network::NetworkType::Easytier,
+                "et-x".to_string(),
+                None,
+            )
+            .expect("the add");
+        let peer = |address: &str, path, relay: Option<&str>, latency_ms| OverlayPeer {
+            name: format!("node-{address}"),
+            address: address.to_string(),
+            presence: "online".to_string(),
+            path: Some(path),
+            relay: relay.map(str::to_string),
+            latency_ms,
+        };
+        let live = vec![
+            peer("100.64.0.7", PathKind::Direct, None, Some(3)),
+            peer("100.64.0.8", PathKind::Relay, Some("node-a"), Some(2)),
+        ];
+        assert!(daemon.insert_test_stack(id.clone(), Arc::new(LiveStack(live))));
+        daemon
+            .overlay_peers()
+            .lock()
+            .expect("the peer table")
+            .insert(
+                id.clone(),
+                PeerSet {
+                    state: "joined".to_string(),
+                    peers: vec![
+                        peer("100.64.0.7", PathKind::Direct, None, None),
+                        peer("100.64.0.8", PathKind::Relay, Some("node-a"), Some(501)),
+                        peer("100.64.0.9", PathKind::Relay, Some("node-a"), Some(9)),
+                    ],
+                },
+            );
+        let params = encode_body(&NetworkPeersParams {
+            network: "et-x".to_string(),
+        })
+        .expect("the params");
+        let mut view = NetworkPeersView::new(params);
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        let body = view
+            .snapshot(&daemon, &mut marks)
+            .await
+            .expect("the snapshot");
+        let result: NetworkPeersResult = decode_body(&body).expect("the peers");
+        let rows: Vec<(String, Option<String>, Option<u32>)> = result
+            .peers
+            .into_iter()
+            .map(|row| (row.address, row.path, row.latency_ms))
+            .collect();
+        let relay = Some("relay".to_string());
+        assert_eq!(
+            rows,
+            [
+                (
+                    "100.64.0.7".to_string(),
+                    Some("direct".to_string()),
+                    Some(3)
+                ),
+                ("100.64.0.8".to_string(), relay.clone(), Some(2)),
+                ("100.64.0.9".to_string(), relay, Some(9)),
+            ],
+            "the report rows with the live latency"
+        );
+        assert_eq!(result.state, "joined");
     }
 
     /// The follower of the host interfaces takes one reading at its start
