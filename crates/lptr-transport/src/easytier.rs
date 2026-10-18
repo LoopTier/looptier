@@ -371,7 +371,8 @@ fn inet_to_ip(inet: &serde_json::Value) -> Option<IpAddr> {
 /// that hop.
 /// A direct peer takes the latency of its default connection. A
 /// relayed peer takes the path latency of the latency-first table, the
-/// value that `easytier-cli peer list` prints.
+/// value that `easytier-cli peer list` prints. [`relayed_latency_ms`]
+/// drops a placeholder value.
 fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
     let pairs = match info.get("peer_route_pairs").and_then(|v| v.as_array()) {
         Some(p) => p,
@@ -417,7 +418,7 @@ fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
                 route
                     .get("path_latency_latency_first")
                     .and_then(|v| v.as_i64())
-                    .and_then(|ms| u32::try_from(ms).ok()),
+                    .and_then(relayed_latency_ms),
             ),
         };
         result.extend(peer_row(
@@ -433,6 +434,25 @@ fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
         ));
     }
     result
+}
+
+/// The cost in milliseconds that the core gives an edge that it did
+/// not measure yet.
+///
+/// The peer center of the core counts such an edge as 500 ms. A path
+/// latency of this size or more right after a join is a placeholder.
+const UNMEASURED_EDGE_MS: u32 = 500;
+
+/// The latency of a relayed peer from its latency-first path latency.
+///
+/// A value of [`UNMEASURED_EDGE_MS`] or more gives no value, because it
+/// can hold the cost of an edge that the core did not measure yet. A
+/// real relayed path of that size also gives no value. A negative value
+/// gives none. The latency of a direct peer never passes here.
+fn relayed_latency_ms(path_latency: i64) -> Option<u32> {
+    u32::try_from(path_latency)
+        .ok()
+        .filter(|ms| *ms < UNMEASURED_EDGE_MS)
 }
 
 /// The relay name of a next hop: its host name, or none when it is empty.
@@ -573,7 +593,7 @@ fn update_from_routes(routes: &[easytier_core::events::PeerRoute]) -> PeerUpdate
                             .and_then(|name| relay_name(name)),
                         route
                             .path_latency_latency_first
-                            .and_then(|ms| u32::try_from(ms).ok()),
+                            .and_then(|ms| relayed_latency_ms(i64::from(ms))),
                     ),
                 };
                 peer_row(
@@ -1917,7 +1937,7 @@ mod tests {
     use super::{
         EasytierNode, SEED_PORT, collect_info_sync, connector_request, connector_rows,
         follow_notices, instance_config, newest_connect_error, one_line_cause, peers_from_info,
-        scrub_secret, test_seed_port, update_from_routes,
+        relayed_latency_ms, scrub_secret, test_seed_port, update_from_routes,
     };
     use crate::stack::{NetworkStack, OverlayPeer, PathKind, PeerSink, PeerUpdate, StackState};
     use std::sync::{Arc, Mutex, mpsc};
@@ -2585,7 +2605,8 @@ mod tests {
     /// of `network peers`. The direct row then reads 3, and the relayed
     /// row reads 41, the values of `network peers`. The third row keeps
     /// the value of its notice. The kind and the relay stay those of the
-    /// notice. A failed read keeps every value of the notice.
+    /// notice. A failed read keeps every value of the notice. The notice
+    /// value of the relayed peer is then no value: 501 is a placeholder.
     ///
     /// Falsification: send `update_from_routes` alone in
     /// `follow_notices`. The direct row then reads no latency, and the
@@ -2663,12 +2684,73 @@ mod tests {
                     "198.51.100.3".to_string(),
                     Some("relay"),
                     relay.clone(),
-                    Some(501)
+                    None
                 ),
                 ("198.51.100.20".to_string(), Some("relay"), relay, Some(9)),
             ],
             "a failed read keeps the values of the notice"
         );
+    }
+
+    /// A relayed latency of 500 ms or more reads no value. A direct
+    /// latency keeps its value.
+    ///
+    /// The core counts an edge that it did not measure yet as 500 ms. The
+    /// live read and the route notice give relayed rows of 501 and 1000,
+    /// which read no value, and a relayed row of 499, which keeps 499. A
+    /// direct peer whose connection reads 600 ms keeps 600.
+    ///
+    /// Falsification: let `relayed_latency_ms` keep every value. The
+    /// relayed rows of 501 and 1000 then keep their values, and the
+    /// first assertion goes RED.
+    #[test]
+    fn a_placeholder_relayed_latency_reads_no_value() {
+        let slow_direct = serde_json::json!({
+            "conns": [ { "conn_id": "c", "stats": { "latency_us": "600000" } } ],
+        });
+        let info = serde_json::json!({ "peer_route_pairs": [
+            route_facts_entry(RouteFacts { peer_id: 2, hostname: "hop-node", addr: Some(3325256706), cost: 1,
+                next_hop: 2, latency_first: Some(2), public_server: false, peer: slow_direct }),
+            route_facts_entry(RouteFacts { peer_id: 3, hostname: "new-node", addr: Some(3325256707), cost: 2,
+                next_hop: 2, latency_first: Some(501), public_server: false, peer: serde_json::json!({}) }),
+            route_facts_entry(RouteFacts { peer_id: 4, hostname: "far-node", addr: Some(3325256708), cost: 3,
+                next_hop: 2, latency_first: Some(1000), public_server: false, peer: serde_json::json!({}) }),
+            route_facts_entry(RouteFacts { peer_id: 5, hostname: "slow-node", addr: Some(3325256709), cost: 2,
+                next_hop: 2, latency_first: Some(499), public_server: false, peer: serde_json::json!({}) }),
+        ]});
+        let latencies: Vec<Option<u32>> = peers_from_info(&info)
+            .iter()
+            .map(|row| row.latency_ms)
+            .collect();
+        assert_eq!(
+            latencies,
+            [Some(600), None, None, Some(499)],
+            "the live read: direct 600, relayed 501 and 1000, relayed 499"
+        );
+
+        let route = |peer_id, last: u8, cost, latency| easytier_core::events::PeerRoute {
+            peer_id,
+            hostname: format!("node-{last}"),
+            ipv4_addr: Some(std::net::Ipv4Addr::new(198, 51, 100, last)),
+            cost,
+            public_server: false,
+            next_hop_peer_id: 2,
+            path_latency_latency_first: latency,
+        };
+        let notice: Vec<Option<u32>> = update_from_routes(&[
+            route(3, 3, 2, Some(501)),
+            route(4, 4, 3, Some(1000)),
+            route(5, 5, 2, Some(499)),
+        ])
+        .peers
+        .iter()
+        .map(|row| row.latency_ms)
+        .collect();
+        assert_eq!(notice, [None, None, Some(499)], "the route notice");
+
+        assert_eq!(relayed_latency_ms(500), None, "500 is the placeholder");
+        assert_eq!(relayed_latency_ms(-1), None, "a negative value");
+        assert_eq!(relayed_latency_ms(0), Some(0));
     }
 
     /// The scrub must remove every copy of the secret.
