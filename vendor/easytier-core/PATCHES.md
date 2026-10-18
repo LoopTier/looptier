@@ -106,6 +106,7 @@ The peer of a dropped stream then learns the end only through its own timeouts.
 The lock order stays the socket set, then the reset list.
 
 `socket.rs` adds the test `dropping_an_open_stream_sends_one_rst_and_frees_the_socket`.
+It also adds `dropping_a_stream_in_time_wait_sends_no_rst_and_frees_the_socket` for the TIME-WAIT exception.
 
 The patch adds no timer and no protocol message. An open stream ends with one RST, not a FIN.
 The upstream path: commit f26c2aa14 added `submit_tcp_shutdown_write` to the data plane session.
