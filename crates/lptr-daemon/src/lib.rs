@@ -7350,27 +7350,37 @@ impl ProfileChanges {
 
     /// Check the new values before any write.
     ///
-    /// A secret with a NUL byte cannot enter the stack configuration.
-    /// An address is `auto`, an IPv4 address, or an IPv4 address with a
-    /// prefix length of 32 or less. The error names the field and
-    /// never holds the secret.
+    /// The rules are those of [`check_stack_values`].
     fn check_values(&self) -> Result<(), SetError> {
-        if self.secret.as_deref().is_some_and(|s| s.contains('\0')) {
-            return Err(SetError::InvalidValue {
-                field: "secret",
-                detail: "the value holds a NUL byte".to_string(),
-            });
-        }
-        if let Some(address) = self.address.as_deref()
-            && !is_virtual_address(address)
-        {
-            return Err(SetError::InvalidValue {
-                field: "address",
-                detail: format!("{address} is not auto, an IPv4 address, or an IPv4 CIDR"),
-            });
-        }
-        Ok(())
+        check_stack_values(self.secret.as_deref(), self.address.as_deref())
+            .map_err(|(field, detail)| SetError::InvalidValue { field, detail })
     }
+}
+
+/// Check the secret and the address of an EasyTier profile before any
+/// write.
+///
+/// A secret with a NUL byte cannot enter the stack configuration.
+/// An address is `auto`, an IPv4 address, or an IPv4 address with a
+/// prefix length of 32 or less. The error gives the name of the field
+/// and the reason. It never holds the secret. `network add` and
+/// `network set` both run the check.
+pub(crate) fn check_stack_values(
+    secret: Option<&str>,
+    address: Option<&str>,
+) -> Result<(), (&'static str, String)> {
+    if secret.is_some_and(|s| s.contains('\0')) {
+        return Err(("secret", "the value holds a NUL byte".to_string()));
+    }
+    if let Some(address) = address
+        && !is_virtual_address(address)
+    {
+        return Err((
+            "address",
+            format!("{address} is not auto, an IPv4 address, or an IPv4 CIDR"),
+        ));
+    }
+    Ok(())
 }
 
 /// Report whether `text` is a virtual address form of a profile.

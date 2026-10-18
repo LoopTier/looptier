@@ -1852,6 +1852,16 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             args,
         ));
     }
+    // The secret and the address of an EasyTier profile pass the check
+    // of `network set` before any write.
+    if profile_type == crate::network::NetworkType::Easytier
+        && let Err((field, detail)) = crate::check_stack_values(
+            ap.secret.as_deref(),
+            ap.params.as_ref().and_then(|p| p.address.as_deref()),
+        )
+    {
+        return invalid_params(format!("{field}: {detail}"));
+    }
     let stored_params = ap.params.clone().map(|mut p| {
         if ap.network_type == "easytier" {
             p.peer = None;
@@ -3451,6 +3461,60 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(folder.join("secret")).unwrap(),
             "old"
+        );
+    }
+
+    /// An add with a NUL byte in the secret or an unparsable address is
+    /// refused before any write, and the detail names the field.
+    ///
+    /// Each refused add leaves the Local profile alone in the registry
+    /// and no profile folder. The detail of the secret does not hold
+    /// the secret. A seam answers a join that the check fails to stop,
+    /// so no real node starts.
+    ///
+    /// Falsification: drop the value check of `handle_network_add`. The
+    /// add then reaches the join and answers `join_failed`, and the
+    /// code assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test]
+    async fn an_add_with_a_nul_secret_or_a_bad_address_names_the_field() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let add = |name: &str, secret: &str, address: &str| {
+            lptr_ipc::encode_body(&lptr_ipc::NetworkAddParams {
+                network_type: "easytier".to_string(),
+                name: name.to_string(),
+                secret: Some(secret.to_string()),
+                params: Some(lptr_ipc::NetworkAddExtraParams {
+                    control_server: None,
+                    hostname: None,
+                    network_id: Some("x".to_string()),
+                    peer: None,
+                    peers: Some(vec!["tcp://a:1".to_string()]),
+                    address: Some(address.to_string()),
+                }),
+            })
+            .expect("the params encode")
+        };
+        for (name, secret, address, field) in [
+            ("nul", "bad\0secret", "auto", "secret: "),
+            ("addr", "s", "not-an-address", "address: "),
+        ] {
+            daemon.set_rejoin_result(name, Err("no join in this test".to_string()));
+            let (code, detail) =
+                reply_detail(route(&daemon, CMD_NETWORK_ADD, &add(name, secret, address)).await);
+            assert_eq!(code, "invalid_params", "{name}: {detail}");
+            assert!(detail.starts_with(field), "{name}: {detail}");
+            assert!(!detail.contains("bad"), "no secret: {detail}");
+        }
+        let profiles = daemon.network_registry().lock().unwrap().profiles();
+        assert_eq!(profiles.len(), 1, "the Local profile alone: {profiles:?}");
+        assert!(
+            !tmp.path().join("net").exists()
+                || std::fs::read_dir(tmp.path().join("net"))
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or(true),
+            "no profile folder"
         );
     }
 
