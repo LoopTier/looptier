@@ -383,6 +383,12 @@ pub const SESSION_DIALED: Line = Line::new(
     Level::INFO,
     "session dialed (peer {peer}, network {network})",
 );
+/// The dial walk tries one candidate of a peer: its source and its
+/// network. The line names no address.
+pub const DIAL_CANDIDATE: Line = Line::new(
+    Level::DEBUG,
+    "dial candidate (peer {peer}, source {source}, network {network})",
+);
 /// An IPC connection ended with an error.
 pub const IPC_CONNECTION_ERROR: Line = Line::new(Level::WARN, "IPC connection error: {error}");
 /// The IPC client left during an overlay link request.
@@ -604,6 +610,7 @@ pub const LINES: &[&Line] = &[
     &STREAM_BODY_WITHOUT_FRAME,
     &OVERLAY_HINT_SAVE_FAILED,
     &SESSION_DIALED,
+    &DIAL_CANDIDATE,
     &IPC_CONNECTION_ERROR,
     &IPC_CLIENT_LEFT_OVERLAY_LINK,
     &IPC_CLIENT_DATA_IN_OVERLAY_LINK,

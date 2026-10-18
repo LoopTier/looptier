@@ -7127,11 +7127,18 @@ pub async fn dial_session_by_id(
 }
 
 /// One dial candidate of a peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Candidate {
     /// An address of the Local network.
     Local(std::net::IpAddr, u16),
     /// A route hint: the profile ID, the address, and the port.
     Overlay(String, String, u16),
+    /// A node of the live peer list of a profile without a hint of the
+    /// peer: the profile ID, the address, and the port.
+    ///
+    /// The node can be another Point. The walk runs the handshake of
+    /// such a candidate itself and goes on when the key does not match.
+    PeerList(String, String, u16),
 }
 
 impl Candidate {
@@ -7139,8 +7146,111 @@ impl Candidate {
     fn network(&self) -> PathNetwork {
         match self {
             Self::Local(..) => PathNetwork::Local,
-            Self::Overlay(profile, ..) => PathNetwork::Profile(profile.clone()),
+            Self::Overlay(profile, ..) | Self::PeerList(profile, ..) => {
+                PathNetwork::Profile(profile.clone())
+            }
         }
+    }
+
+    /// The word of the source of the candidate, for the `debug` line.
+    fn source(&self) -> &'static str {
+        match self {
+            Self::Local(..) => "local",
+            Self::Overlay(..) => "hint",
+            Self::PeerList(..) => "peer_list",
+        }
+    }
+}
+
+/// One running profile and the live peer list of its node.
+struct PeerListSource {
+    /// The profile ID.
+    profile_id: String,
+    /// The add time of the profile, for the walk order.
+    added_utc: u64,
+    /// The enabled flag of the profile.
+    enabled: bool,
+    /// The overlay addresses of the live peer list, in its order.
+    addresses: Vec<String>,
+}
+
+/// The peer-list candidates of the dial walk of one peer.
+///
+/// A profile with a hint of the peer gives none: the hint serves it. A
+/// profile with the flag off gives none. The later-added profile comes
+/// first, as the hints do. Inside one profile the addresses keep the
+/// order of the peer list. Every candidate dials the service port of
+/// the overlay listener.
+fn peer_list_candidates(mut sources: Vec<PeerListSource>, hinted: &[&str]) -> Vec<Candidate> {
+    sources.retain(|source| source.enabled && !hinted.contains(&source.profile_id.as_str()));
+    sources.sort_by_key(|source| std::cmp::Reverse(source.added_utc));
+    sources
+        .into_iter()
+        .flat_map(|source| {
+            let profile_id = source.profile_id;
+            source.addresses.into_iter().map(move |address| {
+                Candidate::PeerList(profile_id.clone(), address, lptr_transport::DEFAULT_PORT)
+            })
+        })
+        .collect()
+}
+
+/// The connection of the walk that reached a candidate.
+enum WalkHit<T> {
+    /// A connection that still needs its handshake.
+    Raw(Box<dyn lptr_transport::Connection>),
+    /// A peer-list connection whose handshake already passed.
+    Secured(T, lptr_secure::HandshakeOutcome),
+}
+
+impl Daemon {
+    /// Read the peer-list sources of the dial walk.
+    ///
+    /// Each running stack gives its profile, the flag and the add time of
+    /// the profile, and its live peer list. The peer list is a blocking
+    /// read, so it runs on a blocking thread.
+    async fn peer_list_sources(&self) -> Vec<PeerListSource> {
+        let stacks: Vec<(String, Arc<dyn lptr_transport::stack::NetworkStack>)> = self
+            .overlay_state()
+            .lock()
+            .map(|os| {
+                os.stacks
+                    .iter()
+                    .map(|(id, stack)| (id.clone(), Arc::clone(stack)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut sources = Vec::with_capacity(stacks.len());
+        for (profile_id, stack) in stacks {
+            let (enabled, added_utc) = self
+                .network_registry()
+                .lock()
+                .ok()
+                .and_then(|reg| {
+                    reg.file_profile(&profile_id)
+                        .map(|fp| (fp.enabled, fp.added_utc))
+                })
+                .unwrap_or((false, 0));
+            if !enabled {
+                continue;
+            }
+            let addresses = tokio::task::spawn_blocking(move || {
+                stack
+                    .peers_sync()
+                    .into_iter()
+                    .map(|peer| peer.address)
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            sources.push(PeerListSource {
+                profile_id,
+                added_utc,
+                enabled,
+                addresses,
+            });
+        }
+        sources
     }
 }
 
@@ -7380,6 +7490,48 @@ impl Daemon {
     }
 }
 
+/// The ordered candidates of the dial walk of one peer.
+///
+/// The Local addresses of the discovery cache come first. The route
+/// hints follow, the later-added profile first. The peer lists of the
+/// running profiles without a hint of the peer come last.
+async fn walk_candidates(daemon: &Daemon, peer_id: &DeviceId) -> Vec<Candidate> {
+    let mut candidates: Vec<Candidate> = Vec::new();
+
+    // Local candidates from the discovery cache.
+    if let Ok(cache) = daemon.discovery_cache().lock()
+        && let Some(point) = cache.get(peer_id)
+    {
+        let ordered = lptr_transport::local::order_addresses(&point.addrs);
+        for &addr in &ordered {
+            candidates.push(Candidate::Local(addr, point.port));
+        }
+    }
+
+    // Overlay candidates from the hint store.
+    let mut hinted: Vec<String> = Vec::new();
+    if let Ok(reg) = daemon.network_registry().lock() {
+        let hint_store = network::hints::HintStore::load(reg.data_dir());
+        for (profile_id, hint) in hint_store.hints_for_device(&peer_id.full()) {
+            hinted.push(profile_id.to_string());
+            candidates.push(Candidate::Overlay(
+                profile_id.to_string(),
+                hint.address.clone(),
+                hint.port,
+            ));
+        }
+    }
+
+    // The peer lists of the profiles without a hint of the peer. A late
+    // join of both Points gives no hint, so the walk asks the nodes.
+    let hinted: Vec<&str> = hinted.iter().map(String::as_str).collect();
+    candidates.extend(peer_list_candidates(
+        daemon.peer_list_sources().await,
+        &hinted,
+    ));
+    candidates
+}
+
 /// Dial a linked peer, over one network when the caller names it.
 ///
 /// With a network, the walk tries the candidates of that network only.
@@ -7406,31 +7558,7 @@ pub async fn dial_session_on(
         }
     }
 
-    // Build an ordered candidate list (transport order: Local first,
-    // then overlay paths ordered by most recent hint).
-    let mut candidates: Vec<Candidate> = Vec::new();
-
-    // Local candidates from the discovery cache.
-    if let Ok(cache) = daemon.discovery_cache().lock()
-        && let Some(point) = cache.get(peer_id)
-    {
-        let ordered = lptr_transport::local::order_addresses(&point.addrs);
-        for &addr in &ordered {
-            candidates.push(Candidate::Local(addr, point.port));
-        }
-    }
-
-    // Overlay candidates from the hint store.
-    if let Ok(reg) = daemon.network_registry().lock() {
-        let hint_store = network::hints::HintStore::load(reg.data_dir());
-        for (profile_id, hint) in hint_store.hints_for_device(&peer_id.full()) {
-            candidates.push(Candidate::Overlay(
-                profile_id.to_string(),
-                hint.address.clone(),
-                hint.port,
-            ));
-        }
-    }
+    let candidates = walk_candidates(daemon, peer_id).await;
 
     let (candidates, others) = filter_candidates(candidates, network);
     let no_path = |network: &PathNetwork| DialError::NoPathOnNetwork {
@@ -7443,18 +7571,30 @@ pub async fn dial_session_on(
         return Err(no_path(wanted));
     }
 
+    // The TLS policy pins the key of the linked peer on every candidate.
+    let config = daemon
+        .dial_config(lptr_secure::ClientPolicy::Target(peer_id.clone()))
+        .map_err(|e| DialError::HandshakeFailed(e.to_string()))?;
+
     // Try each candidate in order until one connects. The whole walk
     // carries one budget: an offline peer must not hold the caller
     // past the client reply deadline. On expiry the walk future is
     // dropped. A Tailscale dial that already runs on the blocking pool
     // stays alive there and closes its socket when it returns, the same
     // way as a timed-out network join.
+    let peer_short = peer_id.short();
     let walk = async {
-        let mut stream: Option<Box<dyn lptr_transport::Connection>> = None;
+        let mut stream = None;
         let mut connected_profile: Option<String> = None;
         let mut connected_addr: Option<(String, u16)> = None;
 
         for candidate in &candidates {
+            lptr_log::emit!(
+                lptr_log::catalog::DIAL_CANDIDATE,
+                peer = lptr_log::ShortId::new(peer_short.clone()),
+                source = candidate.source(),
+                network = candidate.network().log_name()
+            );
             match candidate {
                 Candidate::Local(addr, port) => {
                     use std::net::SocketAddr;
@@ -7465,7 +7605,7 @@ pub async fn dial_session_on(
                         tokio::time::timeout(timeout, TcpStream::connect(sock_addr)).await
                     {
                         let _ = tcp.set_nodelay(true);
-                        stream = Some(Box::new(tcp));
+                        stream = Some(WalkHit::Raw(Box::new(tcp)));
                         break;
                     }
                     // This Local candidate failed. The walk tries the next
@@ -7482,7 +7622,31 @@ pub async fn dial_session_on(
                     {
                         connected_profile = Some(profile_id.clone());
                         connected_addr = Some((addr.clone(), *port));
-                        stream = Some(conn);
+                        stream = Some(WalkHit::Raw(conn));
+                        break;
+                    }
+                }
+                Candidate::PeerList(profile_id, addr, port) => {
+                    let stack = daemon
+                        .overlay_state()
+                        .lock()
+                        .ok()
+                        .and_then(|os| os.stacks.get(profile_id.as_str()).cloned());
+                    let Some(stack) = stack else {
+                        continue;
+                    };
+                    let Ok(conn) = stack.dial(addr, *port).await else {
+                        continue;
+                    };
+                    // A node of another key fails the pin here. The
+                    // walk then tries the next node.
+                    if let Ok((tls, outcome)) =
+                        lptr_secure::connect(conn, config.clone(), lptr_secure::DialKind::Linked)
+                            .await
+                    {
+                        connected_profile = Some(profile_id.clone());
+                        connected_addr = Some((addr.clone(), *port));
+                        stream = Some(WalkHit::Secured(tls, outcome));
                         break;
                     }
                 }
@@ -7512,15 +7676,16 @@ pub async fn dial_session_on(
     };
 
     // Run the TLS handshake as the dialer. The policy pins the target key.
-    let config = daemon
-        .dial_config(lptr_secure::ClientPolicy::Target(peer_id.clone()))
-        .map_err(|e| DialError::HandshakeFailed(e.to_string()))?;
     // The listener checks our key after we finished our own handshake.
     // This call therefore returns before the listener decides. The session
-    // task classifies the refusal on the first read or write.
-    let (stream, outcome) = lptr_secure::connect(stream, config, lptr_secure::DialKind::Linked)
-        .await
-        .map_err(dial_secure_error)?;
+    // task classifies the refusal on the first read or write. A peer-list
+    // candidate passed its handshake inside the walk.
+    let (stream, outcome) = match stream {
+        WalkHit::Raw(stream) => lptr_secure::connect(stream, config, lptr_secure::DialKind::Linked)
+            .await
+            .map_err(dial_secure_error)?,
+        WalkHit::Secured(stream, outcome) => (stream, outcome),
+    };
 
     // Build the session (we are the initiator).
     let mut session =
@@ -8049,6 +8214,162 @@ mod tests {
             .add(id.clone(), network_type, format!("net-{suffix}"), None)
             .unwrap();
         id
+    }
+
+    /// A stack double whose node lists fixed peers and dials nothing.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    struct PeerListStack(Vec<&'static str>);
+
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    impl lptr_transport::stack::NetworkStack for PeerListStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            self.0
+                .iter()
+                .map(|address| lptr_transport::stack::OverlayPeer {
+                    name: format!("node-{address}"),
+                    address: (*address).to_string(),
+                    presence: "online".to_string(),
+                    path: None,
+                    relay: None,
+                    latency_ms: None,
+                })
+                .collect()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(std::future::pending())
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// The walk adds the peer lists of the profiles without a hint.
+    ///
+    /// Three profiles run: P with a hint of the peer, Q without one, and
+    /// S with the flag off. The walk holds the hint of P and no peer of
+    /// P. The peers of Q follow at the service port, in the order of the
+    /// list. S gives none. With `--network` of Q only the peers of Q
+    /// stay. Without the hint the peers of P join the walk.
+    ///
+    /// Falsification: pass no hinted profile to `peer_list_candidates`
+    /// in `walk_candidates`. The peers of P then stand beside its hint,
+    /// and the first assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test]
+    async fn the_walk_adds_peer_list_candidates_only_without_a_hint() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let peer = DeviceId::from_spki(&[7u8; 16]);
+        let hinted = add_overlay_profile(&daemon, "00112233445566a1");
+        let other = add_overlay_profile(&daemon, "00112233445566a2");
+        let stopped = add_overlay_profile(&daemon, "00112233445566a3");
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .set_enabled(&stopped, false)
+            .unwrap();
+        for (id, peers) in [
+            (&hinted, vec!["198.51.100.11", "198.51.100.12"]),
+            (&other, vec!["198.51.100.21", "198.51.100.22"]),
+            (&stopped, vec!["198.51.100.31"]),
+        ] {
+            assert!(daemon.insert_test_stack(id.clone(), Arc::new(PeerListStack(peers))));
+        }
+        let port = lptr_transport::DEFAULT_PORT;
+        let peers_of = |id: &str, addresses: &[&str]| -> Vec<Candidate> {
+            addresses
+                .iter()
+                .map(|address| Candidate::PeerList(id.to_string(), address.to_string(), port))
+                .collect()
+        };
+
+        // No hint: both enabled profiles give their peers.
+        let walk = walk_candidates(&daemon, &peer).await;
+        for candidate in peers_of(&hinted, &["198.51.100.11", "198.51.100.12"])
+            .into_iter()
+            .chain(peers_of(&other, &["198.51.100.21", "198.51.100.22"]))
+        {
+            assert!(walk.contains(&candidate), "{candidate:?} in {walk:?}");
+        }
+        assert!(
+            !walk
+                .iter()
+                .any(|c| c.network() == PathNetwork::Profile(stopped.clone())),
+            "the stopped profile gives none: {walk:?}"
+        );
+
+        daemon
+            .record_overlay_peer(&hinted, &peer, "198.51.100.12", 7001)
+            .await
+            .unwrap();
+        let walk = walk_candidates(&daemon, &peer).await;
+        let mut expected = vec![Candidate::Overlay(
+            hinted.clone(),
+            "198.51.100.12".to_string(),
+            7001,
+        )];
+        expected.extend(peers_of(&other, &["198.51.100.21", "198.51.100.22"]));
+        assert_eq!(walk, expected, "the hint of P and the peers of Q alone");
+
+        let (kept, _) = filter_candidates(walk, Some(&PathNetwork::Profile(other.clone())));
+        assert_eq!(
+            kept,
+            peers_of(&other, &["198.51.100.21", "198.51.100.22"]),
+            "--network keeps the peers of Q"
+        );
+    }
+
+    /// The peer-list candidates follow the profile order.
+    ///
+    /// The later-added profile comes first. Inside one profile the
+    /// addresses keep the order of the list. A profile with the flag off
+    /// gives none, also when it is the newest.
+    ///
+    /// Falsification: sort the sources by the add time upward in
+    /// `peer_list_candidates`. The order assertion goes RED.
+    #[test]
+    fn the_peer_list_candidates_follow_the_profile_order() {
+        let source = |id: &str, added_utc: u64, enabled: bool, addresses: &[&str]| PeerListSource {
+            profile_id: id.to_string(),
+            added_utc,
+            enabled,
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+        };
+        let candidates = peer_list_candidates(
+            vec![
+                source("old", 100, true, &["198.51.100.2", "198.51.100.1"]),
+                source("new", 200, true, &["198.51.100.9"]),
+                source("off", 300, false, &["198.51.100.5"]),
+            ],
+            &[],
+        );
+        let port = lptr_transport::DEFAULT_PORT;
+        let walk: Vec<Candidate> = [
+            ("new", "198.51.100.9"),
+            ("old", "198.51.100.2"),
+            ("old", "198.51.100.1"),
+        ]
+        .into_iter()
+        .map(|(id, address)| Candidate::PeerList(id.to_string(), address.to_string(), port))
+        .collect();
+        assert_eq!(candidates, walk);
     }
 
     /// A stop during the join of the rejoin waits for the join, and it
