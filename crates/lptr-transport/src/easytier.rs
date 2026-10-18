@@ -2040,8 +2040,27 @@ mod tests {
     /// the port of every seed. The watch of the seed must report the
     /// joiner after its join and must drop it after its close. The case
     /// reads only what the watch reports. It never reads the node.
+    ///
+    /// The close must also wait for the end of the watch thread. The
+    /// sink holds an end mark. The thread drops the sink as its last
+    /// act, and the drop of the mark takes 2 s. The mark must be set
+    /// when the close returns.
+    ///
+    /// Falsification: drop the thread handle in `close` in place of
+    /// the join. The close then returns before the mark, and the mark
+    /// assertion goes RED.
     #[test]
     fn lan_peer_watch_follows_a_join_and_a_leave() {
+        /// The last act of the watch thread: a slow drop that sets a flag.
+        struct EndMark(Arc<std::sync::atomic::AtomicBool>);
+
+        impl Drop for EndMark {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_secs(2));
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
         let seed = EasytierNode::join(
             WATCH_SEED_INSTANCE,
             "lptr-peer-watch-net",
@@ -2052,8 +2071,11 @@ mod tests {
         .expect("the seed must start");
         let (sender, updates) = mpsc::channel::<Vec<String>>();
         let sender = Mutex::new(sender);
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = EndMark(Arc::clone(&ended));
         assert!(
             seed.watch_peers(PeerSink::new(move |update: PeerUpdate| {
+                let _ = &mark;
                 let addresses = update.peers.into_iter().map(|peer| peer.address).collect();
                 let _ = sender.lock().expect("the sender").send(addresses);
             })),
@@ -2106,6 +2128,10 @@ mod tests {
             .build()
             .expect("the runtime of the close");
         runtime.block_on(seed.close());
+        assert!(
+            ended.load(std::sync::atomic::Ordering::Acquire),
+            "the close waits for the end of the watch thread"
+        );
         while updates.try_recv().is_ok() {}
         assert!(
             updates.recv_timeout(Duration::from_millis(500)).is_err(),
