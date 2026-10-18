@@ -2869,9 +2869,9 @@ fn the_seed_port_comes_from_the_lane() {
 
 // -- Settings and removal -----------------------------------------------------
 
-/// Write a hint store with two Devices: the first with the hints
-/// `profiles` at `address`, and the second, a planted Device, with the
-/// same profiles at addresses of its own.
+/// Write a hint store with two Devices. The first Device holds the
+/// hints `profiles` at `address`. The second, a planted Device, holds
+/// the same profiles at addresses of its own.
 ///
 /// The file replaces the store of the data directory. It keeps the
 /// mode of the store.
@@ -3013,8 +3013,8 @@ fn wait_for_peer_rows(
 /// identity not match`. The joiner gets no connect error for the URL,
 /// so its journal holds no cause of this case. The line therefore
 /// carries the connector word alone. A cause for this case needs the
-/// seed to name the reason to the joiner, which the embedded stack
-/// does not do.
+/// seed to name the reason to the joiner. The embedded stack does not
+/// do that.
 ///
 /// Falsification: drop the status of `peer_dial_rows` in
 /// `lptr-daemon/src/router.rs`. The status assertion goes RED.
@@ -3510,8 +3510,8 @@ fn lan_point_remove_drops_the_hints() {
 /// An unreachable public peer shows its cause beside a joined LAN peer.
 ///
 /// The joiner dials the seed and an unreachable public URL. Within
-/// 15 s the state reads `joined`, the seed URL reads `connected`, and
-/// the public URL is not `connected` and carries a cause. The seed
+/// 15 s the state reads `joined` and the seed URL reads `connected`.
+/// The public URL is not `connected`, and it carries a cause. The seed
 /// lists the joiner.
 ///
 /// Falsification: drop the status of `peer_dial_rows` in

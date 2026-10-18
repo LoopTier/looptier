@@ -233,8 +233,8 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
 /// The line of one peer URL of `network show`.
 ///
 /// The line carries the URL. With a running instance it carries the
-/// connector word of the URL, and the cause of a URL that is not
-/// connected. The connector words stay English, as the state words do.
+/// connector word of the URL. A URL that is not connected also carries
+/// its cause. The connector words stay English, as the state words do.
 fn peer_line(cat: &Catalog, peer: &NetworkPeerDial) -> String {
     match (&peer.status, &peer.cause) {
         (Some(status), Some(cause)) => cat.get3(

@@ -744,10 +744,10 @@ pub struct Daemon {
     /// The lifecycle locks of the network profiles, one per profile ID.
     ///
     /// A stop, a start, a restart, a removal, and the rejoin of one
-    /// profile hold its lock from the read of the enabled flag to the
-    /// insert or the removal of the stack. Two commands on one profile
-    /// therefore run one after the other, and a command never crosses
-    /// the rejoin of the profile.
+    /// profile hold its lock. The lock stands from the read of the
+    /// enabled flag to the insert or the removal of the stack. Two
+    /// commands on one profile therefore run one after the other. A
+    /// command never crosses the rejoin of the profile.
     profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The holds of a join, by profile ID. A unit test parks the join
     /// of a profile at the hold until it drops the sender.
@@ -3872,7 +3872,7 @@ impl Daemon {
     ///
     /// The call holds the lifecycle lock of the profile. The registry
     /// publishes the removal, so a watch of the profile ends. The hint
-    /// removal runs under the lock of the route records and publishes
+    /// removal runs under the lock of the route records. It publishes
     /// the hint change of each Device that lost a hint. The answer is
     /// the number of Sessions that the removal closed.
     pub async fn remove_profile(self: &Arc<Self>, profile_id: &str) -> Result<u32, String> {
@@ -3925,7 +3925,7 @@ impl Daemon {
 
     /// Delete every hint of one profile from the route records.
     ///
-    /// The call runs under the lock of the route records and publishes
+    /// The call runs under the lock of the route records. It publishes
     /// the hint change of each Device that lost a hint. A failed write
     /// gets one `warn` line.
     pub(crate) async fn remove_profile_hints(&self, profile_id: &str) {
@@ -3936,7 +3936,7 @@ impl Daemon {
 
     /// Delete every hint of one Device from the route records.
     ///
-    /// The call runs under the lock of the route records and publishes
+    /// The call runs under the lock of the route records. It publishes
     /// the hint change of the Device when it held a hint. A failed
     /// write gets one `warn` line.
     pub(crate) async fn remove_device_hints(&self, device: &DeviceId) {
@@ -3954,8 +3954,8 @@ impl Daemon {
     /// Run one change of the route records under their lock.
     ///
     /// `change` gives the Devices whose hints changed. The save and the
-    /// publish of each Device follow under the same lock, so the events
-    /// come in the order of the changes.
+    /// publish of each Device follow under the same lock. The events
+    /// therefore come in the order of the changes.
     async fn change_hints(
         &self,
         change: impl FnOnce(&mut network::hints::HintStore) -> Vec<String> + Send + 'static,

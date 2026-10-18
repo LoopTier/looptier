@@ -33,8 +33,9 @@ pub struct PeerDial {
     pub url: String,
     /// The connector word: `connected`, `connecting`, or `disconnected`.
     pub status: String,
-    /// The error text of the newest connect error of the URL, when the
-    /// URL is not connected and the node holds such an error.
+    /// The error text of the newest connect error of the URL. It is
+    /// present when the URL is not connected and the node holds such
+    /// an error.
     pub cause: Option<String>,
 }
 

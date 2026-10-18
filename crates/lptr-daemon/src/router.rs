@@ -2722,8 +2722,8 @@ async fn handle_network_reconnect(daemon: &Arc<Daemon>, params: &[u8]) -> Server
     }
 }
 
-/// The peer rows of `network show`: one per stored URL, with the dial
-/// state of the node when it reports one for that URL.
+/// The peer rows of `network show`, one per stored URL. A row carries
+/// the dial state of the node when it reports one for that URL.
 ///
 /// A URL of the node matches a stored URL without its trailing slash.
 fn peer_dial_rows(
@@ -2810,8 +2810,9 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
 /// Handle the `network_remove` command.
 ///
-/// The removal closes the Sessions and the stack of the profile, drops
-/// its entry and its folder, and deletes its hints. The reply carries
+/// The removal closes the Sessions and the stack of the profile. It
+/// drops its entry and its folder, and it deletes its hints. The reply
+/// carries
 /// the Session count. The state word of the reply is `removed`.
 async fn handle_network_remove(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {

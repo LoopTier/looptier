@@ -991,8 +991,8 @@ impl NetworkStack for EasytierNode {
     /// The dial state of each configured peer URL.
     ///
     /// The status comes from the connector list of the instance. The
-    /// cause of a URL that is not connected comes from the newest
-    /// connect error of that URL in the event journal.
+    /// cause of a URL that is not connected comes from the event
+    /// journal. It is the newest connect error of that URL.
     fn peer_dials_sync(&self) -> Vec<crate::stack::PeerDial> {
         let Some(reply) = list_connectors_sync(&self.inst_name) else {
             return Vec::new();
@@ -1941,8 +1941,8 @@ mod tests {
         }
 
         // The close joins the thread of the watch. No report therefore
-        // comes after the close returns: the channel of the case stays
-        // quiet once the reports of the close are drained.
+        // comes after the close returns. The case drains the reports of
+        // the close, and the channel then stays quiet.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1968,7 +1968,7 @@ mod tests {
     /// joiner must read `connected` for the seed URL within 30 s. The
     /// unreachable URL must read `connecting` or `disconnected` with a
     /// cause within the same bound. The case pins the live form of
-    /// the management call: a wrong request or reply form gives no
+    /// the management call. A wrong request or reply form gives no
     /// row at all.
     #[test]
     fn lan_the_connector_list_names_the_seed_url() {
@@ -2016,8 +2016,8 @@ mod tests {
 
     /// The request of an instance call selects the instance by name.
     ///
-    /// The form is the proto field names of the core: the choice arm
-    /// `instance_selector` as a plain field with its `name`.
+    /// The form keeps the proto field names of the core. The choice
+    /// arm `instance_selector` is a plain field with its `name`.
     #[test]
     fn the_connector_request_selects_the_instance_by_name() {
         let request = connector_request("lptr-x");
