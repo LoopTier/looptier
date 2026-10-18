@@ -699,7 +699,7 @@ fn connector_rows(reply: &serde_json::Value) -> Vec<(String, String)> {
 /// The journal holds one JSON document per event, the newest first.
 /// A connect error is the `ConnectError` arm with the destination,
 /// the IP version, and the error text. A URL without such an event
-/// gives nothing.
+/// gives nothing. The answer is one line: see [`one_line_cause`].
 fn newest_connect_error(events: &[String], url: &str) -> Option<String> {
     let wanted = url.trim_end_matches('/');
     events.iter().find_map(|event| {
@@ -709,8 +709,24 @@ fn newest_connect_error(events: &[String], url: &str) -> Option<String> {
         if destination != wanted {
             return None;
         }
-        error.get(2)?.as_str().map(str::to_string)
+        error.get(2)?.as_str().map(one_line_cause)
     })
+}
+
+/// The error text of a connect error in one line.
+///
+/// The stack writes the text in the multi-line debug form of its error
+/// value. Each run of white space, line breaks included, becomes one
+/// space. A pair of double quotes around the whole text goes.
+fn one_line_cause(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some(inner) => inner.to_string(),
+        None => line,
+    }
 }
 
 /// The event journal strings of one info document.
@@ -1867,8 +1883,8 @@ fn parse_ipv4_addr(addr: &str, port: u16) -> Result<DataPlaneSocketAddr, Transpo
 mod tests {
     use super::{
         EasytierNode, SEED_PORT, collect_info_sync, connector_request, connector_rows,
-        follow_notices, instance_config, newest_connect_error, peers_from_info, scrub_secret,
-        test_seed_port, update_from_routes,
+        follow_notices, instance_config, newest_connect_error, one_line_cause, peers_from_info,
+        scrub_secret, test_seed_port, update_from_routes,
     };
     use crate::stack::{NetworkStack, OverlayPeer, PathKind, PeerSink, PeerUpdate, StackState};
     use std::sync::{Arc, Mutex, mpsc};
@@ -2224,6 +2240,43 @@ mod tests {
             "a trailing slash of the URL does not matter"
         );
         assert_eq!(newest_connect_error(&events, "tcp://a:1"), None);
+    }
+
+    /// A multi-line cause of the stack reads as one line.
+    ///
+    /// The samples are the journal texts of a refused connection and of
+    /// a timeout. The refused text loses its line breaks and indents.
+    /// The timeout text loses its pair of quotes. A quote inside the
+    /// text stays.
+    ///
+    /// Falsification: pass the text through unchanged in
+    /// `newest_connect_error`. The first assertion goes RED.
+    #[test]
+    fn a_multi_line_cause_reads_as_one_line() {
+        let refused = "IOError(\n    Os {\n        code: 111,\n        kind: ConnectionRefused,\n        message: \"Connection refused\",\n    },\n)";
+        let timeout = "\"connect timeout after 1.999922265s\"";
+        let event = |dst: &str, text: &str| {
+            serde_json::json!({
+                "time": "2026-10-17T10:00:00+00:00",
+                "event": { "ConnectError": [dst, "V4", text] }
+            })
+            .to_string()
+        };
+        let events = vec![
+            event("tcp://127.0.0.1:1", refused),
+            event("tcp://192.0.2.1:21010", timeout),
+        ];
+        assert_eq!(
+            newest_connect_error(&events, "tcp://127.0.0.1:1").as_deref(),
+            Some(
+                "IOError( Os { code: 111, kind: ConnectionRefused, message: \"Connection refused\", }, )"
+            )
+        );
+        assert_eq!(
+            newest_connect_error(&events, "tcp://192.0.2.1:21010").as_deref(),
+            Some("connect timeout after 1.999922265s")
+        );
+        assert_eq!(one_line_cause("\""), "\"", "one quote alone stays");
     }
 
     /// Build one peer_route_pair fixture.

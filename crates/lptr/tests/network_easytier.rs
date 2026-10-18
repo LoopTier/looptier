@@ -3536,12 +3536,17 @@ fn lan_point_remove_drops_the_hints() {
 ///
 /// The joiner dials the seed and an unreachable public URL. Within
 /// 15 s the state reads `joined` and the seed URL reads `connected`.
-/// The public URL is not `connected`, and it carries a cause. The seed
-/// lists the joiner.
+/// The public URL is not `connected`, and it carries a one-line cause
+/// with no pair of quotes. The seed lists the joiner.
+///
+/// The text form of `show` holds one `Peer:` line per URL, the line
+/// `Enabled: true`, and the address line of the profile.
 ///
 /// Falsification: drop the status of `peer_dial_rows` in
 /// `lptr-daemon/src/router.rs`. The seed URL then has no status, and
-/// the status assertion goes RED.
+/// the status assertion goes RED. Drop the `Peer:` loop of the text
+/// form in `lptr/src/commands/network.rs`, and the line count goes
+/// RED.
 #[test]
 fn lan_an_unreachable_public_peer_shows_its_cause() {
     let seed_dir = tempfile::TempDir::new().unwrap();
@@ -3586,9 +3591,42 @@ fn lan_an_unreachable_public_peer_shows_its_cause() {
             .is_some_and(|status| status != "connected"),
         "the public URL is not connected: {shown}"
     );
+    let cause = public.2.as_deref().unwrap_or_default();
+    assert!(!cause.is_empty(), "the public URL carries a cause: {shown}");
     assert!(
-        public.2.as_deref().is_some_and(|cause| !cause.is_empty()),
-        "the public URL carries a cause: {shown}"
+        !cause.contains('\n') && !cause.starts_with('"'),
+        "the cause is one line with no pair of quotes: {cause:?}"
+    );
+
+    let text = network(join_dir.path(), &["show", "n"]);
+    let (stdout, stderr) = texts(&text);
+    assert!(text.status.success(), "the text show: {stdout} {stderr}");
+    let peer_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("Peer: "))
+        .collect();
+    assert_eq!(peer_lines.len(), 2, "one Peer line per URL: {stdout}");
+    assert!(
+        peer_lines
+            .iter()
+            .any(|line| *line == format!("Peer: {seed_url} (connected)")),
+        "the Peer line of the seed URL: {stdout}"
+    );
+    assert!(
+        peer_lines.iter().any(|line| {
+            line.starts_with(&format!("Peer: {public_url} (")) && line.ends_with(')')
+        }),
+        "the Peer line of the public URL ends on its own line: {stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "Enabled: true"),
+        "the enabled line: {stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == format!("Address: {JOIN_ADDR}")),
+        "the address line: {stdout}"
     );
     assert!(
         common::easytier::wait_for_peer_address(seed_dir.path(), "seed", JOIN_ADDR, 30),
