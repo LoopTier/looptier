@@ -11,7 +11,9 @@
 //! ends the walk of a named network with the no-path error.
 //!
 //! Two scenarios for a stalled peer read: the budget covers the read,
-//! and the walk takes the peer list of another profile meanwhile.
+//! and the walk takes the peer list of another profile meanwhile. One
+//! scenario for a silent listener: the budget covers the handshake of a
+//! hint candidate.
 
 mod common;
 
@@ -741,5 +743,121 @@ async fn a_stalled_peer_read_leaves_the_other_profile_to_the_walk() {
         profiles,
         ["live-net"],
         "the path runs through the second profile"
+    );
+}
+
+/// A fake overlay stack whose dial connects to a loopback listener
+/// after a wait, and counts dial calls.
+struct LateStack {
+    wait: std::time::Duration,
+    target_port: u16,
+    dial_count: AtomicUsize,
+}
+
+impl NetworkStack for LateStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        Vec::new()
+    }
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        self.dial_count.fetch_add(1, Ordering::SeqCst);
+        let (wait, port) = (self.wait, self.target_port);
+        Box::pin(async move {
+            tokio::time::sleep(wait).await;
+            let tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .map_err(|e| lptr_transport::TransportError::Io {
+                    context: "late dial".into(),
+                    source: e,
+                })?;
+            Ok(Box::new(tcp) as Box<dyn lptr_transport::Connection>)
+        })
+    }
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+        Box::pin(std::future::pending())
+    }
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// The handshake of a hint candidate ends at the budget of the walk.
+///
+/// The only candidate is a hint whose dial connects after 700 ms of a
+/// one-second budget. The listener accepts the TCP connection and
+/// sends no TLS byte. The dial must end within the budget plus 500 ms.
+/// Without a network it gives the walk-timeout error. With the network
+/// of the hint it gives the no-path error that names the network.
+///
+/// Falsification: drop the `timeout_at` around the handshake of a raw
+/// candidate in `dial_session_on`. The handshake then waits out its own
+/// ten-second bound, and the error and the elapsed assertions go RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_listener_ends_the_handshake_at_the_budget() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (daemon, _peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    let budget = std::time::Duration::from_secs(1);
+    daemon.set_dial_walk_deadline(budget);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The listener holds every connection open and writes nothing.
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let late = Arc::new(LateStack {
+        wait: std::time::Duration::from_millis(700),
+        target_port: port,
+        dial_count: AtomicUsize::new(0),
+    });
+    assert!(daemon.insert_test_stack("silent-overlay".to_string(), Arc::clone(&late) as _));
+    if let Ok(reg) = daemon.network_registry().lock() {
+        let mut hints = lptr_daemon::network::hints::HintStore::load(reg.data_dir());
+        hints.put(&id_b.full(), "silent-overlay", "10.99.0.5", 47100, 3000, 1);
+        hints.save().unwrap();
+    }
+    let limit = budget + std::time::Duration::from_millis(500);
+
+    let start = Instant::now();
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
+    let elapsed = start.elapsed();
+    match result {
+        Err(lptr_daemon::DialError::WalkTimeout(secs)) => {
+            assert_eq!(secs, budget.as_secs(), "the error must carry the budget");
+        }
+        other => panic!("the handshake must stop at the budget, got: {other:?}"),
+    }
+    assert!(
+        elapsed < limit,
+        "the dial must end at the budget, took {elapsed:?}"
+    );
+
+    let wanted = lptr_daemon::PathNetwork::Profile("silent-overlay".to_string());
+    let start = Instant::now();
+    let result = lptr_daemon::dial_session_on(&daemon, &id_b, Some(&wanted)).await;
+    let elapsed = start.elapsed();
+    silent.abort();
+    match result {
+        Err(lptr_daemon::DialError::NoPathOnNetwork { network, available }) => {
+            assert_eq!(network, "silent-overlay", "the error must name the network");
+            assert!(available.is_empty(), "no other network: {available:?}");
+        }
+        other => panic!("the named handshake must end with no path, got: {other:?}"),
+    }
+    assert!(
+        elapsed < limit,
+        "the named dial must end at the budget, took {elapsed:?}"
+    );
+    assert_eq!(
+        late.dial_count.load(Ordering::SeqCst),
+        2,
+        "each dial reaches the hint"
     );
 }

@@ -7805,16 +7805,17 @@ pub async fn dial_session_on(
         }
     };
 
-    let reached =
-        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), walk).await {
-            Ok(reached) => reached,
-            Err(_) => {
-                return Err(match network {
-                    Some(wanted) => no_path(wanted, &others),
-                    None => DialError::WalkTimeout(budget.as_secs()),
-                });
-            }
-        };
+    // The end of the budget gives the no-path error of a named network,
+    // and the walk-timeout error otherwise.
+    let expired = |others: &[PathNetwork]| match network {
+        Some(wanted) => no_path(wanted, others),
+        None => DialError::WalkTimeout(budget.as_secs()),
+    };
+    let deadline = tokio::time::Instant::from_std(deadline);
+    let reached = match tokio::time::timeout_at(deadline, walk).await {
+        Ok(reached) => reached,
+        Err(_) => return Err(expired(&others)),
+    };
 
     let Some((stream, connected_profile, connected_addr)) = reached else {
         return Err(match network {
@@ -7827,11 +7828,16 @@ pub async fn dial_session_on(
     // The listener checks our key after we finished our own handshake.
     // This call therefore returns before the listener decides. The session
     // task classifies the refusal on the first read or write. A peer-list
-    // candidate passed its handshake inside the walk.
+    // candidate passed its handshake inside the walk. The handshake of
+    // a Local or a hint candidate runs under the deadline of the walk.
     let (stream, outcome) = match stream {
-        WalkHit::Raw(stream) => lptr_secure::connect(stream, config, lptr_secure::DialKind::Linked)
-            .await
-            .map_err(dial_secure_error)?,
+        WalkHit::Raw(stream) => {
+            let handshake = lptr_secure::connect(stream, config, lptr_secure::DialKind::Linked);
+            match tokio::time::timeout_at(deadline, handshake).await {
+                Ok(result) => result.map_err(dial_secure_error)?,
+                Err(_) => return Err(expired(&others)),
+            }
+        }
         WalkHit::Secured(stream, outcome) => (stream, outcome),
     };
 

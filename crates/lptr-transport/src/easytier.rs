@@ -185,6 +185,13 @@ pub struct EasytierNode {
     /// before the join ends. No report of a watch therefore comes
     /// after the close.
     peer_observers: Mutex<Vec<PeerWatch>>,
+    /// The mark of a bounded peer read whose worker still runs.
+    ///
+    /// The worker of [`NetworkStack::peers_within`] can outlive the
+    /// bound of its caller. A later bounded read finds the mark and
+    /// starts no second worker, so a stalled instance holds one thread
+    /// and not one per dial. The worker clears the mark when it ends.
+    peer_read_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One peer watch of a node: its observer and the thread that follows
@@ -790,57 +797,83 @@ fn journal_events(info: &serde_json::Value) -> Vec<String> {
 
 /// Collect instance info on a plain OS thread.
 fn collect_info_sync(inst_name: &str) -> Option<serde_json::Value> {
-    collect_info_within(inst_name, None).flatten()
+    let name = inst_name.to_string();
+    run_on_thread(None, move || read_info(&name)).flatten()
 }
 
-/// Collect instance info on a plain OS thread, with a bound on the
-/// wait.
+/// Read the info of one instance through the FFI.
 ///
-/// The outer `None` means that the read gave no result within `bound`.
-/// The inner value is the info of the instance, as
-/// [`collect_info_sync`] gives it. Without a bound the call waits for
-/// the read.
-fn collect_info_within(
-    inst_name: &str,
-    bound: Option<std::time::Duration>,
-) -> Option<Option<serde_json::Value>> {
-    let name = inst_name.to_string();
-    run_on_thread(bound, move || {
-        let mut pairs = vec![
-            easytier_ffi::KeyValuePair {
-                key: std::ptr::null(),
-                value: std::ptr::null()
-            };
-            64
-        ];
-        let count = unsafe { easytier_ffi::collect_network_infos(pairs.as_mut_ptr(), pairs.len()) };
-        if count < 0 {
-            return None;
+/// The call blocks, and it must not run on a Tokio worker thread: the
+/// FFI context calls `Runtime::block_on`.
+fn read_info(name: &str) -> Option<serde_json::Value> {
+    let mut pairs = vec![
+        easytier_ffi::KeyValuePair {
+            key: std::ptr::null(),
+            value: std::ptr::null()
+        };
+        64
+    ];
+    // SAFETY: `pairs` holds `pairs.len()` writable slots, and the FFI
+    // writes at most that many.
+    let count = unsafe { easytier_ffi::collect_network_infos(pairs.as_mut_ptr(), pairs.len()) };
+    if count < 0 {
+        return None;
+    }
+    let mut result = None;
+    for kv in pairs.iter().take(count as usize) {
+        if kv.key.is_null() || kv.value.is_null() {
+            continue;
         }
-        let mut result = None;
-        for kv in pairs.iter().take(count as usize) {
-            if kv.key.is_null() || kv.value.is_null() {
-                continue;
-            }
-            let key = unsafe { CStr::from_ptr(kv.key) }
+        // SAFETY: the FFI wrote NUL-terminated strings that live until
+        // the `free_string` calls below.
+        let key = unsafe { CStr::from_ptr(kv.key) }
+            .to_string_lossy()
+            .into_owned();
+        if key == name {
+            let val = unsafe { CStr::from_ptr(kv.value) }
                 .to_string_lossy()
                 .into_owned();
-            if key == name {
-                let val = unsafe { CStr::from_ptr(kv.value) }
-                    .to_string_lossy()
-                    .into_owned();
-                result = serde_json::from_str(&val).ok();
-            }
+            result = serde_json::from_str(&val).ok();
         }
-        for kv in pairs.iter().take(count as usize) {
-            if !kv.key.is_null() {
-                easytier_ffi::free_string(kv.key);
-            }
-            if !kv.value.is_null() {
-                easytier_ffi::free_string(kv.value);
-            }
+    }
+    for kv in pairs.iter().take(count as usize) {
+        if !kv.key.is_null() {
+            easytier_ffi::free_string(kv.key);
         }
-        result
+        if !kv.value.is_null() {
+            easytier_ffi::free_string(kv.value);
+        }
+    }
+    result
+}
+
+/// Run `read` on a plain OS thread unless an earlier read still runs.
+///
+/// The call sets `active` and starts the worker. The worker clears the
+/// mark when it ends, also by a panic. A call that finds the mark set
+/// returns `None` at once and starts no worker. The wait for the result
+/// ends at `bound`, as in [`run_on_thread`].
+fn read_once<T: Send + 'static>(
+    active: &Arc<std::sync::atomic::AtomicBool>,
+    bound: std::time::Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    /// Clear the mark when the worker ends, or when the worker never
+    /// starts.
+    struct ClearOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    if active.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    let clear = ClearOnDrop(Arc::clone(active));
+    run_on_thread(Some(bound), move || {
+        let _clear = clear;
+        read()
     })
 }
 
@@ -1086,6 +1119,7 @@ impl EasytierNode {
             secret: secret.to_string(),
             close_started: std::sync::atomic::AtomicBool::new(false),
             peer_observers: Mutex::new(Vec::new()),
+            peer_read_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 }
@@ -1228,10 +1262,12 @@ impl NetworkStack for EasytierNode {
     /// Read the peers with a bound on the wait for the instance info.
     ///
     /// The info read runs on its own OS thread. At the bound the call
-    /// returns `None` and leaves the thread to end alone. A read that
+    /// returns `None` and leaves the thread to end alone. While that
+    /// thread runs, a later call returns `None` at once. A read that
     /// ends in time gives the rows of [`NetworkStack::peers_sync`].
     fn peers_within(&self, bound: std::time::Duration) -> Option<Vec<OverlayPeer>> {
-        collect_info_within(&self.inst_name, Some(bound))
+        let name = self.inst_name.clone();
+        read_once(&self.peer_read_active, bound, move || read_info(&name))
             .map(|info| info.map(|info| peers_from_info(&info)).unwrap_or_default())
     }
 
@@ -1979,7 +2015,8 @@ mod tests {
     use super::{
         EasytierNode, SEED_PORT, collect_info_sync, connector_request, connector_rows,
         follow_notices, instance_config, newest_connect_error, one_line_cause, peers_from_info,
-        relayed_latency_ms, run_on_thread, scrub_secret, test_seed_port, update_from_routes,
+        read_once, relayed_latency_ms, run_on_thread, scrub_secret, test_seed_port,
+        update_from_routes,
     };
     use crate::stack::{NetworkStack, OverlayPeer, PathKind, PeerSink, PeerUpdate, StackState};
     use std::sync::{Arc, Mutex, mpsc};
@@ -1987,6 +2024,72 @@ mod tests {
 
     /// The instance name of the close mark test.
     const CLOSE_MARK_INSTANCE: &str = "lptr-close-mark-test";
+
+    /// A node runs one bounded peer read at a time.
+    ///
+    /// The first read stalls past its bound and gives `None`. Its worker
+    /// still runs, so a second read gives `None` at once and starts no
+    /// worker. After the first worker ends, a third read gives its
+    /// result.
+    ///
+    /// Falsification: let `read_once` clear the mark when the wait of
+    /// the caller ends, not when the worker ends. The second read then
+    /// starts a worker and gives its result, and the `None` and the
+    /// worker count assertions go RED.
+    #[test]
+    fn a_stalled_peer_read_blocks_a_second_worker_until_it_ends() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let active = Arc::new(AtomicBool::new(false));
+        let workers = Arc::new(AtomicUsize::new(0));
+        let (release, stalled) = mpsc::channel::<()>();
+
+        let count = Arc::clone(&workers);
+        let first = read_once(&active, Duration::from_millis(100), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = stalled.recv_timeout(Duration::from_secs(10));
+            1
+        });
+        assert_eq!(first, None, "the stalled read gives no result");
+        assert!(active.load(Ordering::SeqCst), "the worker still runs");
+
+        let count = Arc::clone(&workers);
+        let start = Instant::now();
+        let second = read_once(&active, Duration::from_secs(5), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            2
+        });
+        let elapsed = start.elapsed();
+        assert_eq!(
+            second, None,
+            "a read beside a running worker gives no result"
+        );
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "the second read returns at once, took {elapsed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(workers.load(Ordering::SeqCst), 1, "no second worker starts");
+
+        release.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while active.load(Ordering::SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !active.load(Ordering::SeqCst),
+            "the worker clears the mark at its end"
+        );
+        assert_eq!(
+            read_once(&active, Duration::from_secs(5), || 3),
+            Some(3),
+            "a read after the end of the worker gives its result"
+        );
+        assert!(
+            !active.load(Ordering::SeqCst),
+            "the read in time clears the mark"
+        );
+    }
 
     /// The bounded wait of a blocking read ends at its bound.
     ///
