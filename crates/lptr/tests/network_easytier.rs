@@ -481,8 +481,8 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 /// `lptr-daemon/src/lib.rs`. Step 1 then records no route, and the
 /// ping of step 2 fails. Remove the close of the stream in
 /// `run_grant_initiator` of `lptr-trust/src/wire.rs`. The allow side
-/// of step 1 then holds to its window, the driver kills it, and the
-/// allow assertion goes RED.
+/// of step 1 then holds to its window, and the driver kills it. The
+/// allow assertion then goes RED.
 #[test]
 fn lan_grant_add_over_easytier_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
@@ -2393,11 +2393,12 @@ fn wait_for_exec_start(exec: &mut common::watch::WatchChild) {
 /// The data plane of the vendored stack aborts the socket of a dropped
 /// stream and sends one RST. The Controller's read then fails at once.
 /// Without the RST the Controller learns the end only through the
-/// liveness of the Session, three idle periods of 15 s.
+/// liveness of the Session. That takes three idle periods of 15 s.
 const EXEC_LOST_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The exec ends with the lost-Session line and exit 1, inside the
-/// bound from `since`, the start of the command that closed the Session.
+/// bound from `since`. That is the start of the command that closed the
+/// Session.
 fn assert_exec_lost(exec: &mut common::watch::WatchChild, since: std::time::Instant) {
     let left = EXEC_LOST_BOUND.saturating_sub(since.elapsed());
     let status = exec.wait(left);

@@ -35,7 +35,7 @@ fn debug_service(data_dir: &Path) -> ServiceProcess {
         .start()
 }
 
-/// Link `controller` to `target` over the local network: the
+/// Link `controller` to `target` over the local network. The
 /// controller asks for control, and the person at the target picks the
 /// true card.
 fn link_over_local(controller: &Path, target: &Path) {
@@ -50,8 +50,8 @@ fn link_over_local(controller: &Path, target: &Path) {
     );
 }
 
-/// Add the late network `n` to one Service: a seed with no peer, or a
-/// joiner toward the seed of this lane.
+/// Add the late network `n` to one Service. The profile is a seed with
+/// no peer, or a joiner toward the seed of this lane.
 fn join_late(data_dir: &Path, address: &str, seed: bool) {
     let (network_id, secret) = LATE_NETWORK;
     let seed_url = common::easytier::seed_url();
@@ -124,8 +124,8 @@ fn shows_a_ceremony(stdout: &str, stderr: &str) -> bool {
 /// ceremony and no request on A. `point paths <A>` lists the row of `n`
 /// (by its profile ID) with the address of A, and `paths.json` holds the
 /// hint. After a
-/// restart of B a second ping reads the hint: the debug log names a
-/// hint candidate and no peer-list candidate.
+/// restart of B a second ping reads the hint. The debug log then names
+/// a hint candidate and no peer-list candidate.
 ///
 /// Falsification: return no candidate from `peer_list_candidates` in
 /// `lptr-daemon/src/lib.rs`. The first ping then finds no path on `n`,
@@ -229,9 +229,9 @@ fn lan_late_join_reaches_the_linked_point() {
 /// The order source: `list_peer_route_pair` of the EasyTier proto crate
 /// sorts the pairs by the IPv4 address (`easytier-proto/src/api.rs`).
 ///
-/// Falsification: return the error of a failed peer-list handshake
-/// from the walk in `dial_session_on` of `lptr-daemon/src/lib.rs`, in
-/// place of the next candidate. The ping then fails at C, and the
+/// Falsification: end the walk in `dial_session_on` of
+/// `lptr-daemon/src/lib.rs` at a failed peer-list handshake. The walk
+/// then tries no next candidate. The ping then fails at C, and the
 /// success assertion goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
@@ -294,8 +294,8 @@ fn lan_late_join_skips_a_peer_with_another_key() {
 /// within 45 s. No ceremony starts, and `paths.json` gains no hint.
 ///
 /// Falsification: give the walk of `dial_session_on` in
-/// `lptr-daemon/src/lib.rs` the raw connection of a peer-list candidate,
-/// with no handshake in the walk. The connection to C then ends the
+/// `lptr-daemon/src/lib.rs` the raw connection of a peer-list candidate.
+/// The walk then runs no handshake of its own. The connection to C then ends the
 /// walk, the handshake fails after it, and the code assertion goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]

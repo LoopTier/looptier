@@ -2566,7 +2566,8 @@ where
 
     // The flow is complete at this end. The peer holds its stream until
     // this end closes it. The close alert of the secure channel tells the
-    // peer on every transport, also on one that sends no FIN on a drop.
+    // peer on every transport. A transport that sends no FIN on a drop
+    // still carries the alert.
     // A failed or slow close changes no record, so its result goes.
     let close = tokio::io::AsyncWriteExt::shutdown(stream);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(CLOSE_WAIT_SECS), close).await;

@@ -3689,7 +3689,7 @@ mod tests {
         }
     }
 
-    /// The lines of one apply: a row line gives its kind and its row, a
+    /// The lines of one apply. A row line gives its kind and its row. A
     /// field line gives its name and its text value.
     fn applied(
         view: &mut NetworkPeersView,

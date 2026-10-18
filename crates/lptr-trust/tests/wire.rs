@@ -2865,8 +2865,8 @@ async fn a_closed_peer_at_a_write_names_the_end() {
 ///
 /// The drop forgets the connection under the wrapper, so the peer reads
 /// no end of stream. A data plane that removes its socket in silence
-/// behaves so. A `shutdown` still reaches the peer as an end of stream:
-/// it stands for the close alert that a flow sends on purpose.
+/// behaves so. A `shutdown` still reaches the peer as an end of stream.
+/// It stands for the close alert that a flow sends on purpose.
 struct NoFinOnDrop {
     /// The connection under the wrapper, until the drop.
     inner: Option<DuplexStream>,

@@ -7134,7 +7134,7 @@ enum Candidate {
     /// A route hint: the profile ID, the address, and the port.
     Overlay(String, String, u16),
     /// A node of the live peer list of a profile without a hint of the
-    /// peer: the profile ID, the address, and the port.
+    /// peer. The fields are the profile ID, the address, and the port.
     ///
     /// The node can be another Point. The walk runs the handshake of
     /// such a candidate itself and goes on when the key does not match.

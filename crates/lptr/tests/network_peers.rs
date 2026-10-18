@@ -844,8 +844,8 @@ fn lan_easytier_peers_show_a_direct_path() {
 /// A seed A and two joiners B and C toward A run on this host. B and C
 /// set `LPTR_TEST_EASYTIER_DISABLE_P2P=1` (the flag default is
 /// `disable_p2p = false`, `toml.rs:42` of the vendored core). Within
-/// 30 s the JSON row of C on B carries `"path":"relay"`, the host name
-/// of A as the relay, and an integer `latency_ms`. The row of A reads
+/// 30 s the JSON row of C on B carries `"path":"relay"`. Its relay is
+/// the host name of A, and its `latency_ms` is an integer. The row of A reads
 /// `direct`. All three nodes run on this host, so the host name of A is
 /// the host name of this host.
 ///

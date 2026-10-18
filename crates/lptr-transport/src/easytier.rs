@@ -367,7 +367,8 @@ fn inet_to_ip(inet: &serde_json::Value) -> Option<IpAddr> {
 /// `peer_route_pairs`.
 ///
 /// The hop count gives the path kind. The relay of a relayed peer is
-/// the host name of the route of its next hop, also of a public server.
+/// the host name of the route of its next hop. A public server can be
+/// that hop.
 /// A direct peer takes the latency of its default connection. A
 /// relayed peer takes the path latency of the latency-first table, the
 /// value that `easytier-cli peer list` prints.
@@ -2331,7 +2332,7 @@ mod tests {
     }
 
     /// The snapshot of a direct pair, a relayed pair, and the public
-    /// server that relays, plus two pairs without a latency value.
+    /// server that relays. Two pairs without a latency value follow.
     fn route_pair_snapshot() -> serde_json::Value {
         serde_json::json!({ "peer_route_pairs": [
             pair(Pair { peer_id: 2, hostname: "direct-node", addr: Some(3325256706), cost: 1,
@@ -2385,8 +2386,8 @@ mod tests {
         );
     }
 
-    /// A relayed route names the host name of its next hop, also when
-    /// that hop is a member of the network.
+    /// A relayed route names the host name of its next hop. The hop can
+    /// be a member of the network.
     ///
     /// Falsification: read the relay name from the route itself in
     /// `peers_from_info`. The relayed row then names itself and goes RED.
