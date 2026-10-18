@@ -479,10 +479,14 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 /// request count at B grows, and the assertion goes RED. Drop the
 /// route of the link-only branch in `spawn_overlay_accept` of
 /// `lptr-daemon/src/lib.rs`. Step 1 then records no route, and the
-/// ping of step 2 fails. Remove the close of the stream in
-/// `run_grant_initiator` of `lptr-trust/src/wire.rs`. The allow side
-/// of step 1 then holds to its window, and the driver kills it. The
-/// allow assertion then goes RED.
+/// ping of step 2 fails.
+///
+/// The allow assertion of step 1 guards the end of the allow side with
+/// the link, by any cause. The close of the stream in
+/// `run_grant_initiator` is one cause. The reset of a dropped overlay
+/// stream is another, so this case does not protect the close alone.
+/// The wire test `a_linked_grant_ends_the_responder_without_a_fin` of
+/// `lptr-trust` protects it.
 #[test]
 fn lan_grant_add_over_easytier_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
