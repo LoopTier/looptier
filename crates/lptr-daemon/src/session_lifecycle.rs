@@ -1751,11 +1751,14 @@ impl Daemon {
         };
 
         let removed = captured.peer.clone();
-        self.retire_captured(captured).await?;
-        // The record is gone. The route records of the Device go next,
-        // under the lock of the route records. A watch of the paths of
-        // the Device sees its rows removed.
+        // The record is gone, so a watch of the paths of the Device has
+        // printed `lost` and ended. The route records of the Device go
+        // after the retire, under the lock of the route records. They
+        // also go when the retire fails: no hint of a removed Device
+        // stays.
+        let retired = self.retire_captured(captured).await;
         self.remove_device_hints(&removed).await;
+        retired?;
         Ok(Some(removed))
     }
 
