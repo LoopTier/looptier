@@ -7724,9 +7724,9 @@ pub async fn dial_session_on(
     // that ended.
     //
     // On expiry the walk future is dropped. A Tailscale dial that
-    // already runs on the blocking pool stays alive there and closes
-    // its socket when it returns, the same way as a timed-out network
-    // join. An EasyTier peer read that still runs ends at its bound.
+    // already runs on the blocking pool stays alive there. It closes
+    // its socket when it returns, as a timed-out network join does. An
+    // EasyTier peer read that still runs ends at its bound.
     let peer_short = peer_id.short();
     let walk = async {
         let mut queue: std::collections::VecDeque<Candidate> = fixed.into();

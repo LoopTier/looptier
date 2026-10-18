@@ -688,8 +688,8 @@ async fn a_stalled_peer_read_ends_the_dial_at_the_budget() {
 /// A stalled peer read of one profile leaves the peer list of the other
 /// profile to the walk.
 ///
-/// Two running profiles without a hint: the later-added one has a peer
-/// read that stalls for ten seconds, so it ranks first. The other one
+/// Two running profiles have no hint of the peer. The later-added one
+/// ranks first, and its peer read stalls for ten seconds. The other one
 /// lists the peer at a live loopback listener. The dial must succeed
 /// through the second profile inside the budget, and the new hint must
 /// name that profile.
