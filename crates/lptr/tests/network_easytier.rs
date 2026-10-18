@@ -3124,8 +3124,9 @@ fn lan_a_wrong_secret_shows_the_cause() {
 /// then `added` for each restart. `show` reads the new values within
 /// 10 s. The state reads `joined` after each step.
 ///
-/// The secret takes two steps. The file turns 0644 before each one, so
-/// only a write through a temporary file and a rename gives 0600 back.
+/// The secret takes two steps. The file turns 0644 before each one.
+/// Only a write through a temporary file and a rename then gives 0600
+/// back.
 /// A new secret goes first. The file then holds it with mode 0600, and
 /// no temporary file stays. The seed keeps the old secret, so the
 /// watch shows `removed`, and the joiner reads `joining`. The old
@@ -3601,8 +3602,8 @@ fn lan_point_remove_drops_the_hints() {
 /// The public URL is not `connected`, and it carries a one-line cause
 /// with no outer quotes. The seed lists the joiner.
 ///
-/// The text form of `show` holds one `Peer:` line per URL, the line
-/// `Enabled: true`, and the address line of the profile.
+/// The text form of `show` holds one `Peer:` line per URL. It also
+/// holds the line `Enabled: true` and the address line.
 ///
 /// Falsification: drop the status of `peer_dial_rows` in
 /// `lptr-daemon/src/router.rs`. The seed URL then has no status, and

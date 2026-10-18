@@ -2041,9 +2041,9 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             let net_dir = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
             rollback_profile(daemon, &profile_id, net_dir.as_deref());
 
-            // Propagate the real error message with secret hygiene:
-            // scrub the join secret value so an error that echoes
-            // config content cannot leak it.
+            // Propagate the real error message with secret hygiene.
+            // The scrub removes the join secret value, so an error that
+            // echoes the config cannot leak it.
             let detail = join_failure_detail(e.to_string(), ap.secret.as_deref());
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), detail);

@@ -743,8 +743,9 @@ pub struct Daemon {
     overlay_peers: Arc<Mutex<HashMap<String, watch::PeerSet>>>,
     /// The lifecycle locks of the network profiles, one per profile ID.
     ///
-    /// An add, a stop, a start, a restart, a change, a removal, and
-    /// the rejoin of one profile hold its lock. The lock stands from the read of the
+    /// Each lifecycle call of one profile holds its lock. These calls
+    /// are the add, the stop, the start, the restart, the change, the
+    /// removal, and the rejoin. The lock stands from the read of the
     /// enabled flag to the insert or the removal of the stack. Two
     /// commands on one profile therefore run one after the other. A
     /// command never crosses the rejoin of the profile.
@@ -8731,7 +8732,7 @@ mod tests {
     }
 
     /// A change with a NUL byte in the secret or an unparsable address
-    /// changes nothing, and the error names the field.
+    /// changes nothing. The error names the field.
     ///
     /// The profile runs a stack and holds a secret file. Each refused
     /// change leaves the stack, the secret, and the params as they
@@ -8783,8 +8784,8 @@ mod tests {
         assert!(registry.file_profile(&id).unwrap().params.is_none());
     }
 
-    /// The address forms of a profile: `auto`, an IPv4 address, and an
-    /// IPv4 address with a prefix length from 0 to 32.
+    /// A profile takes three address forms: `auto`, an IPv4 address,
+    /// and an IPv4 address with a prefix. The prefix length is 0 to 32.
     #[test]
     fn the_virtual_address_forms() {
         for good in [
