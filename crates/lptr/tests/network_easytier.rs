@@ -3111,12 +3111,20 @@ fn lan_a_wrong_secret_shows_the_cause() {
 /// the restart line, and `sessions closed: <N>`. The first exec gets
 /// the lost-Session line. The watch of the seed shows `removed` and
 /// then `added` for each restart. `show` reads the new values within
-/// 10 s. The secret file keeps mode 0600 and no temporary file stays.
-/// The state reads `joined` after each step.
+/// 10 s. The state reads `joined` after each step.
+///
+/// The secret takes two steps. The file turns 0644 before each one, so
+/// only a write through a temporary file and a rename gives 0600 back.
+/// A new secret goes first. The file then holds it with mode 0600, and
+/// no temporary file stays. The seed keeps the old secret, so the
+/// watch shows `removed`, and the joiner reads `joining`. The old
+/// secret then comes back, and the joiner reads `joined` again.
 ///
 /// Falsification: skip `restart_locked` in `set_profile` of
 /// `lptr-daemon/src/lib.rs`. The restart line then never prints, and
-/// the first command assertion goes RED.
+/// the first command assertion goes RED. Write the secret with
+/// `std::fs::write`, and the mode assertion goes RED. Skip the write,
+/// and the content assertion goes RED.
 #[test]
 fn lan_set_restarts_the_instance() {
     let points = linked_points();
@@ -3143,7 +3151,7 @@ fn lan_set_restarts_the_instance() {
     let seed_url = common::easytier::seed_url();
     let dead_url = unreachable_peer_url();
 
-    let mut check_restart = |output: &std::process::Output, fields: &str, address: &str| {
+    let restart_lines = |output: &std::process::Output, fields: &str| {
         let (stdout, stderr) = texts(output);
         assert!(
             output.status.success(),
@@ -3158,6 +3166,9 @@ fn lan_set_restarts_the_instance() {
             common::easytier::sessions_closed(&stdout).is_some(),
             "the Session count: {stdout}"
         );
+    };
+    let mut check_restart = |output: &std::process::Output, fields: &str, address: &str| {
+        restart_lines(output, fields);
         let (_, removed) = watch.until(std::time::Duration::from_secs(30), |line| {
             line.contains("\"removed\"")
         });
@@ -3212,13 +3223,61 @@ fn lan_set_restarts_the_instance() {
         "the old name is gone"
     );
 
-    // The secret, unchanged in value.
+    // A new secret, over a file of mode 0644.
+    let secret_path = points
+        .target
+        .path()
+        .join("net")
+        .join(&profile_id)
+        .join("secret");
+    let open_secret = || {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644))
+            .expect("the secret file turns 0644");
+    };
+    let new_secret = "a-new-secret-of-the-set-case";
+    open_secret();
+    let set = set_with_secret(points.target.path(), &["m", "--secret-stdin"], new_secret);
+    restart_lines(&set, "secret");
+    let (_, removed) = watch.until(std::time::Duration::from_secs(30), |line| {
+        line.contains("\"removed\"")
+    });
+    assert!(removed.contains("\"removed\""), "{removed}");
+    assert_eq!(
+        std::fs::read_to_string(&secret_path).expect("the secret"),
+        new_secret,
+        "the file holds the new secret"
+    );
+    assert_eq!(
+        secret_mode(points.target.path(), &profile_id),
+        0o600,
+        "the rename gives mode 0600"
+    );
+    assert_eq!(
+        state_files(points.target.path(), &profile_id),
+        ["secret"],
+        "no temporary file stays"
+    );
+    let shown = common::easytier::wait_for_state(points.target.path(), "m", &["joining"], 10)
+        .expect("the show");
+    assert_eq!(
+        common::easytier::shown_state(&shown),
+        "joining",
+        "the seed refuses the new secret: {shown}"
+    );
+
+    // The old secret again, over a file of mode 0644.
+    open_secret();
     let set = set_with_secret(
         points.target.path(),
         &["m", "--secret-stdin"],
         LIFECYCLE_SECRET,
     );
-    check_restart(&set, "secret", new_address);
+    restart_lines(&set, "secret");
+    let (_, added) = watch.until(std::time::Duration::from_secs(30), |line| {
+        line.contains("\"added\"") && line.contains(new_address)
+    });
+    assert!(added.contains("\"added\""), "{added}");
     let shown = common::easytier::wait_for_state(points.target.path(), "m", &["joined"], 10)
         .expect("the show");
     assert_eq!(common::easytier::shown_state(&shown), "joined", "{shown}");
@@ -3229,15 +3288,7 @@ fn lan_set_restarts_the_instance() {
         "no temporary file stays"
     );
     assert_eq!(
-        std::fs::read_to_string(
-            points
-                .target
-                .path()
-                .join("net")
-                .join(&profile_id)
-                .join("secret")
-        )
-        .expect("the secret"),
+        std::fs::read_to_string(&secret_path).expect("the secret"),
         LIFECYCLE_SECRET
     );
     drop(points.controller_service);
