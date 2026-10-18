@@ -60,6 +60,8 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_NETWORK_UP => handle_network_up(daemon, params).await,
         CMD_NETWORK_DOWN => handle_network_down(daemon, params).await,
         CMD_NETWORK_RECONNECT => handle_network_reconnect(daemon, params).await,
+        CMD_NETWORK_SET => handle_network_set(daemon, params).await,
+        CMD_NETWORK_REMOVE => handle_network_remove(daemon, params).await,
         CMD_PROCESS_LIST => handle_process_list(daemon, params).await,
         CMD_PROCESS_SHOW => handle_process_show(daemon, params).await,
         CMD_PROCESS_STOP => handle_process_stop(daemon, params).await,
@@ -2468,10 +2470,11 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             let fallback_ip = profile.self_addr.clone().unwrap_or_default();
             let fallback_st = profile.state.to_string();
             let fb_ip = fallback_ip.clone();
-            let (virtual_ipv4, state_word, hostname, node_version) = match et_stack {
+            let (virtual_ipv4, state_word, hostname, node_version, dials) = match et_stack {
                 Some(stack) => tokio::task::spawn_blocking(move || {
                     let addrs = stack.self_addrs_sync();
                     let ip = addrs.first().map(|a| a.to_string()).unwrap_or(fb_ip);
+                    let dials = stack.peer_dials_sync();
                     let st = stack.state_sync().to_string();
                     let (h, v) = stack
                         .status_detail()
@@ -2490,11 +2493,25 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                             (hn, ver)
                         })
                         .unwrap_or_default();
-                    (ip, st, h, v)
+                    (ip, st, h, v, dials)
                 })
                 .await
-                .unwrap_or_else(|_| (fallback_ip, fallback_st, String::new(), String::new())),
-                None => (fallback_ip, fallback_st, String::new(), String::new()),
+                .unwrap_or_else(|_| {
+                    (
+                        fallback_ip,
+                        fallback_st,
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                    )
+                }),
+                None => (
+                    fallback_ip,
+                    fallback_st,
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                ),
             };
             // Read the network name, the address setting, and the
             // peer list from the stored config params.
@@ -2509,14 +2526,7 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 .and_then(|v| v.as_str())
                 .unwrap_or("auto")
                 .to_string();
-            let peers = crate::network::registry::peer_urls(&params)
-                .into_iter()
-                .map(|url| lptr_ipc::NetworkPeerDial {
-                    url,
-                    status: None,
-                    cause: None,
-                })
-                .collect();
+            let peers = peer_dial_rows(crate::network::registry::peer_urls(&params), &dials);
             lptr_ipc::NetworkShowResult::Easytier(lptr_ipc::NetworkShowEasytier {
                 network_type: "easytier".to_string(),
                 state: state_word,
@@ -2710,6 +2720,123 @@ async fn handle_network_reconnect(daemon: &Arc<Daemon>, params: &[u8]) -> Server
         Ok(None) => network_stopped(&profile.display_name),
         Err(e) => join_failed(e),
     }
+}
+
+/// The peer rows of `network show`: one per stored URL, with the dial
+/// state of the node when it reports one for that URL.
+///
+/// A URL of the node matches a stored URL without its trailing slash.
+fn peer_dial_rows(
+    urls: Vec<String>,
+    dials: &[lptr_transport::stack::PeerDial],
+) -> Vec<lptr_ipc::NetworkPeerDial> {
+    urls.into_iter()
+        .map(|url| {
+            let dial = dials
+                .iter()
+                .find(|dial| dial.url.trim_end_matches('/') == url.trim_end_matches('/'));
+            lptr_ipc::NetworkPeerDial {
+                url,
+                status: dial.map(|dial| dial.status.clone()),
+                cause: dial.and_then(|dial| dial.cause.clone()),
+            }
+        })
+        .collect()
+}
+
+/// Handle the `network_set` command.
+///
+/// The change goes to the file and the secret. A profile with a
+/// running instance restarts. No field, a duplicate peer URL, and a
+/// stack field of a profile that is not EasyTier are parameter errors.
+/// A name in use is the duplicate-name error. A failed restart is the
+/// join-failed error; the file keeps the change.
+async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let sp: lptr_ipc::NetworkSetParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let profile = match lifecycle_profile(daemon, &sp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    let stack_field = sp.secret.is_some() || sp.peers.is_some() || sp.address.is_some();
+    if stack_field && profile.network_type != crate::network::NetworkType::Easytier {
+        return invalid_params(format!(
+            "{} takes the name field only",
+            profile.network_type
+        ));
+    }
+    let changes = crate::ProfileChanges {
+        name: sp.name.clone(),
+        secret: sp.secret,
+        peers: sp.peers,
+        address: sp.address,
+    };
+    match daemon.set_profile(&profile.id, changes).await {
+        Ok(outcome) => {
+            let state = match outcome.restarted {
+                Some(_) => "joining".to_string(),
+                None => live_state_word(daemon, &profile).await,
+            };
+            let result = lptr_ipc::NetworkLifecycleResult {
+                id: profile.id,
+                name: sp.name.unwrap_or(profile.display_name),
+                state,
+                sessions_closed: outcome.restarted.unwrap_or(0),
+                restarted: outcome.restarted.is_some(),
+                changed: outcome.changed,
+            };
+            match encode_result(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(e) => internal_error(&e),
+            }
+        }
+        Err(crate::SetError::NoField) => invalid_params("no field to change".to_string()),
+        Err(crate::SetError::DuplicatePeer(url)) => invalid_params(format!("duplicate peer {url}")),
+        Err(crate::SetError::DuplicateName(name)) => {
+            let mut args = BTreeMap::new();
+            args.insert("name".to_string(), name);
+            ServerMsg::err(IpcError::with_args(
+                ERR_DUPLICATE_NAME,
+                "error-duplicate-name",
+                args,
+            ))
+        }
+        Err(crate::SetError::Failed(detail)) => internal_error(&detail),
+        Err(crate::SetError::JoinFailed(detail)) => join_failed(detail),
+    }
+}
+
+/// Handle the `network_remove` command.
+///
+/// The removal closes the Sessions and the stack of the profile, drops
+/// its entry and its folder, and deletes its hints. The reply carries
+/// the Session count. The state word of the reply is `removed`.
+async fn handle_network_remove(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let profile = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    match daemon.remove_profile(&profile.id).await {
+        Ok(closed) => lifecycle_reply(&profile, "removed", closed, false),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// The invalid-params reply with a detail.
+fn invalid_params(detail: String) -> ServerMsg {
+    let mut args = BTreeMap::new();
+    args.insert("detail".to_string(), detail);
+    ServerMsg::err(IpcError::with_args(
+        "invalid_params",
+        "error-invalid-params",
+        args,
+    ))
 }
 
 /// Handle the `network_peers` command.
@@ -3014,20 +3141,28 @@ mod tests {
         assert_eq!(profiles.len(), 1, "the Local profile alone: {profiles:?}");
     }
 
-    /// The lifecycle commands dispatch to their handlers.
+    /// The five network management commands dispatch to their handlers.
     ///
     /// Each command with an unknown network name answers
     /// `unknown_network`, not `unknown_command`. A sixth name answers
     /// `unknown_command`. The Local profile answers `invalid_params`.
+    /// The params of `set` carry the network name under the same key,
+    /// so one body serves every command.
     #[tokio::test]
-    async fn the_lifecycle_commands_dispatch() {
+    async fn the_five_network_commands_dispatch() {
         let (daemon, _tmp) = test_daemon();
         let daemon = Arc::new(daemon);
         let unknown = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
             network: "nothing".to_string(),
         })
         .expect("the params encode");
-        for cmd in [CMD_NETWORK_UP, CMD_NETWORK_DOWN, CMD_NETWORK_RECONNECT] {
+        for cmd in [
+            CMD_NETWORK_UP,
+            CMD_NETWORK_DOWN,
+            CMD_NETWORK_RECONNECT,
+            CMD_NETWORK_SET,
+            CMD_NETWORK_REMOVE,
+        ] {
             let reply = route(&daemon, cmd, &unknown).await;
             assert_eq!(reply_code(reply), ERR_UNKNOWN_NETWORK, "{cmd}");
         }

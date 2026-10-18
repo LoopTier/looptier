@@ -784,6 +784,29 @@ enum NetworkAction {
         /// The network name.
         network: String,
     },
+    /// Change the fields of a network profile.
+    Set {
+        /// The network name.
+        network: String,
+        /// The new display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Read the new network secret from stdin.
+        #[arg(long)]
+        secret_stdin: bool,
+        /// The new peer list. Repeat the flag for more peers. The list
+        /// replaces the stored list.
+        #[arg(long, value_name = "url")]
+        peer: Vec<String>,
+        /// The new virtual address: "auto" or a CIDR.
+        #[arg(long)]
+        address: Option<String>,
+    },
+    /// Remove a network profile with its state and its route records.
+    Remove {
+        /// The network name.
+        network: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1131,6 +1154,18 @@ fn localize_network_help(group: clap::Command, cat: &Catalog) -> clap::Command {
         "up" => action.about(cat.get("msg-network-up-help")),
         "down" => action.about(cat.get("msg-network-down-help")),
         "reconnect" => action.about(cat.get("msg-network-reconnect-help")),
+        "remove" => action.about(cat.get("msg-network-remove-help")),
+        "set" => {
+            let action = action.about(cat.get("msg-network-set-help"));
+            let action = set_arg_help(action, "name", cat.get("msg-network-set-name-help"));
+            let action = set_arg_help(
+                action,
+                "secret_stdin",
+                cat.get("msg-network-set-secret-help"),
+            );
+            let action = set_arg_help(action, "peer", cat.get("msg-network-set-peer-help"));
+            set_arg_help(action, "address", cat.get("msg-network-set-address-help"))
+        }
         "add" => action.mut_subcommands(|kind| match kind.get_name() {
             "easytier" => set_arg_help(kind, "peer", cat.get("msg-network-add-peer-help")),
             _ => kind,
@@ -1351,6 +1386,16 @@ fn main() {
             }
             NetworkAction::Reconnect { network } => {
                 cmd_network_lifecycle(&cat, &data_dir, CMD_NETWORK_RECONNECT, network, true)
+            }
+            NetworkAction::Set {
+                network,
+                name,
+                secret_stdin,
+                peer,
+                address,
+            } => cmd_network_set(&cat, &data_dir, network, name, secret_stdin, peer, address),
+            NetworkAction::Remove { network } => {
+                cmd_network_lifecycle(&cat, &data_dir, CMD_NETWORK_REMOVE, network, true)
             }
         },
         Command::Clipboard { action } => match action {
@@ -3779,6 +3824,75 @@ fn cmd_network_lifecycle(
         commands::network::print_network_lifecycle(cat, &result, with_sessions);
         Ok(())
     })
+}
+
+/// `lptr network set <network> [fields]`: change the fields of a
+/// profile and print the changed fields, the restart, and the Session
+/// count.
+///
+/// No field and a duplicate peer URL are usage errors before any IPC
+/// call. The secret comes from stdin, as `network add` reads it.
+fn cmd_network_set(
+    cat: &Catalog,
+    data_dir: &Path,
+    network: String,
+    name: Option<String>,
+    secret_stdin: bool,
+    peer: Vec<String>,
+    address: Option<String>,
+) -> Result<(), CliError> {
+    if name.is_none() && !secret_stdin && peer.is_empty() && address.is_none() {
+        eprintln!(
+            "{}: {}",
+            cat.error_prefix(),
+            cat.get("usage-network-set-no-field")
+        );
+        process::exit(lptr_ipc::EXIT_CODE_USAGE);
+    }
+    if let Some(url) = duplicate_peer(&peer) {
+        eprintln!(
+            "{}: {}",
+            cat.error_prefix(),
+            cat.get1("usage-network-duplicate-peer", "url", url)
+        );
+        process::exit(lptr_ipc::EXIT_CODE_USAGE);
+    }
+    let secret = if secret_stdin {
+        Some(read_secret_line(cat)?)
+    } else {
+        None
+    };
+    let params = lptr_ipc::encode_body(&lptr_ipc::NetworkSetParams {
+        network,
+        name,
+        secret: secret.as_deref().map(|s| s.to_string()),
+        peers: (!peer.is_empty()).then_some(peer),
+        address,
+    })
+    .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+    cmd_ipc_with_params(cat, data_dir, CMD_NETWORK_SET, &params, |body| {
+        let result: lptr_ipc::NetworkLifecycleResult = decode_body(body)?;
+        commands::network::print_network_set(cat, &result);
+        Ok(())
+    })
+}
+
+/// Read one secret line from stdin into a wiped buffer.
+///
+/// An empty line is a protocol error with the catalog line of the
+/// empty secret.
+fn read_secret_line(cat: &Catalog) -> Result<Zeroizing<String>, CliError> {
+    let mut buf = Zeroizing::new(String::new());
+    std::io::stdin()
+        .read_line(&mut buf)
+        .map_err(|e| CliError::Client(ClientError::Io(e)))?;
+    let trimmed = Zeroizing::new(buf.trim().to_string());
+    if trimmed.is_empty() {
+        return Err(CliError::Client(ClientError::Protocol(
+            cat.get("error-secret-empty"),
+        )));
+    }
+    Ok(trimmed)
 }
 
 /// The first peer URL that appears twice in a list, if any.

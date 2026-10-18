@@ -2030,6 +2030,18 @@ impl WatchView for NetworkPeersView {
                 lines.extend(self.state_line(state));
                 Ok(lines)
             }
+            // The profile left the registry. The watch ends as a watch
+            // of an unknown network does.
+            Change::ProfileRemoved { id: removed } if *removed == id => {
+                let mut args = std::collections::BTreeMap::new();
+                args.insert("name".to_string(), id);
+                args.insert("known".to_string(), String::new());
+                Err(ServerMsg::err(IpcError::with_args(
+                    ERR_UNKNOWN_NETWORK,
+                    "error-unknown-network-name",
+                    args,
+                )))
+            }
             _ => Ok(Vec::new()),
         }
     }

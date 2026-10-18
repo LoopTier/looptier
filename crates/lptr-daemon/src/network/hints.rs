@@ -175,6 +175,28 @@ impl HintStore {
         replace_file(&self.path, content.as_bytes())
     }
 
+    /// Drop every hint of one profile, for every Device.
+    ///
+    /// The answer names each Device that lost a hint, in no fixed
+    /// order. A Device without another hint leaves the store.
+    pub fn remove_profile(&mut self, profile_id: &str) -> Vec<String> {
+        let mut changed = Vec::new();
+        self.data.hints.retain(|device, profiles| {
+            if profiles.remove(profile_id).is_some() {
+                changed.push(device.clone());
+            }
+            !profiles.is_empty()
+        });
+        changed
+    }
+
+    /// Drop every hint of one Device.
+    ///
+    /// The answer is whether the Device held a hint.
+    pub fn remove_device(&mut self, device_id: &str) -> bool {
+        self.data.hints.remove(device_id).is_some()
+    }
+
     /// Return the Device ID that a hint of one profile names.
     ///
     /// The lookup runs the other way than [`HintStore::get`]. The
@@ -352,5 +374,78 @@ mod tests {
         // later success time (5000 > 1000).
         assert_eq!(hints[0].0, "beta");
         assert_eq!(hints[1].0, "alpha");
+    }
+
+    /// A store with two Devices and two profiles each.
+    fn two_by_two(data_dir: &std::path::Path) -> HintStore {
+        let mut store = HintStore::load(data_dir);
+        store.put("device-a", "easytier-1", "198.51.100.1", 47100, 1000, 100);
+        store.put("device-a", "easytier-2", "198.51.100.2", 47100, 1000, 200);
+        store.put("device-b", "easytier-1", "198.51.100.3", 47100, 1000, 100);
+        store.put("device-b", "easytier-2", "198.51.100.4", 47100, 1000, 200);
+        store
+    }
+
+    /// The mode of the store file.
+    #[cfg(unix)]
+    fn store_mode(data_dir: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(data_dir.join("paths.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// The removal of one profile drops its hint of every Device. The
+    /// other profile stays, and the saved file keeps mode 0600.
+    ///
+    /// Falsification: let `remove_profile` keep the entry of the second
+    /// Device. The second assertion goes RED.
+    #[test]
+    fn remove_profile_drops_the_hints_of_one_profile() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = two_by_two(tmp.path());
+        let mut changed = store.remove_profile("easytier-1");
+        changed.sort();
+        assert_eq!(changed, ["device-a", "device-b"]);
+        store.save().unwrap();
+
+        let store = HintStore::load(tmp.path());
+        assert!(store.get("device-a", "easytier-1").is_none());
+        assert!(store.get("device-b", "easytier-1").is_none());
+        assert_eq!(
+            store.get("device-a", "easytier-2").unwrap().address,
+            "198.51.100.2"
+        );
+        assert_eq!(
+            store.get("device-b", "easytier-2").unwrap().address,
+            "198.51.100.4"
+        );
+        #[cfg(unix)]
+        assert_eq!(store_mode(tmp.path()), 0o600);
+    }
+
+    /// The removal of one Device drops its hints of both profiles. The
+    /// other Device keeps both, and the saved file keeps mode 0600.
+    ///
+    /// Falsification: let `remove_device` drop one profile of the
+    /// Device alone. The first assertion goes RED.
+    #[test]
+    fn remove_device_drops_every_hint_of_a_device() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = two_by_two(tmp.path());
+        assert!(store.remove_device("device-a"));
+        assert!(
+            !store.remove_device("device-a"),
+            "a second removal finds nothing"
+        );
+        store.save().unwrap();
+
+        let store = HintStore::load(tmp.path());
+        assert!(store.hints_for_device("device-a").is_empty());
+        assert_eq!(store.hints_for_device("device-b").len(), 2);
+        #[cfg(unix)]
+        assert_eq!(store_mode(tmp.path()), 0o600);
     }
 }

@@ -1250,6 +1250,18 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-network-down-help",
     "msg-network-reconnect-help",
     "msg-network-add-peer-help",
+    "msg-network-set-help",
+    "msg-network-set-name-help",
+    "msg-network-set-secret-help",
+    "msg-network-set-peer-help",
+    "msg-network-set-address-help",
+    "msg-network-remove-help",
+    "usage-network-set-no-field",
+    "msg-network-changed",
+    "msg-network-peer-url",
+    "msg-network-peer-status",
+    "msg-network-peer-cause",
+    "label-enabled",
 ];
 
 /// Collect the message keys of one Fluent catalog.

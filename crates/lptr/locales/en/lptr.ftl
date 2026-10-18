@@ -175,6 +175,18 @@ msg-network-up-help = Start the instance of a stopped network profile.
 msg-network-down-help = Stop the instance of a network profile and keep it stopped. Sessions over the network end.
 msg-network-reconnect-help = Restart the instance of a network profile. Sessions over the network end.
 msg-network-add-peer-help = A peer URL to dial. Repeat the flag for more peers. Without a peer the profile is the first node of the network.
+msg-network-set-help = Change the fields of a network profile. A running instance restarts, and its Sessions end.
+msg-network-set-name-help = The new display name of the profile.
+msg-network-set-secret-help = Read the new network secret from stdin.
+msg-network-set-peer-help = A peer URL of the new list. Repeat the flag for more peers. The list replaces the stored list.
+msg-network-set-address-help = The new virtual address: "auto" or a CIDR.
+msg-network-remove-help = Remove a network profile with its instance, its state folder, and its route records. Sessions over the network end.
+usage-network-set-no-field = network set needs at least one field: --name, --secret-stdin, --peer, or --address
+msg-network-changed = changed: { $fields }
+msg-network-peer-url = Peer: { $url }
+msg-network-peer-status = Peer: { $url } ({ $status })
+msg-network-peer-cause = Peer: { $url } ({ $status }: { $cause })
+label-enabled = Enabled
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = dog

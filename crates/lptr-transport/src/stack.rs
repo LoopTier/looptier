@@ -26,6 +26,18 @@ pub struct OverlayPeer {
     pub presence: String,
 }
 
+/// The dial state of one configured peer URL of a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerDial {
+    /// The peer URL, as the node reports it.
+    pub url: String,
+    /// The connector word: `connected`, `connecting`, or `disconnected`.
+    pub status: String,
+    /// The error text of the newest connect error of the URL, when the
+    /// URL is not connected and the node holds such an error.
+    pub cause: Option<String>,
+}
+
 /// The runtime state of an embedded network stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StackState {
@@ -265,6 +277,14 @@ pub trait NetworkStack: Send + Sync {
     /// caller then reads the peers with [`NetworkStack::peers_sync`].
     fn watch_peers(&self, _sink: PeerSink) -> bool {
         false
+    }
+
+    /// Return the dial state of each configured peer URL (sync, blocking).
+    ///
+    /// The default answers an empty list: the stack dials no configured
+    /// URL, or it does not report the dials.
+    fn peer_dials_sync(&self) -> Vec<PeerDial> {
+        Vec::new()
     }
 
     /// Return the raw status as a JSON value for detailed queries.

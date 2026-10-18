@@ -334,6 +334,16 @@ pub const PROFILE_STARTED: Line = Line::new(Level::INFO, "started profile: {prof
 /// A profile failed to start on request.
 pub const PROFILE_START_FAILED: Line =
     Line::new(Level::WARN, "profile {profile} failed to start: {error}");
+/// A profile changed on request, with the names of the changed fields.
+pub const PROFILE_CHANGED: Line = Line::new(Level::INFO, "changed profile: {profile} ({fields})");
+/// A profile left the registry on request, with the count of its
+/// closed Sessions.
+pub const PROFILE_REMOVED: Line = Line::new(
+    Level::INFO,
+    "removed profile: {profile} ({sessions} sessions closed)",
+);
+/// The hint removal of a profile or a Device failed.
+pub const HINT_REMOVE_FAILED: Line = Line::new(Level::WARN, "the hint removal failed: {error}");
 /// The close of an overlay stack ran past its deadline.
 pub const OVERLAY_STACK_PAST_DEADLINE: Line = Line::new(
     Level::WARN,
@@ -421,6 +431,11 @@ pub const CLIENT_CONNECT_FAILED: Line = Line::new(
 /// The close of an overlay node stopped with an error.
 pub const NODE_CLOSE_STOPPED: Line =
     Line::new(Level::WARN, "the close of the node stopped: {error}");
+/// A management call of the EasyTier node failed.
+pub const EASYTIER_RPC_FAILED: Line = Line::new(
+    Level::DEBUG,
+    "the {method} call of the node failed: {error}",
+);
 /// The background browse lost its daemon and retries. A retry line is
 /// `debug`: a start before the daemon is up is normal under a manager.
 pub const DISCOVERY_LOST: Line = Line::new(
@@ -576,6 +591,9 @@ pub const LINES: &[&Line] = &[
     &PROFILE_STOPPED,
     &PROFILE_STARTED,
     &PROFILE_START_FAILED,
+    &PROFILE_CHANGED,
+    &PROFILE_REMOVED,
+    &HINT_REMOVE_FAILED,
     &OVERLAY_STACK_PAST_DEADLINE,
     &OVERLAY_STACK_CLOSE_STOPPED,
     &KEY_UPDATE_FAILED,
@@ -595,6 +613,7 @@ pub const LINES: &[&Line] = &[
     &IPC_CLIENT_ENDED_LINK,
     &HOLDER_UNAVAILABLE,
     &NODE_CLOSE_STOPPED,
+    &EASYTIER_RPC_FAILED,
     &DISCOVERY_LOST,
     &DISCOVERY_RESTORED,
     &REGISTRATION_LOST,

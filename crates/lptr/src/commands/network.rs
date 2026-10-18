@@ -10,7 +10,7 @@ use lptr::i18n::Catalog;
 use lptr::watch::{ListForm, WatchView, decode};
 use lptr_ipc::{
     ChangeBody, NetworkAddResult, NetworkLifecycleResult, NetworkListResult, NetworkLocalResult,
-    NetworkPeerRow, NetworkPeersResult, NetworkShowResult,
+    NetworkPeerDial, NetworkPeerRow, NetworkPeersResult, NetworkShowResult,
 };
 use std::fmt::Write;
 
@@ -215,7 +215,59 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
             if !et.node_version.is_empty() {
                 println!("{}: {}", cat.get("label-version"), et.node_version);
             }
+            println!(
+                "{}: {}",
+                cat.get("label-enabled"),
+                if et.enabled { "true" } else { "false" }
+            );
+            if !et.address.is_empty() {
+                println!("{}: {}", cat.get("label-address"), et.address);
+            }
+            for peer in &et.peers {
+                println!("{}", peer_line(cat, peer));
+            }
         }
+    }
+}
+
+/// The line of one peer URL of `network show`.
+///
+/// The line carries the URL. With a running instance it carries the
+/// connector word of the URL, and the cause of a URL that is not
+/// connected. The connector words stay English, as the state words do.
+fn peer_line(cat: &Catalog, peer: &NetworkPeerDial) -> String {
+    match (&peer.status, &peer.cause) {
+        (Some(status), Some(cause)) => cat.get3(
+            "msg-network-peer-cause",
+            "url",
+            &peer.url,
+            "status",
+            status,
+            "cause",
+            cause,
+        ),
+        (Some(status), None) => cat.get2(
+            "msg-network-peer-status",
+            "url",
+            &peer.url,
+            "status",
+            status,
+        ),
+        (None, _) => cat.get1("msg-network-peer-url", "url", &peer.url),
+    }
+}
+
+/// Print the result of `network set`.
+///
+/// The first line names the changed fields. A restart adds the restart
+/// line and the count of the closed Sessions.
+pub fn print_network_set(cat: &Catalog, result: &NetworkLifecycleResult) {
+    println!(
+        "{}",
+        cat.get1("msg-network-changed", "fields", &result.changed.join(", "))
+    );
+    if result.restarted {
+        print_network_lifecycle(cat, result, true);
     }
 }
 

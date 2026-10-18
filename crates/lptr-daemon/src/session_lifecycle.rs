@@ -1711,7 +1711,8 @@ impl Daemon {
     /// retires the captured Session row through its admission slot.
     ///
     /// Trust removal finishes before this method waits for per-peer admission state.
-    /// A later Session with another identifier remains active.
+    /// A later Session with another identifier remains active. The
+    /// route records of the Device go after the trust record.
     ///
     /// The answer is the Device ID of the removed record, or nothing when
     /// no record matches the prefix.
@@ -1751,6 +1752,10 @@ impl Daemon {
 
         let removed = captured.peer.clone();
         self.retire_captured(captured).await?;
+        // The record is gone. The route records of the Device go next,
+        // under the lock of the route records. A watch of the paths of
+        // the Device sees its rows removed.
+        self.remove_device_hints(&removed).await;
         Ok(Some(removed))
     }
 

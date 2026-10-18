@@ -469,6 +469,123 @@ fn delete_instance_sync(inst_name: &str) {
     .join();
 }
 
+/// The service of the connector list in the management RPC of the core.
+const CONNECTOR_SERVICE: &str = "api.instance.ConnectorManageRpcService";
+
+/// Run the `ListConnector` call of one instance on a plain OS thread.
+///
+/// The call goes through the JSON form of the management RPC. The
+/// request selects the instance by its name. The answer is the JSON
+/// document of the reply, or nothing when the call failed.
+fn list_connectors_sync(inst_name: &str) -> Option<serde_json::Value> {
+    let name = inst_name.to_string();
+    std::thread::spawn(move || {
+        let service = CString::new(CONNECTOR_SERVICE).ok()?;
+        let method = CString::new("ListConnector").ok()?;
+        let payload = connector_request(&name);
+        let payload = CString::new(payload.to_string()).ok()?;
+        let mut out: *const c_char = std::ptr::null();
+        let rc = unsafe {
+            easytier_ffi::call_json_rpc(
+                service.as_ptr(),
+                method.as_ptr(),
+                std::ptr::null(),
+                payload.as_ptr(),
+                &mut out,
+            )
+        };
+        if rc != 0 || out.is_null() {
+            let error = last_ffi_error();
+            lptr_log::emit!(
+                target: "lptr::easytier",
+                lptr_log::catalog::EASYTIER_RPC_FAILED,
+                method = "ListConnector",
+                error = error
+            );
+            return None;
+        }
+        let text = unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned();
+        easytier_ffi::free_string(out);
+        serde_json::from_str(&text).ok()
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+/// The JSON request of an instance RPC that selects the instance by
+/// name.
+///
+/// The proto form is `InstanceIdentifier` with the `instance_selector`
+/// arm of its `selector` choice. The JSON mapping of the core keeps
+/// the proto field names and writes a choice arm as a plain field.
+fn connector_request(inst_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "instance": { "instance_selector": { "name": inst_name } }
+    })
+}
+
+/// The connector rows of a `ListConnector` reply: the URL and the
+/// connector word of each configured peer.
+///
+/// The JSON mapping of the core writes an enum as its proto name and
+/// leaves the default value out. A row without a status therefore
+/// reads `connected`, the first value of the enum.
+fn connector_rows(reply: &serde_json::Value) -> Vec<(String, String)> {
+    reply
+        .get("connectors")
+        .and_then(|value| value.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let url = row.pointer("/url/url")?.as_str()?.to_string();
+                    let status = match row.get("status").and_then(|value| value.as_str()) {
+                        None | Some("CONNECTED") => "connected",
+                        Some("CONNECTING") => "connecting",
+                        _ => "disconnected",
+                    };
+                    Some((url, status.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The error text of the newest connect error of one URL in the event
+/// journal of an instance.
+///
+/// The journal holds one JSON document per event, the newest first.
+/// A connect error is the `ConnectError` arm with the destination,
+/// the IP version, and the error text. A URL without such an event
+/// gives nothing.
+fn newest_connect_error(events: &[String], url: &str) -> Option<String> {
+    let wanted = url.trim_end_matches('/');
+    events.iter().find_map(|event| {
+        let event: serde_json::Value = serde_json::from_str(event).ok()?;
+        let error = event.pointer("/event/ConnectError")?.as_array()?;
+        let destination = error.first()?.as_str()?.trim_end_matches('/');
+        if destination != wanted {
+            return None;
+        }
+        error.get(2)?.as_str().map(str::to_string)
+    })
+}
+
+/// The event journal strings of one info document.
+fn journal_events(info: &serde_json::Value) -> Vec<String> {
+    info.get("events")
+        .and_then(|value| value.as_array())
+        .map(|events| {
+            events
+                .iter()
+                .filter_map(|event| event.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Collect instance info on a plain OS thread.
 fn collect_info_sync(inst_name: &str) -> Option<serde_json::Value> {
     let name = inst_name.to_string();
@@ -869,6 +986,34 @@ impl NetworkStack for EasytierNode {
 
     fn status_detail(&self) -> Option<serde_json::Value> {
         collect_info_sync(&self.inst_name)
+    }
+
+    /// The dial state of each configured peer URL.
+    ///
+    /// The status comes from the connector list of the instance. The
+    /// cause of a URL that is not connected comes from the newest
+    /// connect error of that URL in the event journal.
+    fn peer_dials_sync(&self) -> Vec<crate::stack::PeerDial> {
+        let Some(reply) = list_connectors_sync(&self.inst_name) else {
+            return Vec::new();
+        };
+        let rows = connector_rows(&reply);
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let events = collect_info_sync(&self.inst_name)
+            .map(|info| journal_events(&info))
+            .unwrap_or_default();
+        rows.into_iter()
+            .map(|(url, status)| {
+                let cause = if status == "connected" {
+                    None
+                } else {
+                    newest_connect_error(&events, &url)
+                };
+                crate::stack::PeerDial { url, status, cause }
+            })
+            .collect()
     }
 
     /// Report whether the close of the node started.
@@ -1581,8 +1726,9 @@ fn parse_ipv4_addr(addr: &str, port: u16) -> Result<DataPlaneSocketAddr, Transpo
 #[cfg(test)]
 mod tests {
     use super::{
-        EasytierNode, SEED_PORT, collect_info_sync, follow_notices, instance_config,
-        peers_from_info, scrub_secret, test_seed_port,
+        EasytierNode, SEED_PORT, collect_info_sync, connector_request, connector_rows,
+        follow_notices, instance_config, newest_connect_error, peers_from_info, scrub_secret,
+        test_seed_port,
     };
     use crate::stack::{NetworkStack, PeerSink, PeerUpdate, StackState};
     use std::sync::{Arc, Mutex, mpsc};
@@ -1808,6 +1954,134 @@ mod tests {
             "no report comes after the close"
         );
         drop(seed);
+    }
+
+    /// The instance name of the seed of the connector list test.
+    const DIAL_SEED_INSTANCE: &str = "lptr-dial-seed";
+    /// The instance name of the joiner of the connector list test.
+    const DIAL_JOIN_INSTANCE: &str = "lptr-dial-joiner";
+
+    /// The connector list of a joiner names the seed URL as connected.
+    ///
+    /// Two nodes of one network run in this process. The joiner dials
+    /// the seed URL and an unreachable URL. The dial state of the
+    /// joiner must read `connected` for the seed URL within 30 s. The
+    /// unreachable URL must read `connecting` or `disconnected` with a
+    /// cause within the same bound. The case pins the live form of
+    /// the management call: a wrong request or reply form gives no
+    /// row at all.
+    #[test]
+    fn lan_the_connector_list_names_the_seed_url() {
+        let seed = EasytierNode::join(
+            DIAL_SEED_INSTANCE,
+            "lptr-dial-net",
+            "the-secret-of-the-dial-test",
+            &[],
+            Some("198.51.100.41"),
+        )
+        .expect("the seed must start");
+        let seed_url = format!("tcp://127.0.0.1:{}", test_seed_port().unwrap_or(SEED_PORT));
+        let dead_url = "tcp://192.0.2.1:21010".to_string();
+        let joiner = EasytierNode::join(
+            DIAL_JOIN_INSTANCE,
+            "lptr-dial-net",
+            "the-secret-of-the-dial-test",
+            &[seed_url.clone(), dead_url.clone()],
+            Some("198.51.100.42"),
+        )
+        .expect("the joiner must start");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let dials = loop {
+            let dials = joiner.peer_dials_sync();
+            let seed_connected = dials
+                .iter()
+                .any(|dial| dial.url == seed_url && dial.status == "connected");
+            let dead_failed = dials.iter().any(|dial| {
+                dial.url == dead_url && dial.status != "connected" && dial.cause.is_some()
+            });
+            if seed_connected && dead_failed {
+                break dials;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the dial state of both URLs within 30 s: {dials:?}"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        let seed_dial = dials.iter().find(|dial| dial.url == seed_url).unwrap();
+        assert_eq!(seed_dial.cause, None, "a connected URL carries no cause");
+        drop(joiner);
+        drop(seed);
+    }
+
+    /// The request of an instance call selects the instance by name.
+    ///
+    /// The form is the proto field names of the core: the choice arm
+    /// `instance_selector` as a plain field with its `name`.
+    #[test]
+    fn the_connector_request_selects_the_instance_by_name() {
+        let request = connector_request("lptr-x");
+        assert_eq!(
+            request,
+            serde_json::json!({ "instance": { "instance_selector": { "name": "lptr-x" } } })
+        );
+    }
+
+    /// The connector rows read the status words of the reply. A row
+    /// without a status is connected, the default of the enum.
+    #[test]
+    fn the_connector_rows_read_the_status_words() {
+        let reply = serde_json::json!({
+            "connectors": [
+                { "url": { "url": "tcp://a:1" } },
+                { "url": { "url": "tcp://b:1" }, "status": "DISCONNECTED" },
+                { "url": { "url": "tcp://c:1" }, "status": "CONNECTING" },
+                { "status": "CONNECTED" },
+            ]
+        });
+        assert_eq!(
+            connector_rows(&reply),
+            [
+                ("tcp://a:1".to_string(), "connected".to_string()),
+                ("tcp://b:1".to_string(), "disconnected".to_string()),
+                ("tcp://c:1".to_string(), "connecting".to_string()),
+            ]
+        );
+        assert!(connector_rows(&serde_json::json!({})).is_empty());
+    }
+
+    /// The cause of a URL is the error text of its newest connect
+    /// error. The journal is the newest first. A URL without an error
+    /// gives nothing.
+    ///
+    /// Falsification: search the journal from its end. The cause of
+    /// the first URL then reads the older text, and the first
+    /// assertion goes RED.
+    #[test]
+    fn the_dial_cause_is_the_newest_connect_error_of_the_url() {
+        let event = |dst: &str, text: &str| {
+            serde_json::json!({
+                "time": "2026-10-17T10:00:00+00:00",
+                "event": { "ConnectError": [dst, "V4", text] }
+            })
+            .to_string()
+        };
+        let events = vec![
+            event("tcp://192.0.2.1:21010", "connection timed out"),
+            serde_json::json!({ "time": "t", "event": { "Connecting": "tcp://a:1" } }).to_string(),
+            event("tcp://192.0.2.1:21010", "connection refused"),
+            event("tcp://198.51.100.1:21010", "the secret is wrong"),
+        ];
+        assert_eq!(
+            newest_connect_error(&events, "tcp://192.0.2.1:21010").as_deref(),
+            Some("connection timed out")
+        );
+        assert_eq!(
+            newest_connect_error(&events, "tcp://198.51.100.1:21010/").as_deref(),
+            Some("the secret is wrong"),
+            "a trailing slash of the URL does not matter"
+        );
+        assert_eq!(newest_connect_error(&events, "tcp://a:1"), None);
     }
 
     /// Build one peer_route_pair fixture.

@@ -3691,13 +3691,15 @@ impl Daemon {
     /// Start one profile: set the enabled flag and start its stack.
     ///
     /// The call holds the lifecycle lock of the profile. A profile with
-    /// the flag changes nothing and answers [`StartOutcome::Running`].
-    /// On success the state reads joining. On failure the flag stays
-    /// set, the state reads error, and the answer names the cause.
+    /// a running stack changes nothing and answers
+    /// [`StartOutcome::Running`]. A profile with the flag but no stack,
+    /// after a failed start, starts again. On success the state reads
+    /// joining. On failure the flag stays set, the state reads error,
+    /// and the answer names the cause.
     pub async fn start_profile(self: &Arc<Self>, profile_id: &str) -> Result<StartOutcome, String> {
         let lock = self.profile_lock(profile_id);
         let _guard = lock.lock().await;
-        if self.profile_enabled(profile_id)? {
+        if self.has_stack(profile_id) {
             return Ok(StartOutcome::Running);
         }
         self.start_stack_locked(profile_id).await?;
@@ -3777,6 +3779,222 @@ impl Daemon {
         self.close_profile_stack(profile_id, "joining").await;
         self.start_stack_locked(profile_id).await?;
         Ok(closed)
+    }
+
+    /// Change the fields of one profile, and restart its instance when
+    /// one runs.
+    ///
+    /// The call holds the lifecycle lock of the profile. The name goes
+    /// to the registry. The peer list and the address go to the params
+    /// of the entry. The secret goes to the secret file of the profile
+    /// through a temporary file with mode 0600 and a rename. A change
+    /// of a profile with a running stack ends in a restart, so the
+    /// instance reads the new values. A profile without a stack keeps
+    /// its state: the file changed, and no instance starts.
+    ///
+    /// The answer names the changed fields and the Session count of the
+    /// restart. A restart that failed to start leaves the file changed,
+    /// records the error state, and names the cause.
+    pub async fn set_profile(
+        self: &Arc<Self>,
+        profile_id: &str,
+        changes: ProfileChanges,
+    ) -> Result<SetOutcome, SetError> {
+        if changes.is_empty() {
+            return Err(SetError::NoField);
+        }
+        if let Some(url) = changes.peers.as_deref().and_then(duplicate_url) {
+            return Err(SetError::DuplicatePeer(url.to_string()));
+        }
+        let lock = self.profile_lock(profile_id);
+        let _guard = lock.lock().await;
+        let mut changed = Vec::new();
+        let data_dir = {
+            let mut reg = self
+                .network_registry()
+                .lock()
+                .map_err(|_| SetError::Failed("lock poisoned".to_string()))?;
+            if let Some(name) = changes.name {
+                reg.rename(profile_id, name).map_err(|e| match e {
+                    network::registry::RegistryError::DuplicateName(name) => {
+                        SetError::DuplicateName(name)
+                    }
+                    other => SetError::Failed(other.to_string()),
+                })?;
+                changed.push("name".to_string());
+            }
+            if changes.peers.is_some() || changes.address.is_some() {
+                let mut params = reg
+                    .file_profile(profile_id)
+                    .and_then(|fp| fp.params.clone())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if let Some(peers) = changes.peers {
+                    params["peers"] = serde_json::Value::from(peers);
+                    if let Some(map) = params.as_object_mut() {
+                        map.remove("peer");
+                    }
+                    changed.push("peers".to_string());
+                }
+                if let Some(address) = changes.address {
+                    params["address"] = serde_json::Value::String(address);
+                    changed.push("address".to_string());
+                }
+                reg.update_params(profile_id, Some(params))
+                    .map_err(|e| SetError::Failed(format!("registry write: {e}")))?;
+            }
+            reg.data_dir().to_path_buf()
+        };
+        if let Some(secret) = changes.secret {
+            let path = data_dir.join("net").join(profile_id).join("secret");
+            network::hints::replace_file(&path, secret.as_bytes())
+                .map_err(|e| SetError::Failed(format!("the secret write failed: {e}")))?;
+            changed.push("secret".to_string());
+        }
+        lptr_log::emit!(
+            lptr_log::catalog::PROFILE_CHANGED,
+            profile = profile_id,
+            fields = changed.join(", ")
+        );
+        let restarted = if self.has_stack(profile_id) {
+            Some(
+                self.restart_locked(profile_id)
+                    .await
+                    .map_err(SetError::JoinFailed)?,
+            )
+        } else {
+            None
+        };
+        Ok(SetOutcome { changed, restarted })
+    }
+
+    /// Remove one profile: close its Sessions and its stack, drop its
+    /// entry, delete its folder, and delete its hints.
+    ///
+    /// The call holds the lifecycle lock of the profile. The registry
+    /// publishes the removal, so a watch of the profile ends. The hint
+    /// removal runs under the lock of the route records and publishes
+    /// the hint change of each Device that lost a hint. The answer is
+    /// the number of Sessions that the removal closed.
+    pub async fn remove_profile(self: &Arc<Self>, profile_id: &str) -> Result<u32, String> {
+        let lock = self.profile_lock(profile_id);
+        let closed = {
+            let _guard = lock.lock().await;
+            let closed = self
+                .close_sessions_of_profile(profile_id, SESSION_STOP_WAIT)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.close_profile_stack(profile_id, "stopped").await;
+            let data_dir = {
+                let mut reg = self
+                    .network_registry()
+                    .lock()
+                    .map_err(|_| "lock poisoned".to_string())?;
+                reg.remove_by_id(profile_id)
+                    .map_err(|e| format!("registry write: {e}"))?;
+                reg.data_dir().to_path_buf()
+            };
+            let folder = data_dir.join("net").join(profile_id);
+            if folder.exists()
+                && let Err(e) = std::fs::remove_dir_all(&folder)
+            {
+                lptr_log::emit!(
+                    lptr_log::catalog::ROLLBACK_DIRECTORY_REMOVE_FAILED,
+                    error = e
+                );
+            }
+            self.remove_profile_hints(profile_id).await;
+            closed
+        };
+        self.drop_profile_lock(profile_id);
+        lptr_log::emit!(
+            lptr_log::catalog::PROFILE_REMOVED,
+            profile = profile_id,
+            sessions = closed
+        );
+        Ok(closed)
+    }
+
+    /// Drop the lifecycle lock of a removed profile.
+    ///
+    /// The caller holds no guard of the lock at this point.
+    fn drop_profile_lock(&self, profile_id: &str) {
+        if let Ok(mut locks) = self.profile_locks.lock() {
+            locks.remove(profile_id);
+        }
+    }
+
+    /// Delete every hint of one profile from the route records.
+    ///
+    /// The call runs under the lock of the route records and publishes
+    /// the hint change of each Device that lost a hint. A failed write
+    /// gets one `warn` line.
+    pub(crate) async fn remove_profile_hints(&self, profile_id: &str) {
+        let profile_id = profile_id.to_string();
+        self.change_hints(move |hints| hints.remove_profile(&profile_id))
+            .await;
+    }
+
+    /// Delete every hint of one Device from the route records.
+    ///
+    /// The call runs under the lock of the route records and publishes
+    /// the hint change of the Device when it held a hint. A failed
+    /// write gets one `warn` line.
+    pub(crate) async fn remove_device_hints(&self, device: &DeviceId) {
+        let device = device.full();
+        self.change_hints(move |hints| {
+            if hints.remove_device(&device) {
+                vec![device]
+            } else {
+                Vec::new()
+            }
+        })
+        .await;
+    }
+
+    /// Run one change of the route records under their lock.
+    ///
+    /// `change` gives the Devices whose hints changed. The save and the
+    /// publish of each Device follow under the same lock, so the events
+    /// come in the order of the changes.
+    async fn change_hints(
+        &self,
+        change: impl FnOnce(&mut network::hints::HintStore) -> Vec<String> + Send + 'static,
+    ) {
+        let Some(data_dir) = self
+            .network_registry()
+            .lock()
+            .ok()
+            .map(|reg| reg.data_dir().to_path_buf())
+        else {
+            return;
+        };
+        let guard = Arc::clone(&self.route_write).lock_owned().await;
+        let changes = Arc::clone(&self.changes);
+        let written = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let mut hints = network::hints::HintStore::load(&data_dir);
+            let devices = change(&mut hints);
+            if devices.is_empty() {
+                return Ok(());
+            }
+            hints.save()?;
+            for device in devices {
+                changes.publish(watch::Change::Hints {
+                    hints: watch::hint_rows(&hints, &device),
+                    device,
+                });
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        let failed = match written {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(error) = failed {
+            lptr_log::emit!(lptr_log::catalog::HINT_REMOVE_FAILED, error = error);
+        }
     }
 
     /// Shut down all overlay stacks and join their accept tasks.
@@ -6983,10 +7201,84 @@ enum ProfileStartError {
 /// The outcome of [`Daemon::start_profile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartOutcome {
-    /// The profile was stopped, and its stack started.
+    /// The profile had no stack, and its stack started.
     Started,
-    /// The profile had the enabled flag, so nothing changed.
+    /// The profile had a running stack, so nothing changed.
     Running,
+}
+
+/// The field changes of [`Daemon::set_profile`]. A field that is
+/// `None` keeps its value.
+#[derive(Default)]
+pub struct ProfileChanges {
+    /// The new display name.
+    pub name: Option<String>,
+    /// The new network secret.
+    pub secret: Option<String>,
+    /// The new peer list. It replaces the whole list.
+    pub peers: Option<Vec<String>>,
+    /// The new virtual address: `auto` or a CIDR.
+    pub address: Option<String>,
+}
+
+impl ProfileChanges {
+    /// Report whether no field changes.
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.secret.is_none()
+            && self.peers.is_none()
+            && self.address.is_none()
+    }
+}
+
+impl std::fmt::Debug for ProfileChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileChanges")
+            .field("name", &self.name)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("peers", &self.peers)
+            .field("address", &self.address)
+            .finish()
+    }
+}
+
+/// The outcome of [`Daemon::set_profile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetOutcome {
+    /// The names of the changed fields, in the order of the change.
+    pub changed: Vec<String>,
+    /// The Session count of the restart, when a stack ran.
+    pub restarted: Option<u32>,
+}
+
+/// Why [`Daemon::set_profile`] changed nothing, or why its restart
+/// failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SetError {
+    /// The request names no field.
+    #[error("no field to change")]
+    NoField,
+    /// The new peer list holds one URL twice.
+    #[error("duplicate peer {0}")]
+    DuplicatePeer(String),
+    /// The new name belongs to another profile.
+    #[error("a profile named {0} exists")]
+    DuplicateName(String),
+    /// The file or the secret write failed.
+    #[error("{0}")]
+    Failed(String),
+    /// The file changed, and the restart of the instance failed.
+    #[error("{0}")]
+    JoinFailed(String),
+}
+
+/// The first URL that appears twice in a list, if any.
+fn duplicate_url(peers: &[String]) -> Option<&str> {
+    peers
+        .iter()
+        .enumerate()
+        .find(|(index, url)| peers[..*index].contains(url))
+        .map(|(_, url)| url.as_str())
 }
 
 /// Whether this build can start a stack of one network type.
