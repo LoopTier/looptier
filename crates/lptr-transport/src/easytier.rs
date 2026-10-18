@@ -717,7 +717,7 @@ fn newest_connect_error(events: &[String], url: &str) -> Option<String> {
 ///
 /// The stack writes the text in the multi-line debug form of its error
 /// value. Each run of white space, line breaks included, becomes one
-/// space. A pair of double quotes around the whole text goes.
+/// space. The double quotes around the whole text go.
 fn one_line_cause(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match line
@@ -2272,7 +2272,7 @@ mod tests {
     ///
     /// The samples are the journal texts of a refused connection and of
     /// a timeout. The refused text loses its line breaks and indents.
-    /// The timeout text loses its pair of quotes. A quote inside the
+    /// The timeout text loses its outer quotes. A quote inside the
     /// text stays.
     ///
     /// Falsification: pass the text through unchanged in

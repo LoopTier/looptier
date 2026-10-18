@@ -3599,7 +3599,7 @@ fn lan_point_remove_drops_the_hints() {
 /// The joiner dials the seed and an unreachable public URL. Within
 /// 15 s the state reads `joined` and the seed URL reads `connected`.
 /// The public URL is not `connected`, and it carries a one-line cause
-/// with no pair of quotes. The seed lists the joiner.
+/// with no outer quotes. The seed lists the joiner.
 ///
 /// The text form of `show` holds one `Peer:` line per URL, the line
 /// `Enabled: true`, and the address line of the profile.
@@ -3657,7 +3657,7 @@ fn lan_an_unreachable_public_peer_shows_its_cause() {
     assert!(!cause.is_empty(), "the public URL carries a cause: {shown}");
     assert!(
         !cause.contains('\n') && !cause.starts_with('"'),
-        "the cause is one line with no pair of quotes: {cause:?}"
+        "the cause is one line with no outer quotes: {cause:?}"
     );
 
     let text = network(join_dir.path(), &["show", "n"]);
