@@ -2764,6 +2764,8 @@ impl PeerRouteServiceImpl {
                     .map(std::net::Ipv4Addr::from),
                 cost: route.cost,
                 public_server: route.feature_flag.is_some_and(|flag| flag.is_public_server),
+                next_hop_peer_id: route.next_hop_peer_id,
+                path_latency_latency_first: route.path_latency_latency_first,
             })
             .collect();
         routes.sort_unstable_by_key(|route| route.peer_id);
@@ -5591,12 +5593,15 @@ mod tests {
         let (_early, early_notices) = crate::events::observe_peer_notices();
         rebuild_routes(&service, false, 1);
         rebuild_routes(&service, true, 2);
+        // The latency-first table of the service holds no rebuild here.
         let route = |peer_id, hostname: &str, ipv4_addr, cost| crate::events::PeerRoute {
             peer_id,
             hostname: hostname.to_string(),
             ipv4_addr,
             cost,
             public_server: false,
+            next_hop_peer_id: 2,
+            path_latency_latency_first: None,
         };
         let one = vec![route(
             2,
@@ -5625,6 +5630,46 @@ mod tests {
         assert!(
             route_lists(&after_notices, "route-copy-test").is_empty(),
             "a service that ended leaves no list"
+        );
+    }
+
+    /// LoopTier patch: a route notice copies the next hop and the path
+    /// latency of the latency-first table.
+    #[test]
+    fn a_route_notice_carries_the_next_hop_and_the_latency_first_value() {
+        let identity =
+            CoreNetworkIdentity::new("route-hop-test".to_string(), "route-hop-secret".to_string());
+        let service = PeerRouteServiceImpl::new(1, Arc::new(NoopPeerContext::new(identity)));
+        let (_observer, notices) = crate::events::observe_peer_notices();
+        // Peer 3 sits behind peer 2, so its first hop is peer 2.
+        service.route_table_with_cost.build_from_snapshot(
+            1,
+            &OspfRouteSnapshot {
+                peer_infos: vec![peer(1), peer(2), peer(3)],
+                conn_map: vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])],
+                suppressed_peer_ids: BTreeSet::new(),
+                version: 1,
+            },
+            NextHopPolicy::LeastCost,
+            &DefaultRouteCostCalculator,
+        );
+        rebuild_routes(&service, true, 1);
+        let lists = route_lists(&notices, "route-hop-test");
+        let routes = lists.last().expect("one route notice");
+        let hops: Vec<(PeerId, PeerId, bool)> = routes
+            .iter()
+            .map(|route| {
+                (
+                    route.peer_id,
+                    route.next_hop_peer_id,
+                    route.path_latency_latency_first.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hops,
+            [(2, 2, true), (3, 2, true)],
+            "each route names its first hop and its latency-first value"
         );
     }
 

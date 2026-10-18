@@ -38,6 +38,8 @@ Each patched block carries a "LoopTier patch" comment.
 - `PeerNotice` holds the instance identifier, the network name of the instance, and the kind of change.
 - `PeerNoticeKind` holds the four peer events and `RoutesChanged`, which carries a copy of the route list.
 - `PeerRoute` holds the peer id, host name, IPv4 address, hop count, and public-server flag of one route.
+- `PeerRoute` also holds the next-hop peer id and the latency-first path latency (`path_latency_latency_first`).
+- The next hop names the relay of a route with a hop count above 1.
 - `observe_peer_notices` registers an observer and returns its drop handle and its receiver.
 - `publish_peer_notice`, `route_list_key`, `publish_route_list`, and `forget_route_list` are crate-private.
 
@@ -50,6 +52,7 @@ It maps each peer event to a notice and publishes it after the send on the peer 
 - `PeerRouteServiceImpl` gains two fields: `notified_route_peers` and `route_list_key`.
 - `update_route_table` ends with a call of `notify_route_change`.
 - `notify_route_change` gives one notice when the listed peers or their info versions changed.
+- The notice copies `next_hop_peer_id` and `path_latency_latency_first` from `list_routes`.
 - The first rebuild of a route service always gives one.
 - It reads the table, compares, and sends under one lock.
 - The `Drop` of `PeerRouteServiceImpl` forgets the kept list of the service.

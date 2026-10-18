@@ -1798,6 +1798,8 @@ mod tests {
                         ipv4_addr: Some(std::net::Ipv4Addr::from(*address)),
                         cost: 1,
                         public_server: false,
+                        next_hop_peer_id: index as u32 + 2,
+                        path_latency_latency_first: None,
                     })
                     .collect(),
             ),

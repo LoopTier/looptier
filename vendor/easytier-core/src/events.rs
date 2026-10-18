@@ -140,6 +140,12 @@ pub struct PeerRoute {
     pub cost: i32,
     /// Whether the peer is a public server of a foreign network.
     pub public_server: bool,
+    /// The peer of the first hop of the route. A direct route names the
+    /// peer itself.
+    pub next_hop_peer_id: PeerId,
+    /// The latency of the latency-first path in milliseconds, when the
+    /// latency-first table holds the peer.
+    pub path_latency_latency_first: Option<i32>,
 }
 
 /// The kind of one [`PeerNotice`].
