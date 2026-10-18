@@ -743,14 +743,15 @@ pub struct Daemon {
     overlay_peers: Arc<Mutex<HashMap<String, watch::PeerSet>>>,
     /// The lifecycle locks of the network profiles, one per profile ID.
     ///
-    /// A stop, a start, a restart, a removal, and the rejoin of one
-    /// profile hold its lock. The lock stands from the read of the
+    /// An add, a stop, a start, a restart, a change, a removal, and
+    /// the rejoin of one profile hold its lock. The lock stands from the read of the
     /// enabled flag to the insert or the removal of the stack. Two
     /// commands on one profile therefore run one after the other. A
     /// command never crosses the rejoin of the profile.
     profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The holds of a join, by profile ID. A unit test parks the join
-    /// of a profile at the hold until it drops the sender.
+    /// of a profile at the hold until it drops the sender. The add of
+    /// a new profile reads its hold by the display name.
     #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
     join_holds: Mutex<HashMap<String, tokio::sync::oneshot::Receiver<()>>>,
     /// The next open of the kernel source of the host interface events
@@ -762,6 +763,7 @@ pub struct Daemon {
     step_pauses: session_lifecycle::StepPauses,
     /// The join results that a unit test hands the rejoin loop, by
     /// profile ID. The loop takes a result in place of a real join.
+    /// The add of a new profile reads its result by the display name.
     #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
     rejoin_results: Mutex<HashMap<String, RejoinResult>>,
     /// The key update triggers of a new Session. Test use only.
@@ -8164,7 +8166,7 @@ mod tests {
     /// A stack double that holds no node. Every call answers the empty
     /// or the closed form.
     #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
-    struct IdleStack;
+    pub(crate) struct IdleStack;
 
     #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
     impl lptr_transport::stack::NetworkStack for IdleStack {

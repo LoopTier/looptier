@@ -1794,7 +1794,8 @@ pub(crate) fn probe_failure_to_msg(failure: crate::ProbeFailure) -> ServerMsg {
 /// Handle the `network_add` command.
 ///
 /// Creates a registry entry, then starts the embedded stack. On join
-/// failure the profile is removed (no half-written profile).
+/// failure the profile is removed (no half-written profile). The call
+/// holds the lifecycle lock of the new profile to the end.
 async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let ap: lptr_ipc::NetworkAddParams = match decode_params(params) {
         Ok(v) => v,
@@ -1858,6 +1859,12 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
         p
     });
+
+    // The lifecycle lock of the new profile stands from the registry
+    // add to the stack insert or the rollback. A command on the name
+    // waits for it, so a stop or a removal never crosses the join.
+    let lock = daemon.profile_lock(&profile_id);
+    let _guard = lock.lock().await;
 
     // Add to the registry.
     let extra_params = stored_params
@@ -1971,6 +1978,95 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         .map(|d| d.join("net").join(&profile_id))
         .unwrap_or_default();
 
+    // A unit test hands the add the result of a join, by the display
+    // name: the profile ID is random. It can also park the join at a
+    // hold.
+    #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
+    let join_result = match daemon.take_rejoin_result(&ap.name) {
+        Some(result) => {
+            daemon.wait_at_join_hold(&ap.name).await;
+            result.map_err(|e| lptr_transport::TransportError::Io {
+                context: "join".into(),
+                source: std::io::Error::other(e),
+            })
+        }
+        None => join_added_profile(&ap, &profile_id, peers, state_dir).await,
+    };
+    #[cfg(not(all(test, any(feature = "net-tailscale", feature = "net-easytier"))))]
+    let join_result = join_added_profile(&ap, &profile_id, peers, state_dir).await;
+
+    match join_result {
+        Ok(stack) => {
+            // Lock first, then check flag, spawn, insert, push -- all
+            // under one guard. The spawned task body never locks
+            // overlay_state, so no deadlock.
+            let inserted = if let Ok(mut os) = daemon.overlay_state().lock() {
+                if os.shutting_down {
+                    false
+                } else {
+                    let handle =
+                        daemon.spawn_overlay_accept(Arc::clone(&stack), profile_id.clone());
+                    os.stacks.insert(profile_id.clone(), Arc::clone(&stack));
+                    if let Some(h) = handle {
+                        os.tasks.push(h);
+                    }
+                    true
+                }
+            } else {
+                false
+            };
+            if !inserted {
+                let nd = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
+                rollback_profile(daemon, &profile_id, nd.as_deref());
+                return ServerMsg::err(IpcError::simple("shutdown_in_progress", "error-internal"));
+            }
+            daemon.follow_peers(&profile_id, &stack);
+            if let Ok(mut reg) = daemon.network_registry().lock() {
+                reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
+            }
+
+            let result = lptr_ipc::NetworkAddResult {
+                id: profile_id,
+                name: ap.name,
+                state: "joining".to_string(),
+            };
+            match encode_result(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(e) => internal_error(&e),
+            }
+        }
+        Err(e) => {
+            // Rollback the registry entry and remove the profile
+            // directory (including the secret file).
+            let net_dir = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
+            rollback_profile(daemon, &profile_id, net_dir.as_deref());
+
+            // Propagate the real error message with secret hygiene:
+            // scrub the join secret value so an error that echoes
+            // config content cannot leak it.
+            let detail = join_failure_detail(e.to_string(), ap.secret.as_deref());
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), detail);
+            ServerMsg::err(IpcError::with_args(
+                ERR_JOIN_FAILED,
+                "error-join-failed",
+                args,
+            ))
+        }
+    }
+}
+
+/// Run the blocking join of a new profile under the join deadline.
+///
+/// The answer is the stack of the joined node, or the cause of the
+/// failure. A join past the deadline closes the node of an abandoned
+/// Tailscale join.
+async fn join_added_profile(
+    ap: &lptr_ipc::NetworkAddParams,
+    profile_id: &str,
+    peers: Vec<String>,
+    state_dir: std::path::PathBuf,
+) -> Result<Arc<dyn lptr_transport::stack::NetworkStack>, lptr_transport::TransportError> {
     // Give the Tailscale join its own node log record. The blocking
     // join thread stays alive after the deadline, so this handle, not
     // the thread result, carries the cause of a failed join. The
@@ -1994,7 +2090,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let join_type = ap.network_type.clone();
     let join_params = ap.params.clone();
     let join_secret = ap.secret.clone();
-    let join_id = profile_id.clone();
+    let join_id = profile_id.to_string();
     #[cfg(feature = "net-tailscale")]
     let join_log = node_log.clone();
     let join_task = tokio::task::spawn_blocking(
@@ -2060,14 +2156,14 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     // node of the abandoned join. The task result of an EasyTier join
     // drops when the call returns, and the stack Drop impl closes that
     // node.
-    let join_result = match tokio::time::timeout(crate::NETWORK_JOIN_DEADLINE, join_task).await {
+    match tokio::time::timeout(crate::NETWORK_JOIN_DEADLINE, join_task).await {
         Ok(Ok(result)) => result,
         Ok(Err(e)) => {
             // The blocking task stopped, so nothing owns the node of
             // the join. Close it through the record.
             #[cfg(feature = "net-tailscale")]
             if let Some(log) = node_log.clone() {
-                crate::abandon_tailscale_join(log, &profile_id).await;
+                crate::abandon_tailscale_join(log, profile_id).await;
             }
             Err(lptr_transport::TransportError::Io {
                 context: "join task".into(),
@@ -2092,72 +2188,12 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             // log reader end.
             #[cfg(feature = "net-tailscale")]
             if let Some(log) = node_log.clone() {
-                crate::abandon_tailscale_join(log, &profile_id).await;
+                crate::abandon_tailscale_join(log, profile_id).await;
             }
             Err(lptr_transport::TransportError::Io {
                 context: "join".into(),
                 source: std::io::Error::other(detail),
             })
-        }
-    };
-
-    match join_result {
-        Ok(stack) => {
-            // Lock first, then check flag, spawn, insert, push -- all
-            // under one guard. The spawned task body never locks
-            // overlay_state, so no deadlock.
-            let inserted = if let Ok(mut os) = daemon.overlay_state().lock() {
-                if os.shutting_down {
-                    false
-                } else {
-                    let handle =
-                        daemon.spawn_overlay_accept(Arc::clone(&stack), profile_id.clone());
-                    os.stacks.insert(profile_id.clone(), Arc::clone(&stack));
-                    if let Some(h) = handle {
-                        os.tasks.push(h);
-                    }
-                    true
-                }
-            } else {
-                false
-            };
-            if !inserted {
-                let nd = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
-                rollback_profile(daemon, &profile_id, nd.as_deref());
-                return ServerMsg::err(IpcError::simple("shutdown_in_progress", "error-internal"));
-            }
-            daemon.follow_peers(&profile_id, &stack);
-            if let Ok(mut reg) = daemon.network_registry().lock() {
-                reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
-            }
-
-            let result = lptr_ipc::NetworkAddResult {
-                id: profile_id,
-                name: ap.name,
-                state: "joining".to_string(),
-            };
-            match encode_result(&result) {
-                Ok(body) => ServerMsg::ok_result(body),
-                Err(e) => internal_error(&e),
-            }
-        }
-        Err(e) => {
-            // Rollback the registry entry and remove the profile
-            // directory (including the secret file).
-            let net_dir = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
-            rollback_profile(daemon, &profile_id, net_dir.as_deref());
-
-            // Propagate the real error message with secret hygiene:
-            // scrub the join secret value so an error that echoes
-            // config content cannot leak it.
-            let detail = join_failure_detail(e.to_string(), ap.secret.as_deref());
-            let mut args = BTreeMap::new();
-            args.insert("detail".to_string(), detail);
-            ServerMsg::err(IpcError::with_args(
-                ERR_JOIN_FAILED,
-                "error-join-failed",
-                args,
-            ))
         }
     }
 }
@@ -3144,6 +3180,147 @@ mod tests {
         assert_eq!(reply_code(reply), "invalid_params");
         let profiles = daemon.network_registry().lock().unwrap().profiles();
         assert_eq!(profiles.len(), 1, "the Local profile alone: {profiles:?}");
+    }
+
+    /// The add params of one EasyTier profile with one peer URL.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    fn easytier_add_params(name: &str) -> Vec<u8> {
+        lptr_ipc::encode_body(&lptr_ipc::NetworkAddParams {
+            network_type: "easytier".to_string(),
+            name: name.to_string(),
+            secret: Some("s".to_string()),
+            params: Some(lptr_ipc::NetworkAddExtraParams {
+                control_server: None,
+                hostname: None,
+                network_id: Some("x".to_string()),
+                peer: None,
+                peers: Some(vec!["tcp://a:1".to_string()]),
+                address: Some("auto".to_string()),
+            }),
+        })
+        .expect("the params encode")
+    }
+
+    /// Race one lifecycle command against the join of an add.
+    ///
+    /// The add parks at the join hold. The command starts when the
+    /// registry holds the new name. The answer is the profile ID, the
+    /// add reply, and the command reply. The command must still wait
+    /// 200 ms after its start.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    async fn race_against_the_add(
+        daemon: &Arc<crate::Daemon>,
+        name: &str,
+        cmd: &'static str,
+    ) -> (String, ServerMsg, ServerMsg) {
+        daemon.set_rejoin_result(name, Ok(Arc::new(crate::tests::IdleStack)));
+        let release = daemon.hold_join(name);
+        let add = {
+            let daemon = Arc::clone(daemon);
+            let params = easytier_add_params(name);
+            tokio::spawn(async move { route(&daemon, CMD_NETWORK_ADD, &params).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let id = loop {
+            let found = daemon
+                .network_registry()
+                .lock()
+                .unwrap()
+                .find_by_name(name)
+                .map(|p| p.id.clone());
+            if let Some(id) = found {
+                break id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the add enters the registry within 5 s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let command = {
+            let daemon = Arc::clone(daemon);
+            let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+                network: name.to_string(),
+            })
+            .expect("the params encode");
+            tokio::spawn(async move { route(&daemon, cmd, &params).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !command.is_finished(),
+            "{cmd} waits for the lock while the join of the add runs"
+        );
+        drop(release);
+        let added = add.await.expect("the add task ends");
+        let commanded = command.await.expect("the command task ends");
+        (id, added, commanded)
+    }
+
+    /// A removal during the join of an add waits for the join, and it
+    /// then closes the new stack.
+    ///
+    /// The end state is the one that the removal asked for: no stack
+    /// and no profile. No instance stays behind a removed name.
+    ///
+    /// Falsification: drop the lock guard of `handle_network_add`. The
+    /// removal then runs during the join, and the add inserts the
+    /// stack after it. The stack assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remove_during_the_join_of_an_add_closes_the_new_stack() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let (id, added, removed) =
+            race_against_the_add(&daemon, "race-rm", CMD_NETWORK_REMOVE).await;
+        assert!(
+            matches!(added, ServerMsg::Final { ok: true, .. }),
+            "the add succeeds: {added:?}"
+        );
+        assert!(
+            matches!(removed, ServerMsg::Final { ok: true, .. }),
+            "the removal succeeds: {removed:?}"
+        );
+        assert!(!daemon.has_stack(&id), "no stack runs after the removal");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(
+            registry.find_by_name("race-rm").is_none(),
+            "the profile is gone"
+        );
+    }
+
+    /// A stop during the join of an add waits for the join, and it then
+    /// closes the new stack.
+    ///
+    /// The end state is the one that the stop asked for: no stack, the
+    /// flag off, the state stopped.
+    ///
+    /// Falsification: drop the lock guard of `handle_network_add`. The
+    /// stop then runs during the join, and the add inserts the stack
+    /// after it. The stack assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_the_join_of_an_add_ends_in_the_stopped_state() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let (id, added, stopped) = race_against_the_add(&daemon, "race-dn", CMD_NETWORK_DOWN).await;
+        assert!(
+            matches!(added, ServerMsg::Final { ok: true, .. }),
+            "the add succeeds: {added:?}"
+        );
+        assert!(
+            matches!(stopped, ServerMsg::Final { ok: true, .. }),
+            "the stop succeeds: {stopped:?}"
+        );
+        assert!(!daemon.has_stack(&id), "no stack runs after the stop");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(
+            !registry.file_profile(&id).unwrap().enabled,
+            "the flag is off"
+        );
+        assert_eq!(
+            registry.find_by_name("race-dn").unwrap().state,
+            crate::network::NetworkState::Stopped
+        );
     }
 
     /// The five network management commands dispatch to their handlers.
