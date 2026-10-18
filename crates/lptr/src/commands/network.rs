@@ -324,7 +324,7 @@ pub fn peer_headers(cat: &Catalog) -> Vec<String> {
 pub fn peer_cells(_cat: &Catalog, peer: &NetworkPeerRow) -> Vec<String> {
     let path = match (peer.path.as_deref(), peer.relay.as_deref()) {
         (None, _) => "-".to_string(),
-        (Some(kind), Some(relay)) if kind == "relay" => format!("relay {relay}"),
+        (Some("relay"), Some(relay)) => format!("relay {relay}"),
         (Some(kind), _) => kind.to_string(),
     };
     let latency = match peer.latency_ms {
