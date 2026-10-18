@@ -89,14 +89,14 @@ threads-required = "num-test-threads"
 # failure surfaces only later. The tests that start a seed therefore
 # run one at a time. Every binary that starts a seed joins the group
 # as a whole. These are the lifecycle cases, the peer list cases, and
-# the overlay cases of the terminal. The status watch cases and the
-# discover cases join too. A member of the DNS-SD group reserves every
+# the overlay cases of the terminal. The status watch cases, the
+# discover cases, and the late join cases join too. A member of the DNS-SD group reserves every
 # slot of the runner. No seed of this group therefore runs beside it.
 [test-groups.easytier-seed]
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "binary_id(=lptr::network_easytier) | binary_id(=lptr::network_peers) | binary_id(=lptr::terminal_overlay) | binary_id(=lptr::watch_status) | binary_id(=lptr::point_discover)"
+filter = "binary_id(=lptr::network_easytier) | binary_id(=lptr::network_peers) | binary_id(=lptr::terminal_overlay) | binary_id(=lptr::watch_status) | binary_id(=lptr::point_discover) | binary_id(=lptr::network_late_join)"
 test-group = "easytier-seed"
 
 [profile.evidence]
@@ -118,7 +118,7 @@ test-group = "dnssd"
 threads-required = "num-test-threads"
 
 [[profile.evidence.overrides]]
-filter = "binary_id(=lptr::network_easytier) | binary_id(=lptr::network_peers) | binary_id(=lptr::terminal_overlay) | binary_id(=lptr::watch_status) | binary_id(=lptr::point_discover)"
+filter = "binary_id(=lptr::network_easytier) | binary_id(=lptr::network_peers) | binary_id(=lptr::terminal_overlay) | binary_id(=lptr::watch_status) | binary_id(=lptr::point_discover) | binary_id(=lptr::network_late_join)"
 test-group = "easytier-seed"
 
 [profile.evidence.junit]
