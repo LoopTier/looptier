@@ -3264,8 +3264,9 @@ mod tests {
     /// and no profile. No instance stays behind a removed name.
     ///
     /// Falsification: drop the lock guard of `handle_network_add`. The
-    /// removal then runs during the join, and the add inserts the
-    /// stack after it. The stack assertion goes RED.
+    /// removal then runs during the join and ends at once. The wait
+    /// assertion goes RED. Past it, the add inserts the stack after
+    /// the removal, and the stack assertion goes RED.
     #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_remove_during_the_join_of_an_add_closes_the_new_stack() {
@@ -3296,8 +3297,9 @@ mod tests {
     /// flag off, the state stopped.
     ///
     /// Falsification: drop the lock guard of `handle_network_add`. The
-    /// stop then runs during the join, and the add inserts the stack
-    /// after it. The stack assertion goes RED.
+    /// stop then runs during the join and ends at once. The wait
+    /// assertion goes RED. Past it, the add inserts the stack after
+    /// the stop, and the stack assertion goes RED.
     #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_during_the_join_of_an_add_ends_in_the_stopped_state() {
@@ -3348,6 +3350,57 @@ mod tests {
             ),
             other => panic!("the command must fail: {other:?}"),
         }
+    }
+
+    /// A stack field on a profile of another type is a parameter error.
+    ///
+    /// A Tailscale profile takes the name field only. Each of the
+    /// secret, the peer list, and the address answers `invalid_params`
+    /// with the type in the detail. The file keeps the entry as it was,
+    /// and no secret file appears.
+    ///
+    /// Falsification: disable the type check of `handle_network_set`.
+    /// The change then reaches the file, and the code assertion goes
+    /// RED.
+    #[tokio::test]
+    async fn the_stack_fields_of_a_tailscale_profile_are_refused() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let id = "tailscale-00112233445566f1";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                crate::network::NetworkType::Tailscale,
+                "ts".to_string(),
+                None,
+            )
+            .unwrap();
+        let fields = [
+            lptr_ipc::NetworkSetParams {
+                secret: Some("s".to_string()),
+                ..set_params("ts")
+            },
+            lptr_ipc::NetworkSetParams {
+                peers: Some(vec!["tcp://a:1".to_string()]),
+                ..set_params("ts")
+            },
+            lptr_ipc::NetworkSetParams {
+                address: Some("10.0.0.1/24".to_string()),
+                ..set_params("ts")
+            },
+        ];
+        for params in fields {
+            let body = lptr_ipc::encode_body(&params).expect("the params encode");
+            let (code, detail) = reply_detail(route(&daemon, CMD_NETWORK_SET, &body).await);
+            assert_eq!(code, "invalid_params", "{params:?}");
+            assert!(detail.contains("tailscale"), "{detail}");
+        }
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(registry.file_profile(id).unwrap().params.is_none());
+        assert!(!tmp.path().join("net").join(id).join("secret").exists());
     }
 
     /// A NUL byte in the secret and an unparsable address are refused

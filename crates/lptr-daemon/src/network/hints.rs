@@ -426,6 +426,37 @@ mod tests {
         assert_eq!(store_mode(tmp.path()), 0o600);
     }
 
+    /// A Device whose last hint goes leaves the store.
+    ///
+    /// Device A holds a hint of one profile, and Device B of two. The
+    /// removal of the shared profile leaves no entry of A in the saved
+    /// file. B keeps its entry with the other profile.
+    ///
+    /// Falsification: let `remove_profile` keep a Device with no hint.
+    /// The saved file then holds an empty entry of A, and the key
+    /// assertion goes RED.
+    #[test]
+    fn a_device_without_a_hint_leaves_the_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = HintStore::load(tmp.path());
+        store.put("device-a", "easytier-1", "198.51.100.1", 47100, 1000, 100);
+        store.put("device-b", "easytier-1", "198.51.100.3", 47100, 1000, 100);
+        store.put("device-b", "easytier-2", "198.51.100.4", 47100, 1000, 200);
+        let mut changed = store.remove_profile("easytier-1");
+        changed.sort();
+        assert_eq!(changed, ["device-a", "device-b"]);
+        store.save().unwrap();
+
+        let text = std::fs::read_to_string(tmp.path().join("paths.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let devices: Vec<&String> = saved["hints"]
+            .as_object()
+            .expect("the hints object")
+            .keys()
+            .collect();
+        assert_eq!(devices, ["device-b"], "{text}");
+    }
+
     /// The removal of one Device drops its hints of both profiles. The
     /// other Device keeps both, and the saved file keeps mode 0600.
     ///

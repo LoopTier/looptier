@@ -8537,6 +8537,159 @@ mod tests {
         );
     }
 
+    /// Start one enabled profile with an idle stack, and park its next
+    /// join at a hold. The answer is the release of the hold.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    async fn run_and_park_the_next_join(
+        daemon: &Arc<Daemon>,
+        id: &str,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        daemon.set_rejoin_result(id, Ok(Arc::new(IdleStack)));
+        assert_eq!(
+            daemon.start_profile(id).await.expect("the start succeeds"),
+            StartOutcome::Started
+        );
+        assert!(daemon.has_stack(id), "the first stack runs");
+        daemon.set_rejoin_result(id, Ok(Arc::new(IdleStack)));
+        daemon.hold_join(id)
+    }
+
+    /// Start a stop of `id` while the join of another command waits at
+    /// its hold. The stop must still wait 200 ms after its start. The
+    /// answer is the task of the stop.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    async fn stop_behind_the_join(
+        daemon: &Arc<Daemon>,
+        id: &str,
+    ) -> tokio::task::JoinHandle<Result<u32, String>> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let stop = {
+            let daemon = Arc::clone(daemon);
+            let id = id.to_string();
+            tokio::spawn(async move { daemon.stop_profile(&id).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !stop.is_finished(),
+            "the stop waits for the lock while the join runs"
+        );
+        stop
+    }
+
+    /// Assert the end state of a stop: no stack, the flag off, the state
+    /// stopped.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    fn assert_stopped(daemon: &Daemon, id: &str) {
+        assert!(!daemon.has_stack(id), "the stop closed the new stack");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(
+            !registry.file_profile(id).unwrap().enabled,
+            "the flag is off"
+        );
+        assert_eq!(
+            registry.find_by_name(id).unwrap().state,
+            network::NetworkState::Stopped
+        );
+    }
+
+    /// A stop during the join of a restart waits for the join, and it
+    /// then closes the new stack.
+    ///
+    /// Falsification: drop the lock guard of `restart_profile`. The
+    /// stop then runs during the join and ends at once. The wait
+    /// assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_the_join_of_a_restart_ends_in_the_stopped_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = add_overlay_profile(&daemon, "00112233445566e1");
+        let release = run_and_park_the_next_join(&daemon, &id).await;
+        let restart = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            tokio::spawn(async move { daemon.restart_profile(&id).await })
+        };
+        let stop = stop_behind_the_join(&daemon, &id).await;
+        drop(release);
+        let restarted = restart.await.unwrap().expect("the restart succeeds");
+        assert_eq!(restarted, Some(0), "the restart ran");
+        assert_eq!(stop.await.unwrap().expect("the stop succeeds"), 0);
+        assert_stopped(&daemon, &id);
+    }
+
+    /// A stop during the join of a change waits for the join, and it
+    /// then closes the new stack.
+    ///
+    /// Falsification: drop the lock guard of `set_profile`. The stop
+    /// then runs during the join and ends at once. The wait assertion
+    /// goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_the_join_of_a_set_ends_in_the_stopped_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = add_overlay_profile(&daemon, "00112233445566e2");
+        let release = run_and_park_the_next_join(&daemon, &id).await;
+        let set = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            tokio::spawn(async move {
+                let changes = ProfileChanges {
+                    address: Some("auto".to_string()),
+                    ..ProfileChanges::default()
+                };
+                daemon.set_profile(&id, changes).await
+            })
+        };
+        let stop = stop_behind_the_join(&daemon, &id).await;
+        drop(release);
+        let outcome = set.await.unwrap().expect("the change succeeds");
+        assert_eq!(outcome.restarted, Some(0), "the change restarted");
+        assert_eq!(stop.await.unwrap().expect("the stop succeeds"), 0);
+        assert_stopped(&daemon, &id);
+    }
+
+    /// A removal during the join of the rejoin waits for the join, and
+    /// it then closes the new stack.
+    ///
+    /// The end state is the one that the removal asked for: no stack
+    /// and no profile.
+    ///
+    /// Falsification: drop the lock guard of `remove_profile`. The
+    /// removal then runs during the join and ends at once. The wait
+    /// assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remove_during_the_rejoin_closes_the_new_stack() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = add_overlay_profile(&daemon, "00112233445566e3");
+        daemon.set_rejoin_result(&id, Ok(Arc::new(IdleStack)));
+        let release = daemon.hold_join(&id);
+        let rejoin = {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move { daemon.rejoin_saved_profiles().await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let remove = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            tokio::spawn(async move { daemon.remove_profile(&id).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !remove.is_finished(),
+            "the removal waits for the lock while the join runs"
+        );
+        drop(release);
+        rejoin.await.unwrap();
+        assert_eq!(remove.await.unwrap().expect("the removal succeeds"), 0);
+        assert!(!daemon.has_stack(&id), "the removal closed the new stack");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(registry.file_profile(&id).is_none(), "the profile is gone");
+    }
+
     /// A change of an entry whose params are no object writes an
     /// object.
     ///
