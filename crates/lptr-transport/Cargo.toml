@@ -9,7 +9,7 @@ build = "build.rs"
 
 [features]
 default = ["net-tailscale", "net-easytier"]
-net-tailscale = []
+net-tailscale = ["dep:zeroize"]
 net-easytier = ["dep:easytier-ffi", "dep:easytier-core", "dep:getrandom", "dep:toml"]
 # Test only. Never turn this feature on for a shipped build.
 #
@@ -68,6 +68,8 @@ easytier-core = { git = "https://github.com/EasyTier/EasyTier", rev = "81487c3",
 # The random instance identifier of each EasyTier node. Each peer notice
 # of the core names it.
 getrandom = { version = "0.4", optional = true }
+# The wipe of the auth key buffer of a Tailscale login after the call.
+zeroize = { version = "1.9.0", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util = "0.3"

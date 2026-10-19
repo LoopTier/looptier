@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// An overlay file for the libtailscale c-archive: the start without
+// the tailnet wait, the login, the logout, and the prefs edit of an
+// embedded node.
+//
+// The upstream binding exports no login, no logout, and no prefs call.
+// The upstream up call waits until the node runs, so a node that needs
+// a login holds that call to its deadline. The exports of this file
+// fill the gap. Each one drives the in-memory local API client of the
+// node, the client that the status call of the upstream binding uses.
+// No loopback listener and no credential leave the process.
+//
+// Every call carries a bound in milliseconds. The call ends at that
+// bound with the context error of the client.
+//
+// Each export answers 0 on success, EBADF for an unknown node, and -1
+// for another error. The caller reads the text of the error with
+// tsnet_errmsg.
+package main
+
+//#include "errno.h"
+import "C"
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"tailscale.com/client/local"
+	"tailscale.com/ipn"
+)
+
+// defaultCallBound is the bound of a call whose caller gave none.
+const defaultCallBound = 10 * time.Second
+
+// callBound turns the bound of a caller into a duration.
+//
+// A bound of zero or less takes defaultCallBound, so no call waits
+// without an end.
+func callBound(ms C.int) time.Duration {
+	if ms <= 0 {
+		return defaultCallBound
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// localClientOf returns the server and the local client of the node of
+// sd.
+//
+// The rc answer is 0 on success. It is EBADF for an unknown node, and
+// the code of the recorded error when the client is not available.
+func localClientOf(sd C.int) (*server, *local.Client, C.int) {
+	s := getServer(sd)
+	if s == nil {
+		return nil, nil, C.EBADF
+	}
+	lc, err := s.s.LocalClient()
+	if err != nil {
+		return s, nil, s.recErr(err)
+	}
+	return s, lc, 0
+}
+
+// TsnetStartTracked starts the server of sd and returns without the
+// wait for the tailnet.
+//
+// A node without a key then asks the control server for a login URL.
+// The status of the node carries that URL. A node with a stored state
+// joins as it does in the up call. The function keeps the lifecycle
+// rules of TsnetUpTracked: the start mark, the abandoned start, and
+// the close that a start in flight holds back.
+//
+// It returns 0 on success, EBADF for an unknown server, ECANCELED for
+// a start that the host program gave up, and -1 for another error.
+//
+//export TsnetStartTracked
+func TsnetStartTracked(sd C.int) C.int {
+	s := getServer(sd)
+	if s == nil {
+		return C.EBADF
+	}
+	if !beginStart(sd) {
+		// The host program gave the node up before the start. The
+		// close of TsnetCloseAlways did nothing, so it runs here.
+		return closeAbandoned(sd, s)
+	}
+	// The test build holds the node in the starting phase here.
+	holdStart()
+
+	startErr := s.s.Start()
+	if !finishStart(sd, startErr == nil, nil) {
+		// The host program gave the node up while the start ran. The
+		// close waited for this point, so it runs here.
+		if startErr == nil {
+			s.started = true
+			return closeAbandoned(sd, s)
+		}
+		s.recErr(startErr)
+		left, record, phase, _ := takeNodeForClose(sd)
+		endPeerWatches(sd)
+		closeNode(left, record, phase)
+		return C.ECANCELED
+	}
+	if startErr != nil {
+		return s.recErr(startErr)
+	}
+	s.started = true
+	return s.recErr(nil)
+}
+
+// loginPrefs builds the prefs of a login, in the form of the start of
+// a tsnet server (tsnet.go, doInit).
+//
+// The logout of a node deletes its login profile, and the empty profile
+// that follows holds no control URL and no hostname. A login that runs
+// on such a profile must therefore carry both again. The node would
+// else ask the default control server.
+func loginPrefs(controlURL, hostname string) *ipn.Prefs {
+	prefs := ipn.NewPrefs()
+	prefs.Hostname = hostname
+	prefs.WantRunning = true
+	prefs.ControlURL = controlURL
+	return prefs
+}
+
+// login runs one login of the node of sd.
+//
+// The steps are those of `tailscale up` (cmd/tailscale/cli/up.go). A
+// start with the prefs and the key runs first when the call carries a
+// key, or when the profile lost its prefs to a logout. An interactive
+// login follows on the browser form. On the key form it follows only
+// when the node holds no node key. The node then applies the key to a
+// new node key without a browser.
+//
+// The interactive login reuses a login URL that the node holds and
+// that is younger than about seven days (ipnlocal, StartLoginInteractive).
+func login(sd C.int, key string, controlURL, hostname string, ms C.int) C.int {
+	s, lc, rc := localClientOf(sd)
+	if lc == nil {
+		return rc
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), callBound(ms))
+	defer cancel()
+	st, err := lc.StatusWithoutPeers(ctx)
+	if err != nil {
+		return s.recErr(err)
+	}
+	current, err := lc.GetPrefs(ctx)
+	if err != nil {
+		return s.recErr(err)
+	}
+	if key != "" || current.LoggedOut || current.ControlURL != controlURL {
+		err = lc.Start(ctx, ipn.Options{
+			AuthKey:     key,
+			UpdatePrefs: loginPrefs(controlURL, hostname),
+		})
+		if err != nil {
+			return s.recErr(err)
+		}
+	}
+	if key == "" || !st.HaveNodeKey {
+		if err := lc.StartLoginInteractive(ctx); err != nil {
+			return s.recErr(err)
+		}
+	}
+	return s.recErr(nil)
+}
+
+// TsnetLoginInteractive starts a login through the browser on the
+// node of sd.
+//
+// The node asks the control server for a login URL, or it reuses a
+// valid one. The status of the node then carries that URL. controlURL
+// and hostname are the values of the profile of the node.
+//
+//export TsnetLoginInteractive
+func TsnetLoginInteractive(sd C.int, controlURL, hostname *C.char, timeoutMs C.int) C.int {
+	return login(sd, "", C.GoString(controlURL), C.GoString(hostname), timeoutMs)
+}
+
+// TsnetLoginWithKey logs the node of sd in with an auth key.
+//
+// The node applies the key without a browser. A node with a node key
+// keeps it, and the control server renews it under the key. The host
+// program wipes its copy of the key after the call. The Go copy of the
+// key stays until the collector frees it: a Go string cannot be wiped.
+//
+//export TsnetLoginWithKey
+func TsnetLoginWithKey(sd C.int, key, controlURL, hostname *C.char, timeoutMs C.int) C.int {
+	return login(sd, C.GoString(key), C.GoString(controlURL), C.GoString(hostname), timeoutMs)
+}
+
+// TsnetLogout logs the node of sd out.
+//
+// The node turns itself off, and it asks the control server to expire
+// its node key. It then deletes its login profile and starts an empty
+// one (ipnlocal, Logout). A node without a node key answers at once.
+//
+//export TsnetLogout
+func TsnetLogout(sd C.int, timeoutMs C.int) C.int {
+	s, lc, rc := localClientOf(sd)
+	if lc == nil {
+		return rc
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), callBound(timeoutMs))
+	defer cancel()
+	return s.recErr(lc.Logout(ctx))
+}
+
+// TsnetEditPrefs applies one prefs edit to the node of sd.
+//
+// maskedJSON holds an ipn.MaskedPrefs in its JSON form. The node
+// changes only the fields whose Set flag is true.
+//
+//export TsnetEditPrefs
+func TsnetEditPrefs(sd C.int, maskedJSON *C.char, timeoutMs C.int) C.int {
+	s, lc, rc := localClientOf(sd)
+	if lc == nil {
+		return rc
+	}
+	var mp ipn.MaskedPrefs
+	if err := json.Unmarshal([]byte(C.GoString(maskedJSON)), &mp); err != nil {
+		return s.recErr(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), callBound(timeoutMs))
+	defer cancel()
+	_, err := lc.EditPrefs(ctx, &mp)
+	return s.recErr(err)
+}
