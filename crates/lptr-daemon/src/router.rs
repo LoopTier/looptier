@@ -2039,6 +2039,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 id: profile_id,
                 name: ap.name,
                 state: "joining".to_string(),
+                auth_url: None,
             };
             match encode_result(&result) {
                 Ok(body) => ServerMsg::ok_result(body),
@@ -2504,6 +2505,12 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 tailnet_name,
                 auth_state: state_word,
                 endpoint_variant: "embedded".to_string(),
+                enabled,
+                hostname: String::new(),
+                control_server: String::new(),
+                control_connected: false,
+                health: Vec::new(),
+                auth_url: None,
             })
         }
         crate::network::NetworkType::Easytier => {
