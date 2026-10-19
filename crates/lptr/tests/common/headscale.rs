@@ -64,6 +64,10 @@ pub struct HeadscaleFixture {
     _dir: tempfile::TempDir,
     /// The facts of the server for the fixture log.
     tracked: Tracked,
+    /// The headscale binary of the server.
+    bin: std::path::PathBuf,
+    /// The path of the configuration file of the server.
+    cfg: String,
 }
 
 #[allow(dead_code)]
@@ -135,7 +139,10 @@ impl HeadscaleFixture {
             std::thread::sleep(Duration::from_millis(200));
         }
 
-        let cfg = cfg_path.to_str().expect("the path must be text");
+        let cfg = cfg_path
+            .to_str()
+            .expect("the path must be text")
+            .to_string();
 
         // The value owns the server from here on. A failed call below
         // therefore ends the server through the drop of the value.
@@ -146,7 +153,10 @@ impl HeadscaleFixture {
             key2: String::new(),
             _dir: dir,
             tracked,
+            bin: hs_bin.clone(),
+            cfg: cfg.clone(),
         };
+        let cfg = cfg.as_str();
 
         // The state directory is new, so the user cannot exist. Every
         // error of this call is therefore a broken fixture.
@@ -161,6 +171,121 @@ impl HeadscaleFixture {
         fixture
     }
 }
+
+/// The last path segment of a login URL of the fixture: the auth ID.
+///
+/// The fixture gives a login URL of the form
+/// `<server_url>/register/<auth-id>`. A query or a fragment is no part
+/// of the ID.
+#[allow(dead_code)]
+pub fn auth_id_of(url: &str) -> Option<&str> {
+    let path = url.split(['?', '#']).next()?;
+    let (head, id) = path.trim_end_matches('/').rsplit_once('/')?;
+    (head.ends_with("/register") && !id.is_empty()).then_some(id)
+}
+
+#[allow(dead_code)]
+impl HeadscaleFixture {
+    /// Run one administrative call against the server and return its
+    /// standard output.
+    pub fn admin(&self, args: &[&str], label: &str) -> String {
+        let mut all = vec!["--config", self.cfg.as_str()];
+        all.extend_from_slice(args);
+        let output = admin_call(&self.bin, &all, label);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Create one more reusable pre-auth key of the fixture tailnet.
+    pub fn new_key(&self) -> String {
+        create_key(&self.bin, &self.cfg)
+    }
+
+    /// Complete the login of one login URL, as a person in a browser
+    /// does.
+    ///
+    /// The call runs `auth register --auth-id <id> --user lptr-test`.
+    /// The ID is the last path segment of the URL.
+    pub fn register_auth_url(&self, url: &str) {
+        let id = auth_id_of(url)
+            .unwrap_or_else(|| panic!("the login URL must end in /register/<id>: {url}"));
+        self.admin(
+            &["auth", "register", "--auth-id", id, "--user", "lptr-test"],
+            "auth register",
+        );
+    }
+
+    /// Every node of the server, as `nodes list --output json` gives
+    /// them.
+    pub fn nodes(&self) -> Vec<serde_json::Value> {
+        let text = self.admin(&["nodes", "list", "--output", "json"], "nodes list");
+        let value: serde_json::Value = serde_json::from_str(text.trim())
+            .unwrap_or_else(|e| panic!("the node list must be JSON: {e}: {text}"));
+        match value {
+            serde_json::Value::Array(nodes) => nodes,
+            serde_json::Value::Null => Vec::new(),
+            other => panic!("the node list must be an array: {other}"),
+        }
+    }
+
+    /// The node object of one hostname, or `None` when the server
+    /// holds no such node.
+    ///
+    /// A node matches by its given name or by its name.
+    pub fn node_json(&self, hostname: &str) -> Option<serde_json::Value> {
+        self.nodes().into_iter().find(|node| {
+            ["given_name", "name"]
+                .iter()
+                .any(|key| node.get(*key).and_then(|v| v.as_str()) == Some(hostname))
+        })
+    }
+
+    /// Expire the node key of one hostname, as an admin does.
+    ///
+    /// The call runs `nodes expire --identifier <id>`. The node stays
+    /// in the database and must log in again.
+    pub fn expire_node(&self, hostname: &str) {
+        let node = self
+            .node_json(hostname)
+            .unwrap_or_else(|| panic!("the server must hold the node {hostname}"));
+        let id = node_id(&node);
+        self.admin(
+            &["nodes", "expire", "--identifier", &id, "--force"],
+            "nodes expire",
+        );
+    }
+}
+
+/// The ID of one node object as text.
+///
+/// The JSON form gives the ID as a number or as a text.
+#[allow(dead_code)]
+pub fn node_id(node: &serde_json::Value) -> String {
+    match node.get("id") {
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        other => panic!("the node must carry an id: {other:?}"),
+    }
+}
+
+/// The expiry time of one node object, as seconds since the epoch.
+///
+/// `None` names a node without an expiry.
+#[allow(dead_code)]
+pub fn node_expiry_secs(node: &serde_json::Value) -> Option<i64> {
+    let expiry = node.get(NODE_EXPIRY_FIELD)?;
+    if let Some(secs) = expiry.get("seconds") {
+        return secs
+            .as_i64()
+            .or_else(|| secs.as_str().and_then(|s| s.parse().ok()));
+    }
+    None
+}
+
+/// The field of a node object that holds the expiry of its node key.
+///
+/// The first live read of an expired node pinned the name.
+#[allow(dead_code)]
+pub const NODE_EXPIRY_FIELD: &str = "expiry";
 
 impl Drop for HeadscaleFixture {
     fn drop(&mut self) {
@@ -241,4 +366,173 @@ pub fn join_tailnet(
 
     // Let the tailnet settle.
     std::thread::sleep(SETTLE);
+}
+
+/// Two Services on one fixture tailnet, linked over it.
+///
+/// Neither Service reaches the discovery daemon of the platform, so the
+/// tailnet is the only path. The Target offers control of itself over
+/// the tailnet, and the person at the Controller picks the card. Both
+/// profiles carry the name `t`. The Controller node is `node-a`, and
+/// the Target node is `node-b`.
+///
+/// The field order ends the holder, then both Services, then the
+/// headscale server.
+#[allow(dead_code)]
+pub struct LinkedPair {
+    /// The guard of the session holder of the Target.
+    _holder: super::holders::HolderGuard,
+    /// The Service of the Target.
+    pub target_service: super::ServiceProcess,
+    /// The Service of the Controller.
+    pub controller_service: super::ServiceProcess,
+    /// The headscale server of the tailnet.
+    pub fixture: HeadscaleFixture,
+    /// The data directory of the Target.
+    pub target_dir: tempfile::TempDir,
+    /// The data directory of the Controller.
+    pub controller_dir: tempfile::TempDir,
+    /// The short identifier of the Target.
+    pub target_short: String,
+    /// The tailnet address of the Target.
+    pub target_address: String,
+    /// The tailnet address of the Controller.
+    pub controller_address: String,
+}
+
+/// The bound of the join of one node of a linked pair.
+const PAIR_JOIN_BUDGET: Duration = Duration::from_secs(60);
+
+/// Poll `network show <name> --json` until the node reads joined, and
+/// return its first tailnet address.
+#[allow(dead_code)]
+pub fn joined_address(dir: &std::path::Path, name: &str, bound: Duration) -> String {
+    let deadline = Instant::now() + bound;
+    loop {
+        let out = super::lptr_cmd(dir)
+            .env("LC_ALL", "C")
+            .args(["network", "show", name, "--json"])
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("show must run");
+        let show: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        let address = show["ips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|ip| ip.as_str())
+            .find(|ip| ip.starts_with("100.64."))
+            .map(str::to_string);
+        if show["state"] == "joined"
+            && let Some(address) = address
+        {
+            return address;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the node of {name} must join inside {bound:?}: {show}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[allow(dead_code)]
+impl LinkedPair {
+    /// Start both Services, join both to the fixture, and link them.
+    pub fn start() -> Self {
+        let fixture = HeadscaleFixture::start();
+        let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let controller_service = super::ServiceProcess::builder(controller_dir.path())
+            .without_local_discovery()
+            .start();
+        let target_service = super::ServiceProcess::builder(target_dir.path())
+            .without_local_discovery()
+            .start();
+        join_one(
+            controller_dir.path(),
+            "t",
+            "node-a",
+            &fixture.url,
+            &fixture.key1,
+        );
+        join_one(
+            target_dir.path(),
+            "t",
+            "node-b",
+            &fixture.url,
+            &fixture.key2,
+        );
+        let controller_address = joined_address(controller_dir.path(), "t", PAIR_JOIN_BUDGET);
+        let target_address = joined_address(target_dir.path(), "t", PAIR_JOIN_BUDGET);
+        assert!(
+            super::wait_for_overlay_peer(target_dir.path(), "t", &controller_address),
+            "the Target must list the Controller"
+        );
+        assert!(
+            super::wait_for_overlay_peer(controller_dir.path(), "t", &target_address),
+            "the Controller must list the Target"
+        );
+        let run = super::link::drive_grant_add_network(
+            target_dir.path(),
+            controller_dir.path(),
+            &controller_address,
+            "t",
+            super::link::Pick::True,
+        );
+        assert!(
+            run.request.success(),
+            "the offer must complete: {} {}",
+            run.request.stdout_text(),
+            run.request.stderr_text()
+        );
+        let target_id = super::link::self_device_id(target_dir.path());
+        let target_short = lptr_identity::DeviceId::parse(&target_id)
+            .expect("the Device ID of the Target must parse")
+            .short();
+        Self {
+            _holder: super::holders::HolderGuard {
+                data_dir: target_dir.path().to_path_buf(),
+            },
+            target_service,
+            controller_service,
+            fixture,
+            target_dir,
+            controller_dir,
+            target_short,
+            target_address,
+            controller_address,
+        }
+    }
+
+    /// The data directory of the Target.
+    pub fn target(&self) -> &std::path::Path {
+        self.target_dir.path()
+    }
+
+    /// The data directory of the Controller.
+    pub fn controller(&self) -> &std::path::Path {
+        self.controller_dir.path()
+    }
+
+    /// Start one exec of the Controller on the Target over the tailnet.
+    ///
+    /// The command prints `started` first, so a case knows that the
+    /// Session runs. It then sleeps for `secs` seconds.
+    pub fn start_exec(&self, secs: u32) -> super::watch::WatchChild {
+        let command = format!("echo started; sleep {secs}");
+        super::watch::WatchChild::spawn(
+            self.controller(),
+            &[
+                "terminal",
+                "exec",
+                &self.target_short,
+                "--network",
+                "t",
+                "--",
+                &command,
+            ],
+            "C",
+        )
+    }
 }

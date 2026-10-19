@@ -19,7 +19,8 @@ threads-required = "num-test-threads"
 # they join the group.
 #
 # The live tests of the connection paths start two such nodes and one
-# control server. They join the group for the same reason.
+# control server. They join the group for the same reason. So do the
+# login cases of the Tailscale commands.
 #
 # The counters of the overlay need no group. The test runner gives each
 # test its own process, so a counter of one test cannot reach another
@@ -37,7 +38,7 @@ threads-required = "num-test-threads"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login)"
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 
@@ -104,7 +105,7 @@ fail-fast = false
 failure-output = "immediate-final"
 
 [[profile.evidence.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr-transport::tailscale_live) | binary_id(=lptr::network_tailscale) | binary_id(=lptr::network_tailscale_login)"
 test-group = "tsnet-node"
 threads-required = "num-test-threads"
 
