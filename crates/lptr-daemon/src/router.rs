@@ -2744,8 +2744,8 @@ struct TailscaleProfileFacts {
 /// Build the `network show` result of a Tailscale profile.
 ///
 /// The state word and the addresses come from the live stack. The
-/// status of the node gives the tailnet name, the map poll of the
-/// control server, the health texts, and the login URL. The hostname
+/// status of the node gives the tailnet name and the map poll of the
+/// control server. It also gives the health texts and the login URL. The hostname
 /// comes from the file entry: before its first map the node reports
 /// the host name of the system. A profile without a node gives the
 /// stored facts alone. The login URL stands only while the node needs
@@ -3036,7 +3036,7 @@ fn stack_of(
 
 /// Start the node of a Tailscale profile without the tailnet wait.
 ///
-/// The node starts from the state folder of the profile, with the
+/// The node starts from the state folder of the profile. It takes the
 /// control server and the hostname of the file entry. The start runs on
 /// a blocking thread until `deadline`. A start past the deadline closes
 /// the node through its log record. The answer is the stack, or the
@@ -3338,8 +3338,8 @@ where
     if !cfg!(feature = "net-tailscale") {
         return crate::ipc_server::timed_write_msg(writer, &tailscale_not_compiled()).await;
     }
-    // The subscription stands before the login call, so no report of
-    // the node after the call can go past the wait.
+    // The subscription stands before the login call. No report of the
+    // node after the call can therefore go past the wait.
     let hub = Arc::clone(daemon.changes());
     let mut subscription = hub.subscribe(&[crate::watch::Source::Peers]);
     let keyed = lp.auth_key.is_some();
@@ -4362,8 +4362,8 @@ mod tests {
     }
 
     /// The add params of a Tailscale profile take the defaults of the
-    /// Service: the upstream control plane and the hostname
-    /// `<computer-name>-looptier`. A given value stays.
+    /// Service. The defaults are the upstream control plane and the
+    /// hostname `<computer-name>-looptier`. A given value stays.
     ///
     /// Falsification: keep the hostname `looptier` in
     /// `default_tailscale_hostname`. The hostname assertion goes RED.

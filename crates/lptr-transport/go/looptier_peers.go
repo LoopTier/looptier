@@ -14,8 +14,8 @@
 // the node after a message.
 //
 // The bus carries no path event. The goroutine therefore reads the
-// status of the node once per frame, and it copies the path fields of
-// each peer into the frame. A change of a path with no message waits
+// status of the node once per frame. It copies the path fields of each
+// peer into the frame. A change of a path with no message waits
 // for the next message.
 //
 // The goroutine owns the write end and closes it at its end. The close

@@ -235,9 +235,10 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
 
 /// The Tailscale lines of `network show` after the auth state.
 ///
-/// The lines carry the enabled flag, the hostname, the control server,
-/// the map poll of the control server, one line per health text, and
-/// the login URL while the node needs a login. The words `connected`
+/// The lines carry the enabled flag, the hostname, and the control
+/// server. The map poll of the control server and one line per health
+/// text follow. The login URL comes last, while the node needs a
+/// login. The words `connected`
 /// and `disconnected` stay English, as the state words do. The URL is
 /// never localized.
 pub fn tailscale_show_lines(cat: &Catalog, ts: &lptr_ipc::NetworkShowTailscale) -> Vec<String> {

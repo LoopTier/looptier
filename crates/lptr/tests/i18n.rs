@@ -1941,8 +1941,8 @@ const TAILSCALE_LOGIN_KEYS: &[&str] = &[
     "error-control-server-change",
 ];
 
-/// Every key of the Tailscale login exists in English and in each
-/// other launch locale, unless it waits for its translation. An
+/// Every key of the Tailscale login exists in English. It exists in
+/// each other launch locale, unless it waits for its translation. An
 /// unsupported locale shows the English text of each key.
 ///
 /// The strict form of the first clause is

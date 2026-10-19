@@ -251,9 +251,9 @@ fn lan_login_prints_the_url_and_ends_joined() {
 /// The fixture completes a login URL, reads a node back, and expires
 /// it.
 ///
-/// The case pins the two facts of the fixture: the auth ID is the last
-/// path segment of the URL, and the node object names its expiry in
-/// the field of `NODE_EXPIRY_FIELD`.
+/// The case pins the two facts of the fixture. The auth ID is the last
+/// path segment of the URL. The node object names its expiry in the
+/// field of `NODE_EXPIRY_FIELD`.
 ///
 /// Falsification: return the first path segment from `auth_id_of`. The
 /// register fails, and the case goes RED.
@@ -508,8 +508,8 @@ fn lan_show_prints_the_auth_url_while_needs_auth() {
 /// A key login on a fresh node joins without a browser.
 ///
 /// The command exits 0 with the joined line and no URL line. `show`
-/// reads `joined`. The key appears in no file of the data folder, in no
-/// output of the command, and in no output of the Service.
+/// reads `joined`. The key appears in no file of the data folder. It
+/// appears in no output of the command and of the Service.
 ///
 /// Falsification: call the browser login on the key form in
 /// `start_login` of the Service. The node never joins, and the exit

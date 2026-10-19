@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// An overlay file for the libtailscale c-archive: the start without
-// the tailnet wait, the login, the logout, and the prefs edit of an
-// embedded node.
+// An overlay file for the libtailscale c-archive. It holds the start
+// without the tailnet wait of an embedded node. It also holds the
+// login, the logout, and the prefs edit of the node.
 //
 // The upstream binding exports no login, no logout, and no prefs call.
-// The upstream up call waits until the node runs, so a node that needs
-// a login holds that call to its deadline. The exports of this file
-// fill the gap. Each one drives the in-memory local API client of the
-// node, the client that the status call of the upstream binding uses.
+// The upstream up call waits until the node runs. A node that needs a
+// login therefore holds that call to its deadline. The exports of this
+// file fill the gap. Each one drives the in-memory local API client of
+// the node. The status call of the upstream binding uses that client.
 // No loopback listener and no credential leave the process.
 //
 // Every call carries a bound in milliseconds. The call ends at that
@@ -68,11 +68,12 @@ func localClientOf(sd C.int) (*server, *local.Client, C.int) {
 // A node without a key then asks the control server for a login URL.
 // The status of the node carries that URL. A node with a stored state
 // joins as it does in the up call. The function keeps the lifecycle
-// rules of TsnetUpTracked: the start mark, the abandoned start, and
-// the close that a start in flight holds back.
+// rules of TsnetUpTracked. These are the start mark and the abandoned
+// start. The close that a start in flight holds back is the third.
 //
-// It returns 0 on success, EBADF for an unknown server, ECANCELED for
-// a start that the host program gave up, and -1 for another error.
+// It returns 0 on success and EBADF for an unknown server. It returns
+// ECANCELED for a start that the host program gave up, and -1 for
+// another error.
 //
 //export TsnetStartTracked
 func TsnetStartTracked(sd C.int) C.int {
@@ -112,7 +113,7 @@ func TsnetStartTracked(sd C.int) C.int {
 // loginPrefs builds the prefs of a login, in the form of the start of
 // a tsnet server (tsnet.go, doInit).
 //
-// The logout of a node deletes its login profile, and the empty profile
+// The logout of a node deletes its login profile. The empty profile
 // that follows holds no control URL and no hostname. A login that runs
 // on such a profile must therefore carry both again. The node would
 // else ask the default control server.
@@ -127,14 +128,14 @@ func loginPrefs(controlURL, hostname string) *ipn.Prefs {
 // login runs one login of the node of sd.
 //
 // The steps are those of `tailscale up` (cmd/tailscale/cli/up.go). A
-// start with the prefs and the key runs first when the call carries a
-// key, or when the profile lost its prefs to a logout. An interactive
+// start with the prefs and the key runs first in two cases. The call
+// carries a key, or the profile lost its prefs to a logout. An interactive
 // login follows on the browser form. On the key form it follows only
 // when the node holds no node key. The node then applies the key to a
 // new node key without a browser.
 //
-// The interactive login reuses a login URL that the node holds and
-// that is younger than about seven days (ipnlocal, StartLoginInteractive).
+// The interactive login reuses a login URL that the node holds. The URL
+// must be younger than about seven days (ipnlocal, StartLoginInteractive).
 func login(sd C.int, key string, controlURL, hostname string, ms C.int) C.int {
 	s, lc, rc := localClientOf(sd)
 	if lc == nil {

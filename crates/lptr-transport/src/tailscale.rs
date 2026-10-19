@@ -426,8 +426,8 @@ const LOG_ROUTE_BUSY_CODE: c_int = libc::EBUSY;
 
 /// The start of the health text of a failed login.
 ///
-/// The node keeps the error of its last login in its health list, in
-/// the form "You are logged out. The last login error was: <error>"
+/// The node keeps the error of its last login in its health list. The
+/// text reads "You are logged out. The last login error was: <error>"
 /// (`health/warnings.go`, the login state warning). A refused key and
 /// an unreachable control server both give that text.
 const LOGIN_ERROR_PREFIX: &str = "You are logged out. The last login error was:";
@@ -525,7 +525,7 @@ fn path_of_peer(peer: &serde_json::Value) -> (Option<PathKind>, Option<String>) 
 ///
 /// A peer without a tailnet address is no dial candidate, so it gets no
 /// row. That rule holds the `OverlayPeer` address invariant at the
-/// source. A node in the "Stopped" state has no peers: it sends no
+/// source. A node in the "Stopped" state has no peers. It sends no
 /// packet, and its peer table is the last one it knew.
 fn peers_from_status(status: &serde_json::Value) -> Vec<OverlayPeer> {
     if status.get("BackendState").and_then(|v| v.as_str()) == Some("Stopped") {
@@ -3241,7 +3241,7 @@ impl TailscaleNode {
     /// and record its log in `log`.
     ///
     /// A node without a stored state then asks the control server for a
-    /// login URL, and its status carries that URL. A node with a stored
+    /// login URL. Its status then carries that URL. A node with a stored
     /// state joins as at a rejoin. The caller reads the state of the
     /// node from its status.
     ///
@@ -3989,8 +3989,8 @@ mod tests {
         }
     }
 
-    /// A login error in the health list makes the node an error with
-    /// the text of the node, whatever its backend state.
+    /// A login error in the health list makes the node an error. The
+    /// error carries the text of the node, whatever its backend state.
     ///
     /// Falsification: drop the login error check of
     /// `state_from_status`. The state reads `needs-auth` and goes RED.
