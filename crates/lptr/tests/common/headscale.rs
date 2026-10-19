@@ -195,6 +195,47 @@ impl HeadscaleFixture {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// End the server, as a lost control server does.
+    ///
+    /// The state directory stays, so [`HeadscaleFixture::restart`]
+    /// brings the same tailnet back. The embedded DERP server ends with
+    /// the server.
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        self.tracked.log_stop(End::of_wait(self.child.wait()));
+    }
+
+    /// Start the server again on the same port and state directory.
+    pub fn restart(&mut self) {
+        let port = self
+            .url
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+            .expect("the URL of the fixture ends with its port");
+        let mut command = Command::new(&self.bin);
+        command
+            .args(["serve", "--config", self.cfg.as_str()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command
+            .spawn()
+            .expect("the headscale server must start again");
+        self.child = child;
+        self.tracked = Tracked::child(&command, &self.child)
+            .listen(format!("127.0.0.1:{port}"))
+            .config(std::path::Path::new(&self.cfg));
+        self.tracked.log_start();
+        let deadline = Instant::now() + START_BUDGET;
+        while std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "the headscale server did not listen again inside {START_BUDGET:?}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// Create one more reusable pre-auth key of the fixture tailnet.
     pub fn new_key(&self) -> String {
         create_key(&self.bin, &self.cfg)
@@ -400,6 +441,18 @@ pub struct LinkedNodes {
     pub controller_address: String,
 }
 
+/// Start one Service of two linked Services.
+///
+/// The Service writes its debug records, and it never reaches the
+/// discovery daemon of the platform.
+#[allow(dead_code)]
+pub fn linked_service(dir: &std::path::Path) -> super::ServiceProcess {
+    super::ServiceProcess::builder(dir)
+        .env("RUST_LOG", "debug")
+        .without_local_discovery()
+        .start()
+}
+
 /// The bound of the join of one node of two linked Services.
 const LINKED_JOIN_BUDGET: Duration = Duration::from_secs(60);
 
@@ -443,12 +496,8 @@ impl LinkedNodes {
         let fixture = HeadscaleFixture::start();
         let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
         let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
-        let controller_service = super::ServiceProcess::builder(controller_dir.path())
-            .without_local_discovery()
-            .start();
-        let target_service = super::ServiceProcess::builder(target_dir.path())
-            .without_local_discovery()
-            .start();
+        let controller_service = linked_service(controller_dir.path());
+        let target_service = linked_service(target_dir.path());
         join_one(
             controller_dir.path(),
             "t",
@@ -503,6 +552,13 @@ impl LinkedNodes {
             target_address,
             controller_address,
         }
+    }
+
+    /// Stop the Service of the Target and start it again on the same
+    /// data directory.
+    pub fn restart_target(&mut self) {
+        self.target_service.stop_and_collect();
+        self.target_service = linked_service(self.target_dir.path());
     }
 
     /// The data directory of the Target.

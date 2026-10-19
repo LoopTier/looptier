@@ -1053,3 +1053,69 @@ fn lan_easytier_peers_watch_sees_down_and_reconnect() {
         "the lines hold the state and the rows: {lines:?}"
     );
 }
+
+/// The peers of a Tailscale profile show the path of each peer.
+///
+/// The Controller pings the Target over the tailnet. Within 45 s the
+/// Target row carries PATH `direct` or `relay test` (the embedded DERP
+/// region of the fixture) and LATENCY `-`. The JSON row carries `path`
+/// `direct` or `relay`, `relay` null or `test`, and `latency_ms` null.
+///
+/// Falsification: drop the path of `peers_from_status` in
+/// `lptr-transport/src/tailscale.rs`. The PATH cell reads `-`, and the
+/// path assertion goes RED.
+#[cfg(feature = "net-tailscale")]
+#[test]
+fn lan_tailscale_peers_show_the_path() {
+    let linked = common::headscale::LinkedNodes::start();
+    let ping = lptr_cmd(linked.controller())
+        .env("LC_ALL", "C")
+        .args(["point", "ping", "--network", "t", &linked.target_short])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("the ping must run");
+    assert!(
+        ping.status.success(),
+        "the ping: {}",
+        String::from_utf8_lossy(&ping.stderr)
+    );
+    let peers = lptr_cmd(linked.controller())
+        .env("LC_ALL", "C")
+        .args(["network", "peers", "t"])
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("peers must run");
+    let text = String::from_utf8_lossy(&peers.stdout).into_owned();
+    let row = peer_rows(&text)
+        .into_iter()
+        .find(|row| row.contains(&linked.target_address))
+        .unwrap_or_else(|| panic!("the Target row: {text}"));
+    let cells: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(cells.last(), Some(&"-"), "LATENCY reads -: {row}");
+    let path = cells[3..cells.len() - 1].join(" ");
+    assert!(
+        path == "direct" || path == "relay test",
+        "PATH reads direct or relay test: {row}"
+    );
+    let json = lptr_cmd(linked.controller())
+        .env("LC_ALL", "C")
+        .args(["network", "peers", "t", "--json"])
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("peers must run");
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON");
+    let row = value["peers"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["address"] == linked.target_address.as_str())
+        })
+        .unwrap_or_else(|| panic!("the Target row: {value}"))
+        .clone();
+    assert!(
+        (row["path"] == "direct" && row["relay"].is_null())
+            || (row["path"] == "relay" && row["relay"] == "test"),
+        "the path fields: {row}"
+    );
+    assert!(row["latency_ms"].is_null(), "no latency: {row}");
+}

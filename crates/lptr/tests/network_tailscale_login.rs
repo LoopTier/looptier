@@ -950,3 +950,85 @@ fn lan_login_on_a_joined_node_is_a_no_op() {
         "a new login URL: {url}"
     );
 }
+
+/// Plant one stopped Tailscale profile `t`. Its control server is a
+/// closed loopback port, so no case reaches a control server.
+fn plant_stopped_profile(dir: &std::path::Path) {
+    let id = "tailscale-0011223344556688";
+    let registry = serde_json::json!({
+        "v": 1,
+        "profiles": [{
+            "id": id,
+            "type": "tailscale",
+            "display_name": "t",
+            "origin": "configured",
+            "enabled": false,
+            "params": { "control_server": "http://127.0.0.1:9", "hostname": "node-p" },
+            "added_utc": 1000
+        }]
+    });
+    std::fs::write(
+        dir.join("networks.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("net").join(id)).unwrap();
+}
+
+/// `set --control-server` is refused before any IPC call.
+///
+/// The command exits 2 with the hint that names `network logout` then
+/// `network login`, or `network remove` then `network add`. No Service
+/// runs, so the refusal comes before any IPC call. The profile file
+/// stays as it was.
+///
+/// Falsification: drop the refusal of `--control-server` in the `Set`
+/// arm of the CLI. The command reaches for the Service, and the exit
+/// assertion goes RED.
+#[test]
+fn set_control_server_is_refused_with_the_hint() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    plant_stopped_profile(tmp.path());
+    let before = std::fs::read_to_string(tmp.path().join("networks.json")).unwrap();
+    let out = run(
+        tmp.path(),
+        &[
+            "network",
+            "set",
+            "t",
+            "--control-server",
+            "http://example.invalid",
+        ],
+    );
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "a usage error: {stderr}");
+    assert!(
+        stderr.contains(
+            "Run `lptr network logout` and then `lptr network login`, \
+             or run `lptr network remove` and then `lptr network add`."
+        ),
+        "the hint: {stderr}"
+    );
+    let after = std::fs::read_to_string(tmp.path().join("networks.json")).unwrap();
+    assert_eq!(before, after, "the profile is unchanged");
+}
+
+/// `login` of a stopped profile is refused with `network_stopped`.
+///
+/// The line names `network up`, as `reconnect` does.
+///
+/// Falsification: drop the enabled check of `start_login` in the
+/// Service. The node starts, and the exit assertion goes RED.
+#[test]
+fn login_of_a_stopped_profile_is_refused() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    plant_stopped_profile(tmp.path());
+    let _svc = ServiceProcess::start(tmp.path());
+    let out = run(tmp.path(), &["network", "login", "t"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "the refusal: {stderr}");
+    assert!(
+        stderr.contains("the network \"t\" is stopped. Run `lptr network up t` to start it."),
+        "the line names network up: {stderr}"
+    );
+}
