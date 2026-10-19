@@ -379,7 +379,7 @@ pub fn join_tailnet(
 /// The field order ends the holder, then both Services, then the
 /// headscale server.
 #[allow(dead_code)]
-pub struct LinkedPair {
+pub struct LinkedNodes {
     /// The guard of the session holder of the Target.
     _holder: super::holders::HolderGuard,
     /// The Service of the Target.
@@ -400,8 +400,8 @@ pub struct LinkedPair {
     pub controller_address: String,
 }
 
-/// The bound of the join of one node of a linked pair.
-const PAIR_JOIN_BUDGET: Duration = Duration::from_secs(60);
+/// The bound of the join of one node of two linked Services.
+const LINKED_JOIN_BUDGET: Duration = Duration::from_secs(60);
 
 /// Poll `network show <name> --json` until the node reads joined, and
 /// return its first tailnet address.
@@ -437,7 +437,7 @@ pub fn joined_address(dir: &std::path::Path, name: &str, bound: Duration) -> Str
 }
 
 #[allow(dead_code)]
-impl LinkedPair {
+impl LinkedNodes {
     /// Start both Services, join both to the fixture, and link them.
     pub fn start() -> Self {
         let fixture = HeadscaleFixture::start();
@@ -463,8 +463,8 @@ impl LinkedPair {
             &fixture.url,
             &fixture.key2,
         );
-        let controller_address = joined_address(controller_dir.path(), "t", PAIR_JOIN_BUDGET);
-        let target_address = joined_address(target_dir.path(), "t", PAIR_JOIN_BUDGET);
+        let controller_address = joined_address(controller_dir.path(), "t", LINKED_JOIN_BUDGET);
+        let target_address = joined_address(target_dir.path(), "t", LINKED_JOIN_BUDGET);
         assert!(
             super::wait_for_overlay_peer(target_dir.path(), "t", &controller_address),
             "the Target must list the Controller"

@@ -9,7 +9,7 @@
 mod common;
 
 use common::headscale::{
-    HeadscaleFixture, LinkedPair, auth_id_of, join_one, joined_address, node_expiry_secs,
+    HeadscaleFixture, LinkedNodes, auth_id_of, join_one, joined_address, node_expiry_secs,
 };
 use common::watch::WatchChild;
 use common::{ServiceProcess, lptr_cmd};
@@ -636,13 +636,13 @@ fn lan_login_with_an_invalid_key_names_the_reason() {
 /// node row keeps no expiry, and the expiry assertion goes RED.
 #[test]
 fn lan_logout_expires_the_key_and_ends_the_sessions() {
-    let pair = LinkedPair::start();
-    let mut exec = pair.start_exec(30);
+    let linked = LinkedNodes::start();
+    let mut exec = linked.start_exec(30);
     let (_, line) = exec.next(Duration::from_secs(60));
     assert_eq!(line.trim(), "started", "the exec runs over the tailnet");
 
     let since = Instant::now();
-    let out = run(pair.target(), &["network", "logout", "t"]);
+    let out = run(linked.target(), &["network", "logout", "t"]);
     let stdout = text(&out.stdout);
     assert_eq!(
         out.status.code(),
@@ -668,11 +668,11 @@ fn lan_logout_expires_the_key_and_ends_the_sessions() {
         "the lost-Session line: {}",
         exec.stderr_text()
     );
-    let show = show_json(pair.target(), "t");
+    let show = show_json(linked.target(), "t");
     assert_eq!(state_of(&show), "needs-auth", "{show}");
     assert_eq!(show["ips"], serde_json::json!([]), "no address: {show}");
     assert_eq!(show["enabled"], serde_json::json!(true), "{show}");
-    let node = pair
+    let node = linked
         .fixture
         .node_json("node-b")
         .expect("the node stays listed");
@@ -884,27 +884,27 @@ fn lan_key_login_after_logout_needs_no_browser() {
 /// reads `joined` with the same address. The exec over the tailnet
 /// still runs. The peers watch of the Controller prints no added or
 /// removed row and no state line. A re-auth is `logout` then `login`:
-/// that pair prints a new login URL.
+/// those two commands print a new login URL.
 ///
 /// Falsification: drop the joined check of `start_login` in the
 /// Service. The browser login stops the node, and the exec assertion
 /// goes RED.
 #[test]
 fn lan_login_on_a_joined_node_is_a_no_op() {
-    let pair = LinkedPair::start();
+    let linked = LinkedNodes::start();
     let mut watch = WatchChild::spawn(
-        pair.controller(),
+        linked.controller(),
         &["network", "peers", "t", "--watch", "--json"],
         "C",
     );
     let (_, snapshot) = watch.next(Duration::from_secs(20));
     assert!(snapshot.contains("snapshot"), "{snapshot}");
-    let mut exec = pair.start_exec(30);
+    let mut exec = linked.start_exec(30);
     let (_, line) = exec.next(Duration::from_secs(60));
     assert_eq!(line.trim(), "started", "the exec runs over the tailnet");
 
     let since = Instant::now();
-    let out = run(pair.target(), &["network", "login", "t"]);
+    let out = run(linked.target(), &["network", "login", "t"]);
     let stdout = text(&out.stdout);
     assert_eq!(
         out.status.code(),
@@ -920,12 +920,12 @@ fn lan_login_on_a_joined_node_is_a_no_op() {
         stdout.contains("the network \"t\" is joined; nothing changed."),
         "the already-joined line: {stdout}"
     );
-    let show = show_json(pair.target(), "t");
+    let show = show_json(linked.target(), "t");
     assert_eq!(state_of(&show), "joined", "{show}");
     assert!(
         show["ips"]
             .as_array()
-            .is_some_and(|ips| ips.iter().any(|ip| ip == pair.target_address.as_str())),
+            .is_some_and(|ips| ips.iter().any(|ip| ip == linked.target_address.as_str())),
         "the same address: {show}"
     );
     std::thread::sleep(Duration::from_secs(3));
@@ -941,9 +941,12 @@ fn lan_login_on_a_joined_node_is_a_no_op() {
         );
     }
 
-    let out = run(pair.target(), &["network", "logout", "t"]);
+    let out = run(linked.target(), &["network", "logout", "t"]);
     assert!(out.status.success(), "the logout: {}", text(&out.stderr));
-    let mut login = login_child(pair.target(), "t");
+    let mut login = login_child(linked.target(), "t");
     let url = first_url(&mut login);
-    assert!(url.starts_with(&pair.fixture.url), "a new login URL: {url}");
+    assert!(
+        url.starts_with(&linked.fixture.url),
+        "a new login URL: {url}"
+    );
 }
