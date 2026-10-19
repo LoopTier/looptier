@@ -741,8 +741,8 @@ fn lan_tailscale_peers_watch_sees_down_and_up() {
 ///
 /// The text form carries `Enabled`, `Hostname`, `Control server`, and
 /// `Control: connected`, and no `Login URL` line. The JSON carries the
-/// map poll flag, the health list, the flag, the hostname, the control
-/// server, and the tailnet name, under English keys.
+/// map poll flag, the health list, the flag, and the hostname. It also
+/// carries the control server and the tailnet name, under English keys.
 ///
 /// Falsification: read `Self.Online` as false in `tailscale_show`. The
 /// control assertion goes RED.
@@ -781,8 +781,8 @@ fn lan_show_tailscale_fields_and_json() {
 
 /// A lost control server keeps the Session.
 ///
-/// With the fixture gone, a new exec over the Session prints `ok`, and
-/// both nodes read `joined` with the map poll off. `logout` fails with
+/// With the fixture gone, a new exec over the Session prints `ok`. Both
+/// nodes read `joined` with the map poll off. `logout` fails with
 /// `logout_failed`, and the node stays `joined`. `up` after `down`
 /// fails with `join_failed` and a cause after the deadline. A new
 /// fixture on the same port and state brings the map poll back with no

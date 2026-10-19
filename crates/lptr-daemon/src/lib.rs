@@ -271,9 +271,9 @@ const NODE_POLL_STEP: Duration = Duration::from_millis(200);
 /// Wait until a Tailscale node that just started reaches a settled
 /// state, and keep it.
 ///
-/// A joined node, a node that waits for the approval of an admin, and
-/// a node that needs a login and holds a login URL all stay: the
-/// person acts next. A node that needs a login has no URL until its
+/// Three nodes stay: a joined node, a node that waits for the
+/// approval of an admin, and a node that needs a login and holds a
+/// login URL. The person acts next. A node that needs a login has no URL until its
 /// control server answers, so it waits on. A node that reports an
 /// error waits on too: its control server can come back. A node that
 /// has not settled at `deadline` closes. The answer is then the cause:
@@ -4033,10 +4033,10 @@ impl Daemon {
     /// stop runs on its old map at once. Only the control server knows
     /// that its key expired meanwhile. A node that needs a login or the
     /// approval of an admin ends the
-    /// wait with [`StartOutcome::NeedsAuth`], and the registry records
-    /// that state. A node that fails stays in the wait: its control
-    /// server can come back. At the deadline the answer is the cause:
-    /// the error text of the node, its health texts, or its control
+    /// wait with [`StartOutcome::NeedsAuth`]. The registry records that
+    /// state. A node that fails stays in the wait: its control server
+    /// can come back. At the deadline the answer is the cause. The cause
+    /// is the error text of the node, its health texts, or its control
     /// line.
     async fn wait_for_tailscale_join(
         &self,
@@ -8021,7 +8021,7 @@ pub struct Removed {
     /// The number of Sessions that the removal closed.
     pub sessions_closed: u32,
     /// The hostname of a Tailscale machine that stays on its control
-    /// server with a valid key: the logout before the removal failed.
+    /// server with a valid key. The logout before the removal failed.
     pub machine_kept: Option<String>,
 }
 
@@ -8655,7 +8655,7 @@ mod tests {
     use super::*;
 
     /// A node that its prefs keep off reads `stopped` while the profile
-    /// is stopped, and an error while the profile is enabled. Every
+    /// is stopped. It reads an error while the profile is enabled. Every
     /// other state keeps its word, and each state has its registry word.
     ///
     /// Falsification: drop the enabled arm of `stack_state_word`. The

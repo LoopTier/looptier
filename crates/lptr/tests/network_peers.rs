@@ -1057,8 +1057,8 @@ fn lan_easytier_peers_watch_sees_down_and_reconnect() {
 /// The peers of a Tailscale profile show the path of each peer.
 ///
 /// The Controller pings the Target over the tailnet. Within 45 s the
-/// Target row carries PATH `direct` or `relay test` (the embedded DERP
-/// region of the fixture) and LATENCY `-`. The JSON row carries `path`
+/// Target row carries PATH `direct` or `relay test` and LATENCY `-`.
+/// `test` is the embedded DERP region of the fixture. The JSON row carries `path`
 /// `direct` or `relay`, `relay` null or `test`, and `latency_ms` null.
 ///
 /// Falsification: drop the path of `peers_from_status` in
