@@ -1240,7 +1240,29 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "label-login-url",
+    "label-control",
+    "label-health",
+    "label-control-server",
+    "msg-network-login-help",
+    "msg-network-logout-help",
+    "msg-network-login-key-help",
+    "msg-network-login-timeout-help",
+    "msg-network-login-url",
+    "msg-network-login-state",
+    "msg-network-login-done",
+    "msg-network-login-joined",
+    "msg-network-login-hint",
+    "msg-network-logout-done",
+    "msg-network-logout-key-stays",
+    "msg-network-identity-changed",
+    "error-login-failed",
+    "error-login-timeout",
+    "error-logout-failed",
+    "error-needs-auth",
+    "error-control-server-change",
+];
 
 /// Collect the message keys of one Fluent catalog.
 ///
