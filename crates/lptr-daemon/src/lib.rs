@@ -271,9 +271,9 @@ const NODE_POLL_STEP: Duration = Duration::from_millis(200);
 /// Wait until a Tailscale node that just started reaches a settled
 /// state, and keep it.
 ///
-/// Three nodes stay: a joined node, a node that waits for the
-/// approval of an admin, and a node that needs a login and holds a
-/// login URL. The person acts next. A node that needs a login has no URL until its
+/// A joined node stays. So does a node that waits for the approval of
+/// an admin. So does a node that needs a login and holds a login URL.
+/// The person acts next. A node that needs a login has no URL until its
 /// control server answers, so it waits on. A node that reports an
 /// error waits on too: its control server can come back. A node that
 /// has not settled at `deadline` closes. The answer is then the cause:
