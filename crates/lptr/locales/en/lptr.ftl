@@ -208,6 +208,7 @@ error-login-failed = login failed: { $detail }
 error-login-timeout = the login did not end within { $secs } seconds. The login stays in flight. Run `lptr network show { $name }` to read the login URL.
 error-logout-failed = logout failed: { $detail }. The node key stays valid on the control server.
 error-needs-auth = the network "{ $name }" is { $state }. Run `lptr network login { $name }` to log in.
+msg-network-set-hostname-help = The new hostname of a Tailscale node. The node takes it live, and its Sessions stay.
 error-control-server-change = the control server of a network cannot change. Run `lptr network logout` and then `lptr network login`, or run `lptr network remove` and then `lptr network add`.
 
 # -- SAS emoji names (64 entries, protocol v1) --

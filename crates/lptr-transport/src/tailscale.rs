@@ -442,20 +442,24 @@ const LOGIN_ERROR_PREFIX: &str = "You are logged out. The last login error was:"
 /// prefs do not want it to run. The other states map to an error with
 /// a reason.
 ///
-/// A login error in the health list wins over the backend state. The
-/// node then reads as an error with that text, whatever its state.
+/// A login error in the health list wins over every backend state but
+/// "Running". The node then reads as an error with that text. A running
+/// node keeps its tailnet when its control server goes away. It then
+/// stays joined, and its health texts name the login error.
 ///
 /// Known gap: the node reports "Starting" both for a slow join and for
 /// a control server that went away after the login. The status offers
 /// no field that separates the two, so such a node keeps the join state.
 fn state_from_status(status: &serde_json::Value) -> StackState {
-    if let Some(text) = login_error(status) {
-        return StackState::Error(text);
-    }
     let backend = status
         .get("BackendState")
         .and_then(|v| v.as_str())
         .unwrap_or("NoState");
+    if backend != "Running"
+        && let Some(text) = login_error(status)
+    {
+        return StackState::Error(text);
+    }
     match backend {
         "Running" => StackState::Joined,
         // "NoState" means the backend holds no profile yet. Both
@@ -3035,6 +3039,7 @@ fn up_node(sd: TailscaleHandle, log: &Arc<NodeLog>, context: &str) -> Result<(),
             source: std::io::Error::other(join_failure_text(&errmsg(sd), log)),
         });
     }
+    lptr_log::emit!(target: "lptr::tsnet", lptr_log::catalog::NODE_SERVER_STARTED);
     Ok(())
 }
 
@@ -3070,6 +3075,7 @@ fn start_node(
             source: std::io::Error::other(join_failure_text(&errmsg(sd), log)),
         });
     }
+    lptr_log::emit!(target: "lptr::tsnet", lptr_log::catalog::NODE_SERVER_STARTED);
     Ok(())
 }
 
@@ -3802,6 +3808,14 @@ fn close_node_handle(sd: TailscaleHandle, listener: &Mutex<ListenerState>) {
     // takes the node out of the table, so a second close finds
     // nothing and reports EBADF.
     unsafe { tailscale_close_always(sd) };
+    // The close of the server leaves no other mark on this side. The
+    // debug line carries the count, so a reader of the log tells a kept
+    // node from a closed one.
+    lptr_log::emit!(
+        target: "lptr::tsnet",
+        lptr_log::catalog::NODE_SERVER_CLOSED,
+        closes = server_closes()
+    );
 }
 
 /// Wrap a libtailscale fd in a tokio TcpStream with nonblocking mode.
@@ -3990,7 +4004,7 @@ mod tests {
     }
 
     /// A login error in the health list makes the node an error. The
-    /// error carries the text of the node, whatever its backend state.
+    /// error carries the text of the node. A running node stays joined.
     ///
     /// Falsification: drop the login error check of
     /// `state_from_status`. The state reads `needs-auth` and goes RED.
@@ -4005,6 +4019,9 @@ mod tests {
                 "the login error wins over {backend}"
             );
         }
+        // A running node keeps its tailnet: it stays joined.
+        let running = serde_json::json!({ "BackendState": "Running", "Health": [text] });
+        assert_eq!(state_from_status(&running), StackState::Joined);
         // The plain logged-out text carries no error, so it is no
         // failure: the node waits for a login.
         let plain = serde_json::json!({

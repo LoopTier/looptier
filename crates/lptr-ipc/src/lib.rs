@@ -1260,6 +1260,9 @@ pub struct NetworkSetParams {
     /// The new virtual address (auto or a CIDR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// The new hostname of a Tailscale node. The node takes it live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 impl std::fmt::Debug for NetworkSetParams {
@@ -1270,6 +1273,7 @@ impl std::fmt::Debug for NetworkSetParams {
             .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
             .field("peers", &self.peers)
             .field("address", &self.address)
+            .field("hostname", &self.hostname)
             .finish()
     }
 }
@@ -1300,6 +1304,14 @@ pub struct NetworkLifecycleResult {
     /// commands.
     #[serde(default)]
     pub changed: Vec<String>,
+    /// Whether the logout before a removal failed. The machine then
+    /// stays on the control server with a valid key.
+    #[serde(default)]
+    pub logout_failed: bool,
+    /// The hostname of the machine that stays on the control server,
+    /// when the logout before a removal failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 /// The result of `network_add`.

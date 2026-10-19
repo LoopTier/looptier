@@ -801,6 +801,12 @@ enum NetworkAction {
         /// The new virtual address: "auto" or a CIDR.
         #[arg(long)]
         address: Option<String>,
+        /// The new hostname of a Tailscale node. The node takes it live.
+        #[arg(long)]
+        hostname: Option<String>,
+        /// Refused: the control server of a network cannot change.
+        #[arg(long, hide = true, value_name = "url")]
+        control_server: Option<String>,
     },
     /// Remove a network profile with its state and its route records.
     Remove {
@@ -1192,6 +1198,7 @@ fn localize_network_help(group: clap::Command, cat: &Catalog) -> clap::Command {
                 cat.get("msg-network-set-secret-help"),
             );
             let action = set_arg_help(action, "peer", cat.get("msg-network-set-peer-help"));
+            let action = set_arg_help(action, "hostname", cat.get("msg-network-set-hostname-help"));
             set_arg_help(action, "address", cat.get("msg-network-set-address-help"))
         }
         "add" => action.mut_subcommands(|kind| match kind.get_name() {
@@ -1421,7 +1428,28 @@ fn main() {
                 secret_stdin,
                 peer,
                 address,
-            } => cmd_network_set(&cat, &data_dir, network, name, secret_stdin, peer, address),
+                hostname,
+                control_server,
+            } => {
+                // The node reads its control server at its start only.
+                // A change is a logout and a login, or a new profile.
+                if control_server.is_some() {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("error-control-server-change")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                let fields = SetFields {
+                    name,
+                    secret_stdin,
+                    peer,
+                    address,
+                    hostname,
+                };
+                cmd_network_set(&cat, &data_dir, network, fields)
+            }
             NetworkAction::Remove { network } => {
                 cmd_network_lifecycle(&cat, &data_dir, CMD_NETWORK_REMOVE, network, true)
             }
@@ -4010,6 +4038,20 @@ fn login_exit(
     }
 }
 
+/// The fields of one `network set` call.
+struct SetFields {
+    /// The new display name.
+    name: Option<String>,
+    /// Read the new network secret from stdin.
+    secret_stdin: bool,
+    /// The new peer list.
+    peer: Vec<String>,
+    /// The new virtual address.
+    address: Option<String>,
+    /// The new hostname of a Tailscale node.
+    hostname: Option<String>,
+}
+
 /// `lptr network set <network> [fields]`: change the fields of a
 /// profile and print the changed fields, the restart, and the Session
 /// count.
@@ -4020,12 +4062,17 @@ fn cmd_network_set(
     cat: &Catalog,
     data_dir: &Path,
     network: String,
-    name: Option<String>,
-    secret_stdin: bool,
-    peer: Vec<String>,
-    address: Option<String>,
+    fields: SetFields,
 ) -> Result<(), CliError> {
-    if name.is_none() && !secret_stdin && peer.is_empty() && address.is_none() {
+    let SetFields {
+        name,
+        secret_stdin,
+        peer,
+        address,
+        hostname,
+    } = fields;
+    if name.is_none() && !secret_stdin && peer.is_empty() && address.is_none() && hostname.is_none()
+    {
         eprintln!(
             "{}: {}",
             cat.error_prefix(),
@@ -4052,6 +4099,7 @@ fn cmd_network_set(
         secret: secret.as_deref().map(|s| s.to_string()),
         peers: (!peer.is_empty()).then_some(peer),
         address,
+        hostname,
     })
     .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
     cmd_ipc_with_params(cat, data_dir, CMD_NETWORK_SET, &params, |body| {

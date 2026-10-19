@@ -264,6 +264,199 @@ async fn abandon_tailscale_join(log: Arc<lptr_transport::tailscale::NodeLog>, pr
     }
 }
 
+/// The step of the state polls of a Tailscale node.
+#[cfg(feature = "net-tailscale")]
+const NODE_POLL_STEP: Duration = Duration::from_millis(200);
+
+/// Wait until a Tailscale node that just started reaches a settled
+/// state, and keep it.
+///
+/// A joined node, a node that waits for the approval of an admin, and
+/// a node that needs a login and holds a login URL all stay: the
+/// person acts next. A node that needs a login has no URL until its
+/// control server answers, so it waits on. A node that reports an
+/// error waits on too: its control server can come back. A node that
+/// has not settled at `deadline` closes. The answer is then the cause:
+/// the last error of the node, else the node log.
+#[cfg(feature = "net-tailscale")]
+async fn settle_tailscale_node(
+    stack: Arc<dyn lptr_transport::stack::NetworkStack>,
+    deadline: tokio::time::Instant,
+    log: Option<&lptr_transport::tailscale::NodeLog>,
+    profile_id: &str,
+) -> RejoinResult {
+    use lptr_transport::stack::StackState;
+    loop {
+        let reader = Arc::clone(&stack);
+        let (state, has_url) = tokio::task::spawn_blocking(move || {
+            let has_url = reader.status_detail().is_some_and(|status| {
+                status
+                    .get("AuthURL")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|url| !url.is_empty())
+            });
+            (reader.state_sync(), has_url)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            (
+                StackState::Error(format!("the status read stopped: {e}")),
+                false,
+            )
+        });
+        let failure = match state {
+            StackState::Joined | StackState::WaitingForApproval | StackState::Stopped => {
+                return Ok(stack);
+            }
+            StackState::NeedsAuth if has_url => return Ok(stack),
+            StackState::Error(cause) if tokio::time::Instant::now() >= deadline => Some(cause),
+            StackState::Joining | StackState::NeedsAuth
+                if tokio::time::Instant::now() >= deadline =>
+            {
+                let detail = format!(
+                    "the network did not answer within {} seconds",
+                    NETWORK_JOIN_DEADLINE.as_secs()
+                );
+                Some(match log {
+                    Some(log) => lptr_transport::tailscale::with_cause(&detail, log),
+                    None => detail,
+                })
+            }
+            StackState::Joining | StackState::NeedsAuth | StackState::Error(_) => None,
+        };
+        if let Some(cause) = failure {
+            if tokio::time::timeout(NETWORK_CLOSE_DEADLINE, stack.close())
+                .await
+                .is_err()
+            {
+                lptr_log::emit!(
+                    lptr_log::catalog::OVERLAY_STACK_PAST_DEADLINE,
+                    profile = profile_id
+                );
+            }
+            return Err(cause);
+        }
+        tokio::time::sleep(NODE_POLL_STEP).await;
+    }
+}
+
+/// The state file of an embedded Tailscale node in its state folder
+/// (`tsnet.go`, the state store of the server).
+const TAILSCALE_STATE_FILE: &str = "tailscaled.state";
+
+/// The step of the state polls of a lifecycle command.
+const LIFECYCLE_POLL_STEP: Duration = Duration::from_millis(200);
+
+/// The bound of one prefs edit of a node.
+const PREFS_EDIT_BOUND: Duration = Duration::from_secs(10);
+
+/// Turn the node of a stack on or off through its prefs.
+///
+/// The edit runs on a blocking thread under [`PREFS_EDIT_BOUND`]. The
+/// answer is the cause of a failure.
+async fn set_want_running(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    want: bool,
+) -> Result<(), String> {
+    let prefs = lptr_transport::stack::NodePrefs {
+        want_running: Some(want),
+        ..Default::default()
+    };
+    edit_node_prefs(stack, prefs).await
+}
+
+/// Apply one prefs edit to the node of a stack.
+///
+/// The edit runs on a blocking thread under [`PREFS_EDIT_BOUND`]. The
+/// answer is the cause of a failure.
+pub(crate) async fn edit_node_prefs(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    prefs: lptr_transport::stack::NodePrefs,
+) -> Result<(), String> {
+    let editor = Arc::clone(stack);
+    let call = tokio::task::spawn_blocking(move || editor.edit_prefs(&prefs, PREFS_EDIT_BOUND));
+    match tokio::time::timeout(PREFS_EDIT_BOUND + Duration::from_secs(1), call).await {
+        Ok(Ok(result)) => result.map_err(|e| e.to_string()),
+        Ok(Err(e)) => Err(format!("the prefs edit stopped: {e}")),
+        Err(_) => Err(format!(
+            "the node did not take the prefs within {} seconds",
+            PREFS_EDIT_BOUND.as_secs()
+        )),
+    }
+}
+
+/// The cause of a node that did not join inside its deadline.
+///
+/// The cause is the error text of the node, else its health texts,
+/// else its control line (`control: disconnected`).
+async fn join_cause(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    state: &lptr_transport::stack::StackState,
+) -> String {
+    let deadline = format!(
+        "the node did not join within {} seconds",
+        NETWORK_JOIN_DEADLINE.as_secs()
+    );
+    if let lptr_transport::stack::StackState::Error(cause) = state {
+        return format!("{deadline}: {cause}");
+    }
+    let reader = Arc::clone(stack);
+    let status = tokio::task::spawn_blocking(move || reader.status_detail())
+        .await
+        .ok()
+        .flatten();
+    let health: Vec<String> = status
+        .as_ref()
+        .and_then(|json| json.get("Health"))
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !health.is_empty() {
+        return format!("{deadline}: {}", health.join("; "));
+    }
+    let online = status
+        .as_ref()
+        .and_then(|json| json.get("Self"))
+        .and_then(|own| own.get("Online"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let control = if online { "connected" } else { "disconnected" };
+    format!("{deadline}: control: {control}")
+}
+
+/// The registry state of one stack state.
+pub(crate) fn network_state_of(state: &lptr_transport::stack::StackState) -> network::NetworkState {
+    use lptr_transport::stack::StackState;
+    match state {
+        StackState::Joined => network::NetworkState::Joined,
+        StackState::Joining => network::NetworkState::Joining,
+        StackState::NeedsAuth => network::NetworkState::NeedsAuth,
+        StackState::WaitingForApproval => network::NetworkState::WaitingForApproval,
+        StackState::Stopped => network::NetworkState::Stopped,
+        StackState::Error(_) => network::NetworkState::Error,
+    }
+}
+
+/// The state word of one stack state for a profile with its enabled
+/// flag.
+///
+/// A node that its prefs keep off reads `stopped` while the profile is
+/// stopped. With the enabled flag set, the same node reads as an error:
+/// nothing turned it off on purpose.
+pub(crate) fn stack_state_word(state: &lptr_transport::stack::StackState, enabled: bool) -> String {
+    match state {
+        lptr_transport::stack::StackState::Stopped if enabled => {
+            "error: the node is stopped".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Errors from the daemon startup path.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -3414,8 +3607,19 @@ impl Daemon {
                     if !self.install_stack(&profile.id, &stack) {
                         return Err(ProfileStartError::ShuttingDown);
                     }
+                    // A Tailscale node starts without the tailnet wait.
+                    // Its settled state, such as `needs-auth`, goes to
+                    // the registry.
+                    let state = if profile.network_type == network::NetworkType::Tailscale {
+                        let reader = Arc::clone(&stack);
+                        tokio::task::spawn_blocking(move || network_state_of(&reader.state_sync()))
+                            .await
+                            .unwrap_or(network::NetworkState::Joining)
+                    } else {
+                        network::NetworkState::Joining
+                    };
                     if let Ok(mut reg) = self.network_registry().lock() {
-                        reg.set_state(&profile.id, network::NetworkState::Joining, None);
+                        reg.set_state(&profile.id, state, None);
                     }
                     Ok(())
                 }
@@ -3528,7 +3732,10 @@ impl Daemon {
                         let log = join_log.unwrap_or_else(|| {
                             Arc::new(lptr_transport::tailscale::NodeLog::new(&url))
                         });
-                        lptr_transport::tailscale::TailscaleNode::rejoin_with_log(
+                        // The node starts without the tailnet wait. The
+                        // caller waits for a settled state: a node that
+                        // needs a login then stays.
+                        lptr_transport::tailscale::TailscaleNode::start_with_log(
                             state_dir, &url, &host, log,
                         )
                         .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
@@ -3565,43 +3772,46 @@ impl Daemon {
         // The vendored Tailscale up call offers no cancel
         // point of its own. The deadline arm therefore closes
         // the node of the abandoned rejoin.
-        Ok(
-            match tokio::time::timeout(NETWORK_JOIN_DEADLINE, handle).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    // The blocking task stopped, so nothing owns
-                    // the node of the rejoin. Close it through the
-                    // record.
-                    #[cfg(feature = "net-tailscale")]
-                    if let Some(log) = node_log.clone() {
-                        abandon_tailscale_join(log, &profile.id).await;
-                    }
-                    Err(format!("the join task stopped: {e}"))
+        let deadline = tokio::time::Instant::now() + NETWORK_JOIN_DEADLINE;
+        Ok(match tokio::time::timeout_at(deadline, handle).await {
+            #[cfg(feature = "net-tailscale")]
+            Ok(Ok(Ok(stack))) if profile.network_type == network::NetworkType::Tailscale => {
+                settle_tailscale_node(stack, deadline, node_log.as_deref(), &profile.id).await
+            }
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                // The blocking task stopped, so nothing owns
+                // the node of the rejoin. Close it through the
+                // record.
+                #[cfg(feature = "net-tailscale")]
+                if let Some(log) = node_log.clone() {
+                    abandon_tailscale_join(log, &profile.id).await;
                 }
-                Err(_) => {
-                    let detail = format!(
-                        "the network did not answer within {} seconds",
-                        NETWORK_JOIN_DEADLINE.as_secs()
-                    );
-                    // The rejoin thread still runs. Read the shared
-                    // node log record for the cause instead of
-                    // waiting for the thread.
-                    #[cfg(feature = "net-tailscale")]
-                    let detail = match node_log.as_deref() {
-                        Some(log) => lptr_transport::tailscale::with_cause(&detail, log),
-                        None => detail,
-                    };
-                    // Close the node of the abandoned rejoin. The
-                    // overlay cancels the rejoin call, so the
-                    // blocking thread and its log reader end.
-                    #[cfg(feature = "net-tailscale")]
-                    if let Some(log) = node_log {
-                        abandon_tailscale_join(log, &profile.id).await;
-                    }
-                    Err(detail)
+                Err(format!("the join task stopped: {e}"))
+            }
+            Err(_) => {
+                let detail = format!(
+                    "the network did not answer within {} seconds",
+                    NETWORK_JOIN_DEADLINE.as_secs()
+                );
+                // The rejoin thread still runs. Read the shared
+                // node log record for the cause instead of
+                // waiting for the thread.
+                #[cfg(feature = "net-tailscale")]
+                let detail = match node_log.as_deref() {
+                    Some(log) => lptr_transport::tailscale::with_cause(&detail, log),
+                    None => detail,
+                };
+                // Close the node of the abandoned rejoin. The
+                // overlay cancels the rejoin call, so the
+                // blocking thread and its log reader end.
+                #[cfg(feature = "net-tailscale")]
+                if let Some(log) = node_log {
+                    abandon_tailscale_join(log, &profile.id).await;
                 }
-            },
-        )
+                Err(detail)
+            }
+        })
     }
 
     /// Close the stack of one profile and drop its peer rows.
@@ -3677,33 +3887,76 @@ impl Daemon {
             .is_ok_and(|os| os.stacks.contains_key(profile_id))
     }
 
-    /// Stop one profile: close its Sessions, close its stack, record
-    /// the stopped state, and clear the enabled flag.
+    /// Report whether one profile is a Tailscale profile.
+    fn is_tailscale(&self, profile_id: &str) -> bool {
+        self.network_registry()
+            .lock()
+            .ok()
+            .and_then(|reg| {
+                reg.file_profile(profile_id)
+                    .map(|fp| fp.profile_type == network::NetworkType::Tailscale)
+            })
+            .unwrap_or(false)
+    }
+
+    /// The stack of one profile, if the overlay state holds one.
+    fn stack_of(&self, profile_id: &str) -> Option<Arc<dyn lptr_transport::stack::NetworkStack>> {
+        self.overlay_state
+            .lock()
+            .ok()
+            .and_then(|os| os.stacks.get(profile_id).cloned())
+    }
+
+    /// Stop one profile: close its Sessions, stop its node, record the
+    /// stopped state, and clear the enabled flag.
     ///
     /// The call holds the lifecycle lock of the profile. A stopped
-    /// profile without a stack changes nothing. The Session close
-    /// waits for the end of the connections under
-    /// [`SESSION_STOP_WAIT`]. The peer then reads the end before the
-    /// stack goes. The answer is the number of Sessions that the stop
-    /// closed. A profile without a stack keeps the same path, so a
-    /// profile in the error state stops too.
+    /// profile changes nothing. The Session close waits for the end of
+    /// the connections under [`SESSION_STOP_WAIT`]. The peer then reads
+    /// the end before the node stops. The answer is the number of
+    /// Sessions that the stop closed. A profile without a stack keeps
+    /// the same path, so a profile in the error state stops too.
+    ///
+    /// A Tailscale node stays: its prefs turn it off, and it keeps its
+    /// keys (`tailscale down`). Its next report carries no peer. Every
+    /// other stack closes. A Tailscale node that refuses the prefs edit
+    /// closes as well, so the stop always holds.
     pub async fn stop_profile(self: &Arc<Self>, profile_id: &str) -> Result<u32, String> {
         let lock = self.profile_lock(profile_id);
         let _guard = lock.lock().await;
-        if !self.profile_enabled(profile_id)? && !self.has_stack(profile_id) {
+        let kept = if self.is_tailscale(profile_id) {
+            self.stack_of(profile_id)
+        } else {
+            None
+        };
+        if !self.profile_enabled(profile_id)? && (kept.is_some() || !self.has_stack(profile_id)) {
             return Ok(0);
         }
         let closed = self
             .close_sessions_of_profile(profile_id, SESSION_STOP_WAIT)
             .await
             .map_err(|e| e.to_string())?;
-        self.close_profile_stack(profile_id, "stopped").await;
+        match kept {
+            Some(stack) => {
+                if let Err(e) = set_want_running(&stack, false).await {
+                    lptr_log::emit!(
+                        lptr_log::catalog::PROFILE_PREFS_EDIT_FAILED,
+                        profile = profile_id,
+                        error = e
+                    );
+                    self.close_profile_stack(profile_id, "stopped").await;
+                }
+            }
+            None => {
+                self.close_profile_stack(profile_id, "stopped").await;
+            }
+        }
         let mut reg = self
             .network_registry()
             .lock()
             .map_err(|_| "lock poisoned".to_string())?;
-        // The state is the truth of the memory: no stack runs. The
-        // flag write can fail, and the state still reads stopped.
+        // The state is the truth of the memory: no node runs. The flag
+        // write can fail, and the state still reads stopped.
         reg.set_state(profile_id, network::NetworkState::Stopped, None);
         reg.set_enabled(profile_id, false)
             .map_err(|e| format!("registry write: {e}"))?;
@@ -3718,19 +3971,116 @@ impl Daemon {
     /// Start one profile: set the enabled flag and start its stack.
     ///
     /// The call holds the lifecycle lock of the profile. A profile with
-    /// a running stack changes nothing and answers
+    /// a running stack and the flag changes nothing and answers
     /// [`StartOutcome::Running`]. A profile with the flag but no stack,
     /// after a failed start, starts again. On success the state reads
     /// joining. On failure the flag stays set, the state reads error,
     /// and the answer names the cause.
+    ///
+    /// A Tailscale profile waits for the joined state under
+    /// [`NETWORK_JOIN_DEADLINE`]. A kept node gets its prefs back on; a
+    /// profile without a node starts it from its state folder. A node
+    /// that needs a login answers [`StartOutcome::NeedsAuth`].
     pub async fn start_profile(self: &Arc<Self>, profile_id: &str) -> Result<StartOutcome, String> {
         let lock = self.profile_lock(profile_id);
         let _guard = lock.lock().await;
+        if self.is_tailscale(profile_id) {
+            return self.start_tailscale_locked(profile_id).await;
+        }
         if self.has_stack(profile_id) {
             return Ok(StartOutcome::Running);
         }
         self.start_stack_locked(profile_id).await?;
         Ok(StartOutcome::Started)
+    }
+
+    /// Start one Tailscale profile and wait for its join.
+    ///
+    /// The caller holds the lifecycle lock of the profile.
+    async fn start_tailscale_locked(
+        self: &Arc<Self>,
+        profile_id: &str,
+    ) -> Result<StartOutcome, String> {
+        let deadline = tokio::time::Instant::now() + NETWORK_JOIN_DEADLINE;
+        let stack = match self.stack_of(profile_id) {
+            Some(stack) => {
+                if self.profile_enabled(profile_id)? {
+                    return Ok(StartOutcome::Running);
+                }
+                self.network_registry()
+                    .lock()
+                    .map_err(|_| "lock poisoned".to_string())?
+                    .set_enabled(profile_id, true)
+                    .map_err(|e| format!("registry write: {e}"))?;
+                set_want_running(&stack, true).await?;
+                lptr_log::emit!(lptr_log::catalog::PROFILE_RESUMED, profile = profile_id);
+                stack
+            }
+            None => {
+                self.start_stack_locked(profile_id).await?;
+                self.stack_of(profile_id)
+                    .ok_or_else(|| "the node left the Service".to_string())?
+            }
+        };
+        self.wait_for_tailscale_join(profile_id, &stack, deadline)
+            .await
+    }
+
+    /// Wait until a Tailscale node joins, or until `deadline`.
+    ///
+    /// The node counts as joined when it runs and its control server
+    /// answers its map poll (`Self.Online`). A node that resumes from a
+    /// stop runs on its old map at once. Only the control server knows
+    /// that its key expired meanwhile. A node that needs a login or the
+    /// approval of an admin ends the
+    /// wait with [`StartOutcome::NeedsAuth`], and the registry records
+    /// that state. A node that fails stays in the wait: its control
+    /// server can come back. At the deadline the answer is the cause:
+    /// the error text of the node, its health texts, or its control
+    /// line.
+    async fn wait_for_tailscale_join(
+        &self,
+        profile_id: &str,
+        stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+        deadline: tokio::time::Instant,
+    ) -> Result<StartOutcome, String> {
+        use lptr_transport::stack::StackState;
+        loop {
+            let reader = Arc::clone(stack);
+            let (state, online) = tokio::task::spawn_blocking(move || {
+                let online = reader.status_detail().is_some_and(|status| {
+                    status
+                        .get("Self")
+                        .and_then(|own| own.get("Online"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                });
+                (reader.state_sync(), online)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    StackState::Error(format!("the status read stopped: {e}")),
+                    false,
+                )
+            });
+            match &state {
+                StackState::Joined if online => return Ok(StartOutcome::Joined),
+                StackState::NeedsAuth | StackState::WaitingForApproval => {
+                    if let Ok(mut reg) = self.network_registry().lock() {
+                        reg.set_state(profile_id, network_state_of(&state), None);
+                    }
+                    return Ok(StartOutcome::NeedsAuth {
+                        state: state.to_string(),
+                    });
+                }
+                _ if tokio::time::Instant::now() >= deadline => {
+                    return Err(join_cause(stack, &state).await);
+                }
+                _ => {}
+            }
+            tokio::time::sleep(LIFECYCLE_POLL_STEP).await;
+        }
     }
 
     /// Set the enabled flag and start the stack of one profile.
@@ -3780,19 +4130,55 @@ impl Daemon {
     ///
     /// The call holds the lifecycle lock of the profile. A stopped
     /// profile changes nothing and answers `None`. The answer is else
-    /// the number of Sessions that the restart closed. A failed start
-    /// leaves the flag set, records the error state, and names the
-    /// cause. The peers see a leave and a join.
+    /// the number of Sessions that the restart closed, with the outcome
+    /// of the start. A failed start leaves the flag set, records the
+    /// error state, and names the cause. The peers see a leave and a
+    /// join.
+    ///
+    /// A Tailscale node stays. Its prefs turn it off and on again, and
+    /// the node logs in to its control server again. A profile without
+    /// a node starts it, as `up` does. The call then waits for the
+    /// joined state, as `up` does.
     pub async fn restart_profile(
         self: &Arc<Self>,
         profile_id: &str,
-    ) -> Result<Option<u32>, String> {
+    ) -> Result<Option<Restarted>, String> {
         let lock = self.profile_lock(profile_id);
         let _guard = lock.lock().await;
         if !self.profile_enabled(profile_id)? {
             return Ok(None);
         }
-        self.restart_locked(profile_id).await.map(Some)
+        if !self.is_tailscale(profile_id) {
+            let closed = self.restart_locked(profile_id).await?;
+            return Ok(Some(Restarted {
+                sessions_closed: closed,
+                outcome: StartOutcome::Started,
+            }));
+        }
+        let deadline = tokio::time::Instant::now() + NETWORK_JOIN_DEADLINE;
+        let closed = self
+            .close_sessions_of_profile(profile_id, SESSION_STOP_WAIT)
+            .await
+            .map_err(|e| e.to_string())?;
+        let stack = match self.stack_of(profile_id) {
+            Some(stack) => {
+                set_want_running(&stack, false).await?;
+                set_want_running(&stack, true).await?;
+                stack
+            }
+            None => {
+                self.start_stack_locked(profile_id).await?;
+                self.stack_of(profile_id)
+                    .ok_or_else(|| "the node left the Service".to_string())?
+            }
+        };
+        let outcome = self
+            .wait_for_tailscale_join(profile_id, &stack, deadline)
+            .await?;
+        Ok(Some(Restarted {
+            sessions_closed: closed,
+            outcome,
+        }))
     }
 
     /// Run the three steps of a restart.
@@ -3851,7 +4237,7 @@ impl Daemon {
                 })?;
                 changed.push("name".to_string());
             }
-            if changes.peers.is_some() || changes.address.is_some() {
+            if changes.peers.is_some() || changes.address.is_some() || changes.hostname.is_some() {
                 // A file entry can hold params of another shape. An
                 // object takes their place, so the field writes below
                 // cannot panic.
@@ -3871,6 +4257,10 @@ impl Daemon {
                     params["address"] = serde_json::Value::String(address);
                     changed.push("address".to_string());
                 }
+                if let Some(hostname) = &changes.hostname {
+                    params["hostname"] = serde_json::Value::String(hostname.clone());
+                    changed.push("hostname".to_string());
+                }
                 reg.update_params(profile_id, Some(params))
                     .map_err(|e| SetError::Failed(format!("registry write: {e}")))?;
             }
@@ -3887,6 +4277,25 @@ impl Daemon {
             profile = profile_id,
             fields = changed.join(", ")
         );
+        // A Tailscale node takes its new hostname live through its
+        // prefs: it sends new host info to its control server. Its
+        // Sessions stay, and no restart runs. Every other stack restarts,
+        // so the instance reads the new values.
+        if self.is_tailscale(profile_id) {
+            if let (Some(hostname), Some(stack)) = (changes.hostname, self.stack_of(profile_id)) {
+                let prefs = lptr_transport::stack::NodePrefs {
+                    hostname: Some(hostname),
+                    ..Default::default()
+                };
+                edit_node_prefs(&stack, prefs)
+                    .await
+                    .map_err(|e| SetError::Failed(format!("the hostname edit failed: {e}")))?;
+            }
+            return Ok(SetOutcome {
+                changed,
+                restarted: None,
+            });
+        }
         let restarted = if self.has_stack(profile_id) {
             Some(
                 self.restart_locked(profile_id)
@@ -3907,14 +4316,19 @@ impl Daemon {
     /// removal runs under the lock of the route records. It publishes
     /// the hint change of each Device that lost a hint. The answer is
     /// the number of Sessions that the removal closed.
-    pub async fn remove_profile(self: &Arc<Self>, profile_id: &str) -> Result<u32, String> {
+    pub async fn remove_profile(self: &Arc<Self>, profile_id: &str) -> Result<Removed, String> {
         let lock = self.profile_lock(profile_id);
-        let closed = {
+        let (closed, machine_kept) = {
             let _guard = lock.lock().await;
             let closed = self
                 .close_sessions_of_profile(profile_id, SESSION_STOP_WAIT)
                 .await
                 .map_err(|e| e.to_string())?;
+            let machine_kept = if self.is_tailscale(profile_id) {
+                self.logout_before_removal(profile_id).await
+            } else {
+                None
+            };
             self.close_profile_stack(profile_id, "stopped").await;
             let data_dir = {
                 let mut reg = self
@@ -3937,7 +4351,7 @@ impl Daemon {
                 );
             }
             self.remove_profile_hints(profile_id).await;
-            closed
+            (closed, machine_kept)
         };
         self.drop_profile_lock(profile_id);
         lptr_log::emit!(
@@ -3945,7 +4359,63 @@ impl Daemon {
             profile = profile_id,
             sessions = closed
         );
-        Ok(closed)
+        Ok(Removed {
+            sessions_closed: closed,
+            machine_kept,
+        })
+    }
+
+    /// Log the node of a Tailscale profile out before its removal.
+    ///
+    /// The logout is best effort and runs under
+    /// [`NETWORK_CLOSE_DEADLINE`]. The answer is the hostname of a
+    /// machine that stays on the control server with a valid key. That
+    /// is the case when the logout fails. It is also the case for a
+    /// profile without a node whose state folder holds a node state. A
+    /// build without the Tailscale stack runs no logout and names no
+    /// machine.
+    async fn logout_before_removal(&self, profile_id: &str) -> Option<String> {
+        if !cfg!(feature = "net-tailscale") {
+            return None;
+        }
+        let (params, data_dir) = {
+            let reg = self.network_registry().lock().ok()?;
+            (
+                reg.file_profile(profile_id)
+                    .and_then(|fp| fp.params.clone())
+                    .unwrap_or_default(),
+                reg.data_dir().to_path_buf(),
+            )
+        };
+        let hostname = tailscale_target(&params).1;
+        let Some(stack) = self.stack_of(profile_id) else {
+            let state = data_dir
+                .join("net")
+                .join(profile_id)
+                .join(TAILSCALE_STATE_FILE);
+            return state.exists().then_some(hostname);
+        };
+        let caller = Arc::clone(&stack);
+        let call = tokio::task::spawn_blocking(move || caller.logout(NETWORK_CLOSE_DEADLINE));
+        let outcome = match tokio::time::timeout(NETWORK_CLOSE_DEADLINE, call).await {
+            Ok(Ok(result)) => result.map_err(|e| e.to_string()),
+            Ok(Err(e)) => Err(format!("the logout task stopped: {e}")),
+            Err(_) => Err(format!(
+                "the control server did not answer within {} seconds",
+                NETWORK_CLOSE_DEADLINE.as_secs()
+            )),
+        };
+        match outcome {
+            Ok(()) => None,
+            Err(e) => {
+                lptr_log::emit!(
+                    lptr_log::catalog::PROFILE_LOGOUT_FAILED,
+                    profile = profile_id,
+                    error = e
+                );
+                Some(hostname)
+            }
+        }
     }
 
     /// Drop the lifecycle lock of a removed profile.
@@ -7416,12 +7886,29 @@ enum ProfileStartError {
 }
 
 /// The outcome of [`Daemon::start_profile`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartOutcome {
     /// The profile had no stack, and its stack started.
     Started,
     /// The profile had a running stack, so nothing changed.
     Running,
+    /// The node of the profile joined its network.
+    Joined,
+    /// The node of the profile needs a login or the approval of an
+    /// admin. The value is the state word.
+    NeedsAuth {
+        /// The state word: `needs-auth` or `waiting-for-approval`.
+        state: String,
+    },
+}
+
+/// The outcome of [`Daemon::restart_profile`] on an enabled profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restarted {
+    /// The number of Sessions that the restart closed.
+    pub sessions_closed: u32,
+    /// The outcome of the start after the close.
+    pub outcome: StartOutcome,
 }
 
 /// The field changes of [`Daemon::set_profile`]. A field that is
@@ -7436,6 +7923,8 @@ pub struct ProfileChanges {
     pub peers: Option<Vec<String>>,
     /// The new virtual address: `auto` or a CIDR.
     pub address: Option<String>,
+    /// The new hostname of a Tailscale node.
+    pub hostname: Option<String>,
 }
 
 impl ProfileChanges {
@@ -7445,14 +7934,30 @@ impl ProfileChanges {
             && self.secret.is_none()
             && self.peers.is_none()
             && self.address.is_none()
+            && self.hostname.is_none()
     }
 
     /// Check the new values before any write.
     ///
-    /// The rules are those of [`check_stack_values`].
+    /// The rules of the secret and the address are those of
+    /// [`check_stack_values`]. A hostname is one word of visible
+    /// characters.
     fn check_values(&self) -> Result<(), SetError> {
         check_stack_values(self.secret.as_deref(), self.address.as_deref())
-            .map_err(|(field, detail)| SetError::InvalidValue { field, detail })
+            .map_err(|(field, detail)| SetError::InvalidValue { field, detail })?;
+        if let Some(hostname) = &self.hostname
+            && (hostname.is_empty()
+                || hostname
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(SetError::InvalidValue {
+                field: "hostname",
+                detail: "the value is empty, or it holds a space or a control character"
+                    .to_string(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -7505,8 +8010,19 @@ impl std::fmt::Debug for ProfileChanges {
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("peers", &self.peers)
             .field("address", &self.address)
+            .field("hostname", &self.hostname)
             .finish()
     }
+}
+
+/// The outcome of [`Daemon::remove_profile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    /// The number of Sessions that the removal closed.
+    pub sessions_closed: u32,
+    /// The hostname of a Tailscale machine that stays on its control
+    /// server with a valid key: the logout before the removal failed.
+    pub machine_kept: Option<String>,
 }
 
 /// The outcome of [`Daemon::set_profile`].
@@ -8137,6 +8653,35 @@ fn platform_can_be_controlled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that its prefs keep off reads `stopped` while the profile
+    /// is stopped, and an error while the profile is enabled. Every
+    /// other state keeps its word, and each state has its registry word.
+    ///
+    /// Falsification: drop the enabled arm of `stack_state_word`. The
+    /// enabled case reads `stopped`, and the error assertion goes RED.
+    #[test]
+    fn the_stopped_word_follows_the_enabled_flag() {
+        use lptr_transport::stack::StackState;
+        assert_eq!(stack_state_word(&StackState::Stopped, false), "stopped");
+        assert_eq!(
+            stack_state_word(&StackState::Stopped, true),
+            "error: the node is stopped"
+        );
+        assert_eq!(stack_state_word(&StackState::Joined, false), "joined");
+        assert_eq!(
+            network_state_of(&StackState::NeedsAuth),
+            network::NetworkState::NeedsAuth
+        );
+        assert_eq!(
+            network_state_of(&StackState::WaitingForApproval),
+            network::NetworkState::WaitingForApproval
+        );
+        assert_eq!(
+            network_state_of(&StackState::Stopped),
+            network::NetworkState::Stopped
+        );
+    }
 
     /// The half-close of a drained Session ends at its bound with a peer
     /// that never closes.
@@ -8777,7 +9322,11 @@ mod tests {
         let stop = stop_behind_the_join(&daemon, &id).await;
         drop(release);
         let restarted = restart.await.unwrap().expect("the restart succeeds");
-        assert_eq!(restarted, Some(0), "the restart ran");
+        assert_eq!(
+            restarted.map(|r| r.sessions_closed),
+            Some(0),
+            "the restart ran"
+        );
         assert_eq!(stop.await.unwrap().expect("the stop succeeds"), 0);
         assert_stopped(&daemon, &id);
     }
@@ -8848,7 +9397,14 @@ mod tests {
         );
         drop(release);
         rejoin.await.unwrap();
-        assert_eq!(remove.await.unwrap().expect("the removal succeeds"), 0);
+        assert_eq!(
+            remove
+                .await
+                .unwrap()
+                .expect("the removal succeeds")
+                .sessions_closed,
+            0
+        );
         assert!(!daemon.has_stack(&id), "the removal closed the new stack");
         let registry = daemon.network_registry().lock().unwrap();
         assert!(registry.file_profile(&id).is_none(), "the profile is gone");
@@ -9014,7 +9570,11 @@ mod tests {
             lptr_log::capture::lines(|| runtime.block_on(daemon.remove_profile(&id)));
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert_eq!(result, Ok(0), "the removal succeeds on the registry");
+        assert_eq!(
+            result.map(|removed| removed.sessions_closed),
+            Ok(0),
+            "the removal succeeds on the registry"
+        );
         assert!(folder.join("secret").exists(), "the secret stays");
         let relative = format!("net/{id}");
         let warned: Vec<&String> = lines

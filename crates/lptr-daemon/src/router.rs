@@ -2452,14 +2452,15 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
         };
         let profiles = reg.profiles();
         let overlay = daemon.overlay_state().lock().ok();
-        let smap: Vec<(usize, Arc<dyn lptr_transport::stack::NetworkStack>)> = profiles
+        let smap: Vec<(usize, Arc<dyn lptr_transport::stack::NetworkStack>, bool)> = profiles
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
+                let enabled = reg.file_profile(&p.id).is_none_or(|fp| fp.enabled);
                 overlay
                     .as_ref()
                     .and_then(|os| os.stacks.get(&p.id).cloned())
-                    .map(|s| (i, s))
+                    .map(|s| (i, s, enabled))
             })
             .collect();
         (profiles, smap)
@@ -2467,11 +2468,17 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
     // The _sync calls block, so run them on blocking threads.
     let mut live: std::collections::HashMap<usize, (String, String)> =
         std::collections::HashMap::new();
-    for (i, stack) in stack_map {
+    for (i, stack, enabled) in stack_map {
         let state_and_addr = tokio::task::spawn_blocking(move || {
-            let st = stack.state_sync().to_string();
-            let addrs = stack.self_addrs_sync();
-            let a = addrs.first().map(|ip| ip.to_string()).unwrap_or_default();
+            let st = crate::stack_state_word(&stack.state_sync(), enabled);
+            // A stopped node keeps its address, but it carries no
+            // traffic, so the list shows none.
+            let a = if st == "stopped" {
+                String::new()
+            } else {
+                let addrs = stack.self_addrs_sync();
+                addrs.first().map(|ip| ip.to_string()).unwrap_or_default()
+            };
             (st, a)
         })
         .await
@@ -2609,12 +2616,18 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 crate::tailscale_target(&file_profile_params.unwrap_or_default());
             let live = match ts_stack {
                 Some(stack) => tokio::task::spawn_blocking(move || {
-                    let ips: Vec<String> = stack
-                        .self_addrs_sync()
-                        .iter()
-                        .map(|a| a.to_string())
-                        .collect();
-                    let state = stack.state_sync().to_string();
+                    let state = crate::stack_state_word(&stack.state_sync(), enabled);
+                    // A stopped node keeps its address, but it carries
+                    // no traffic, so show prints none.
+                    let ips: Vec<String> = if state == "stopped" {
+                        Vec::new()
+                    } else {
+                        stack
+                            .self_addrs_sync()
+                            .iter()
+                            .map(|a| a.to_string())
+                            .collect()
+                    };
                     (state, ips, stack.status_detail())
                 })
                 .await
@@ -2849,11 +2862,14 @@ async fn live_state_word(daemon: &Daemon, profile: &crate::network::NetworkProfi
         .ok()
         .and_then(|os| os.stacks.get(&profile.id).cloned());
     let fallback = profile.state.to_string();
+    let enabled = daemon.profile_enabled(&profile.id).unwrap_or(true);
     match stack {
         // The _sync call blocks, so it runs on a blocking thread.
-        Some(stack) => tokio::task::spawn_blocking(move || stack.state_sync().to_string())
-            .await
-            .unwrap_or(fallback),
+        Some(stack) => tokio::task::spawn_blocking(move || {
+            crate::stack_state_word(&stack.state_sync(), enabled)
+        })
+        .await
+        .unwrap_or(fallback),
         None => fallback,
     }
 }
@@ -2872,6 +2888,8 @@ fn lifecycle_reply(
         sessions_closed,
         restarted,
         changed: Vec::new(),
+        logout_failed: false,
+        hostname: None,
     };
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
@@ -2886,6 +2904,20 @@ fn network_stopped(name: &str) -> ServerMsg {
     ServerMsg::err(IpcError::with_args(
         lptr_ipc::ERR_NETWORK_STOPPED,
         "error-network-stopped",
+        args,
+    ))
+}
+
+/// The needs-auth reply of a node that needs a login.
+///
+/// The line names the state word and `network login`.
+fn needs_auth(name: &str, state: &str) -> ServerMsg {
+    let mut args = BTreeMap::new();
+    args.insert("name".to_string(), name.to_string());
+    args.insert("state".to_string(), state.to_string());
+    ServerMsg::err(IpcError::with_args(
+        ERR_NEEDS_AUTH,
+        "error-needs-auth",
         args,
     ))
 }
@@ -2938,10 +2970,12 @@ async fn handle_network_up(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     };
     match daemon.start_profile(&profile.id).await {
         Ok(crate::StartOutcome::Started) => lifecycle_reply(&profile, "joining", 0, false),
+        Ok(crate::StartOutcome::Joined) => lifecycle_reply(&profile, "joined", 0, false),
         Ok(crate::StartOutcome::Running) => {
             let state = live_state_word(daemon, &profile).await;
             lifecycle_reply(&profile, &state, 0, false)
         }
+        Ok(crate::StartOutcome::NeedsAuth { state }) => needs_auth(&profile.display_name, &state),
         Err(e) => join_failed(e),
     }
 }
@@ -2961,7 +2995,15 @@ async fn handle_network_reconnect(daemon: &Arc<Daemon>, params: &[u8]) -> Server
         Err(msg) => return msg,
     };
     match daemon.restart_profile(&profile.id).await {
-        Ok(Some(closed)) => lifecycle_reply(&profile, "joining", closed, true),
+        Ok(Some(restarted)) => match restarted.outcome {
+            crate::StartOutcome::NeedsAuth { state } => needs_auth(&profile.display_name, &state),
+            crate::StartOutcome::Joined => {
+                lifecycle_reply(&profile, "joined", restarted.sessions_closed, true)
+            }
+            crate::StartOutcome::Started | crate::StartOutcome::Running => {
+                lifecycle_reply(&profile, "joining", restarted.sessions_closed, true)
+            }
+        },
         Ok(None) => network_stopped(&profile.display_name),
         Err(e) => join_failed(e),
     }
@@ -3551,6 +3593,10 @@ fn peer_dial_rows(
 /// stack field of a profile that is not EasyTier are parameter errors.
 /// A name in use is the duplicate-name error. A failed restart is the
 /// join-failed error; the file keeps the change.
+///
+/// A Tailscale profile takes the name and the hostname. The hostname
+/// reaches its node live, and no restart runs. An EasyTier profile
+/// takes no hostname.
 async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let sp: lptr_ipc::NetworkSetParams = match decode_params(params) {
         Ok(v) => v,
@@ -3563,15 +3609,19 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let stack_field = sp.secret.is_some() || sp.peers.is_some() || sp.address.is_some();
     if stack_field && profile.network_type != crate::network::NetworkType::Easytier {
         return invalid_params(format!(
-            "{} takes the name field only",
+            "{} takes the name and the hostname fields only",
             profile.network_type
         ));
+    }
+    if sp.hostname.is_some() && profile.network_type != crate::network::NetworkType::Tailscale {
+        return invalid_params(format!("{} takes no hostname field", profile.network_type));
     }
     let changes = crate::ProfileChanges {
         name: sp.name.clone(),
         secret: sp.secret,
         peers: sp.peers,
         address: sp.address,
+        hostname: sp.hostname,
     };
     match daemon.set_profile(&profile.id, changes).await {
         Ok(outcome) => {
@@ -3586,6 +3636,8 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 sessions_closed: outcome.restarted.unwrap_or(0),
                 restarted: outcome.restarted.is_some(),
                 changed: outcome.changed,
+                logout_failed: false,
+                hostname: None,
             };
             match encode_result(&result) {
                 Ok(body) => ServerMsg::ok_result(body),
@@ -3612,9 +3664,10 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 /// Handle the `network_remove` command.
 ///
 /// The removal closes the Sessions and the stack of the profile. It
-/// drops its entry and its folder, and it deletes its hints. The reply
-/// carries
-/// the Session count. The state word of the reply is `removed`.
+/// drops its entry and its folder, and it deletes its hints. A
+/// Tailscale node logs out first, as far as it can. The reply carries
+/// the Session count. It names a machine that stays on the control
+/// server. The state word of the reply is `removed`.
 async fn handle_network_remove(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
         Ok(v) => v,
@@ -3625,7 +3678,22 @@ async fn handle_network_remove(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
         Err(msg) => return msg,
     };
     match daemon.remove_profile(&profile.id).await {
-        Ok(closed) => lifecycle_reply(&profile, "removed", closed, false),
+        Ok(removed) => {
+            let result = lptr_ipc::NetworkLifecycleResult {
+                id: profile.id.clone(),
+                name: profile.display_name.clone(),
+                state: "removed".to_string(),
+                sessions_closed: removed.sessions_closed,
+                restarted: false,
+                changed: Vec::new(),
+                logout_failed: removed.machine_kept.is_some(),
+                hostname: removed.machine_kept,
+            };
+            match encode_result(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(e) => internal_error(&e),
+            }
+        }
         Err(e) => internal_error(&e),
     }
 }
@@ -3720,10 +3788,11 @@ pub(crate) async fn peers_of_profile(
         .ok()
         .and_then(|os| os.stacks.get(&profile.id).cloned());
     let fallback_state = profile.state.to_string();
+    let enabled = daemon.profile_enabled(&profile.id).unwrap_or(true);
     let (peers, state): (Vec<lptr_ipc::NetworkPeerRow>, String) = match peer_stack {
         Some(stack) => tokio::task::spawn_blocking(move || {
             let rows = peer_rows(stack.peers_sync());
-            (rows, stack.state_sync().to_string())
+            (rows, crate::stack_state_word(&stack.state_sync(), enabled))
         })
         .await
         .unwrap_or_else(|_| (Vec::new(), fallback_state)),
@@ -3735,8 +3804,7 @@ pub(crate) async fn peers_of_profile(
 /// The rows of `network peers` from the peers of one node.
 ///
 /// The path kind goes out as its English word. A node that gives no
-/// path, such as a Tailscale node today, gives `None` in all three
-/// path fields.
+/// path gives `None` in the path and the relay fields.
 pub(crate) fn peer_rows(
     peers: Vec<lptr_transport::stack::OverlayPeer>,
 ) -> Vec<lptr_ipc::NetworkPeerRow> {
@@ -4098,6 +4166,7 @@ mod tests {
             secret: None,
             peers: None,
             address: None,
+            hostname: None,
         }
     }
 

@@ -1262,6 +1262,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-logout-failed",
     "error-needs-auth",
     "error-control-server-change",
+    "msg-network-set-hostname-help",
 ];
 
 /// Collect the message keys of one Fluent catalog.

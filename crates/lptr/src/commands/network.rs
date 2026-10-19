@@ -513,6 +513,18 @@ pub fn print_network_lifecycle(
             )
         );
     }
+    // A removal whose logout failed names the machine that stays on
+    // the control server.
+    if result.logout_failed {
+        println!(
+            "{}",
+            cat.get1(
+                "msg-network-logout-key-stays",
+                "hostname",
+                result.hostname.as_deref().unwrap_or("-")
+            )
+        );
+    }
 }
 
 /// Print the `network add` result.

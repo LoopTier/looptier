@@ -348,6 +348,11 @@ pub const PROFILE_LOGOUT_RESTORE_FAILED: Line = Line::new(
     Level::WARN,
     "profile {profile} kept the prefs of a failed logout: {error}",
 );
+/// A stopped profile with a kept node got its node back on.
+pub const PROFILE_RESUMED: Line = Line::new(Level::INFO, "resumed profile: {profile}");
+/// The prefs edit of the node of a profile failed.
+pub const PROFILE_PREFS_EDIT_FAILED: Line =
+    Line::new(Level::WARN, "profile {profile} kept its prefs: {error}");
 /// A profile changed on request, with the names of the changed fields.
 pub const PROFILE_CHANGED: Line = Line::new(Level::INFO, "changed profile: {profile} ({fields})");
 /// A profile left the registry on request, with the count of its
@@ -457,6 +462,15 @@ pub const CLIENT_CONNECT_FAILED: Line = Line::new(
 /// The close of an overlay node stopped with an error.
 pub const NODE_CLOSE_STOPPED: Line =
     Line::new(Level::WARN, "the close of the node stopped: {error}");
+/// A Tailscale node started its server, with or without the tailnet
+/// wait.
+pub const NODE_SERVER_STARTED: Line = Line::new(Level::DEBUG, "a tsnet server started");
+/// The close of a Tailscale node returned, with the count of the server
+/// closes of the process.
+pub const NODE_SERVER_CLOSED: Line = Line::new(
+    Level::DEBUG,
+    "a tsnet node closed (server closes: {closes})",
+);
 /// A management call of the EasyTier node failed.
 pub const EASYTIER_RPC_FAILED: Line = Line::new(
     Level::DEBUG,
@@ -616,6 +630,8 @@ pub const LINES: &[&Line] = &[
     &PROFILE_SKIPPED_STOPPED,
     &PROFILE_STOPPED,
     &PROFILE_LOGGED_OUT,
+    &PROFILE_RESUMED,
+    &PROFILE_PREFS_EDIT_FAILED,
     &PROFILE_LOGOUT_FAILED,
     &PROFILE_LOGOUT_RESTORE_FAILED,
     &PROFILE_STARTED,
@@ -644,6 +660,8 @@ pub const LINES: &[&Line] = &[
     &IPC_CLIENT_ENDED_LINK,
     &HOLDER_UNAVAILABLE,
     &NODE_CLOSE_STOPPED,
+    &NODE_SERVER_STARTED,
+    &NODE_SERVER_CLOSED,
     &EASYTIER_RPC_FAILED,
     &DISCOVERY_LOST,
     &DISCOVERY_RESTORED,
