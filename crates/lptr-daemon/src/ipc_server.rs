@@ -269,6 +269,8 @@ async fn handle_one_request(
                 crate::clipboard::handle_watch_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_RESULT {
                 handle_terminal_result_flow(daemon, &params, reader, &mut writer).await?;
+            } else if cmd == CMD_NETWORK_LOGIN {
+                router::handle_network_login_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_WATCH {
                 crate::watch::handle_watch_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_FILE_LS

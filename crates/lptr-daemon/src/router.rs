@@ -62,6 +62,9 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_NETWORK_RECONNECT => handle_network_reconnect(daemon, params).await,
         CMD_NETWORK_SET => handle_network_set(daemon, params).await,
         CMD_NETWORK_REMOVE => handle_network_remove(daemon, params).await,
+        CMD_NETWORK_LOGOUT => handle_network_logout(daemon, params).await,
+        // CMD_NETWORK_LOGIN is handled inline in ipc_server (streaming
+        // reply).
         CMD_PROCESS_LIST => handle_process_list(daemon, params).await,
         CMD_PROCESS_SHOW => handle_process_show(daemon, params).await,
         CMD_PROCESS_STOP => handle_process_stop(daemon, params).await,
@@ -1816,6 +1819,19 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
+    // A Tailscale profile always stores its control server and its
+    // hostname. The Service fills the defaults of the values that the
+    // client left out.
+    let mut ap = ap;
+    if profile_type == crate::network::NetworkType::Tailscale {
+        ap.params = Some(tailscale_add_params(ap.params.take()));
+    }
+    // A Tailscale add without a key starts the node for a login through
+    // the browser.
+    let keyless = profile_type == crate::network::NetworkType::Tailscale
+        && ap.secret.as_deref().is_none_or(str::is_empty);
+    let started = tokio::time::Instant::now();
+
     // Generate a collision-free profile ID from the type prefix and
     // a random suffix using the OS random source.
     let mut rand_bytes = [0u8; 8];
@@ -2007,39 +2023,41 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
     match join_result {
         Ok(stack) => {
-            // Lock first, then check flag, spawn, insert, push -- all
-            // under one guard. The spawned task body never locks
-            // overlay_state, so no deadlock.
-            let inserted = if let Ok(mut os) = daemon.overlay_state().lock() {
-                if os.shutting_down {
-                    false
-                } else {
-                    let handle =
-                        daemon.spawn_overlay_accept(Arc::clone(&stack), profile_id.clone());
-                    os.stacks.insert(profile_id.clone(), Arc::clone(&stack));
-                    if let Some(h) = handle {
-                        os.tasks.push(h);
+            // A node without a key must give its login URL inside the
+            // join deadline. A node that gives none goes, and so does
+            // the profile.
+            let auth_url = if keyless {
+                match wait_for_login_url(&stack, started + crate::NETWORK_JOIN_DEADLINE).await {
+                    Ok(url) => url,
+                    Err(detail) => {
+                        close_stack(&stack, &profile_id).await;
+                        let nd = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
+                        rollback_profile(daemon, &profile_id, nd.as_deref());
+                        return join_failed(detail);
                     }
-                    true
                 }
             } else {
-                false
+                None
             };
-            if !inserted {
+            if !daemon.install_stack(&profile_id, &stack) {
                 let nd = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
                 rollback_profile(daemon, &profile_id, nd.as_deref());
                 return ServerMsg::err(IpcError::simple("shutdown_in_progress", "error-internal"));
             }
-            daemon.follow_peers(&profile_id, &stack);
+            let state = if auth_url.is_some() {
+                crate::network::NetworkState::NeedsAuth
+            } else {
+                crate::network::NetworkState::Joining
+            };
             if let Ok(mut reg) = daemon.network_registry().lock() {
-                reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
+                reg.set_state(&profile_id, state.clone(), None);
             }
 
             let result = lptr_ipc::NetworkAddResult {
                 id: profile_id,
                 name: ap.name,
-                state: "joining".to_string(),
-                auth_url: None,
+                state: state.to_string(),
+                auth_url,
             };
             match encode_result(&result) {
                 Ok(body) => ServerMsg::ok_result(body),
@@ -2115,11 +2133,12 @@ async fn join_added_profile(
                     let control_url = join_params
                         .as_ref()
                         .and_then(|p| p.control_server.as_deref())
-                        .unwrap_or("");
+                        .unwrap_or(crate::DEFAULT_CONTROL_URL);
+                    let default_hostname = crate::default_tailscale_hostname();
                     let hostname = join_params
                         .as_ref()
                         .and_then(|p| p.hostname.as_deref())
-                        .unwrap_or("looptier");
+                        .unwrap_or(&default_hostname);
                     let auth_key = join_secret.as_deref().unwrap_or("");
                     let log = join_log.unwrap_or_else(|| {
                         Arc::new(lptr_transport::tailscale::NodeLog::with_secret(
@@ -2127,13 +2146,24 @@ async fn join_added_profile(
                             auth_key,
                         ))
                     });
-                    lptr_transport::tailscale::TailscaleNode::join_with_log(
-                        state_dir,
-                        control_url,
-                        auth_key,
-                        hostname,
-                        log,
-                    )
+                    // A node without a key starts for a login through the
+                    // browser. It does not wait for the tailnet.
+                    if auth_key.is_empty() {
+                        lptr_transport::tailscale::TailscaleNode::start_with_log(
+                            state_dir,
+                            control_url,
+                            hostname,
+                            log,
+                        )
+                    } else {
+                        lptr_transport::tailscale::TailscaleNode::join_with_log(
+                            state_dir,
+                            control_url,
+                            auth_key,
+                            hostname,
+                            log,
+                        )
+                    }
                     .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
                 }
                 #[cfg(feature = "net-easytier")]
@@ -2206,6 +2236,114 @@ async fn join_added_profile(
                 source: std::io::Error::other(detail),
             })
         }
+    }
+}
+
+/// The Tailscale params of an add with the defaults of the Service.
+///
+/// A missing or empty control server takes the upstream control plane.
+/// A missing or empty hostname takes `<computer-name>-looptier`. The
+/// EasyTier fields stay as the client sent them.
+pub(crate) fn tailscale_add_params(
+    params: Option<lptr_ipc::NetworkAddExtraParams>,
+) -> lptr_ipc::NetworkAddExtraParams {
+    let mut params = params.unwrap_or(lptr_ipc::NetworkAddExtraParams {
+        control_server: None,
+        hostname: None,
+        network_id: None,
+        peer: None,
+        peers: None,
+        address: None,
+    });
+    if params.control_server.as_deref().is_none_or(str::is_empty) {
+        params.control_server = Some(crate::DEFAULT_CONTROL_URL.to_string());
+    }
+    if params.hostname.as_deref().is_none_or(str::is_empty) {
+        params.hostname = Some(crate::default_tailscale_hostname());
+    }
+    params
+}
+
+/// The login position of one Tailscale node, from its status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoginProgress {
+    /// The node holds a login URL.
+    Url(String),
+    /// The node joined the tailnet.
+    Joined,
+    /// The node failed. The text names the cause.
+    Failed(String),
+    /// The node waits for its control server.
+    Waiting,
+}
+
+/// The step of the polls of the login URL.
+const LOGIN_POLL_STEP: Duration = Duration::from_millis(200);
+
+/// Read the login position of one node on a blocking thread.
+async fn login_progress(stack: &Arc<dyn lptr_transport::stack::NetworkStack>) -> LoginProgress {
+    let stack = Arc::clone(stack);
+    tokio::task::spawn_blocking(move || {
+        let state = stack.state_sync();
+        let url = stack
+            .status_detail()
+            .and_then(|status| {
+                status
+                    .get("AuthURL")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|url| !url.is_empty());
+        match (state, url) {
+            (lptr_transport::stack::StackState::Error(cause), _) => LoginProgress::Failed(cause),
+            (_, Some(url)) => LoginProgress::Url(url),
+            (lptr_transport::stack::StackState::Joined, None) => LoginProgress::Joined,
+            _ => LoginProgress::Waiting,
+        }
+    })
+    .await
+    .unwrap_or_else(|e| LoginProgress::Failed(format!("the status read stopped: {e}")))
+}
+
+/// Wait for the login URL of a node until `deadline`.
+///
+/// The answer is the URL, or `None` when the node joined without one.
+/// A node that fails, or that gives no URL before the deadline, gives
+/// the cause.
+async fn wait_for_login_url(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<String>, String> {
+    loop {
+        match login_progress(stack).await {
+            LoginProgress::Url(url) => return Ok(Some(url)),
+            LoginProgress::Joined => return Ok(None),
+            LoginProgress::Failed(cause) => return Err(cause),
+            LoginProgress::Waiting => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the control server gave no login URL within {} seconds",
+                crate::NETWORK_JOIN_DEADLINE.as_secs()
+            ));
+        }
+        tokio::time::sleep(LOGIN_POLL_STEP).await;
+    }
+}
+
+/// Close one stack that never entered the overlay state.
+///
+/// The close runs under the close deadline. A close past the bound gets
+/// the warning of the shutdown, and it runs on by itself.
+async fn close_stack(stack: &Arc<dyn lptr_transport::stack::NetworkStack>, profile_id: &str) {
+    if tokio::time::timeout(crate::NETWORK_CLOSE_DEADLINE, stack.close())
+        .await
+        .is_err()
+    {
+        lptr_log::emit!(
+            lptr_log::catalog::OVERLAY_STACK_PAST_DEADLINE,
+            profile = profile_id
+        );
     }
 }
 
@@ -2462,56 +2600,38 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             })
         }
         crate::network::NetworkType::Tailscale => {
-            // Query the live stack for IPs, state, and tailnet name.
-            // The _sync calls block, so run them on a blocking thread.
-            let ts_stack = daemon
-                .overlay_state()
-                .lock()
-                .ok()
-                .and_then(|os| os.stacks.get(&profile.id).cloned());
+            // Query the live stack for the IPs, the state, and the
+            // status. The _sync calls block, so run them on a blocking
+            // thread.
+            let ts_stack = stack_of(daemon, &profile.id);
             let fallback_state = profile.state.to_string();
-            let (ips, state_word, tailnet_name) = match ts_stack {
+            let (control_server, stored_hostname) =
+                crate::tailscale_target(&file_profile_params.unwrap_or_default());
+            let live = match ts_stack {
                 Some(stack) => tokio::task::spawn_blocking(move || {
-                    let addrs: Vec<String> = stack
+                    let ips: Vec<String> = stack
                         .self_addrs_sync()
                         .iter()
                         .map(|a| a.to_string())
                         .collect();
-                    let st = stack.state_sync().to_string();
-                    let tn = stack
-                        .status_detail()
-                        .and_then(|json| {
-                            json.get("CurrentTailnet")
-                                .and_then(|v| v.get("Name"))
-                                .and_then(|v| v.as_str())
-                                .or_else(|| {
-                                    json.get("CurrentTailnet")
-                                        .and_then(|v| v.get("MagicDNSSuffix"))
-                                        .and_then(|v| v.as_str())
-                                })
-                                .map(|s| s.to_string())
-                        })
-                        .unwrap_or_default();
-                    (addrs, st, tn)
+                    let state = stack.state_sync().to_string();
+                    (state, ips, stack.status_detail())
                 })
                 .await
-                .unwrap_or_else(|_| (Vec::new(), fallback_state, String::new())),
-                None => (Vec::new(), fallback_state, String::new()),
+                .ok(),
+                None => None,
             };
-            lptr_ipc::NetworkShowResult::Tailscale(lptr_ipc::NetworkShowTailscale {
-                network_type: "tailscale".to_string(),
-                state: state_word.clone(),
+            let (state_word, ips, status) = live.unwrap_or((fallback_state, Vec::new(), None));
+            lptr_ipc::NetworkShowResult::Tailscale(tailscale_show(
+                state_word,
                 ips,
-                tailnet_name,
-                auth_state: state_word,
-                endpoint_variant: "embedded".to_string(),
-                enabled,
-                hostname: String::new(),
-                control_server: String::new(),
-                control_connected: false,
-                health: Vec::new(),
-                auth_url: None,
-            })
+                status.as_ref(),
+                TailscaleProfileFacts {
+                    enabled,
+                    hostname: stored_hostname,
+                    control_server,
+                },
+            ))
         }
         crate::network::NetworkType::Easytier => {
             // The _sync calls block, so run them on a blocking thread.
@@ -2608,6 +2728,78 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
+    }
+}
+
+/// The facts of a Tailscale profile from its file entry.
+struct TailscaleProfileFacts {
+    /// The enabled flag.
+    enabled: bool,
+    /// The stored hostname.
+    hostname: String,
+    /// The stored control server.
+    control_server: String,
+}
+
+/// Build the `network show` result of a Tailscale profile.
+///
+/// The state word and the addresses come from the live stack. The
+/// status of the node gives the tailnet name, the map poll of the
+/// control server, the health texts, and the login URL. The hostname
+/// comes from the file entry: before its first map the node reports
+/// the host name of the system. A profile without a node gives the
+/// stored facts alone. The login URL stands only while the node needs
+/// a login.
+fn tailscale_show(
+    state: String,
+    ips: Vec<String>,
+    status: Option<&serde_json::Value>,
+    facts: TailscaleProfileFacts,
+) -> lptr_ipc::NetworkShowTailscale {
+    let text = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let tailnet_name = status
+        .and_then(|json| {
+            let tailnet = json.get("CurrentTailnet");
+            text(tailnet.and_then(|t| t.get("Name")))
+                .or_else(|| text(tailnet.and_then(|t| t.get("MagicDNSSuffix"))))
+        })
+        .unwrap_or_default();
+    let own = status.and_then(|json| json.get("Self"));
+    let control_connected = own
+        .and_then(|s| s.get("Online"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let health = status
+        .and_then(|json| json.get("Health"))
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let auth_url = (state == "needs-auth")
+        .then(|| text(status.and_then(|json| json.get("AuthURL"))))
+        .flatten();
+    lptr_ipc::NetworkShowTailscale {
+        network_type: "tailscale".to_string(),
+        auth_state: state.clone(),
+        state,
+        ips,
+        tailnet_name,
+        endpoint_variant: "embedded".to_string(),
+        enabled: facts.enabled,
+        hostname: facts.hostname,
+        control_server: facts.control_server,
+        control_connected,
+        health,
+        auth_url,
     }
 }
 
@@ -2774,6 +2966,561 @@ async fn handle_network_reconnect(daemon: &Arc<Daemon>, params: &[u8]) -> Server
         Err(e) => join_failed(e),
     }
 }
+
+/// The error of a login command on a profile of another type.
+fn login_needs_tailscale(profile: &crate::network::NetworkProfile) -> ServerMsg {
+    invalid_params(format!(
+        "{} has no login; login and logout serve a tailscale network",
+        profile.network_type
+    ))
+}
+
+/// The error of a login command in a build without the Tailscale stack.
+///
+/// The detail names the absent type, as the start of such a profile
+/// does.
+fn tailscale_not_compiled() -> ServerMsg {
+    join_failed(
+        lptr_transport::TransportError::UnknownNetwork {
+            name: crate::network::NetworkType::Tailscale.to_string(),
+        }
+        .to_string(),
+    )
+}
+
+/// One error reply with one `detail` argument.
+fn error_with_detail(code: &str, key: &str, detail: String) -> ServerMsg {
+    let mut args = BTreeMap::new();
+    args.insert("detail".to_string(), detail);
+    ServerMsg::err(IpcError::with_args(code, key, args))
+}
+
+/// The login-failed reply with its cause.
+fn login_failed(detail: String) -> ServerMsg {
+    error_with_detail(ERR_LOGIN_FAILED, "error-login-failed", detail)
+}
+
+/// The cause of a failed node in a state word.
+///
+/// A state word of a failed node reads `error: <cause>`.
+fn cause_of_state(state: &str) -> String {
+    state.strip_prefix("error: ").unwrap_or(state).to_string()
+}
+
+/// The control server and the hostname of one profile, from its file
+/// entry.
+fn login_target_of(daemon: &Daemon, profile_id: &str) -> (String, String) {
+    let params = daemon
+        .network_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| {
+            reg.file_profile(profile_id)
+                .and_then(|fp| fp.params.clone())
+        })
+        .unwrap_or_default();
+    crate::tailscale_target(&params)
+}
+
+/// The stack of one profile in the overlay state, if any.
+fn stack_of(
+    daemon: &Daemon,
+    profile_id: &str,
+) -> Option<Arc<dyn lptr_transport::stack::NetworkStack>> {
+    daemon
+        .overlay_state()
+        .lock()
+        .ok()
+        .and_then(|os| os.stacks.get(profile_id).cloned())
+}
+
+/// Start the node of a Tailscale profile without the tailnet wait.
+///
+/// The node starts from the state folder of the profile, with the
+/// control server and the hostname of the file entry. The start runs on
+/// a blocking thread until `deadline`. A start past the deadline closes
+/// the node through its log record. The answer is the stack, or the
+/// cause of the failure. The caller installs the stack.
+#[cfg(feature = "net-tailscale")]
+async fn start_tailscale_node(
+    daemon: &Daemon,
+    profile_id: &str,
+    target: &(String, String),
+    deadline: tokio::time::Instant,
+) -> Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> {
+    let state_dir = daemon
+        .network_registry()
+        .lock()
+        .map_err(|_| "lock poisoned".to_string())?
+        .data_dir()
+        .join("net")
+        .join(profile_id);
+    let log = Arc::new(lptr_transport::tailscale::NodeLog::new(&target.0));
+    let (url, host) = target.clone();
+    let start_log = Arc::clone(&log);
+    let task = tokio::task::spawn_blocking(move || {
+        lptr_transport::tailscale::TailscaleNode::start_with_log(state_dir, &url, &host, start_log)
+            .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
+            .map_err(|e| e.to_string())
+    });
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => {
+            crate::abandon_tailscale_join(log, profile_id).await;
+            Err(format!("the start task stopped: {e}"))
+        }
+        Err(_) => {
+            let detail = lptr_transport::tailscale::with_cause(
+                &format!(
+                    "the node did not start within {} seconds",
+                    crate::NETWORK_JOIN_DEADLINE.as_secs()
+                ),
+                &log,
+            );
+            crate::abandon_tailscale_join(log, profile_id).await;
+            Err(detail)
+        }
+    }
+}
+
+/// The start of a Tailscale node in a build without the stack.
+#[cfg(not(feature = "net-tailscale"))]
+async fn start_tailscale_node(
+    _daemon: &Daemon,
+    _profile_id: &str,
+    _target: &(String, String),
+    _deadline: tokio::time::Instant,
+) -> Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> {
+    Err(lptr_transport::TransportError::UnknownNetwork {
+        name: crate::network::NetworkType::Tailscale.to_string(),
+    }
+    .to_string())
+}
+
+/// Wait until a node that just started leaves the empty backend state.
+///
+/// A new node reports "NoState" until it read its stored state. Its
+/// state word says nothing before that point. The wait ends at
+/// `deadline`.
+async fn settle_new_node(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    deadline: tokio::time::Instant,
+) {
+    loop {
+        let reader = Arc::clone(stack);
+        let empty = tokio::task::spawn_blocking(move || {
+            reader.status_detail().is_none_or(|status| {
+                status.get("BackendState").and_then(|v| v.as_str()) == Some("NoState")
+            })
+        })
+        .await
+        .unwrap_or(false);
+        if !empty || tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(LOGIN_POLL_STEP).await;
+    }
+}
+
+/// The live state word and the addresses of one stack.
+async fn live_state_and_ips(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+) -> (String, Vec<String>) {
+    let stack = Arc::clone(stack);
+    tokio::task::spawn_blocking(move || {
+        let state = stack.state_sync().to_string();
+        let ips = stack
+            .self_addrs_sync()
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect();
+        (state, ips)
+    })
+    .await
+    .unwrap_or_else(|e| (format!("error: the status read stopped: {e}"), Vec::new()))
+}
+
+/// Whether the node of a stack holds a node key.
+async fn has_node_key(stack: &Arc<dyn lptr_transport::stack::NetworkStack>) -> bool {
+    let reader = Arc::clone(stack);
+    tokio::task::spawn_blocking(move || {
+        reader.status_detail().is_some_and(|status| {
+            status
+                .get("HaveNodeKey")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// One update message of the login stream.
+fn login_update(update: &NetworkLoginUpdate) -> Result<ServerMsg, CodecError> {
+    Ok(ServerMsg::Update {
+        body: encode_body(update)?,
+    })
+}
+
+/// The final of a login with its result.
+fn login_final(
+    profile: &crate::network::NetworkProfile,
+    state: String,
+    ips: Vec<String>,
+    already_joined: bool,
+) -> ServerMsg {
+    let result = NetworkLoginResult {
+        id: profile.id.clone(),
+        name: profile.display_name.clone(),
+        state,
+        ips,
+        identity_changed: false,
+        already_joined,
+    };
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// How the first part of a login ended.
+enum LoginStart {
+    /// The command ends with this reply.
+    Reply(ServerMsg),
+    /// The node runs its login. The wait for the joined state follows.
+    Wait {
+        /// The stack of the node.
+        stack: Arc<dyn lptr_transport::stack::NetworkStack>,
+        /// The login URL, on the browser form.
+        url: Option<String>,
+    },
+}
+
+/// Run the first part of one login under the lifecycle lock.
+///
+/// The part resolves the profile and finds or starts its node. A node
+/// in the joined or the joining state ends the command with no change.
+/// Every other node gets the login call. The browser form then waits
+/// for the login URL under the join deadline.
+async fn start_login(
+    daemon: &Arc<Daemon>,
+    profile: &crate::network::NetworkProfile,
+    auth_key: Option<String>,
+) -> LoginStart {
+    let lock = daemon.profile_lock(&profile.id);
+    let _guard = lock.lock().await;
+    let deadline = tokio::time::Instant::now() + crate::NETWORK_JOIN_DEADLINE;
+    match daemon.profile_enabled(&profile.id) {
+        Ok(true) => {}
+        Ok(false) => return LoginStart::Reply(network_stopped(&profile.display_name)),
+        Err(e) => return LoginStart::Reply(internal_error(&e)),
+    }
+    let target = login_target_of(daemon, &profile.id);
+    let stack = match stack_of(daemon, &profile.id) {
+        Some(stack) => stack,
+        None => {
+            let stack = match start_tailscale_node(daemon, &profile.id, &target, deadline).await {
+                Ok(stack) => stack,
+                Err(cause) => return LoginStart::Reply(login_failed(cause)),
+            };
+            if !daemon.install_stack(&profile.id, &stack) {
+                close_stack(&stack, &profile.id).await;
+                return LoginStart::Reply(ServerMsg::err(IpcError::simple(
+                    "shutdown_in_progress",
+                    "error-internal",
+                )));
+            }
+            settle_new_node(&stack, deadline).await;
+            stack
+        }
+    };
+    // A node in the joined state, or on its way there with a node key,
+    // needs no login. A node without a node key cannot join by itself,
+    // whatever its state word says.
+    let (state, ips) = live_state_and_ips(&stack).await;
+    if state == "joined" || (state == "joining" && has_node_key(&stack).await) {
+        return LoginStart::Reply(login_final(profile, state, ips, true));
+    }
+    let keyed = auth_key.is_some();
+    let caller = Arc::clone(&stack);
+    let bound = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let call = tokio::task::spawn_blocking(move || {
+        let target = lptr_transport::stack::LoginTarget {
+            control_url: &target.0,
+            hostname: &target.1,
+        };
+        match auth_key {
+            Some(key) => caller.login_with_key(&key, target, bound),
+            None => caller.login_interactive(target, bound),
+        }
+    });
+    match tokio::time::timeout_at(deadline + LOGIN_CALL_MARGIN, call).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => return LoginStart::Reply(login_failed(e.to_string())),
+        Ok(Err(e)) => {
+            return LoginStart::Reply(login_failed(format!("the login task stopped: {e}")));
+        }
+        Err(_) => {
+            return LoginStart::Reply(login_failed(format!(
+                "the node did not take the login within {} seconds",
+                crate::NETWORK_JOIN_DEADLINE.as_secs()
+            )));
+        }
+    }
+    if keyed {
+        return LoginStart::Wait { stack, url: None };
+    }
+    match wait_for_login_url(&stack, deadline).await {
+        Ok(Some(url)) => LoginStart::Wait {
+            stack,
+            url: Some(url),
+        },
+        Ok(None) => {
+            let (state, ips) = live_state_and_ips(&stack).await;
+            LoginStart::Reply(login_final(profile, state, ips, false))
+        }
+        Err(cause) => LoginStart::Reply(login_failed(cause)),
+    }
+}
+
+/// The time that a login call may take past the join deadline.
+///
+/// The call carries the deadline itself. The margin lets the node
+/// answer with its own error first.
+const LOGIN_CALL_MARGIN: Duration = Duration::from_secs(2);
+
+/// Handle the `network_login` command with its streaming reply.
+///
+/// The client sends nothing during the login. Any message, and the end
+/// of the connection, end the wait of the Service. The node keeps the
+/// login.
+pub(crate) async fn handle_network_login_flow(
+    daemon: &Arc<Daemon>,
+    params: &[u8],
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+) -> Result<(), CodecError> {
+    serve_network_login(daemon, params, writer, crate::watch::client_gone(reader)).await
+}
+
+/// Serve one login on `writer` until the node joins, fails, or the
+/// client goes.
+///
+/// The browser form sends the login URL first. The key form sends the
+/// state word first. One state update follows per change of the state
+/// word of the node. The source is the peer reports of the node. The
+/// final carries the joined state and the addresses. A key that the
+/// control server refuses ends the login with the cause. The browser
+/// form waits on: the person can still open the URL.
+///
+/// The lifecycle lock of the profile stands until the login call
+/// returned and the URL came. The wait for the person holds no lock.
+pub(crate) async fn serve_network_login<W>(
+    daemon: &Arc<Daemon>,
+    params: &[u8],
+    writer: &mut W,
+    gone: impl std::future::Future<Output = ()>,
+) -> Result<(), CodecError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let lp: NetworkLoginParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return crate::ipc_server::timed_write_msg(writer, &msg).await,
+    };
+    let profile = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return crate::ipc_server::timed_write_msg(writer, &msg).await,
+    };
+    if profile.network_type != crate::network::NetworkType::Tailscale {
+        return crate::ipc_server::timed_write_msg(writer, &login_needs_tailscale(&profile)).await;
+    }
+    if !cfg!(feature = "net-tailscale") {
+        return crate::ipc_server::timed_write_msg(writer, &tailscale_not_compiled()).await;
+    }
+    // The subscription stands before the login call, so no report of
+    // the node after the call can go past the wait.
+    let hub = Arc::clone(daemon.changes());
+    let mut subscription = hub.subscribe(&[crate::watch::Source::Peers]);
+    let keyed = lp.auth_key.is_some();
+    let (stack, url) = match start_login(daemon, &profile, lp.auth_key).await {
+        LoginStart::Reply(reply) => {
+            return crate::ipc_server::timed_write_msg(writer, &reply).await;
+        }
+        LoginStart::Wait { stack, url } => (stack, url),
+    };
+    let (mut last, _) = live_state_and_ips(&stack).await;
+    match url {
+        Some(url) => {
+            let update = login_update(&NetworkLoginUpdate::AuthUrl { url })?;
+            crate::ipc_server::timed_write_msg(writer, &update).await?;
+        }
+        None => {
+            let update = login_update(&NetworkLoginUpdate::State {
+                state: last.clone(),
+            })?;
+            crate::ipc_server::timed_write_msg(writer, &update).await?;
+        }
+    }
+    tokio::pin!(gone);
+    loop {
+        if last == "joined" {
+            let (state, ips) = live_state_and_ips(&stack).await;
+            return crate::ipc_server::timed_write_msg(
+                writer,
+                &login_final(&profile, state, ips, false),
+            )
+            .await;
+        }
+        if keyed && last.starts_with("error") {
+            let reply = login_failed(cause_of_state(&last));
+            return crate::ipc_server::timed_write_msg(writer, &reply).await;
+        }
+        let next = tokio::select! {
+            _ = &mut gone => return Ok(()),
+            next = subscription.next() => next,
+        };
+        let state = match next {
+            Ok(event) => match event.change {
+                crate::watch::Change::OverlayPeers {
+                    profile: changed,
+                    state,
+                    ..
+                } if changed == profile.id => state,
+                _ => continue,
+            },
+            // A full queue lost reports. A new subscription and one live
+            // read of the state take their place.
+            Err(crate::watch::SubscriptionEnd::Lagged) => {
+                subscription = hub.subscribe(&[crate::watch::Source::Peers]);
+                live_state_and_ips(&stack).await.0
+            }
+            Err(crate::watch::SubscriptionEnd::Closed) => return Ok(()),
+        };
+        if state != last {
+            let update = login_update(&NetworkLoginUpdate::State {
+                state: state.clone(),
+            })?;
+            crate::ipc_server::timed_write_msg(writer, &update).await?;
+            last = state;
+        }
+    }
+}
+
+/// Handle the `network_logout` command.
+///
+/// The logout closes the Sessions of the profile and logs the node out
+/// under the join deadline. The control server then expires the node
+/// key, and the node reads `needs-auth`. A profile without a node gets
+/// one for the logout. On a failure the node gets its prefs back, and
+/// the reply names the cause. The enabled flag never changes.
+async fn handle_network_logout(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let profile = match lifecycle_profile(daemon, &lp.network) {
+        Ok(found) => found,
+        Err(msg) => return msg,
+    };
+    if profile.network_type != crate::network::NetworkType::Tailscale {
+        return login_needs_tailscale(&profile);
+    }
+    if !cfg!(feature = "net-tailscale") {
+        return tailscale_not_compiled();
+    }
+    let lock = daemon.profile_lock(&profile.id);
+    let _guard = lock.lock().await;
+    let deadline = tokio::time::Instant::now() + crate::NETWORK_JOIN_DEADLINE;
+    let enabled = match daemon.profile_enabled(&profile.id) {
+        Ok(enabled) => enabled,
+        Err(e) => return internal_error(&e),
+    };
+    // A profile without a node gets one for the logout. A stopped
+    // profile keeps no node after it.
+    let (stack, installed) = match stack_of(daemon, &profile.id) {
+        Some(stack) => (stack, true),
+        None => {
+            let target = login_target_of(daemon, &profile.id);
+            match start_tailscale_node(daemon, &profile.id, &target, deadline).await {
+                Ok(stack) => {
+                    settle_new_node(&stack, deadline).await;
+                    (stack, false)
+                }
+                Err(cause) => {
+                    return error_with_detail(ERR_LOGOUT_FAILED, "error-logout-failed", cause);
+                }
+            }
+        }
+    };
+    let closed = match daemon
+        .close_sessions_of_profile(&profile.id, crate::SESSION_STOP_WAIT)
+        .await
+    {
+        Ok(closed) => closed,
+        Err(e) => return internal_error(&e.to_string()),
+    };
+    let (before, _) = live_state_and_ips(&stack).await;
+    let bound = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let caller = Arc::clone(&stack);
+    let call = tokio::task::spawn_blocking(move || caller.logout(bound));
+    let outcome = match tokio::time::timeout_at(deadline + LOGIN_CALL_MARGIN, call).await {
+        Ok(Ok(result)) => result.map_err(|e| e.to_string()),
+        Ok(Err(e)) => Err(format!("the logout task stopped: {e}")),
+        Err(_) => Err(format!(
+            "the control server did not answer within {} seconds",
+            crate::NETWORK_JOIN_DEADLINE.as_secs()
+        )),
+    };
+    if let Err(cause) = outcome {
+        // The node turned itself off for the logout. It gets its prefs
+        // back, so it returns to the state that it reported.
+        let restore = lptr_transport::stack::NodePrefs {
+            want_running: Some(before != "stopped"),
+            logged_out: Some(false),
+            hostname: None,
+        };
+        let caller = Arc::clone(&stack);
+        let edit =
+            tokio::task::spawn_blocking(move || caller.edit_prefs(&restore, LOGOUT_RESTORE_BOUND));
+        if let Ok(Ok(Err(e))) = tokio::time::timeout(LOGOUT_RESTORE_BOUND, edit).await {
+            lptr_log::emit!(
+                lptr_log::catalog::PROFILE_LOGOUT_RESTORE_FAILED,
+                profile = profile.id,
+                error = e
+            );
+        }
+        if !installed {
+            close_stack(&stack, &profile.id).await;
+        }
+        lptr_log::emit!(
+            lptr_log::catalog::PROFILE_LOGOUT_FAILED,
+            profile = profile.id,
+            error = cause
+        );
+        return error_with_detail(ERR_LOGOUT_FAILED, "error-logout-failed", cause);
+    }
+    let (state, _) = live_state_and_ips(&stack).await;
+    if !installed {
+        if enabled && daemon.install_stack(&profile.id, &stack) {
+            // The node stays for the next login.
+        } else {
+            close_stack(&stack, &profile.id).await;
+        }
+    }
+    if let Ok(mut reg) = daemon.network_registry().lock() {
+        reg.set_state(&profile.id, crate::network::NetworkState::NeedsAuth, None);
+    }
+    lptr_log::emit!(
+        lptr_log::catalog::PROFILE_LOGGED_OUT,
+        profile = profile.id,
+        sessions = closed
+    );
+    lifecycle_reply(&profile, &state, closed, false)
+}
+
+/// The bound of the prefs restore of a failed logout.
+const LOGOUT_RESTORE_BOUND: Duration = Duration::from_secs(5);
 
 /// The peer rows of `network show`, one per stored URL. A row carries
 /// the dial state of the node when it reports one for that URL.
@@ -3558,6 +4305,149 @@ mod tests {
         .expect("the params encode");
         let reply = route(&daemon, CMD_NETWORK_DOWN, &local).await;
         assert_eq!(reply_code(reply), "invalid_params");
+    }
+
+    /// Serve one login on a byte buffer and return the messages.
+    async fn login_messages(daemon: &Arc<crate::Daemon>, network: &str) -> Vec<ServerMsg> {
+        let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLoginParams {
+            network: network.to_string(),
+            auth_key: None,
+        })
+        .expect("the params encode");
+        let mut out: Vec<u8> = Vec::new();
+        serve_network_login(daemon, &params, &mut out, std::future::pending())
+            .await
+            .expect("the login serves");
+        let mut reader: &[u8] = &out;
+        let mut messages = Vec::new();
+        while !reader.is_empty() {
+            messages.push(
+                lptr_ipc::read_msg::<ServerMsg>(&mut reader)
+                    .await
+                    .expect("one message"),
+            );
+        }
+        messages
+    }
+
+    /// The two login commands dispatch. An unknown name answers
+    /// `unknown_network` on both. The Local profile answers
+    /// `invalid_params` on both: it has no login.
+    ///
+    /// Falsification: drop the `CMD_NETWORK_LOGOUT` arm of `route`.
+    /// The logout answers `unknown_command` and goes RED.
+    #[tokio::test]
+    async fn the_login_commands_dispatch() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let unknown = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+            network: "nothing".to_string(),
+        })
+        .expect("the params encode");
+        let reply = route(&daemon, CMD_NETWORK_LOGOUT, &unknown).await;
+        assert_eq!(reply_code(reply), ERR_UNKNOWN_NETWORK, "the logout");
+        let messages = login_messages(&daemon, "nothing").await;
+        assert_eq!(messages.len(), 1, "one final: {messages:?}");
+        let reply = messages.into_iter().next().expect("the final");
+        assert_eq!(reply_code(reply), ERR_UNKNOWN_NETWORK, "the login");
+
+        let local = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+            network: "local".to_string(),
+        })
+        .expect("the params encode");
+        let reply = route(&daemon, CMD_NETWORK_LOGOUT, &local).await;
+        assert_eq!(reply_code(reply), "invalid_params");
+        let reply = login_messages(&daemon, "local").await.remove(0);
+        assert_eq!(reply_code(reply), "invalid_params");
+    }
+
+    /// The add params of a Tailscale profile take the defaults of the
+    /// Service: the upstream control plane and the hostname
+    /// `<computer-name>-looptier`. A given value stays.
+    ///
+    /// Falsification: keep the hostname `looptier` in
+    /// `default_tailscale_hostname`. The hostname assertion goes RED.
+    #[test]
+    fn the_add_params_fill_the_control_server_and_hostname_defaults() {
+        use lptr_identity::keystore::HostnameProvider;
+        let filled = tailscale_add_params(None);
+        assert_eq!(
+            filled.control_server.as_deref(),
+            Some("https://controlplane.tailscale.com")
+        );
+        let computer = lptr_identity::keystore::SystemHostname
+            .hostname()
+            .expect("the test host has a name");
+        assert_eq!(
+            filled.hostname.as_deref(),
+            Some(format!("{computer}-looptier").as_str())
+        );
+        let given = tailscale_add_params(Some(lptr_ipc::NetworkAddExtraParams {
+            control_server: Some("http://127.0.0.1:1".to_string()),
+            hostname: Some("node-a".to_string()),
+            network_id: None,
+            peer: None,
+            peers: None,
+            address: None,
+        }));
+        assert_eq!(given.control_server.as_deref(), Some("http://127.0.0.1:1"));
+        assert_eq!(given.hostname.as_deref(), Some("node-a"));
+        let empty = tailscale_add_params(Some(lptr_ipc::NetworkAddExtraParams {
+            control_server: Some(String::new()),
+            hostname: Some(String::new()),
+            network_id: None,
+            peer: None,
+            peers: None,
+            address: None,
+        }));
+        assert_eq!(
+            empty.control_server, filled.control_server,
+            "an empty URL takes the default"
+        );
+        assert_eq!(
+            empty.hostname, filled.hostname,
+            "an empty name takes the default"
+        );
+    }
+
+    /// The show result of a Tailscale node carries the status facts.
+    ///
+    /// The login URL stands only while the node needs a login. A node
+    /// without a status gives the facts of the file entry.
+    ///
+    /// Falsification: drop the `needs-auth` check of `tailscale_show`.
+    /// The joined case carries the URL and goes RED.
+    #[test]
+    fn the_tailscale_show_reads_the_status() {
+        let facts = || TailscaleProfileFacts {
+            enabled: true,
+            hostname: "stored".to_string(),
+            control_server: "http://127.0.0.1:1".to_string(),
+        };
+        let status = serde_json::json!({
+            "AuthURL": "http://127.0.0.1:1/register/abc",
+            "Health": ["You are logged out."],
+            "Self": { "HostName": "node-a", "Online": false },
+            "CurrentTailnet": { "Name": "127.0.0.1" },
+        });
+        let waiting = tailscale_show("needs-auth".to_string(), Vec::new(), Some(&status), facts());
+        assert_eq!(
+            waiting.auth_url.as_deref(),
+            Some("http://127.0.0.1:1/register/abc")
+        );
+        assert_eq!(waiting.hostname, "stored", "the hostname of the file entry");
+        assert_eq!(waiting.health, ["You are logged out."]);
+        assert!(!waiting.control_connected);
+        assert_eq!(waiting.control_server, "http://127.0.0.1:1");
+        assert_eq!(waiting.tailnet_name, "127.0.0.1");
+        let joined = tailscale_show("joined".to_string(), Vec::new(), Some(&status), facts());
+        assert!(joined.auth_url.is_none(), "no URL after the login");
+        let online = serde_json::json!({ "Self": { "HostName": "node-a", "Online": true } });
+        let joined = tailscale_show("joined".to_string(), Vec::new(), Some(&online), facts());
+        assert!(joined.control_connected);
+        let bare = tailscale_show("stopped".to_string(), Vec::new(), None, facts());
+        assert_eq!(bare.hostname, "stored");
+        assert!(bare.health.is_empty() && !bare.control_connected);
     }
 
     /// A version mismatch returns an error naming both versions and the

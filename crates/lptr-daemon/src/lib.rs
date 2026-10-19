@@ -72,6 +72,27 @@ pub use lptr_cap_terminal::spawn::signal_name;
 /// close runs under [`NETWORK_ABANDON_DEADLINE`].
 pub const NETWORK_JOIN_DEADLINE: Duration = Duration::from_secs(25);
 
+/// The control server of a Tailscale profile that names none: the
+/// upstream control plane (`ipn/prefs.go`, `DefaultControlURL`).
+pub const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
+
+/// The default hostname of a Tailscale node: `<computer-name>-looptier`.
+///
+/// The computer name is the host name of the system, the source of the
+/// default Display name. A host without a readable name gives
+/// `looptier`.
+pub fn default_tailscale_hostname() -> String {
+    hostname_with_suffix(&SystemHostname)
+}
+
+/// The default hostname of a Tailscale node from one host name source.
+fn hostname_with_suffix(source: &dyn HostnameProvider) -> String {
+    match source.hostname().filter(|name| !name.is_empty()) {
+        Some(name) => format!("{name}-looptier"),
+        None => "looptier".to_string(),
+    }
+}
+
 /// The time bound for the close of a join that ran into its deadline.
 ///
 /// The close cancels the join call, stops the node, and closes the log
@@ -3390,28 +3411,9 @@ impl Daemon {
             };
             match result {
                 Ok(stack) => {
-                    // Lock first, then check flag, spawn, insert, push
-                    // -- all under one guard. The spawned task body
-                    // never locks overlay_state, so no deadlock.
-                    let inserted = if let Ok(mut os) = self.overlay_state.lock() {
-                        if os.shutting_down {
-                            false
-                        } else {
-                            let handle =
-                                self.spawn_overlay_accept(Arc::clone(&stack), profile.id.clone());
-                            os.stacks.insert(profile.id.clone(), Arc::clone(&stack));
-                            if let Some(h) = handle {
-                                os.tasks.push(h);
-                            }
-                            true
-                        }
-                    } else {
-                        false
-                    };
-                    if !inserted {
+                    if !self.install_stack(&profile.id, &stack) {
                         return Err(ProfileStartError::ShuttingDown);
                     }
-                    self.follow_peers(&profile.id, &stack);
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Joining, None);
                     }
@@ -3420,6 +3422,39 @@ impl Daemon {
                 Err(e) => Err(ProfileStartError::Failed(e)),
             }
         }
+    }
+
+    /// Put the stack of one profile in the overlay state, with its
+    /// accept task and its peer watch.
+    ///
+    /// The flag check, the spawn, the insert, and the push of the task
+    /// run under one guard. The spawned task body never locks the
+    /// overlay state, so no deadlock follows. The answer is false when
+    /// the Service shuts down. The stack then stays out, and the caller
+    /// closes it.
+    pub(crate) fn install_stack(
+        self: &Arc<Self>,
+        profile_id: &str,
+        stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    ) -> bool {
+        let inserted = if let Ok(mut os) = self.overlay_state.lock() {
+            if os.shutting_down {
+                false
+            } else {
+                let handle = self.spawn_overlay_accept(Arc::clone(stack), profile_id.to_string());
+                os.stacks.insert(profile_id.to_string(), Arc::clone(stack));
+                if let Some(h) = handle {
+                    os.tasks.push(h);
+                }
+                true
+            }
+        } else {
+            false
+        };
+        if inserted {
+            self.follow_peers(profile_id, stack);
+        }
+        inserted
     }
 
     /// Run the blocking join of one profile from its file entry.
@@ -3475,11 +3510,9 @@ impl Daemon {
         // control URL only.
         #[cfg(feature = "net-tailscale")]
         let node_log = (profile.network_type == network::NetworkType::Tailscale).then(|| {
-            let url = params
-                .get("control_server")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            Arc::new(lptr_transport::tailscale::NodeLog::new(url))
+            Arc::new(lptr_transport::tailscale::NodeLog::new(
+                &tailscale_target(&params).0,
+            ))
         });
         #[cfg(feature = "net-tailscale")]
         let join_log = node_log.clone();
@@ -3491,19 +3524,12 @@ impl Daemon {
                 match network_type {
                     #[cfg(feature = "net-tailscale")]
                     network::NetworkType::Tailscale => {
-                        let url = params
-                            .get("control_server")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let host = params
-                            .get("hostname")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("looptier");
+                        let (url, host) = tailscale_target(&params);
                         let log = join_log.unwrap_or_else(|| {
-                            Arc::new(lptr_transport::tailscale::NodeLog::new(url))
+                            Arc::new(lptr_transport::tailscale::NodeLog::new(&url))
                         });
                         lptr_transport::tailscale::TailscaleNode::rejoin_with_log(
-                            state_dir, url, host, log,
+                            state_dir, &url, &host, log,
                         )
                         .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
                         .map_err(|e| e.to_string())
@@ -7529,6 +7555,25 @@ fn duplicate_url(peers: &[String]) -> Option<&str> {
         .enumerate()
         .find(|(index, url)| peers[..*index].contains(url))
         .map(|(_, url)| url.as_str())
+}
+
+/// The control server and the hostname of a Tailscale profile.
+///
+/// The values come from the params of the file entry. A missing or an
+/// empty value takes its default: [`DEFAULT_CONTROL_URL`] and
+/// [`default_tailscale_hostname`].
+pub(crate) fn tailscale_target(params: &serde_json::Value) -> (String, String) {
+    let text = |key: &str| {
+        params
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    (
+        text("control_server").unwrap_or_else(|| DEFAULT_CONTROL_URL.to_string()),
+        text("hostname").unwrap_or_else(default_tailscale_hostname),
+    )
 }
 
 /// Whether this build can start a stack of one network type.

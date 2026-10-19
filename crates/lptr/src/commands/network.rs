@@ -199,6 +199,9 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
                 println!("{}: {}", cat.get("label-tailnet"), ts.tailnet_name);
             }
             println!("{}: {}", cat.get("label-auth-state"), ts.auth_state);
+            for line in tailscale_show_lines(cat, ts) {
+                println!("{line}");
+            }
         }
         NetworkShowResult::Easytier(et) => {
             println!("{}: {}", cat.get("label-type"), et.network_type);
@@ -228,6 +231,51 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
             }
         }
     }
+}
+
+/// The Tailscale lines of `network show` after the auth state.
+///
+/// The lines carry the enabled flag, the hostname, the control server,
+/// the map poll of the control server, one line per health text, and
+/// the login URL while the node needs a login. The words `connected`
+/// and `disconnected` stay English, as the state words do. The URL is
+/// never localized.
+pub fn tailscale_show_lines(cat: &Catalog, ts: &lptr_ipc::NetworkShowTailscale) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{}: {}",
+        cat.get("label-enabled"),
+        if ts.enabled { "true" } else { "false" }
+    )];
+    if !ts.hostname.is_empty() {
+        lines.push(format!("{}: {}", cat.get("label-hostname"), ts.hostname));
+    }
+    if !ts.control_server.is_empty() {
+        lines.push(format!(
+            "{}: {}",
+            cat.get("label-control-server"),
+            ts.control_server
+        ));
+    }
+    lines.push(format!(
+        "{}: {}",
+        cat.get("label-control"),
+        if ts.control_connected {
+            "connected"
+        } else {
+            "disconnected"
+        }
+    ));
+    for text in &ts.health {
+        lines.push(format!(
+            "{}: {}",
+            cat.get("label-health"),
+            visible_one_line(text)
+        ));
+    }
+    if let Some(url) = &ts.auth_url {
+        lines.push(format!("{}: {url}", cat.get("label-login-url")));
+    }
+    lines
 }
 
 /// The line of one peer URL of `network show`.
@@ -467,6 +515,9 @@ pub fn print_network_lifecycle(
 }
 
 /// Print the `network add` result.
+///
+/// A Tailscale add without a key adds the login URL and the hint of
+/// `network login`.
 pub fn print_network_add(cat: &Catalog, result: &NetworkAddResult) {
     println!(
         "{}",
@@ -476,6 +527,66 @@ pub fn print_network_add(cat: &Catalog, result: &NetworkAddResult) {
             &result.name,
             "state",
             &result.state
+        )
+    );
+    if let Some(url) = &result.auth_url {
+        println!("{}", login_url_line(cat, url));
+        println!(
+            "{}",
+            cat.get1("msg-network-login-hint", "name", &result.name)
+        );
+    }
+}
+
+/// The line of a login URL: `Log in at: <url>`.
+pub fn login_url_line(cat: &Catalog, url: &str) -> String {
+    cat.get1("msg-network-login-url", "url", url)
+}
+
+/// The line of one state change during a login.
+pub fn login_state_line(cat: &Catalog, name: &str, state: &str) -> String {
+    cat.get2("msg-network-login-state", "name", name, "state", state)
+}
+
+/// The last line of a login.
+///
+/// A node that was joined before the command gives the line that says
+/// that nothing changed. Every other login gives the state word and
+/// the addresses.
+pub fn login_done_line(cat: &Catalog, result: &lptr_ipc::NetworkLoginResult) -> String {
+    if result.already_joined {
+        return cat.get1("msg-network-login-joined", "name", &result.name);
+    }
+    cat.get3(
+        "msg-network-login-done",
+        "name",
+        &result.name,
+        "state",
+        &result.state,
+        "ips",
+        &result.ips.join(", "),
+    )
+}
+
+/// Print the result of `network logout`: the logout line and the count
+/// of the closed Sessions.
+pub fn print_network_logout(cat: &Catalog, result: &NetworkLifecycleResult) {
+    println!(
+        "{}",
+        cat.get2(
+            "msg-network-logout-done",
+            "name",
+            &result.name,
+            "state",
+            &result.state
+        )
+    );
+    println!(
+        "{}",
+        cat.get1(
+            "msg-network-sessions-closed",
+            "count",
+            &result.sessions_closed.to_string()
         )
     );
 }

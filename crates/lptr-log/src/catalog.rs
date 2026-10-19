@@ -334,6 +334,20 @@ pub const PROFILE_STARTED: Line = Line::new(Level::INFO, "started profile: {prof
 /// A profile failed to start on request.
 pub const PROFILE_START_FAILED: Line =
     Line::new(Level::WARN, "profile {profile} failed to start: {error}");
+/// The node of a profile logged out on request, with the count of its
+/// closed Sessions.
+pub const PROFILE_LOGGED_OUT: Line = Line::new(
+    Level::INFO,
+    "logged out profile: {profile} ({sessions} sessions closed)",
+);
+/// The logout of a profile failed. The node key stays valid.
+pub const PROFILE_LOGOUT_FAILED: Line =
+    Line::new(Level::WARN, "profile {profile} failed to log out: {error}");
+/// The prefs restore after a failed logout of a profile failed.
+pub const PROFILE_LOGOUT_RESTORE_FAILED: Line = Line::new(
+    Level::WARN,
+    "profile {profile} kept the prefs of a failed logout: {error}",
+);
 /// A profile changed on request, with the names of the changed fields.
 pub const PROFILE_CHANGED: Line = Line::new(Level::INFO, "changed profile: {profile} ({fields})");
 /// A profile left the registry on request, with the count of its
@@ -601,6 +615,9 @@ pub const LINES: &[&Line] = &[
     &PROFILE_REJOIN_FAILED,
     &PROFILE_SKIPPED_STOPPED,
     &PROFILE_STOPPED,
+    &PROFILE_LOGGED_OUT,
+    &PROFILE_LOGOUT_FAILED,
+    &PROFILE_LOGOUT_RESTORE_FAILED,
     &PROFILE_STARTED,
     &PROFILE_START_FAILED,
     &PROFILE_CHANGED,

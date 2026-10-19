@@ -2217,7 +2217,7 @@ async fn relay(
 ///
 /// The client sends nothing during a watch. Any message, and the end of
 /// the connection, end the watch.
-async fn client_gone(mut reader: OwnedReadHalf) {
+pub(crate) async fn client_gone(mut reader: OwnedReadHalf) {
     let _ = read_msg::<ClientMsg>(&mut reader).await;
 }
 
