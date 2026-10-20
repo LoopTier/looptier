@@ -3136,10 +3136,14 @@ fn stack_of(
 /// Start the node of a Tailscale profile without the tailnet wait.
 ///
 /// The node starts from the state folder of the profile. It takes the
-/// control server and the hostname of the file entry. The start runs on
-/// a blocking thread until `deadline`. A start past the deadline closes
-/// the node through its log record. The answer is the stack, or the
-/// cause of the failure. The caller installs the stack.
+/// control server and the hostname of the file entry. The wait for the
+/// start on its blocking thread ends at `deadline`. A start past the
+/// deadline gives the node up through its log record. The node then
+/// closes when the start returns: the start has no bound of its own. A
+/// start that never returns keeps its thread and its node until the
+/// process exits. An old node of the profile that still closes delays
+/// the start ([`Daemon::wait_for_pending_closes`]). The answer is the
+/// stack, or the cause of the failure. The caller installs the stack.
 #[cfg(feature = "net-tailscale")]
 pub(crate) async fn start_tailscale_node(
     daemon: &Daemon,

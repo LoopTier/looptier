@@ -3417,8 +3417,11 @@ impl TailscaleNode {
     /// node from its status.
     ///
     /// The start call blocks until the node runs. A caller that bounds
-    /// the wait keeps the log handle, and it ends the call with
-    /// [`NodeLog::abandon_join`].
+    /// the wait keeps the log handle, and it gives the call up with
+    /// [`NodeLog::abandon_join`]. The start itself has no bound
+    /// (`TsnetStartTracked`, `go/looptier_login.go`). An abandoned start
+    /// closes its node only when the start returns. A start that never
+    /// returns keeps its thread and its node until the process exits.
     pub fn start_with_log(
         state_dir: PathBuf,
         control_url: &str,

@@ -11,8 +11,9 @@
 // the node. The status call of the upstream binding uses that client.
 // No loopback listener and no credential leave the process.
 //
-// Every call carries a bound in milliseconds. The call ends at that
-// bound with the context error of the client.
+// Every call but the start carries a bound in milliseconds. The call
+// ends at that bound with the context error of the client. The start
+// has no bound: TsnetStartTracked states the limit.
 //
 // Each export answers 0 on success, EBADF for an unknown node, and -1
 // for another error. The caller reads the text of the error with
@@ -74,6 +75,14 @@ func localClientOf(sd C.int) (*server, *local.Client, C.int) {
 // It returns 0 on success and EBADF for an unknown server. It returns
 // ECANCELED for a start that the host program gave up, and -1 for
 // another error.
+//
+// Limit: the start has no bound. Server.Start takes no context
+// (tsnet.go, Start), so nothing can end it from outside. A close that
+// the host program asks for during the start waits for the end of the
+// start. A start that never returns therefore keeps one thread of the
+// host program and its node until the process exits. The host program
+// bounds its own wait and gives the node up at that bound. The node
+// closes when the start returns.
 //
 //export TsnetStartTracked
 func TsnetStartTracked(sd C.int) C.int {
