@@ -4497,6 +4497,86 @@ mod tests {
         }
     }
 
+    /// A stack double of a node that holds the error of an earlier
+    /// login. Its login URL shows from the fourth status read on.
+    struct StaleErrorStack {
+        error: &'static str,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl lptr_transport::stack::NetworkStack for StaleErrorStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Error(self.error.to_string())
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn status_detail(&self) -> Option<serde_json::Value> {
+            let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(if read >= 3 {
+                serde_json::json!({ "AuthURL": "http://127.0.0.1:9/register/new" })
+            } else {
+                serde_json::json!({})
+            })
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// The URL wait of a login reads an old error as no verdict.
+    ///
+    /// The node holds the error text from before the login call. The
+    /// wait goes on, and the URL that comes later wins over that error.
+    /// An error with another text ends the wait at once.
+    ///
+    /// Falsification: let an error win over a URL in `login_progress`,
+    /// or drop the stale arm of `wait_for_login_url`. The old error
+    /// ends the first wait, and the URL assertion goes RED.
+    #[tokio::test]
+    async fn an_old_login_error_is_no_verdict_of_the_url_wait() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let stale: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::new(StaleErrorStack {
+            error: "the last login error was: refused",
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let waited =
+            wait_for_login_url(&stale, deadline, Some("the last login error was: refused")).await;
+        assert_eq!(
+            waited,
+            Ok(Some("http://127.0.0.1:9/register/new".to_string()))
+        );
+
+        let fresh: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::new(StaleErrorStack {
+            error: "connection refused",
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let since = tokio::time::Instant::now();
+        let waited =
+            wait_for_login_url(&fresh, deadline, Some("the last login error was: refused")).await;
+        assert_eq!(waited, Err("connection refused".to_string()));
+        assert!(
+            since.elapsed() < Duration::from_secs(2),
+            "a new error ends the wait at once"
+        );
+    }
+
     /// A client close ends the wait of a login on the Service side.
     ///
     /// The node waits for its browser login and never joins. The client

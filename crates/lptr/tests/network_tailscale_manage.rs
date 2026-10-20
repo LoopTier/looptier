@@ -356,8 +356,9 @@ fn lan_up_of_a_live_stopped_node() {
 
 /// `up` after a Service restart starts the node from its state folder.
 ///
-/// The command exits 0 and reads `joined` with an address. One server
-/// start ran in the new Service.
+/// The command exits 0 and reads `joined` within 10 s with the same
+/// address. The Controller shows the Target online. One server start
+/// ran in the new Service.
 ///
 /// Falsification: return `Running` without a node in
 /// `start_tailscale_locked`. No node starts, and the state assertion
@@ -373,8 +374,8 @@ fn lan_up_after_a_restart_starts_the_node_from_the_state_dir() {
     let (stdout, stderr) = texts(&up);
     assert!(up.status.success(), "the up: {stderr}");
     assert!(
-        since.elapsed() < Duration::from_secs(25),
-        "inside the deadline"
+        since.elapsed() < Duration::from_secs(10),
+        "joined within 10 s"
     );
     assert!(stdout.contains("\"t\": joined"), "the state line: {stdout}");
     let show = show_json(linked.target(), "t");
@@ -387,6 +388,16 @@ fn lan_up_after_a_restart_starts_the_node_from_the_state_dir() {
     );
     let file = entry(linked.target(), "t").expect("the entry");
     assert_eq!(file["enabled"], serde_json::json!(true), "{file}");
+    let peers = poll_peers(linked.controller(), Duration::from_secs(30), |out| {
+        out.lines()
+            .any(|line| line.contains(&linked.target_address) && line.contains("online"))
+    });
+    assert!(
+        peers
+            .lines()
+            .any(|line| line.contains(&linked.target_address) && line.contains("online")),
+        "the Controller shows the Target online: {peers}"
+    );
     assert_eq!(
         log_count(&linked.target_service, STARTED_LINE),
         1,
