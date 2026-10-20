@@ -3919,7 +3919,7 @@ impl Daemon {
     /// The close runs as a task. A close past the bound gets a warning,
     /// and its task stays in the pending closes of the profile. The next
     /// node start of the profile waits for that task
-    /// ([`Daemon::wait_for_pending_closes`]). The answer is whether the
+    /// (`Daemon::wait_for_pending_closes`). The answer is whether the
     /// close ended inside the bound.
     pub(crate) async fn close_stack_bounded(
         &self,
@@ -3953,6 +3953,7 @@ impl Daemon {
     /// the new one would else use one state folder at the same time. A
     /// close that is still running at `deadline` stays pending, and the
     /// answer names the cause.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
     pub(crate) async fn wait_for_pending_closes(
         &self,
         profile_id: &str,
