@@ -423,6 +423,23 @@ pub trait NetworkStack: Send + Sync {
         Err(no_login("login"))
     }
 
+    /// End a login with an auth key (sync, blocking up to `bound`).
+    ///
+    /// The caller calls this once the login with the key ended, on a
+    /// join and on a failure. The node then drops the key, so no later
+    /// request of the node carries it. `refused` is the cause of a key
+    /// that the control server refused. The node keeps that cause as
+    /// its login error until its next login or logout. The default does
+    /// nothing: the stack has no login.
+    fn end_login_with_key(
+        &self,
+        refused: Option<&str>,
+        bound: std::time::Duration,
+    ) -> Result<(), super::TransportError> {
+        let _ = (refused, bound);
+        Ok(())
+    }
+
     /// Log the node out (sync, blocking up to `bound`).
     ///
     /// The control server expires the node key. The default fails: the

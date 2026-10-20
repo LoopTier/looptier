@@ -213,6 +213,12 @@ unsafe extern "C" {
         hostname: *const c_char,
         timeout_ms: c_int,
     ) -> c_int;
+    /// The end of a login with an auth key from the overlay file
+    /// `go/looptier_login.go`.
+    ///
+    /// The node builds its control client again, without the key.
+    #[link_name = "TsnetEndKeyLogin"]
+    fn tailscale_end_key_login(sd: TailscaleHandle, timeout_ms: c_int) -> c_int;
     /// The logout from the overlay file `go/looptier_login.go`.
     #[link_name = "TsnetLogout"]
     fn tailscale_logout(sd: TailscaleHandle, timeout_ms: c_int) -> c_int;
@@ -1611,6 +1617,12 @@ pub struct NodeLog {
     /// A form that repeats the exact secret stays out: the first pass
     /// of the scrub already removes it.
     secret_json: Vec<String>,
+    /// The secret of the login with an auth key in flight, if any.
+    ///
+    /// The record removes its exact forms from every line, as it does
+    /// for the join secret. The login sets it, and the end of that
+    /// login wipes it.
+    login_secret: Mutex<Option<SecretForms>>,
     /// The line rings behind one lock.
     lines: Mutex<LogLines>,
     /// The count of lines that the queue to the log sink could not
@@ -1701,6 +1713,7 @@ impl NodeLog {
                 .into_iter()
                 .filter(|form| !form.is_empty() && form != secret)
                 .collect(),
+            login_secret: Mutex::new(None),
             lines: Mutex::new(LogLines::default()),
             dropped: AtomicUsize::new(0),
             join: Mutex::new(JoinState::default()),
@@ -1716,14 +1729,39 @@ impl NodeLog {
     /// an auth key. The reader thread calls this function before the
     /// line reaches a ring, the queue, or the tracing sink.
     fn scrub(&self, raw: &str) -> String {
-        if self.secret.is_empty() {
-            return scrub_auth_keys(raw);
-        }
-        let mut text = raw.replace(self.secret.as_str(), SECRET_MARK);
-        for form in &self.secret_json {
-            text = text.replace(form.as_str(), SECRET_MARK);
+        let mut text = remove_secret(raw, &self.secret, &self.secret_json);
+        let login = self
+            .login_secret
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(login) = login.as_ref() {
+            text = remove_secret(&text, &login.exact, &login.json);
         }
         scrub_auth_keys(&text)
+    }
+
+    /// Set the secret of a login with an auth key.
+    ///
+    /// Every later line loses the exact forms of the secret too, until
+    /// [`NodeLog::clear_login_secret`]. A control server can echo a key
+    /// of any shape, and the shape scrub misses such a key. An empty
+    /// secret clears the slot.
+    pub fn set_login_secret(&self, secret: &str) {
+        let forms = SecretForms::new(secret);
+        *self
+            .login_secret
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = forms;
+    }
+
+    /// Wipe the secret of the login with an auth key.
+    ///
+    /// The forms of the secret are wiped at their drop.
+    pub fn clear_login_secret(&self) {
+        self.login_secret
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     /// Record one raw log line from the node.
@@ -2160,6 +2198,143 @@ fn control_endpoint(control_url: &str) -> String {
         .to_string()
 }
 
+/// The exact forms of one secret, wiped at their drop.
+///
+/// The forms are the secret itself and its JSON string forms
+/// ([`json_string_forms`]).
+struct SecretForms {
+    /// The exact secret.
+    exact: zeroize::Zeroizing<String>,
+    /// The JSON string forms that differ from the exact secret.
+    json: Vec<zeroize::Zeroizing<String>>,
+}
+
+impl SecretForms {
+    /// The forms of one secret, or `None` for an empty secret.
+    fn new(secret: &str) -> Option<Self> {
+        if secret.is_empty() {
+            return None;
+        }
+        let json = json_string_forms(secret)
+            .into_iter()
+            .filter(|form| !form.is_empty() && form != secret)
+            .map(zeroize::Zeroizing::new)
+            .collect();
+        Some(Self {
+            exact: zeroize::Zeroizing::new(secret.to_string()),
+            json,
+        })
+    }
+}
+
+/// Remove one secret and its JSON forms from a text.
+///
+/// An empty secret leaves the text as it is.
+fn remove_secret(text: &str, secret: &str, forms: &[impl AsRef<str>]) -> String {
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    let mut text = text.replace(secret, SECRET_MARK);
+    for form in forms {
+        text = text.replace(form.as_ref(), SECRET_MARK);
+    }
+    text
+}
+
+/// The filter of every status read of one node.
+///
+/// A control server can echo a key into its login error. The node keeps
+/// that error in its health list. Every status read and every frame of
+/// the peer watch therefore pass this filter first. Each health text
+/// then loses every secret before a state map, `show`, a reply of the
+/// Service, or a log line reads it. The filter uses the scrub of the
+/// node log record, with the secret of a login with a key in flight.
+///
+/// The filter also keeps the login error of a refused key. The end of
+/// that login builds the control client of the node again, and the new
+/// client clears the error from the health list. The filter then puts
+/// the kept error back, until the next login or logout, or until the
+/// node runs.
+struct StatusFilter {
+    /// The log record of the node, with its secrets.
+    log: Option<Arc<NodeLog>>,
+    /// The scrubbed login error of a refused key, if any.
+    refused: Mutex<Option<String>>,
+}
+
+impl StatusFilter {
+    /// A filter with the secrets of `log`, or with the shape scrub
+    /// alone.
+    fn new(log: Option<Arc<NodeLog>>) -> Self {
+        Self {
+            log,
+            refused: Mutex::new(None),
+        }
+    }
+
+    /// Remove every secret from one text.
+    fn scrub(&self, raw: &str) -> String {
+        match &self.log {
+            Some(log) => log.scrub(raw),
+            None => scrub_auth_keys(raw),
+        }
+    }
+
+    /// Keep the login error of a refused key, or drop it with `None`.
+    fn set_refused(&self, cause: Option<&str>) {
+        let cause = cause.map(|text| self.scrub(text));
+        *self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cause;
+    }
+
+    /// Scrub every health text of one status, and put a kept login
+    /// error in its place.
+    fn apply(&self, status: &mut serde_json::Value) {
+        let running = status.get("BackendState").and_then(|v| v.as_str()) == Some("Running");
+        let refused = if running {
+            None
+        } else {
+            self.refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        let Some(object) = status.as_object_mut() else {
+            return;
+        };
+        let health = object
+            .entry("Health")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if !health.is_array() {
+            *health = serde_json::Value::Array(Vec::new());
+        }
+        let Some(items) = health.as_array_mut() else {
+            return;
+        };
+        let mut kept = false;
+        for item in items.iter_mut() {
+            let Some(text) = item.as_str() else {
+                continue;
+            };
+            let text = match &refused {
+                Some(cause) if text.starts_with(LOGIN_ERROR_PREFIX) => {
+                    kept = true;
+                    cause.clone()
+                }
+                _ => self.scrub(text),
+            };
+            *item = serde_json::Value::String(text);
+        }
+        if let Some(cause) = refused
+            && !kept
+        {
+            items.push(serde_json::Value::String(cause));
+        }
+    }
+}
+
 /// Replace every auth key in one text.
 ///
 /// An auth key starts with a known prefix and continues with key
@@ -2524,6 +2699,10 @@ pub struct TailscaleNode {
     /// second time, on its own thread. The service would then wait for
     /// the full close at the end of the process.
     close_started: std::sync::atomic::AtomicBool,
+    /// The filter of every status read of the node.
+    ///
+    /// The peer watch of the node holds the same filter.
+    filter: Arc<StatusFilter>,
 }
 
 /// The listener cache of one node.
@@ -3098,26 +3277,6 @@ fn c_text(text: &str, context: &str) -> Result<CString, TransportError> {
     })
 }
 
-/// The result of one call of the overlay with the error text of the
-/// node.
-///
-/// The text goes through the scrub of the key shapes, so an error that
-/// echoes a key cannot carry it.
-fn call_result(sd: TailscaleHandle, rc: c_int, context: &str) -> Result<(), TransportError> {
-    if rc == 0 {
-        return Ok(());
-    }
-    let detail = if rc == libc::EBADF {
-        "the node is closed".to_string()
-    } else {
-        scrub_auth_keys(&errmsg(sd))
-    };
-    Err(TransportError::Io {
-        context: context.into(),
-        source: std::io::Error::other(detail),
-    })
-}
-
 /// The JSON form of one prefs edit, as `ipn.MaskedPrefs` reads it.
 ///
 /// The Go type embeds the prefs, so their fields stand at the top level
@@ -3195,6 +3354,7 @@ impl TailscaleNode {
             persistent_listener: Arc::new(std::sync::Mutex::new(ListenerState::None)),
             listen_port: Arc::new(std::sync::Mutex::new(None)),
             close_started: std::sync::atomic::AtomicBool::new(false),
+            filter: Arc::new(StatusFilter::new(Some(log))),
         })
     }
 
@@ -3244,6 +3404,7 @@ impl TailscaleNode {
             persistent_listener: Arc::new(std::sync::Mutex::new(ListenerState::None)),
             listen_port: Arc::new(std::sync::Mutex::new(None)),
             close_started: std::sync::atomic::AtomicBool::new(false),
+            filter: Arc::new(StatusFilter::new(Some(log))),
         })
     }
 
@@ -3278,6 +3439,7 @@ impl TailscaleNode {
             persistent_listener: Arc::new(std::sync::Mutex::new(ListenerState::None)),
             listen_port: Arc::new(std::sync::Mutex::new(None)),
             close_started: std::sync::atomic::AtomicBool::new(false),
+            filter: Arc::new(StatusFilter::new(Some(log))),
         })
     }
 
@@ -3299,6 +3461,7 @@ impl TailscaleNode {
             persistent_listener: Arc::new(std::sync::Mutex::new(ListenerState::None)),
             listen_port: Arc::new(std::sync::Mutex::new(None)),
             close_started: std::sync::atomic::AtomicBool::new(false),
+            filter: Arc::new(StatusFilter::new(None)),
         }
     }
 
@@ -3335,8 +3498,33 @@ impl TailscaleNode {
     }
 
     /// Return the status JSON from the embedded node.
+    ///
+    /// Every health text of the status has lost every secret of the
+    /// node ([`StatusFilter`]).
     pub fn status_json(&self) -> Option<serde_json::Value> {
-        status_json_of(self.sd)
+        let mut status = status_json_of(self.sd)?;
+        self.filter.apply(&mut status);
+        Some(status)
+    }
+
+    /// The result of one call of the overlay, with the error text of the
+    /// node.
+    ///
+    /// The text loses every secret of the node, so an error that echoes
+    /// a key cannot carry it.
+    fn result_of(&self, rc: c_int, context: &str) -> Result<(), TransportError> {
+        if rc == 0 {
+            return Ok(());
+        }
+        let detail = if rc == libc::EBADF {
+            "the node is closed".to_string()
+        } else {
+            self.filter.scrub(&errmsg(self.sd))
+        };
+        Err(TransportError::Io {
+            context: context.into(),
+            source: std::io::Error::other(detail),
+        })
     }
 }
 
@@ -3344,9 +3532,11 @@ impl TailscaleNode {
 /// the node.
 ///
 /// The frame holds the keys of the status JSON that the two mapping
-/// functions read. A frame that is no JSON object gives no update.
-fn update_from_frame(body: &[u8]) -> Option<crate::stack::PeerUpdate> {
-    let status: serde_json::Value = serde_json::from_slice(body).ok()?;
+/// functions read. The frame passes the status filter of the node
+/// first. A frame that is no JSON object gives no update.
+fn update_from_frame(body: &[u8], filter: &StatusFilter) -> Option<crate::stack::PeerUpdate> {
+    let mut status: serde_json::Value = serde_json::from_slice(body).ok()?;
+    filter.apply(&mut status);
     status.is_object().then(|| crate::stack::PeerUpdate {
         state: state_from_status(&status),
         peers: peers_from_status(&status),
@@ -3389,10 +3579,11 @@ impl NetworkStack for TailscaleNode {
         if rc != 0 {
             return false;
         }
+        let filter = Arc::clone(&self.filter);
         std::thread::Builder::new()
             .name("tsnet-peers".into())
             .spawn(move || {
-                crate::stack::follow_frames(reader, update_from_frame, &sink);
+                crate::stack::follow_frames(reader, |body| update_from_frame(body, &filter), &sink);
             })
             .is_ok()
     }
@@ -3434,18 +3625,22 @@ impl NetworkStack for TailscaleNode {
     ) -> Result<(), TransportError> {
         let url = c_text(target.control_url, "login")?;
         let host = c_text(target.hostname, "login")?;
+        // A new login drops the kept error of a refused key.
+        self.filter.set_refused(None);
         // SAFETY: the handle names a node of this stack. The two texts
         // hold a NUL byte at their end and live past the call.
         let rc = unsafe {
             tailscale_login_interactive(self.sd, url.as_ptr(), host.as_ptr(), bound_ms(bound))
         };
-        call_result(self.sd, rc, "login")
+        self.result_of(rc, "login")
     }
 
     /// Log the node in with an auth key.
     ///
     /// The key crosses to the node in one buffer. The call wipes that
-    /// buffer after the node took the key.
+    /// buffer after the node took the key. From the call on, every
+    /// status read, every error text, and every log line of the node
+    /// lose the exact key, until [`NetworkStack::end_login_with_key`].
     fn login_with_key(
         &self,
         key: &str,
@@ -3464,6 +3659,10 @@ impl NetworkStack for TailscaleNode {
             });
         }
         buffer.push(0);
+        self.filter.set_refused(None);
+        if let Some(log) = &self.filter.log {
+            log.set_login_secret(key);
+        }
         // SAFETY: the handle names a node of this stack. The key buffer
         // and the two texts hold one NUL byte at their end, and they
         // live past the call. The Go side copies the key.
@@ -3477,13 +3676,37 @@ impl NetworkStack for TailscaleNode {
             )
         };
         drop(buffer);
-        call_result(self.sd, rc, "login")
+        self.result_of(rc, "login")
+    }
+
+    /// End a login with an auth key.
+    ///
+    /// The node builds its control client again, without the key. A
+    /// refused key leaves its scrubbed login error in the status, until
+    /// the next login or logout. The exact key then leaves the scrub.
+    fn end_login_with_key(
+        &self,
+        refused: Option<&str>,
+        bound: std::time::Duration,
+    ) -> Result<(), TransportError> {
+        if refused.is_some() {
+            self.filter.set_refused(refused);
+        }
+        // SAFETY: the handle names a node of this stack.
+        let rc = unsafe { tailscale_end_key_login(self.sd, bound_ms(bound)) };
+        let result = self.result_of(rc, "login end");
+        if let Some(log) = &self.filter.log {
+            log.clear_login_secret();
+        }
+        result
     }
 
     fn logout(&self, bound: std::time::Duration) -> Result<(), TransportError> {
+        // A logout drops the kept error of a refused key.
+        self.filter.set_refused(None);
         // SAFETY: the handle names a node of this stack.
         let rc = unsafe { tailscale_logout(self.sd, bound_ms(bound)) };
-        call_result(self.sd, rc, "logout")
+        self.result_of(rc, "logout")
     }
 
     fn edit_prefs(
@@ -3495,7 +3718,7 @@ impl NetworkStack for TailscaleNode {
         // SAFETY: the handle names a node of this stack. The text holds
         // a NUL byte at its end and lives past the call.
         let rc = unsafe { tailscale_edit_prefs(self.sd, text.as_ptr(), bound_ms(bound)) };
-        call_result(self.sd, rc, "prefs edit")
+        self.result_of(rc, "prefs edit")
     }
 
     /// Report whether the close of the node started.
@@ -3866,12 +4089,13 @@ fn wrap_fd(_fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES, NodeLog,
-        bound_ms, control_endpoint, join_failure_text, json_string_body, json_string_forms,
-        log_upload_disabled, peers_from_status, scrub_auth_keys, state_from_status,
-        update_from_frame, with_failure_cause,
+        CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES,
+        LOGIN_ERROR_PREFIX, NodeLog, StatusFilter, bound_ms, control_endpoint, join_failure_text,
+        json_string_body, json_string_forms, log_upload_disabled, peers_from_status,
+        scrub_auth_keys, state_from_status, update_from_frame, with_failure_cause,
     };
     use crate::stack::StackState;
+    use std::sync::Arc;
 
     /// A spent bound reaches the C side as one millisecond, not as zero.
     ///
@@ -3915,7 +4139,7 @@ mod tests {
             "Health": []
         });
         let body = serde_json::to_vec(&frame).expect("a frame");
-        let update = update_from_frame(&body).expect("an update");
+        let update = update_from_frame(&body, &StatusFilter::new(None)).expect("an update");
         assert_eq!(update.state, state_from_status(&frame));
         assert_eq!(update.state, StackState::Joined);
         let rows = |peers: &[crate::stack::OverlayPeer]| {
@@ -3941,11 +4165,17 @@ mod tests {
         );
         let login = serde_json::to_vec(&status("NeedsLogin")).expect("a frame");
         assert_eq!(
-            update_from_frame(&login).map(|update| update.state),
+            update_from_frame(&login, &StatusFilter::new(None)).map(|update| update.state),
             Some(StackState::NeedsAuth)
         );
-        assert!(update_from_frame(b"[1]").is_none(), "an array is no frame");
-        assert!(update_from_frame(b"{").is_none(), "a cut frame is none");
+        assert!(
+            update_from_frame(b"[1]", &StatusFilter::new(None)).is_none(),
+            "an array is no frame"
+        );
+        assert!(
+            update_from_frame(b"{", &StatusFilter::new(None)).is_none(),
+            "a cut frame is none"
+        );
     }
 
     /// Build a status fixture with one backend state.
@@ -4311,6 +4541,81 @@ mod tests {
     ///
     /// Falsification: return the text unchanged from `scrub_auth_keys`
     /// -> the key survives and the first assertion fails.
+    /// Every status read of a node loses a key that the control server
+    /// echoes, whatever its shape.
+    ///
+    /// The key has no known key shape, so the shape scrub misses it.
+    /// The login sets the exact key in the record. The filter then
+    /// removes it from each health text, the state word of a reply, a
+    /// peer frame, an error text, and a log line. After the end of the
+    /// login a refused key stays as the scrubbed login error, until the
+    /// node runs.
+    ///
+    /// Falsification: let `StatusFilter::apply` keep each health text
+    /// as it is. The status assertion goes RED.
+    #[test]
+    fn every_status_read_loses_an_echoed_key() {
+        let key = "odd-key-0123";
+        let log = Arc::new(NodeLog::new("http://127.0.0.1:9"));
+        log.set_login_secret(key);
+        let filter = StatusFilter::new(Some(Arc::clone(&log)));
+        let echo = format!("{LOGIN_ERROR_PREFIX} invalid key {key}");
+        let raw = serde_json::json!({
+            "BackendState": "NeedsLogin",
+            "Health": [echo, format!("another text {key}")],
+        });
+
+        let mut status = raw.clone();
+        filter.apply(&mut status);
+        assert!(
+            !status.to_string().contains(key),
+            "the status holds no key: {status}"
+        );
+        match state_from_status(&status) {
+            StackState::Error(text) => {
+                assert!(text.starts_with(LOGIN_ERROR_PREFIX), "{text}");
+                assert!(!text.contains(key), "the state word holds no key: {text}");
+            }
+            other => panic!("the refused key reads error: {other:?}"),
+        }
+        let frame = serde_json::to_vec(&raw).expect("the frame encodes");
+        let update = update_from_frame(&frame, &filter).expect("an update");
+        assert!(
+            !format!("{:?}", update.state).contains(key),
+            "the frame holds no key"
+        );
+        assert!(
+            !filter.scrub(&format!("login: {key}")).contains(key),
+            "an error text holds no key"
+        );
+        log.record(&format!("control: RegisterReq: {key}"));
+        assert!(
+            log.recent().iter().all(|line| !line.contains(key)),
+            "the log holds no key: {:?}",
+            log.recent()
+        );
+
+        // The end of the login keeps the refusal and wipes the key.
+        filter.set_refused(Some(&echo));
+        log.clear_login_secret();
+        let mut cleared = serde_json::json!({ "BackendState": "NeedsLogin", "Health": null });
+        filter.apply(&mut cleared);
+        match state_from_status(&cleared) {
+            StackState::Error(text) => {
+                assert!(text.starts_with(LOGIN_ERROR_PREFIX), "{text}");
+                assert!(!text.contains(key), "the kept error holds no key: {text}");
+            }
+            other => panic!("the kept refusal reads error: {other:?}"),
+        }
+        let mut running = serde_json::json!({ "BackendState": "Running", "Health": [] });
+        filter.apply(&mut running);
+        assert_eq!(state_from_status(&running), StackState::Joined);
+        filter.set_refused(None);
+        let mut fresh = serde_json::json!({ "BackendState": "NeedsLogin" });
+        filter.apply(&mut fresh);
+        assert_eq!(state_from_status(&fresh), StackState::NeedsAuth);
+    }
+
     #[test]
     fn the_scrub_removes_an_auth_key() {
         let text = "register with tskey-auth-k123CNTRL-abcDEF_09 failed";

@@ -133,7 +133,8 @@ func loginPrefs(controlURL, hostname string) *ipn.Prefs {
 // case is a browser login on a node without a login URL. The control
 // client keeps the key of its start (controlclient, NewDirect). After a
 // refused key, every later login of that client sends the refused key
-// again. A start without a key builds a client without it. An
+// again. A start without a key builds a client without it, and
+// TsnetEndKeyLogin does the same at the end of a login with a key. An
 // interactive login follows on the browser form. On the key form it
 // follows only when the node holds no node key. The node then applies
 // the key to a new node key without a browser.
@@ -195,6 +196,29 @@ func TsnetLoginInteractive(sd C.int, controlURL, hostname *C.char, timeoutMs C.i
 //export TsnetLoginWithKey
 func TsnetLoginWithKey(sd C.int, key, controlURL, hostname *C.char, timeoutMs C.int) C.int {
 	return login(sd, C.GoString(key), C.GoString(controlURL), C.GoString(hostname), timeoutMs)
+}
+
+// TsnetEndKeyLogin ends a login with an auth key on the node of sd.
+//
+// The control client keeps the key of its start (controlclient,
+// NewDirect). Every later register request of that client carries the
+// key: a retry, a logout, and a login again. A start with no options
+// builds a new control client from the stored prefs, without the key
+// (ipnlocal, startLocked). A node with a node key then logs in again
+// with that node key. A node without one waits for a login.
+//
+// The host program calls this once the login with the key ended, on a
+// join and on a failure.
+//
+//export TsnetEndKeyLogin
+func TsnetEndKeyLogin(sd C.int, timeoutMs C.int) C.int {
+	s, lc, rc := localClientOf(sd)
+	if lc == nil {
+		return rc
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), callBound(timeoutMs))
+	defer cancel()
+	return s.recErr(lc.Start(ctx, ipn.Options{}))
 }
 
 // TsnetLogout logs the node of sd out.
