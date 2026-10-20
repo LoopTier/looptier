@@ -385,6 +385,27 @@ pub(crate) async fn edit_node_prefs(
     }
 }
 
+/// Log the node of a stack out, until `deadline`.
+///
+/// The logout runs on a blocking thread. The answer is the cause of a
+/// failure.
+async fn logout_within(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    let bound = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let caller = Arc::clone(stack);
+    let call = tokio::task::spawn_blocking(move || caller.logout(bound));
+    match tokio::time::timeout_at(deadline, call).await {
+        Ok(Ok(result)) => result.map_err(|e| e.to_string()),
+        Ok(Err(e)) => Err(format!("the logout task stopped: {e}")),
+        Err(_) => Err(format!(
+            "the control server did not answer within {} seconds",
+            NETWORK_CLOSE_DEADLINE.as_secs()
+        )),
+    }
+}
+
 /// The cause of a node that did not join inside its deadline.
 ///
 /// The cause is the error text of the node, else its health texts,
@@ -4368,10 +4389,12 @@ impl Daemon {
     /// The logout is best effort and runs under
     /// [`NETWORK_CLOSE_DEADLINE`]. The answer is the hostname of a
     /// machine that stays on the control server with a valid key. That
-    /// is the case when the logout fails. It is also the case for a
-    /// profile without a node whose state folder holds a node state. A
-    /// build without the Tailscale stack runs no logout and names no
-    /// machine.
+    /// is the case when the logout fails. A profile without a node gets
+    /// a temporary node for the logout when its state folder holds a
+    /// node state, as `network logout` does. The temporary node closes
+    /// after the logout. A profile without a node state has no machine
+    /// to log out. A build without the Tailscale stack runs no logout
+    /// and names no machine.
     async fn logout_before_removal(&self, profile_id: &str) -> Option<String> {
         if !cfg!(feature = "net-tailscale") {
             return None;
@@ -4385,23 +4408,29 @@ impl Daemon {
                 reg.data_dir().to_path_buf(),
             )
         };
-        let hostname = tailscale_target(&params).1;
-        let Some(stack) = self.stack_of(profile_id) else {
-            let state = data_dir
-                .join("net")
-                .join(profile_id)
-                .join(TAILSCALE_STATE_FILE);
-            return state.exists().then_some(hostname);
-        };
-        let caller = Arc::clone(&stack);
-        let call = tokio::task::spawn_blocking(move || caller.logout(NETWORK_CLOSE_DEADLINE));
-        let outcome = match tokio::time::timeout(NETWORK_CLOSE_DEADLINE, call).await {
-            Ok(Ok(result)) => result.map_err(|e| e.to_string()),
-            Ok(Err(e)) => Err(format!("the logout task stopped: {e}")),
-            Err(_) => Err(format!(
-                "the control server did not answer within {} seconds",
-                NETWORK_CLOSE_DEADLINE.as_secs()
-            )),
+        let target = tailscale_target(&params);
+        let hostname = target.1.clone();
+        let deadline = tokio::time::Instant::now() + NETWORK_CLOSE_DEADLINE;
+        let outcome = match self.stack_of(profile_id) {
+            Some(stack) => logout_within(&stack, deadline).await,
+            None => {
+                let state = data_dir
+                    .join("net")
+                    .join(profile_id)
+                    .join(TAILSCALE_STATE_FILE);
+                if !state.exists() {
+                    return None;
+                }
+                match router::start_tailscale_node(self, profile_id, &target, deadline).await {
+                    Ok(stack) => {
+                        router::settle_new_node(&stack, deadline).await;
+                        let outcome = logout_within(&stack, deadline).await;
+                        router::close_stack(&stack, profile_id).await;
+                        outcome
+                    }
+                    Err(cause) => Err(cause),
+                }
+            }
         };
         match outcome {
             Ok(()) => None,
@@ -9446,6 +9475,60 @@ mod tests {
             params,
             serde_json::json!({ "peers": ["tcp://b:1"], "address": "10.1.2.3/24" })
         );
+    }
+
+    /// A hostname must be one word of visible characters.
+    ///
+    /// An empty hostname, one with a space or a tab, and one with a
+    /// control character each give the error of the hostname field.
+    /// The params stay as they were. A good hostname reaches the
+    /// params.
+    ///
+    /// Falsification: drop the hostname rule of
+    /// `ProfileChanges::check_values`. The empty hostname reaches the
+    /// file, and the refusal assertion goes RED.
+    #[tokio::test]
+    async fn a_hostname_is_one_word_of_visible_characters() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = "tailscale-00112233445566e6";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                network::NetworkType::Tailscale,
+                "ts".to_string(),
+                None,
+            )
+            .unwrap();
+        for bad in ["", "node a", "node\tb", "node\u{7}"] {
+            let changes = ProfileChanges {
+                hostname: Some(bad.to_string()),
+                ..ProfileChanges::default()
+            };
+            match daemon.set_profile(id, changes).await {
+                Err(SetError::InvalidValue { field, .. }) => {
+                    assert_eq!(field, "hostname", "{bad:?}");
+                }
+                other => panic!("the hostname {bad:?} is refused: {other:?}"),
+            }
+            let registry = daemon.network_registry().lock().unwrap();
+            assert!(
+                registry.file_profile(id).unwrap().params.is_none(),
+                "{bad:?}"
+            );
+        }
+        let good = ProfileChanges {
+            hostname: Some("node-a".to_string()),
+            ..ProfileChanges::default()
+        };
+        let outcome = daemon.set_profile(id, good).await.expect("the change");
+        assert_eq!(outcome.changed, vec!["hostname"]);
+        let registry = daemon.network_registry().lock().unwrap();
+        let params = registry.file_profile(id).unwrap().params.clone().unwrap();
+        assert_eq!(params["hostname"], "node-a");
     }
 
     /// A change with a NUL byte in the secret or an unparsable address

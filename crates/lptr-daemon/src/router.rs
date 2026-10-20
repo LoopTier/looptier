@@ -2349,7 +2349,10 @@ async fn wait_for_login_url(
 ///
 /// The close runs under the close deadline. A close past the bound gets
 /// the warning of the shutdown, and it runs on by itself.
-async fn close_stack(stack: &Arc<dyn lptr_transport::stack::NetworkStack>, profile_id: &str) {
+pub(crate) async fn close_stack(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    profile_id: &str,
+) {
     if tokio::time::timeout(crate::NETWORK_CLOSE_DEADLINE, stack.close())
         .await
         .is_err()
@@ -3098,7 +3101,7 @@ fn stack_of(
 /// the node through its log record. The answer is the stack, or the
 /// cause of the failure. The caller installs the stack.
 #[cfg(feature = "net-tailscale")]
-async fn start_tailscale_node(
+pub(crate) async fn start_tailscale_node(
     daemon: &Daemon,
     profile_id: &str,
     target: &(String, String),
@@ -3141,7 +3144,7 @@ async fn start_tailscale_node(
 
 /// The start of a Tailscale node in a build without the stack.
 #[cfg(not(feature = "net-tailscale"))]
-async fn start_tailscale_node(
+pub(crate) async fn start_tailscale_node(
     _daemon: &Daemon,
     _profile_id: &str,
     _target: &(String, String),
@@ -3158,7 +3161,7 @@ async fn start_tailscale_node(
 /// A new node reports "NoState" until it read its stored state. Its
 /// state word says nothing before that point. The wait ends at
 /// `deadline`.
-async fn settle_new_node(
+pub(crate) async fn settle_new_node(
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     deadline: tokio::time::Instant,
 ) {
@@ -3374,6 +3377,8 @@ pub(crate) async fn handle_network_login_flow(
 ///
 /// The lifecycle lock of the profile stands until the login call
 /// returned and the URL came. The wait for the person holds no lock.
+/// The wait ends with the login-failed reply when the node of the
+/// profile closes, for example after a `remove`.
 pub(crate) async fn serve_network_login<W>(
     daemon: &Arc<Daemon>,
     params: &[u8],
@@ -3422,6 +3427,8 @@ where
         }
     }
     tokio::pin!(gone);
+    let mut check = tokio::time::interval(LOGIN_STACK_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if last == "joined" {
             let (state, ips) = live_state_and_ips(&stack).await;
@@ -3437,6 +3444,13 @@ where
         }
         let next = tokio::select! {
             _ = &mut gone => return Ok(()),
+            _ = check.tick() => {
+                if login_stack_is_gone(daemon, &profile.id, &stack) {
+                    let reply = login_failed(LOGIN_STACK_GONE.to_string());
+                    return crate::ipc_server::timed_write_msg(writer, &reply).await;
+                }
+                continue;
+            }
             next = subscription.next() => next,
         };
         match next {
@@ -3462,6 +3476,28 @@ where
             last = state;
         }
     }
+}
+
+/// The step of the check that the node of a login wait still runs.
+///
+/// A `remove` or a Service stop closes the node of a profile. A node
+/// that closed sends no more reports, so the wait reads the overlay
+/// state at this step.
+const LOGIN_STACK_CHECK: Duration = Duration::from_secs(1);
+
+/// The cause of a login wait whose node closed.
+const LOGIN_STACK_GONE: &str = "the node left the Service";
+
+/// Whether the overlay state no longer holds the node of a login wait.
+///
+/// A profile with another node counts as gone too: the wait reads the
+/// node that it started on.
+fn login_stack_is_gone(
+    daemon: &Daemon,
+    profile_id: &str,
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+) -> bool {
+    stack_of(daemon, profile_id).is_none_or(|current| !Arc::ptr_eq(&current, stack))
 }
 
 /// Handle the `network_logout` command.
@@ -3542,7 +3578,8 @@ async fn handle_network_logout(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
         let caller = Arc::clone(&stack);
         let edit =
             tokio::task::spawn_blocking(move || caller.edit_prefs(&restore, LOGOUT_RESTORE_BOUND));
-        if let Ok(Ok(Err(e))) = tokio::time::timeout(LOGOUT_RESTORE_BOUND, edit).await {
+        let restored = tokio::time::timeout(LOGOUT_RESTORE_BOUND, edit).await;
+        if let Some(e) = restore_failure(restored) {
             lptr_log::emit!(
                 lptr_log::catalog::PROFILE_LOGOUT_RESTORE_FAILED,
                 profile = profile.id,
@@ -3580,6 +3617,27 @@ async fn handle_network_logout(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
 
 /// The bound of the prefs restore of a failed logout.
 const LOGOUT_RESTORE_BOUND: Duration = Duration::from_secs(5);
+
+/// The cause of a failed prefs restore, or `None` after a good one.
+///
+/// The edit can fail, its task can stop, or the bound can pass. Each of
+/// the three gives a cause.
+fn restore_failure(
+    restored: Result<
+        Result<Result<(), lptr_transport::TransportError>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+) -> Option<String> {
+    match restored {
+        Ok(Ok(Ok(()))) => None,
+        Ok(Ok(Err(e))) => Some(e.to_string()),
+        Ok(Err(e)) => Some(format!("the prefs edit stopped: {e}")),
+        Err(_) => Some(format!(
+            "the node did not take the prefs within {} seconds",
+            LOGOUT_RESTORE_BOUND.as_secs()
+        )),
+    }
+}
 
 /// The peer rows of `network show`, one per stored URL. A row carries
 /// the dial state of the node when it reports one for that URL.
@@ -4253,6 +4311,42 @@ mod tests {
         assert!(!tmp.path().join("net").join(id).join("secret").exists());
     }
 
+    /// A hostname on an EasyTier profile is a parameter error.
+    ///
+    /// The reply is `invalid_params`, and the detail names the type and
+    /// the hostname field. The file keeps the entry as it was.
+    ///
+    /// Falsification: drop the hostname check of `handle_network_set`.
+    /// The hostname then reaches the file, and the code assertion goes
+    /// RED.
+    #[tokio::test]
+    async fn a_hostname_of_an_easytier_profile_is_refused() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let id = "easytier-00112233445566f3";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                crate::network::NetworkType::Easytier,
+                "et".to_string(),
+                None,
+            )
+            .unwrap();
+        let params = lptr_ipc::NetworkSetParams {
+            hostname: Some("node-a".to_string()),
+            ..set_params("et")
+        };
+        let body = lptr_ipc::encode_body(&params).expect("the params encode");
+        let (code, detail) = reply_detail(route(&daemon, CMD_NETWORK_SET, &body).await);
+        assert_eq!(code, "invalid_params");
+        assert_eq!(detail, "easytier takes no hostname field");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert!(registry.file_profile(id).unwrap().params.is_none());
+    }
+
     /// A NUL byte in the secret and an unparsable address are refused
     /// over IPC, and the detail names the field.
     ///
@@ -4633,6 +4727,114 @@ mod tests {
             }
         );
         assert!(reader.is_empty(), "no final after the client close");
+    }
+
+    /// A login wait ends when the node of its profile closes.
+    ///
+    /// A browser login waits for the person. A `remove` of the profile
+    /// then closes the node. The serve ends within the check step and
+    /// the close, and its final is the login-failed reply. The reply
+    /// says that the node left the Service.
+    ///
+    /// Falsification: drop the stack check of the wait in
+    /// `serve_network_login`. The serve waits for a report that never
+    /// comes, and the bound assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test]
+    async fn a_removed_profile_ends_the_login_wait() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let id = "tailscale-00112233445566fa";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                crate::network::NetworkType::Tailscale,
+                "ts".to_string(),
+                None,
+            )
+            .unwrap();
+        let stack: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::new(LoginWaitStack);
+        assert!(daemon.install_stack(id, &stack), "the stack installs");
+        let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLoginParams {
+            network: "ts".to_string(),
+            auth_key: None,
+        })
+        .expect("the params encode");
+        let remover = Arc::clone(&daemon);
+        let removal = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            remover.remove_profile(id).await
+        });
+        let mut out: Vec<u8> = Vec::new();
+        let served = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_network_login(&daemon, &params, &mut out, std::future::pending()),
+        )
+        .await;
+        assert!(served.is_ok(), "the removal ends the wait");
+        served.unwrap().expect("the login serves");
+        removal
+            .await
+            .expect("the removal task")
+            .expect("the removal");
+        let mut reader: &[u8] = &out;
+        let first = lptr_ipc::read_msg::<ServerMsg>(&mut reader)
+            .await
+            .expect("the URL update");
+        assert!(
+            matches!(first, ServerMsg::Update { .. }),
+            "the first message is an update: {first:?}"
+        );
+        let last = loop {
+            let msg = lptr_ipc::read_msg::<ServerMsg>(&mut reader)
+                .await
+                .expect("a final after the updates");
+            if !matches!(msg, ServerMsg::Update { .. }) {
+                break msg;
+            }
+        };
+        let (code, detail) = reply_detail(last);
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert_eq!(detail, LOGIN_STACK_GONE);
+        assert!(reader.is_empty(), "nothing after the final");
+    }
+
+    /// A failed prefs restore gives a cause in each of its three forms.
+    ///
+    /// A good restore gives none. A failed edit, a stopped task, and a
+    /// passed bound each give a cause, so each one reaches the log.
+    ///
+    /// Falsification: map the passed bound to `None` in
+    /// `restore_failure`. The bound assertion goes RED.
+    #[tokio::test]
+    async fn each_failed_restore_gives_a_cause() {
+        assert_eq!(restore_failure(Ok(Ok(Ok(())))), None);
+        let edit = restore_failure(Ok(Ok(Err(
+            lptr_transport::TransportError::AllAddressesUnreachable,
+        ))));
+        assert_eq!(
+            edit,
+            Some(lptr_transport::TransportError::AllAddressesUnreachable.to_string())
+        );
+        let stopped = tokio::spawn(async { panic!("the edit task stops") })
+            .await
+            .expect_err("the task panics");
+        let task = restore_failure(Ok(Err(stopped)));
+        assert!(
+            task.as_deref()
+                .is_some_and(|cause| cause.starts_with("the prefs edit stopped: ")),
+            "{task:?}"
+        );
+        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .expect_err("the bound passes");
+        assert_eq!(
+            restore_failure(Err(elapsed)),
+            Some("the node did not take the prefs within 5 seconds".to_string())
+        );
     }
 
     /// The add params of a Tailscale profile take the defaults of the
