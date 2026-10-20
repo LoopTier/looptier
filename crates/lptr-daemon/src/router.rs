@@ -2027,7 +2027,8 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             // join deadline. A node that gives none goes, and so does
             // the profile.
             let auth_url = if keyless {
-                match wait_for_login_url(&stack, started + crate::NETWORK_JOIN_DEADLINE).await {
+                match wait_for_login_url(&stack, started + crate::NETWORK_JOIN_DEADLINE, None).await
+                {
                     Ok(url) => url,
                     Err(detail) => {
                         close_stack(&stack, &profile_id).await;
@@ -2294,9 +2295,11 @@ async fn login_progress(stack: &Arc<dyn lptr_transport::stack::NetworkStack>) ->
                     .map(str::to_string)
             })
             .filter(|url| !url.is_empty());
+        // A URL wins over an error. A node can hold the error of an
+        // earlier login next to the URL of the new one.
         match (state, url) {
-            (lptr_transport::stack::StackState::Error(cause), _) => LoginProgress::Failed(cause),
             (_, Some(url)) => LoginProgress::Url(url),
+            (lptr_transport::stack::StackState::Error(cause), None) => LoginProgress::Failed(cause),
             (lptr_transport::stack::StackState::Joined, None) => LoginProgress::Joined,
             _ => LoginProgress::Waiting,
         }
@@ -2310,22 +2313,33 @@ async fn login_progress(stack: &Arc<dyn lptr_transport::stack::NetworkStack>) ->
 /// The answer is the URL, or `None` when the node joined without one.
 /// A node that fails, or that gives no URL before the deadline, gives
 /// the cause.
+///
+/// `stale` is the error text that the node held before the login call.
+/// That text is the verdict of an earlier login, not of this one. It
+/// ends the wait only at the deadline, as a part of the cause.
 async fn wait_for_login_url(
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     deadline: tokio::time::Instant,
+    stale: Option<&str>,
 ) -> Result<Option<String>, String> {
+    let mut held = None;
     loop {
         match login_progress(stack).await {
             LoginProgress::Url(url) => return Ok(Some(url)),
             LoginProgress::Joined => return Ok(None),
+            LoginProgress::Failed(cause) if stale == Some(cause.as_str()) => held = Some(cause),
             LoginProgress::Failed(cause) => return Err(cause),
             LoginProgress::Waiting => {}
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
+            let bound = format!(
                 "the control server gave no login URL within {} seconds",
                 crate::NETWORK_JOIN_DEADLINE.as_secs()
-            ));
+            );
+            return Err(match held {
+                Some(cause) => format!("{bound}: {cause}"),
+                None => bound,
+            });
         }
         tokio::time::sleep(LOGIN_POLL_STEP).await;
     }
@@ -3312,7 +3326,8 @@ async fn start_login(
     if keyed {
         return LoginStart::Wait { stack, url: None };
     }
-    match wait_for_login_url(&stack, deadline).await {
+    let stale = state.strip_prefix("error: ");
+    match wait_for_login_url(&stack, deadline, stale).await {
         Ok(Some(url)) => LoginStart::Wait {
             stack,
             url: Some(url),
@@ -3350,10 +3365,12 @@ pub(crate) async fn handle_network_login_flow(
 ///
 /// The browser form sends the login URL first. The key form sends the
 /// state word first. One state update follows per change of the state
-/// word of the node. The source is the peer reports of the node. The
-/// final carries the joined state and the addresses. A key that the
-/// control server refuses ends the login with the cause. The browser
-/// form waits on: the person can still open the URL.
+/// word of the node. A peer report of the node wakes the wait, and a
+/// live read of the node gives the state word. A report can carry the
+/// health text of an earlier login, so its own state word is no
+/// verdict. The final carries the joined state and the addresses. A key
+/// that the control server refuses ends the login with the cause. The
+/// browser form waits on: the person can still open the URL.
 ///
 /// The lifecycle lock of the profile stands until the login call
 /// returned and the URL came. The wait for the person holds no lock.
@@ -3422,23 +3439,21 @@ where
             _ = &mut gone => return Ok(()),
             next = subscription.next() => next,
         };
-        let state = match next {
+        match next {
             Ok(event) => match event.change {
                 crate::watch::Change::OverlayPeers {
-                    profile: changed,
-                    state,
-                    ..
-                } if changed == profile.id => state,
+                    profile: changed, ..
+                } if changed == profile.id => {}
                 _ => continue,
             },
-            // A full queue lost reports. A new subscription and one live
-            // read of the state take their place.
+            // A full queue lost reports. A new subscription takes their
+            // place, and the live read below covers the gap.
             Err(crate::watch::SubscriptionEnd::Lagged) => {
                 subscription = hub.subscribe(&[crate::watch::Source::Peers]);
-                live_state_and_ips(&stack).await.0
             }
             Err(crate::watch::SubscriptionEnd::Closed) => return Ok(()),
-        };
+        }
+        let state = live_state_and_ips(&stack).await.0;
         if state != last {
             let update = login_update(&NetworkLoginUpdate::State {
                 state: state.clone(),
@@ -3516,7 +3531,9 @@ async fn handle_network_logout(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
     };
     if let Err(cause) = outcome {
         // The node turned itself off for the logout. It gets its prefs
-        // back, so it returns to the state that it reported.
+        // back, so it returns to the state that it reported. The edit
+        // also builds a new control client, which takes the stored node
+        // key again.
         let restore = lptr_transport::stack::NodePrefs {
             want_running: Some(before != "stopped"),
             logged_out: Some(false),
@@ -4428,6 +4445,114 @@ mod tests {
         assert_eq!(reply_code(reply), "invalid_params");
         let reply = login_messages(&daemon, "local").await.remove(0);
         assert_eq!(reply_code(reply), "invalid_params");
+    }
+
+    /// A stack double of a node that waits for its browser login.
+    ///
+    /// The node holds a login URL of a closed loopback port and no node
+    /// key. The login call takes the request at once.
+    #[cfg(feature = "net-tailscale")]
+    struct LoginWaitStack;
+
+    #[cfg(feature = "net-tailscale")]
+    impl lptr_transport::stack::NetworkStack for LoginWaitStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::NeedsAuth
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn status_detail(&self) -> Option<serde_json::Value> {
+            Some(serde_json::json!({
+                "BackendState": "NeedsLogin",
+                "AuthURL": "http://127.0.0.1:9/register/wait",
+                "HaveNodeKey": false,
+            }))
+        }
+        fn login_interactive(
+            &self,
+            _target: lptr_transport::stack::LoginTarget<'_>,
+            _bound: std::time::Duration,
+        ) -> Result<(), lptr_transport::TransportError> {
+            Ok(())
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// A client close ends the wait of a login on the Service side.
+    ///
+    /// The node waits for its browser login and never joins. The client
+    /// is gone from the start. The Service sends the login URL, and the
+    /// login serve then ends with no final.
+    ///
+    /// Falsification: drop the client-close branch of the wait in
+    /// `serve_network_login`. The serve waits for a report that never
+    /// comes, and the bound assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test]
+    async fn a_client_close_ends_the_login_wait() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let id = "tailscale-00112233445566f9";
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                crate::network::NetworkType::Tailscale,
+                "ts".to_string(),
+                None,
+            )
+            .unwrap();
+        let stack: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::new(LoginWaitStack);
+        assert!(daemon.install_stack(id, &stack), "the stack installs");
+        let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLoginParams {
+            network: "ts".to_string(),
+            auth_key: None,
+        })
+        .expect("the params encode");
+        let mut out: Vec<u8> = Vec::new();
+        let served = tokio::time::timeout(
+            Duration::from_secs(10),
+            serve_network_login(&daemon, &params, &mut out, std::future::ready(())),
+        )
+        .await;
+        assert!(served.is_ok(), "the client close ends the wait");
+        served.unwrap().expect("the login serves");
+        let mut reader: &[u8] = &out;
+        let first = lptr_ipc::read_msg::<ServerMsg>(&mut reader)
+            .await
+            .expect("one message");
+        let ServerMsg::Update { body } = first else {
+            panic!("the first message is an update: {first:?}");
+        };
+        let update: NetworkLoginUpdate = lptr_ipc::decode_body(&body).expect("the update decodes");
+        assert_eq!(
+            update,
+            NetworkLoginUpdate::AuthUrl {
+                url: "http://127.0.0.1:9/register/wait".to_string()
+            }
+        );
+        assert!(reader.is_empty(), "no final after the client close");
     }
 
     /// The add params of a Tailscale profile take the defaults of the

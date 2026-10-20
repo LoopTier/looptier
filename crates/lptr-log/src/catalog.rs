@@ -348,8 +348,6 @@ pub const PROFILE_LOGOUT_RESTORE_FAILED: Line = Line::new(
     Level::WARN,
     "profile {profile} kept the prefs of a failed logout: {error}",
 );
-/// A stopped profile with a kept node got its node back on.
-pub const PROFILE_RESUMED: Line = Line::new(Level::INFO, "resumed profile: {profile}");
 /// The prefs edit of the node of a profile failed.
 pub const PROFILE_PREFS_EDIT_FAILED: Line =
     Line::new(Level::WARN, "profile {profile} kept its prefs: {error}");
@@ -630,7 +628,6 @@ pub const LINES: &[&Line] = &[
     &PROFILE_SKIPPED_STOPPED,
     &PROFILE_STOPPED,
     &PROFILE_LOGGED_OUT,
-    &PROFILE_RESUMED,
     &PROFILE_PREFS_EDIT_FAILED,
     &PROFILE_LOGOUT_FAILED,
     &PROFILE_LOGOUT_RESTORE_FAILED,

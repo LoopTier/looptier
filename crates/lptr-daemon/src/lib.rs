@@ -3978,9 +3978,9 @@ impl Daemon {
     /// and the answer names the cause.
     ///
     /// A Tailscale profile waits for the joined state under
-    /// [`NETWORK_JOIN_DEADLINE`]. A kept node gets its prefs back on; a
-    /// profile without a node starts it from its state folder. A node
-    /// that needs a login answers [`StartOutcome::NeedsAuth`].
+    /// [`NETWORK_JOIN_DEADLINE`]. The node starts fresh from its state
+    /// folder. A node that `down` kept closes first. A node that needs a
+    /// login answers [`StartOutcome::NeedsAuth`].
     pub async fn start_profile(self: &Arc<Self>, profile_id: &str) -> Result<StartOutcome, String> {
         let lock = self.profile_lock(profile_id);
         let _guard = lock.lock().await;
@@ -3996,32 +3996,30 @@ impl Daemon {
 
     /// Start one Tailscale profile and wait for its join.
     ///
-    /// The caller holds the lifecycle lock of the profile.
+    /// The caller holds the lifecycle lock of the profile. A profile
+    /// with the flag and a node changes nothing. A node that `down` kept
+    /// closes, and a fresh node starts from the state folder. The fresh
+    /// node registers with its control server again. The server then
+    /// reports a key that expired while the node was stopped. A kept
+    /// node that only turns on again runs on its old map, and the
+    /// server can keep serving it.
     async fn start_tailscale_locked(
         self: &Arc<Self>,
         profile_id: &str,
     ) -> Result<StartOutcome, String> {
         let deadline = tokio::time::Instant::now() + NETWORK_JOIN_DEADLINE;
-        let stack = match self.stack_of(profile_id) {
-            Some(stack) => {
-                if self.profile_enabled(profile_id)? {
-                    return Ok(StartOutcome::Running);
-                }
-                self.network_registry()
-                    .lock()
-                    .map_err(|_| "lock poisoned".to_string())?
-                    .set_enabled(profile_id, true)
-                    .map_err(|e| format!("registry write: {e}"))?;
-                set_want_running(&stack, true).await?;
-                lptr_log::emit!(lptr_log::catalog::PROFILE_RESUMED, profile = profile_id);
-                stack
+        if self.has_stack(profile_id) {
+            if self.profile_enabled(profile_id)? {
+                return Ok(StartOutcome::Running);
             }
-            None => {
-                self.start_stack_locked(profile_id).await?;
-                self.stack_of(profile_id)
-                    .ok_or_else(|| "the node left the Service".to_string())?
-            }
-        };
+            // `down` closed the Sessions already, so the close ends no
+            // Session.
+            self.close_profile_stack(profile_id, "stopped").await;
+        }
+        self.start_stack_locked(profile_id).await?;
+        let stack = self
+            .stack_of(profile_id)
+            .ok_or_else(|| "the node left the Service".to_string())?;
         self.wait_for_tailscale_join(profile_id, &stack, deadline)
             .await
     }
