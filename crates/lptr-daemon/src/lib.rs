@@ -9479,9 +9479,9 @@ mod tests {
 
     /// A hostname must be one word of visible characters.
     ///
-    /// Four hostnames are bad: an empty one, one with a space, one with
-    /// a tab, and one with a control character. Each gives the error of
-    /// the hostname field.
+    /// The test uses four bad hostnames. One is empty, and the others
+    /// hold a space, a tab, or a control character. Each gives the error
+    /// of the hostname field.
     /// The params stay as they were. A good hostname reaches the
     /// params.
     ///
