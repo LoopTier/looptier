@@ -3299,8 +3299,8 @@ fn c_text(text: &str, context: &str) -> Result<CString, TransportError> {
 /// Wipe the login secret of a record after a good end of the login.
 ///
 /// A failed end leaves the secret in the record. The old control
-/// client of the node can still hold the key, so every later line of
-/// the node keeps losing it.
+/// client of the node can still hold the key. Every later line of the
+/// node therefore keeps losing it.
 fn clear_secret_after(log: &NodeLog, result: &Result<(), TransportError>) {
     if result.is_ok() {
         log.clear_login_secret();
@@ -3713,7 +3713,7 @@ impl NetworkStack for TailscaleNode {
     /// refused key leaves its scrubbed login error in the status, until
     /// the next login or logout. The exact key leaves the scrub only
     /// after a good end. After a failed end the old client can still
-    /// hold the key, so the scrub stays until the close of the node.
+    /// hold the key. The scrub then stays until the close of the node.
     fn end_login_with_key(
         &self,
         refused: Option<&str>,
