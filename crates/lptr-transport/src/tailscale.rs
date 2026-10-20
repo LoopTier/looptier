@@ -3081,9 +3081,13 @@ fn start_node(
 
 /// The bound of one call in whole milliseconds, for the C side.
 ///
-/// A bound above the range of the C type takes the largest value.
+/// A bound above the range of the C type takes the largest value. A
+/// bound below one millisecond takes one millisecond. The C side reads
+/// zero as "no bound given" and waits its default bound.
 fn bound_ms(bound: std::time::Duration) -> c_int {
-    c_int::try_from(bound.as_millis()).unwrap_or(c_int::MAX)
+    c_int::try_from(bound.as_millis())
+        .unwrap_or(c_int::MAX)
+        .max(1)
 }
 
 /// A text for the C side, or the error of a text with a NUL byte.
@@ -3863,11 +3867,29 @@ fn wrap_fd(_fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
 mod tests {
     use super::{
         CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES, NodeLog,
-        control_endpoint, join_failure_text, json_string_body, json_string_forms,
+        bound_ms, control_endpoint, join_failure_text, json_string_body, json_string_forms,
         log_upload_disabled, peers_from_status, scrub_auth_keys, state_from_status,
         update_from_frame, with_failure_cause,
     };
     use crate::stack::StackState;
+
+    /// A spent bound reaches the C side as one millisecond, not as zero.
+    ///
+    /// The C side reads zero as "no bound given" and waits ten seconds.
+    /// A bound above the C range takes the largest value.
+    ///
+    /// Falsification: drop the lower clamp of `bound_ms`. A zero bound
+    /// gives 0, and the first assertion goes RED.
+    #[test]
+    fn a_spent_bound_reaches_the_c_side_as_one_millisecond() {
+        assert_eq!(bound_ms(std::time::Duration::ZERO), 1);
+        assert_eq!(bound_ms(std::time::Duration::from_micros(400)), 1);
+        assert_eq!(bound_ms(std::time::Duration::from_millis(2500)), 2500);
+        assert_eq!(
+            bound_ms(std::time::Duration::from_secs(u64::MAX / 4)),
+            std::os::raw::c_int::MAX
+        );
+    }
 
     /// A frame of the peer subscription maps to the state and the peers
     /// that the same status JSON gives. A peer without a Tailscale

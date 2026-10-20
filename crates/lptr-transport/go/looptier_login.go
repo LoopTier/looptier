@@ -128,11 +128,15 @@ func loginPrefs(controlURL, hostname string) *ipn.Prefs {
 // login runs one login of the node of sd.
 //
 // The steps are those of `tailscale up` (cmd/tailscale/cli/up.go). A
-// start with the prefs and the key runs first in two cases. The call
-// carries a key, or the profile lost its prefs to a logout. An interactive
-// login follows on the browser form. On the key form it follows only
-// when the node holds no node key. The node then applies the key to a
-// new node key without a browser.
+// start with the prefs and the key runs first in three cases. The call
+// carries a key, or the profile lost its prefs to a logout. The third
+// case is a browser login on a node without a login URL. The control
+// client keeps the key of its start (controlclient, NewDirect). After a
+// refused key, every later login of that client sends the refused key
+// again. A start without a key builds a client without it. An
+// interactive login follows on the browser form. On the key form it
+// follows only when the node holds no node key. The node then applies
+// the key to a new node key without a browser.
 //
 // The interactive login reuses a login URL that the node holds. The URL
 // must be younger than about seven days (ipnlocal, StartLoginInteractive).
@@ -151,7 +155,8 @@ func login(sd C.int, key string, controlURL, hostname string, ms C.int) C.int {
 	if err != nil {
 		return s.recErr(err)
 	}
-	if key != "" || current.LoggedOut || current.ControlURL != controlURL {
+	noURL := key == "" && st.AuthURL == ""
+	if key != "" || noURL || current.LoggedOut || current.ControlURL != controlURL {
 		err = lc.Start(ctx, ipn.Options{
 			AuthKey:     key,
 			UpdatePrefs: loginPrefs(controlURL, hostname),
@@ -214,6 +219,13 @@ func TsnetLogout(sd C.int, timeoutMs C.int) C.int {
 // maskedJSON holds an ipn.MaskedPrefs in its JSON form. The node
 // changes only the fields whose Set flag is true.
 //
+// An edit that sets LoggedOut to false is the restore of a failed
+// logout. The logout attempt cleared the node key of the control
+// client, even though the request failed (controlclient, TryLogout).
+// The prefs alone do not bring the key back. A start with no options
+// therefore follows the edit. The start builds a new control client
+// from the stored prefs, and that client takes the stored node key.
+//
 //export TsnetEditPrefs
 func TsnetEditPrefs(sd C.int, maskedJSON *C.char, timeoutMs C.int) C.int {
 	s, lc, rc := localClientOf(sd)
@@ -226,6 +238,11 @@ func TsnetEditPrefs(sd C.int, maskedJSON *C.char, timeoutMs C.int) C.int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), callBound(timeoutMs))
 	defer cancel()
-	_, err := lc.EditPrefs(ctx, &mp)
-	return s.recErr(err)
+	if _, err := lc.EditPrefs(ctx, &mp); err != nil {
+		return s.recErr(err)
+	}
+	if mp.LoggedOutSet && !mp.LoggedOut {
+		return s.recErr(lc.Start(ctx, ipn.Options{}))
+	}
+	return s.recErr(nil)
 }

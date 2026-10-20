@@ -104,6 +104,10 @@ pub struct NodePrefs {
     /// Whether the node wants to run.
     pub want_running: Option<bool>,
     /// Whether the node counts as logged out.
+    ///
+    /// The value `false` is the restore of a failed logout. A Tailscale
+    /// node then also builds its control client again from the stored
+    /// prefs, so it takes its node key back.
     pub logged_out: Option<bool>,
     /// The hostname that the node shows to the control server.
     pub hostname: Option<String>,
