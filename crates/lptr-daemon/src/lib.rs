@@ -3521,6 +3521,14 @@ impl Daemon {
             // it, so a stop never crosses the join.
             let lock = self.profile_lock(&profile.id);
             let _guard = lock.lock().await;
+            // A removal can run before the lock. The loop then reads the
+            // profile again, and a profile without its file entry gets
+            // no join.
+            let profile = match self.configured_profile(&profile.id) {
+                Ok(Some(profile)) => profile,
+                Ok(None) => continue,
+                Err(_) => return,
+            };
 
             // A stopped profile starts no stack. The check comes before
             // the type check.
@@ -3888,6 +3896,26 @@ impl Daemon {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Arc::clone(locks.entry(profile_id.to_string()).or_default())
+    }
+
+    /// Read one configured profile again by its ID.
+    ///
+    /// A command resolves its profile before it takes the lifecycle
+    /// lock, and a removal can run between the two steps. The command
+    /// therefore reads the profile again under the lock. The answer is
+    /// `None` when the file entry is gone.
+    pub(crate) fn configured_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<network::NetworkProfile>, String> {
+        let reg = self
+            .network_registry()
+            .lock()
+            .map_err(|_| "lock poisoned".to_string())?;
+        if reg.file_profile(profile_id).is_none() {
+            return Ok(None);
+        }
+        Ok(reg.profiles().into_iter().find(|p| p.id == profile_id))
     }
 
     /// Read the enabled flag of one profile from its file entry.
@@ -4681,6 +4709,17 @@ impl Daemon {
             .lock()
             .ok()
             .and_then(|os| os.stacks.get(profile_id).cloned())
+    }
+
+    /// Report whether the Service shuts down.
+    ///
+    /// A poisoned lock reads as a shutdown, so no command starts a node
+    /// on a broken state.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.overlay_state
+            .lock()
+            .map(|os| os.shutting_down)
+            .unwrap_or(true)
     }
 
     /// Signal the cooperative shutdown flag. After this call,
@@ -9388,6 +9427,57 @@ mod tests {
         assert_eq!(outcome.restarted, Some(0), "the change restarted");
         assert_eq!(stop.await.unwrap().expect("the stop succeeds"), 0);
         assert_stopped(&daemon, &id);
+    }
+
+    /// The rejoin skips a profile that a removal took while the loop
+    /// waited for its lock.
+    ///
+    /// The loop reads the profiles first, then it takes the lock of
+    /// each one. The test holds the lock and removes the entry. The loop
+    /// then reads the profile again under the lock, and it starts no
+    /// join. The injected join stays unused.
+    ///
+    /// Falsification: drop the `configured_profile` read of
+    /// `rejoin_saved_profiles`. The loop reads the absent entry as
+    /// enabled and joins. The stack assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_rejoin_skips_a_profile_removed_behind_its_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = add_overlay_profile(&daemon, "00112233445566e2");
+        daemon.set_rejoin_result(&id, Ok(Arc::new(IdleStack)));
+        let lock = daemon.profile_lock(&id);
+        let held = lock.lock().await;
+        let rejoin = {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move { daemon.rejoin_saved_profiles().await })
+        };
+        // The map, the test, and the loop each hold the lock.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&lock) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the loop must queue behind the lock"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .remove_by_id(&id)
+            .unwrap();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(10), rejoin)
+            .await
+            .expect("the rejoin ends")
+            .unwrap();
+        assert!(!daemon.has_stack(&id), "the rejoin installs no stack");
+        assert!(
+            daemon.take_rejoin_result(&id).is_some(),
+            "the rejoin starts no join"
+        );
     }
 
     /// A removal during the join of the rejoin waits for the join, and

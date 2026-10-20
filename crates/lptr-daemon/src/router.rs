@@ -2870,6 +2870,43 @@ fn lifecycle_profile(
     Ok(profile)
 }
 
+/// The profile of one lifecycle command, read again under its lock.
+///
+/// The command resolved the profile before it took the lifecycle lock.
+/// A `remove` can run between the two steps. A profile without its file
+/// entry then gives the unknown-network error, so the command starts no
+/// node. A Service that shuts down refuses the command too.
+fn locked_profile(
+    daemon: &Daemon,
+    profile: &crate::network::NetworkProfile,
+) -> Result<crate::network::NetworkProfile, ServerMsg> {
+    if daemon.is_shutting_down() {
+        return Err(ServerMsg::err(IpcError::simple(
+            "shutdown_in_progress",
+            "error-internal",
+        )));
+    }
+    match daemon.configured_profile(&profile.id) {
+        Ok(Some(profile)) => Ok(profile),
+        Ok(None) => {
+            let known = daemon
+                .network_registry()
+                .lock()
+                .map(|reg| reg.known_names().join(", "))
+                .unwrap_or_default();
+            let mut args = BTreeMap::new();
+            args.insert("name".to_string(), profile.display_name.clone());
+            args.insert("known".to_string(), known);
+            Err(ServerMsg::err(IpcError::with_args(
+                ERR_UNKNOWN_NETWORK,
+                "error-unknown-network-name",
+                args,
+            )))
+        }
+        Err(e) => Err(internal_error(&e)),
+    }
+}
+
 /// The live state word of one profile: the word of its stack, else the
 /// word of the registry.
 async fn live_state_word(daemon: &Daemon, profile: &crate::network::NetworkProfile) -> String {
@@ -3107,6 +3144,12 @@ pub(crate) async fn start_tailscale_node(
     target: &(String, String),
     deadline: tokio::time::Instant,
 ) -> Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> {
+    // A unit test hands the start the result of a join. No test node
+    // then reaches a control server.
+    #[cfg(test)]
+    if let Some(result) = daemon.take_rejoin_result(profile_id) {
+        return result;
+    }
     let state_dir = daemon
         .network_registry()
         .lock()
@@ -3269,6 +3312,10 @@ async fn start_login(
     let lock = daemon.profile_lock(&profile.id);
     let _guard = lock.lock().await;
     let deadline = tokio::time::Instant::now() + crate::NETWORK_JOIN_DEADLINE;
+    let profile = &match locked_profile(daemon, profile) {
+        Ok(profile) => profile,
+        Err(msg) => return LoginStart::Reply(msg),
+    };
     match daemon.profile_enabled(&profile.id) {
         Ok(true) => {}
         Ok(false) => return LoginStart::Reply(network_stopped(&profile.display_name)),
@@ -3525,6 +3572,10 @@ async fn handle_network_logout(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
     let lock = daemon.profile_lock(&profile.id);
     let _guard = lock.lock().await;
     let deadline = tokio::time::Instant::now() + crate::NETWORK_JOIN_DEADLINE;
+    let profile = match locked_profile(daemon, &profile) {
+        Ok(profile) => profile,
+        Err(msg) => return msg,
+    };
     let enabled = match daemon.profile_enabled(&profile.id) {
         Ok(enabled) => enabled,
         Err(e) => return internal_error(&e),
@@ -4800,6 +4851,265 @@ mod tests {
         assert_eq!(code, ERR_LOGIN_FAILED);
         assert_eq!(detail, LOGIN_STACK_GONE);
         assert!(reader.is_empty(), "nothing after the final");
+    }
+
+    /// A stack double of a Tailscale node for the lifecycle tests.
+    ///
+    /// The double records each call by name. Its logout can wait for a
+    /// release, and its logout and its prefs edit can fail.
+    #[cfg(feature = "net-tailscale")]
+    struct LifecycleStack {
+        /// The state of the node.
+        state: std::sync::Mutex<lptr_transport::stack::StackState>,
+        /// The logout waits for `release`.
+        hold_logout: bool,
+        /// The logout call started.
+        logout_reached: std::sync::atomic::AtomicBool,
+        /// The held logout may return.
+        release: std::sync::atomic::AtomicBool,
+        /// The logout fails.
+        fail_logout: bool,
+        /// The prefs edit fails.
+        fail_edit: bool,
+        /// The names of the calls, in order.
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[cfg(feature = "net-tailscale")]
+    impl LifecycleStack {
+        /// A joined node whose calls all succeed at once.
+        fn joined() -> Self {
+            Self {
+                state: std::sync::Mutex::new(lptr_transport::stack::StackState::Joined),
+                hold_logout: false,
+                logout_reached: std::sync::atomic::AtomicBool::new(false),
+                release: std::sync::atomic::AtomicBool::new(false),
+                fail_logout: false,
+                fail_edit: false,
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Record one call.
+        fn note(&self, call: &str) {
+            self.calls.lock().unwrap().push(call.to_string());
+        }
+
+        /// The names of the calls so far.
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        /// Wait until a held logout started, for five seconds at most.
+        async fn wait_for_logout(&self) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !self
+                .logout_reached
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the logout must start"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    #[cfg(feature = "net-tailscale")]
+    impl lptr_transport::stack::NetworkStack for LifecycleStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            self.state.lock().unwrap().clone()
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn status_detail(&self) -> Option<serde_json::Value> {
+            Some(serde_json::json!({ "BackendState": "Running", "HaveNodeKey": true }))
+        }
+        fn logout(
+            &self,
+            _bound: std::time::Duration,
+        ) -> Result<(), lptr_transport::TransportError> {
+            self.note("logout");
+            self.logout_reached
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while self.hold_logout
+                && !self.release.load(std::sync::atomic::Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if self.fail_logout {
+                return Err(lptr_transport::TransportError::Io {
+                    context: "logout".into(),
+                    source: std::io::Error::other("the control server refused the logout"),
+                });
+            }
+            Ok(())
+        }
+        fn edit_prefs(
+            &self,
+            _prefs: &lptr_transport::stack::NodePrefs,
+            _bound: std::time::Duration,
+        ) -> Result<(), lptr_transport::TransportError> {
+            self.note("edit");
+            if self.fail_edit {
+                return Err(lptr_transport::TransportError::Io {
+                    context: "prefs edit".into(),
+                    source: std::io::Error::other("the node refused the prefs"),
+                });
+            }
+            Ok(())
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            self.note("close");
+            Box::pin(async {})
+        }
+    }
+
+    /// Add the Tailscale profile `ts` with `id` and install `stack`.
+    #[cfg(feature = "net-tailscale")]
+    fn tailscale_profile_with(daemon: &Arc<crate::Daemon>, id: &str, stack: &Arc<LifecycleStack>) {
+        daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .add(
+                id.to_string(),
+                crate::network::NetworkType::Tailscale,
+                "ts".to_string(),
+                Some(serde_json::json!({ "control_server": "http://127.0.0.1:9" })),
+            )
+            .unwrap();
+        let stack: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::clone(stack) as _;
+        assert!(daemon.install_stack(id, &stack), "the stack installs");
+    }
+
+    /// Run `command` behind a removal of the profile `id`.
+    ///
+    /// The removal holds the lifecycle lock in the logout of the node.
+    /// The command resolves the profile and queues behind the lock. The
+    /// logout then returns, and the removal ends. The answer is the
+    /// reply of the command.
+    #[cfg(feature = "net-tailscale")]
+    async fn behind_a_removal<F>(
+        daemon: &Arc<crate::Daemon>,
+        id: &'static str,
+        node: &Arc<LifecycleStack>,
+        command: F,
+    ) -> ServerMsg
+    where
+        F: std::future::Future<Output = ServerMsg> + Send + 'static,
+    {
+        let remover = Arc::clone(daemon);
+        let removal = tokio::spawn(async move { remover.remove_profile(id).await });
+        node.wait_for_logout().await;
+        let queued = tokio::spawn(command);
+        // The map, the removal, and the command each hold the lock.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let holders = daemon
+                .profile_locks
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(Arc::strong_count);
+            if holders == Some(3) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the command must queue behind the lock: {holders:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        node.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        removal
+            .await
+            .expect("the removal task")
+            .expect("the removal");
+        tokio::time::timeout(Duration::from_secs(10), queued)
+            .await
+            .expect("the command ends")
+            .expect("the command task")
+    }
+
+    /// A login or a logout that queued behind a removal starts no node.
+    ///
+    /// Each command resolves the profile before the removal ends. It
+    /// then takes the lock after the removal. The profile is gone, so
+    /// the command answers `unknown_network`. No node goes into the
+    /// overlay state, and the injected node start stays unused.
+    ///
+    /// Falsification: drop the `locked_profile` read of
+    /// `start_login`. The login then reads the absent entry as
+    /// enabled, starts the injected node, and installs it. The stack
+    /// assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_behind_a_removal_starts_no_node() {
+        for command in ["login", "logout"] {
+            let (daemon, _tmp) = test_daemon();
+            let daemon = Arc::new(daemon);
+            let id = "tailscale-00112233445566e1";
+            let node = Arc::new(LifecycleStack {
+                hold_logout: true,
+                ..LifecycleStack::joined()
+            });
+            tailscale_profile_with(&daemon, id, &node);
+            let fresh: Arc<dyn lptr_transport::stack::NetworkStack> =
+                Arc::new(LifecycleStack::joined());
+            daemon.set_rejoin_result(id, Ok(fresh));
+            let runner = Arc::clone(&daemon);
+            let reply = if command == "login" {
+                behind_a_removal(&daemon, id, &node, async move {
+                    login_messages(&runner, "ts").await.remove(0)
+                })
+                .await
+            } else {
+                let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+                    network: "ts".to_string(),
+                })
+                .expect("the params encode");
+                behind_a_removal(&daemon, id, &node, async move {
+                    route(&runner, CMD_NETWORK_LOGOUT, &params).await
+                })
+                .await
+            };
+            assert_eq!(reply_code(reply), ERR_UNKNOWN_NETWORK, "the {command}");
+            assert!(
+                stack_of(&daemon, id).is_none(),
+                "the {command} installs no node"
+            );
+            assert!(
+                daemon.take_rejoin_result(id).is_some(),
+                "the {command} starts no node"
+            );
+            assert_eq!(
+                node.calls(),
+                ["logout", "close"],
+                "the removal logged the old node out and closed it"
+            );
+        }
     }
 
     /// A failed prefs restore gives a cause in each of its three forms.
