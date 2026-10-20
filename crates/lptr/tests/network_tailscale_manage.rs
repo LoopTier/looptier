@@ -172,6 +172,79 @@ fn poll_peers(dir: &Path, bound: Duration, done: impl Fn(&str) -> bool) -> Strin
     }
 }
 
+/// Start `network peers t --watch --json` on one Service and read its
+/// snapshot line.
+fn peers_watch(dir: &Path) -> WatchChild {
+    let mut watch = WatchChild::spawn(dir, &["network", "peers", "t", "--watch", "--json"], "C");
+    let (_, snapshot) = watch.next(Duration::from_secs(30));
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).expect("JSON");
+    assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+    watch
+}
+
+/// Read the lines of a peers watch until one holds `want`, and return
+/// it. Each line has a bound of 30 s.
+fn watch_until(
+    watch: &mut WatchChild,
+    want: &dyn Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    loop {
+        let (_, line) = watch.next(Duration::from_secs(30));
+        let value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+        if want(&value) {
+            return value;
+        }
+    }
+}
+
+/// Whether one watch line is a row event of `kind` for `address`.
+fn is_row(value: &serde_json::Value, kind: &str, address: &str) -> bool {
+    value["kind"] == kind && value["row"]["address"] == address
+}
+
+/// The state line of a peers watch with one value.
+fn state_line(value: &str) -> serde_json::Value {
+    serde_json::json!({"event": "change", "field": "state", "value": value})
+}
+
+/// Read a peers watch after a node stopped: the removed row of
+/// `address`, then the state line `stopped`.
+fn assert_watch_sees_the_stop(watch: &mut WatchChild, address: &str) {
+    watch_until(watch, &|value| is_row(value, "removed", address));
+    let stopped = watch_until(watch, &|value| value["field"] == "state");
+    assert_eq!(
+        stopped,
+        state_line("stopped"),
+        "the state line after the removed row"
+    );
+}
+
+/// Read a peers watch after a node started again: the state line
+/// `joined` and the added row of `address`, in either order. The answer
+/// is the added row.
+fn assert_watch_sees_the_join(watch: &mut WatchChild, address: &str) -> serde_json::Value {
+    let mut state_seen = None;
+    let mut added_seen = None;
+    while state_seen.is_none() || added_seen.is_none() {
+        let value = watch_until(watch, &|value| {
+            value["field"] == "state" || is_row(value, "added", address)
+        });
+        if value["field"] != "state" {
+            added_seen = Some(value);
+        } else if value["value"] == "joined" {
+            state_seen = Some(value);
+        } else {
+            eprintln!("a state line before the joined state: {value}");
+        }
+    }
+    assert_eq!(
+        state_seen.expect("the state line"),
+        state_line("joined"),
+        "the state line after the start"
+    );
+    added_seen.expect("the added row")
+}
+
 /// `down` keeps the node, ends the Sessions, and reads `stopped`.
 ///
 /// The Target stops while the Controller runs one exec. The command
@@ -446,17 +519,23 @@ fn lan_up_of_an_expired_node_reads_needs_auth() {
 /// `reconnect` turns the node off and on again, and it keeps the node.
 ///
 /// The command prints the restart line, `sessions closed: 1`, and the
-/// state word. The exec gets the lost-Session line. `show` reads
-/// `joined` within 10 s. No server close ran.
+/// state word `joined`. The exec gets the lost-Session line. A peers
+/// watch on the Target sees the off step: the removed row of the
+/// Controller and the state line `stopped`. It then sees the state
+/// line `joined` and the added row. `show` reads `joined` within 10 s.
+/// No server close ran.
 ///
 /// Falsification: close the stack in the Tailscale arm of
 /// `restart_profile`. A server close runs, and the close count goes
-/// RED.
+/// RED. Drop the off step of `restart_profile`. The watch sees no
+/// removed row, and the case goes RED.
 #[test]
 fn lan_reconnect_toggles_want_running() {
     let linked = LinkedNodes::start();
     let mut exec = linked.start_exec(30);
     wait_for_exec_start(&mut exec);
+    let mut watch = peers_watch(linked.target());
+    let address = linked.controller_address.clone();
     let closes = log_count(&linked.target_service, CLOSED_LINE);
 
     let since = Instant::now();
@@ -464,11 +543,13 @@ fn lan_reconnect_toggles_want_running() {
     let (stdout, stderr) = texts(&out);
     assert!(out.status.success(), "the reconnect: {stderr}");
     assert!(
-        stdout.contains("restarted \"t\""),
-        "the restart line: {stdout}"
+        stdout.contains("restarted \"t\" (joined)"),
+        "the restart line with the state word: {stdout}"
     );
     assert_eq!(sessions_closed(&stdout), Some(1), "{stdout}");
     assert_exec_lost(&mut exec, since);
+    assert_watch_sees_the_stop(&mut watch, &address);
+    assert_watch_sees_the_join(&mut watch, &address);
     let show = poll_show(linked.target(), "t", Duration::from_secs(10), |show| {
         state_of(show) == "joined"
     });
@@ -492,7 +573,7 @@ fn lan_reconnect_toggles_want_running() {
 /// Falsification: drop the enabled check of `restart_profile`. The
 /// node starts, and the exit assertion goes RED.
 #[test]
-fn reconnect_of_a_stopped_tailscale_profile_is_refused() {
+fn lan_reconnect_of_a_stopped_tailscale_profile_is_refused() {
     let tmp = tempfile::TempDir::new().unwrap();
     plant_stopped_profile(tmp.path());
     let _svc = linked_service(tmp.path());
@@ -557,7 +638,7 @@ fn lan_set_hostname_changes_the_live_node() {
 /// Falsification: drop the rename of `set_profile`. The list keeps the
 /// old name, and the case goes RED.
 #[test]
-fn set_name_changes_the_registry_only() {
+fn lan_set_name_changes_the_registry_only() {
     let tmp = tempfile::TempDir::new().unwrap();
     let id = plant_stopped_profile(tmp.path());
     let _svc = linked_service(tmp.path());
@@ -699,63 +780,79 @@ fn lan_remove_with_an_unreachable_control_names_the_machine() {
     );
 }
 
+/// `remove` of a profile without a node logs out through a temporary
+/// node.
+///
+/// The profile joins, stops, and the Service restarts, so no node
+/// runs. `remove` starts a node from the state folder for the logout.
+/// The command prints the removal and names no machine. The node row of
+/// the fixture shows an expiry in the past. One node started and closed.
+/// The profile and its folder are gone.
+///
+/// Falsification: skip the temporary node in `logout_before_removal`.
+/// The node row keeps no expiry, and the expiry assertion goes RED.
+#[test]
+fn lan_remove_without_a_node_logs_out_through_a_temporary_node() {
+    let hs = HeadscaleFixture::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut svc = linked_service(tmp.path());
+    join_one(tmp.path(), "t", "node-r", &hs.url, &hs.key1);
+    joined_address(tmp.path(), "t", CALL);
+    let id = profile_id_of(tmp.path(), "tailscale");
+    let down = run(tmp.path(), &["network", "down", "t"]);
+    assert!(down.status.success(), "the down: {}", texts(&down).1);
+    svc.stop_and_collect();
+    let svc = linked_service(tmp.path());
+    assert_eq!(state_of(&show_json(tmp.path(), "t")), "stopped");
+    assert_eq!(log_count(&svc, STARTED_LINE), 0, "no node runs");
+
+    let out = run(tmp.path(), &["network", "remove", "t"]);
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "the remove: {stderr}");
+    assert!(
+        stdout.contains("\"t\": removed"),
+        "the removal line: {stdout}"
+    );
+    assert!(
+        !stdout.contains("stays on the control server"),
+        "no machine stays: {stdout}"
+    );
+    let node = hs.node_json("node-r").expect("the node stays listed");
+    assert!(
+        node_expiry_secs(&node).is_some_and(|secs| secs > 0 && secs <= now_secs()),
+        "the node key expired: {node}"
+    );
+    assert_eq!(log_count(&svc, STARTED_LINE), 1, "one temporary node ran");
+    assert_eq!(log_count(&svc, CLOSED_LINE), 1, "the temporary node closed");
+    assert!(entry(tmp.path(), "t").is_none(), "the profile is gone");
+    assert!(
+        !tmp.path().join("net").join(&id).exists(),
+        "the folder is gone"
+    );
+}
+
 /// The peers watch of a Tailscale profile sees `down` and `up`.
 ///
 /// After `down` the watch prints the removed row of the Controller and
-/// the state line `stopped`. After `up` it prints a state line and the
-/// added row within 30 s. The row carries the `path` and the `relay`
-/// keys.
+/// the state line `stopped`. After `up` it prints the state line
+/// `joined` and the added row within 30 s. The row carries the `path`
+/// and the `relay` keys.
 ///
 /// Falsification: give a stopped frame its peers in
 /// `peers_from_status`. No removed row comes, and the case goes RED.
 #[test]
 fn lan_tailscale_peers_watch_sees_down_and_up() {
     let linked = LinkedNodes::start();
-    let mut watch = WatchChild::spawn(
-        linked.target(),
-        &["network", "peers", "t", "--watch", "--json"],
-        "C",
-    );
-    let (_, snapshot) = watch.next(Duration::from_secs(30));
-    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).expect("JSON");
-    assert_eq!(snapshot["event"], "snapshot", "{snapshot}");
+    let mut watch = peers_watch(linked.target());
     let address = linked.controller_address.clone();
-    let until = |watch: &mut WatchChild, want: &dyn Fn(&serde_json::Value) -> bool| loop {
-        let (_, line) = watch.next(Duration::from_secs(30));
-        let value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
-        if want(&value) {
-            return value;
-        }
-    };
-    let row_of = |kind: &'static str, address: String| {
-        move |value: &serde_json::Value| value["kind"] == kind && value["row"]["address"] == address
-    };
 
     let down = run(linked.target(), &["network", "down", "t"]);
     assert!(down.status.success(), "the down");
-    until(&mut watch, &row_of("removed", address.clone()));
-    let stopped = until(&mut watch, &|value| value["field"] == "state");
-    assert_eq!(
-        stopped,
-        serde_json::json!({"event": "change", "field": "state", "value": "stopped"}),
-        "the state line after the removed row"
-    );
+    assert_watch_sees_the_stop(&mut watch, &address);
 
     let up = run(linked.target(), &["network", "up", "t"]);
     assert!(up.status.success(), "the up: {}", texts(&up).1);
-    let mut state_seen = None;
-    let mut added_seen = None;
-    while state_seen.is_none() || added_seen.is_none() {
-        let value = until(&mut watch, &|value| {
-            value["field"] == "state" || row_of("added", address.clone())(value)
-        });
-        if value["field"] == "state" {
-            state_seen = Some(value);
-        } else {
-            added_seen = Some(value);
-        }
-    }
-    let added = added_seen.expect("the added row");
+    let added = assert_watch_sees_the_join(&mut watch, &address);
     let row = added["row"].as_object().expect("a row object");
     assert!(
         row.contains_key("path") && row.contains_key("relay"),
@@ -811,8 +908,10 @@ fn lan_show_tailscale_fields_and_json() {
 /// nodes read `joined` with the map poll off. `logout` fails with
 /// `logout_failed`, and the node stays `joined`. A new fixture on the
 /// same port and state brings the map poll back with no `reconnect`.
-/// With the fixture gone again, `up` after `down` fails with
-/// `join_failed` and a cause after the deadline.
+/// With the fixture gone again, `reconnect` fails with `join_failed`
+/// after the deadline: the node runs, but its control server does not
+/// answer. Then `up` after `down` fails with `join_failed` and a cause
+/// after the deadline.
 ///
 /// The fixture comes back before the `down`. `up` starts a fresh node,
 /// and a fresh node that cannot reach its control server closes at the
@@ -820,7 +919,9 @@ fn lan_show_tailscale_fields_and_json() {
 ///
 /// Falsification: drop the prefs restore of a failed logout in
 /// `handle_network_logout`. The node stays off, and the joined
-/// assertion goes RED.
+/// assertion goes RED. Count a running node as joined without its map
+/// poll in `wait_for_tailscale_join`. The reconnect exits 0, and the
+/// case goes RED.
 #[test]
 fn lan_control_loss_keeps_the_session() {
     let mut linked = LinkedNodes::start();
@@ -879,6 +980,24 @@ fn lan_control_loss_keeps_the_session() {
     );
 
     linked.fixture.stop();
+    let since = Instant::now();
+    let reconnect = run(linked.target(), &["network", "reconnect", "t"]);
+    let took = since.elapsed();
+    let (_, stderr) = texts(&reconnect);
+    assert_eq!(
+        reconnect.status.code(),
+        Some(1),
+        "the reconnect fails: {stderr}"
+    );
+    assert!(
+        stderr.contains("join failed:"),
+        "the join-failed line of the reconnect: {stderr}"
+    );
+    assert!(
+        took >= Duration::from_secs(24),
+        "the reconnect ends at the deadline: {took:?}"
+    );
+
     let down = run(linked.target(), &["network", "down", "t"]);
     assert!(down.status.success(), "the down");
     let since = Instant::now();
