@@ -258,7 +258,7 @@ fn lan_login_prints_the_url_and_ends_joined() {
 /// Falsification: return the first path segment from `auth_id_of`. The
 /// register fails, and the case goes RED.
 #[test]
-fn the_fixture_registers_expires_and_reads_a_node() {
+fn lan_the_fixture_registers_expires_and_reads_a_node() {
     let hs = HeadscaleFixture::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
@@ -800,6 +800,10 @@ fn lan_login_with_an_unreachable_control_fails_with_the_cause() {
 /// After a logout the browser login gets a new URL and joins again. The
 /// fixture keeps one node with the same name and a valid key.
 ///
+/// The profile is added keyless, so the add prints a URL. A login, a
+/// register, a logout, and a second login follow. The second URL
+/// differs from the URL of the add.
+///
 /// Falsification: send no prefs with the login of `login` in the Go
 /// overlay. The node asks the default control server, no URL of the
 /// fixture comes, and the case goes RED.
@@ -808,7 +812,15 @@ fn lan_login_after_logout_gets_a_new_url() {
     let hs = HeadscaleFixture::start();
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
-    join_with_key(tmp.path(), &hs, "node-l");
+    let added = add_keyless(tmp.path(), "t", &hs.url, "node-l");
+    assert!(added.status.success(), "the add: {}", text(&added.stderr));
+    let add_url = url_of_add(&added);
+
+    let mut login = login_child(tmp.path(), "t");
+    let url = first_url(&mut login);
+    hs.register_auth_url(&url);
+    let status = login.wait(Duration::from_secs(30));
+    assert_eq!(status.code(), Some(0), "the first login: {:?}", login.seen);
     let first = hs.node_json("node-l").expect("the node is listed");
     let out = run(tmp.path(), &["network", "logout", "t"]);
     assert!(out.status.success(), "the logout: {}", text(&out.stderr));
@@ -819,6 +831,7 @@ fn lan_login_after_logout_gets_a_new_url() {
         url.starts_with(&hs.url),
         "the new URL names the fixture: {url}"
     );
+    assert_ne!(url, add_url, "the URL differs from the one of the add");
     hs.register_auth_url(&url);
     let status = login.wait(Duration::from_secs(30));
     assert_eq!(
@@ -1031,4 +1044,197 @@ fn login_of_a_stopped_profile_is_refused() {
         stderr.contains("the network \"t\" is stopped. Run `lptr network up t` to start it."),
         "the line names network up: {stderr}"
     );
+}
+
+/// `login` after `down` is refused with `network_stopped`.
+///
+/// The node of the profile stays in the Service, turned off. The
+/// command exits 1, and the line names `network up`. `show` still reads
+/// `stopped`.
+///
+/// Falsification: drop the enabled check of `start_login` in the
+/// Service. The login reaches the kept node, and the line assertion
+/// goes RED.
+#[test]
+fn lan_login_on_a_stopped_profile_is_refused() {
+    let hs = HeadscaleFixture::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+    join_with_key(tmp.path(), &hs, "node-q");
+    let down = run(tmp.path(), &["network", "down", "t"]);
+    assert!(down.status.success(), "the down: {}", text(&down.stderr));
+
+    let since = Instant::now();
+    let out = run(tmp.path(), &["network", "login", "t"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "the refusal: {stderr}");
+    assert!(
+        since.elapsed() < Duration::from_secs(5),
+        "the refusal comes at once"
+    );
+    assert!(
+        stderr.contains("the network \"t\" is stopped. Run `lptr network up t` to start it."),
+        "the line names network up: {stderr}"
+    );
+    assert!(
+        !text(&out.stdout).contains("Log in at:"),
+        "no login URL: {}",
+        text(&out.stdout)
+    );
+    let show = show_json(tmp.path(), "t");
+    assert_eq!(state_of(&show), "stopped", "{show}");
+}
+
+/// A failed logout leaves a node that recovers with its control server.
+///
+/// The node joins through the browser login. The fixture stops, and
+/// `logout` fails with `logout_failed`. The fixture starts again on the
+/// same port and state. Within 10 s the node reads `joined` with the map
+/// poll on. A second `logout` then works, and the node key expires.
+///
+/// The logout attempt clears the node key of the control client. The
+/// restore of the prefs builds a new client, which takes the stored key
+/// again.
+///
+/// Falsification: drop the start that follows the restore edit in
+/// `TsnetEditPrefs`. The node stays cut off, and the joined assertion
+/// goes RED.
+#[test]
+fn lan_a_failed_logout_recovers_with_the_control_server() {
+    let mut hs = HeadscaleFixture::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+    let added = add_keyless(tmp.path(), "t", &hs.url, "node-o");
+    assert!(added.status.success(), "the add: {}", text(&added.stderr));
+    hs.register_auth_url(&url_of_add(&added));
+    let show = poll_show(tmp.path(), "t", Duration::from_secs(30), |show| {
+        state_of(show) == "joined" && show["control_connected"] == true
+    });
+    assert_eq!(state_of(&show), "joined", "the browser login: {show}");
+
+    hs.stop();
+    let show = poll_show(tmp.path(), "t", Duration::from_secs(30), |show| {
+        show["control_connected"] == false
+    });
+    assert_eq!(
+        show["control_connected"],
+        serde_json::json!(false),
+        "{show}"
+    );
+    let out = run(tmp.path(), &["network", "logout", "t"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "the logout fails: {stderr}");
+    assert!(stderr.contains("logout failed:"), "{stderr}");
+
+    hs.restart();
+    let since = Instant::now();
+    let show = poll_show(tmp.path(), "t", Duration::from_secs(10), |show| {
+        state_of(show) == "joined" && show["control_connected"] == true
+    });
+    eprintln!("the node {:?} after the restart: {show}", since.elapsed());
+    assert_eq!(state_of(&show), "joined", "the node recovers: {show}");
+    assert_eq!(
+        show["control_connected"],
+        serde_json::json!(true),
+        "the map poll comes back within 10 s: {show}"
+    );
+
+    let out = run(tmp.path(), &["network", "logout", "t"]);
+    let stdout = text(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the second logout: {}",
+        text(&out.stderr)
+    );
+    assert!(stdout.contains("(needs-auth)"), "the state word: {stdout}");
+    let node = hs.node_json("node-o").expect("the node stays listed");
+    assert!(expired(&node), "the node key expired: {node}");
+}
+
+/// A good key after a refused key joins the node.
+///
+/// The refused key leaves its error text on the node. The good key then
+/// exits 0 with the joined line, and `show` reads `joined`.
+///
+/// Falsification: take the state word of the peer report in the wait of
+/// `serve_network_login`, not the live state. The report carries the
+/// old error, the command exits 1, and the exit assertion goes RED.
+#[test]
+fn lan_a_good_key_after_a_refused_key_joins() {
+    let hs = HeadscaleFixture::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+    let added = add_keyless(tmp.path(), "t", &hs.url, "node-g");
+    assert!(added.status.success(), "the add: {}", text(&added.stderr));
+    let refused = run_with_stdin(
+        tmp.path(),
+        &["network", "login", "t", "--auth-key-stdin"],
+        "hskey-auth-invalid",
+    );
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "the refused key: {}",
+        text(&refused.stderr)
+    );
+
+    let key = hs.new_key();
+    let out = run_with_stdin(
+        tmp.path(),
+        &["network", "login", "t", "--auth-key-stdin"],
+        &key,
+    );
+    let stdout = text(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the good key: {}",
+        text(&out.stderr)
+    );
+    assert!(stdout.contains("joined \"t\""), "the done line: {stdout}");
+    let show = show_json(tmp.path(), "t");
+    assert_eq!(state_of(&show), "joined", "{show}");
+}
+
+/// A browser login after a refused key prints a login URL.
+///
+/// The refused key leaves its error text on the node. The browser login
+/// then prints `Log in at: <url>` of the fixture within 25 s. The
+/// register of that URL joins the node.
+///
+/// Falsification: let an error win over a URL in `login_progress`. The
+/// old error ends the login, no URL line comes, and the case goes RED.
+#[test]
+fn lan_a_browser_login_after_a_refused_key_prints_the_url() {
+    let hs = HeadscaleFixture::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+    let added = add_keyless(tmp.path(), "t", &hs.url, "node-w");
+    assert!(added.status.success(), "the add: {}", text(&added.stderr));
+    let refused = run_with_stdin(
+        tmp.path(),
+        &["network", "login", "t", "--auth-key-stdin"],
+        "hskey-auth-invalid",
+    );
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "the refused key: {}",
+        text(&refused.stderr)
+    );
+
+    let mut login = login_child(tmp.path(), "t");
+    let url = first_url(&mut login);
+    assert!(url.starts_with(&hs.url), "the URL names the fixture: {url}");
+    hs.register_auth_url(&url);
+    let status = login.wait(Duration::from_secs(30));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the login ends joined: {:?}",
+        login.seen
+    );
+    let show = show_json(tmp.path(), "t");
+    assert_eq!(state_of(&show), "joined", "{show}");
 }

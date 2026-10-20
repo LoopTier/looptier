@@ -287,11 +287,12 @@ fn lan_a_stopped_tailscale_profile_stays_stopped_across_a_restart() {
     );
 }
 
-/// `up` of a stopped node with a live node object turns it on again.
+/// `up` of a stopped node with a live node object starts it fresh.
 ///
 /// The command exits 0 and reads `joined` within 10 s with an address.
 /// The flag is on again. The Controller shows the Target online. A
-/// second `up` exits 0 and changes nothing. No server start ran.
+/// second `up` exits 0 and changes nothing. The first `up` closed the
+/// kept node and ran one server start, and the second ran none.
 ///
 /// Falsification: answer `Running` for a kept node in
 /// `start_tailscale_locked`. The node stays off, and the state
@@ -302,6 +303,7 @@ fn lan_up_of_a_live_stopped_node() {
     let down = run(linked.target(), &["network", "down", "t"]);
     assert!(down.status.success(), "the down: {}", texts(&down).1);
     let starts = log_count(&linked.target_service, STARTED_LINE);
+    let closes = log_count(&linked.target_service, CLOSED_LINE);
 
     let since = Instant::now();
     let up = run(linked.target(), &["network", "up", "t"]);
@@ -332,13 +334,23 @@ fn lan_up_of_a_live_stopped_node() {
             .any(|line| line.contains(&linked.target_address) && line.contains("online")),
         "the Controller shows the Target online: {peers}"
     );
+    assert_eq!(
+        log_count(&linked.target_service, CLOSED_LINE),
+        closes + 1,
+        "the up closed the kept node"
+    );
+    assert_eq!(
+        log_count(&linked.target_service, STARTED_LINE),
+        starts + 1,
+        "the up ran one server start"
+    );
     let again = run(linked.target(), &["network", "up", "t"]);
     assert!(again.status.success(), "the second up");
     assert!(texts(&again).0.contains("\"t\": joined"), "no change");
     assert_eq!(
         log_count(&linked.target_service, STARTED_LINE),
-        starts,
-        "no server start ran"
+        starts + 1,
+        "the second up ran no server start"
     );
 }
 
@@ -386,10 +398,13 @@ fn lan_up_after_a_restart_starts_the_node_from_the_state_dir() {
 ///
 /// The command exits 1 with a line that names `needs-auth` and
 /// `network login`. `show` reads `needs-auth`, and the flag stays on.
+/// The fresh node of `up` registers again, so the control server
+/// reports the expiry. A kept node that only turns on again runs on its
+/// old map and reads `joined`.
 ///
-/// Falsification: map the needs-auth outcome of `handle_network_up` to
-/// the joined reply. The command exits 0, and the exit assertion goes
-/// RED.
+/// Falsification: turn the kept node on through its prefs in
+/// `start_tailscale_locked`, with no fresh start. The command exits 0,
+/// and the exit assertion goes RED.
 #[test]
 fn lan_up_of_an_expired_node_reads_needs_auth() {
     let hs = HeadscaleFixture::start();
@@ -783,10 +798,14 @@ fn lan_show_tailscale_fields_and_json() {
 ///
 /// With the fixture gone, a new exec over the Session prints `ok`. Both
 /// nodes read `joined` with the map poll off. `logout` fails with
-/// `logout_failed`, and the node stays `joined`. `up` after `down`
-/// fails with `join_failed` and a cause after the deadline. A new
-/// fixture on the same port and state brings the map poll back with no
-/// `reconnect`.
+/// `logout_failed`, and the node stays `joined`. A new fixture on the
+/// same port and state brings the map poll back with no `reconnect`.
+/// With the fixture gone again, `up` after `down` fails with
+/// `join_failed` and a cause after the deadline.
+///
+/// The fixture comes back before the `down`. `up` starts a fresh node,
+/// and a fresh node that cannot reach its control server closes at the
+/// deadline. No node is then left to take the map poll back.
 ///
 /// Falsification: drop the prefs restore of a failed logout in
 /// `handle_network_logout`. The node stays off, and the joined
@@ -838,6 +857,17 @@ fn lan_control_loss_keeps_the_session() {
     eprintln!("the node after the failed logout: {show}");
     assert_eq!(state_of(&show), "joined", "the node stays joined: {show}");
 
+    linked.fixture.restart();
+    let show = poll_show(linked.target(), "t", Duration::from_secs(60), |show| {
+        show["control_connected"] == true
+    });
+    assert_eq!(
+        show["control_connected"],
+        serde_json::json!(true),
+        "the map poll comes back: {show}"
+    );
+
+    linked.fixture.stop();
     let down = run(linked.target(), &["network", "down", "t"]);
     assert!(down.status.success(), "the down");
     let since = Instant::now();
@@ -852,16 +882,6 @@ fn lan_control_loss_keeps_the_session() {
     assert!(
         took >= Duration::from_secs(24),
         "the up ends at the deadline: {took:?}"
-    );
-
-    linked.fixture.restart();
-    let show = poll_show(linked.target(), "t", Duration::from_secs(60), |show| {
-        show["control_connected"] == true
-    });
-    assert_eq!(
-        show["control_connected"],
-        serde_json::json!(true),
-        "the map poll comes back: {show}"
     );
 }
 
