@@ -219,9 +219,9 @@ fn assert_watch_sees_the_stop(watch: &mut WatchChild, address: &str) {
     );
 }
 
-/// Read a peers watch after a node started again: the state line
-/// `joined` and the added row of `address`, in either order. The answer
-/// is the added row.
+/// Read a peers watch after a node started again. The watch prints the
+/// state line `joined` and the added row of `address`, in either order.
+/// The answer is the added row.
 fn assert_watch_sees_the_join(watch: &mut WatchChild, address: &str) -> serde_json::Value {
     let mut state_seen = None;
     let mut added_seen = None;
@@ -520,9 +520,9 @@ fn lan_up_of_an_expired_node_reads_needs_auth() {
 ///
 /// The command prints the restart line, `sessions closed: 1`, and the
 /// state word `joined`. The exec gets the lost-Session line. A peers
-/// watch on the Target sees the off step: the removed row of the
-/// Controller and the state line `stopped`. It then sees the state
-/// line `joined` and the added row. `show` reads `joined` within 10 s.
+/// watch on the Target sees the off step. It prints the removed row of
+/// the Controller and the state line `stopped`. It then prints the
+/// state line `joined` and the added row. `show` reads `joined` within 10 s.
 /// No server close ran.
 ///
 /// Falsification: close the stack in the Tailscale arm of
@@ -909,7 +909,7 @@ fn lan_show_tailscale_fields_and_json() {
 /// `logout_failed`, and the node stays `joined`. A new fixture on the
 /// same port and state brings the map poll back with no `reconnect`.
 /// With the fixture gone again, `reconnect` fails with `join_failed`
-/// after the deadline: the node runs, but its control server does not
+/// after the deadline. The node runs, but its control server does not
 /// answer. Then `up` after `down` fails with `join_failed` and a cause
 /// after the deadline.
 ///

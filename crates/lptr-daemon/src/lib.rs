@@ -4389,10 +4389,10 @@ impl Daemon {
     /// The logout is best effort and runs under
     /// [`NETWORK_CLOSE_DEADLINE`]. The answer is the hostname of a
     /// machine that stays on the control server with a valid key. That
-    /// is the case when the logout fails. A profile without a node gets
-    /// a temporary node for the logout when its state folder holds a
-    /// node state, as `network logout` does. The temporary node closes
-    /// after the logout. A profile without a node state has no machine
+    /// is the case when the logout fails. A profile without a node can
+    /// hold a node state in its state folder. It then gets a temporary
+    /// node for the logout, as `network logout` does. The temporary
+    /// node closes after the logout. A profile without a node state has no machine
     /// to log out. A build without the Tailscale stack runs no logout
     /// and names no machine.
     async fn logout_before_removal(&self, profile_id: &str) -> Option<String> {
@@ -9479,8 +9479,9 @@ mod tests {
 
     /// A hostname must be one word of visible characters.
     ///
-    /// An empty hostname, one with a space or a tab, and one with a
-    /// control character each give the error of the hostname field.
+    /// Four hostnames are bad: an empty one, one with a space, one with
+    /// a tab, and one with a control character. Each gives the error of
+    /// the hostname field.
     /// The params stay as they were. A good hostname reaches the
     /// params.
     ///
