@@ -3437,9 +3437,9 @@ pub(crate) async fn handle_network_login_flow(
 ///
 /// A login with an auth key ends on the node when the wait ends. The
 /// node then builds its control client again without the key. On a
-/// join the final waits for the joined state once more. A wait that the
-/// client ends leaves a task, and that task ends the login once the
-/// node joins or fails.
+/// join the final waits for the joined state once more. The client can
+/// end the wait first. A task then ends the login once the node joins
+/// or fails.
 ///
 /// The lifecycle lock of the profile stands until the login call
 /// returned and the URL came. The wait for the person holds no lock.
@@ -3611,8 +3611,8 @@ async fn wait_until_joined(
 /// The end of a login with an auth key that the wait gave up.
 ///
 /// The client can go, and a write can fail. The node then still runs
-/// the login with the key. The drop of the guard starts a task, and
-/// that task ends the login once it joins or fails, under the join
+/// the login with the key. The drop of the guard starts a task. That
+/// task ends the login once the node joins or fails, under the join
 /// deadline. The final arms of the wait take the stack out first and
 /// end the login themselves.
 struct KeyLoginGuard {

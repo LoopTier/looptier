@@ -142,7 +142,7 @@ func loginPrefs(controlURL, hostname string) *ipn.Prefs {
 // case is a browser login on a node without a login URL. The control
 // client keeps the key of its start (controlclient, NewDirect). After a
 // refused key, every later login of that client sends the refused key
-// again. A start without a key builds a client without it, and
+// again. A start without a key builds a client without it.
 // TsnetEndKeyLogin does the same at the end of a login with a key. An
 // interactive login follows on the browser form. On the key form it
 // follows only when the node holds no node key. The node then applies

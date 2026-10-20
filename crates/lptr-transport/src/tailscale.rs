@@ -2246,12 +2246,13 @@ fn remove_secret(text: &str, secret: &str, forms: &[impl AsRef<str>]) -> String 
 /// A control server can echo a key into its login error. The node keeps
 /// that error in its health list. Every status read and every frame of
 /// the peer watch therefore pass this filter first. Each health text
-/// then loses every secret before a state map, `show`, a reply of the
-/// Service, or a log line reads it. The filter uses the scrub of the
-/// node log record, with the secret of a login with a key in flight.
+/// then loses every secret. A state map, `show`, a reply of the
+/// Service, and a log line read the text after that step. The filter
+/// uses the scrub of the node log record. That scrub holds the secret
+/// of a login with a key in flight.
 ///
 /// The filter also keeps the login error of a refused key. The end of
-/// that login builds the control client of the node again, and the new
+/// that login builds the control client of the node again. The new
 /// client clears the error from the health list. The filter then puts
 /// the kept error back, until the next login or logout, or until the
 /// node runs.
@@ -3662,9 +3663,9 @@ impl NetworkStack for TailscaleNode {
     /// Log the node in with an auth key.
     ///
     /// The key crosses to the node in one buffer. The call wipes that
-    /// buffer after the node took the key. From the call on, every
-    /// status read, every error text, and every log line of the node
-    /// lose the exact key, until [`NetworkStack::end_login_with_key`].
+    /// buffer after the node took the key. From the call on, the exact
+    /// key leaves every status read, error text, and log line of the
+    /// node. That stands until [`NetworkStack::end_login_with_key`].
     fn login_with_key(
         &self,
         key: &str,
@@ -4589,8 +4590,9 @@ mod tests {
     ///
     /// The key has no known key shape, so the shape scrub misses it.
     /// The login sets the exact key in the record. The filter then
-    /// removes it from each health text, the state word of a reply, a
-    /// peer frame, an error text, and a log line. After the end of the
+    /// removes it from each health text and the state word of a reply.
+    /// It also removes it from a peer frame, an error text, and a log
+    /// line. After the end of the
     /// login a refused key stays as the scrubbed login error, until the
     /// node runs.
     ///
