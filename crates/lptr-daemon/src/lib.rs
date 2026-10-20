@@ -9569,6 +9569,231 @@ mod tests {
         assert_stopped(&daemon, &id);
     }
 
+    /// The ordered record of a restart.
+    ///
+    /// The record holds the Session closes, the stack closes, and the
+    /// joins in the order that it saw them. A Session close shows on the
+    /// invalidation signal of the Session. Each note first adds the
+    /// Session closes that came before it.
+    #[cfg(feature = "net-easytier")]
+    struct RestartRecord {
+        /// The invalidation signal of each Session of the profile.
+        sessions:
+            Vec<tokio::sync::watch::Receiver<Option<lptr_secure::session::SessionInvalidation>>>,
+        /// The Sessions that the record counted, and the events.
+        state: std::sync::Mutex<(Vec<bool>, Vec<&'static str>)>,
+    }
+
+    #[cfg(feature = "net-easytier")]
+    impl RestartRecord {
+        /// Make an empty record over these Session signals.
+        fn new(
+            sessions: Vec<
+                tokio::sync::watch::Receiver<Option<lptr_secure::session::SessionInvalidation>>,
+            >,
+        ) -> Self {
+            let counted = vec![false; sessions.len()];
+            Self {
+                sessions,
+                state: std::sync::Mutex::new((counted, Vec::new())),
+            }
+        }
+
+        /// Add the Session closes that came before `event`, then `event`.
+        fn note(&self, event: &'static str) {
+            let mut state = self.state.lock().unwrap();
+            let (counted, events) = &mut *state;
+            for (signal, counted) in self.sessions.iter().zip(counted.iter_mut()) {
+                if !*counted && signal.borrow().is_some() {
+                    *counted = true;
+                    events.push("session close");
+                }
+            }
+            events.push(event);
+        }
+
+        /// The events so far.
+        fn events(&self) -> Vec<&'static str> {
+            self.state.lock().unwrap().1.clone()
+        }
+    }
+
+    /// A stack double that notes its close in a restart record.
+    #[cfg(feature = "net-easytier")]
+    struct RecordingStack(Arc<RestartRecord>);
+
+    #[cfg(feature = "net-easytier")]
+    impl lptr_transport::stack::NetworkStack for RecordingStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn is_closed(&self) -> bool {
+            true
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async { self.0.note("stack close") })
+        }
+    }
+
+    /// Restart `id` with an injected join result, and note the join in
+    /// `record`.
+    ///
+    /// The join waits at a hold. The removal of the hold shows that the
+    /// join started. The test then notes the join and releases it.
+    #[cfg(feature = "net-easytier")]
+    async fn restart_and_note_the_join(
+        daemon: &Arc<Daemon>,
+        id: &str,
+        join: RejoinResult,
+        record: &RestartRecord,
+    ) -> Result<Option<Restarted>, String> {
+        daemon.set_rejoin_result(id, join);
+        let release = daemon.hold_join(id);
+        let restart = {
+            let daemon = Arc::clone(daemon);
+            let id = id.to_string();
+            tokio::spawn(async move { daemon.restart_profile(&id).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while daemon.join_holds.lock().unwrap().contains_key(id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the restart reaches its join"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        record.note("join");
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(10), restart)
+            .await
+            .expect("the restart ends")
+            .unwrap()
+    }
+
+    /// A restart closes the Sessions of the profile, then its stack,
+    /// and it then joins.
+    ///
+    /// Two Sessions of an EasyTier profile are in the table. The record
+    /// shows both Session closes, then the stack close, then the join.
+    /// The answer counts two closed Sessions, and the profile restarted.
+    /// A failed join then leaves the state `error`, the flag set, and
+    /// the cause in the answer.
+    ///
+    /// Falsification: swap the Session close and the stack close of
+    /// `restart_locked`. The record then starts with the stack close.
+    /// Move the join before the stack close. The record then holds the
+    /// join before the stack close. Each order assertion goes RED.
+    #[cfg(feature = "net-easytier")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_closes_the_sessions_then_the_stack_then_joins() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = add_overlay_profile(&daemon, "00112233445566e6");
+        let peers = [
+            DeviceId::from_spki(&[31u8; 91]),
+            DeviceId::from_spki(&[32u8; 91]),
+        ];
+        let mut signals = Vec::new();
+        {
+            let mut table = daemon.sessions.lock().unwrap();
+            for (n, peer) in peers.iter().enumerate() {
+                let mut session = lptr_secure::session::Session::new(
+                    peer.clone(),
+                    lptr_secure::SessionMode::Linked,
+                    true,
+                );
+                session.set_connected_via(
+                    id.clone(),
+                    format!("10.144.0.{}", n + 2),
+                    lptr_transport::DEFAULT_PORT,
+                );
+                signals.push(session.invalidation_receiver());
+                assert!(table.insert(session).is_none(), "the Session enters");
+            }
+        }
+        let record = Arc::new(RestartRecord::new(signals));
+        daemon.set_rejoin_result(&id, Ok(Arc::new(RecordingStack(Arc::clone(&record)))));
+        assert_eq!(
+            daemon.start_profile(&id).await.expect("the start succeeds"),
+            StartOutcome::Started
+        );
+
+        let fresh: Arc<dyn lptr_transport::stack::NetworkStack> =
+            Arc::new(RecordingStack(Arc::clone(&record)));
+        let restarted = restart_and_note_the_join(&daemon, &id, Ok(Arc::clone(&fresh)), &record)
+            .await
+            .expect("the restart succeeds");
+        assert_eq!(
+            record.events(),
+            ["session close", "session close", "stack close", "join"],
+            "the Sessions close, then the stack, then the join runs"
+        );
+        assert_eq!(
+            restarted,
+            Some(Restarted {
+                sessions_closed: 2,
+                outcome: StartOutcome::Started,
+            }),
+            "the profile restarted with two closed Sessions"
+        );
+        {
+            let table = daemon.sessions.lock().unwrap();
+            for peer in &peers {
+                assert!(table.get(peer).is_none(), "the Session left the table");
+            }
+        }
+        let running = daemon.stack_of(&id).expect("the new stack runs");
+        assert!(Arc::ptr_eq(&running, &fresh), "the new stack runs");
+
+        let cause = restart_and_note_the_join(
+            &daemon,
+            &id,
+            Err("the seed refused the join".to_string()),
+            &record,
+        )
+        .await
+        .expect_err("the failed join fails the restart");
+        assert_eq!(
+            cause, "the seed refused the join",
+            "the answer names the cause"
+        );
+        assert_eq!(
+            record.events()[4..],
+            ["stack close", "join"],
+            "the new stack closes before the failed join"
+        );
+        assert!(!daemon.has_stack(&id), "no stack runs");
+        let registry = daemon.network_registry().lock().unwrap();
+        assert_eq!(
+            registry.find_by_name(&id).unwrap().state,
+            network::NetworkState::Error,
+            "the failed join leaves the error state"
+        );
+        assert!(
+            registry.file_profile(&id).unwrap().enabled,
+            "the flag stays set"
+        );
+    }
+
     /// A stack double whose logout ends 20 ms after its bound, with the
     /// error of the node.
     struct BoundStack {
