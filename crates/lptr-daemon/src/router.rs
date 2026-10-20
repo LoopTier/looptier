@@ -2031,7 +2031,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 {
                     Ok(url) => url,
                     Err(detail) => {
-                        close_stack(&stack, &profile_id).await;
+                        close_stack(daemon, &stack, &profile_id).await;
                         let nd = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
                         rollback_profile(daemon, &profile_id, nd.as_deref());
                         return join_failed(detail);
@@ -2348,20 +2348,16 @@ async fn wait_for_login_url(
 /// Close one stack that never entered the overlay state.
 ///
 /// The close runs under the close deadline. A close past the bound gets
-/// the warning of the shutdown, and it runs on by itself.
+/// the warning of the shutdown, and it runs on by itself. The next node
+/// start of the profile waits for it ([`Daemon::close_stack_bounded`]).
 pub(crate) async fn close_stack(
+    daemon: &Daemon,
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     profile_id: &str,
 ) {
-    if tokio::time::timeout(crate::NETWORK_CLOSE_DEADLINE, stack.close())
-        .await
-        .is_err()
-    {
-        lptr_log::emit!(
-            lptr_log::catalog::OVERLAY_STACK_PAST_DEADLINE,
-            profile = profile_id
-        );
-    }
+    daemon
+        .close_stack_bounded(profile_id, Arc::clone(stack))
+        .await;
 }
 
 /// The first peer URL that appears twice in a list, if any.
@@ -3144,6 +3140,9 @@ pub(crate) async fn start_tailscale_node(
     target: &(String, String),
     deadline: tokio::time::Instant,
 ) -> Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> {
+    // An old node of the profile that still closes keeps the state
+    // folder. The new node waits for the end of that close.
+    daemon.wait_for_pending_closes(profile_id, deadline).await?;
     // A unit test hands the start the result of a join. No test node
     // then reaches a control server.
     #[cfg(test)]
@@ -3330,7 +3329,7 @@ async fn start_login(
                 Err(cause) => return LoginStart::Reply(login_failed(cause)),
             };
             if !daemon.install_stack(&profile.id, &stack) {
-                close_stack(&stack, &profile.id).await;
+                close_stack(daemon, &stack, &profile.id).await;
                 return LoginStart::Reply(ServerMsg::err(IpcError::simple(
                     "shutdown_in_progress",
                     "error-internal",
@@ -3553,7 +3552,9 @@ fn login_stack_is_gone(
 /// under the join deadline. The control server then expires the node
 /// key, and the node reads `needs-auth`. A profile without a node gets
 /// one for the logout. On a failure the node gets its prefs back, and
-/// the reply names the cause. The enabled flag never changes.
+/// the reply names the cause. A node that refuses its prefs restarts
+/// from its stored state, and the reply names that failure too. The
+/// enabled flag never changes.
 async fn handle_network_logout(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let lp: lptr_ipc::NetworkLifecycleParams = match decode_params(params) {
         Ok(v) => v,
@@ -3629,30 +3630,42 @@ async fn handle_network_logout(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
         let caller = Arc::clone(&stack);
         let edit =
             tokio::task::spawn_blocking(move || caller.edit_prefs(&restore, LOGOUT_RESTORE_BOUND));
-        let restored = tokio::time::timeout(LOGOUT_RESTORE_BOUND, edit).await;
+        // The node ends the edit at its bound. The wait runs past it by
+        // the margin, so the edit never stays alive after the wait.
+        let restored = tokio::time::timeout(LOGOUT_RESTORE_BOUND + crate::CALL_MARGIN, edit).await;
+        let mut detail = cause.clone();
         if let Some(e) = restore_failure(restored) {
             lptr_log::emit!(
                 lptr_log::catalog::PROFILE_LOGOUT_RESTORE_FAILED,
                 profile = profile.id,
                 error = e
             );
+            let recovery = if installed {
+                recover_after_logout(daemon, &profile.id, enabled).await
+            } else {
+                // The node of the logout was temporary. It closes below,
+                // and the next start of the profile reads its stored
+                // state.
+                RECOVERY_NO_NODE.to_string()
+            };
+            detail = format!("{cause}; the prefs restore failed: {e}; {recovery}");
         }
         if !installed {
-            close_stack(&stack, &profile.id).await;
+            close_stack(daemon, &stack, &profile.id).await;
         }
         lptr_log::emit!(
             lptr_log::catalog::PROFILE_LOGOUT_FAILED,
             profile = profile.id,
             error = cause
         );
-        return error_with_detail(ERR_LOGOUT_FAILED, "error-logout-failed", cause);
+        return error_with_detail(ERR_LOGOUT_FAILED, "error-logout-failed", detail);
     }
     let (state, _) = live_state_and_ips(&stack).await;
     if !installed {
         if enabled && daemon.install_stack(&profile.id, &stack) {
             // The node stays for the next login.
         } else {
-            close_stack(&stack, &profile.id).await;
+            close_stack(daemon, &stack, &profile.id).await;
         }
     }
     if let Ok(mut reg) = daemon.network_registry().lock() {
@@ -3664,6 +3677,44 @@ async fn handle_network_logout(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
         sessions = closed
     );
     lifecycle_reply(&profile, &state, closed, false)
+}
+
+/// The recovery text of a failed restore on a temporary node.
+const RECOVERY_NO_NODE: &str = "the next start of the profile reads its stored state";
+
+/// The recovery text of a failed restore on a node that restarted.
+const RECOVERY_RESTARTED: &str = "the node restarted from its stored state";
+
+/// The recovery text of a failed restore on a stopped profile.
+const RECOVERY_CLOSED: &str = "the node closed, and the next start reads its stored state";
+
+/// Restart the node of a profile after a failed logout and a failed
+/// restore.
+///
+/// The logout turned the node off, and the restore did not turn it on
+/// again. The node can therefore stay off or logged out. The old node
+/// closes, and a new node starts from the state folder. A new node
+/// takes its prefs at its start and keeps its node key, so it runs
+/// again. A stopped profile keeps no node: its next start reads the
+/// state folder. The answer is the recovery text for the reply.
+async fn recover_after_logout(daemon: &Arc<Daemon>, profile_id: &str, enabled: bool) -> String {
+    let state = if enabled { "joining" } else { "stopped" };
+    daemon.close_profile_stack(profile_id, state).await;
+    if !enabled {
+        return RECOVERY_CLOSED.to_string();
+    }
+    let deadline = tokio::time::Instant::now() + crate::NETWORK_JOIN_DEADLINE;
+    let target = login_target_of(daemon, profile_id);
+    let stack = match start_tailscale_node(daemon, profile_id, &target, deadline).await {
+        Ok(stack) => stack,
+        Err(e) => return format!("the restart failed: {e}"),
+    };
+    if !daemon.install_stack(profile_id, &stack) {
+        close_stack(daemon, &stack, profile_id).await;
+        return "the restart failed: the service is shutting down".to_string();
+    }
+    settle_new_node(&stack, deadline).await;
+    RECOVERY_RESTARTED.to_string()
 }
 
 /// The bound of the prefs restore of a failed logout.
@@ -5110,6 +5161,113 @@ mod tests {
                 "the removal logged the old node out and closed it"
             );
         }
+    }
+
+    /// A failed restore of a failed logout restarts the node.
+    ///
+    /// The logout fails, and the prefs edit of the restore fails too.
+    /// The old node closes, and a new node starts from the state folder
+    /// and goes into the overlay state. The reply names the logout
+    /// cause, the restore failure, and the restart.
+    ///
+    /// Falsification: let `handle_network_logout` skip
+    /// `recover_after_logout`. The old node stays, and the stack
+    /// assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_restore_restarts_the_node() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let id = "tailscale-00112233445566e3";
+        let node = Arc::new(LifecycleStack {
+            fail_logout: true,
+            fail_edit: true,
+            ..LifecycleStack::joined()
+        });
+        tailscale_profile_with(&daemon, id, &node);
+        let fresh: Arc<dyn lptr_transport::stack::NetworkStack> =
+            Arc::new(LifecycleStack::joined());
+        daemon.set_rejoin_result(id, Ok(Arc::clone(&fresh)));
+        let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams {
+            network: "ts".to_string(),
+        })
+        .expect("the params encode");
+        let reply = tokio::time::timeout(
+            Duration::from_secs(20),
+            route(&daemon, CMD_NETWORK_LOGOUT, &params),
+        )
+        .await
+        .expect("the logout ends");
+        let (code, detail) = reply_detail(reply);
+        assert_eq!(code, ERR_LOGOUT_FAILED);
+        assert!(
+            detail.contains("the control server refused the logout"),
+            "the detail names the logout cause: {detail}"
+        );
+        assert!(
+            detail.contains("the prefs restore failed: ")
+                && detail.contains("the node refused the prefs"),
+            "the detail names the restore failure: {detail}"
+        );
+        assert!(
+            detail.ends_with(RECOVERY_RESTARTED),
+            "the detail names the restart: {detail}"
+        );
+        let installed = stack_of(&daemon, id).expect("a node runs");
+        assert!(
+            Arc::ptr_eq(&installed, &fresh),
+            "the new node took the place of the old one"
+        );
+        assert_eq!(node.calls(), ["logout", "edit", "close"]);
+    }
+
+    /// The Service stop waits for a removal that runs its logout.
+    ///
+    /// The removal holds the lifecycle lock in the logout of the node.
+    /// The stop then waits for the lock, and it closes no node during
+    /// the logout. The removal ends, and the stop ends after it.
+    ///
+    /// Falsification: drop the `take_profile_locks` call of
+    /// `shutdown_overlays`. The stop closes the node during the logout,
+    /// and the call assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stop_waits_for_a_removal_in_flight() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let id = "tailscale-00112233445566e4";
+        let node = Arc::new(LifecycleStack {
+            hold_logout: true,
+            ..LifecycleStack::joined()
+        });
+        tailscale_profile_with(&daemon, id, &node);
+        let remover = Arc::clone(&daemon);
+        let removal = tokio::spawn(async move { remover.remove_profile(id).await });
+        node.wait_for_logout().await;
+        let stopper = Arc::clone(&daemon);
+        let stop = tokio::spawn(async move { stopper.shutdown_overlays().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!stop.is_finished(), "the stop waits for the lock");
+        assert_eq!(
+            node.calls(),
+            ["logout"],
+            "the stop closes no node during the logout"
+        );
+        node.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        removal
+            .await
+            .expect("the removal task")
+            .expect("the removal");
+        tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .expect("the stop ends")
+            .expect("the stop task");
+        assert_eq!(
+            node.calls(),
+            ["logout", "close"],
+            "one close, by the removal"
+        );
     }
 
     /// A failed prefs restore gives a cause in each of its three forms.

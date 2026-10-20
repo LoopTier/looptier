@@ -372,6 +372,12 @@ pub const OVERLAY_STACK_PAST_DEADLINE: Line = Line::new(
     Level::WARN,
     "the overlay stack of profile {profile} did not close within the deadline",
 );
+/// A lifecycle command held the lock of a profile past the bound of
+/// the Service stop. The stop then closes the stack of that profile.
+pub const PROFILE_LOCK_PAST_STOP_DEADLINE: Line = Line::new(
+    Level::WARN,
+    "a command on profile {profile} ran past the stop deadline",
+);
 /// The close of an overlay stack stopped with an error.
 pub const OVERLAY_STACK_CLOSE_STOPPED: Line = Line::new(
     Level::WARN,
@@ -638,6 +644,7 @@ pub const LINES: &[&Line] = &[
     &PROFILE_FOLDER_REMOVE_FAILED,
     &HINT_REMOVE_FAILED,
     &OVERLAY_STACK_PAST_DEADLINE,
+    &PROFILE_LOCK_PAST_STOP_DEADLINE,
     &OVERLAY_STACK_CLOSE_STOPPED,
     &KEY_UPDATE_FAILED,
     &INBOUND_CONNECTION_CLOSED,

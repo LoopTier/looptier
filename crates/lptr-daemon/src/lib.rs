@@ -116,6 +116,22 @@ pub const NETWORK_ABANDON_DEADLINE: Duration = Duration::from_secs(10);
 /// three seconds for the steps without a bound.
 pub const NETWORK_CLOSE_DEADLINE: Duration = Duration::from_secs(8);
 
+/// The time that a blocking call of a node may take past its own bound.
+///
+/// A call of a node carries its bound to the node, and the node ends
+/// the call at that bound. The wait of the Service uses this margin
+/// above the bound. The node thus answers first, and no blocking call
+/// stays alive after the wait gave it up.
+pub(crate) const CALL_MARGIN: Duration = Duration::from_secs(2);
+
+/// The time bound for the profile locks at shutdown.
+///
+/// A login holds the lock of its profile for the join deadline and the
+/// call margin at most. The stop waits for each lock under this bound
+/// before it closes the stacks. A command past the bound loses its
+/// stack to the close.
+pub const PROFILE_LOCK_STOP_WAIT: Duration = Duration::from_secs(27);
+
 /// The time bound for one overlay accept task at shutdown.
 ///
 /// The task holds the accept call of one stack. The close of that
@@ -387,8 +403,9 @@ pub(crate) async fn edit_node_prefs(
 
 /// Log the node of a stack out, until `deadline`.
 ///
-/// The logout runs on a blocking thread. The answer is the cause of a
-/// failure.
+/// The logout runs on a blocking thread, and the node ends it at
+/// `deadline`. The wait runs [`CALL_MARGIN`] past that point. The
+/// answer is the cause of a failure.
 async fn logout_within(
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     deadline: tokio::time::Instant,
@@ -396,7 +413,9 @@ async fn logout_within(
     let bound = deadline.saturating_duration_since(tokio::time::Instant::now());
     let caller = Arc::clone(stack);
     let call = tokio::task::spawn_blocking(move || caller.logout(bound));
-    match tokio::time::timeout_at(deadline, call).await {
+    // The node ends the call at `deadline`. The wait runs past it by the
+    // margin, so the call never stays alive after the wait.
+    match tokio::time::timeout_at(deadline + CALL_MARGIN, call).await {
         Ok(Ok(result)) => result.map_err(|e| e.to_string()),
         Ok(Err(e)) => Err(format!("the logout task stopped: {e}")),
         Err(_) => Err(format!(
@@ -985,6 +1004,12 @@ pub struct Daemon {
     /// commands on one profile therefore run one after the other. A
     /// command never crosses the rejoin of the profile.
     profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The closes that ran past their deadline, by profile ID.
+    ///
+    /// A close past [`NETWORK_CLOSE_DEADLINE`] runs on by itself. Its
+    /// task stays here until it ends. The next node start of the
+    /// profile waits for it, so two nodes never use one state folder.
+    pending_closes: Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
     /// The holds of a join, by profile ID. A unit test parks the join
     /// of a profile at the hold until it drops the sender. The add of
     /// a new profile reads its hold by the display name.
@@ -2383,6 +2408,7 @@ impl Daemon {
             local_watch: Mutex::new(std::sync::Weak::new()),
             overlay_peers: Arc::new(Mutex::new(HashMap::new())),
             profile_locks: Mutex::new(HashMap::new()),
+            pending_closes: Mutex::new(HashMap::new()),
             #[cfg(all(test, any(feature = "net-tailscale", feature = "net-easytier")))]
             join_holds: Mutex::new(HashMap::new()),
             #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
@@ -3617,6 +3643,15 @@ impl Daemon {
         }
         #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
         {
+            // A Tailscale node starts from the state folder of its
+            // profile. An old node that still closes keeps that folder,
+            // so the new node waits for the end of its close.
+            if profile.network_type == network::NetworkType::Tailscale {
+                let deadline = tokio::time::Instant::now() + NETWORK_JOIN_DEADLINE;
+                self.wait_for_pending_closes(&profile.id, deadline)
+                    .await
+                    .map_err(ProfileStartError::Failed)?;
+            }
             // A unit test hands the path the result of a join. It can
             // also park the join at a hold.
             #[cfg(test)]
@@ -3847,8 +3882,9 @@ impl Daemon {
     ///
     /// The close runs under [`NETWORK_CLOSE_DEADLINE`], as the shutdown
     /// does. A stack that runs past the bound gets a warning, and its
-    /// close runs on by itself. The accept task of the stack ends on its
-    /// own: the closed stack refuses every later listen.
+    /// close runs on by itself ([`Daemon::close_stack_bounded`]). The
+    /// accept task of the stack ends on its own: the closed stack
+    /// refuses every later listen.
     ///
     /// The peer set of the profile goes with the stack. A watch of the
     /// profile then sees one removed row per peer and the state line
@@ -3862,15 +3898,7 @@ impl Daemon {
         let Some(stack) = stack else {
             return false;
         };
-        if tokio::time::timeout(NETWORK_CLOSE_DEADLINE, stack.close())
-            .await
-            .is_err()
-        {
-            lptr_log::emit!(
-                lptr_log::catalog::OVERLAY_STACK_PAST_DEADLINE,
-                profile = profile_id
-            );
-        }
+        self.close_stack_bounded(profile_id, stack).await;
         let had_peers = self
             .overlay_peers
             .lock()
@@ -3884,6 +3912,78 @@ impl Daemon {
             });
         }
         true
+    }
+
+    /// Close one stack of a profile under [`NETWORK_CLOSE_DEADLINE`].
+    ///
+    /// The close runs as a task. A close past the bound gets a warning,
+    /// and its task stays in the pending closes of the profile. The next
+    /// node start of the profile waits for that task
+    /// ([`Daemon::wait_for_pending_closes`]). The answer is whether the
+    /// close ended inside the bound.
+    pub(crate) async fn close_stack_bounded(
+        &self,
+        profile_id: &str,
+        stack: Arc<dyn lptr_transport::stack::NetworkStack>,
+    ) -> bool {
+        let mut close = tokio::spawn(async move { stack.close().await });
+        if tokio::time::timeout(NETWORK_CLOSE_DEADLINE, &mut close)
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        lptr_log::emit!(
+            lptr_log::catalog::OVERLAY_STACK_PAST_DEADLINE,
+            profile = profile_id
+        );
+        if let Ok(mut pending) = self.pending_closes.lock() {
+            pending
+                .entry(profile_id.to_string())
+                .or_default()
+                .push(close);
+        }
+        false
+    }
+
+    /// Wait until every close of a profile that ran past its deadline
+    /// ended, until `deadline`.
+    ///
+    /// A node start of the profile calls this first. The old node and
+    /// the new one would else use one state folder at the same time. A
+    /// close that is still running at `deadline` stays pending, and the
+    /// answer names the cause.
+    pub(crate) async fn wait_for_pending_closes(
+        &self,
+        profile_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String> {
+        let closes = self
+            .pending_closes
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(profile_id))
+            .unwrap_or_default();
+        let mut running = Vec::new();
+        for mut close in closes {
+            if running.is_empty() && tokio::time::timeout_at(deadline, &mut close).await.is_ok() {
+                continue;
+            }
+            running.push(close);
+        }
+        if running.is_empty() {
+            return Ok(());
+        }
+        if let Ok(mut pending) = self.pending_closes.lock() {
+            pending
+                .entry(profile_id.to_string())
+                .or_default()
+                .extend(running);
+        }
+        Err(format!(
+            "the earlier node of the profile did not close within {} seconds",
+            NETWORK_JOIN_DEADLINE.as_secs()
+        ))
     }
 
     /// The lifecycle lock of one profile.
@@ -4453,7 +4553,7 @@ impl Daemon {
                     Ok(stack) => {
                         router::settle_new_node(&stack, deadline).await;
                         let outcome = logout_within(&stack, deadline).await;
-                        router::close_stack(&stack, profile_id).await;
+                        router::close_stack(self, &stack, profile_id).await;
                         outcome
                     }
                     Err(cause) => Err(cause),
@@ -4570,14 +4670,24 @@ impl Daemon {
     /// Tailscale stack runs its blocking close on a blocking thread.
     /// The EasyTier stack does the same.
     ///
+    /// The step sets the shutdown flag first. It then takes the lock of
+    /// each profile under [`PROFILE_LOCK_STOP_WAIT`]. A login, a logout,
+    /// or a removal in flight thus ends before its node closes. A
+    /// command that waits behind the lock then reads the flag and stops.
+    /// A lock past the bound gets a warning, and the close goes on.
+    ///
     /// This step takes the stacks out of the overlay state. The daemon
     /// then holds no stack, so the drop of the daemon runs no close.
     /// The close call of each stack marks the stack, so the drop of an
     /// abandoned stack runs no close either. The bound therefore also
     /// holds at the end of the process.
     pub async fn shutdown_overlays(&self) {
-        // Set the shutdown flag and take stacks + tasks under one
-        // lock, then close and join outside the lock.
+        self.signal_shutdown();
+        // The lifecycle commands end before the close. Each lock waits
+        // under one shared bound, and the guards stand until the end.
+        let _held = self.take_profile_locks().await;
+        // Take stacks + tasks under one lock, then close and join
+        // outside the lock.
         let (stacks, tasks) = {
             let mut os = match self.overlay_state.lock() {
                 Ok(g) => g,
@@ -4620,6 +4730,35 @@ impl Daemon {
             });
         }
         while joins.join_next().await.is_some() {}
+    }
+
+    /// Take the lock of every profile, under [`PROFILE_LOCK_STOP_WAIT`].
+    ///
+    /// The answer holds the guards that the wait got. A lock that a
+    /// command holds past the bound gets a warning line.
+    async fn take_profile_locks(&self) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let locks: Vec<(String, Arc<tokio::sync::Mutex<()>>)> = self
+            .profile_locks
+            .lock()
+            .map(|locks| {
+                locks
+                    .iter()
+                    .map(|(id, lock)| (id.clone(), Arc::clone(lock)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let deadline = tokio::time::Instant::now() + PROFILE_LOCK_STOP_WAIT;
+        let mut guards = Vec::new();
+        for (profile_id, lock) in locks {
+            match tokio::time::timeout_at(deadline, lock.lock_owned()).await {
+                Ok(guard) => guards.push(guard),
+                Err(_) => lptr_log::emit!(
+                    lptr_log::catalog::PROFILE_LOCK_PAST_STOP_DEADLINE,
+                    profile = profile_id
+                ),
+            }
+        }
+        guards
     }
 
     /// Set the advertising state.
@@ -9427,6 +9566,203 @@ mod tests {
         assert_eq!(outcome.restarted, Some(0), "the change restarted");
         assert_eq!(stop.await.unwrap().expect("the stop succeeds"), 0);
         assert_stopped(&daemon, &id);
+    }
+
+    /// A stack double whose logout ends 20 ms after its bound, with the
+    /// error of the node.
+    struct BoundStack {
+        /// The logout call returned.
+        returned: std::sync::atomic::AtomicBool,
+    }
+
+    impl lptr_transport::stack::NetworkStack for BoundStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn logout(&self, bound: Duration) -> Result<(), lptr_transport::TransportError> {
+            std::thread::sleep(bound + Duration::from_millis(20));
+            self.returned
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(lptr_transport::TransportError::Io {
+                context: "logout".into(),
+                source: std::io::Error::other("context deadline exceeded"),
+            })
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// The logout wait of a removal outlasts the bound of the node.
+    ///
+    /// The node ends its logout a moment after the bound that it got,
+    /// with its own error. The wait of the Service runs past the bound,
+    /// so it reads that error, and no blocking call stays alive.
+    ///
+    /// Falsification: let `logout_within` wait until `deadline` alone.
+    /// The wait then ends first with its own cause, and the cause
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn the_logout_wait_outlasts_the_bound_of_the_node() {
+        let node = Arc::new(BoundStack {
+            returned: std::sync::atomic::AtomicBool::new(false),
+        });
+        let stack: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::clone(&node) as _;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        let cause = logout_within(&stack, deadline)
+            .await
+            .expect_err("the node fails the logout");
+        assert!(
+            cause.contains("context deadline exceeded"),
+            "the cause is the error of the node: {cause}"
+        );
+        assert!(
+            node.returned.load(std::sync::atomic::Ordering::SeqCst),
+            "the logout call returned before the wait ended"
+        );
+    }
+
+    /// A stack double of a joined node whose close waits for a permit.
+    #[cfg(feature = "net-tailscale")]
+    struct GateStack {
+        /// The close takes one permit.
+        gate: tokio::sync::Semaphore,
+        /// The close ended.
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "net-tailscale")]
+    impl GateStack {
+        /// A node whose close finds `permits` permits.
+        fn new(permits: usize) -> Self {
+            Self {
+                gate: tokio::sync::Semaphore::new(permits),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[cfg(feature = "net-tailscale")]
+    impl lptr_transport::stack::NetworkStack for GateStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn status_detail(&self) -> Option<serde_json::Value> {
+            Some(serde_json::json!({ "BackendState": "Running", "Self": { "Online": true } }))
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {
+                if let Ok(permit) = self.gate.acquire().await {
+                    permit.forget();
+                }
+                self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+    }
+
+    /// A fresh `up` waits for the close of the old node of its profile.
+    ///
+    /// `down` kept the old node. The `up` closes it, and that close runs
+    /// past its deadline. The new node must not start while the old one
+    /// holds the state folder. The `up` therefore fails, and the
+    /// injected node start stays unused. The old close then ends, and
+    /// the next `up` starts the new node.
+    ///
+    /// Falsification: drop the `wait_for_pending_closes` call of
+    /// `join_profile`. The first `up` then starts the new node beside
+    /// the old close, and the error assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_up_waits_for_the_close_of_the_old_node() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = "tailscale-00112233445566e5";
+        {
+            let mut reg = daemon.network_registry().lock().unwrap();
+            reg.add(
+                id.to_string(),
+                network::NetworkType::Tailscale,
+                "ts".to_string(),
+                Some(serde_json::json!({ "control_server": "http://127.0.0.1:9" })),
+            )
+            .unwrap();
+            reg.set_enabled(id, false).unwrap();
+        }
+        let old = Arc::new(GateStack::new(0));
+        let kept: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::clone(&old) as _;
+        assert!(daemon.install_stack(id, &kept), "the kept node installs");
+        let fresh: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::new(GateStack::new(1));
+        daemon.set_rejoin_result(id, Ok(Arc::clone(&fresh)));
+
+        let cause = daemon
+            .start_profile(id)
+            .await
+            .expect_err("the start fails while the old node closes");
+        assert!(
+            cause.contains("did not close"),
+            "the cause names the old close: {cause}"
+        );
+        assert!(!daemon.has_stack(id), "no node runs");
+        assert!(
+            !old.closed.load(std::sync::atomic::Ordering::SeqCst),
+            "the old close still runs"
+        );
+        let unused = daemon
+            .take_rejoin_result(id)
+            .expect("the start began no new node");
+        daemon.set_rejoin_result(id, unused);
+
+        old.gate.add_permits(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !old.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < deadline, "the old close ends");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let outcome = daemon
+            .start_profile(id)
+            .await
+            .expect("the next start succeeds");
+        assert_eq!(outcome, StartOutcome::Joined);
+        let running = daemon.stack_of(id).expect("the new node runs");
+        assert!(Arc::ptr_eq(&running, &fresh), "the new node runs");
     }
 
     /// The rejoin skips a profile that a removal took while the loop
