@@ -3269,6 +3269,24 @@ fn bound_ms(bound: std::time::Duration) -> c_int {
         .max(1)
 }
 
+/// A key for the C side in a buffer that is wiped at its drop.
+///
+/// The buffer holds the key and one NUL byte at its end. A key with a
+/// NUL byte gives the error of `context`. A `CString` would leave its
+/// bytes in freed memory, so a key never takes that form.
+fn key_buffer(key: &str, context: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, TransportError> {
+    let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(key.len() + 1));
+    buffer.extend_from_slice(key.as_bytes());
+    if buffer.contains(&0) {
+        return Err(TransportError::Io {
+            context: context.into(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
+        });
+    }
+    buffer.push(0);
+    Ok(buffer)
+}
+
 /// A text for the C side, or the error of a text with a NUL byte.
 fn c_text(text: &str, context: &str) -> Result<CString, TransportError> {
     CString::new(text).map_err(|_| TransportError::Io {
@@ -3335,11 +3353,14 @@ impl TailscaleNode {
         let sd = guard.sd;
         setup_node(sd, &state_dir, control_url, hostname, &log)?;
 
-        let c_key = CString::new(auth_key).map_err(|_| TransportError::Io {
-            context: "key".into(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
-        })?;
-        if unsafe { tailscale_set_authkey(sd, c_key.as_ptr()) } != 0 {
+        // The buffer is wiped at its drop, on every path.
+        let c_key = key_buffer(auth_key, "key")?;
+        // SAFETY: the handle comes from tailscale_new. The key buffer
+        // holds one NUL byte at its end and lives past the call. The Go
+        // side copies the key.
+        let rc = unsafe { tailscale_set_authkey(sd, c_key.as_ptr().cast::<c_char>()) };
+        drop(c_key);
+        if rc != 0 {
             return Err(TransportError::Io {
                 context: "set key".into(),
                 source: std::io::Error::other(errmsg(sd)),
@@ -3653,15 +3674,7 @@ impl NetworkStack for TailscaleNode {
         let url = c_text(target.control_url, "login")?;
         let host = c_text(target.hostname, "login")?;
         // The wrapper wipes the buffer at its drop, on every path.
-        let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(key.len() + 1));
-        buffer.extend_from_slice(key.as_bytes());
-        if buffer.contains(&0) {
-            return Err(TransportError::Io {
-                context: "login".into(),
-                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
-            });
-        }
-        buffer.push(0);
+        let buffer = key_buffer(key, "login")?;
         self.filter.set_refused(None);
         if let Some(log) = &self.filter.log {
             log.set_login_secret(key);
@@ -4094,7 +4107,7 @@ mod tests {
     use super::{
         CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES,
         LOGIN_ERROR_PREFIX, NodeLog, StatusFilter, bound_ms, control_endpoint, join_failure_text,
-        json_string_body, json_string_forms, log_upload_disabled, peers_from_status,
+        json_string_body, json_string_forms, key_buffer, log_upload_disabled, peers_from_status,
         scrub_auth_keys, state_from_status, update_from_frame, with_failure_cause,
     };
     use crate::stack::StackState;
@@ -4544,6 +4557,33 @@ mod tests {
     ///
     /// Falsification: return the text unchanged from `scrub_auth_keys`
     /// -> the key survives and the first assertion fails.
+    /// Both key paths hand the key to the node in a wiped buffer.
+    ///
+    /// The buffer holds the key and one NUL byte, and a key with a NUL
+    /// byte is refused. The join of `network add` and the login with a
+    /// key both build the buffer with `key_buffer`. Neither path builds
+    /// a `CString` of the key.
+    ///
+    /// Falsification: let `join_with_log` build `CString::new(auth_key)`
+    /// again. The source assertion goes RED.
+    #[test]
+    fn both_key_paths_use_the_wiped_buffer() {
+        let buffer = key_buffer("tskey-auth-k1", "key").expect("a key without NUL");
+        assert_eq!(buffer.as_slice(), b"tskey-auth-k1\0");
+        assert!(key_buffer("a\0b", "key").is_err(), "a NUL byte is refused");
+        let source = include_str!("tailscale.rs");
+        for (start, end) in [
+            ("    pub fn join_with_log(", "    pub fn rejoin("),
+            ("    fn login_with_key(", "    fn end_login_with_key("),
+        ] {
+            let from = source.find(start).expect("the function is in the file");
+            let to = from + source[from..].find(end).expect("the next item");
+            let body = &source[from..to];
+            assert!(body.contains("key_buffer("), "{start} uses the buffer");
+            assert!(!body.contains("CString::new("), "{start} builds no CString");
+        }
+    }
+
     /// Every status read of a node loses a key that the control server
     /// echoes, whatever its shape.
     ///
