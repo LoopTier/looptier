@@ -565,12 +565,13 @@ pub fn login_state_line(cat: &Catalog, name: &str, state: &str) -> String {
 ///
 /// A node that was joined before the command gives the line that says
 /// that nothing changed. Every other login gives the state word and
-/// the addresses.
+/// the addresses. A login that gave the node a new machine identity
+/// adds a second line that says so.
 pub fn login_done_line(cat: &Catalog, result: &lptr_ipc::NetworkLoginResult) -> String {
     if result.already_joined {
         return cat.get1("msg-network-login-joined", "name", &result.name);
     }
-    cat.get3(
+    let done = cat.get3(
         "msg-network-login-done",
         "name",
         &result.name,
@@ -578,7 +579,11 @@ pub fn login_done_line(cat: &Catalog, result: &lptr_ipc::NetworkLoginResult) -> 
         &result.state,
         "ips",
         &result.ips.join(", "),
-    )
+    );
+    if result.identity_changed {
+        return format!("{done}\n{}", cat.get("msg-network-identity-changed"));
+    }
+    done
 }
 
 /// Print the result of `network logout`: the logout line and the count
@@ -608,6 +613,43 @@ pub fn print_network_logout(cat: &Catalog, result: &NetworkLifecycleResult) {
 mod tests {
     use super::*;
     use lptr_ipc::NetworkPeerRow;
+
+    /// Build a login result for the network "home" in the state joined.
+    fn login_result(identity_changed: bool) -> lptr_ipc::NetworkLoginResult {
+        lptr_ipc::NetworkLoginResult {
+            id: "net-1".to_string(),
+            name: "home".to_string(),
+            state: "joined".to_string(),
+            ips: vec!["100.64.0.1".to_string()],
+            identity_changed,
+            already_joined: false,
+        }
+    }
+
+    /// The done line of a login. A login that gave the node a new
+    /// machine identity adds the identity-changed line below it. A
+    /// login that kept the identity gives the done line alone.
+    ///
+    /// Falsification: remove the identity condition in
+    /// `login_done_line`. The first result then has one line and the
+    /// test goes RED.
+    #[test]
+    fn login_done_line_names_a_changed_identity() {
+        let cat = Catalog::english();
+        let done = "joined \"home\" (joined): 100.64.0.1";
+
+        let changed = login_done_line(&cat, &login_result(true));
+        let lines: Vec<&str> = changed.lines().collect();
+        assert_eq!(lines.len(), 2, "two lines: {changed}");
+        assert_eq!(lines[0], done, "the done line comes first: {changed}");
+        assert!(
+            lines[1].starts_with("the node identity changed:"),
+            "the second line names the identity change: {changed}"
+        );
+
+        let kept = login_done_line(&cat, &login_result(false));
+        assert_eq!(kept, done, "a kept identity gives the done line alone");
+    }
 
     /// Build a peers result with one peer and the given state.
     fn peers_result(state: &str) -> NetworkPeersResult {
