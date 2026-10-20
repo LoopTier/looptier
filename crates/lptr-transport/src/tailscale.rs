@@ -3296,6 +3296,17 @@ fn c_text(text: &str, context: &str) -> Result<CString, TransportError> {
     })
 }
 
+/// Wipe the login secret of a record after a good end of the login.
+///
+/// A failed end leaves the secret in the record. The old control
+/// client of the node can still hold the key, so every later line of
+/// the node keeps losing it.
+fn clear_secret_after(log: &NodeLog, result: &Result<(), TransportError>) {
+    if result.is_ok() {
+        log.clear_login_secret();
+    }
+}
+
 /// The JSON form of one prefs edit, as `ipn.MaskedPrefs` reads it.
 ///
 /// The Go type embeds the prefs, so their fields stand at the top level
@@ -3700,7 +3711,9 @@ impl NetworkStack for TailscaleNode {
     ///
     /// The node builds its control client again, without the key. A
     /// refused key leaves its scrubbed login error in the status, until
-    /// the next login or logout. The exact key then leaves the scrub.
+    /// the next login or logout. The exact key leaves the scrub only
+    /// after a good end. After a failed end the old client can still
+    /// hold the key, so the scrub stays until the close of the node.
     fn end_login_with_key(
         &self,
         refused: Option<&str>,
@@ -3713,7 +3726,7 @@ impl NetworkStack for TailscaleNode {
         let rc = unsafe { tailscale_end_key_login(self.sd, bound_ms(bound)) };
         let result = self.result_of(rc, "login end");
         if let Some(log) = &self.filter.log {
-            log.clear_login_secret();
+            clear_secret_after(log, &result);
         }
         result
     }
@@ -4107,9 +4120,10 @@ fn wrap_fd(_fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
 mod tests {
     use super::{
         CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES,
-        LOGIN_ERROR_PREFIX, NodeLog, StatusFilter, bound_ms, control_endpoint, join_failure_text,
-        json_string_body, json_string_forms, key_buffer, log_upload_disabled, peers_from_status,
-        scrub_auth_keys, state_from_status, update_from_frame, with_failure_cause,
+        LOGIN_ERROR_PREFIX, NodeLog, StatusFilter, bound_ms, clear_secret_after, control_endpoint,
+        join_failure_text, json_string_body, json_string_forms, key_buffer, log_upload_disabled,
+        peers_from_status, scrub_auth_keys, state_from_status, update_from_frame,
+        with_failure_cause,
     };
     use crate::stack::StackState;
     use std::sync::Arc;
@@ -4558,6 +4572,38 @@ mod tests {
     ///
     /// Falsification: return the text unchanged from `scrub_auth_keys`
     /// -> the key survives and the first assertion fails.
+    /// A failed end of a key login keeps the exact scrub of the key.
+    ///
+    /// The old control client can still hold the key after a failed
+    /// end. The record then keeps removing the key until the node
+    /// closes. A good end wipes the secret.
+    ///
+    /// Falsification: let `clear_secret_after` wipe the secret on every
+    /// result. The failed-end assertion goes RED.
+    #[test]
+    fn a_failed_key_end_keeps_the_scrub() {
+        let key = "odd-key-4567";
+        let log = NodeLog::new("http://127.0.0.1:9");
+        log.set_login_secret(key);
+        let failed: Result<(), crate::TransportError> = Err(crate::TransportError::Io {
+            context: "login end".into(),
+            source: std::io::Error::other("context deadline exceeded"),
+        });
+        clear_secret_after(&log, &failed);
+        log.record(&format!("control: RegisterReq: {key}"));
+        assert!(
+            log.recent().iter().all(|line| !line.contains(key)),
+            "the scrub stays after a failed end: {:?}",
+            log.recent()
+        );
+        clear_secret_after(&log, &Ok(()));
+        log.record(&format!("control: echo {key}"));
+        assert!(
+            log.recent().iter().any(|line| line.contains(key)),
+            "a good end wipes the secret"
+        );
+    }
+
     /// Both key paths hand the key to the node in a wiped buffer.
     ///
     /// The buffer holds the key and one NUL byte, and a key with a NUL

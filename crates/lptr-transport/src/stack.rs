@@ -429,8 +429,9 @@ pub trait NetworkStack: Send + Sync {
     /// join and on a failure. The node then drops the key, so no later
     /// request of the node carries it. `refused` is the cause of a key
     /// that the control server refused. The node keeps that cause as
-    /// its login error until its next login or logout. The default does
-    /// nothing: the stack has no login.
+    /// its login error until its next login or logout. A failed end can
+    /// leave the key with the node, so the caller then closes the node.
+    /// The default does nothing: the stack has no login.
     fn end_login_with_key(
         &self,
         refused: Option<&str>,

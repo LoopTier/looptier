@@ -348,11 +348,11 @@ pub const PROFILE_LOGOUT_RESTORE_FAILED: Line = Line::new(
     Level::WARN,
     "profile {profile} kept the prefs of a failed logout: {error}",
 );
-/// The end of a login with an auth key failed. The control client of
-/// the node keeps the key.
-pub const PROFILE_LOGIN_KEY_KEPT: Line = Line::new(
+/// The end of a login with an auth key failed. The node of the
+/// profile closes, so the key goes with its control client.
+pub const PROFILE_LOGIN_KEY_RESET_FAILED: Line = Line::new(
     Level::WARN,
-    "profile {profile} kept the key of its login: {error}",
+    "profile {profile} closed its node: the key login did not end: {error}",
 );
 /// The prefs edit of the node of a profile failed.
 pub const PROFILE_PREFS_EDIT_FAILED: Line =
@@ -643,7 +643,7 @@ pub const LINES: &[&Line] = &[
     &PROFILE_PREFS_EDIT_FAILED,
     &PROFILE_LOGOUT_FAILED,
     &PROFILE_LOGOUT_RESTORE_FAILED,
-    &PROFILE_LOGIN_KEY_KEPT,
+    &PROFILE_LOGIN_KEY_RESET_FAILED,
     &PROFILE_STARTED,
     &PROFILE_START_FAILED,
     &PROFILE_CHANGED,
