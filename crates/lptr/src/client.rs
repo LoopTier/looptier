@@ -1375,6 +1375,11 @@ mod tests {
             (CMD_NETWORK_DOWN, SIMPLE),
             (CMD_NETWORK_RECONNECT, SIMPLE),
             (CMD_NETWORK_REMOVE, SIMPLE),
+            // The login URL comes inside the join deadline, so the
+            // first update of a login comes within 25 seconds. The
+            // logout waits the join deadline too.
+            (CMD_NETWORK_LOGIN, SIMPLE),
+            (CMD_NETWORK_LOGOUT, SIMPLE),
             (CMD_TERMINAL_EXEC, TERMINAL),
             (CMD_TERMINAL_NEW, TERMINAL),
             (CMD_TERMINAL_ATTACH, TERMINAL),

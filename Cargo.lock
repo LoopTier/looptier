@@ -3426,6 +3426,7 @@ dependencies = [
  "tracing",
  "zbus",
  "zeroconf",
+ "zeroize",
 ]
 
 [[package]]

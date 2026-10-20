@@ -801,9 +801,31 @@ enum NetworkAction {
         /// The new virtual address: "auto" or a CIDR.
         #[arg(long)]
         address: Option<String>,
+        /// The new hostname of a Tailscale node. The node takes it live.
+        #[arg(long)]
+        hostname: Option<String>,
+        /// Refused: the control server of a network cannot change.
+        #[arg(long, hide = true, value_name = "url")]
+        control_server: Option<String>,
     },
     /// Remove a network profile with its state and its route records.
     Remove {
+        /// The network name.
+        network: String,
+    },
+    /// Log the node of a Tailscale network in.
+    Login {
+        /// The network name.
+        network: String,
+        /// Read an auth key from stdin.
+        #[arg(long)]
+        auth_key_stdin: bool,
+        /// The longest wait in seconds. The default is 0: no bound.
+        #[arg(long, default_value_t = 0)]
+        timeout: u64,
+    },
+    /// Log the node of a Tailscale network out.
+    Logout {
         /// The network name.
         network: String,
     },
@@ -816,12 +838,14 @@ enum NetworkAddKind {
         /// Display name for the profile.
         #[arg(long)]
         name: String,
-        /// Read the auth key from stdin.
+        /// Read the auth key from stdin. Without a key the node starts
+        /// for a login through the browser.
         #[arg(long)]
         auth_key_stdin: bool,
-        /// The control server URL.
+        /// The control server URL. The default is the Tailscale control
+        /// plane.
         #[arg(long)]
-        control_server: String,
+        control_server: Option<String>,
         /// Override the node hostname.
         #[arg(long)]
         hostname: Option<String>,
@@ -1155,6 +1179,16 @@ fn localize_network_help(group: clap::Command, cat: &Catalog) -> clap::Command {
         "down" => action.about(cat.get("msg-network-down-help")),
         "reconnect" => action.about(cat.get("msg-network-reconnect-help")),
         "remove" => action.about(cat.get("msg-network-remove-help")),
+        "login" => {
+            let action = action.about(cat.get("msg-network-login-help"));
+            let action = set_arg_help(
+                action,
+                "auth_key_stdin",
+                cat.get("msg-network-login-key-help"),
+            );
+            set_arg_help(action, "timeout", cat.get("msg-network-login-timeout-help"))
+        }
+        "logout" => action.about(cat.get("msg-network-logout-help")),
         "set" => {
             let action = action.about(cat.get("msg-network-set-help"));
             let action = set_arg_help(action, "name", cat.get("msg-network-set-name-help"));
@@ -1164,6 +1198,7 @@ fn localize_network_help(group: clap::Command, cat: &Catalog) -> clap::Command {
                 cat.get("msg-network-set-secret-help"),
             );
             let action = set_arg_help(action, "peer", cat.get("msg-network-set-peer-help"));
+            let action = set_arg_help(action, "hostname", cat.get("msg-network-set-hostname-help"));
             set_arg_help(action, "address", cat.get("msg-network-set-address-help"))
         }
         "add" => action.mut_subcommands(|kind| match kind.get_name() {
@@ -1393,10 +1428,43 @@ fn main() {
                 secret_stdin,
                 peer,
                 address,
-            } => cmd_network_set(&cat, &data_dir, network, name, secret_stdin, peer, address),
+                hostname,
+                control_server,
+            } => {
+                // The node reads its control server at its start only.
+                // A change is a logout and a login, or a new profile.
+                if control_server.is_some() {
+                    eprintln!(
+                        "{}: {}",
+                        cat.error_prefix(),
+                        cat.get("error-control-server-change")
+                    );
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                let fields = SetFields {
+                    name,
+                    secret_stdin,
+                    peer,
+                    address,
+                    hostname,
+                };
+                cmd_network_set(&cat, &data_dir, network, fields)
+            }
             NetworkAction::Remove { network } => {
                 cmd_network_lifecycle(&cat, &data_dir, CMD_NETWORK_REMOVE, network, true)
             }
+            NetworkAction::Login {
+                network,
+                auth_key_stdin,
+                timeout,
+            } => process::exit(cmd_network_login(
+                &cat,
+                &data_dir,
+                network,
+                auth_key_stdin,
+                timeout,
+            )),
+            NetworkAction::Logout { network } => cmd_network_logout(&cat, &data_dir, network),
         },
         Command::Clipboard { action } => match action {
             ClipboardAction::Get {
@@ -3829,6 +3897,161 @@ fn cmd_network_lifecycle(
     })
 }
 
+/// `lptr network logout <network>`: log the node out and print the
+/// state and the count of the closed Sessions.
+fn cmd_network_logout(cat: &Catalog, data_dir: &Path, network: String) -> Result<(), CliError> {
+    let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLifecycleParams { network })
+        .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+    cmd_ipc_with_params(cat, data_dir, CMD_NETWORK_LOGOUT, &params, |body| {
+        let result: lptr_ipc::NetworkLifecycleResult = decode_body(body)?;
+        commands::network::print_network_logout(cat, &result);
+        Ok(())
+    })
+}
+
+/// `lptr network login <network> [--auth-key-stdin] [--timeout <s>]`:
+/// log the node in and return the exit code.
+///
+/// The command prints the login URL, one line per state change, and
+/// the done line. A bound above 0 ends the wait with the timeout line
+/// and exit 1. Ctrl-C ends it with exit 130. The login stays in flight
+/// on the node in both cases.
+fn cmd_network_login(
+    cat: &Catalog,
+    data_dir: &Path,
+    network: String,
+    auth_key_stdin: bool,
+    timeout: u64,
+) -> i32 {
+    use zeroize::Zeroize;
+    let key = if auth_key_stdin {
+        match read_secret_line(cat) {
+            Ok(key) => Some(key),
+            Err(CliError::Client(e)) => {
+                eprintln!("{}: {}", cat.error_prefix(), cat.render_client_error(&e));
+                return lptr_ipc::EXIT_CODE_ERROR;
+            }
+            Err(_) => return lptr_ipc::EXIT_CODE_ERROR,
+        }
+    } else {
+        None
+    };
+    let mut params = lptr_ipc::NetworkLoginParams {
+        network: network.clone(),
+        auth_key: key.as_deref().map(|key| key.to_string()),
+    };
+    let encoded = lptr_ipc::encode_body(&params);
+    if let Some(copy) = params.auth_key.as_mut() {
+        copy.zeroize();
+    }
+    let body = match encoded {
+        Ok(body) => Zeroizing::new(body),
+        Err(e) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Protocol(e.to_string()))
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    run_async_code(cat, async move {
+        let on_update = |body: &[u8]| -> Result<(), ClientError> {
+            let update: lptr_ipc::NetworkLoginUpdate =
+                lptr_ipc::decode_body(body).map_err(|e| ClientError::Protocol(e.to_string()))?;
+            let line = match update {
+                lptr_ipc::NetworkLoginUpdate::AuthUrl { url } => {
+                    commands::network::login_url_line(cat, &url)
+                }
+                lptr_ipc::NetworkLoginUpdate::State { state } => {
+                    commands::network::login_state_line(cat, &network, &state)
+                }
+            };
+            println!("{line}");
+            Ok(())
+        };
+        let call = client::call_stream(data_dir, CMD_NETWORK_LOGIN, &body, on_update, None);
+        let bounded = async {
+            if timeout == 0 {
+                Some(call.await)
+            } else {
+                tokio::time::timeout(std::time::Duration::from_secs(timeout), call)
+                    .await
+                    .ok()
+            }
+        };
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::select! {
+            ended = bounded => login_exit(cat, &network, timeout, ended),
+            _ = ctrl_c => EXIT_INTERRUPTED,
+        }
+    })
+}
+
+/// The exit code of a `--watch`-free command that Ctrl-C ended.
+const EXIT_INTERRUPTED: i32 = 130;
+
+/// Print the end of one login and return its exit code.
+///
+/// `None` names a wait that passed the bound of `--timeout`.
+fn login_exit(
+    cat: &Catalog,
+    network: &str,
+    timeout: u64,
+    ended: Option<Result<client::StreamEnd, ClientError>>,
+) -> i32 {
+    let error = match ended {
+        None => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.get2(
+                    "error-login-timeout",
+                    "secs",
+                    &timeout.to_string(),
+                    "name",
+                    network
+                )
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+        Some(Ok(client::StreamEnd::Final(Some(body)))) => {
+            match lptr_ipc::decode_body::<lptr_ipc::NetworkLoginResult>(&body) {
+                Ok(result) => {
+                    println!("{}", commands::network::login_done_line(cat, &result));
+                    return 0;
+                }
+                Err(e) => ClientError::Protocol(e.to_string()),
+            }
+        }
+        Some(Ok(_)) => ClientError::Protocol(cat.error_unexpected_reply()),
+        Some(Err(e)) => e,
+    };
+    eprintln!(
+        "{}: {}",
+        cat.error_prefix(),
+        cat.render_client_error(&error)
+    );
+    match error {
+        ClientError::ServiceStopped => lptr_ipc::EXIT_CODE_STOPPED,
+        _ => lptr_ipc::EXIT_CODE_ERROR,
+    }
+}
+
+/// The fields of one `network set` call.
+struct SetFields {
+    /// The new display name.
+    name: Option<String>,
+    /// Read the new network secret from stdin.
+    secret_stdin: bool,
+    /// The new peer list.
+    peer: Vec<String>,
+    /// The new virtual address.
+    address: Option<String>,
+    /// The new hostname of a Tailscale node.
+    hostname: Option<String>,
+}
+
 /// `lptr network set <network> [fields]`: change the fields of a
 /// profile and print the changed fields, the restart, and the Session
 /// count.
@@ -3839,12 +4062,17 @@ fn cmd_network_set(
     cat: &Catalog,
     data_dir: &Path,
     network: String,
-    name: Option<String>,
-    secret_stdin: bool,
-    peer: Vec<String>,
-    address: Option<String>,
+    fields: SetFields,
 ) -> Result<(), CliError> {
-    if name.is_none() && !secret_stdin && peer.is_empty() && address.is_none() {
+    let SetFields {
+        name,
+        secret_stdin,
+        peer,
+        address,
+        hostname,
+    } = fields;
+    if name.is_none() && !secret_stdin && peer.is_empty() && address.is_none() && hostname.is_none()
+    {
         eprintln!(
             "{}: {}",
             cat.error_prefix(),
@@ -3871,6 +4099,7 @@ fn cmd_network_set(
         secret: secret.as_deref().map(|s| s.to_string()),
         peers: (!peer.is_empty()).then_some(peer),
         address,
+        hostname,
     })
     .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
     cmd_ipc_with_params(cat, data_dir, CMD_NETWORK_SET, &params, |body| {
@@ -3924,7 +4153,7 @@ fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Resu
             name.clone(),
             *auth_key_stdin,
             NetworkAddExtraParams {
-                control_server: Some(control_server.clone()),
+                control_server: control_server.clone(),
                 hostname: hostname.clone(),
                 network_id: None,
                 peer: None,

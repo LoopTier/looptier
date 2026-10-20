@@ -334,6 +334,29 @@ pub const PROFILE_STARTED: Line = Line::new(Level::INFO, "started profile: {prof
 /// A profile failed to start on request.
 pub const PROFILE_START_FAILED: Line =
     Line::new(Level::WARN, "profile {profile} failed to start: {error}");
+/// The node of a profile logged out on request, with the count of its
+/// closed Sessions.
+pub const PROFILE_LOGGED_OUT: Line = Line::new(
+    Level::INFO,
+    "logged out profile: {profile} ({sessions} sessions closed)",
+);
+/// The logout of a profile failed. The node key stays valid.
+pub const PROFILE_LOGOUT_FAILED: Line =
+    Line::new(Level::WARN, "profile {profile} failed to log out: {error}");
+/// The prefs restore after a failed logout of a profile failed.
+pub const PROFILE_LOGOUT_RESTORE_FAILED: Line = Line::new(
+    Level::WARN,
+    "profile {profile} kept the prefs of a failed logout: {error}",
+);
+/// The end of a login with an auth key failed. The node of the
+/// profile closes, so the key goes with its control client.
+pub const PROFILE_LOGIN_KEY_RESET_FAILED: Line = Line::new(
+    Level::WARN,
+    "profile {profile} closed its node: the key login did not end: {error}",
+);
+/// The prefs edit of the node of a profile failed.
+pub const PROFILE_PREFS_EDIT_FAILED: Line =
+    Line::new(Level::WARN, "profile {profile} kept its prefs: {error}");
 /// A profile changed on request, with the names of the changed fields.
 pub const PROFILE_CHANGED: Line = Line::new(Level::INFO, "changed profile: {profile} ({fields})");
 /// A profile left the registry on request, with the count of its
@@ -354,6 +377,12 @@ pub const HINT_REMOVE_FAILED: Line = Line::new(Level::WARN, "the hint removal fa
 pub const OVERLAY_STACK_PAST_DEADLINE: Line = Line::new(
     Level::WARN,
     "the overlay stack of profile {profile} did not close within the deadline",
+);
+/// A lifecycle command held the lock of a profile past the bound of
+/// the Service stop. The stop then closes the stack of that profile.
+pub const PROFILE_LOCK_PAST_STOP_DEADLINE: Line = Line::new(
+    Level::WARN,
+    "a command on profile {profile} ran past the stop deadline",
 );
 /// The close of an overlay stack stopped with an error.
 pub const OVERLAY_STACK_CLOSE_STOPPED: Line = Line::new(
@@ -443,6 +472,15 @@ pub const CLIENT_CONNECT_FAILED: Line = Line::new(
 /// The close of an overlay node stopped with an error.
 pub const NODE_CLOSE_STOPPED: Line =
     Line::new(Level::WARN, "the close of the node stopped: {error}");
+/// A Tailscale node started its server, with or without the tailnet
+/// wait.
+pub const NODE_SERVER_STARTED: Line = Line::new(Level::DEBUG, "a tsnet server started");
+/// The close of a Tailscale node returned, with the count of the server
+/// closes of the process.
+pub const NODE_SERVER_CLOSED: Line = Line::new(
+    Level::DEBUG,
+    "a tsnet node closed (server closes: {closes})",
+);
 /// A management call of the EasyTier node failed.
 pub const EASYTIER_RPC_FAILED: Line = Line::new(
     Level::DEBUG,
@@ -601,6 +639,11 @@ pub const LINES: &[&Line] = &[
     &PROFILE_REJOIN_FAILED,
     &PROFILE_SKIPPED_STOPPED,
     &PROFILE_STOPPED,
+    &PROFILE_LOGGED_OUT,
+    &PROFILE_PREFS_EDIT_FAILED,
+    &PROFILE_LOGOUT_FAILED,
+    &PROFILE_LOGOUT_RESTORE_FAILED,
+    &PROFILE_LOGIN_KEY_RESET_FAILED,
     &PROFILE_STARTED,
     &PROFILE_START_FAILED,
     &PROFILE_CHANGED,
@@ -608,6 +651,7 @@ pub const LINES: &[&Line] = &[
     &PROFILE_FOLDER_REMOVE_FAILED,
     &HINT_REMOVE_FAILED,
     &OVERLAY_STACK_PAST_DEADLINE,
+    &PROFILE_LOCK_PAST_STOP_DEADLINE,
     &OVERLAY_STACK_CLOSE_STOPPED,
     &KEY_UPDATE_FAILED,
     &INBOUND_CONNECTION_CLOSED,
@@ -627,6 +671,8 @@ pub const LINES: &[&Line] = &[
     &IPC_CLIENT_ENDED_LINK,
     &HOLDER_UNAVAILABLE,
     &NODE_CLOSE_STOPPED,
+    &NODE_SERVER_STARTED,
+    &NODE_SERVER_CLOSED,
     &EASYTIER_RPC_FAILED,
     &DISCOVERY_LOST,
     &DISCOVERY_RESTORED,

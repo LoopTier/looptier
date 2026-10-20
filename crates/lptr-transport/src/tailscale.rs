@@ -5,7 +5,7 @@
 //! `spawn_blocking`. The node runs entirely in userspace: no TUN
 //! device, no root, no external daemon.
 //!
-//! Four overlay Go files carry the calls that the vendored FFI does
+//! Six overlay Go files carry the calls that the vendored FFI does
 //! not offer. The build script of this crate stages them next to the
 //! submodule source.
 //!
@@ -23,6 +23,10 @@
 //!   routes both node loggers to one file descriptor.
 //! * `go/looptier_node.go` gives the join a cancel point, and closes a
 //!   node whatever its join did.
+//! * `go/looptier_peers.go` follows the peers, the state, and the
+//!   health of a node, with the path of each peer.
+//! * `go/looptier_login.go` starts a node without the tailnet wait. It
+//!   also holds the login, the logout, and the prefs edit of a node.
 //!
 //! Each node writes its own log into a [`NodeLog`]. The record keeps
 //! the last lines in memory and names the cause of a failed join.
@@ -31,7 +35,7 @@
 
 #![cfg(feature = "net-tailscale")]
 
-use crate::stack::{NetworkStack, OverlayPeer, StackState};
+use crate::stack::{NetworkStack, OverlayPeer, PathKind, StackState};
 use crate::{Connection, TransportError};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
@@ -183,6 +187,50 @@ unsafe extern "C" {
     /// descriptor at its end. An error closes the descriptor at once.
     #[link_name = "TsnetWatchPeers"]
     fn tailscale_watch_peers(sd: TailscaleHandle, fd: c_int) -> c_int;
+    /// The start without the tailnet wait from the overlay file
+    /// `go/looptier_login.go`.
+    ///
+    /// A node without a key then asks the control server for a login
+    /// URL. The call keeps the lifecycle rules of the tracked join.
+    #[link_name = "TsnetStartTracked"]
+    fn tailscale_start_tracked(sd: TailscaleHandle) -> c_int;
+    /// The login through the browser from the overlay file
+    /// `go/looptier_login.go`.
+    #[link_name = "TsnetLoginInteractive"]
+    fn tailscale_login_interactive(
+        sd: TailscaleHandle,
+        control_url: *const c_char,
+        hostname: *const c_char,
+        timeout_ms: c_int,
+    ) -> c_int;
+    /// The login with an auth key from the overlay file
+    /// `go/looptier_login.go`.
+    #[link_name = "TsnetLoginWithKey"]
+    fn tailscale_login_with_key(
+        sd: TailscaleHandle,
+        key: *const c_char,
+        control_url: *const c_char,
+        hostname: *const c_char,
+        timeout_ms: c_int,
+    ) -> c_int;
+    /// The end of a login with an auth key from the overlay file
+    /// `go/looptier_login.go`.
+    ///
+    /// The node builds its control client again, without the key.
+    #[link_name = "TsnetEndKeyLogin"]
+    fn tailscale_end_key_login(sd: TailscaleHandle, timeout_ms: c_int) -> c_int;
+    /// The logout from the overlay file `go/looptier_login.go`.
+    #[link_name = "TsnetLogout"]
+    fn tailscale_logout(sd: TailscaleHandle, timeout_ms: c_int) -> c_int;
+    /// The prefs edit from the overlay file `go/looptier_login.go`.
+    ///
+    /// The text holds an `ipn.MaskedPrefs` in its JSON form.
+    #[link_name = "TsnetEditPrefs"]
+    fn tailscale_edit_prefs(
+        sd: TailscaleHandle,
+        masked_json: *const c_char,
+        timeout_ms: c_int,
+    ) -> c_int;
     fn tailscale_errmsg(sd: TailscaleHandle, buf: *mut c_char, buflen: usize) -> c_int;
 }
 
@@ -382,30 +430,52 @@ const JOIN_ABANDONED_CODE: c_int = libc::ECANCELED;
 #[cfg(unix)]
 const LOG_ROUTE_BUSY_CODE: c_int = libc::EBUSY;
 
+/// The start of the health text of a failed login.
+///
+/// The node keeps the error of its last login in its health list. The
+/// text reads "You are logged out. The last login error was: <error>"
+/// (`health/warnings.go`, the login state warning). A refused key and
+/// an unreachable control server both give that text.
+const LOGIN_ERROR_PREFIX: &str = "You are logged out. The last login error was:";
+
 /// Map one status snapshot to a stack state.
 ///
 /// The vendored node reports the backend state as one of seven strings:
 /// "NoState", "InUseOtherUser", "NeedsLogin", "NeedsMachineAuth",
-/// "Stopped", "Starting", and "Running". Only "NoState" and "Starting"
-/// are transitional. The other states hold until the operator acts, so
-/// they map to an error with a reason.
+/// "Stopped", "Starting", and "Running". "NoState" and "Starting" are
+/// transitional. "NeedsLogin" waits for a login, and "NeedsMachineAuth"
+/// waits for the approval of an admin. "Stopped" names a node whose
+/// prefs do not want it to run. The other states map to an error with
+/// a reason.
+///
+/// A login error in the health list wins over every backend state but
+/// "Running". The node then reads as an error with that text. A running
+/// node keeps its tailnet when its control server goes away. It then
+/// stays joined, and its health texts name the login error.
 ///
 /// Known gap: the node reports "Starting" both for a slow join and for
-/// an unreachable control server. The status offers no field that
-/// separates the two, so a dead control server keeps the join state.
+/// a control server that went away after the login. The status offers
+/// no field that separates the two, so such a node keeps the join state.
 fn state_from_status(status: &serde_json::Value) -> StackState {
     let backend = status
         .get("BackendState")
         .and_then(|v| v.as_str())
         .unwrap_or("NoState");
+    if backend != "Running"
+        && let Some(text) = login_error(status)
+    {
+        return StackState::Error(text);
+    }
     match backend {
         "Running" => StackState::Joined,
         // "NoState" means the backend holds no profile yet. Both
         // states can still become "Running".
         "NoState" | "Starting" => StackState::Joining,
-        "NeedsLogin" | "NeedsMachineAuth" => StackState::NeedsAuth,
-        // The backend stopped. It does not retry by itself.
-        "Stopped" => StackState::Error(health_reason(status, "the node is stopped")),
+        "NeedsLogin" => StackState::NeedsAuth,
+        "NeedsMachineAuth" => StackState::WaitingForApproval,
+        // The prefs of the node do not want it to run. The node keeps
+        // its keys, and a prefs edit starts it again.
+        "Stopped" => StackState::Stopped,
         // Another user account holds the backend.
         "InUseOtherUser" => {
             StackState::Error(health_reason(status, "another user account holds the node"))
@@ -419,12 +489,58 @@ fn state_from_status(status: &serde_json::Value) -> StackState {
     }
 }
 
+/// The login error text of the health list of one status, if any.
+fn login_error(status: &serde_json::Value) -> Option<String> {
+    status
+        .get("Health")
+        .and_then(|v| v.as_array())?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|text| text.starts_with(LOGIN_ERROR_PREFIX))
+        .map(str::to_string)
+}
+
+/// The path kind and the relay of one peer of a status.
+///
+/// The rule is the rule of `tailscale status` (`cmd/tailscale/cli/
+/// status.go`). A peer that sent no packet lately (`Active` false) has
+/// no path. An active peer with a DERP region and no other address is
+/// relayed by that region. An active peer with a current address is
+/// direct. An active peer with a peer-relay address is relayed by that
+/// address.
+fn path_of_peer(peer: &serde_json::Value) -> (Option<PathKind>, Option<String>) {
+    let text = |key: &str| {
+        peer.get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let active = peer
+        .get("Active")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !active {
+        return (None, None);
+    }
+    let (cur_addr, peer_relay, region) = (text("CurAddr"), text("PeerRelay"), text("Relay"));
+    match (cur_addr, peer_relay, region) {
+        (None, None, Some(region)) => (Some(PathKind::Relay), Some(region)),
+        (Some(_), _, _) => (Some(PathKind::Direct), None),
+        (None, Some(address), _) => (Some(PathKind::Relay), Some(address)),
+        (None, None, None) => (None, None),
+    }
+}
+
 /// Map the peer table of one status snapshot to overlay peer rows.
 ///
 /// A peer without a tailnet address is no dial candidate, so it gets no
 /// row. That rule holds the `OverlayPeer` address invariant at the
-/// source.
+/// source. A node in the "Stopped" state has no peers. It sends no
+/// packet, and its peer table is the last one it knew.
 fn peers_from_status(status: &serde_json::Value) -> Vec<OverlayPeer> {
+    if status.get("BackendState").and_then(|v| v.as_str()) == Some("Stopped") {
+        return Vec::new();
+    }
     let peer_map = match status.get("Peer").and_then(|v| v.as_object()) {
         Some(m) => m,
         None => return Vec::new(),
@@ -453,14 +569,14 @@ fn peers_from_status(status: &serde_json::Value) -> Vec<OverlayPeer> {
                 .get("Online")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            // The path and the latency of a Tailscale peer are not read
-            // yet, so the row carries none.
+            let (path, relay) = path_of_peer(peer);
+            // The status carries no latency of a peer.
             Some(OverlayPeer {
                 name,
                 address,
                 presence: if online { "online" } else { "offline" }.to_string(),
-                path: None,
-                relay: None,
+                path,
+                relay,
                 latency_ms: None,
             })
         })
@@ -1501,6 +1617,12 @@ pub struct NodeLog {
     /// A form that repeats the exact secret stays out: the first pass
     /// of the scrub already removes it.
     secret_json: Vec<String>,
+    /// The secret of the login with an auth key in flight, if any.
+    ///
+    /// The record removes its exact forms from every line, as it does
+    /// for the join secret. The login sets it, and the end of that
+    /// login wipes it.
+    login_secret: Mutex<Option<SecretForms>>,
     /// The line rings behind one lock.
     lines: Mutex<LogLines>,
     /// The count of lines that the queue to the log sink could not
@@ -1591,6 +1713,7 @@ impl NodeLog {
                 .into_iter()
                 .filter(|form| !form.is_empty() && form != secret)
                 .collect(),
+            login_secret: Mutex::new(None),
             lines: Mutex::new(LogLines::default()),
             dropped: AtomicUsize::new(0),
             join: Mutex::new(JoinState::default()),
@@ -1606,14 +1729,39 @@ impl NodeLog {
     /// an auth key. The reader thread calls this function before the
     /// line reaches a ring, the queue, or the tracing sink.
     fn scrub(&self, raw: &str) -> String {
-        if self.secret.is_empty() {
-            return scrub_auth_keys(raw);
-        }
-        let mut text = raw.replace(self.secret.as_str(), SECRET_MARK);
-        for form in &self.secret_json {
-            text = text.replace(form.as_str(), SECRET_MARK);
+        let mut text = remove_secret(raw, &self.secret, &self.secret_json);
+        let login = self
+            .login_secret
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(login) = login.as_ref() {
+            text = remove_secret(&text, &login.exact, &login.json);
         }
         scrub_auth_keys(&text)
+    }
+
+    /// Set the secret of a login with an auth key.
+    ///
+    /// Every later line loses the exact forms of the secret too, until
+    /// [`NodeLog::clear_login_secret`]. A control server can echo a key
+    /// of any shape, and the shape scrub misses such a key. An empty
+    /// secret clears the slot.
+    pub fn set_login_secret(&self, secret: &str) {
+        let forms = SecretForms::new(secret);
+        *self
+            .login_secret
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = forms;
+    }
+
+    /// Wipe the secret of the login with an auth key.
+    ///
+    /// The forms of the secret are wiped at their drop.
+    pub fn clear_login_secret(&self) {
+        self.login_secret
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     /// Record one raw log line from the node.
@@ -2050,6 +2198,144 @@ fn control_endpoint(control_url: &str) -> String {
         .to_string()
 }
 
+/// The exact forms of one secret, wiped at their drop.
+///
+/// The forms are the secret itself and its JSON string forms
+/// ([`json_string_forms`]).
+struct SecretForms {
+    /// The exact secret.
+    exact: zeroize::Zeroizing<String>,
+    /// The JSON string forms that differ from the exact secret.
+    json: Vec<zeroize::Zeroizing<String>>,
+}
+
+impl SecretForms {
+    /// The forms of one secret, or `None` for an empty secret.
+    fn new(secret: &str) -> Option<Self> {
+        if secret.is_empty() {
+            return None;
+        }
+        let json = json_string_forms(secret)
+            .into_iter()
+            .filter(|form| !form.is_empty() && form != secret)
+            .map(zeroize::Zeroizing::new)
+            .collect();
+        Some(Self {
+            exact: zeroize::Zeroizing::new(secret.to_string()),
+            json,
+        })
+    }
+}
+
+/// Remove one secret and its JSON forms from a text.
+///
+/// An empty secret leaves the text as it is.
+fn remove_secret(text: &str, secret: &str, forms: &[impl AsRef<str>]) -> String {
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    let mut text = text.replace(secret, SECRET_MARK);
+    for form in forms {
+        text = text.replace(form.as_ref(), SECRET_MARK);
+    }
+    text
+}
+
+/// The filter of every status read of one node.
+///
+/// A control server can echo a key into its login error. The node keeps
+/// that error in its health list. Every status read and every frame of
+/// the peer watch therefore pass this filter first. Each health text
+/// then loses every secret. A state map, `show`, a reply of the
+/// Service, and a log line read the text after that step. The filter
+/// uses the scrub of the node log record. That scrub holds the secret
+/// of a login with a key in flight.
+///
+/// The filter also keeps the login error of a refused key. The end of
+/// that login builds the control client of the node again. The new
+/// client clears the error from the health list. The filter then puts
+/// the kept error back, until the next login or logout, or until the
+/// node runs.
+struct StatusFilter {
+    /// The log record of the node, with its secrets.
+    log: Option<Arc<NodeLog>>,
+    /// The scrubbed login error of a refused key, if any.
+    refused: Mutex<Option<String>>,
+}
+
+impl StatusFilter {
+    /// A filter with the secrets of `log`, or with the shape scrub
+    /// alone.
+    fn new(log: Option<Arc<NodeLog>>) -> Self {
+        Self {
+            log,
+            refused: Mutex::new(None),
+        }
+    }
+
+    /// Remove every secret from one text.
+    fn scrub(&self, raw: &str) -> String {
+        match &self.log {
+            Some(log) => log.scrub(raw),
+            None => scrub_auth_keys(raw),
+        }
+    }
+
+    /// Keep the login error of a refused key, or drop it with `None`.
+    fn set_refused(&self, cause: Option<&str>) {
+        let cause = cause.map(|text| self.scrub(text));
+        *self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cause;
+    }
+
+    /// Scrub every health text of one status, and put a kept login
+    /// error in its place.
+    fn apply(&self, status: &mut serde_json::Value) {
+        let running = status.get("BackendState").and_then(|v| v.as_str()) == Some("Running");
+        let refused = if running {
+            None
+        } else {
+            self.refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        let Some(object) = status.as_object_mut() else {
+            return;
+        };
+        let health = object
+            .entry("Health")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if !health.is_array() {
+            *health = serde_json::Value::Array(Vec::new());
+        }
+        let Some(items) = health.as_array_mut() else {
+            return;
+        };
+        let mut kept = false;
+        for item in items.iter_mut() {
+            let Some(text) = item.as_str() else {
+                continue;
+            };
+            let text = match &refused {
+                Some(cause) if text.starts_with(LOGIN_ERROR_PREFIX) => {
+                    kept = true;
+                    cause.clone()
+                }
+                _ => self.scrub(text),
+            };
+            *item = serde_json::Value::String(text);
+        }
+        if let Some(cause) = refused
+            && !kept
+        {
+            items.push(serde_json::Value::String(cause));
+        }
+    }
+}
+
 /// Replace every auth key in one text.
 ///
 /// An auth key starts with a known prefix and continues with key
@@ -2414,6 +2700,10 @@ pub struct TailscaleNode {
     /// second time, on its own thread. The service would then wait for
     /// the full close at the end of the process.
     close_started: std::sync::atomic::AtomicBool,
+    /// The filter of every status read of the node.
+    ///
+    /// The peer watch of the node holds the same filter.
+    filter: Arc<StatusFilter>,
 }
 
 /// The listener cache of one node.
@@ -2929,7 +3219,114 @@ fn up_node(sd: TailscaleHandle, log: &Arc<NodeLog>, context: &str) -> Result<(),
             source: std::io::Error::other(join_failure_text(&errmsg(sd), log)),
         });
     }
+    lptr_log::emit!(target: "lptr::tsnet", lptr_log::catalog::NODE_SERVER_STARTED);
     Ok(())
+}
+
+/// Start one node without the wait for the tailnet.
+///
+/// The record holds the node handle for the life of the call, as for
+/// [`up_node`]. A caller at its own deadline ends the call with
+/// [`NodeLog::abandon_join`]. The start of a node without a key returns
+/// once the node runs its login. A failed start leaves the close to the
+/// guard of the caller.
+fn start_node(
+    sd: TailscaleHandle,
+    log: &Arc<NodeLog>,
+    context: &str,
+) -> Result<(), TransportError> {
+    if !log.set_join_handle(sd) {
+        return Err(TransportError::JoinAbandoned {
+            context: context.into(),
+        });
+    }
+    // SAFETY: the handle comes from tailscale_new, and the node holds
+    // its full configuration.
+    let rc = unsafe { tailscale_start_tracked(sd) };
+    let abandoned = log.finish_join();
+    if abandoned || rc == JOIN_ABANDONED_CODE {
+        return Err(TransportError::JoinAbandoned {
+            context: context.into(),
+        });
+    }
+    if rc != 0 {
+        return Err(TransportError::Io {
+            context: context.into(),
+            source: std::io::Error::other(join_failure_text(&errmsg(sd), log)),
+        });
+    }
+    lptr_log::emit!(target: "lptr::tsnet", lptr_log::catalog::NODE_SERVER_STARTED);
+    Ok(())
+}
+
+/// The bound of one call in whole milliseconds, for the C side.
+///
+/// A bound above the range of the C type takes the largest value. A
+/// bound below one millisecond takes one millisecond. The C side reads
+/// zero as "no bound given" and waits its default bound.
+fn bound_ms(bound: std::time::Duration) -> c_int {
+    c_int::try_from(bound.as_millis())
+        .unwrap_or(c_int::MAX)
+        .max(1)
+}
+
+/// A key for the C side in a buffer that is wiped at its drop.
+///
+/// The buffer holds the key and one NUL byte at its end. A key with a
+/// NUL byte gives the error of `context`. A `CString` would leave its
+/// bytes in freed memory, so a key never takes that form.
+fn key_buffer(key: &str, context: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, TransportError> {
+    let mut buffer = zeroize::Zeroizing::new(Vec::with_capacity(key.len() + 1));
+    buffer.extend_from_slice(key.as_bytes());
+    if buffer.contains(&0) {
+        return Err(TransportError::Io {
+            context: context.into(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
+        });
+    }
+    buffer.push(0);
+    Ok(buffer)
+}
+
+/// A text for the C side, or the error of a text with a NUL byte.
+fn c_text(text: &str, context: &str) -> Result<CString, TransportError> {
+    CString::new(text).map_err(|_| TransportError::Io {
+        context: context.into(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
+    })
+}
+
+/// Wipe the login secret of a record after a good end of the login.
+///
+/// A failed end leaves the secret in the record. The old control
+/// client of the node can still hold the key. Every later line of the
+/// node therefore keeps losing it.
+fn clear_secret_after(log: &NodeLog, result: &Result<(), TransportError>) {
+    if result.is_ok() {
+        log.clear_login_secret();
+    }
+}
+
+/// The JSON form of one prefs edit, as `ipn.MaskedPrefs` reads it.
+///
+/// The Go type embeds the prefs, so their fields stand at the top level
+/// beside the `…Set` flags. A field without a value gets no key and no
+/// flag, so the node keeps it.
+fn masked_prefs_json(prefs: &crate::stack::NodePrefs) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if let Some(want) = prefs.want_running {
+        map.insert("WantRunning".into(), want.into());
+        map.insert("WantRunningSet".into(), true.into());
+    }
+    if let Some(out) = prefs.logged_out {
+        map.insert("LoggedOut".into(), out.into());
+        map.insert("LoggedOutSet".into(), true.into());
+    }
+    if let Some(hostname) = &prefs.hostname {
+        map.insert("Hostname".into(), hostname.clone().into());
+        map.insert("HostnameSet".into(), true.into());
+    }
+    serde_json::Value::Object(map)
 }
 
 impl TailscaleNode {
@@ -2968,11 +3365,14 @@ impl TailscaleNode {
         let sd = guard.sd;
         setup_node(sd, &state_dir, control_url, hostname, &log)?;
 
-        let c_key = CString::new(auth_key).map_err(|_| TransportError::Io {
-            context: "key".into(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
-        })?;
-        if unsafe { tailscale_set_authkey(sd, c_key.as_ptr()) } != 0 {
+        // The buffer is wiped at its drop, on every path.
+        let c_key = key_buffer(auth_key, "key")?;
+        // SAFETY: the handle comes from tailscale_new. The key buffer
+        // holds one NUL byte at its end and lives past the call. The Go
+        // side copies the key.
+        let rc = unsafe { tailscale_set_authkey(sd, c_key.as_ptr().cast::<c_char>()) };
+        drop(c_key);
+        if rc != 0 {
             return Err(TransportError::Io {
                 context: "set key".into(),
                 source: std::io::Error::other(errmsg(sd)),
@@ -2987,6 +3387,7 @@ impl TailscaleNode {
             persistent_listener: Arc::new(std::sync::Mutex::new(ListenerState::None)),
             listen_port: Arc::new(std::sync::Mutex::new(None)),
             close_started: std::sync::atomic::AtomicBool::new(false),
+            filter: Arc::new(StatusFilter::new(Some(log))),
         })
     }
 
@@ -3036,6 +3437,45 @@ impl TailscaleNode {
             persistent_listener: Arc::new(std::sync::Mutex::new(ListenerState::None)),
             listen_port: Arc::new(std::sync::Mutex::new(None)),
             close_started: std::sync::atomic::AtomicBool::new(false),
+            filter: Arc::new(StatusFilter::new(Some(log))),
+        })
+    }
+
+    /// Start a node without a key and without the wait for the tailnet,
+    /// and record its log in `log`.
+    ///
+    /// A node without a stored state then asks the control server for a
+    /// login URL. Its status then carries that URL. A node with a stored
+    /// state joins as at a rejoin. The caller reads the state of the
+    /// node from its status.
+    ///
+    /// The start call blocks until the node runs. A caller that bounds
+    /// the wait keeps the log handle, and it gives the call up with
+    /// [`NodeLog::abandon_join`]. The start itself has no bound
+    /// (`TsnetStartTracked`, `go/looptier_login.go`). An abandoned start
+    /// closes its node only when the start returns. A start that never
+    /// returns keeps its thread and its node until the process exits.
+    pub fn start_with_log(
+        state_dir: PathBuf,
+        control_url: &str,
+        hostname: &str,
+        log: Arc<NodeLog>,
+    ) -> Result<Self, TransportError> {
+        // The guard owns the node until this function returns it. Every
+        // error path below closes the node through the guard.
+        let guard = NodeGuard::new();
+        let sd = guard.sd;
+        setup_node(sd, &state_dir, control_url, hostname, &log)?;
+
+        start_node(sd, &log, "tailscale start")?;
+
+        Ok(Self {
+            sd: guard.release(),
+            state_dir,
+            persistent_listener: Arc::new(std::sync::Mutex::new(ListenerState::None)),
+            listen_port: Arc::new(std::sync::Mutex::new(None)),
+            close_started: std::sync::atomic::AtomicBool::new(false),
+            filter: Arc::new(StatusFilter::new(Some(log))),
         })
     }
 
@@ -3057,6 +3497,7 @@ impl TailscaleNode {
             persistent_listener: Arc::new(std::sync::Mutex::new(ListenerState::None)),
             listen_port: Arc::new(std::sync::Mutex::new(None)),
             close_started: std::sync::atomic::AtomicBool::new(false),
+            filter: Arc::new(StatusFilter::new(None)),
         }
     }
 
@@ -3093,8 +3534,33 @@ impl TailscaleNode {
     }
 
     /// Return the status JSON from the embedded node.
+    ///
+    /// Every health text of the status has lost every secret of the
+    /// node ([`StatusFilter`]).
     pub fn status_json(&self) -> Option<serde_json::Value> {
-        status_json_of(self.sd)
+        let mut status = status_json_of(self.sd)?;
+        self.filter.apply(&mut status);
+        Some(status)
+    }
+
+    /// The result of one call of the overlay, with the error text of the
+    /// node.
+    ///
+    /// The text loses every secret of the node, so an error that echoes
+    /// a key cannot carry it.
+    fn result_of(&self, rc: c_int, context: &str) -> Result<(), TransportError> {
+        if rc == 0 {
+            return Ok(());
+        }
+        let detail = if rc == libc::EBADF {
+            "the node is closed".to_string()
+        } else {
+            self.filter.scrub(&errmsg(self.sd))
+        };
+        Err(TransportError::Io {
+            context: context.into(),
+            source: std::io::Error::other(detail),
+        })
     }
 }
 
@@ -3102,9 +3568,11 @@ impl TailscaleNode {
 /// the node.
 ///
 /// The frame holds the keys of the status JSON that the two mapping
-/// functions read. A frame that is no JSON object gives no update.
-fn update_from_frame(body: &[u8]) -> Option<crate::stack::PeerUpdate> {
-    let status: serde_json::Value = serde_json::from_slice(body).ok()?;
+/// functions read. The frame passes the status filter of the node
+/// first. A frame that is no JSON object gives no update.
+fn update_from_frame(body: &[u8], filter: &StatusFilter) -> Option<crate::stack::PeerUpdate> {
+    let mut status: serde_json::Value = serde_json::from_slice(body).ok()?;
+    filter.apply(&mut status);
     status.is_object().then(|| crate::stack::PeerUpdate {
         state: state_from_status(&status),
         peers: peers_from_status(&status),
@@ -3147,10 +3615,11 @@ impl NetworkStack for TailscaleNode {
         if rc != 0 {
             return false;
         }
+        let filter = Arc::clone(&self.filter);
         std::thread::Builder::new()
             .name("tsnet-peers".into())
             .spawn(move || {
-                crate::stack::follow_frames(reader, update_from_frame, &sink);
+                crate::stack::follow_frames(reader, |body| update_from_frame(body, &filter), &sink);
             })
             .is_ok()
     }
@@ -3178,6 +3647,108 @@ impl NetworkStack for TailscaleNode {
 
     fn status_detail(&self) -> Option<serde_json::Value> {
         self.status_json()
+    }
+
+    /// Start a login through the browser on the node.
+    ///
+    /// The call carries the control server and the hostname of the
+    /// profile. A logout left the node with an empty profile, and the
+    /// login then applies both again.
+    fn login_interactive(
+        &self,
+        target: crate::stack::LoginTarget<'_>,
+        bound: std::time::Duration,
+    ) -> Result<(), TransportError> {
+        let url = c_text(target.control_url, "login")?;
+        let host = c_text(target.hostname, "login")?;
+        // A new login drops the kept error of a refused key.
+        self.filter.set_refused(None);
+        // SAFETY: the handle names a node of this stack. The two texts
+        // hold a NUL byte at their end and live past the call.
+        let rc = unsafe {
+            tailscale_login_interactive(self.sd, url.as_ptr(), host.as_ptr(), bound_ms(bound))
+        };
+        self.result_of(rc, "login")
+    }
+
+    /// Log the node in with an auth key.
+    ///
+    /// The key crosses to the node in one buffer. The call wipes that
+    /// buffer after the node took the key. From the call on, the exact
+    /// key leaves every status read, error text, and log line of the
+    /// node. That stands until [`NetworkStack::end_login_with_key`].
+    fn login_with_key(
+        &self,
+        key: &str,
+        target: crate::stack::LoginTarget<'_>,
+        bound: std::time::Duration,
+    ) -> Result<(), TransportError> {
+        let url = c_text(target.control_url, "login")?;
+        let host = c_text(target.hostname, "login")?;
+        // The wrapper wipes the buffer at its drop, on every path.
+        let buffer = key_buffer(key, "login")?;
+        self.filter.set_refused(None);
+        if let Some(log) = &self.filter.log {
+            log.set_login_secret(key);
+        }
+        // SAFETY: the handle names a node of this stack. The key buffer
+        // and the two texts hold one NUL byte at their end, and they
+        // live past the call. The Go side copies the key.
+        let rc = unsafe {
+            tailscale_login_with_key(
+                self.sd,
+                buffer.as_ptr().cast::<c_char>(),
+                url.as_ptr(),
+                host.as_ptr(),
+                bound_ms(bound),
+            )
+        };
+        drop(buffer);
+        self.result_of(rc, "login")
+    }
+
+    /// End a login with an auth key.
+    ///
+    /// The node builds its control client again, without the key. A
+    /// refused key leaves its scrubbed login error in the status, until
+    /// the next login or logout. The exact key leaves the scrub only
+    /// after a good end. After a failed end the old client can still
+    /// hold the key. The scrub then stays until the close of the node.
+    fn end_login_with_key(
+        &self,
+        refused: Option<&str>,
+        bound: std::time::Duration,
+    ) -> Result<(), TransportError> {
+        if refused.is_some() {
+            self.filter.set_refused(refused);
+        }
+        // SAFETY: the handle names a node of this stack.
+        let rc = unsafe { tailscale_end_key_login(self.sd, bound_ms(bound)) };
+        let result = self.result_of(rc, "login end");
+        if let Some(log) = &self.filter.log {
+            clear_secret_after(log, &result);
+        }
+        result
+    }
+
+    fn logout(&self, bound: std::time::Duration) -> Result<(), TransportError> {
+        // A logout drops the kept error of a refused key.
+        self.filter.set_refused(None);
+        // SAFETY: the handle names a node of this stack.
+        let rc = unsafe { tailscale_logout(self.sd, bound_ms(bound)) };
+        self.result_of(rc, "logout")
+    }
+
+    fn edit_prefs(
+        &self,
+        prefs: &crate::stack::NodePrefs,
+        bound: std::time::Duration,
+    ) -> Result<(), TransportError> {
+        let text = c_text(&masked_prefs_json(prefs).to_string(), "prefs edit")?;
+        // SAFETY: the handle names a node of this stack. The text holds
+        // a NUL byte at its end and lives past the call.
+        let rc = unsafe { tailscale_edit_prefs(self.sd, text.as_ptr(), bound_ms(bound)) };
+        self.result_of(rc, "prefs edit")
     }
 
     /// Report whether the close of the node started.
@@ -3494,6 +4065,14 @@ fn close_node_handle(sd: TailscaleHandle, listener: &Mutex<ListenerState>) {
     // takes the node out of the table, so a second close finds
     // nothing and reports EBADF.
     unsafe { tailscale_close_always(sd) };
+    // The close of the server leaves no other mark on this side. The
+    // debug line carries the count, so a reader of the log tells a kept
+    // node from a closed one.
+    lptr_log::emit!(
+        target: "lptr::tsnet",
+        lptr_log::catalog::NODE_SERVER_CLOSED,
+        closes = server_closes()
+    );
 }
 
 /// Wrap a libtailscale fd in a tokio TcpStream with nonblocking mode.
@@ -3540,12 +4119,32 @@ fn wrap_fd(_fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES, NodeLog,
-        control_endpoint, join_failure_text, json_string_body, json_string_forms,
-        log_upload_disabled, peers_from_status, scrub_auth_keys, state_from_status,
-        update_from_frame, with_failure_cause,
+        CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES,
+        LOGIN_ERROR_PREFIX, NodeLog, StatusFilter, bound_ms, clear_secret_after, control_endpoint,
+        join_failure_text, json_string_body, json_string_forms, key_buffer, log_upload_disabled,
+        peers_from_status, scrub_auth_keys, state_from_status, update_from_frame,
+        with_failure_cause,
     };
     use crate::stack::StackState;
+    use std::sync::Arc;
+
+    /// A spent bound reaches the C side as one millisecond, not as zero.
+    ///
+    /// The C side reads zero as "no bound given" and waits ten seconds.
+    /// A bound above the C range takes the largest value.
+    ///
+    /// Falsification: drop the lower clamp of `bound_ms`. A zero bound
+    /// gives 0, and the first assertion goes RED.
+    #[test]
+    fn a_spent_bound_reaches_the_c_side_as_one_millisecond() {
+        assert_eq!(bound_ms(std::time::Duration::ZERO), 1);
+        assert_eq!(bound_ms(std::time::Duration::from_micros(400)), 1);
+        assert_eq!(bound_ms(std::time::Duration::from_millis(2500)), 2500);
+        assert_eq!(
+            bound_ms(std::time::Duration::from_secs(u64::MAX / 4)),
+            std::os::raw::c_int::MAX
+        );
+    }
 
     /// A frame of the peer subscription maps to the state and the peers
     /// that the same status JSON gives. A peer without a Tailscale
@@ -3571,7 +4170,7 @@ mod tests {
             "Health": []
         });
         let body = serde_json::to_vec(&frame).expect("a frame");
-        let update = update_from_frame(&body).expect("an update");
+        let update = update_from_frame(&body, &StatusFilter::new(None)).expect("an update");
         assert_eq!(update.state, state_from_status(&frame));
         assert_eq!(update.state, StackState::Joined);
         let rows = |peers: &[crate::stack::OverlayPeer]| {
@@ -3597,11 +4196,17 @@ mod tests {
         );
         let login = serde_json::to_vec(&status("NeedsLogin")).expect("a frame");
         assert_eq!(
-            update_from_frame(&login).map(|update| update.state),
+            update_from_frame(&login, &StatusFilter::new(None)).map(|update| update.state),
             Some(StackState::NeedsAuth)
         );
-        assert!(update_from_frame(b"[1]").is_none(), "an array is no frame");
-        assert!(update_from_frame(b"{").is_none(), "a cut frame is none");
+        assert!(
+            update_from_frame(b"[1]", &StatusFilter::new(None)).is_none(),
+            "an array is no frame"
+        );
+        assert!(
+            update_from_frame(b"{", &StatusFilter::new(None)).is_none(),
+            "a cut frame is none"
+        );
     }
 
     /// Build a status fixture with one backend state.
@@ -3609,42 +4214,67 @@ mod tests {
         serde_json::json!({ "BackendState": backend, "Health": [] })
     }
 
-    /// A running node is joined; the two transitional states are joins.
+    /// A prefs edit carries one value and one `…Set` flag per field
+    /// with a value, in the form of `ipn.MaskedPrefs`.
+    ///
+    /// Falsification: drop the `WantRunningSet` flag in
+    /// `masked_prefs_json`. The node then keeps its prefs, and the
+    /// document assertion goes RED.
     #[test]
-    fn running_and_transitional_states_map_to_join_words() {
+    fn the_masked_prefs_json_flags_each_field() {
+        let empty = super::masked_prefs_json(&crate::stack::NodePrefs::default());
+        assert_eq!(empty, serde_json::json!({}));
+        let down = super::masked_prefs_json(&crate::stack::NodePrefs {
+            want_running: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(
+            down,
+            serde_json::json!({ "WantRunning": false, "WantRunningSet": true })
+        );
+        let all = super::masked_prefs_json(&crate::stack::NodePrefs {
+            want_running: Some(true),
+            logged_out: Some(false),
+            hostname: Some("node-c".to_string()),
+        });
+        assert_eq!(
+            all,
+            serde_json::json!({
+                "WantRunning": true, "WantRunningSet": true,
+                "LoggedOut": false, "LoggedOutSet": true,
+                "Hostname": "node-c", "HostnameSet": true,
+            })
+        );
+    }
+
+    /// Each of the seven backend states maps to its profile word.
+    ///
+    /// `Running` is joined. `Starting` and `NoState` are joins.
+    /// `NeedsLogin` waits for a login and `NeedsMachineAuth` for the
+    /// approval of an admin. `Stopped` is the stopped stack state. A
+    /// node of another user account is an error.
+    ///
+    /// Falsification: map "NeedsMachineAuth" to `NeedsAuth` in
+    /// `state_from_status`. The approval assertion goes RED.
+    #[test]
+    fn backend_states_map_to_the_profile_words() {
         assert_eq!(state_from_status(&status("Running")), StackState::Joined);
         assert_eq!(state_from_status(&status("Starting")), StackState::Joining);
         assert_eq!(state_from_status(&status("NoState")), StackState::Joining);
-    }
-
-    /// The two login states ask the user for an auth key.
-    #[test]
-    fn login_states_map_to_needs_auth() {
         assert_eq!(
             state_from_status(&status("NeedsLogin")),
             StackState::NeedsAuth
         );
         assert_eq!(
             state_from_status(&status("NeedsMachineAuth")),
-            StackState::NeedsAuth
+            StackState::WaitingForApproval
         );
-    }
-
-    /// A hard state maps to an error, never to a join word.
-    ///
-    /// Falsification: map "Stopped" to the join state again -> the
-    /// state word changes and these assertions fail.
-    #[test]
-    fn hard_states_map_to_an_error_with_a_reason() {
-        match state_from_status(&status("Stopped")) {
-            StackState::Error(reason) => {
-                assert!(
-                    reason.contains("stopped"),
-                    "the reason must name the state: {reason}"
-                );
-            }
-            other => panic!("a stopped node must report an error, got {other}"),
-        }
+        assert_eq!(
+            StackState::WaitingForApproval.to_string(),
+            "waiting-for-approval"
+        );
+        assert_eq!(state_from_status(&status("Stopped")), StackState::Stopped);
+        assert_eq!(StackState::Stopped.to_string(), "stopped");
         match state_from_status(&status("InUseOtherUser")) {
             StackState::Error(reason) => {
                 assert!(
@@ -3654,6 +4284,128 @@ mod tests {
             }
             other => panic!("a held node must report an error, got {other}"),
         }
+    }
+
+    /// A login error in the health list makes the node an error. The
+    /// error carries the text of the node. A running node stays joined.
+    ///
+    /// Falsification: drop the login error check of
+    /// `state_from_status`. The state reads `needs-auth` and goes RED.
+    #[test]
+    fn a_login_error_in_the_health_list_reads_error() {
+        let text = "You are logged out. The last login error was: connection refused";
+        for backend in ["NeedsLogin", "Starting", "NoState"] {
+            let json = serde_json::json!({ "BackendState": backend, "Health": [text] });
+            assert_eq!(
+                state_from_status(&json),
+                StackState::Error(text.to_string()),
+                "the login error wins over {backend}"
+            );
+        }
+        // A running node keeps its tailnet: it stays joined.
+        let running = serde_json::json!({ "BackendState": "Running", "Health": [text] });
+        assert_eq!(state_from_status(&running), StackState::Joined);
+        // The plain logged-out text carries no error, so it is no
+        // failure: the node waits for a login.
+        let plain = serde_json::json!({
+            "BackendState": "NeedsLogin",
+            "Health": ["You are logged out."],
+        });
+        assert_eq!(state_from_status(&plain), StackState::NeedsAuth);
+    }
+
+    /// A status in the stopped state gives no peer row, whatever its
+    /// peer table holds.
+    ///
+    /// Falsification: drop the stopped check of `peers_from_status`.
+    /// The two peers come back, and the count goes RED.
+    #[test]
+    fn a_stopped_status_gives_no_peers() {
+        let peer = |ip: &str| serde_json::json!({ "HostName": "node", "TailscaleIPs": [ip], "Online": true });
+        let json = serde_json::json!({
+            "BackendState": "Stopped",
+            "Peer": { "nodekey:1": peer("100.64.0.2"), "nodekey:2": peer("100.64.0.3") },
+            "Health": [],
+        });
+        assert!(
+            peers_from_status(&json).is_empty(),
+            "a stopped node has no peers"
+        );
+        let running = serde_json::json!({
+            "BackendState": "Running",
+            "Peer": json["Peer"].clone(),
+        });
+        assert_eq!(
+            peers_from_status(&running).len(),
+            2,
+            "a running node keeps them"
+        );
+    }
+
+    /// The path of each peer follows the rule of `tailscale status`.
+    ///
+    /// An active peer with a current address is direct. An active peer
+    /// with a peer-relay address is relayed by that address. An active
+    /// peer with a DERP region alone is relayed by the region code. An
+    /// idle peer has no path. No row carries a latency.
+    ///
+    /// Falsification: read the current address before the active flag
+    /// in `path_of_peer`. The idle peer reads `direct` and goes RED.
+    #[test]
+    fn path_of_a_peer_status() {
+        let json = serde_json::json!({
+            "BackendState": "Running",
+            "Peer": {
+                "nodekey:1": {
+                    "HostName": "direct", "TailscaleIPs": ["100.64.0.1"], "Online": true,
+                    "Active": true, "CurAddr": "192.0.2.1:41641", "Relay": "test",
+                },
+                "nodekey:2": {
+                    "HostName": "peer-relay", "TailscaleIPs": ["100.64.0.2"], "Online": true,
+                    "Active": true, "CurAddr": "", "PeerRelay": "192.0.2.9:7777:5",
+                    "Relay": "test",
+                },
+                "nodekey:3": {
+                    "HostName": "derp", "TailscaleIPs": ["100.64.0.3"], "Online": true,
+                    "Active": true, "CurAddr": "", "PeerRelay": "", "Relay": "test",
+                },
+                "nodekey:4": {
+                    "HostName": "idle", "TailscaleIPs": ["100.64.0.4"], "Online": true,
+                    "Active": false, "CurAddr": "192.0.2.4:41641", "Relay": "test",
+                },
+            },
+        });
+        let mut rows: Vec<_> = peers_from_status(&json)
+            .into_iter()
+            .map(|peer| {
+                (
+                    peer.name,
+                    peer.path.map(|path| path.word()),
+                    peer.relay,
+                    peer.latency_ms,
+                )
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "derp".to_string(),
+                    Some("relay"),
+                    Some("test".to_string()),
+                    None
+                ),
+                ("direct".to_string(), Some("direct"), None, None),
+                ("idle".to_string(), None, None, None),
+                (
+                    "peer-relay".to_string(),
+                    Some("relay"),
+                    Some("192.0.2.9:7777:5".to_string()),
+                    None
+                ),
+            ]
+        );
     }
 
     /// A state outside the vendored set becomes an error that names it.
@@ -3677,7 +4429,7 @@ mod tests {
     #[test]
     fn the_health_list_feeds_the_error_reason() {
         let json = serde_json::json!({
-            "BackendState": "Stopped",
+            "BackendState": "InUseOtherUser",
             "Health": ["control server unreachable"],
         });
         match state_from_status(&json) {
@@ -3687,7 +4439,7 @@ mod tests {
                     "the reason must carry the health text: {reason}"
                 );
             }
-            other => panic!("a stopped node must report an error, got {other}"),
+            other => panic!("a held node must report an error, got {other}"),
         }
     }
 
@@ -3820,6 +4572,141 @@ mod tests {
     ///
     /// Falsification: return the text unchanged from `scrub_auth_keys`
     /// -> the key survives and the first assertion fails.
+    /// A failed end of a key login keeps the exact scrub of the key.
+    ///
+    /// The old control client can still hold the key after a failed
+    /// end. The record then keeps removing the key until the node
+    /// closes. A good end wipes the secret.
+    ///
+    /// Falsification: let `clear_secret_after` wipe the secret on every
+    /// result. The failed-end assertion goes RED.
+    #[test]
+    fn a_failed_key_end_keeps_the_scrub() {
+        let key = "odd-key-4567";
+        let log = NodeLog::new("http://127.0.0.1:9");
+        log.set_login_secret(key);
+        let failed: Result<(), crate::TransportError> = Err(crate::TransportError::Io {
+            context: "login end".into(),
+            source: std::io::Error::other("context deadline exceeded"),
+        });
+        clear_secret_after(&log, &failed);
+        log.record(&format!("control: RegisterReq: {key}"));
+        assert!(
+            log.recent().iter().all(|line| !line.contains(key)),
+            "the scrub stays after a failed end: {:?}",
+            log.recent()
+        );
+        clear_secret_after(&log, &Ok(()));
+        log.record(&format!("control: echo {key}"));
+        assert!(
+            log.recent().iter().any(|line| line.contains(key)),
+            "a good end wipes the secret"
+        );
+    }
+
+    /// Both key paths hand the key to the node in a wiped buffer.
+    ///
+    /// The buffer holds the key and one NUL byte, and a key with a NUL
+    /// byte is refused. The join of `network add` and the login with a
+    /// key both build the buffer with `key_buffer`. Neither path builds
+    /// a `CString` of the key.
+    ///
+    /// Falsification: let `join_with_log` build `CString::new(auth_key)`
+    /// again. The source assertion goes RED.
+    #[test]
+    fn both_key_paths_use_the_wiped_buffer() {
+        let buffer = key_buffer("tskey-auth-k1", "key").expect("a key without NUL");
+        assert_eq!(buffer.as_slice(), b"tskey-auth-k1\0");
+        assert!(key_buffer("a\0b", "key").is_err(), "a NUL byte is refused");
+        let source = include_str!("tailscale.rs");
+        for (start, end) in [
+            ("    pub fn join_with_log(", "    pub fn rejoin("),
+            ("    fn login_with_key(", "    fn end_login_with_key("),
+        ] {
+            let from = source.find(start).expect("the function is in the file");
+            let to = from + source[from..].find(end).expect("the next item");
+            let body = &source[from..to];
+            assert!(body.contains("key_buffer("), "{start} uses the buffer");
+            assert!(!body.contains("CString::new("), "{start} builds no CString");
+        }
+    }
+
+    /// Every status read of a node loses a key that the control server
+    /// echoes, whatever its shape.
+    ///
+    /// The key has no known key shape, so the shape scrub misses it.
+    /// The login sets the exact key in the record. The filter then
+    /// removes it from each health text and the state word of a reply.
+    /// It also removes it from a peer frame, an error text, and a log
+    /// line. After the end of the
+    /// login a refused key stays as the scrubbed login error, until the
+    /// node runs.
+    ///
+    /// Falsification: let `StatusFilter::apply` keep each health text
+    /// as it is. The status assertion goes RED.
+    #[test]
+    fn every_status_read_loses_an_echoed_key() {
+        let key = "odd-key-0123";
+        let log = Arc::new(NodeLog::new("http://127.0.0.1:9"));
+        log.set_login_secret(key);
+        let filter = StatusFilter::new(Some(Arc::clone(&log)));
+        let echo = format!("{LOGIN_ERROR_PREFIX} invalid key {key}");
+        let raw = serde_json::json!({
+            "BackendState": "NeedsLogin",
+            "Health": [echo, format!("another text {key}")],
+        });
+
+        let mut status = raw.clone();
+        filter.apply(&mut status);
+        assert!(
+            !status.to_string().contains(key),
+            "the status holds no key: {status}"
+        );
+        match state_from_status(&status) {
+            StackState::Error(text) => {
+                assert!(text.starts_with(LOGIN_ERROR_PREFIX), "{text}");
+                assert!(!text.contains(key), "the state word holds no key: {text}");
+            }
+            other => panic!("the refused key reads error: {other:?}"),
+        }
+        let frame = serde_json::to_vec(&raw).expect("the frame encodes");
+        let update = update_from_frame(&frame, &filter).expect("an update");
+        assert!(
+            !format!("{:?}", update.state).contains(key),
+            "the frame holds no key"
+        );
+        assert!(
+            !filter.scrub(&format!("login: {key}")).contains(key),
+            "an error text holds no key"
+        );
+        log.record(&format!("control: RegisterReq: {key}"));
+        assert!(
+            log.recent().iter().all(|line| !line.contains(key)),
+            "the log holds no key: {:?}",
+            log.recent()
+        );
+
+        // The end of the login keeps the refusal and wipes the key.
+        filter.set_refused(Some(&echo));
+        log.clear_login_secret();
+        let mut cleared = serde_json::json!({ "BackendState": "NeedsLogin", "Health": null });
+        filter.apply(&mut cleared);
+        match state_from_status(&cleared) {
+            StackState::Error(text) => {
+                assert!(text.starts_with(LOGIN_ERROR_PREFIX), "{text}");
+                assert!(!text.contains(key), "the kept error holds no key: {text}");
+            }
+            other => panic!("the kept refusal reads error: {other:?}"),
+        }
+        let mut running = serde_json::json!({ "BackendState": "Running", "Health": [] });
+        filter.apply(&mut running);
+        assert_eq!(state_from_status(&running), StackState::Joined);
+        filter.set_refused(None);
+        let mut fresh = serde_json::json!({ "BackendState": "NeedsLogin" });
+        filter.apply(&mut fresh);
+        assert_eq!(state_from_status(&fresh), StackState::NeedsAuth);
+    }
+
     #[test]
     fn the_scrub_removes_an_auth_key() {
         let text = "register with tskey-auth-k123CNTRL-abcDEF_09 failed";

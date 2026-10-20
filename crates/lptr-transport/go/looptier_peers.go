@@ -13,6 +13,11 @@
 // JSON. The host builds its update from the frame alone. It never reads
 // the node after a message.
 //
+// The bus carries no path event. The goroutine therefore reads the
+// status of the node once per frame. It copies the path fields of each
+// peer into the frame. A change of a path with no message waits
+// for the next message.
+//
 // The goroutine owns the write end and closes it at its end. The close
 // path of the node cancels every bus watch of the node before it closes
 // the tsnet server. The bus handler holds the local API server of the
@@ -31,7 +36,9 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"time"
 
+	"tailscale.com/client/local"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/net/tsaddr"
@@ -92,11 +99,59 @@ type peerFrame struct {
 }
 
 // peerFrameEntry is one peer of a frame, with the fields of the status.
+//
+// The last four fields carry the path of the peer. They come from the
+// status read of the frame, not from the network map.
 type peerFrameEntry struct {
 	HostName     string
 	DNSName      string
 	TailscaleIPs []string
 	Online       bool
+	// CurAddr is the address of a direct path, or empty.
+	CurAddr string
+	// Relay is the region code of the DERP server of the peer.
+	Relay string
+	// PeerRelay is the address of a peer relay, or empty.
+	PeerRelay string
+	// Active tells whether the node sent a packet to the peer lately.
+	Active bool
+}
+
+// pathReadBound is the bound of the status read of one frame.
+const pathReadBound = 5 * time.Second
+
+// withPaths returns the peers of base with the path fields of the
+// current status of the node.
+//
+// A failed status read keeps the peers without a path. A peer that the
+// status does not hold keeps no path either.
+func withPaths(ctx context.Context, lc *local.Client, base map[string]peerFrameEntry) map[string]peerFrameEntry {
+	if len(base) == 0 {
+		return base
+	}
+	readCtx, cancel := context.WithTimeout(ctx, pathReadBound)
+	defer cancel()
+	st, err := lc.Status(readCtx)
+	peers := make(map[string]peerFrameEntry, len(base))
+	for key, entry := range base {
+		peers[key] = entry
+	}
+	if err != nil {
+		return peers
+	}
+	for nodeKey, ps := range st.Peer {
+		key := nodeKey.String()
+		entry, ok := peers[key]
+		if !ok || ps == nil {
+			continue
+		}
+		entry.CurAddr = ps.CurAddr
+		entry.Relay = ps.Relay
+		entry.PeerRelay = ps.PeerRelay
+		entry.Active = ps.Active
+		peers[key] = entry
+	}
+	return peers
 }
 
 // peersOf maps the peers of a network map as the status maps them.
@@ -184,6 +239,8 @@ func TsnetWatchPeers(sd C.int, fd C.int) C.int {
 		defer watcher.Close()
 		defer out.Close()
 		frame := peerFrame{BackendState: ipn.NoState.String()}
+		// The peers of the last network map, without a path.
+		var mapped map[string]peerFrameEntry
 		for {
 			notify, err := watcher.Next()
 			if err != nil {
@@ -196,11 +253,12 @@ func TsnetWatchPeers(sd C.int, fd C.int) C.int {
 				frame.BackendState = notify.State.String()
 			}
 			if notify.NetMap != nil {
-				frame.Peer = peersOf(notify.NetMap)
+				mapped = peersOf(notify.NetMap)
 			}
 			if notify.Health != nil {
 				frame.Health = healthOf(notify.Health)
 			}
+			frame.Peer = withPaths(ctx, lc, mapped)
 			if err := writeFrame(out, &frame); err != nil {
 				return
 			}

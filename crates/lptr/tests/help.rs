@@ -281,3 +281,51 @@ fn network_management_help_comes_from_the_catalog() {
         assert!(set.contains(&help), "{key}: {help}: {set}");
     }
 }
+
+/// The help of `network login` and the hint of a control-server change
+/// come from the catalog. An unsupported locale shows them in English.
+///
+/// The long help of `login` under `fi_FI` shows the summary and the
+/// help of `--auth-key-stdin` and `--timeout`. `set --control-server`
+/// exits 2 with the catalog hint. The hint keeps the command words in
+/// English.
+///
+/// Falsification: let `localize_network_help` in `main.rs` skip the
+/// `login` row. The summary then comes from the doc comment, and the
+/// help assertion goes RED.
+#[test]
+fn network_login_help_comes_from_the_catalog() {
+    let tmp = TempDir::new().expect("a data directory");
+    let cat = lptr::i18n::Catalog::english();
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let run = |args: &[&str]| {
+        lptr_cmd(tmp.path())
+            .env("LANG", "fi_FI.UTF-8")
+            .env("LC_ALL", "fi_FI.UTF-8")
+            .args(args)
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("the command must run")
+    };
+    let login = run(&["network", "login", "--help"]);
+    assert_eq!(login.status.code(), Some(0), "the login help exits 0");
+    let help = flat(&String::from_utf8_lossy(&login.stdout));
+    for key in [
+        "msg-network-login-help",
+        "msg-network-login-key-help",
+        "msg-network-login-timeout-help",
+    ] {
+        let text = flat(&cat.get(key));
+        assert!(help.contains(&text), "{key}: {text}: {help}");
+    }
+
+    let set = run(&["network", "set", "t", "--control-server", "x"]);
+    let stderr = flat(&String::from_utf8_lossy(&set.stderr));
+    assert_eq!(set.status.code(), Some(2), "a usage error: {stderr}");
+    let hint = flat(&cat.get("error-control-server-change"));
+    assert!(stderr.contains(&hint), "the catalog hint: {stderr}");
+    assert!(
+        stderr.contains("`lptr network logout`"),
+        "the command words stay English: {stderr}"
+    );
+}

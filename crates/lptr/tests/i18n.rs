@@ -1192,6 +1192,15 @@ fn render(cat: &lptr::i18n::Catalog, key: &str, names: &[String]) -> String {
         [] => cat.get(key),
         [one] => cat.get1(key, one, &marker(one)),
         [one, two] => cat.get2(key, one, &marker(one), two, &marker(two)),
+        [one, two, three] => cat.get3(
+            key,
+            one,
+            &marker(one),
+            two,
+            &marker(two),
+            three,
+            &marker(three),
+        ),
         more => panic!("{key}: {} placeholders; extend the render", more.len()),
     }
 }
@@ -1903,4 +1912,87 @@ async fn watch_keys_in_every_locale() {
             assert!(!line.contains(word.as_str()), "no word {word} in {line}");
         }
     }
+}
+
+/// The catalog keys of the Tailscale login and logout.
+const TAILSCALE_LOGIN_KEYS: &[&str] = &[
+    "label-login-url",
+    "label-control",
+    "label-health",
+    "label-control-server",
+    "label-enabled",
+    "label-hostname",
+    "msg-network-login-help",
+    "msg-network-logout-help",
+    "msg-network-login-key-help",
+    "msg-network-login-timeout-help",
+    "msg-network-login-url",
+    "msg-network-login-state",
+    "msg-network-login-done",
+    "msg-network-login-joined",
+    "msg-network-login-hint",
+    "msg-network-logout-done",
+    "msg-network-logout-key-stays",
+    "msg-network-identity-changed",
+    "error-login-failed",
+    "error-login-timeout",
+    "error-logout-failed",
+    "error-needs-auth",
+    "error-control-server-change",
+];
+
+/// Every key of the Tailscale login exists in English. It exists in
+/// each other launch locale, unless it waits for its translation. An
+/// unsupported locale shows the English text of each key.
+///
+/// The strict form of the first clause is
+/// `pending_translation_list_is_empty`: it passes after the translation
+/// step.
+///
+/// Falsification: remove `msg-network-login-url` from the English
+/// catalog. The English assertion goes RED.
+#[test]
+fn tailscale_login_keys_in_every_locale() {
+    let en_keys = en_catalog_keys();
+    for key in TAILSCALE_LOGIN_KEYS {
+        assert!(en_keys.contains(*key), "English misses {key}");
+    }
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in TAILSCALE_LOGIN_KEYS {
+            assert!(
+                keys.contains(*key) || lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key),
+                "{locale} misses {key}"
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+
+    let en_content =
+        std::fs::read_to_string(locales_dir.join("en").join("lptr.ftl")).expect("English");
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a valid language tag")]);
+    let unsupported = lptr::i18n::Catalog::load(&[lptr::i18n::resolve_locale("fi_FI.UTF-8")]);
+    for key in TAILSCALE_LOGIN_KEYS {
+        let en_value = catalog_value(&en_content, key).expect("the English value");
+        let names = placeholders(&en_value);
+        assert_eq!(
+            render(&unsupported, key, &names),
+            render(&english, key, &names),
+            "fi_FI must give the English value of {key}"
+        );
+    }
+    // The URL line keeps the URL as it is.
+    let url = "http://127.0.0.1:41641/register/abc123";
+    assert_eq!(
+        english.get1("msg-network-login-url", "url", url),
+        format!("Log in at: {url}")
+    );
 }

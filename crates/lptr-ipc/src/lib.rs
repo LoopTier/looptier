@@ -410,6 +410,18 @@ pub const ERR_JOIN_FAILED: &str = "join_failed";
 /// Error code: the command needs a network profile with its enabled
 /// flag, and the profile is stopped.
 pub const ERR_NETWORK_STOPPED: &str = "network_stopped";
+/// Error code: the login of a network node failed. No login URL came
+/// inside the deadline, or the control server refused the key.
+pub const ERR_LOGIN_FAILED: &str = "login_failed";
+/// Error code: the wait of a login passed the bound of the client. The
+/// login stays in flight on the node.
+pub const ERR_LOGIN_TIMEOUT: &str = "login_timeout";
+/// Error code: the control server did not accept the logout of a node.
+/// The node key stays valid.
+pub const ERR_LOGOUT_FAILED: &str = "logout_failed";
+/// Error code: the node of a network needs a login or the approval of
+/// an admin before it can join.
+pub const ERR_NEEDS_AUTH: &str = "needs_auth";
 /// Error code: the working directory of the command does not exist.
 pub const ERR_CWD_MISSING: &str = "cwd_missing";
 /// Error code: the Service user cannot read the working directory.
@@ -634,6 +646,19 @@ pub const CMD_NETWORK_DOWN: &str = "network_down";
 pub const CMD_NETWORK_RECONNECT: &str = "network_reconnect";
 /// Command name: remove a network profile with its state and hints.
 pub const CMD_NETWORK_REMOVE: &str = "network_remove";
+/// Command name: log the node of a network profile in.
+///
+/// The reply is a stream. One [`NetworkLoginUpdate::AuthUrl`] update
+/// comes when the node has a login URL. One
+/// [`NetworkLoginUpdate::State`] update follows per state change. The
+/// final carries [`NetworkLoginResult`]. The Service ends its wait when
+/// the client closes the connection, and the node keeps the login.
+pub const CMD_NETWORK_LOGIN: &str = "network_login";
+/// Command name: log the node of a network profile out.
+///
+/// The control server expires the node key. The reply is one final
+/// with [`NetworkLifecycleResult`].
+pub const CMD_NETWORK_LOGOUT: &str = "network_logout";
 /// Command name: run one command on a Point.
 ///
 /// The reply is a stream: zero or more updates and one final.
@@ -792,6 +817,8 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_NETWORK_DOWN,
     CMD_NETWORK_RECONNECT,
     CMD_NETWORK_REMOVE,
+    CMD_NETWORK_LOGIN,
+    CMD_NETWORK_LOGOUT,
     CMD_TERMINAL_EXEC,
     CMD_TERMINAL_NEW,
     CMD_TERMINAL_ATTACH,
@@ -1233,6 +1260,9 @@ pub struct NetworkSetParams {
     /// The new virtual address (auto or a CIDR).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// The new hostname of a Tailscale node. The node takes it live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 impl std::fmt::Debug for NetworkSetParams {
@@ -1243,12 +1273,13 @@ impl std::fmt::Debug for NetworkSetParams {
             .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
             .field("peers", &self.peers)
             .field("address", &self.address)
+            .field("hostname", &self.hostname)
             .finish()
     }
 }
 
 /// Parameters for `network_up`, `network_down`, `network_reconnect`,
-/// and `network_remove`.
+/// `network_remove`, and `network_logout`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkLifecycleParams {
     /// The network profile ID or display name.
@@ -1256,7 +1287,7 @@ pub struct NetworkLifecycleParams {
 }
 
 /// The result of `network_set`, `network_up`, `network_down`,
-/// `network_reconnect`, and `network_remove`.
+/// `network_reconnect`, `network_remove`, and `network_logout`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkLifecycleResult {
     /// The profile ID.
@@ -1273,6 +1304,14 @@ pub struct NetworkLifecycleResult {
     /// commands.
     #[serde(default)]
     pub changed: Vec<String>,
+    /// Whether the logout before a removal failed. The machine then
+    /// stays on the control server with a valid key.
+    #[serde(default)]
+    pub logout_failed: bool,
+    /// The hostname of the machine that stays on the control server,
+    /// when the logout before a removal failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 /// The result of `network_add`.
@@ -1284,6 +1323,70 @@ pub struct NetworkAddResult {
     pub name: String,
     /// The state after the join attempt.
     pub state: String,
+    /// The login URL of a Tailscale node that the add started without
+    /// a key. Absent for every other add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+}
+
+/// Parameters for the `network_login` command.
+///
+/// The `auth_key` crosses the IPC socket one time, as the
+/// `network_add` secret does. Without a key the node starts a login
+/// through the browser.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NetworkLoginParams {
+    /// The network profile ID or display name.
+    pub network: String,
+    /// The auth key of a login without a browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_key: Option<String>,
+}
+
+impl std::fmt::Debug for NetworkLoginParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkLoginParams")
+            .field("network", &self.network)
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+/// One update of the `network_login` stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NetworkLoginUpdate {
+    /// The node has a login URL. The person opens it in a browser.
+    AuthUrl {
+        /// The login URL of the control server.
+        url: String,
+    },
+    /// The state word of the node changed.
+    State {
+        /// The state word after the change.
+        state: String,
+    },
+}
+
+/// The result of `network_login`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkLoginResult {
+    /// The profile ID.
+    pub id: String,
+    /// The display name.
+    pub name: String,
+    /// The state word at the end of the login.
+    pub state: String,
+    /// The Tailscale IP addresses of the node.
+    #[serde(default)]
+    pub ips: Vec<String>,
+    /// Whether the login gave the node a new machine identity.
+    #[serde(default)]
+    pub identity_changed: bool,
+    /// Whether the node was joined before the command. The login then
+    /// changed nothing.
+    #[serde(default)]
+    pub already_joined: bool,
 }
 
 /// Parameters for the `network_show` command.
@@ -1363,6 +1466,27 @@ pub struct NetworkShowTailscale {
     pub auth_state: String,
     /// The endpoint variant used for detection.
     pub endpoint_variant: String,
+    /// The enabled flag of the profile.
+    ///
+    /// An older Service sends no flag, and the profile then reads as
+    /// enabled.
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
+    /// The hostname of the node.
+    #[serde(default)]
+    pub hostname: String,
+    /// The control server URL of the profile.
+    #[serde(default)]
+    pub control_server: String,
+    /// Whether the node is in a map poll of the control server.
+    #[serde(default)]
+    pub control_connected: bool,
+    /// The texts of the health warnings of the node.
+    #[serde(default)]
+    pub health: Vec<String>,
+    /// The login URL while the node needs a login. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
 }
 
 /// The result of `network_show` for an EasyTier profile.
@@ -3018,6 +3142,78 @@ mod tests {
         assert_eq!(encode_body(&update).expect("the skip encodes"), raw);
     }
 
+    /// The IPC surface serves the two login commands of a network.
+    ///
+    /// Falsification: drop `CMD_NETWORK_LOGIN` from `REQUEST_KINDS`.
+    /// The surface assertion goes RED.
+    #[test]
+    fn request_kinds_hold_the_login_commands() {
+        assert_eq!(CMD_NETWORK_LOGIN, "network_login");
+        assert_eq!(CMD_NETWORK_LOGOUT, "network_logout");
+        for kind in [CMD_NETWORK_LOGIN, CMD_NETWORK_LOGOUT] {
+            assert!(
+                REQUEST_KINDS.contains(&kind),
+                "the IPC surface must serve {kind}"
+            );
+        }
+        assert_eq!(ERR_LOGIN_FAILED, "login_failed");
+        assert_eq!(ERR_LOGIN_TIMEOUT, "login_timeout");
+        assert_eq!(ERR_LOGOUT_FAILED, "logout_failed");
+        assert_eq!(ERR_NEEDS_AUTH, "needs_auth");
+    }
+
+    /// The `Debug` form of the login params hides the auth key. The
+    /// key still crosses the socket in the encoded params.
+    ///
+    /// Falsification: print the key in the `Debug` form of
+    /// `NetworkLoginParams`. The text check goes RED.
+    #[test]
+    fn the_login_params_redact_the_key() {
+        let key = "tskey-auth-kSECRETVALUE-0123456789";
+        let params = NetworkLoginParams {
+            network: "t".to_string(),
+            auth_key: Some(key.to_string()),
+        };
+        let text = format!("{params:?}");
+        assert!(
+            text.contains("[redacted]"),
+            "the form marks the key: {text}"
+        );
+        assert!(!text.contains(key), "the form must not show the key");
+        assert!(!text.contains("SECRET"), "no part of the key may show");
+        let body = encode_body(&params).expect("the params encode");
+        let back: NetworkLoginParams = decode_body(&body).expect("the params decode");
+        assert_eq!(back.auth_key.as_deref(), Some(key));
+        let bare = NetworkLoginParams {
+            network: "t".to_string(),
+            auth_key: None,
+        };
+        assert!(format!("{bare:?}").contains("auth_key: None"));
+    }
+
+    /// A login update carries its kind tag and its one field.
+    #[test]
+    fn a_login_update_carries_its_kind() {
+        let url = NetworkLoginUpdate::AuthUrl {
+            url: "http://127.0.0.1:1/register/abc".to_string(),
+        };
+        let state = NetworkLoginUpdate::State {
+            state: "joined".to_string(),
+        };
+        for update in [url, state] {
+            let body = encode_body(&update).expect("the update encodes");
+            let back: NetworkLoginUpdate = decode_body(&body).expect("the update decodes");
+            assert_eq!(back, update);
+        }
+        let body = encode_body(&NetworkLoginUpdate::State {
+            state: "joined".to_string(),
+        })
+        .expect("the update encodes");
+        let fields: BTreeMap<String, String> = decode_body(&body).expect("a map of two texts");
+        assert_eq!(fields.get("kind").map(String::as_str), Some("state"));
+        assert_eq!(fields.get("state").map(String::as_str), Some("joined"));
+    }
+
     /// The request kinds and the error codes carry the link words.
     ///
     /// The test reads [`REQUEST_KINDS`], the list that the router of
@@ -3170,7 +3366,8 @@ mod tests {
             .iter()
             .filter(|kind| kind.starts_with("network_"))
             .count();
-        assert_eq!(network_kinds, 10, "the network group holds ten kinds");
+        // The two login commands join the group: twelve kinds.
+        assert_eq!(network_kinds, 12, "the network group holds twelve kinds");
         assert_eq!(ERR_NETWORK_STOPPED, "network_stopped");
     }
 

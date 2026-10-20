@@ -199,6 +199,9 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
                 println!("{}: {}", cat.get("label-tailnet"), ts.tailnet_name);
             }
             println!("{}: {}", cat.get("label-auth-state"), ts.auth_state);
+            for line in tailscale_show_lines(cat, ts) {
+                println!("{line}");
+            }
         }
         NetworkShowResult::Easytier(et) => {
             println!("{}: {}", cat.get("label-type"), et.network_type);
@@ -228,6 +231,52 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
             }
         }
     }
+}
+
+/// The Tailscale lines of `network show` after the auth state.
+///
+/// The lines carry the enabled flag, the hostname, and the control
+/// server. The map poll of the control server and one line per health
+/// text follow. The login URL comes last, while the node needs a
+/// login. The words `connected`
+/// and `disconnected` stay English, as the state words do. The URL is
+/// never localized.
+pub fn tailscale_show_lines(cat: &Catalog, ts: &lptr_ipc::NetworkShowTailscale) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{}: {}",
+        cat.get("label-enabled"),
+        if ts.enabled { "true" } else { "false" }
+    )];
+    if !ts.hostname.is_empty() {
+        lines.push(format!("{}: {}", cat.get("label-hostname"), ts.hostname));
+    }
+    if !ts.control_server.is_empty() {
+        lines.push(format!(
+            "{}: {}",
+            cat.get("label-control-server"),
+            ts.control_server
+        ));
+    }
+    lines.push(format!(
+        "{}: {}",
+        cat.get("label-control"),
+        if ts.control_connected {
+            "connected"
+        } else {
+            "disconnected"
+        }
+    ));
+    for text in &ts.health {
+        lines.push(format!(
+            "{}: {}",
+            cat.get("label-health"),
+            visible_one_line(text)
+        ));
+    }
+    if let Some(url) = &ts.auth_url {
+        lines.push(format!("{}: {url}", cat.get("label-login-url")));
+    }
+    lines
 }
 
 /// The line of one peer URL of `network show`.
@@ -464,9 +513,24 @@ pub fn print_network_lifecycle(
             )
         );
     }
+    // A removal whose logout failed names the machine that stays on
+    // the control server.
+    if result.logout_failed {
+        println!(
+            "{}",
+            cat.get1(
+                "msg-network-logout-key-stays",
+                "hostname",
+                result.hostname.as_deref().unwrap_or("-")
+            )
+        );
+    }
 }
 
 /// Print the `network add` result.
+///
+/// A Tailscale add without a key adds the login URL and the hint of
+/// `network login`.
 pub fn print_network_add(cat: &Catalog, result: &NetworkAddResult) {
     println!(
         "{}",
@@ -478,12 +542,114 @@ pub fn print_network_add(cat: &Catalog, result: &NetworkAddResult) {
             &result.state
         )
     );
+    if let Some(url) = &result.auth_url {
+        println!("{}", login_url_line(cat, url));
+        println!(
+            "{}",
+            cat.get1("msg-network-login-hint", "name", &result.name)
+        );
+    }
+}
+
+/// The line of a login URL: `Log in at: <url>`.
+pub fn login_url_line(cat: &Catalog, url: &str) -> String {
+    cat.get1("msg-network-login-url", "url", url)
+}
+
+/// The line of one state change during a login.
+pub fn login_state_line(cat: &Catalog, name: &str, state: &str) -> String {
+    cat.get2("msg-network-login-state", "name", name, "state", state)
+}
+
+/// The last line of a login.
+///
+/// A node that was joined before the command gives the line that says
+/// that nothing changed. Every other login gives the state word and
+/// the addresses. A login that gave the node a new machine identity
+/// adds a second line that says so.
+pub fn login_done_line(cat: &Catalog, result: &lptr_ipc::NetworkLoginResult) -> String {
+    if result.already_joined {
+        return cat.get1("msg-network-login-joined", "name", &result.name);
+    }
+    let done = cat.get3(
+        "msg-network-login-done",
+        "name",
+        &result.name,
+        "state",
+        &result.state,
+        "ips",
+        &result.ips.join(", "),
+    );
+    if result.identity_changed {
+        return format!("{done}\n{}", cat.get("msg-network-identity-changed"));
+    }
+    done
+}
+
+/// Print the result of `network logout`: the logout line and the count
+/// of the closed Sessions.
+pub fn print_network_logout(cat: &Catalog, result: &NetworkLifecycleResult) {
+    println!(
+        "{}",
+        cat.get2(
+            "msg-network-logout-done",
+            "name",
+            &result.name,
+            "state",
+            &result.state
+        )
+    );
+    println!(
+        "{}",
+        cat.get1(
+            "msg-network-sessions-closed",
+            "count",
+            &result.sessions_closed.to_string()
+        )
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lptr_ipc::NetworkPeerRow;
+
+    /// Build a login result for the network "home" in the state joined.
+    fn login_result(identity_changed: bool) -> lptr_ipc::NetworkLoginResult {
+        lptr_ipc::NetworkLoginResult {
+            id: "net-1".to_string(),
+            name: "home".to_string(),
+            state: "joined".to_string(),
+            ips: vec!["100.64.0.1".to_string()],
+            identity_changed,
+            already_joined: false,
+        }
+    }
+
+    /// The done line of a login. A login that gave the node a new
+    /// machine identity adds the identity-changed line below it. A
+    /// login that kept the identity gives the done line alone.
+    ///
+    /// Falsification: remove the identity condition in
+    /// `login_done_line`. The first result then has one line and the
+    /// test goes RED.
+    #[test]
+    fn login_done_line_names_a_changed_identity() {
+        let cat = Catalog::english();
+        let done = "joined \"home\" (joined): 100.64.0.1";
+
+        let changed = login_done_line(&cat, &login_result(true));
+        let lines: Vec<&str> = changed.lines().collect();
+        assert_eq!(lines.len(), 2, "two lines: {changed}");
+        assert_eq!(lines[0], done, "the done line comes first: {changed}");
+        assert!(
+            lines[1].starts_with("the node identity changed:"),
+            "the second line names the identity change: {changed}"
+        );
+
+        let kept = login_done_line(&cat, &login_result(false));
+        assert_eq!(kept, done, "a kept identity gives the done line alone");
+    }
 
     /// Build a peers result with one peer and the given state.
     fn peers_result(state: &str) -> NetworkPeersResult {

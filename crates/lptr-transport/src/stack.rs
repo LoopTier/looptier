@@ -85,8 +85,55 @@ pub enum StackState {
     WaitingForApproval,
     /// The node needs an auth key.
     NeedsAuth,
+    /// The node is up and does not run: its owner turned it off.
+    ///
+    /// The node keeps its keys and its state. A Tailscale node reports
+    /// this state when its prefs do not want it to run. The Service
+    /// renders the state by the enabled flag of the profile.
+    Stopped,
     /// The stack hit an error.
     Error(String),
+}
+
+/// One edit of the prefs of a node.
+///
+/// A field with `None` stays as it is. The node changes the fields with
+/// a value only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodePrefs {
+    /// Whether the node wants to run.
+    pub want_running: Option<bool>,
+    /// Whether the node counts as logged out.
+    ///
+    /// The value `false` is the restore of a failed logout. A Tailscale
+    /// node then also builds its control client again from the stored
+    /// prefs. The new client takes the node key back.
+    pub logged_out: Option<bool>,
+    /// The hostname that the node shows to the control server.
+    pub hostname: Option<String>,
+}
+
+/// The control server and the hostname of one login.
+///
+/// A logout deletes the login profile of a node, and the profile after
+/// it holds neither value. A login therefore carries both.
+#[derive(Debug, Clone, Copy)]
+pub struct LoginTarget<'a> {
+    /// The control server URL of the profile.
+    pub control_url: &'a str,
+    /// The hostname of the profile.
+    pub hostname: &'a str,
+}
+
+/// The error of a login call on a stack without a login.
+fn no_login(operation: &str) -> super::TransportError {
+    super::TransportError::Io {
+        context: operation.to_string(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the network stack has no login",
+        ),
+    }
 }
 
 /// The peers and the state of one stack after a change.
@@ -243,6 +290,7 @@ impl std::fmt::Display for StackState {
             Self::Joining => write!(f, "joining"),
             Self::WaitingForApproval => write!(f, "waiting-for-approval"),
             Self::NeedsAuth => write!(f, "needs-auth"),
+            Self::Stopped => write!(f, "stopped"),
             Self::Error(msg) => write!(f, "error: {msg}"),
         }
     }
@@ -345,6 +393,73 @@ pub trait NetworkStack: Send + Sync {
     /// `None` when status is unavailable.
     fn status_detail(&self) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Start a login through the browser (sync, blocking up to `bound`).
+    ///
+    /// The node asks its control server for a login URL, or it reuses a
+    /// valid one. The status detail of the node then carries the URL.
+    /// The default fails: the stack has no login.
+    fn login_interactive(
+        &self,
+        target: LoginTarget<'_>,
+        bound: std::time::Duration,
+    ) -> Result<(), super::TransportError> {
+        let _ = (target, bound);
+        Err(no_login("login"))
+    }
+
+    /// Log the node in with an auth key (sync, blocking up to `bound`).
+    ///
+    /// The node applies the key without a browser. The default fails:
+    /// the stack has no login.
+    fn login_with_key(
+        &self,
+        key: &str,
+        target: LoginTarget<'_>,
+        bound: std::time::Duration,
+    ) -> Result<(), super::TransportError> {
+        let _ = (key, target, bound);
+        Err(no_login("login"))
+    }
+
+    /// End a login with an auth key (sync, blocking up to `bound`).
+    ///
+    /// The caller calls this once the login with the key ended, on a
+    /// join and on a failure. The node then drops the key, so no later
+    /// request of the node carries it. `refused` is the cause of a key
+    /// that the control server refused. The node keeps that cause as
+    /// its login error until its next login or logout. A failed end can
+    /// leave the key with the node, so the caller then closes the node.
+    /// The default does nothing: the stack has no login.
+    fn end_login_with_key(
+        &self,
+        refused: Option<&str>,
+        bound: std::time::Duration,
+    ) -> Result<(), super::TransportError> {
+        let _ = (refused, bound);
+        Ok(())
+    }
+
+    /// Log the node out (sync, blocking up to `bound`).
+    ///
+    /// The control server expires the node key. The default fails: the
+    /// stack has no login.
+    fn logout(&self, bound: std::time::Duration) -> Result<(), super::TransportError> {
+        let _ = bound;
+        Err(no_login("logout"))
+    }
+
+    /// Apply one prefs edit to the node (sync, blocking up to `bound`).
+    ///
+    /// The default fails: the stack has no prefs.
+    fn edit_prefs(
+        &self,
+        prefs: &NodePrefs,
+        bound: std::time::Duration,
+    ) -> Result<(), super::TransportError> {
+        let _ = (prefs, bound);
+        Err(no_login("prefs edit"))
     }
 
     /// Shut down the embedded node.
