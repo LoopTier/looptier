@@ -107,7 +107,7 @@ pub struct NodePrefs {
     ///
     /// The value `false` is the restore of a failed logout. A Tailscale
     /// node then also builds its control client again from the stored
-    /// prefs, so it takes its node key back.
+    /// prefs. The new client takes the node key back.
     pub logged_out: Option<bool>,
     /// The hostname that the node shows to the control server.
     pub hostname: Option<String>,

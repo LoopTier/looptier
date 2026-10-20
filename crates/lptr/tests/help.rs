@@ -283,7 +283,7 @@ fn network_management_help_comes_from_the_catalog() {
 }
 
 /// The help of `network login` and the hint of a control-server change
-/// come from the catalog, in English for an unsupported locale.
+/// come from the catalog. An unsupported locale shows them in English.
 ///
 /// The long help of `login` under `fi_FI` shows the summary and the
 /// help of `--auth-key-stdin` and `--timeout`. `set --control-server`
