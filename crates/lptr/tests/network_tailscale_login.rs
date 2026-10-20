@@ -1238,3 +1238,123 @@ fn lan_a_browser_login_after_a_refused_key_prints_the_url() {
     let show = show_json(tmp.path(), "t");
     assert_eq!(state_of(&show), "joined", "{show}");
 }
+
+/// The node key of one fixture row, as `nodes list` gives it.
+fn node_key_of(node: &serde_json::Value) -> String {
+    node["node_key"].as_str().unwrap_or_default().to_string()
+}
+
+/// A key login re-authenticates a node whose key the admin expired.
+///
+/// The node joins with a key, the fixture expires it, and `show` reads
+/// `needs-auth`. A login with a second key exits 0 with the joined line
+/// and no URL line. `show` reads `joined`. The node row keeps its ID and
+/// its address, gets a valid expiry, and the login reports no identity
+/// change. A second expiry and a third key repeat the round.
+///
+/// Falsification: skip the start with the key in `login` of the Go
+/// overlay when the node holds a node key. The node keeps its expired
+/// key, and the exit assertion goes RED.
+#[test]
+fn lan_login_with_a_key_reauths_an_expired_node() {
+    let hs = HeadscaleFixture::start();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+    let address = join_with_key(tmp.path(), &hs, "node-x");
+    let first = hs.node_json("node-x").expect("the node is listed");
+    eprintln!("the row after the join: {first}");
+
+    for round in 1..=2 {
+        hs.expire_node("node-x");
+        let show = poll_show(tmp.path(), "t", Duration::from_secs(30), |show| {
+            state_of(show) == "needs-auth"
+        });
+        eprintln!("round {round}: show after the expiry: {show}");
+        eprintln!(
+            "round {round}: the row after the expiry: {}",
+            hs.node_json("node-x").unwrap_or_default()
+        );
+        assert_eq!(state_of(&show), "needs-auth", "round {round}: {show}");
+
+        let key = hs.new_key();
+        let since = Instant::now();
+        let out = run_with_stdin(
+            tmp.path(),
+            &["network", "login", "t", "--auth-key-stdin"],
+            &key,
+        );
+        let stdout = text(&out.stdout);
+        let stderr = text(&out.stderr);
+        eprintln!(
+            "round {round}: login took {:?}, stdout {stdout:?}, stderr {stderr:?}",
+            since.elapsed()
+        );
+        assert_eq!(out.status.code(), Some(0), "round {round}: {stderr}");
+        assert!(stdout.contains("joined \"t\""), "the done line: {stdout}");
+        assert!(!stdout.contains("Log in at:"), "no URL line: {stdout}");
+        assert!(
+            !stdout.contains("identity changed"),
+            "no identity change: {stdout}"
+        );
+        let show = poll_show(tmp.path(), "t", Duration::from_secs(30), |show| {
+            state_of(show) == "joined"
+        });
+        eprintln!("round {round}: show after the login: {show}");
+        assert_eq!(state_of(&show), "joined", "round {round}: {show}");
+        assert!(
+            show["ips"]
+                .as_array()
+                .is_some_and(|ips| ips.iter().any(|ip| ip == address.as_str())),
+            "round {round}: the same address: {show}"
+        );
+        let row = hs.node_json("node-x").expect("the node is listed");
+        eprintln!("round {round}: the row after the login: {row}");
+        assert_eq!(
+            row["id"], first["id"],
+            "round {round}: the same node: {row}"
+        );
+        assert!(!expired(&row), "round {round}: a valid key again: {row}");
+        eprintln!(
+            "round {round}: node key before {} after {}",
+            node_key_of(&first),
+            node_key_of(&row)
+        );
+    }
+}
+
+/// The exit codes of `login` and `logout`.
+///
+/// A Service runs with one stopped Tailscale profile and no fixture. An
+/// unknown network gives 1 with `unknown_network`. A bad `--timeout`
+/// value, `--watch` on `login` and on `logout`, and `set
+/// --control-server` give the usage code 2.
+///
+/// Falsification: let `cmd_network_login` map an unknown network to the
+/// usage code. The first assertion goes RED.
+#[test]
+fn exit_codes_of_login_and_logout() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    plant_stopped_profile(tmp.path());
+    let _svc = ServiceProcess::start(tmp.path());
+    let unknown = run(tmp.path(), &["network", "login", "nothing"]);
+    let stderr = text(&unknown.stderr);
+    assert_eq!(unknown.status.code(), Some(1), "unknown_network: {stderr}");
+    assert!(
+        stderr.contains("nothing"),
+        "the line names the network: {stderr}"
+    );
+    for args in [
+        &["network", "login", "t", "--timeout", "x"][..],
+        &["network", "login", "t", "--watch"][..],
+        &["network", "logout", "t", "--watch"][..],
+        &["network", "set", "t", "--control-server", "x"][..],
+    ] {
+        let out = run(tmp.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
+}

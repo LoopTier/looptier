@@ -271,3 +271,133 @@ fn a_planted_stopped_easytier_profile_reads_stopped() {
     assert_eq!(cells.get(2), Some(&"stopped"), "the state cell: {row}");
     assert_eq!(cells.get(3), Some(&"-"), "the address cell: {row}");
 }
+
+/// Plant one Tailscale profile with a node state file in a data
+/// directory.
+///
+/// The entry carries the enabled flag and a closed loopback port as its
+/// control server. The answer is the profile ID.
+fn plant_tailscale_profile(data_dir: &std::path::Path, name: &str, enabled: bool) -> String {
+    let id = format!("tailscale-planted-{name}");
+    let path = data_dir.join("networks.json");
+    let mut file: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({ "v": 1, "profiles": [] }));
+    file["profiles"]
+        .as_array_mut()
+        .expect("the profile list")
+        .push(serde_json::json!({
+            "id": id,
+            "type": "tailscale",
+            "display_name": name,
+            "origin": "configured",
+            "enabled": enabled,
+            "params": { "control_server": "http://127.0.0.1:9", "hostname": "planted-host" },
+            "added_utc": 1000
+        }));
+    std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    let folder = data_dir.join("net").join(&id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("tailscaled.state"), "{}").unwrap();
+    id
+}
+
+/// The Tailscale commands keep the file profile on a Local-only build.
+///
+/// The enabled profile reads `error` after the rejoin, and the stopped
+/// one reads `stopped`. `login`, `logout`, `up`, and `reconnect` exit 1
+/// with `join_failed` and the absent type. `set --hostname`, `down`, and
+/// `remove` succeed on the file. `remove` prints no logout line, and the
+/// folder of the removed profile is gone.
+///
+/// Falsification: drop the feature check of `logout_before_removal` in
+/// `lptr-daemon/src/lib.rs`. The planted state file then names the
+/// machine, and the logout-line assertion goes RED.
+#[test]
+fn planted_tailscale_commands_on_a_local_only_build() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let id = plant_tailscale_profile(tmp.path(), "ts-on", true);
+    let stopped = plant_tailscale_profile(tmp.path(), "ts-off", false);
+    let _svc = ServiceProcess::start(tmp.path());
+    let list = list_shows(tmp.path(), "error");
+    let state_of = |list: &str, id: &str| {
+        list.lines()
+            .find(|line| line.contains(id))
+            .and_then(|row| row.split_whitespace().nth(2).map(str::to_string))
+            .unwrap_or_else(|| panic!("the list holds {id}: {list}"))
+    };
+    assert_eq!(state_of(&list, &id), "error", "the enabled profile: {list}");
+    assert_eq!(
+        state_of(&list, &stopped),
+        "stopped",
+        "the stopped profile: {list}"
+    );
+
+    for command in ["login", "logout", "up", "reconnect"] {
+        let output = network(tmp.path(), &[command, "ts-on"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
+        assert!(
+            stderr.contains("join failed") && stderr.contains("tailscale"),
+            "{command} names the absent type: {stderr}"
+        );
+    }
+    let set = network(tmp.path(), &["set", "ts-on", "--hostname", "x"]);
+    let stdout = String::from_utf8_lossy(&set.stdout);
+    assert!(
+        set.status.success(),
+        "the set works on the file: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert!(stdout.contains("changed: hostname"), "{stdout}");
+    let down = network(tmp.path(), &["down", "ts-on"]);
+    assert!(
+        down.status.success(),
+        "the down works on the file: {}",
+        String::from_utf8_lossy(&down.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&down.stdout).contains("stopped"),
+        "the state word"
+    );
+    let remove = network(tmp.path(), &["remove", "ts-on"]);
+    let removed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&remove.stdout),
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    assert!(
+        remove.status.success(),
+        "the remove works on the file: {removed}"
+    );
+    assert!(
+        !removed.contains("stays on the control server"),
+        "the remove prints no logout line: {removed}"
+    );
+    assert!(
+        !tmp.path().join("net").join(&id).exists(),
+        "the folder of the removed profile is gone"
+    );
+}
+
+/// A planted stopped Tailscale profile reads `stopped` on a Local-only
+/// build, with no address.
+///
+/// Falsification: move the enabled check of `rejoin_saved_profiles`
+/// after the type check. The profile then reads error, and the
+/// assertion goes RED.
+#[test]
+fn a_planted_stopped_tailscale_profile_reads_stopped() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let id = plant_tailscale_profile(tmp.path(), "ts-stopped", false);
+    let _svc = ServiceProcess::start(tmp.path());
+    let list = list_shows(tmp.path(), "stopped");
+    let row = list
+        .lines()
+        .find(|line| line.contains(&id))
+        .unwrap_or_else(|| panic!("the list holds the profile: {list}"));
+    let cells: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(cells.get(2), Some(&"stopped"), "the state cell: {row}");
+    assert_eq!(cells.get(3), Some(&"-"), "the address cell: {row}");
+}
