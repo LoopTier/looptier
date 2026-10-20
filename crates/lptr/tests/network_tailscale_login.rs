@@ -287,10 +287,7 @@ fn lan_the_fixture_registers_expires_and_reads_a_node() {
         .node_json("node-f")
         .expect("the node appears after the register");
     eprintln!("the node object before the expiry: {node}");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
+    let now = now_secs();
     let before = node_expiry_secs(&node);
     assert!(
         before.is_none_or(|secs| secs <= 0 || secs > now),
@@ -298,13 +295,16 @@ fn lan_the_fixture_registers_expires_and_reads_a_node() {
     );
 
     hs.expire_node("node-f");
+    // The clock is read after the expiry call. One admin call of the
+    // fixture can take seconds on a loaded host.
+    let now = now_secs();
     let expired = hs
         .node_json("node-f")
         .expect("the node stays after the expiry");
     eprintln!("the node object after the expiry: {expired}");
     let after = node_expiry_secs(&expired).expect("the expired node carries an expiry");
     assert!(
-        after > 0 && after <= now + 5,
+        after > 0 && after <= now,
         "the expiry lies in the past: {expired}"
     );
     let state = poll_show(tmp.path(), "t", Duration::from_secs(30), |show| {
@@ -1033,7 +1033,7 @@ fn set_control_server_is_refused_with_the_hint() {
 /// Falsification: drop the enabled check of `start_login` in the
 /// Service. The node starts, and the exit assertion goes RED.
 #[test]
-fn login_of_a_stopped_profile_is_refused() {
+fn lan_login_of_a_stopped_profile_is_refused() {
     let tmp = tempfile::TempDir::new().unwrap();
     plant_stopped_profile(tmp.path());
     let _svc = ServiceProcess::start(tmp.path());
