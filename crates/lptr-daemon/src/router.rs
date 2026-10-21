@@ -3638,8 +3638,8 @@ where
             None => {
                 // The new control client logs in again with the node
                 // key. Only a node that reads `joined` again counts.
-                // The wait takes what is left of the join deadline, so
-                // the lock stands for that deadline and the end bound.
+                // The wait takes what is left of the join deadline. The
+                // lock thus stands for that deadline and the end bound.
                 let joined = last == "joined" && wait_until_joined(stack, deadline).await;
                 let (state, ips) = live_state_and_ips(stack).await;
                 if joined {
@@ -5628,8 +5628,8 @@ mod tests {
         assert_eq!(node.calls(), ["login", "end -"]);
     }
 
-    /// A node that joins 24 seconds into a key login, and whose login
-    /// end then takes the full bound of that end.
+    /// A node that joins 24 seconds into a key login. The end of the
+    /// login then takes its full bound.
     ///
     /// The new control client leaves the node in `joining`. The answer
     /// is the node, the Service, and the folder of the Service.

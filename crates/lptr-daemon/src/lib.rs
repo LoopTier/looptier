@@ -4749,9 +4749,9 @@ impl Daemon {
 
     /// Take the lock of every profile, under [`PROFILE_LOCK_STOP_WAIT`].
     ///
-    /// The answer holds the guards that the wait got, and the IDs of the
-    /// profiles whose lock a command holds past the bound. Each such
-    /// profile gets a warning line.
+    /// The answer holds the guards that the wait got. It also holds the
+    /// IDs of the busy profiles: a command holds their lock past the
+    /// bound. Each busy profile gets a warning line.
     async fn take_profile_locks(
         &self,
     ) -> (
