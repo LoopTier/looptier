@@ -3351,7 +3351,9 @@ fn run_service(data_dir: &Path) -> Result<(), CliError> {
     //   1. `shutdown_overlays` above closes every stack under
     //      `NETWORK_CLOSE_DEADLINE`. It takes the stacks out of the
     //      daemon, and each close marks its stack. A stack that runs
-    //      past the deadline stays on its own blocking thread.
+    //      past the deadline stays on its own blocking thread. A stack
+    //      whose command holds the profile lock past the stop bound
+    //      gets no close. The stop leaks it, and step 4 ends it.
     //   2. This call consumes the runtime. It waits
     //      `RUNTIME_SHUTDOWN_TIMEOUT` for the threads of the runtime,
     //      and it then leaves the threads that still run. The service

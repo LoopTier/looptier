@@ -126,10 +126,12 @@ pub(crate) const CALL_MARGIN: Duration = Duration::from_secs(2);
 
 /// The time bound for the profile locks at shutdown.
 ///
-/// A login holds the lock of its profile for the join deadline and the
-/// call margin at most. The stop waits for each lock under this bound
-/// before it closes the stacks. A command past the bound loses its
-/// stack to the close.
+/// A browser login holds the lock of its profile for the join deadline
+/// and the call margin at most. A key login also holds it for the end
+/// of the login, so it can pass this bound. The stop waits for each
+/// lock under this bound before it closes the stacks. A command past
+/// the bound keeps its stack: the stop does not close it, and the
+/// process exit ends it.
 pub const PROFILE_LOCK_STOP_WAIT: Duration = Duration::from_secs(27);
 
 /// The time bound for one overlay accept task at shutdown.
@@ -4675,7 +4677,11 @@ impl Daemon {
     /// each profile under [`PROFILE_LOCK_STOP_WAIT`]. A login, a logout,
     /// or a removal in flight thus ends before its node closes. A
     /// command that waits behind the lock then reads the flag and stops.
-    /// A lock past the bound gets a warning, and the close goes on.
+    ///
+    /// A lock past the bound gets a warning. The command of that lock
+    /// still works on its node, so the stop does not close that stack.
+    /// The stop leaks its reference to the stack, so no drop closes the
+    /// node either. The process exit then ends the node.
     ///
     /// This step takes the stacks out of the overlay state. The daemon
     /// then holds no stack, so the drop of the daemon runs no close.
@@ -4686,7 +4692,7 @@ impl Daemon {
         self.signal_shutdown();
         // The lifecycle commands end before the close. Each lock waits
         // under one shared bound, and the guards stand until the end.
-        let _held = self.take_profile_locks().await;
+        let (_held, busy) = self.take_profile_locks().await;
         // Take stacks + tasks under one lock, then close and join
         // outside the lock.
         let (stacks, tasks) = {
@@ -4701,6 +4707,14 @@ impl Daemon {
         };
         let mut closes = tokio::task::JoinSet::new();
         for (profile_id, stack) in stacks {
+            if busy.contains(&profile_id) {
+                // The command still owns the lock, and it can still use
+                // the node. The drop of the last reference would close
+                // the node on this thread. The stop therefore leaks the
+                // reference, and the process exit ends the node.
+                std::mem::forget(stack);
+                continue;
+            }
             closes.spawn(async move {
                 let bounded = tokio::time::timeout(NETWORK_CLOSE_DEADLINE, stack.close()).await;
                 (profile_id, bounded.is_ok())
@@ -4735,9 +4749,15 @@ impl Daemon {
 
     /// Take the lock of every profile, under [`PROFILE_LOCK_STOP_WAIT`].
     ///
-    /// The answer holds the guards that the wait got. A lock that a
-    /// command holds past the bound gets a warning line.
-    async fn take_profile_locks(&self) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    /// The answer holds the guards that the wait got, and the IDs of the
+    /// profiles whose lock a command holds past the bound. Each such
+    /// profile gets a warning line.
+    async fn take_profile_locks(
+        &self,
+    ) -> (
+        Vec<tokio::sync::OwnedMutexGuard<()>>,
+        std::collections::HashSet<String>,
+    ) {
         let locks: Vec<(String, Arc<tokio::sync::Mutex<()>>)> = self
             .profile_locks
             .lock()
@@ -4750,16 +4770,20 @@ impl Daemon {
             .unwrap_or_default();
         let deadline = tokio::time::Instant::now() + PROFILE_LOCK_STOP_WAIT;
         let mut guards = Vec::new();
+        let mut busy = std::collections::HashSet::new();
         for (profile_id, lock) in locks {
             match tokio::time::timeout_at(deadline, lock.lock_owned()).await {
                 Ok(guard) => guards.push(guard),
-                Err(_) => lptr_log::emit!(
-                    lptr_log::catalog::PROFILE_LOCK_PAST_STOP_DEADLINE,
-                    profile = profile_id
-                ),
+                Err(_) => {
+                    lptr_log::emit!(
+                        lptr_log::catalog::PROFILE_LOCK_PAST_STOP_DEADLINE,
+                        profile = profile_id
+                    );
+                    busy.insert(profile_id);
+                }
             }
         }
-        guards
+        (guards, busy)
     }
 
     /// Set the advertising state.
