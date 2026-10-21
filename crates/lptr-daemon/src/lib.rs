@@ -4936,6 +4936,8 @@ impl Daemon {
     /// 2. Wait for the rejoin task under [`REJOIN_STOP_WAIT`]. The flag
     ///    of step 1 stops its inserts; this wait lets it end.
     /// 3. Close every overlay stack ([`Daemon::shutdown_overlays`]).
+    ///    A busy profile keeps its node open, so the caller ends the
+    ///    process after the stop.
     /// 4. Stop the clipboard actor under [`CLIPBOARD_STOP_WAIT`]. The
     ///    actor gives up an owned selection and joins its thread.
     ///
@@ -4973,6 +4975,9 @@ impl Daemon {
     /// order of the Service (Sessions closed, then the discovery
     /// unregistration) then holds by construction. The teardown still
     /// runs beside steps 2 to 4, so the stop takes no longer.
+    ///
+    /// A busy profile keeps its node open in step 3, so the caller ends
+    /// the process after the stop.
     pub async fn shutdown_then(
         &self,
         rejoin: Option<tokio::task::JoinHandle<()>>,
@@ -9168,6 +9173,85 @@ mod tests {
         fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
             Box::pin(async {})
         }
+    }
+
+    /// A stack double that records its drop.
+    struct DropProbe(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl lptr_transport::stack::NetworkStack for DropProbe {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::Joined
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// The stop drops no last reference of a busy node.
+    ///
+    /// The overlay map holds the only reference of the node. The test
+    /// holds the lock of its profile past the stop bound. The stop takes
+    /// the node out of the map, and it neither closes nor drops it. The
+    /// drop of a real node would run its close. A later drop of the
+    /// daemon drops nothing either.
+    ///
+    /// Falsification: let `shutdown_overlays` drop the stack of a busy
+    /// profile instead of the leak. The drop flag assertion goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn the_stop_drops_no_last_reference_of_a_busy_node() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+        let id = "tailscale-00112233445566d1";
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        daemon
+            .overlay_state
+            .lock()
+            .unwrap()
+            .stacks
+            .insert(id.to_string(), Arc::new(DropProbe(Arc::clone(&dropped))));
+        let held = daemon.profile_lock(id).lock_owned().await;
+        let started = tokio::time::Instant::now();
+        daemon.shutdown_overlays().await;
+        assert!(
+            started.elapsed() >= PROFILE_LOCK_STOP_WAIT,
+            "the stop waits for the lock until its bound"
+        );
+        assert!(!daemon.has_stack(id), "the stop takes the node out");
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the stop drops no last reference of a busy node"
+        );
+        drop(held);
+        drop(daemon);
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "no later drop reaches the busy node"
+        );
     }
 
     /// Add one enabled EasyTier or Tailscale profile and return its ID.
