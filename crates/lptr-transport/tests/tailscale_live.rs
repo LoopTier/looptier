@@ -1812,8 +1812,8 @@ fn quiet_last_seen(control: &ControlFixture, host: &str) -> f64 {
 /// line for a known node key. The test therefore reads the node row.
 /// The last-seen time moves at each session event of the node. The test
 /// waits until it stands still, and then starts the end. After the end
-/// the row must show a session event past that start, and the node
-/// must be online with the same node key.
+/// the row must show a session event past that start. The node must be
+/// online with the same node key.
 ///
 /// The end keeps the exact scrub of the login secret. The shape scrub
 /// already covers the key of the fixture. The test therefore puts a
@@ -1890,9 +1890,9 @@ fn lan_the_end_of_a_key_login_starts_a_new_control_client() {
         "the node joins again with its node key: {:?}",
         node.state_sync()
     );
-    // The control server saw the new client log in: the row of the node
-    // shows a session event after the start of the end, and the node is
-    // online. The node key stays.
+    // The control server saw the new client log in. The row of the node
+    // shows a session event after the start of the end. The node is
+    // online, and its node key stays.
     let row = wait_for_row(&control, host, REGISTER_WAIT, |row| {
         last_seen_of(row) >= end_started && row["online"] == true
     });

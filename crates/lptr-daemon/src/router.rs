@@ -3649,9 +3649,9 @@ where
 /// - The wait then ends one poll step (200 ms) past the deadline, or
 ///   at a later call end. No read and no update write starts past the
 ///   deadline. A client that stops reading thus stalls one write of
-///   10 s at most, and that write starts before the deadline
-///   ([`crate::ipc_server::WRITE_STALL_TIMEOUT_SECS`]). The wait then
-///   ends 10 s past the deadline at most.
+///   10 s at most ([`crate::ipc_server::WRITE_STALL_TIMEOUT_SECS`]).
+///   That write starts before the deadline. The wait then ends 10 s
+///   past the deadline at most.
 /// - The end of the login takes 12 s at most ([`LOGIN_END_BOUND`] and
 ///   the call margin). The wait for the new join ends one poll step
 ///   past the deadline at most.
@@ -6435,10 +6435,10 @@ mod tests {
     /// Run a key login for a client that stops reading, in paused time.
     ///
     /// The first state read of the wait stalls. The test lets it end
-    /// with `joined` and then moves the clock past the join deadline
-    /// before the wait sees the answer. The answer is the time at which
-    /// the lock came free, the times of the write attempts, and whether
-    /// the final write failed.
+    /// with `joined`. It then moves the clock past the join deadline
+    /// before the wait sees the answer. The answer holds three values:
+    /// the time at which the lock came free, the times of the write
+    /// attempts, and the failure of the final write.
     #[cfg(feature = "net-tailscale")]
     async fn stopped_reader_login(node: &Arc<KeyStack>) -> (Duration, Vec<Duration>, bool) {
         let id = "tailscale-00112233445566fb";
