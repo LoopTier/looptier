@@ -6288,8 +6288,8 @@ mod tests {
     /// call, and the login fails with the state word.
     ///
     /// Falsification: drop the deadline check inside the blocking task
-    /// of `start_login`. The late task then calls the node, and the call
-    /// assertion goes RED.
+    /// of `start_login`. The late task then calls the node, and the
+    /// login waits for a join. The detail assertion goes RED.
     #[cfg(feature = "net-tailscale")]
     #[test]
     fn a_login_task_that_starts_past_the_deadline_makes_no_call() {
@@ -6330,7 +6330,7 @@ mod tests {
     /// its own start. The test runs in paused time.
     ///
     /// Falsification: run the three reads before the login call under
-    /// a 25 second window of their own. The login then ends at 40
+    /// a 25 second window of their own. The login then ends past 40
     /// seconds, and the time assertion goes RED.
     #[cfg(feature = "net-tailscale")]
     #[tokio::test(start_paused = true)]
@@ -6437,9 +6437,10 @@ mod tests {
     /// The first state read of the wait stalls. The test lets it end
     /// with `joined` and then moves the clock past the join deadline
     /// before the wait sees the answer. The answer is the time at which
-    /// the lock came free, and the times of the write attempts.
+    /// the lock came free, the times of the write attempts, and whether
+    /// the final write failed.
     #[cfg(feature = "net-tailscale")]
-    async fn stopped_reader_login(node: &Arc<KeyStack>) -> (Duration, Vec<Duration>) {
+    async fn stopped_reader_login(node: &Arc<KeyStack>) -> (Duration, Vec<Duration>, bool) {
         let id = "tailscale-00112233445566fb";
         let (daemon, _tmp) = key_daemon(node, id);
         let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6476,14 +6477,13 @@ mod tests {
             .await
             .expect("the login ends")
             .expect("the login task");
-        assert!(written.is_err(), "the final write stalls");
         let attempts = attempts
             .lock()
             .unwrap()
             .iter()
             .map(|at| *at - started)
             .collect();
-        (freed - started, attempts)
+        (freed - started, attempts, written.is_err())
     }
 
     /// The lock bound of a key login for a client that stops reading.
@@ -6521,7 +6521,7 @@ mod tests {
             stall_after_login: true,
             ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
         });
-        let (freed, attempts) = stopped_reader_login(&node).await;
+        let (freed, attempts, final_failed) = stopped_reader_login(&node).await;
         let bound = stopped_reader_bound(false);
         assert!(
             freed <= bound,
@@ -6531,6 +6531,7 @@ mod tests {
             attempts.iter().all(|at| *at >= freed),
             "no write under the lock: {attempts:?}, free at {freed:?}"
         );
+        assert!(final_failed, "the final write meets the stopped client");
         assert_eq!(node.calls(), ["login", "end -", "clear"]);
     }
 
@@ -6553,7 +6554,7 @@ mod tests {
             fail_end: true,
             ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
         });
-        let (freed, attempts) = stopped_reader_login(&node).await;
+        let (freed, attempts, final_failed) = stopped_reader_login(&node).await;
         let bound = stopped_reader_bound(true);
         assert!(
             freed <= bound,
@@ -6563,6 +6564,7 @@ mod tests {
             attempts.iter().all(|at| *at >= freed),
             "no write under the lock: {attempts:?}, free at {freed:?}"
         );
+        assert!(final_failed, "the final write meets the stopped client");
         assert_eq!(node.calls(), ["login", "end -", "close"]);
     }
 
