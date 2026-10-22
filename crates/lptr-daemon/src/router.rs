@@ -6044,8 +6044,8 @@ mod tests {
     /// login call.
     ///
     /// Falsification: drop the deadline check before the login call in
-    /// `start_login`. The login then calls the node, and the call
-    /// assertion goes RED.
+    /// `start_login`. The login then calls the node and waits for its
+    /// join, and the detail assertion goes RED.
     #[cfg(feature = "net-tailscale")]
     #[tokio::test(start_paused = true)]
     async fn a_read_that_ends_past_the_deadline_starts_no_login_call() {
@@ -6360,7 +6360,7 @@ mod tests {
     ///
     /// Falsification: let `recover_after_logout` go on to the restart
     /// for a stopped profile. The injected node then starts, and the
-    /// stack assertion goes RED.
+    /// detail assertion goes RED.
     #[cfg(feature = "net-tailscale")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_restore_of_a_stopped_profile_starts_no_node() {
