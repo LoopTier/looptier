@@ -461,6 +461,10 @@ fn error_text(cat: &Catalog, error: &ManagerError) -> String {
             Some(detail) => cat.error_service_manager_failed_detail(tool, *code, detail),
             None => cat.error_service_manager_failed(tool, *code),
         },
+        ManagerError::BootoutPastBound { secs, state } => {
+            let state = state.clone().unwrap_or_else(|| cat.service_value_unknown());
+            cat.error_service_bootout_past_bound(*secs, &state)
+        }
         ManagerError::Unsupported => cat.error_service_manager_unsupported(),
         ManagerError::NoHome => cat.error_service_no_home(),
         ManagerError::ToolMissing(tool) => cat.error_service_tool_missing(tool),

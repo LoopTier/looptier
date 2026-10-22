@@ -1656,6 +1656,7 @@ const SERVICE_KEYS: &[&str] = &[
     "error-service-manager-failed-detail",
     "error-service-manager-unsupported",
     "error-service-start-silent",
+    "error-service-bootout-past-bound",
     "error-service-sessions-open",
     "error-service-sessions-unknown",
     "service-force-help",

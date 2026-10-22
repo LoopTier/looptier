@@ -1115,6 +1115,18 @@ impl Catalog {
                 .get_args_concrete("error-service-start-silent", args),
         )
     }
+    /// The failure when launchd still holds the agent at the bound of the
+    /// wait after `launchctl bootout`. `state` is the state of the agent.
+    pub fn error_service_bootout_past_bound(&self, secs: u64, state: &str) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("secs", FluentValue::from(secs as i64));
+        args.insert("state", FluentValue::String(state.into()));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("error-service-bootout-past-bound", args),
+        )
+    }
     /// The failure when `HOME` is not set.
     pub fn error_service_no_home(&self) -> String {
         self.get("error-service-no-home")
@@ -1240,7 +1252,7 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &["error-service-bootout-past-bound"];
 
 /// Collect the message keys of one Fluent catalog.
 ///

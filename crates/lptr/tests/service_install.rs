@@ -14,7 +14,7 @@ mod common;
 use assert_cmd::Command;
 use common::{FakeTools, ServiceProcess, SilentService, write_identity};
 use lptr::service_manager::files::{Plist, UnitFile};
-use lptr::service_manager::launchd::BOOTOUT_WAIT;
+use lptr::service_manager::launchd::{BOOTOUT_POLL_PAUSE, BOOTOUT_WAIT};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1590,6 +1590,48 @@ fn launchd_uninstall_keeps_the_plist_when_bootout_fails() {
     assert!(case.plist_path().is_file(), "the plist stays");
 }
 
+/// A failed `launchctl` call names the first stderr line that is not
+/// blank. launchctl writes the cause there and a hint to run as root
+/// after it.
+///
+/// The fake `bootstrap` writes the stderr of a real macOS 26.6.1 refusal,
+/// with a blank line before and after it.
+///
+/// Falsification: let `Launchd::run_ok` take the last stderr line. The
+/// stderr assertion goes RED with the root hint. Let `first_stderr_line`
+/// keep a blank line. The same assertion goes RED with an empty detail.
+#[test]
+fn launchd_error_names_the_first_stderr_line() {
+    let case = LaunchdCase::new();
+    let binary = lptr_bin();
+    let plist = case.plist_path();
+    let tools = FakeTools::builder()
+        .without_systemctl()
+        .launchctl(false, &binary)
+        .launchctl_fail(
+            &format!("bootstrap gui/{} {}", uid(), plist.display()),
+            5,
+            "\nBootstrap failed: 5: Input/output error\n\
+             Try re-running the command as root for richer errors.\n",
+        )
+        .write();
+
+    let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "install");
+    assert_eq!(code, Some(1), "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        stderr,
+        "error: launchctl exited with code 5: Bootstrap failed: 5: Input/output error\n"
+    );
+    assert_eq!(
+        tools.records(),
+        [
+            launchctl_service("print"),
+            launchctl_service("enable"),
+            launchctl_bootstrap(&plist),
+        ]
+    );
+}
+
 /// `bootout` returns before launchd removes the agent. launchd keeps the
 /// label as `SIGTERMed` until the process exits, and a `bootstrap` in that
 /// time fails with exit 5. A second install therefore polls `print` after
@@ -1692,17 +1734,20 @@ fn launchd_stop_and_uninstall_wait_until_the_agent_is_out() {
     }
 }
 
-/// The wait after `bootout` ends at its bound. The install then fails with
-/// `manager_failed` in the form of the other `launchctl` errors. The error
-/// holds the exit code and the `state` line of the last `print`. The
-/// install writes no plist and runs no `enable` and no `bootstrap`.
+/// The wait after `bootout` ends at its bound of 10 s, with one `print`
+/// every 100 ms. The install then fails with one line that names the
+/// bound and the state of the last `print`. `bootout` exited 0, so the
+/// line holds no exit code. The install writes no plist and runs no
+/// `enable` and no `bootstrap`.
 ///
 /// The fake `launchctl` keeps the label for more `print` calls than the
 /// bound permits.
 ///
 /// Falsification: let `Launchd::bootout` return `Ok(())` at the bound. The
 /// install then runs `bootstrap`, the fake refuses it with exit 5, and the
-/// stderr assertion goes RED.
+/// stderr assertion goes RED. Set `BOOTOUT_WAIT` to 1 s, or
+/// `BOOTOUT_POLL_PAUSE` to 0 ms. The value assertions go RED. Drop the
+/// pause of the wait. The poll count assertion goes RED.
 #[test]
 fn launchd_bootout_wait_ends_at_the_bound() {
     let case = LaunchdCase::new();
@@ -1714,13 +1759,17 @@ fn launchd_bootout_wait_ends_at_the_bound() {
         .launchctl_bootout_linger(10_000)
         .write();
 
+    assert_eq!(BOOTOUT_WAIT, Duration::from_secs(10), "the bound");
+    assert_eq!(BOOTOUT_POLL_PAUSE, Duration::from_millis(100), "the pause");
+
     let started = Instant::now();
     let (code, stdout, stderr) = launchd_command(&case, &tools, &binary, "install");
     let elapsed = started.elapsed();
     assert_eq!(code, Some(1), "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(
         stderr,
-        "error: launchctl exited with code 0: state = SIGTERMed\n"
+        "error: launchd still holds the agent 10 seconds after launchctl bootout; \
+         launchd reports SIGTERMed\n"
     );
     assert!(
         elapsed >= BOOTOUT_WAIT,
@@ -1743,6 +1792,13 @@ fn launchd_bootout_wait_ends_at_the_bound() {
     assert!(
         records.len() > 4,
         "the wait polls more than once: {records:?}"
+    );
+    // A pause of 100 ms in a wait of 10 s permits at most 101 `print`
+    // calls after the `bootout`.
+    let polls = records.len() - 2;
+    assert!(
+        polls <= 101,
+        "one print per pause: {polls} prints in {elapsed:?}"
     );
     assert!(tools.launchd_loaded(), "launchd still holds the agent");
     let text = fs::read_to_string(case.plist_path()).unwrap();

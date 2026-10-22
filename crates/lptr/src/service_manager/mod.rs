@@ -79,8 +79,18 @@ pub enum ManagerError {
         tool: String,
         /// The exit code of the tool, or -1 when a signal ended it.
         code: i32,
-        /// The last line that the tool wrote on stderr, when it wrote one.
+        /// One line that the tool wrote on stderr, when it wrote one:
+        /// the last line of `systemctl`, the first line of `launchctl`.
         detail: Option<String>,
+    },
+    /// `launchctl bootout` exited 0, and launchd still held the agent
+    /// at the bound of the wait.
+    #[error("launchd still holds the agent {secs} s after launchctl bootout")]
+    BootoutPastBound {
+        /// The bound of the wait in seconds.
+        secs: u64,
+        /// The `state` word of the last `print`, such as `SIGTERMed`.
+        state: Option<String>,
     },
     /// The platform has no manager implementation yet.
     #[error("the service manager of this platform is not supported")]
@@ -150,7 +160,9 @@ impl ManagerError {
             ManagerError::NotInstalled => "not_installed",
             ManagerError::SessionsOpen { .. } => "sessions_open",
             ManagerError::SessionsUnknown => "sessions_unknown",
-            ManagerError::ManagerFailed { .. } => "manager_failed",
+            ManagerError::ManagerFailed { .. } | ManagerError::BootoutPastBound { .. } => {
+                "manager_failed"
+            }
             ManagerError::Unsupported => "unsupported",
             ManagerError::NoHome => "no_home",
             ManagerError::ToolMissing(_) => "tool_missing",
@@ -182,6 +194,19 @@ impl ToolOutput {
             .lines()
             .map(str::trim)
             .rfind(|line| !line.is_empty())
+            .map(str::to_string)
+    }
+
+    /// The first line of stderr that is not blank, for a failure message.
+    ///
+    /// `launchctl` writes the cause on its first line, such as
+    /// `Bootstrap failed: 5: Input/output error`. A hint to run the
+    /// command as root follows it.
+    pub fn first_stderr_line(&self) -> Option<String> {
+        self.stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
             .map(str::to_string)
     }
 }
