@@ -79,8 +79,8 @@ pub enum ManagerError {
         tool: String,
         /// The exit code of the tool, or -1 when a signal ended it.
         code: i32,
-        /// One line that the tool wrote on stderr, when it wrote one:
-        /// the last line of `systemctl`, the first line of `launchctl`.
+        /// One line that the tool wrote on stderr, when it wrote one. It is
+        /// the last line of `systemctl` and the first line of `launchctl`.
         detail: Option<String>,
     },
     /// `launchctl bootout` exited 0, and launchd still held the agent
