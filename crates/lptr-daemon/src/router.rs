@@ -6436,9 +6436,9 @@ mod tests {
     ///
     /// The first state read of the wait stalls. The test lets it end
     /// with `joined`. It then moves the clock past the join deadline
-    /// before the wait sees the answer. The answer holds three values:
-    /// the time at which the lock came free, the times of the write
-    /// attempts, and the failure of the final write.
+    /// before the wait sees the answer. The answer holds the time at
+    /// which the lock came free. It also holds the times of the write
+    /// attempts and the failure of the final write.
     #[cfg(feature = "net-tailscale")]
     async fn stopped_reader_login(node: &Arc<KeyStack>) -> (Duration, Vec<Duration>, bool) {
         let id = "tailscale-00112233445566fb";
