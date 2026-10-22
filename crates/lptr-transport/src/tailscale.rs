@@ -3296,17 +3296,6 @@ fn c_text(text: &str, context: &str) -> Result<CString, TransportError> {
     })
 }
 
-/// Wipe the login secret of a record after a good end of the login.
-///
-/// A failed end leaves the secret in the record. The old control
-/// client of the node can still hold the key. Every later line of the
-/// node therefore keeps losing it.
-fn clear_secret_after(log: &NodeLog, result: &Result<(), TransportError>) {
-    if result.is_ok() {
-        log.clear_login_secret();
-    }
-}
-
 /// The JSON form of one prefs edit, as `ipn.MaskedPrefs` reads it.
 ///
 /// The Go type embeds the prefs, so their fields stand at the top level
@@ -3676,7 +3665,8 @@ impl NetworkStack for TailscaleNode {
     /// The key crosses to the node in one buffer. The call wipes that
     /// buffer after the node took the key. From the call on, the exact
     /// key leaves every status read, error text, and log line of the
-    /// node. That stands until [`NetworkStack::end_login_with_key`].
+    /// node. That stands until [`NetworkStack::clear_login_secret`], or
+    /// until the node closes.
     fn login_with_key(
         &self,
         key: &str,
@@ -3711,9 +3701,10 @@ impl NetworkStack for TailscaleNode {
     ///
     /// The node builds its control client again, without the key. A
     /// refused key leaves its scrubbed login error in the status, until
-    /// the next login or logout. The exact key leaves the scrub only
-    /// after a good end. After a failed end the old client can still
-    /// hold the key. The scrub then stays until the close of the node.
+    /// the next login or logout. The end keeps the exact scrub of the
+    /// key, also after a good end. The caller wipes it with
+    /// [`NetworkStack::clear_login_secret`] when it receives the good
+    /// end in time. Else the scrub stays until the close of the node.
     fn end_login_with_key(
         &self,
         refused: Option<&str>,
@@ -3724,11 +3715,16 @@ impl NetworkStack for TailscaleNode {
         }
         // SAFETY: the handle names a node of this stack.
         let rc = unsafe { tailscale_end_key_login(self.sd, bound_ms(bound)) };
-        let result = self.result_of(rc, "login end");
+        self.result_of(rc, "login end")
+    }
+
+    /// Wipe the exact scrub of the key of the last login with a key.
+    ///
+    /// The forms of the key are wiped at their drop.
+    fn clear_login_secret(&self) {
         if let Some(log) = &self.filter.log {
-            clear_secret_after(log, &result);
+            log.clear_login_secret();
         }
-        result
     }
 
     fn logout(&self, bound: std::time::Duration) -> Result<(), TransportError> {
@@ -4120,10 +4116,9 @@ fn wrap_fd(_fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
 mod tests {
     use super::{
         CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES,
-        LOGIN_ERROR_PREFIX, NodeLog, StatusFilter, bound_ms, clear_secret_after, control_endpoint,
-        join_failure_text, json_string_body, json_string_forms, key_buffer, log_upload_disabled,
-        peers_from_status, scrub_auth_keys, state_from_status, update_from_frame,
-        with_failure_cause,
+        LOGIN_ERROR_PREFIX, NodeLog, StatusFilter, bound_ms, control_endpoint, join_failure_text,
+        json_string_body, json_string_forms, key_buffer, log_upload_disabled, peers_from_status,
+        scrub_auth_keys, state_from_status, update_from_frame, with_failure_cause,
     };
     use crate::stack::StackState;
     use std::sync::Arc;
@@ -4568,55 +4563,68 @@ mod tests {
         );
     }
 
-    /// The scrub removes every auth key and keeps the rest.
+    /// A node keeps the exact scrub of a login key until its caller
+    /// wipes it.
     ///
-    /// Falsification: return the text unchanged from `scrub_auth_keys`
-    /// -> the key survives and the first assertion fails.
-    /// A failed end of a key login keeps the exact scrub of the key.
+    /// The old control client can still hold the key after a failed or
+    /// a late end. The record then keeps removing the key until the
+    /// node closes. Only the wipe of the caller ends the scrub.
     ///
-    /// The old control client can still hold the key after a failed
-    /// end. The record then keeps removing the key until the node
-    /// closes. A good end wipes the secret.
-    ///
-    /// Falsification: let `clear_secret_after` wipe the secret on every
-    /// result. The failed-end assertion goes RED.
+    /// Falsification: let `TailscaleNode::clear_login_secret` do
+    /// nothing. The wipe assertion goes RED.
+    #[cfg(looptier_test_hooks)]
     #[test]
-    fn a_failed_key_end_keeps_the_scrub() {
+    fn the_scrub_stays_until_the_caller_wipes_it() {
+        use crate::stack::NetworkStack;
         let key = "odd-key-4567";
-        let log = NodeLog::new("http://127.0.0.1:9");
+        let dir = tempfile::TempDir::new().expect("a temporary folder");
+        let log = Arc::new(NodeLog::new("http://127.0.0.1:9"));
+        let mut node = super::TailscaleNode::new_for_test(dir.path().join("scrub"));
+        node.filter = Arc::new(StatusFilter::new(Some(Arc::clone(&log))));
         log.set_login_secret(key);
-        let failed: Result<(), crate::TransportError> = Err(crate::TransportError::Io {
-            context: "login end".into(),
-            source: std::io::Error::other("context deadline exceeded"),
-        });
-        clear_secret_after(&log, &failed);
         log.record(&format!("control: RegisterReq: {key}"));
         assert!(
             log.recent().iter().all(|line| !line.contains(key)),
-            "the scrub stays after a failed end: {:?}",
+            "the scrub stays before the wipe: {:?}",
             log.recent()
         );
-        clear_secret_after(&log, &Ok(()));
+        node.clear_login_secret();
         log.record(&format!("control: echo {key}"));
         assert!(
             log.recent().iter().any(|line| line.contains(key)),
-            "a good end wipes the secret"
+            "the wipe ends the scrub: {:?}",
+            log.recent()
         );
     }
 
     /// Both key paths hand the key to the node in a wiped buffer.
     ///
     /// The buffer holds the key and one NUL byte, and a key with a NUL
-    /// byte is refused. The join of `network add` and the login with a
-    /// key both build the buffer with `key_buffer`. Neither path builds
-    /// a `CString` of the key.
+    /// byte is refused. The type of the buffer wipes its bytes at the
+    /// drop. The test pins that type at compile time. The join of
+    /// `network add` and the login with a key both build the buffer
+    /// with `key_buffer`. Neither path builds a `CString` of the key.
     ///
-    /// Falsification: let `join_with_log` build `CString::new(auth_key)`
-    /// again. The source assertion goes RED.
+    /// The buffer takes its full size at its start. A buffer that grows
+    /// moves its bytes, and the old block keeps the key unwiped.
+    ///
+    /// Falsification: let `key_buffer` return a plain `Vec<u8>`. The
+    /// type pin then fails the build. Let `key_buffer` start from
+    /// `Vec::new()`. The capacity assertion goes RED. Let `join_with_log`
+    /// build `CString::new(auth_key)` again. The source assertion goes
+    /// RED.
     #[test]
     fn both_key_paths_use_the_wiped_buffer() {
-        let buffer = key_buffer("tskey-auth-k1", "key").expect("a key without NUL");
+        let key = "tskey-auth-k1";
+        let buffer: zeroize::Zeroizing<Vec<u8>> =
+            key_buffer(key, "key").expect("a key without NUL");
         assert_eq!(buffer.as_slice(), b"tskey-auth-k1\0");
+        // The buffer never grows, so no freed block keeps the key.
+        assert_eq!(
+            buffer.capacity(),
+            key.len() + 1,
+            "the buffer takes its size at once"
+        );
         assert!(key_buffer("a\0b", "key").is_err(), "a NUL byte is refused");
         let source = include_str!("tailscale.rs");
         for (start, end) in [
@@ -4707,6 +4715,10 @@ mod tests {
         assert_eq!(state_from_status(&fresh), StackState::NeedsAuth);
     }
 
+    /// The scrub removes every auth key and keeps the rest.
+    ///
+    /// Falsification: return the text unchanged from `scrub_auth_keys`
+    /// -> the key survives and the first assertion fails.
     #[test]
     fn the_scrub_removes_an_auth_key() {
         let text = "register with tskey-auth-k123CNTRL-abcDEF_09 failed";

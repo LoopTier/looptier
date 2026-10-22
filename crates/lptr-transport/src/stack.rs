@@ -431,7 +431,9 @@ pub trait NetworkStack: Send + Sync {
     /// that the control server refused. The node keeps that cause as
     /// its login error until its next login or logout. A failed end can
     /// leave the key with the node, so the caller then closes the node.
-    /// The default does nothing: the stack has no login.
+    /// The end keeps the exact scrub of the key: the caller wipes it
+    /// with [`NetworkStack::clear_login_secret`]. The default does
+    /// nothing: the stack has no login.
     fn end_login_with_key(
         &self,
         refused: Option<&str>,
@@ -440,6 +442,15 @@ pub trait NetworkStack: Send + Sync {
         let _ = (refused, bound);
         Ok(())
     }
+
+    /// Wipe the exact scrub of the key of a login with an auth key.
+    ///
+    /// The caller calls this only when it received a good end of the
+    /// login ([`NetworkStack::end_login_with_key`]) within its own
+    /// bound. An end that failed, or that returned after that bound, can
+    /// leave the key with the node. The scrub then stays until the node
+    /// closes. The default does nothing: the stack has no login.
+    fn clear_login_secret(&self) {}
 
     /// Log the node out (sync, blocking up to `bound`).
     ///

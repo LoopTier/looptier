@@ -346,6 +346,24 @@ impl ControlFixture {
 }
 
 impl ControlFixture {
+    /// The node row of one hostname, as `nodes list --output json` gives
+    /// it, or `None` when the control server holds no such node.
+    fn node_row(&self, name: &str) -> Option<serde_json::Value> {
+        let cfg = self.cfg.to_str().expect("the path must be text");
+        let listed = Command::new(&self.bin)
+            .args(["--config", cfg, "nodes", "list", "--output", "json"])
+            .output()
+            .expect("the node list must come from the control server");
+        let nodes: serde_json::Value =
+            serde_json::from_slice(&listed.stdout).expect("the node list is JSON");
+        nodes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|node| node["given_name"] == name || node["name"] == name)
+            .cloned()
+    }
+
     /// Delete the named node from the tailnet.
     ///
     /// The control server then drops the node from the network map of
@@ -1533,4 +1551,438 @@ fn lan_the_peer_watch_follows_a_join_a_removal_and_the_close() {
     drop(peer);
     runtime.shutdown_timeout(SHUTDOWN_BOUND);
     assert!(ended, "the reader thread of the watch ends with its node");
+}
+
+/// The wait for a node to join the tailnet of the fixture.
+const JOIN_WAIT: Duration = Duration::from_secs(60);
+
+/// The wait for the requests of a new control client.
+const CLIENT_WAIT: Duration = Duration::from_secs(20);
+
+/// The bound of one login call or one end call of a test.
+const CALL_BOUND: Duration = Duration::from_secs(20);
+
+/// The text that starts the login error of a node.
+const LOGIN_ERROR_PREFIX: &str = "You are logged out. The last login error was:";
+
+/// A recording proxy in front of the control server of the fixture.
+///
+/// The proxy takes each connection of a node. It records the first
+/// request line, and it then copies the bytes both ways to the control
+/// server. A node with the URL of the proxy sends every control request
+/// through it. A new control client first fetches the server key with
+/// `GET /key`. It then opens its noise connection with `/ts2021`, and
+/// its register request runs inside that connection. The relay of the
+/// control server keeps its own port, so relay traffic does not pass
+/// the proxy.
+struct RequestRecorder {
+    /// The control URL that names the proxy.
+    url: String,
+    /// The first request line of each connection, in order.
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The address of the proxy, for the stop.
+    addr: std::net::SocketAddr,
+    /// The accept loop ends at its next connection.
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The thread of the accept loop.
+    accept: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RequestRecorder {
+    /// Start a proxy for the control server at `upstream_url`.
+    fn start(upstream_url: &str) -> Self {
+        let upstream = upstream_url.trim_start_matches("http://").to_string();
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("the proxy socket must bind");
+        let addr = listener.local_addr().expect("the proxy carries an address");
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accept = {
+            let lines = std::sync::Arc::clone(&lines);
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(conn) = conn else { continue };
+                    let lines = std::sync::Arc::clone(&lines);
+                    let upstream = upstream.clone();
+                    std::thread::spawn(move || relay(conn, &upstream, &lines));
+                }
+            })
+        };
+        Self {
+            url: format!("http://{addr}"),
+            lines,
+            addr,
+            stop,
+            accept: Some(accept),
+        }
+    }
+
+    /// The first request lines so far.
+    fn lines(&self) -> Vec<String> {
+        self.lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The count of first request lines that contain `needle`.
+    fn count(&self, needle: &str) -> usize {
+        self.lines()
+            .iter()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
+}
+
+impl Drop for RequestRecorder {
+    /// Stop the accept loop, and wait for it within [`RELAY_JOIN_WAIT`].
+    ///
+    /// A loop that does not end in time stays detached.
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // One connection wakes the accept loop, and the loop then ends.
+        let _ = std::net::TcpStream::connect_timeout(&self.addr, RELAY_JOIN_WAIT);
+        if let Some(accept) = self.accept.take() {
+            join_within(accept, RELAY_JOIN_WAIT);
+        }
+    }
+}
+
+/// The longest idle time of one relayed connection.
+///
+/// A read or a write that waits longer ends the copy of the relay. The
+/// value stands above the keep-alive step of the control server.
+const RELAY_IDLE: Duration = Duration::from_secs(120);
+
+/// The wait for one thread of the proxy to end.
+const RELAY_JOIN_WAIT: Duration = Duration::from_secs(5);
+
+/// Join `thread` within `bound`, or leave it detached.
+fn join_within(thread: std::thread::JoinHandle<()>, bound: Duration) {
+    let deadline = Instant::now() + bound;
+    while !thread.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if thread.is_finished() {
+        let _ = thread.join();
+    }
+}
+
+/// Relay one connection of a node to the control server.
+///
+/// The relay reads the first line, records it, and sends it on. It
+/// then copies the bytes both ways until each side ends.
+fn relay(mut client: std::net::TcpStream, upstream: &str, lines: &std::sync::Mutex<Vec<String>>) {
+    use std::io::{Read, Write};
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+    while head.len() < 4096 {
+        match client.read(&mut byte) {
+            Ok(1) => {
+                head.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            _ => return,
+        }
+    }
+    let _ = client.set_read_timeout(None);
+    lines
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(String::from_utf8_lossy(&head).trim_end().to_string());
+    let Ok(mut server) = std::net::TcpStream::connect(upstream) else {
+        return;
+    };
+    for socket in [&client, &server] {
+        let _ = socket.set_read_timeout(Some(RELAY_IDLE));
+        let _ = socket.set_write_timeout(Some(RELAY_IDLE));
+    }
+    if server.write_all(&head).is_err() {
+        return;
+    }
+    let (Ok(mut client_in), Ok(mut server_out)) = (client.try_clone(), server.try_clone()) else {
+        return;
+    };
+    let upward = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut client_in, &mut server_out);
+        let _ = server_out.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut server, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    join_within(upward, RELAY_JOIN_WAIT);
+}
+
+/// The wait for a change of the node row at the control server.
+const REGISTER_WAIT: Duration = Duration::from_secs(20);
+
+/// The time of a node row field as seconds since the epoch.
+fn row_secs(value: &serde_json::Value) -> f64 {
+    let seconds = value["seconds"]
+        .as_f64()
+        .or_else(|| value["seconds"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0.0);
+    seconds + value["nanos"].as_f64().unwrap_or(0.0) / 1e9
+}
+
+/// The last-seen time of a node row, as seconds since the epoch.
+fn last_seen_of(row: &serde_json::Value) -> f64 {
+    row_secs(&row["last_seen"])
+}
+
+/// A wall clock time as seconds since the epoch.
+fn epoch_secs(time: std::time::SystemTime) -> f64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock stands past the epoch")
+        .as_secs_f64()
+}
+
+/// Wait until the row of `host` meets `ready`, and return it.
+///
+/// The call panics with the last row when the bound passes.
+fn wait_for_row(
+    control: &ControlFixture,
+    host: &str,
+    bound: Duration,
+    ready: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + bound;
+    loop {
+        let row = control
+            .node_row(host)
+            .expect("the control server holds the node");
+        if ready(&row) {
+            return row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the row of {host} must change within {bound:?}: {row}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Wait until the last-seen time of `host` stands still, and return it.
+///
+/// The control server moves the time at each session event. A join
+/// can bring a late event, so the test waits until two reads one second
+/// apart agree. The wait ends at [`REGISTER_WAIT`].
+fn quiet_last_seen(control: &ControlFixture, host: &str) -> f64 {
+    let deadline = Instant::now() + REGISTER_WAIT;
+    let read = || {
+        last_seen_of(
+            &control
+                .node_row(host)
+                .expect("the control server holds the node"),
+        )
+    };
+    let mut before = read();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = read();
+        if now == before {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the last-seen time of {host} must stand still within {REGISTER_WAIT:?}"
+        );
+        before = now;
+    }
+}
+
+/// The end of a key login builds a new control client without the key.
+///
+/// A node logs in with a key through the recording proxy, and it joins.
+/// The end of the login must then start a new control client. The
+/// proxy thus sees one more key fetch and one more noise connection.
+/// That connection carries the register request of the new client. The
+/// node then reads joined again with its node key. The old client keeps
+/// the key in each of its later register requests, so only the new
+/// client drops it.
+///
+/// The control server must see the login of the new client. The body
+/// of a register request is encrypted, and the control server logs no
+/// line for a known node key. The test therefore reads the node row.
+/// The last-seen time moves at each session event of the node. The test
+/// waits until it stands still, and then starts the end. After the end
+/// the row must show a session event past that start. The node must be
+/// online with the same node key.
+///
+/// The end keeps the exact scrub of the login secret. The shape scrub
+/// already covers the key of the fixture. The test therefore puts a
+/// secret of no known shape in the slot. A line with that secret loses
+/// it until the wipe of the caller.
+///
+/// Falsification (the end): let `TsnetEndKeyLogin` in
+/// `go/looptier_login.go` answer 0 with no start. No new control client
+/// comes, and the client assertion goes RED.
+///
+/// Falsification (the login): let `TsnetEndKeyLogin` fetch the server
+/// key and open a `/ts2021` connection itself, with no start. The proxy
+/// then sees both requests, but the control server sees no login. The
+/// row assertion goes RED.
+///
+/// Falsification (the scrub): let `end_login_with_key` in
+/// `src/tailscale.rs` wipe the secret after a good end. The scrub
+/// assertion goes RED.
+#[test]
+fn lan_the_end_of_a_key_login_starts_a_new_control_client() {
+    use lptr_transport::stack::{LoginTarget, StackState};
+    let control = ControlFixture::start();
+    let proxy = RequestRecorder::start(&control.url);
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let host = "key-end-node";
+    let log = std::sync::Arc::new(NodeLog::new(&proxy.url));
+    let node = TailscaleNode::start_with_log(
+        dir.path().join(host),
+        &proxy.url,
+        host,
+        std::sync::Arc::clone(&log),
+    )
+    .expect("the node must start against the proxy");
+    let target = LoginTarget {
+        control_url: &proxy.url,
+        hostname: host,
+    };
+    node.login_with_key(&control.key1, target, CALL_BOUND)
+        .expect("the node takes the key");
+    assert!(
+        wait_until(JOIN_WAIT, || node.state_sync() == StackState::Joined),
+        "the node joins with the key: {:?}",
+        node.state_sync()
+    );
+    let key_row = control
+        .node_row(host)
+        .expect("the control server holds the node");
+    let fetches = proxy.count("GET /key");
+    let noise = proxy.count(" /ts2021");
+    assert!(
+        fetches >= 1 && noise >= 1,
+        "the proxy saw the clients of the login: {:?}",
+        proxy.lines()
+    );
+
+    let odd = "odd-key-7788";
+    log.set_login_secret(odd);
+    let quiet = quiet_last_seen(&control, host);
+    let end_started = epoch_secs(std::time::SystemTime::now());
+    assert!(
+        quiet < end_started,
+        "the row was quiet before the end: {quiet} {end_started}"
+    );
+    node.end_login_with_key(None, CALL_BOUND)
+        .expect("the node ends the login");
+    assert!(
+        wait_until(CLIENT_WAIT, || proxy.count("GET /key") > fetches
+            && proxy.count(" /ts2021") > noise),
+        "the end starts a new control client: {:?}",
+        proxy.lines()
+    );
+    assert!(
+        wait_until(JOIN_WAIT, || node.state_sync() == StackState::Joined),
+        "the node joins again with its node key: {:?}",
+        node.state_sync()
+    );
+    // The control server saw the new client log in. The row of the node
+    // shows a session event after the start of the end. The node is
+    // online, and its node key stays.
+    let row = wait_for_row(&control, host, REGISTER_WAIT, |row| {
+        last_seen_of(row) >= end_started && row["online"] == true
+    });
+    assert_eq!(
+        row["node_key"], key_row["node_key"],
+        "the new client logs in with the node key"
+    );
+
+    log.record(&format!("control: echo {odd}"));
+    assert!(
+        log.recent().iter().all(|line| !line.contains(odd)),
+        "the scrub stays after the end: {:?}",
+        log.recent()
+    );
+    node.clear_login_secret();
+    log.record(&format!("control: echo {odd}"));
+    assert!(
+        log.recent().iter().any(|line| line.contains(odd)),
+        "the wipe of the caller ends the scrub"
+    );
+
+    let runtime = test_runtime();
+    runtime
+        .block_on(async { tokio::time::timeout(CLOSE_WAIT, node.close()).await })
+        .expect("the node closes within CLOSE_WAIT");
+    drop(node);
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+}
+
+/// A status read of a node keeps the error of a refused key, without
+/// the key.
+///
+/// The node runs against the fixture and waits for a login. The test
+/// puts a key of no known shape in its record, as a login with a key
+/// does. The end of a refused login then hands the node a login error
+/// that echoes the key. The public status read and the state read
+/// carry that error, and neither carries the key.
+///
+/// Falsification: drop the `StatusFilter::apply` call of
+/// `TailscaleNode::status_json`. The read then carries no kept error,
+/// and the error assertion goes RED.
+#[test]
+fn lan_a_status_read_keeps_the_refusal_without_the_key() {
+    use lptr_transport::stack::StackState;
+    let control = ControlFixture::start();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let host = "refused-node";
+    let key = "odd-key-0123";
+    let log = std::sync::Arc::new(NodeLog::new(&control.url));
+    let node = TailscaleNode::start_with_log(
+        dir.path().join(host),
+        &control.url,
+        host,
+        std::sync::Arc::clone(&log),
+    )
+    .expect("the node must start against the fixture");
+    log.set_login_secret(key);
+    let refusal = format!("{LOGIN_ERROR_PREFIX} invalid key {key}");
+    node.end_login_with_key(Some(&refusal), CALL_BOUND)
+        .expect("the node ends the login");
+
+    let status = node.status_json().expect("the node gives a status");
+    assert!(
+        !status.to_string().contains(key),
+        "the status holds no key: {status}"
+    );
+    let health: Vec<String> = status["Health"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        health
+            .iter()
+            .any(|text| text.starts_with(LOGIN_ERROR_PREFIX) && text.contains("invalid key ***")),
+        "the read keeps the refusal: {health:?}"
+    );
+    match node.state_sync() {
+        StackState::Error(text) => {
+            assert!(text.starts_with(LOGIN_ERROR_PREFIX), "{text}");
+            assert!(!text.contains(key), "the state word holds no key: {text}");
+        }
+        other => panic!("the kept refusal reads error: {other:?}"),
+    }
+
+    let runtime = test_runtime();
+    runtime
+        .block_on(async { tokio::time::timeout(CLOSE_WAIT, node.close()).await })
+        .expect("the node closes within CLOSE_WAIT");
+    drop(node);
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
 }
