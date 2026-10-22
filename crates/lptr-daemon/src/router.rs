@@ -5505,6 +5505,8 @@ mod tests {
         block_pool_for: Option<Duration>,
         /// The count of state reads.
         state_reads: std::sync::atomic::AtomicUsize,
+        /// The clock time of each state read.
+        read_times: std::sync::Mutex<Vec<tokio::time::Instant>>,
         /// The count of status detail reads.
         detail_reads: std::sync::atomic::AtomicUsize,
         /// The end of the login returned.
@@ -5535,6 +5537,7 @@ mod tests {
                 no_state: false,
                 block_pool_for: None,
                 state_reads: std::sync::atomic::AtomicUsize::new(0),
+                read_times: std::sync::Mutex::new(Vec::new()),
                 detail_reads: std::sync::atomic::AtomicUsize::new(0),
                 ended: std::sync::atomic::AtomicBool::new(false),
                 release: std::sync::atomic::AtomicBool::new(false),
@@ -5599,6 +5602,10 @@ mod tests {
                 .state_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 == 0;
+            self.read_times
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
             if let (true, Some(hold)) = (first, self.block_pool_for) {
                 // The task waits behind this read in the blocking pool.
                 tokio::runtime::Handle::current().spawn_blocking(move || std::thread::sleep(hold));
@@ -6557,6 +6564,44 @@ mod tests {
             "no write under the lock: {attempts:?}, free at {freed:?}"
         );
         assert_eq!(node.calls(), ["login", "end -", "close"]);
+    }
+
+    /// The wait of a key login starts no state read past the deadline.
+    ///
+    /// The node stays `joining` after the login call, so the wait polls
+    /// it until the join deadline. The test runs in paused time. The
+    /// last poll step ends at the deadline, and the wait then starts no
+    /// read. The login fails with the state word.
+    ///
+    /// Falsification: drop the deadline check at the top of the wait
+    /// loop in `serve_key_login`. A read then starts at the deadline,
+    /// and the read time assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_key_wait_starts_no_read_past_the_deadline() {
+        let node = Arc::new(KeyStack::moving_to(
+            lptr_transport::stack::StackState::Joining,
+        ));
+        let (daemon, _tmp) = key_daemon(&node, "tailscale-00112233445566fc");
+        let started = tokio::time::Instant::now();
+        let messages = serve_key(&daemon, std::future::pending()).await;
+        // A read that starts in the background runs in this time.
+        std::thread::sleep(Duration::from_millis(200));
+        let (code, detail) = reply_detail(messages.last().cloned().expect("a final"));
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert!(
+            detail.ends_with(": joining"),
+            "the reply names the state: {detail}"
+        );
+        let times = node.read_times.lock().unwrap().clone();
+        assert!(times.len() > 2, "the wait polls the node: {times:?}");
+        let deadline = started + crate::NETWORK_JOIN_DEADLINE;
+        assert!(
+            times.iter().all(|at| *at < deadline),
+            "no read starts at or past the deadline: {:?}",
+            times.last().map(|at| *at - started)
+        );
+        assert_eq!(node.calls(), ["login", "end -", "clear"]);
     }
 
     /// A key end that returns after its bound wipes no scrub.
