@@ -580,6 +580,9 @@ pub const FILES_WRITE_ENDED: Line =
 /// The clipboard reached its display.
 pub const CLIPBOARD_DISPLAY_CONNECTED: Line =
     Line::new(Level::INFO, "clipboard display connected: {display}");
+/// The pasteboard raised an Objective-C exception. The call ends as busy.
+pub const CLIPBOARD_PASTEBOARD_EXCEPTION: Line =
+    Line::new(Level::WARN, "the pasteboard raised an exception: {reason}");
 
 // -- The lines of the watches --
 
@@ -697,6 +700,7 @@ pub const LINES: &[&Line] = &[
     &FILES_REQUEST,
     &FILES_WRITE_ENDED,
     &CLIPBOARD_DISPLAY_CONNECTED,
+    &CLIPBOARD_PASTEBOARD_EXCEPTION,
     &KERNEL_EVENTS_UNAVAILABLE,
     &KERNEL_EVENTS_OPEN_STOPPED,
     &HOST_INTERFACE_EVENTS_STOPPED,

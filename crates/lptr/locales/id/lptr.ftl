@@ -432,6 +432,7 @@ msg-terminal-holder-needs-restart-here = proses yang mempertahankan sesi termina
 msg-terminal-list-watch-help = Tampilkan status, lalu setiap perubahan, sampai Anda menghentikan perintah. Pemantauan hanya mengikuti titik ini: LPTR_POINT dan titik default tidak berlaku.
 service-unit-written = berkas unit ditulis: { $path }
 service-unit-rewritten = berkas unit ditulis ulang: { $path }; layanan dimulai ulang dengan jalur baru
+service-plist-rewritten = plist ditulis ulang: { $path }; layanan dimulai ulang dengan jalur baru
 service-linger-refused = peringatan: host menolak mode linger; layanan berhenti saat pengguna keluar untuk terakhir kalinya sampai perintah ini dijalankan: loginctl enable-linger { $user }
 service-uninstalled = berkas unit dihapus: { $path }; direktori data tetap ada
 service-manager-started = { $name } diaktifkan dan dimulai
@@ -459,6 +460,7 @@ error-service-not-installed = layanan belum terinstal; jalankan: lptr service in
 error-service-manager-failed = { $tool } berhenti dengan kode { $code }
 error-service-manager-failed-detail = { $tool } berhenti dengan kode { $code }: { $detail }
 error-service-manager-unsupported = pengelola layanan platform ini belum didukung; jalankan: lptr service run
+error-service-bootout-past-bound = launchd masih mempertahankan agen { $secs } detik setelah launchctl bootout; launchd melaporkan { $state }
 error-service-start-silent = layanan tidak menjawab dalam { $secs } detik sejak dimulai; pengelola layanan melaporkan { $state }; baca: lptr service status
 error-service-sessions-open =
     { $count ->

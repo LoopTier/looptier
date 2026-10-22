@@ -40,7 +40,9 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
     let path = report.path.to_string_lossy();
-    if report.reinstalled {
+    if report.reinstalled && manager.name() == service_manager::files::LAUNCHD_LABEL {
+        println!("{}", cat.service_plist_rewritten(&path));
+    } else if report.reinstalled {
         println!("{}", cat.service_unit_rewritten(&path));
     } else {
         println!("{}", cat.service_unit_written(&path));
@@ -461,6 +463,10 @@ fn error_text(cat: &Catalog, error: &ManagerError) -> String {
             Some(detail) => cat.error_service_manager_failed_detail(tool, *code, detail),
             None => cat.error_service_manager_failed(tool, *code),
         },
+        ManagerError::BootoutPastBound { secs, state } => {
+            let state = state.clone().unwrap_or_else(|| cat.service_value_unknown());
+            cat.error_service_bootout_past_bound(*secs, &state)
+        }
         ManagerError::Unsupported => cat.error_service_manager_unsupported(),
         ManagerError::NoHome => cat.error_service_no_home(),
         ManagerError::ToolMissing(tool) => cat.error_service_tool_missing(tool),

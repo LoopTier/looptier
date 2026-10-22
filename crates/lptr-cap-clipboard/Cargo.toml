@@ -40,6 +40,8 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 lptr-cap-clipboard = { path = ".", features = ["test-util"] }
+# The line capture: a test reads the catalog line of the exception guard.
+lptr-log = { path = "../lptr-log", features = ["test-util"] }
 # The display lookup reads a fake process table in a temporary folder.
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }

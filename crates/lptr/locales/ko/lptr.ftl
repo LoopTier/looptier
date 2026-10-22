@@ -441,6 +441,7 @@ msg-terminal-holder-needs-restart-here = 이 포인트의 세션 유지 프로�
 msg-terminal-list-watch-help = 상태를 표시한 후 명령을 중지할 때까지 각 변경 사항을 표시합니다. 감시는 이 포인트만 따라가므로 LPTR_POINT와 기본 포인트는 적용되지 않습니다.
 service-unit-written = 유닛 파일을 작성했습니다: { $path }
 service-unit-rewritten = 유닛 파일을 다시 작성했습니다: { $path }. 서비스가 새 경로에서 다시 시작됩니다
+service-plist-rewritten = plist를 다시 작성했습니다: { $path }. 서비스가 새 경로에서 다시 시작됩니다
 service-linger-refused = 경고: 호스트가 linger를 거부했습니다. 마지막 로그아웃 시 서비스가 중지되므로 다음 명령을 실행하세요: loginctl enable-linger { $user }
 service-uninstalled = 유닛 파일을 제거했습니다: { $path }. 데이터 디렉터리는 그대로 유지됩니다
 service-manager-started = { $name }을(를) 활성화하고 시작했습니다
@@ -468,6 +469,7 @@ error-service-not-installed = 서비스가 설치되지 않았습니다. 실행:
 error-service-manager-failed = { $tool }이(가) 코드 { $code }로 종료되었습니다
 error-service-manager-failed-detail = { $tool }이(가) 코드 { $code }로 종료되었습니다: { $detail }
 error-service-manager-unsupported = 이 플랫폼의 서비스 관리자는 아직 지원되지 않습니다. 실행: lptr service run
+error-service-bootout-past-bound = launchctl bootout 후 { $secs }초가 지나도 launchd가 에이전트를 계속 보유하고 있습니다. launchd가 보고한 상태는 { $state }입니다
 error-service-start-silent = 시작 후 { $secs }초 안에 서비스가 응답하지 않았습니다. 서비스 관리자가 보고한 상태는 { $state }입니다. 확인: lptr service status
 error-service-sessions-open =
     { $count ->

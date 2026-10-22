@@ -1628,6 +1628,7 @@ fn every_catalog_ends_with_a_newline() {
 const SERVICE_KEYS: &[&str] = &[
     "service-unit-written",
     "service-unit-rewritten",
+    "service-plist-rewritten",
     "service-linger-refused",
     "service-uninstalled",
     "service-manager-started",
@@ -1656,6 +1657,7 @@ const SERVICE_KEYS: &[&str] = &[
     "error-service-manager-failed-detail",
     "error-service-manager-unsupported",
     "error-service-start-silent",
+    "error-service-bootout-past-bound",
     "error-service-sessions-open",
     "error-service-sessions-unknown",
     "service-force-help",

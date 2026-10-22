@@ -443,6 +443,7 @@ msg-terminal-holder-needs-restart-here = процесс-владелец сеа�
 msg-terminal-list-watch-help = показывает состояние, затем каждое изменение до остановки команды. Наблюдение отслеживает только эту точку: LPTR_POINT и точка по умолчанию не применяются.
 service-unit-written = файл службы записан: { $path }
 service-unit-rewritten = файл службы перезаписан: { $path }; служба перезапустится с новым путём
+service-plist-rewritten = файл plist перезаписан: { $path }; служба перезапустится с новым путём
 service-linger-refused = предупреждение: хост отказался включить режим linger; служба остановится при последнем выходе из системы, пока не будет выполнена эта команда: loginctl enable-linger { $user }
 service-uninstalled = файл службы удалён: { $path }; каталог данных остался
 service-manager-started = { $name } включена и запущена
@@ -470,6 +471,7 @@ error-service-not-installed = служба не установлена; выпо
 error-service-manager-failed = { $tool } завершилась с кодом { $code }
 error-service-manager-failed-detail = { $tool } завершилась с кодом { $code }: { $detail }
 error-service-manager-unsupported = диспетчер служб этой платформы ещё не поддерживается; выполните: lptr service run
+error-service-bootout-past-bound = через { $secs } секунд после launchctl bootout launchd всё ещё удерживает агента; launchd сообщает состояние { $state }
 error-service-start-silent = служба не ответила за { $secs } секунд после запуска; диспетчер служб сообщает состояние { $state }; проверьте: lptr service status
 error-service-sessions-open =
     { $count ->

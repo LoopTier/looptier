@@ -965,6 +965,11 @@ impl Catalog {
     pub fn service_unit_rewritten(&self, path: &str) -> String {
         self.get1("service-unit-rewritten", "path", path)
     }
+    /// The line after a reinstall on macOS: the plist path and the
+    /// restart.
+    pub fn service_plist_rewritten(&self, path: &str) -> String {
+        self.get1("service-plist-rewritten", "path", path)
+    }
     /// The warning line when the host refused linger.
     pub fn service_linger_refused(&self, user: &str) -> String {
         self.get1("service-linger-refused", "user", user)
@@ -1113,6 +1118,18 @@ impl Catalog {
             &self
                 .loader
                 .get_args_concrete("error-service-start-silent", args),
+        )
+    }
+    /// The failure when launchd still holds the agent at the bound of the
+    /// wait after `launchctl bootout`. `state` is the state of the agent.
+    pub fn error_service_bootout_past_bound(&self, secs: u64, state: &str) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("secs", FluentValue::from(secs as i64));
+        args.insert("state", FluentValue::String(state.into()));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("error-service-bootout-past-bound", args),
         )
     }
     /// The failure when `HOME` is not set.

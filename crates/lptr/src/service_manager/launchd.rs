@@ -51,7 +51,7 @@ pub const RUNNING: &str = "running";
 pub const BOOTOUT_WAIT: Duration = Duration::from_secs(10);
 
 /// The pause between two `print` calls of the wait after `bootout`.
-const BOOTOUT_POLL_PAUSE: Duration = Duration::from_millis(100);
+pub const BOOTOUT_POLL_PAUSE: Duration = Duration::from_millis(100);
 
 /// The `launchctl` argument lists of the agent of one user.
 ///
@@ -250,7 +250,8 @@ impl Launchd {
     }
 
     /// Run `launchctl` with `args` and fail on an error exit with
-    /// `manager_failed`.
+    /// `manager_failed`. The detail is the first stderr line, which names
+    /// the cause.
     fn run_ok(&self, args: &[String]) -> Result<ToolOutput, ManagerError> {
         let output = self.run(args)?;
         if output.ok() {
@@ -259,7 +260,7 @@ impl Launchd {
             Err(ManagerError::ManagerFailed {
                 tool: LAUNCHCTL.to_string(),
                 code: output.code,
-                detail: output.last_stderr_line(),
+                detail: output.first_stderr_line(),
             })
         }
     }
@@ -276,8 +277,9 @@ impl Launchd {
     /// A `bootstrap` of the label fails with exit 5 while launchd still
     /// holds the agent. The wait thus keeps the next call, or the next
     /// command, from that failure. At [`BOOTOUT_WAIT`] the call fails with
-    /// `manager_failed`. The error holds the exit code of the last `print`
-    /// and its `state` line.
+    /// `manager_failed`. The error names the bound and the `state` word of
+    /// the last `print`. `bootout` exited 0, so the error holds no exit
+    /// code.
     fn bootout(&self) -> Result<(), ManagerError> {
         self.run_ok(&self.calls.bootout())?;
         let deadline = Instant::now() + BOOTOUT_WAIT;
@@ -287,11 +289,9 @@ impl Launchd {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                let state = parse_print(&output.stdout).state;
-                return Err(ManagerError::ManagerFailed {
-                    tool: LAUNCHCTL.to_string(),
-                    code: output.code,
-                    detail: state.map(|state| format!("state = {state}")),
+                return Err(ManagerError::BootoutPastBound {
+                    secs: BOOTOUT_WAIT.as_secs(),
+                    state: parse_print(&output.stdout).state,
                 });
             }
             std::thread::sleep(BOOTOUT_POLL_PAUSE);

@@ -485,6 +485,7 @@ msg-terminal-list-watch-help = Print the state, then each change, until you stop
 # -- Service manager (install, start, stop, status) --
 service-unit-written = unit file written: { $path }
 service-unit-rewritten = unit file rewritten: { $path }; the service restarts on the new path
+service-plist-rewritten = plist rewritten: { $path }; the service restarts on the new path
 service-linger-refused = warning: the host refused linger; the service stops at the last logout until this command runs: loginctl enable-linger { $user }
 service-uninstalled = unit file removed: { $path }; the data directory stays
 service-manager-started = enabled and started { $name }
@@ -512,6 +513,7 @@ error-service-not-installed = the service is not installed; run: lptr service in
 error-service-manager-failed = { $tool } exited with code { $code }
 error-service-manager-failed-detail = { $tool } exited with code { $code }: { $detail }
 error-service-manager-unsupported = the service manager of this platform is not supported yet; run: lptr service run
+error-service-bootout-past-bound = launchd still holds the agent { $secs } seconds after launchctl bootout; launchd reports { $state }
 error-service-start-silent = the service did not answer within { $secs } seconds of the start; the manager reports { $state }; read: lptr service status
 error-service-sessions-open =
     { $count ->

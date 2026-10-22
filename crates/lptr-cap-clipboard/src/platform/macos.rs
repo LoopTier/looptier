@@ -87,7 +87,10 @@ impl GeneralPasteboard {
                 let reason = exception
                     .as_deref()
                     .map_or_else(|| "nil".to_string(), ToString::to_string);
-                tracing::warn!(%reason, "the pasteboard raised an exception");
+                lptr_log::emit!(
+                    lptr_log::catalog::CLIPBOARD_PASTEBOARD_EXCEPTION,
+                    reason = reason
+                );
                 PlatformError::Busy
             })
         })
@@ -690,6 +693,45 @@ mod tests {
             Ok(7),
             "a sequence without an exception gives its value"
         );
+    }
+
+    /// The exception guard writes one catalog line at `warn`. The line
+    /// holds the reason of the exception in the template of the catalog.
+    /// A sequence without an exception writes no line.
+    ///
+    /// Falsification: put back a free-text `tracing::warn!` in
+    /// `guarded`, and the line assertion goes RED.
+    #[test]
+    fn a_raised_exception_writes_the_catalog_line() {
+        use objc2_foundation::{NSException, NSString};
+        let (raised, lines) = lptr_log::capture::lines(|| {
+            GeneralPasteboard::guarded(|| -> u8 {
+                let exception = NSException::new(
+                    &NSString::from_str("NSPasteboardCommunicationException"),
+                    Some(&NSString::from_str("the pasteboard server gave no answer")),
+                    None,
+                )
+                .expect("an exception object");
+                exception.raise()
+            })
+        });
+        assert_eq!(raised, Err(PlatformError::Busy));
+        assert_eq!(
+            lines,
+            vec![(
+                tracing::Level::WARN,
+                "the pasteboard raised an exception: the pasteboard server gave no answer"
+                    .to_string()
+            )],
+            "one catalog line"
+        );
+        assert_eq!(
+            lptr_log::catalog::CLIPBOARD_PASTEBOARD_EXCEPTION.level,
+            tracing::Level::WARN
+        );
+        let (value, quiet) = lptr_log::capture::lines(|| GeneralPasteboard::guarded(|| 7u8));
+        assert_eq!(value, Ok(7));
+        assert!(quiet.is_empty(), "no line without an exception: {quiet:?}");
     }
 
     /// The marks and the origin come from the type list. A text with an
