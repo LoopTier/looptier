@@ -1677,16 +1677,17 @@ fn relay(mut client: std::net::TcpStream, upstream: &str, lines: &std::sync::Mut
 /// The end of a key login builds a new control client without the key.
 ///
 /// A node logs in with a key through the recording proxy, and it joins.
-/// The end of the login must then start a new control client: the
-/// proxy sees one more key fetch and one more noise connection, which
-/// carries the register request of that client. The node then reads
-/// joined again with its node key. The old client keeps the key in each
-/// of its later register requests, so only the new client drops it.
+/// The end of the login must then start a new control client. The
+/// proxy thus sees one more key fetch and one more noise connection.
+/// That connection carries the register request of the new client. The
+/// node then reads joined again with its node key. The old client keeps
+/// the key in each of its later register requests, so only the new
+/// client drops it.
 ///
-/// The end keeps the exact scrub of the login secret. The test puts a
-/// secret of no known shape in its slot, as the shape scrub covers the
-/// key of the fixture. A line with that secret loses it until the wipe
-/// of the caller.
+/// The end keeps the exact scrub of the login secret. The shape scrub
+/// already covers the key of the fixture. The test therefore puts a
+/// secret of no known shape in the slot. A line with that secret loses
+/// it until the wipe of the caller.
 ///
 /// Falsification (the end): let `TsnetEndKeyLogin` in
 /// `go/looptier_login.go` answer 0 with no start. No new control client
