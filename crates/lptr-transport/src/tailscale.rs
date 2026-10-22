@@ -4605,14 +4605,26 @@ mod tests {
     /// `network add` and the login with a key both build the buffer
     /// with `key_buffer`. Neither path builds a `CString` of the key.
     ///
+    /// The buffer takes its full size at its start. A buffer that grows
+    /// moves its bytes, and the old block keeps the key unwiped.
+    ///
     /// Falsification: let `key_buffer` return a plain `Vec<u8>`. The
-    /// type pin then fails the build. Let `join_with_log` build
-    /// `CString::new(auth_key)` again. The source assertion goes RED.
+    /// type pin then fails the build. Let `key_buffer` start from
+    /// `Vec::new()`. The capacity assertion goes RED. Let `join_with_log`
+    /// build `CString::new(auth_key)` again. The source assertion goes
+    /// RED.
     #[test]
     fn both_key_paths_use_the_wiped_buffer() {
+        let key = "tskey-auth-k1";
         let buffer: zeroize::Zeroizing<Vec<u8>> =
-            key_buffer("tskey-auth-k1", "key").expect("a key without NUL");
+            key_buffer(key, "key").expect("a key without NUL");
         assert_eq!(buffer.as_slice(), b"tskey-auth-k1\0");
+        // The buffer never grows, so no freed block keeps the key.
+        assert_eq!(
+            buffer.capacity(),
+            key.len() + 1,
+            "the buffer takes its size at once"
+        );
         assert!(key_buffer("a\0b", "key").is_err(), "a NUL byte is refused");
         let source = include_str!("tailscale.rs");
         for (start, end) in [

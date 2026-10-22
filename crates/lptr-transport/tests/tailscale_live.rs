@@ -346,6 +346,24 @@ impl ControlFixture {
 }
 
 impl ControlFixture {
+    /// The node row of one hostname, as `nodes list --output json` gives
+    /// it, or `None` when the control server holds no such node.
+    fn node_row(&self, name: &str) -> Option<serde_json::Value> {
+        let cfg = self.cfg.to_str().expect("the path must be text");
+        let listed = Command::new(&self.bin)
+            .args(["--config", cfg, "nodes", "list", "--output", "json"])
+            .output()
+            .expect("the node list must come from the control server");
+        let nodes: serde_json::Value =
+            serde_json::from_slice(&listed.stdout).expect("the node list is JSON");
+        nodes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|node| node["given_name"] == name || node["name"] == name)
+            .cloned()
+    }
+
     /// Delete the named node from the tailnet.
     ///
     /// The control server then drops the node from the network map of
@@ -1621,13 +1639,36 @@ impl RequestRecorder {
 }
 
 impl Drop for RequestRecorder {
+    /// Stop the accept loop, and wait for it within [`RELAY_JOIN_WAIT`].
+    ///
+    /// A loop that does not end in time stays detached.
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         // One connection wakes the accept loop, and the loop then ends.
-        let _ = std::net::TcpStream::connect(self.addr);
+        let _ = std::net::TcpStream::connect_timeout(&self.addr, RELAY_JOIN_WAIT);
         if let Some(accept) = self.accept.take() {
-            let _ = accept.join();
+            join_within(accept, RELAY_JOIN_WAIT);
         }
+    }
+}
+
+/// The longest idle time of one relayed connection.
+///
+/// A read or a write that waits longer ends the copy of the relay. The
+/// value stands above the keep-alive step of the control server.
+const RELAY_IDLE: Duration = Duration::from_secs(120);
+
+/// The wait for one thread of the proxy to end.
+const RELAY_JOIN_WAIT: Duration = Duration::from_secs(5);
+
+/// Join `thread` within `bound`, or leave it detached.
+fn join_within(thread: std::thread::JoinHandle<()>, bound: Duration) {
+    let deadline = Instant::now() + bound;
+    while !thread.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if thread.is_finished() {
+        let _ = thread.join();
     }
 }
 
@@ -1659,6 +1700,10 @@ fn relay(mut client: std::net::TcpStream, upstream: &str, lines: &std::sync::Mut
     let Ok(mut server) = std::net::TcpStream::connect(upstream) else {
         return;
     };
+    for socket in [&client, &server] {
+        let _ = socket.set_read_timeout(Some(RELAY_IDLE));
+        let _ = socket.set_write_timeout(Some(RELAY_IDLE));
+    }
     if server.write_all(&head).is_err() {
         return;
     }
@@ -1671,7 +1716,85 @@ fn relay(mut client: std::net::TcpStream, upstream: &str, lines: &std::sync::Mut
     });
     let _ = std::io::copy(&mut server, &mut client);
     let _ = client.shutdown(std::net::Shutdown::Write);
-    let _ = upward.join();
+    join_within(upward, RELAY_JOIN_WAIT);
+}
+
+/// The wait for a change of the node row at the control server.
+const REGISTER_WAIT: Duration = Duration::from_secs(20);
+
+/// The time of a node row field as seconds since the epoch.
+fn row_secs(value: &serde_json::Value) -> f64 {
+    let seconds = value["seconds"]
+        .as_f64()
+        .or_else(|| value["seconds"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0.0);
+    seconds + value["nanos"].as_f64().unwrap_or(0.0) / 1e9
+}
+
+/// The last-seen time of a node row, as seconds since the epoch.
+fn last_seen_of(row: &serde_json::Value) -> f64 {
+    row_secs(&row["last_seen"])
+}
+
+/// A wall clock time as seconds since the epoch.
+fn epoch_secs(time: std::time::SystemTime) -> f64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock stands past the epoch")
+        .as_secs_f64()
+}
+
+/// Wait until the row of `host` meets `ready`, and return it.
+///
+/// The call panics with the last row when the bound passes.
+fn wait_for_row(
+    control: &ControlFixture,
+    host: &str,
+    bound: Duration,
+    ready: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + bound;
+    loop {
+        let row = control
+            .node_row(host)
+            .expect("the control server holds the node");
+        if ready(&row) {
+            return row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the row of {host} must change within {bound:?}: {row}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Wait until the last-seen time of `host` stands still, and return it.
+///
+/// The control server moves the time at each session event. A join
+/// can bring a late event, so the test waits until two reads one second
+/// apart agree. The wait ends at [`REGISTER_WAIT`].
+fn quiet_last_seen(control: &ControlFixture, host: &str) -> f64 {
+    let deadline = Instant::now() + REGISTER_WAIT;
+    let read = || {
+        last_seen_of(
+            &control
+                .node_row(host)
+                .expect("the control server holds the node"),
+        )
+    };
+    let mut before = read();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = read();
+        if now == before {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the last-seen time of {host} must stand still within {REGISTER_WAIT:?}"
+        );
+        before = now;
+    }
 }
 
 /// The end of a key login builds a new control client without the key.
@@ -1684,6 +1807,14 @@ fn relay(mut client: std::net::TcpStream, upstream: &str, lines: &std::sync::Mut
 /// the key in each of its later register requests, so only the new
 /// client drops it.
 ///
+/// The control server must see the login of the new client. The body
+/// of a register request is encrypted, and the control server logs no
+/// line for a known node key. The test therefore reads the node row.
+/// The last-seen time moves at each session event of the node. The test
+/// waits until it stands still, and then starts the end. After the end
+/// the row must show a session event past that start, and the node
+/// must be online with the same node key.
+///
 /// The end keeps the exact scrub of the login secret. The shape scrub
 /// already covers the key of the fixture. The test therefore puts a
 /// secret of no known shape in the slot. A line with that secret loses
@@ -1692,6 +1823,11 @@ fn relay(mut client: std::net::TcpStream, upstream: &str, lines: &std::sync::Mut
 /// Falsification (the end): let `TsnetEndKeyLogin` in
 /// `go/looptier_login.go` answer 0 with no start. No new control client
 /// comes, and the client assertion goes RED.
+///
+/// Falsification (the login): let `TsnetEndKeyLogin` fetch the server
+/// key and open a `/ts2021` connection itself, with no start. The proxy
+/// then sees both requests, but the control server sees no login. The
+/// row assertion goes RED.
 ///
 /// Falsification (the scrub): let `end_login_with_key` in
 /// `src/tailscale.rs` wipe the secret after a good end. The scrub
@@ -1722,6 +1858,9 @@ fn lan_the_end_of_a_key_login_starts_a_new_control_client() {
         "the node joins with the key: {:?}",
         node.state_sync()
     );
+    let key_row = control
+        .node_row(host)
+        .expect("the control server holds the node");
     let fetches = proxy.count("GET /key");
     let noise = proxy.count(" /ts2021");
     assert!(
@@ -1732,6 +1871,12 @@ fn lan_the_end_of_a_key_login_starts_a_new_control_client() {
 
     let odd = "odd-key-7788";
     log.set_login_secret(odd);
+    let quiet = quiet_last_seen(&control, host);
+    let end_started = epoch_secs(std::time::SystemTime::now());
+    assert!(
+        quiet < end_started,
+        "the row was quiet before the end: {quiet} {end_started}"
+    );
     node.end_login_with_key(None, CALL_BOUND)
         .expect("the node ends the login");
     assert!(
@@ -1744,6 +1889,16 @@ fn lan_the_end_of_a_key_login_starts_a_new_control_client() {
         wait_until(JOIN_WAIT, || node.state_sync() == StackState::Joined),
         "the node joins again with its node key: {:?}",
         node.state_sync()
+    );
+    // The control server saw the new client log in: the row of the node
+    // shows a session event after the start of the end, and the node is
+    // online. The node key stays.
+    let row = wait_for_row(&control, host, REGISTER_WAIT, |row| {
+        last_seen_of(row) >= end_started && row["online"] == true
+    });
+    assert_eq!(
+        row["node_key"], key_row["node_key"],
+        "the new client logs in with the node key"
     );
 
     log.record(&format!("control: echo {odd}"));
@@ -1760,7 +1915,9 @@ fn lan_the_end_of_a_key_login_starts_a_new_control_client() {
     );
 
     let runtime = test_runtime();
-    runtime.block_on(node.close());
+    runtime
+        .block_on(async { tokio::time::timeout(CLOSE_WAIT, node.close()).await })
+        .expect("the node closes within CLOSE_WAIT");
     drop(node);
     runtime.shutdown_timeout(SHUTDOWN_BOUND);
 }
@@ -1823,7 +1980,9 @@ fn lan_a_status_read_keeps_the_refusal_without_the_key() {
     }
 
     let runtime = test_runtime();
-    runtime.block_on(node.close());
+    runtime
+        .block_on(async { tokio::time::timeout(CLOSE_WAIT, node.close()).await })
+        .expect("the node closes within CLOSE_WAIT");
     drop(node);
     runtime.shutdown_timeout(SHUTDOWN_BOUND);
 }
