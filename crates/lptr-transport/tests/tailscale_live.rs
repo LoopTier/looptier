@@ -1782,7 +1782,7 @@ fn lan_a_status_read_keeps_the_refusal_without_the_key() {
     use lptr_transport::stack::StackState;
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
-    let host = "status-node";
+    let host = "refused-node";
     let key = "odd-key-0123";
     let log = std::sync::Arc::new(NodeLog::new(&control.url));
     let node = TailscaleNode::start_with_log(
