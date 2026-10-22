@@ -965,6 +965,11 @@ impl Catalog {
     pub fn service_unit_rewritten(&self, path: &str) -> String {
         self.get1("service-unit-rewritten", "path", path)
     }
+    /// The line after a reinstall on macOS: the plist path and the
+    /// restart.
+    pub fn service_plist_rewritten(&self, path: &str) -> String {
+        self.get1("service-plist-rewritten", "path", path)
+    }
     /// The warning line when the host refused linger.
     pub fn service_linger_refused(&self, user: &str) -> String {
         self.get1("service-linger-refused", "user", user)
@@ -1252,7 +1257,10 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &["error-service-bootout-past-bound"];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "service-plist-rewritten",
+    "error-service-bootout-past-bound",
+];
 
 /// Collect the message keys of one Fluent catalog.
 ///

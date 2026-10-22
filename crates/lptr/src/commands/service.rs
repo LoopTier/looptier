@@ -40,7 +40,9 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
     let path = report.path.to_string_lossy();
-    if report.reinstalled {
+    if report.reinstalled && manager.name() == service_manager::files::LAUNCHD_LABEL {
+        println!("{}", cat.service_plist_rewritten(&path));
+    } else if report.reinstalled {
         println!("{}", cat.service_unit_rewritten(&path));
     } else {
         println!("{}", cat.service_unit_written(&path));

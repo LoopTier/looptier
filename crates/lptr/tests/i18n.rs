@@ -1628,6 +1628,7 @@ fn every_catalog_ends_with_a_newline() {
 const SERVICE_KEYS: &[&str] = &[
     "service-unit-written",
     "service-unit-rewritten",
+    "service-plist-rewritten",
     "service-linger-refused",
     "service-uninstalled",
     "service-manager-started",

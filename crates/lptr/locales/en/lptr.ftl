@@ -485,6 +485,7 @@ msg-terminal-list-watch-help = Print the state, then each change, until you stop
 # -- Service manager (install, start, stop, status) --
 service-unit-written = unit file written: { $path }
 service-unit-rewritten = unit file rewritten: { $path }; the service restarts on the new path
+service-plist-rewritten = plist rewritten: { $path }; the service restarts on the new path
 service-linger-refused = warning: the host refused linger; the service stops at the last logout until this command runs: loginctl enable-linger { $user }
 service-uninstalled = unit file removed: { $path }; the data directory stays
 service-manager-started = enabled and started { $name }

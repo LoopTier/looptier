@@ -1443,11 +1443,13 @@ fn launchctl_calls_match_the_table() {
 
 /// A second install over a loaded agent boots it out first and waits
 /// until `print` fails. It then writes the plist with the new binary,
-/// enables, and bootstraps it.
+/// enables, and bootstraps it. The output line names the plist, not the
+/// unit file of systemd.
 ///
 /// Falsification: skip the `bootout` of a loaded agent in
 /// `Launchd::install`. The fake then refuses the `bootstrap` of the loaded
-/// agent, and the exit code assertion goes RED.
+/// agent, and the exit code assertion goes RED. Print the systemd line
+/// for every manager in `run_install`. The output assertion goes RED.
 #[test]
 fn launchd_reinstall_boots_out_the_loaded_agent() {
     let case = LaunchdCase::new();
@@ -1489,9 +1491,20 @@ fn launchd_reinstall_boots_out_the_loaded_agent() {
         text.contains(&format!("<string>{}</string>", binary.display())),
         "the plist names the new binary: {text}"
     );
+    assert_eq!(
+        stdout.lines().next(),
+        Some(
+            format!(
+                "plist rewritten: {}; the service restarts on the new path",
+                case.plist_path().display()
+            )
+            .as_str()
+        ),
+        "the output names the plist: {stdout}"
+    );
     assert!(
-        stdout.contains("rewritten"),
-        "the output names the rewrite: {stdout}"
+        !stdout.contains("unit file"),
+        "no systemd term on launchd: {stdout}"
     );
 }
 
