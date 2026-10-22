@@ -433,6 +433,7 @@ msg-terminal-holder-needs-restart-here = 此节点的会话持有进程运行的
 msg-terminal-list-watch-help = 输出状态，然后逐项输出变更，直到您停止命令。监听仅跟踪此节点：LPTR_POINT 和默认设备不适用。
 service-unit-written = 已写入单元文件：{ $path }
 service-unit-rewritten = 已重写单元文件：{ $path }；服务将从新路径重新启动
+service-plist-rewritten = 已重写 plist：{ $path }；服务将从新路径重新启动
 service-linger-refused = 警告：主机拒绝留驻；服务将在最后一次注销时停止，直到运行此命令：loginctl enable-linger { $user }
 service-uninstalled = 已移除单元文件：{ $path }；数据目录会保留
 service-manager-started = 已启用并启动 { $name }
@@ -460,6 +461,7 @@ error-service-not-installed = 服务未安装；请运行：lptr service install
 error-service-manager-failed = { $tool } 退出，代码为 { $code }
 error-service-manager-failed-detail = { $tool } 退出，代码为 { $code }：{ $detail }
 error-service-manager-unsupported = 尚不支持此平台的服务管理器；请运行：lptr service run
+error-service-bootout-past-bound = 执行 launchctl bootout { $secs } 秒后，launchd 仍保留该启动代理；launchd 报告 { $state }
 error-service-start-silent = 服务启动后 { $secs } 秒内没有响应；服务管理器报告的状态为 { $state }；请查看：lptr service status
 error-service-sessions-open =
     { $count ->

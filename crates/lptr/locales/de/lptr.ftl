@@ -440,6 +440,7 @@ msg-terminal-holder-needs-restart-here = der Prozess für Terminalsitzungen auf 
 msg-terminal-list-watch-help = Gib den Zustand und dann jede Änderung aus, bis du den Befehl beendest. Die Überwachung folgt nur diesem Punkt: LPTR_POINT und der Standardpunkt gelten nicht.
 service-unit-written = Unit-Datei geschrieben: { $path }
 service-unit-rewritten = Unit-Datei neu geschrieben: { $path }; der Dienst startet mit dem neuen Pfad neu
+service-plist-rewritten = plist neu geschrieben: { $path }; der Dienst startet mit dem neuen Pfad neu
 service-linger-refused = Warnung: Der Host hat die Linger-Einstellung abgelehnt; der Dienst wird bei der letzten Abmeldung beendet, bis dieser Befehl ausgeführt wird: loginctl enable-linger { $user }
 service-uninstalled = Unit-Datei entfernt: { $path }; das Datenverzeichnis bleibt erhalten
 service-manager-started = { $name } aktiviert und gestartet
@@ -467,6 +468,7 @@ error-service-not-installed = der Dienst ist nicht installiert; führe diesen Be
 error-service-manager-failed = { $tool } wurde mit Code { $code } beendet
 error-service-manager-failed-detail = { $tool } wurde mit Code { $code } beendet: { $detail }
 error-service-manager-unsupported = die Dienstverwaltung dieser Plattform wird noch nicht unterstützt; führe diesen Befehl aus: lptr service run
+error-service-bootout-past-bound = launchd hält den Agenten { $secs } Sekunden nach launchctl bootout noch immer; launchd meldet { $state }
 error-service-start-silent = der Dienst hat innerhalb von { $secs } Sekunden nach dem Start nicht geantwortet; die Dienstverwaltung meldet { $state }; lies die Ausgabe dieses Befehls: lptr service status
 error-service-sessions-open =
     { $count ->

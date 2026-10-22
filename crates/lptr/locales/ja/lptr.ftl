@@ -433,6 +433,7 @@ msg-terminal-holder-needs-restart-here = このポイントのセッション保
 msg-terminal-list-watch-help = 状態を表示し、コマンドを停止するまで各変更を表示します。監視はこのポイントだけを対象とするため、LPTR_POINT と既定のポイントは適用されません。
 service-unit-written = ユニットファイルを書き込みました: { $path }
 service-unit-rewritten = ユニットファイルを書き直しました: { $path }。サービスは新しいパスで再起動します
+service-plist-rewritten = plist を書き直しました: { $path }。サービスは新しいパスで再起動します
 service-linger-refused = 警告: ホストが linger を拒否しました。最後のログアウト時にサービスが停止するため、次のコマンドを実行してください: loginctl enable-linger { $user }
 service-uninstalled = ユニットファイルを削除しました: { $path }。データディレクトリは残ります
 service-manager-started = { $name } を有効にして起動しました
@@ -460,6 +461,7 @@ error-service-not-installed = サービスがインストールされていま�
 error-service-manager-failed = { $tool } がコード { $code } で終了しました
 error-service-manager-failed-detail = { $tool } がコード { $code } で終了しました: { $detail }
 error-service-manager-unsupported = このプラットフォームのサービスマネージャーはまだサポートされていません。実行: lptr service run
+error-service-bootout-past-bound = launchctl bootout の { $secs } 秒後も launchd がエージェントを保持しています。launchd が報告する状態は { $state } です
 error-service-start-silent = 起動後 { $secs } 秒以内にサービスが応答しませんでした。サービスマネージャーが報告する状態は { $state } です。次のコマンドで確認してください: lptr service status
 error-service-sessions-open =
     { $count ->

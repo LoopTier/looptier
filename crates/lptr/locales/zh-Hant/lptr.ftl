@@ -432,6 +432,7 @@ msg-terminal-holder-needs-restart-here = 此節點的工作階段持有處理程
 msg-terminal-list-watch-help = 輸出狀態，然後逐項輸出變更，直到您停止命令。監看僅追蹤此節點：LPTR_POINT 和預設裝置不適用。
 service-unit-written = 已寫入單元檔案：{ $path }
 service-unit-rewritten = 已重寫單元檔案：{ $path }；服務將從新路徑重新啟動
+service-plist-rewritten = 已重寫 plist：{ $path }；服務將從新路徑重新啟動
 service-linger-refused = 警告：主機拒絕留駐；服務將在最後一次登出時停止，直到執行此命令：loginctl enable-linger { $user }
 service-uninstalled = 已移除單元檔案：{ $path }；資料目錄會保留
 service-manager-started = 已啟用並啟動 { $name }
@@ -459,6 +460,7 @@ error-service-not-installed = 服務未安裝；請執行：lptr service install
 error-service-manager-failed = { $tool } 結束，代碼為 { $code }
 error-service-manager-failed-detail = { $tool } 結束，代碼為 { $code }：{ $detail }
 error-service-manager-unsupported = 尚不支援此平台的服務管理器；請執行：lptr service run
+error-service-bootout-past-bound = launchctl bootout 後 { $secs } 秒，launchd 仍保留該代理程式；launchd 回報的狀態為 { $state }
 error-service-start-silent = 服務啟動後 { $secs } 秒內沒有回應；服務管理器回報的狀態為 { $state }；請查看：lptr service status
 error-service-sessions-open =
     { $count ->

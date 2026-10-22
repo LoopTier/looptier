@@ -440,6 +440,7 @@ msg-terminal-holder-needs-restart-here = tiến trình giữ phiên của điể
 msg-terminal-list-watch-help = In trạng thái rồi in từng thay đổi cho đến khi bạn dừng lệnh. Việc theo dõi chỉ áp dụng cho điểm này: LPTR_POINT và điểm mặc định không áp dụng.
 service-unit-written = đã ghi tệp đơn vị: { $path }
 service-unit-rewritten = đã ghi lại tệp đơn vị: { $path }; dịch vụ sẽ khởi động lại từ đường dẫn mới
+service-plist-rewritten = đã ghi lại plist: { $path }; dịch vụ sẽ khởi động lại từ đường dẫn mới
 service-linger-refused = cảnh báo: máy chủ đã từ chối chế độ duy trì; dịch vụ sẽ dừng khi đăng xuất lần cuối cho đến khi chạy lệnh này: loginctl enable-linger { $user }
 service-uninstalled = đã xóa tệp đơn vị: { $path }; thư mục dữ liệu vẫn còn
 service-manager-started = đã bật và khởi động { $name }
@@ -467,6 +468,7 @@ error-service-not-installed = dịch vụ chưa được cài đặt; hãy chạ
 error-service-manager-failed = { $tool } đã thoát với mã { $code }
 error-service-manager-failed-detail = { $tool } đã thoát với mã { $code }: { $detail }
 error-service-manager-unsupported = trình quản lý dịch vụ của nền tảng này chưa được hỗ trợ; hãy chạy: lptr service run
+error-service-bootout-past-bound = launchd vẫn giữ tác nhân sau { $secs } giây kể từ launchctl bootout; launchd báo cáo { $state }
 error-service-start-silent = dịch vụ không trả lời trong { $secs } giây sau khi khởi động; trình quản lý dịch vụ báo trạng thái { $state }; hãy xem: lptr service status
 error-service-sessions-open =
     { $count ->

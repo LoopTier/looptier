@@ -442,6 +442,7 @@ msg-terminal-holder-needs-restart-here = утримувач сеансів ці�
 msg-terminal-list-watch-help = Виводьте стан, а потім кожну зміну, доки не зупините команду. Стеження охоплює лише цю точку: LPTR_POINT і точка за замовчуванням не застосовуються.
 service-unit-written = файл юніта записано: { $path }
 service-unit-rewritten = файл юніта перезаписано: { $path }; служба перезапуститься з нового шляху
+service-plist-rewritten = файл plist перезаписано: { $path }; служба перезапуститься з нового шляху
 service-linger-refused = попередження: хост відмовив у фоновій роботі після виходу; служба зупинятиметься після останнього виходу, доки не буде виконано цю команду: loginctl enable-linger { $user }
 service-uninstalled = файл юніта видалено: { $path }; каталог даних залишився
 service-manager-started = { $name } увімкнено та запущено
@@ -469,6 +470,7 @@ error-service-not-installed = службу не встановлено; вико
 error-service-manager-failed = { $tool } завершив роботу з кодом { $code }
 error-service-manager-failed-detail = { $tool } завершив роботу з кодом { $code }: { $detail }
 error-service-manager-unsupported = диспетчер служб цієї платформи ще не підтримується; виконайте: lptr service run
+error-service-bootout-past-bound = через { $secs } секунд після launchctl bootout launchd усе ще утримує агента; launchd повідомляє стан { $state }
 error-service-start-silent = служба не відповіла протягом { $secs } секунд після запуску; диспетчер служб повідомляє стан { $state }; перегляньте: lptr service status
 error-service-sessions-open =
     { $count ->

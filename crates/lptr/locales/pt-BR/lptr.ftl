@@ -440,6 +440,7 @@ msg-terminal-holder-needs-restart-here = o processo que mantém as sessões dest
 msg-terminal-list-watch-help = exibe o estado e depois cada alteração até você parar o comando. O monitoramento acompanha apenas este ponto: LPTR_POINT e o ponto padrão não se aplicam.
 service-unit-written = arquivo de unidade gravado: { $path }
 service-unit-rewritten = arquivo de unidade regravado: { $path }; o serviço reinicia no novo caminho
+service-plist-rewritten = plist regravado: { $path }; o serviço reinicia no novo caminho
 service-linger-refused = aviso: o host recusou o modo linger; o serviço para no encerramento da última sessão até que este comando seja executado: loginctl enable-linger { $user }
 service-uninstalled = arquivo de unidade removido: { $path }; o diretório de dados permanece
 service-manager-started = { $name } habilitado e iniciado
@@ -467,6 +468,7 @@ error-service-not-installed = o serviço não está instalado; execute: lptr ser
 error-service-manager-failed = { $tool } encerrou com o código { $code }
 error-service-manager-failed-detail = { $tool } encerrou com o código { $code }: { $detail }
 error-service-manager-unsupported = o gerenciador de serviços desta plataforma ainda não é compatível; execute: lptr service run
+error-service-bootout-past-bound = launchd ainda mantém o agente { $secs } segundos após launchctl bootout; launchd informa { $state }
 error-service-start-silent = o serviço não respondeu em { $secs } segundos após o início; o gerenciador de serviços informa { $state }; consulte: lptr service status
 error-service-sessions-open =
     { $count ->

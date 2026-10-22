@@ -433,6 +433,7 @@ msg-terminal-holder-needs-restart-here = bu noktadaki oturum tutucu farklı bir 
 msg-terminal-list-watch-help = Durumu ve ardından siz komutu durdurana kadar her değişikliği yazdırın. İzleme yalnızca bu noktayı izler: LPTR_POINT ve varsayılan nokta uygulanmaz.
 service-unit-written = birim dosyası yazıldı: { $path }
 service-unit-rewritten = birim dosyası yeniden yazıldı: { $path }; hizmet yeni yoldan yeniden başlatılır
+service-plist-rewritten = plist yeniden yazıldı: { $path }; hizmet yeni yoldan yeniden başlatılır
 service-linger-refused = uyarı: ana makine kalıcı çalışmayı reddetti; şu komut çalışana kadar hizmet son oturum kapatıldığında durur: loginctl enable-linger { $user }
 service-uninstalled = birim dosyası kaldırıldı: { $path }; veri dizini kalır
 service-manager-started = { $name } etkinleştirildi ve başlatıldı
@@ -460,6 +461,7 @@ error-service-not-installed = hizmet kurulu değil; şunu çalıştırın: lptr 
 error-service-manager-failed = { $tool }, { $code } koduyla çıktı
 error-service-manager-failed-detail = { $tool }, { $code } koduyla çıktı: { $detail }
 error-service-manager-unsupported = bu platformun hizmet yöneticisi henüz desteklenmiyor; şunu çalıştırın: lptr service run
+error-service-bootout-past-bound = launchd, launchctl bootout işleminden { $secs } saniye sonra da ajanı tutuyor; launchd { $state } durumunu bildiriyor
 error-service-start-silent = hizmet, başlatıldıktan sonra { $secs } saniye içinde yanıt vermedi; hizmet yöneticisi { $state } durumunu bildiriyor; şunu okuyun: lptr service status
 error-service-sessions-open =
     { $count ->
