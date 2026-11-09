@@ -42,7 +42,7 @@ fn listed_ids(output: &Output) -> Vec<String> {
 /// fourth run then dials the own Point as a peer, fails, and the test
 /// goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lan_the_point_comes_from_the_f030_chain_then_the_own_point() {
+async fn lan_the_point_comes_from_the_source_chain_then_the_own_point() {
     let fixture = Fixture::start(1).await;
     let fakes = FakeAgents::with_all();
     fixture.target.daemon().agent().set_search(fakes.search());
