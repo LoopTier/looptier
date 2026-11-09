@@ -1798,7 +1798,13 @@ pub(crate) fn probe_failure_to_msg(failure: crate::ProbeFailure) -> ServerMsg {
 ///
 /// Creates a registry entry, then starts the embedded stack. On join
 /// failure the profile is removed (no half-written profile). The call
-/// holds the lifecycle lock of the new profile to the end.
+/// holds the lifecycle lock of the new profile to the end
+/// ([`add_profile_locked`]).
+///
+/// A refused or failed add leaves no profile of the new ID. The call
+/// then drops the lifecycle lock of that ID after the guard. The lock
+/// map thus keeps no entry of it. A command that waits for that lock
+/// reads the profile again and finds nothing.
 async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let ap: lptr_ipc::NetworkAddParams = match decode_params(params) {
         Ok(v) => v,
@@ -1878,6 +1884,42 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     {
         return invalid_params(format!("{field}: {detail}"));
     }
+
+    // The lifecycle lock of the new profile stands from the registry
+    // add to the stack insert or the rollback. A command on the name
+    // waits for it, so a stop or a removal never crosses the join.
+    let lock = daemon.profile_lock(&profile_id);
+    let guard = lock.lock().await;
+    let reply = add_profile_locked(
+        daemon,
+        ap,
+        profile_type,
+        profile_id.clone(),
+        peers,
+        keyless,
+        started,
+    )
+    .await;
+    drop(guard);
+    if matches!(daemon.configured_profile(&profile_id), Ok(None)) {
+        daemon.drop_profile_lock(&profile_id);
+    }
+    reply
+}
+
+/// Add one checked profile under its lifecycle lock, and join it.
+///
+/// The caller holds the lock of `profile_id`. Every failure after the
+/// registry add rolls the profile back.
+async fn add_profile_locked(
+    daemon: &Arc<Daemon>,
+    ap: lptr_ipc::NetworkAddParams,
+    profile_type: crate::network::NetworkType,
+    profile_id: String,
+    peers: Vec<String>,
+    keyless: bool,
+    started: tokio::time::Instant,
+) -> ServerMsg {
     let stored_params = ap.params.clone().map(|mut p| {
         if ap.network_type == "easytier" {
             p.peer = None;
@@ -1885,12 +1927,6 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
         p
     });
-
-    // The lifecycle lock of the new profile stands from the registry
-    // add to the stack insert or the rollback. A command on the name
-    // waits for it, so a stop or a removal never crosses the join.
-    let lock = daemon.profile_lock(&profile_id);
-    let _guard = lock.lock().await;
 
     // Add to the registry.
     let extra_params = stored_params
@@ -4639,6 +4675,164 @@ mod tests {
             registry.find_by_name("race-dn").unwrap().state,
             crate::network::NetworkState::Stopped
         );
+    }
+
+    /// The profile IDs of the lifecycle lock map, in order.
+    fn lock_entries(daemon: &crate::Daemon) -> Vec<String> {
+        let mut ids: Vec<String> = daemon
+            .profile_locks
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Wait until the registry holds a profile of `name`.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    async fn wait_for_name(daemon: &crate::Daemon, name: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .find_by_name(name)
+            .is_none()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the add enters the registry within 5 s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A joined add keeps its lock entry. An add refused on its name
+    /// leaves no entry of its own ID.
+    ///
+    /// Falsification: drop the `drop_profile_lock` call of
+    /// `handle_network_add`. The refused add then leaves its entry, and
+    /// the second map assertion goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test]
+    async fn a_duplicate_name_leaves_no_lock_entry() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let before = lock_entries(&daemon);
+        daemon.set_rejoin_result("dup", Ok(Arc::new(crate::tests::IdleStack)));
+        let first = route(&daemon, CMD_NETWORK_ADD, &easytier_add_params("dup")).await;
+        assert!(
+            matches!(first, ServerMsg::Final { ok: true, .. }),
+            "the first add joins: {first:?}"
+        );
+        let id = daemon
+            .network_registry()
+            .lock()
+            .unwrap()
+            .find_by_name("dup")
+            .map(|p| p.id.clone())
+            .expect("the first add is in the registry");
+        let mut joined = before.clone();
+        joined.push(id);
+        joined.sort();
+        assert_eq!(
+            lock_entries(&daemon),
+            joined,
+            "the joined add keeps its entry"
+        );
+        let second = route(&daemon, CMD_NETWORK_ADD, &easytier_add_params("dup")).await;
+        assert_eq!(reply_code(second), ERR_DUPLICATE_NAME);
+        assert_eq!(
+            lock_entries(&daemon),
+            joined,
+            "the refused add leaves no entry"
+        );
+    }
+
+    /// An add whose profile folder cannot be made leaves no lock entry.
+    ///
+    /// A file stands at the place of the `net` folder, so the folder
+    /// create fails.
+    ///
+    /// Falsification: drop the `drop_profile_lock` call of
+    /// `handle_network_add`. The entry then stays, and the map assertion
+    /// goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test]
+    async fn a_failed_folder_create_leaves_no_lock_entry() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let net = tmp.path().join("net");
+        if net.is_dir() {
+            std::fs::remove_dir_all(&net).unwrap();
+        }
+        std::fs::write(&net, b"not a folder").unwrap();
+        let before = lock_entries(&daemon);
+        let reply = route(&daemon, CMD_NETWORK_ADD, &easytier_add_params("nofolder")).await;
+        assert_eq!(reply_code(reply), ERR_JOIN_FAILED);
+        assert!(
+            daemon
+                .network_registry()
+                .lock()
+                .unwrap()
+                .find_by_name("nofolder")
+                .is_none(),
+            "the profile is rolled back"
+        );
+        assert_eq!(lock_entries(&daemon), before, "no entry of the failed add");
+    }
+
+    /// An add whose join fails leaves no lock entry.
+    ///
+    /// Falsification: drop the `drop_profile_lock` call of
+    /// `handle_network_add`. The entry then stays, and the map assertion
+    /// goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test]
+    async fn a_failed_join_leaves_no_lock_entry() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let before = lock_entries(&daemon);
+        daemon.set_rejoin_result("nojoin", Err("the join fails in this test".to_string()));
+        let reply = route(&daemon, CMD_NETWORK_ADD, &easytier_add_params("nojoin")).await;
+        assert_eq!(reply_code(reply), ERR_JOIN_FAILED);
+        assert_eq!(lock_entries(&daemon), before, "no entry of the failed add");
+    }
+
+    /// An add that meets a Service stop during its join leaves no lock
+    /// entry.
+    ///
+    /// The add parks at the join hold. The stop flag goes up, and the
+    /// hold then goes. The stack insert refuses, and the add rolls back.
+    ///
+    /// Falsification: drop the `drop_profile_lock` call of
+    /// `handle_network_add`. The entry then stays, and the map assertion
+    /// goes RED.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_the_join_of_an_add_leaves_no_lock_entry() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let before = lock_entries(&daemon);
+        daemon.set_rejoin_result("stopped", Ok(Arc::new(crate::tests::IdleStack)));
+        let release = daemon.hold_join("stopped");
+        let add = {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                route(&daemon, CMD_NETWORK_ADD, &easytier_add_params("stopped")).await
+            })
+        };
+        wait_for_name(&daemon, "stopped").await;
+        daemon.signal_shutdown();
+        drop(release);
+        let reply = tokio::time::timeout(Duration::from_secs(10), add)
+            .await
+            .expect("the add ends")
+            .expect("the add task");
+        assert_eq!(reply_code(reply), "shutdown_in_progress");
+        assert_eq!(lock_entries(&daemon), before, "no entry of the failed add");
     }
 
     /// The set params of one network with no field.

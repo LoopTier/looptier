@@ -3992,7 +3992,8 @@ impl Daemon {
     /// The lifecycle lock of one profile.
     ///
     /// The first call of a profile ID makes its lock. The lock stays
-    /// until the removal of the profile.
+    /// until the removal of the profile. An add that leaves no profile
+    /// drops the lock of its ID at its end.
     fn profile_lock(&self, profile_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self
             .profile_locks
