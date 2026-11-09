@@ -362,12 +362,26 @@ mod tests {
 
         /// Write one fake executable at `path` with mode `mode`.
         ///
-        /// The fake records its arguments, sleeps `sleep` seconds, prints
-        /// `fake <name> 1.0`, and exits with `code`.
+        /// The fake records its arguments, its working folder, and the
+        /// first line of its stdin. It sleeps `sleep` seconds in a child
+        /// process and records the ID of that child. It then prints
+        /// `fake <name> 1.0` and exits with `code`.
         fn write_at(&self, path: &Path, name: &str, code: i32, sleep: u32, mode: u32) {
             let script = format!(
-                "#!/bin/sh\nprintf '%s\\n' \"call:$*\" >> '{record}'\nsleep {sleep}\necho 'fake {name} 1.0'\necho 'second line'\nexit {code}\n",
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"call:$*\" >> '{record}'\n\
+                 pwd > '{cwd}'\n\
+                 if read -r line; then printf '%s\\n' \"$line\" > '{stdin}'; else echo eof > '{stdin}'; fi\n\
+                 /bin/sleep {sleep} &\n\
+                 echo $! > '{child}'\n\
+                 wait\n\
+                 echo 'fake {name} 1.0'\n\
+                 echo 'second line'\n\
+                 exit {code}\n",
                 record = self.record().display(),
+                cwd = self.path("cwd.txt").display(),
+                stdin = self.path("stdin.txt").display(),
+                child = self.path("child.txt").display(),
             );
             std::fs::write(path, script).expect("the fake writes");
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
@@ -428,10 +442,12 @@ mod tests {
     }
 
     /// A fake that sleeps past the bound reads `timeout` within the
-    /// bound plus 500 ms, and its process group ends.
+    /// bound plus 500 ms. The child of the fake ends with its group.
     ///
     /// Falsification: raise the bound to 10 s. The probe then waits for
-    /// the 7 s sleep, the fake exits 0, and the test goes RED.
+    /// the 7 s sleep, the fake exits 0, and the test goes RED. Kill the
+    /// probe alone in place of its group. The `sleep` child then stays,
+    /// and the last assertion goes RED.
     #[tokio::test]
     async fn a_sleep_past_the_bound_reads_timeout() {
         let fakes = Fakes::new();
@@ -446,6 +462,77 @@ mod tests {
             "the probe took {took:?}"
         );
         assert!(took >= PROBE_BOUND, "the probe waited the bound: {took:?}");
+        let child: i32 = std::fs::read_to_string(fakes.path("child.txt"))
+            .expect("the fake records its child")
+            .trim()
+            .parse()
+            .expect("the child ID is a number");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let alive = |pid: i32| {
+            // SAFETY: `kill` with the signal 0 sends nothing. It takes two
+            // integers and touches no memory of this process.
+            unsafe { libc::kill(pid, 0) == 0 }
+        };
+        while alive(child) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !alive(child),
+            "the sleep child {child} ended with the group"
+        );
+    }
+
+    /// The probe runs in the folder `/` with the null device on stdin.
+    ///
+    /// The test process holds a pipe with one line on its own stdin. The
+    /// fake records its working folder and its first stdin line. The
+    /// folder reads `/`, and the stdin reads its end at once.
+    ///
+    /// Falsification: drop the `current_dir("/")` of the probe. The fake
+    /// then records the folder of the test. Let the probe inherit stdin.
+    /// The fake then reads the line of the pipe. Each goes RED.
+    #[tokio::test]
+    async fn the_probe_runs_in_the_root_folder_with_a_null_stdin() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (reader, mut writer) = std::io::pipe().expect("a pipe");
+        writer.write_all(b"inherited\n").expect("the line goes");
+        // SAFETY: `dup2` takes two open descriptors of this process. The
+        // runner gives each test its own process. No code of this test
+        // reads stdin, so the change of fd 0 reaches nothing else.
+        let duplicated = unsafe { libc::dup2(reader.as_raw_fd(), 0) };
+        assert_eq!(duplicated, 0, "the pipe stands on stdin");
+        let fakes = Fakes::new();
+        fakes.write("codex", 0, 0, 0o755);
+        let result = probe(&AgentType::Codex, None, &fakes.env()).await;
+        assert_eq!(result.state, STATE_AVAILABLE, "{result:?}");
+        let cwd = std::fs::read_to_string(fakes.path("cwd.txt")).expect("the folder");
+        assert_eq!(cwd.trim(), "/");
+        let stdin = std::fs::read_to_string(fakes.path("stdin.txt")).expect("the stdin");
+        assert_eq!(
+            stdin.trim(),
+            "eof",
+            "the probe gives the null device on stdin"
+        );
+        drop(writer);
+    }
+
+    /// A fake that ends by a signal reads `unavailable` with
+    /// `signal <number>`.
+    ///
+    /// Falsification: let the cause of a signal read `exit`. The cause
+    /// then differs, and the test goes RED.
+    #[tokio::test]
+    async fn a_signal_end_reads_the_signal_number() {
+        let fakes = Fakes::new();
+        let path = fakes.path("claude");
+        std::fs::write(&path, "#!/bin/sh\nkill -9 $$\n").expect("the fake writes");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("the mode applies");
+        let result = probe(&AgentType::Claude, None, &fakes.env()).await;
+        assert_eq!(result.state, STATE_UNAVAILABLE, "{result:?}");
+        assert_eq!(result.cause.as_deref(), Some("signal 9"));
+        assert_eq!(result.path, Some(path.display().to_string()));
     }
 
     /// A file without the executable bit reads `not_executable`.
