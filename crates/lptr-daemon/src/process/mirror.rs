@@ -42,7 +42,7 @@ use lptr_cap_terminal::session_msg::{
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::process::registry::{HolderEntry, ProcessRegistry};
+use crate::process::registry::{HolderEntry, ProcessKind, ProcessRegistry};
 use crate::process::terminal::{log_exec_end, log_session_end};
 
 /// The bound of the start of a feed.
@@ -662,6 +662,8 @@ pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
         child: true,
         handle: child.handle.clone(),
         summary: None,
+        kind: ProcessKind::Terminal,
+        agent: None,
     }
 }
 
@@ -684,6 +686,8 @@ pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
         child: false,
         handle: None,
         summary: Some(Box::new(summary.clone())),
+        kind: ProcessKind::Terminal,
+        agent: None,
     }
 }
 

@@ -172,6 +172,8 @@ fn mirror_entry(id: &str) -> HolderEntry {
         child: false,
         handle: None,
         summary: None,
+        kind: lptr_daemon::process::registry::ProcessKind::Terminal,
+        agent: None,
     }
 }
 

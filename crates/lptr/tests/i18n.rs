@@ -1794,6 +1794,8 @@ fn watch_mirror_entry(id: &str) -> lptr_daemon::process::registry::HolderEntry {
         child: false,
         handle: None,
         summary: None,
+        kind: lptr_daemon::process::registry::ProcessKind::Terminal,
+        agent: None,
     }
 }
 

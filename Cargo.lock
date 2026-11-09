@@ -3320,6 +3320,7 @@ dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
  "libc",
+ "lptr-cap-agent",
  "lptr-cap-clipboard",
  "lptr-cap-files",
  "lptr-cap-terminal",
