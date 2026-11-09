@@ -277,9 +277,10 @@ fn a_field_of_another_type_on_add_names_the_fields() {
 ///
 /// Each add prints `added "<id>" (<type>, available)`. The list holds
 /// five rows in add order with the fake versions; the custom row reads
-/// `-`. Each show prints the type, the name, each typed field of its
-/// type, the arguments on one line, the environment key without its
-/// value, the created time, and the probed path with the version. The
+/// `-`. Each show prints the type, the name, and each typed field of its
+/// type. It prints the arguments on one line and the environment key
+/// without its value. The created time and the probed path with the
+/// version follow. The
 /// file holds `v: 1` and the five entries, with mode 0600.
 ///
 /// Falsification: let the probe take the configured path of a custom

@@ -97,9 +97,9 @@ impl AgentError {
 
     /// The detail text of the error, as the wire carries it.
     ///
-    /// The text holds the one value of the code: the ID, the name, the
-    /// list of known IDs, the list of session names, the type word, the
-    /// item, or the path with the parse detail.
+    /// The text holds the one value of the code. That value is the ID, the
+    /// name, the known IDs, or the session names. It can also be the type
+    /// word, the item, or the path with the parse detail.
     pub fn detail(&self) -> String {
         let text = match self {
             AgentError::DuplicateAgent(id) => id.clone(),

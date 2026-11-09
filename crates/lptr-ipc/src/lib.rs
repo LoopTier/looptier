@@ -3285,8 +3285,8 @@ impl std::fmt::Debug for AgentSetParams {
 /// The probe result of one Agent.
 ///
 /// `state` is `available`, `unavailable`, or `unsupported`. `path` is
-/// the probed path, `version` the first line of the version output, and
-/// `cause` the word of an `unavailable` state. An absent value is
+/// the probed path. `version` is the first line of the version output.
+/// `cause` is the word of an `unavailable` state. An absent value is
 /// `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Availability {
@@ -3327,8 +3327,8 @@ pub struct AgentListResult {
 
 /// The result of the `agent_show` command.
 ///
-/// Each `env` value is the text on the own Point and `None` on a
-/// remote Point: the Target never sends a value.
+/// Each `env` value is the text on the own Point. It is `None` on a
+/// remote Point, because the Target never sends a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentShowResult {
     /// The ID of the Agent.

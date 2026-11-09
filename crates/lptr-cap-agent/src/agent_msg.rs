@@ -710,7 +710,7 @@ mod tests {
     /// A long list splits into `agents` and `agents_more` parts.
     ///
     /// 2 000 rows need more than one body. Each body stays inside the
-    /// frame bound, the last carries `more: false`, and the rows join to
+    /// frame bound, and the last carries `more: false`. The rows join to
     /// the whole list in order.
     ///
     /// Falsification: drop the size check of `split_listing`. The one

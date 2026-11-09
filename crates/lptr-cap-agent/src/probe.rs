@@ -324,7 +324,7 @@ fn kill_group(group: i32) {
     }
     // SAFETY: `kill` takes two integers and touches no memory of this
     // process. The negative value names the group that the spawn made
-    // with `process_group(0)`; its ID is the process ID of the probe.
+    // with `process_group(0)`. Its ID is the process ID of the probe.
     // The caller has not reaped the probe yet, so no other process holds
     // that ID. A group that ended gives `ESRCH`, and nothing changes.
     unsafe {

@@ -419,9 +419,10 @@ impl AgentService {
 
     /// Read the one request of a stream and answer it.
     ///
-    /// A body that does not decode, and an answer in the place of the
-    /// request, break the protocol: the Session closes. A request that
-    /// breaks a rule gets `error { code, detail }`, and the Session stays.
+    /// A body that does not decode breaks the protocol, and so does an
+    /// answer in the place of the request. The Session then closes. A
+    /// request that breaks a rule gets `error { code, detail }`, and the
+    /// Session stays.
     async fn run<S: AgentStream>(self: Arc<Self>, mut stream: S) {
         let Some(body) = stream.recv().await else {
             return;

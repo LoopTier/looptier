@@ -44,8 +44,10 @@ pub(crate) fn service(data_dir: &Path, processes: &Arc<ProcessRegistry>) -> Agen
     )
 }
 
-/// The busy check of a removal: the names of the running sessions of
-/// the Agent in the mirror of the session holder.
+/// The busy check of a removal.
+///
+/// The check names the running sessions of the Agent in the mirror of
+/// the session holder.
 pub(crate) fn busy_check(processes: &Arc<ProcessRegistry>) -> BusyCheck {
     let processes = Arc::clone(processes);
     Arc::new(move |id: &str| processes.agent_sessions(id))
@@ -53,9 +55,9 @@ pub(crate) fn busy_check(processes: &Arc<ProcessRegistry>) -> BusyCheck {
 
 /// One admitted `agent` stream of a Session.
 ///
-/// The adapter keeps the credit rule of the files stream: a send waits
-/// until the peer granted room for the body, and a read gives the
-/// credit of its body back. It names the Controller of the stream by the
+/// The adapter keeps the credit rule of the files stream. A send waits
+/// until the peer granted room for the body. A read gives the credit of
+/// its body back. The adapter names the Controller of the stream by the
 /// peer of the Session.
 #[derive(Debug)]
 pub struct AgentStreamHandle {
@@ -218,8 +220,8 @@ fn is_own_point(daemon: &Daemon, point: &str) -> bool {
 
 /// Serve one agent command of the IPC surface.
 ///
-/// A command without a Point, or with a prefix of the own Device ID,
-/// reads the own registry and opens no Session. `--network` then is an
+/// A command without a Point reads the own registry and opens no
+/// Session. So does a command with a prefix of the own Device ID. `--network` then is an
 /// error: the own Point takes no network. Every other Point gets one
 /// `agent` stream on its linked Session.
 pub(crate) async fn handle_command(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg {
@@ -309,7 +311,7 @@ async fn serve_local(service: &AgentService, request: AgentMsg) -> ServerMsg {
 
 /// Relay one request to a controlled Point over one `agent` stream.
 ///
-/// The flow opens the stream on the path of a terminal command, sends
+/// The flow opens the stream on the path of a terminal command. It sends
 /// the request, reads the answer, and closes the stream. An answer that
 /// does not fit the request breaks the protocol: the Session closes.
 async fn relay(daemon: &Arc<Daemon>, command: Command) -> ServerMsg {
@@ -438,8 +440,8 @@ async fn violation(handle: &mut StreamHandle) -> ServerMsg {
 /// Wait for the next answer of the Target.
 ///
 /// Each wait ends after [`crate::EXEC_ACK_BOUND`]. A body that does not
-/// decode, and a request in the place of an answer, break the protocol:
-/// the Session closes. The call gives the credit of each body back.
+/// decode breaks the protocol, and so does a request in the place of an
+/// answer. The Session then closes. The call gives the credit of each body back.
 async fn next_answer(handle: &mut StreamHandle) -> Result<AgentMsg, ServerMsg> {
     loop {
         let event = tokio::time::timeout(crate::EXEC_ACK_BOUND, handle.recv()).await;

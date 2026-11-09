@@ -321,7 +321,7 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
             Some(FILES_FIRST_READ_TIMEOUT_SECS)
         }
         // An agent command opens its stream on the path of a files
-        // command, so the same bound holds its one reply.
+        // command. The same bound thus holds its one reply.
         CMD_AGENT_LIST | CMD_AGENT_SHOW | CMD_AGENT_ADD | CMD_AGENT_SET | CMD_AGENT_REMOVE => {
             Some(FILES_FIRST_READ_TIMEOUT_SECS)
         }

@@ -79,8 +79,8 @@ impl FakeAgents {
     /// Write the fake of `name` at `path`, with mode 0755.
     ///
     /// The script records `<name> <arguments>` as one line. It sleeps
-    /// the seconds of the sidecar `<name>.sleep`, prints the version
-    /// line, and exits with the code of the sidecar `<name>.exit`.
+    /// the seconds of the sidecar `<name>.sleep` and prints the version
+    /// line. It exits with the code of the sidecar `<name>.exit`.
     /// Every command of the script is a builtin of `sh` but the sleep,
     /// so the script needs no `PATH`.
     pub fn write_at(&self, path: &Path, name: &str) {
