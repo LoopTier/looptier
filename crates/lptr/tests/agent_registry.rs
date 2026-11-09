@@ -445,7 +445,8 @@ fn add_of_each_type_lists_and_shows_its_fields() {
             Some(*agent_type),
             "{stdout}"
         );
-        assert!(shown(&stdout, "Name").is_some(), "{stdout}");
+        let name = adds_name(&adds, id);
+        assert_eq!(shown(&stdout, "Name").as_deref(), Some(name), "{stdout}");
         for (label, value) in typed {
             assert_eq!(
                 shown(&stdout, label).as_ref(),
@@ -527,6 +528,17 @@ fn add_of_each_type_lists_and_shows_its_fields() {
         !calls.iter().any(|call| call.starts_with("mine")),
         "the custom probe runs nothing: {calls:?}"
     );
+}
+
+/// The display name that one add of the case gave.
+fn adds_name<'a>(adds: &'a [(&str, &str, Vec<&'a str>)], id: &str) -> &'a str {
+    adds.iter()
+        .find(|(add_id, _, _)| *add_id == id)
+        .and_then(|(_, _, fields)| {
+            let at = fields.iter().position(|field| *field == "--name")?;
+            fields.get(at + 1).copied()
+        })
+        .unwrap_or_default()
 }
 
 /// A duplicate ID is refused, and the file stays byte for byte.
@@ -655,6 +667,8 @@ fn env_keys_follow_the_form_and_repeat_once() {
     let show = point.agent(&["show", "a-1"]);
     let (stdout, _) = texts(&show);
     assert_eq!(shown(&stdout, "Environment").as_deref(), Some("A"));
+    assert_eq!(shown(&stdout, "Arguments").as_deref(), Some("--b a"));
+    assert!(!stdout.contains("x=y"), "no env value prints: {stdout}");
     let file = registry(point.dir()).expect("the file");
     assert_eq!(file["agents"][0]["env"]["A"], "x=y");
 }

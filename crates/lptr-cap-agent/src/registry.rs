@@ -451,10 +451,12 @@ mod tests {
 
     /// An entry of an unknown type keeps its type and its extra key.
     ///
+    /// The list of the service reads its availability `unsupported`.
+    ///
     /// Falsification: let `add` write the parsed entries in place of the
     /// raw ones. The extra key `wheels` then goes, and the test goes RED.
-    #[test]
-    fn an_unknown_type_survives_a_rewrite() {
+    #[tokio::test]
+    async fn an_unknown_type_survives_a_rewrite() {
         let dir = tempfile::TempDir::new().expect("a folder");
         let path = dir.path().join(FILE_NAME);
         let planted = r#"{ "v": 1, "agents": [ { "id": "future-1", "type": "future",
@@ -475,6 +477,12 @@ mod tests {
             registry.update("future-1", |_| Ok(Vec::new())),
             Err(AgentError::UnknownType("future".to_string()))
         );
+        let service = crate::AgentService::new(path, Arc::new(|_: &str| Vec::new()));
+        service.set_search(crate::probe::SearchEnv::default());
+        let rows = service.list().await.expect("the list");
+        assert_eq!(rows[0].id, "future-1");
+        assert_eq!(rows[0].agent_type, "future");
+        assert_eq!(rows[0].availability.state, crate::probe::STATE_UNSUPPORTED);
     }
 
     /// A file that does not parse gives the registry error and stays.
