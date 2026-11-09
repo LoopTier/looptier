@@ -127,6 +127,9 @@ fn listed_ids(output: &Output) -> Vec<String> {
 /// 5. `--network local` with no source exits 1 with `invalid_params` and
 ///    the detail `network`.
 ///
+/// An own prefix in `LPTR_POINT` lists `c-1` and prints no `Point:` line,
+/// as the positional own prefix does.
+///
 /// Falsification: drop the own-prefix check of `is_own_point`. The
 /// fourth run then dials the own Point as a peer, fails, and the test
 /// goes RED.
@@ -218,6 +221,20 @@ async fn lan_the_point_comes_from_the_source_chain_then_the_own_point() {
         !positional.stderr.contains("Point:"),
         "a positional value prints no Point line: {}",
         positional.stderr
+    );
+    let from_env = run_in(
+        controller.dir(),
+        &empty,
+        &[("LPTR_POINT", own_prefix.as_str())],
+        &["agent", "list"],
+    )
+    .await;
+    assert_eq!(from_env.code, 0, "{}", from_env.stderr);
+    assert_eq!(listed_ids(&from_env), ["c-1"], "{}", from_env.stdout_text());
+    assert!(
+        !from_env.stderr.contains("Point:"),
+        "an own prefix of LPTR_POINT prints no Point line: {}",
+        from_env.stderr
     );
 
     let network = run_in(
