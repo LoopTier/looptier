@@ -3179,7 +3179,8 @@ fn stack_of(
 ///
 /// The node starts from the state folder of the profile. It takes the
 /// control server and the hostname of the file entry. The wait for the
-/// start on its blocking thread ends at `deadline`. A start past the
+/// start on its blocking thread ends at `deadline`. The blocking task
+/// checks `deadline` when it enters, and a late task starts no node. A start past the
 /// deadline gives the node up through its log record. The node then
 /// closes when the start returns: the start has no bound of its own. A
 /// start that never returns keeps its thread and its node until the
@@ -3212,7 +3213,13 @@ pub(crate) async fn start_tailscale_node(
     let log = Arc::new(lptr_transport::tailscale::NodeLog::new(&target.0));
     let (url, host) = target.clone();
     let start_log = Arc::clone(&log);
+    // The task checks the deadline when it enters, before the start. A
+    // task that enters late, for example behind a full blocking pool,
+    // thus starts no node.
     let task = tokio::task::spawn_blocking(move || {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(late_start());
+        }
         lptr_transport::tailscale::TailscaleNode::start_with_log(state_dir, &url, &host, start_log)
             .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
             .map_err(|e| e.to_string())
@@ -3224,17 +3231,20 @@ pub(crate) async fn start_tailscale_node(
             Err(format!("the start task stopped: {e}"))
         }
         Err(_) => {
-            let detail = lptr_transport::tailscale::with_cause(
-                &format!(
-                    "the node did not start within {} seconds",
-                    crate::NETWORK_JOIN_DEADLINE.as_secs()
-                ),
-                &log,
-            );
+            let detail = lptr_transport::tailscale::with_cause(&late_start(), &log);
             crate::abandon_tailscale_join(log, profile_id).await;
             Err(detail)
         }
     }
+}
+
+/// The cause of a node start that did not end before the deadline.
+#[cfg(feature = "net-tailscale")]
+fn late_start() -> String {
+    format!(
+        "the node did not start within {} seconds",
+        crate::NETWORK_JOIN_DEADLINE.as_secs()
+    )
 }
 
 /// The start of a Tailscale node in a build without the stack.
@@ -6685,6 +6695,70 @@ mod tests {
             "the late read makes no call of the node"
         );
         assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
+    }
+
+    /// A node start that enters its thread past the deadline starts no
+    /// node.
+    ///
+    /// The runtime has one blocking thread, and a hold takes it. The
+    /// start task of the profile queues behind the hold. The clock then
+    /// moves past the join deadline and past the bound of the abandon.
+    /// The start fails with the deadline error. The hold goes next, and
+    /// the start task enters past the deadline. It starts no node, so
+    /// the state folder of the profile stays absent. The control server
+    /// of the profile is a closed loopback port.
+    ///
+    /// Falsification: drop the deadline check inside the start task of
+    /// `start_tailscale_node`. The late task then starts a node in the
+    /// state folder, and the folder assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[test]
+    fn a_node_start_that_enters_past_the_deadline_starts_no_node() {
+        let runtime = one_blocking_thread();
+        let id = "tailscale-00112233445566b1";
+        let (daemon, tmp) = key_profile(id);
+        let folder = tmp.path().join("net").join(id);
+        let started = runtime.block_on(async {
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hold = hold_the_blocking_thread(Arc::clone(&release)).await;
+            let target = login_target_of(&daemon, id);
+            let deadline = tokio::time::Instant::now() + crate::NETWORK_JOIN_DEADLINE;
+            let start = {
+                let daemon = Arc::clone(&daemon);
+                tokio::spawn(async move {
+                    start_tailscale_node(&daemon, id, &target, deadline)
+                        .await
+                        .map(|_| ())
+                })
+            };
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(crate::NETWORK_JOIN_DEADLINE + Duration::from_secs(1)).await;
+            // The abandon of the start queues behind the hold too. Its
+            // wait ends at its own bound.
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(crate::NETWORK_ABANDON_DEADLINE + Duration::from_secs(1)).await;
+            let started = start.await.expect("the start task");
+            release.store(true, std::sync::atomic::Ordering::SeqCst);
+            hold.await.expect("the hold ends");
+            // The queued tasks run before this task on the one thread.
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("the pool drains");
+            started
+        });
+        assert!(
+            matches!(started, Err(ref cause) if cause.starts_with(&late_start())),
+            "the start fails with the deadline error: {started:?}"
+        );
+        assert!(
+            !folder.exists(),
+            "the late start task starts no node in {}",
+            folder.display()
+        );
     }
 
     /// A login task that enters its thread past the deadline touches
