@@ -328,6 +328,9 @@ pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
     // the shell of the test run would change the stderr of a case. A
     // case therefore sets the variable itself.
     cmd.env_remove("RUST_LOG");
+    // A `service run` of this command panics before it uses the
+    // Tailscale control plane.
+    cmd.env(TAILSCALE_PANIC_VARIABLE, "1");
     cmd
 }
 
@@ -761,13 +764,14 @@ impl ServiceProcess {
             let bus = format!("unix:path=/nonexistent-{}", std::process::id());
             cmd.env("DBUS_SYSTEM_BUS_ADDRESS", bus);
         }
-        // A Tailscale node of a test Service panics when it would use
-        // the Tailscale control plane. A test that reaches that plane by
-        // mistake thus fails at once. A case may set its own value.
-        cmd.env(TAILSCALE_PANIC_VARIABLE, "1");
         for (key, value) in &builder.env_vars {
             cmd.env(key, value);
         }
+        // A Tailscale node of a test Service panics when it would use
+        // the Tailscale control plane. A test that reaches that plane by
+        // mistake thus fails at once. The switch comes after the
+        // variables of a case, so no case can turn it off.
+        cmd.env(TAILSCALE_PANIC_VARIABLE, "1");
         let mut child = cmd.spawn().expect("spawn must succeed");
         let tracked = fixture_log::Tracked::child(&cmd, &child);
 

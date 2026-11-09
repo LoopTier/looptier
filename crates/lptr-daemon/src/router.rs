@@ -3279,7 +3279,7 @@ pub(crate) async fn settle_new_node(
                 status.get("BackendState").and_then(|v| v.as_str()) == Some("NoState")
             })
         });
-        if read.await != Some(true) {
+        if !matches!(read.await, Ok(Some(true))) {
             return;
         }
         tokio::time::sleep(LOGIN_POLL_STEP).await;
@@ -3293,28 +3293,39 @@ pub(crate) async fn settle_new_node(
 /// with `deadline` before it calls `read`. A task that enters late, for
 /// example behind a full blocking pool, thus makes no call of the node.
 /// The wait for the task ends at `deadline` too. The answer is `None`
-/// when the task entered late, when the wait passed the deadline, or
-/// when the task stopped.
+/// when the task entered late or when the wait passed the deadline. A
+/// task that stopped, for example by a panic of the read, gives its
+/// error.
 async fn read_before<T: Send + 'static>(
     deadline: tokio::time::Instant,
     read: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
+) -> Result<Option<T>, tokio::task::JoinError> {
     let task =
         tokio::task::spawn_blocking(move || (tokio::time::Instant::now() < deadline).then(read));
     match tokio::time::timeout_at(deadline, task).await {
-        Ok(Ok(answer)) => answer,
-        _ => None,
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(stopped)) => Err(stopped),
+        Err(_) => Ok(None),
     }
 }
 
 /// The live state word and the addresses of one stack, read before
 /// `deadline` ([`read_before`]).
+///
+/// A read that stopped gives the error state `error: the status read
+/// stopped: ...`. The key wait then fails at once with that cause.
 async fn state_and_ips_before(
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     deadline: tokio::time::Instant,
 ) -> Option<(String, Vec<String>)> {
     let stack = Arc::clone(stack);
-    read_before(deadline, move || state_and_ips_of(stack.as_ref())).await
+    match read_before(deadline, move || state_and_ips_of(stack.as_ref())).await {
+        Ok(read) => read,
+        Err(stopped) => Some((
+            format!("error: the status read stopped: {stopped}"),
+            Vec::new(),
+        )),
+    }
 }
 
 /// Read the state word and the addresses of one stack on this thread.
@@ -3340,6 +3351,8 @@ async fn live_state_and_ips(
 
 /// Whether the node of a stack holds a node key, read before
 /// `deadline` ([`read_before`]).
+///
+/// A read that stopped counts as no node key.
 async fn has_node_key_before(
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     deadline: tokio::time::Instant,
@@ -3354,6 +3367,7 @@ async fn has_node_key_before(
         })
     })
     .await
+    .unwrap_or(Some(false))
 }
 
 /// One update message of the login stream.
@@ -5788,6 +5802,14 @@ mod tests {
         no_state: bool,
         /// The first state read holds the blocking pool this long.
         block_pool_for: Option<Duration>,
+        /// The login call holds the blocking pool this long after it.
+        block_pool_after_login: Option<Duration>,
+        /// The end of the login holds the blocking pool this long after it.
+        block_pool_after_end: Option<Duration>,
+        /// The state reads panic from the login call on.
+        panic_after_login: bool,
+        /// The state reads panic from now on.
+        panicking: std::sync::atomic::AtomicBool,
         /// The count of state reads.
         state_reads: std::sync::atomic::AtomicUsize,
         /// The clock time of each state read.
@@ -5821,6 +5843,10 @@ mod tests {
                 stall_after_login: false,
                 no_state: false,
                 block_pool_for: None,
+                block_pool_after_login: None,
+                block_pool_after_end: None,
+                panic_after_login: false,
+                panicking: std::sync::atomic::AtomicBool::new(false),
                 state_reads: std::sync::atomic::AtomicUsize::new(0),
                 read_times: std::sync::Mutex::new(Vec::new()),
                 detail_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -5898,6 +5924,10 @@ mod tests {
             if self.stalling.load(std::sync::atomic::Ordering::SeqCst) {
                 self.wait_for_release();
             }
+            assert!(
+                !self.panicking.load(std::sync::atomic::Ordering::SeqCst),
+                "the state read panics in this test"
+            );
             self.state.lock().unwrap().clone()
         }
         fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
@@ -5933,6 +5963,14 @@ mod tests {
                 self.stalling
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            if self.panic_after_login {
+                self.panicking
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if let Some(hold) = self.block_pool_after_login {
+                // The next task waits behind this one in the blocking pool.
+                tokio::runtime::Handle::current().spawn_blocking(move || std::thread::sleep(hold));
+            }
             Ok(())
         }
         fn end_login_with_key(
@@ -5960,6 +5998,10 @@ mod tests {
             }
             if let Some(state) = &self.after_end {
                 *self.state.lock().unwrap() = state.clone();
+            }
+            if let Some(hold) = self.block_pool_after_end {
+                // The next task waits behind this one in the blocking pool.
+                tokio::runtime::Handle::current().spawn_blocking(move || std::thread::sleep(hold));
             }
             self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
@@ -6902,6 +6944,335 @@ mod tests {
             ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
         });
         let id = "tailscale-00112233445566a5";
+        let (daemon, _tmp) = key_daemon(&node, id);
+        let (close, closed) = tokio::sync::oneshot::channel::<()>();
+        let login = {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                serve_key(&daemon, async move {
+                    let _ = closed.await;
+                })
+                .await
+            })
+        };
+        until_stalled(&node).await;
+        let gone_at = std::time::Instant::now();
+        let _ = close.send(());
+        let cap = gone_at + Duration::from_secs(5);
+        while !login.is_finished() && std::time::Instant::now() < cap {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = gone_at.elapsed();
+        let free = daemon.profile_lock(id).try_lock().is_ok();
+        node.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(login.is_finished(), "the login ends while the read stalls");
+        assert!(
+            ended < Duration::from_millis(500),
+            "the login ends within 0.5 s of the close: {ended:?}"
+        );
+        assert!(free, "the lock of the profile is free");
+        let messages = login.await.expect("the login task");
+        assert!(messages.is_empty(), "no message: {messages:?}");
+        assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
+    }
+
+    /// A status read of the key wait loop that stops ends the login at
+    /// once, with the cause.
+    ///
+    /// Every state read after the login call panics. The wait loop reads
+    /// the error state of the stopped read, and the login fails at once
+    /// with that cause. The end of the login takes the cause too.
+    ///
+    /// Falsification: let `state_and_ips_before` map a stopped read to
+    /// no read. The loop then waits to the join deadline, and the time
+    /// assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_read_of_the_key_wait_loop_fails_the_login_at_once() {
+        let node = Arc::new(KeyStack {
+            panic_after_login: true,
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let (daemon, _tmp) = key_daemon(&node, "tailscale-00112233445566b2");
+        let started = tokio::time::Instant::now();
+        let messages = serve_key(&daemon, std::future::pending()).await;
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(1),
+            "the login fails at once: {waited:?}"
+        );
+        let (code, detail) = reply_detail(messages.last().cloned().expect("a final"));
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert!(
+            detail.starts_with("the status read stopped"),
+            "the reply names the stopped read: {detail}"
+        );
+        let calls = node.calls();
+        assert_eq!(calls.len(), 3, "login, end, clear: {calls:?}");
+        assert_eq!(calls[0], "login");
+        assert!(
+            calls[1].starts_with("end the status read stopped"),
+            "the end takes the cause: {calls:?}"
+        );
+        assert_eq!(calls[2], "clear");
+    }
+
+    /// Run a key login on `node` in paused time with one blocking
+    /// thread. One read of the login queues past the deadline.
+    ///
+    /// A hold of the double takes the blocking thread for two seconds. The
+    /// test waits until `ready` holds, so the read in question waits
+    /// behind the hold. The clock then moves one second past the join
+    /// deadline. The answer is the final reply, after the late read ran.
+    #[cfg(feature = "net-tailscale")]
+    fn login_with_a_late_read(
+        node: &Arc<KeyStack>,
+        id: &str,
+        ready: impl Fn(&KeyStack) -> bool,
+    ) -> ServerMsg {
+        let runtime = one_blocking_thread();
+        let (daemon, _tmp) = key_daemon(node, id);
+        let reply = runtime.block_on(async {
+            let login = {
+                let daemon = Arc::clone(&daemon);
+                tokio::spawn(async move { serve_key(&daemon, std::future::pending()).await })
+            };
+            let cap = std::time::Instant::now() + Duration::from_secs(10);
+            while !ready(node) {
+                assert!(
+                    std::time::Instant::now() < cap,
+                    "the login must reach its read"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+                tokio::task::yield_now().await;
+            }
+            // The login queues its next read behind the hold.
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            tokio::time::advance(crate::NETWORK_JOIN_DEADLINE + Duration::from_secs(1)).await;
+            let messages = login.await.expect("the login task");
+            // The late read runs before this task on the one thread.
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("the pool drains");
+            messages.last().cloned().expect("a final")
+        });
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        reply
+    }
+
+    /// A node-key read that enters its thread past the deadline reads
+    /// nothing of the node.
+    ///
+    /// The node reads `joining`, and the first state read holds the
+    /// blocking thread. The node-key read queues behind the hold and
+    /// enters past the deadline. The login fails with the deadline
+    /// error and reads no status detail.
+    ///
+    /// Falsification: run the read of `has_node_key_before` as a plain
+    /// blocking task with no clock check. The late read then reads the
+    /// node, and the read count assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[test]
+    fn a_node_key_read_that_enters_past_the_deadline_reads_nothing() {
+        let node = Arc::new(KeyStack {
+            state: std::sync::Mutex::new(lptr_transport::stack::StackState::Joining),
+            block_pool_for: Some(Duration::from_secs(2)),
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let reply = login_with_a_late_read(&node, "tailscale-00112233445566b3", |node| {
+            node.state_reads.load(std::sync::atomic::Ordering::SeqCst) > 0
+        });
+        let (code, detail) = reply_detail(reply);
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert_eq!(detail, late_login(Some("joining")));
+        assert_eq!(
+            node.detail_reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the late node-key read makes no call of the node"
+        );
+        assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
+    }
+
+    /// A read of the key wait loop that enters its thread past the
+    /// deadline reads nothing of the node.
+    ///
+    /// The login call holds the blocking thread after it. The first read
+    /// of the wait loop queues behind the hold and enters past the
+    /// deadline. The login then ends the key login and fails, with one
+    /// state read only: the one before the login call.
+    ///
+    /// Falsification: run the read of the wait loop in `serve_key_login`
+    /// as a plain blocking task with no clock check. The late read then
+    /// reads the node, and the read count assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[test]
+    fn a_wait_loop_read_that_enters_past_the_deadline_reads_nothing() {
+        let node = Arc::new(KeyStack {
+            block_pool_after_login: Some(Duration::from_secs(2)),
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let reply = login_with_a_late_read(&node, "tailscale-00112233445566b4", |node| {
+            !node.calls().is_empty()
+        });
+        let (code, detail) = reply_detail(reply);
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert_eq!(detail, NOT_JOINED);
+        assert_eq!(
+            node.state_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the late loop read makes no call of the node"
+        );
+        assert_eq!(node.calls(), ["login", "end -", "clear"]);
+    }
+
+    /// A late read of the join wait after the key end reads nothing of
+    /// the node.
+    ///
+    /// The node joins, and the end of the login holds the blocking
+    /// thread after it. The read of `wait_until_joined` queues behind the
+    /// hold and enters past the deadline. The login fails with two state
+    /// reads only. One comes before the login call, one from the wait
+    /// loop.
+    ///
+    /// Falsification: run the read of `wait_until_joined` as a plain
+    /// blocking task with no clock check. The late read then reads the
+    /// node, and the read count assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[test]
+    fn a_join_wait_read_that_enters_past_the_deadline_reads_nothing() {
+        let node = Arc::new(KeyStack {
+            block_pool_after_end: Some(Duration::from_secs(2)),
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let reply = login_with_a_late_read(&node, "tailscale-00112233445566b5", |node| {
+            node.ended.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        let (code, detail) = reply_detail(reply);
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert_eq!(detail, NOT_JOINED);
+        assert_eq!(
+            node.state_reads.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the late join read makes no call of the node"
+        );
+        assert_eq!(node.calls(), ["login", "end -", "clear"]);
+    }
+
+    /// A settle read that enters its thread past the deadline reads
+    /// nothing of the node.
+    ///
+    /// The login starts the node of the profile, and a hold takes the
+    /// one blocking thread. The first settle read queues behind the
+    /// hold. The clock then moves past the join deadline, and the login
+    /// fails with the deadline error. The hold goes next, and the queued
+    /// read enters past the deadline. It reads no status detail.
+    ///
+    /// Falsification: run the read of `settle_new_node` as a plain
+    /// blocking task with no clock check. The late read then reads the
+    /// node, and the read count assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[test]
+    fn a_settle_read_that_enters_past_the_deadline_reads_nothing() {
+        let runtime = one_blocking_thread();
+        let node = Arc::new(KeyStack {
+            no_state: true,
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let id = "tailscale-00112233445566b6";
+        let (daemon, _tmp) = key_profile(id);
+        let stack: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::clone(&node) as _;
+        daemon.set_rejoin_result(id, Ok(stack));
+        let reply = runtime.block_on(async {
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hold = hold_the_blocking_thread(Arc::clone(&release)).await;
+            let login = {
+                let daemon = Arc::clone(&daemon);
+                tokio::spawn(async move { serve_key(&daemon, std::future::pending()).await })
+            };
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(crate::NETWORK_JOIN_DEADLINE + Duration::from_secs(1)).await;
+            let messages = login.await.expect("the login task");
+            release.store(true, std::sync::atomic::Ordering::SeqCst);
+            hold.await.expect("the hold ends");
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("the pool drains");
+            messages.last().cloned().expect("a final")
+        });
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        let (code, detail) = reply_detail(reply);
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert_eq!(detail, late_login(None));
+        assert_eq!(
+            node.detail_reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the late settle read makes no call of the node"
+        );
+        assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
+    }
+
+    /// A client that goes during the settle wait ends the login at once.
+    ///
+    /// The login starts the node of the profile, and the node reads
+    /// `NoState` at every read. The client goes one second into the
+    /// settle wait. The login ends then, with no message, and the lock
+    /// of the profile is free.
+    ///
+    /// Falsification: run the settle wait in `start_login` without the
+    /// client. The wait then runs to the join deadline, and the time
+    /// assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_goes_during_the_settle_wait_ends_the_login() {
+        let node = Arc::new(KeyStack {
+            no_state: true,
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let id = "tailscale-00112233445566b7";
+        let (daemon, _tmp) = key_profile(id);
+        let stack: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::clone(&node) as _;
+        daemon.set_rejoin_result(id, Ok(stack));
+        let started = tokio::time::Instant::now();
+        let messages = serve_key(&daemon, tokio::time::sleep(Duration::from_secs(1))).await;
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(1500),
+            "the login ends within 0.5 s of the close: {waited:?}"
+        );
+        assert!(messages.is_empty(), "no message: {messages:?}");
+        assert!(
+            daemon.profile_lock(id).try_lock().is_ok(),
+            "the lock of the profile is free"
+        );
+        assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
+    }
+
+    /// A client that goes during a stalled node-key read ends the login
+    /// at once. The lock goes with it.
+    ///
+    /// The node reads `joining`, and its node-key read stalls on its
+    /// thread. The client then goes. The login ends with no message and
+    /// no login call, and the lock of the profile is free again.
+    ///
+    /// Falsification: run the node-key read in `start_login` without
+    /// the client. The login then waits for the stalled read, and the
+    /// end assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_goes_during_a_stalled_node_key_read_frees_the_lock() {
+        let node = Arc::new(KeyStack {
+            state: std::sync::Mutex::new(lptr_transport::stack::StackState::Joining),
+            stall_detail: true,
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let id = "tailscale-00112233445566b8";
         let (daemon, _tmp) = key_daemon(&node, id);
         let (close, closed) = tokio::sync::oneshot::channel::<()>();
         let login = {

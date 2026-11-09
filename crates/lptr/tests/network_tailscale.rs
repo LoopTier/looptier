@@ -1780,22 +1780,25 @@ impl HeadscaleFixture {
 /// The test reads the environment of the running Service from `/proc`.
 ///
 /// Falsification: drop the `cmd.env` call of the panic switch in
-/// `ServiceProcess::start_inner`. The environment then lacks the
-/// variable, and the assertion goes RED.
+/// `ServiceProcess::start_inner`, or misspell the name of the switch in
+/// the harness. The environment then lacks the variable, and the
+/// assertion goes RED.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_test_service_carries_the_control_plane_panic_switch() {
+fn lan_a_test_service_carries_the_control_plane_panic_switch() {
     let tmp = tempfile::TempDir::new().expect("the data directory must exist");
     let service = ServiceProcess::builder(tmp.path())
         .without_local_discovery()
         .start();
     let environ = std::fs::read(format!("/proc/{}/environ", service.pid()))
         .expect("the environment of the Service must be readable");
-    let wanted = format!("{}=1", common::TAILSCALE_PANIC_VARIABLE);
+    // The literal name, not the constant of the harness: a wrong name
+    // in the harness then fails here.
+    let wanted = b"TS_PANIC_IF_HIT_MAIN_CONTROL=1";
     assert!(
         environ
             .split(|byte| *byte == 0)
-            .any(|entry| entry == wanted.as_bytes()),
-        "the Service carries {wanted}"
+            .any(|entry| entry == wanted.as_slice()),
+        "the Service carries TS_PANIC_IF_HIT_MAIN_CONTROL=1"
     );
 }

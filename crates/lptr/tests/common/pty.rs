@@ -211,6 +211,9 @@ impl PtyClient {
             .env("LANG", "C")
             .env("TERM", "xterm-256color")
             .env_remove("LPTR_DETACH_KEYS")
+            // A client writes log lines to stderr under `RUST_LOG`. A
+            // case sets the variable itself.
+            .env_remove("RUST_LOG")
             .stdin(stdin)
             .stdout(stdout)
             .stderr(stdio());
