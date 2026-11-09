@@ -101,6 +101,15 @@ enum Command {
         #[command(subcommand)]
         action: FileAction,
     },
+    /// Register the coding agents of a Point and read their state.
+    ///
+    /// Example: `lptr agent add codex-work --type codex --name "Codex (work)"`.
+    Agent {
+        #[command(subcommand)]
+        /// The action. The box keeps the size of the command small: the
+        /// typed fields of `add` and `set` take room.
+        action: Box<commands::agent::AgentAction>,
+    },
     /// Run the session holder of this Point.
     ///
     /// The Service starts the holder at the first request that needs
@@ -1154,6 +1163,9 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
         if group.get_name() == "network" {
             return localize_network_help(group, cat);
         }
+        if group.get_name() == "agent" {
+            return commands::agent::localize_help(group, cat);
+        }
         if group.get_name() != "service" {
             return group;
         }
@@ -1804,6 +1816,9 @@ fn main() {
                 with_point_note(&cat, &point, result)
             }
         },
+        Command::Agent { action } => {
+            process::exit(commands::agent::run(&cat, &data_dir, *action, agent_usage))
+        }
         Command::Process { action } => match action {
             ProcessAction::List { kind, json, watch } => {
                 let params = encode_body(&ProcessListParams {
@@ -2565,6 +2580,11 @@ fn clipboard_set_source(
 /// code 2.
 fn clipboard_usage(action: &str, message: String) -> ! {
     action_usage("clipboard", action, message)
+}
+
+/// Stop one `agent` action with a usage error in the clap format, code 2.
+fn agent_usage(action: &str, message: String) -> ! {
+    action_usage("agent", action, message)
 }
 
 /// Stop one action of a command group with a usage error in the clap

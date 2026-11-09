@@ -790,6 +790,27 @@ impl Catalog {
         args.insert("name", FluentValue::from(name));
         strip_bidi(&self.loader.get_args_concrete("msg-process-stopped", args))
     }
+    /// The line of `agent add`: the ID, the type word, and the
+    /// availability word.
+    pub fn agent_added(&self, id: &str, agent_type: &str, state: &str) -> String {
+        self.get3(
+            "msg-agent-added",
+            "id",
+            id,
+            "type",
+            agent_type,
+            "state",
+            state,
+        )
+    }
+    /// The line of `agent set`: the names of the changed fields.
+    pub fn agent_changed(&self, fields: &str) -> String {
+        self.get1("msg-agent-changed", "fields", fields)
+    }
+    /// The line of `agent remove`.
+    pub fn agent_removed(&self, id: &str) -> String {
+        self.get1("msg-agent-removed", "id", id)
+    }
     /// Message that names the process and its own exit code.
     ///
     /// `id` is the process ID, and `code` is the exit code of the
@@ -1257,7 +1278,71 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "msg-agent-help",
+    "msg-agent-list-help",
+    "msg-agent-show-help",
+    "msg-agent-add-help",
+    "msg-agent-set-help",
+    "msg-agent-remove-help",
+    "msg-agent-point-help",
+    "msg-agent-id-help",
+    "msg-agent-type-help",
+    "msg-agent-name-help",
+    "msg-agent-exec-help",
+    "msg-agent-arg-help",
+    "msg-agent-env-help",
+    "msg-agent-no-args-help",
+    "msg-agent-no-env-help",
+    "msg-agent-json-help",
+    "msg-agent-network-help",
+    "msg-agent-codex-home-help",
+    "msg-agent-profile-help",
+    "msg-agent-config-dir-help",
+    "msg-agent-permission-mode-help",
+    "msg-agent-agent-dir-help",
+    "msg-agent-session-dir-help",
+    "msg-agent-provider-help",
+    "msg-agent-thinking-help",
+    "msg-agent-config-file-help",
+    "msg-agent-added",
+    "msg-agent-changed",
+    "msg-agent-removed",
+    "msg-agent-none",
+    "header-agent",
+    "header-agent-name",
+    "header-availability",
+    "header-version",
+    "label-agent-id",
+    "label-executable",
+    "label-agent-codex-home",
+    "label-agent-profile",
+    "label-agent-config-dir",
+    "label-agent-permission-mode",
+    "label-agent-agent-dir",
+    "label-agent-session-dir",
+    "label-agent-provider",
+    "label-agent-thinking",
+    "label-agent-config-file",
+    "label-arguments",
+    "label-environment",
+    "label-availability",
+    "error-agent-duplicate",
+    "error-agent-duplicate-name",
+    "error-agent-unknown",
+    "error-agent-busy",
+    "error-agent-unknown-type",
+    "error-agent-invalid-params",
+    "error-agent-registry-invalid",
+    "usage-agent-id",
+    "usage-agent-custom-exec",
+    "usage-agent-exec-absolute",
+    "usage-agent-foreign-field",
+    "usage-agent-select",
+    "usage-agent-env-form",
+    "usage-agent-env-repeat",
+    "usage-agent-set-no-field",
+];
 
 /// Collect the message keys of one Fluent catalog.
 ///
