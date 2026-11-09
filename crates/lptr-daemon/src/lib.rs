@@ -6450,11 +6450,13 @@ fn bounded_purpose(purpose: &str) -> String {
 
 /// Run the read/write loop for an established linked session.
 ///
-/// Both inbound and outbound sessions call this function. The task:
-/// - reads frames from the TLS stream and dispatches them through the mux
-/// - auto-replies to inbound PINGs with PONGs
-/// - accepts [`SessionCmd`] commands to send outbound PINGs
-/// - deregisters the session from the table on close, error, or violation
+/// Both inbound and outbound sessions call this function. The task does
+/// four things:
+///
+/// - It reads frames from the TLS stream and dispatches them through the mux.
+/// - It answers each inbound PING with a PONG.
+/// - It accepts [`SessionCmd`] commands to send outbound PINGs.
+/// - It removes the session from the table on close, error, or violation.
 ///
 /// The caller captures both values from one Session before registration can change.
 /// Pass `(session.id(), session.established_at())` as the third argument.
@@ -7598,9 +7600,10 @@ pub enum DialError {
     NoAddress,
     /// The connection to the peer failed.
     ///
-    /// The TCP connect failed, the connection closed during the handshake,
-    /// the listener selected no application protocol, or the handshake ran
-    /// past its deadline. A listener of the retired protocol version closes
+    /// One of four events occurred. The TCP connect failed, or the
+    /// connection closed during the handshake. The listener selected no
+    /// application protocol, or the handshake ran past its deadline. A
+    /// listener of the retired protocol version closes
     /// the connection before any TLS byte, and the dialer reports it here.
     ConnectFailed(String),
     /// The listener refused this device.
@@ -7697,9 +7700,9 @@ pub enum ReverseGrantError {
 /// dial admits only a key that derives the recorded Device ID. No
 /// person acts at the peer, and no request appears there.
 ///
-/// The call uses the open Session, or dials the peer in the order of
-/// the dial walk, behind the dial gate of the Point. It then opens the
-/// `grant` stream. The peer checks its
+/// The call uses the open Session, or it dials the peer in the order of
+/// the dial walk. The dial runs behind the dial gate of the Point. The
+/// call then opens the `grant` stream. The peer checks its
 /// own grant of this Point, writes its control-link marker, and answers.
 /// This Point writes the grant of the peer on that answer, and on
 /// nothing else.
@@ -7857,10 +7860,10 @@ pub async fn dial_peer_by_id(
 
 /// Dial a specific linked peer by Device ID.
 ///
-/// Checks that the peer is in the trust store, resolves an address from the
-/// discovery cache and the hint store, opens a connection, runs the TLS
-/// handshake with the target policy, inserts the session into the table, and
-/// spawns the shared session task.
+/// The call checks that the peer is in the trust store. It resolves an
+/// address from the discovery cache and the hint store, and it opens a
+/// connection. It runs the TLS handshake with the target policy. It then
+/// inserts the session into the table and spawns the shared session task.
 ///
 /// The call takes no dial gate. A command of the Service dials through
 /// `router::gated_session`, which takes the gate of the Point first.

@@ -3668,7 +3668,7 @@ where
 ///
 /// The end of the login drops the key on the node ([`end_key_login`]).
 /// A login counts as joined only when the node reads `joined` again
-/// after that end, within the join deadline of the start. The answer is
+/// after that end. That read comes within the join deadline of the start. The answer is
 /// the final reply, or `None` when the client went.
 ///
 /// Every status read runs under the join deadline, and no read starts
