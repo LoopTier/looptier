@@ -121,6 +121,8 @@ lptr-identity = { path = "../lptr-identity" }
 lptr-log = { path = "../lptr-log", features = ["test-util"] }
 # The transfer tests corrupt one chunk and hold a read on the Target.
 lptr-cap-files = { path = "../lptr-cap-files", features = ["test-hooks"] }
+# The remote agent cases read the answer bodies of the Target.
+lptr-cap-agent = { path = "../lptr-cap-agent", features = ["test-hooks"] }
 # The silent put case lowers the end bound of a put in the Service.
 lptr-daemon = { path = "../lptr-daemon", default-features = false, features = ["test-util"] }
 lptr-proto = { path = "../lptr-proto" }

@@ -35,7 +35,7 @@ const NO_VALUE: &str = "-";
 /// The `agent` actions.
 #[derive(Subcommand)]
 pub enum AgentAction {
-    /// List the Agents of a Point with their availability.
+    /// List the Agents of a Point.
     ///
     /// Example: `lptr agent list <point> --json`.
     #[command(override_usage = "lptr agent list [<point>] [--network <name>] [--json]")]
@@ -51,7 +51,7 @@ pub enum AgentAction {
         #[arg(long)]
         json: bool,
     },
-    /// Show one Agent of a Point with its fields and its availability.
+    /// Show one Agent of a Point.
     ///
     /// Example: `lptr agent show <point> codex-work`.
     #[command(override_usage = "lptr agent show [<point>] <id> [--network <name>] [--json]")]
@@ -71,7 +71,7 @@ pub enum AgentAction {
         #[arg(long)]
         json: bool,
     },
-    /// Add an Agent to the registry of a Point.
+    /// Add an Agent to a Point.
     ///
     /// Example: `lptr agent add codex-work --type codex --name "Codex (work)"
     /// --profile work`.
@@ -136,7 +136,7 @@ pub enum AgentAction {
         #[arg(long, value_name = "name")]
         network: Option<String>,
     },
-    /// Remove one Agent from the registry of a Point.
+    /// Remove an Agent from a Point.
     ///
     /// Example: `lptr agent remove codex-work`.
     #[command(override_usage = "lptr agent remove [<point>] <id> [--network <name>]")]

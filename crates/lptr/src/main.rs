@@ -101,7 +101,7 @@ enum Command {
         #[command(subcommand)]
         action: FileAction,
     },
-    /// Register the coding agents of a Point and read their state.
+    /// The coding agents of a Point.
     ///
     /// Example: `lptr agent add codex-work --type codex --name "Codex (work)"`.
     Agent {

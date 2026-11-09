@@ -1132,3 +1132,86 @@ fn a_broken_file_fails_every_command_and_stays() {
     assert!(registry_temp_files(point.dir()).is_empty());
     assert_eq!(registry_bytes(point.dir()).expect("the file"), broken);
 }
+
+/// The JSON documents of `list` and `show` hold the fields of the table.
+///
+/// `list --json` holds `agents` with `id`, `type`, `name`, and the four
+/// keys of `availability`. `show --json` holds the keys `id`, `type`,
+/// `name`, `exec`, `fields`, `args`, `env`, `created`, and
+/// `availability`. On the own Point `env` holds the value, and the
+/// human form names the key only.
+///
+/// Falsification: drop the `exec` key from the show document. The key
+/// list then differs, and the test goes RED.
+#[test]
+fn list_and_show_json_have_the_table_fields() {
+    let point = Point::start();
+    ok_line(
+        &point,
+        &[
+            "add",
+            "codex-work",
+            "--type",
+            "codex",
+            "--name",
+            "Codex (work)",
+            "--profile",
+            "work",
+            "--arg",
+            "--x",
+            "--env",
+            "TOKEN=secret-1",
+        ],
+        "added \"codex-work\" (codex, available)",
+    );
+    let list = point.agent(&["list", "--json"]);
+    let document: serde_json::Value =
+        serde_json::from_slice(&list.stdout).expect("one JSON document");
+    let row = &document["agents"][0];
+    let keys: Vec<&String> = row.as_object().expect("a row").keys().collect();
+    assert_eq!(keys, ["availability", "id", "name", "type"]);
+    assert_eq!(row["id"], "codex-work");
+    assert_eq!(row["type"], "codex");
+    assert_eq!(row["name"], "Codex (work)");
+    let path = point.fakes.path_of("codex").display().to_string();
+    assert_eq!(
+        row["availability"],
+        serde_json::json!({
+            "state": "available",
+            "path": path,
+            "version": "fake codex 1.0",
+            "cause": null,
+        })
+    );
+
+    let show = point.agent(&["show", "codex-work", "--json"]);
+    let document: serde_json::Value =
+        serde_json::from_slice(&show.stdout).expect("one JSON document");
+    let keys: Vec<&String> = document.as_object().expect("a document").keys().collect();
+    assert_eq!(
+        keys,
+        [
+            "args",
+            "availability",
+            "created",
+            "env",
+            "exec",
+            "fields",
+            "id",
+            "name",
+            "type"
+        ]
+    );
+    assert_eq!(document["env"], serde_json::json!({ "TOKEN": "secret-1" }));
+    assert_eq!(document["exec"], serde_json::Value::Null);
+    assert_eq!(document["fields"], serde_json::json!({ "profile": "work" }));
+    assert_eq!(document["args"], serde_json::json!(["--x"]));
+    let created = document["created"].as_str().expect("the created text");
+    assert!(created.ends_with(" UTC"), "{created}");
+    let human = point.agent(&["show", "codex-work"]);
+    let (stdout, _) = texts(&human);
+    assert!(
+        stdout.contains("TOKEN") && !stdout.contains("secret-1"),
+        "{stdout}"
+    );
+}

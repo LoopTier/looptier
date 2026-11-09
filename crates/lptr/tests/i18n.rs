@@ -2000,3 +2000,180 @@ fn tailscale_login_keys_in_every_locale() {
         format!("Log in at: {url}")
     );
 }
+
+/// The header of the block of the agent commands.
+const AGENT_KEYS_HEADER: &str = "# -- The agent commands --";
+
+/// The catalog keys of the agent commands.
+const AGENT_KEYS: &[&str] = &[
+    "msg-agent-help",
+    "msg-agent-list-help",
+    "msg-agent-show-help",
+    "msg-agent-add-help",
+    "msg-agent-set-help",
+    "msg-agent-remove-help",
+    "msg-agent-point-help",
+    "msg-agent-id-help",
+    "msg-agent-type-help",
+    "msg-agent-name-help",
+    "msg-agent-exec-help",
+    "msg-agent-arg-help",
+    "msg-agent-env-help",
+    "msg-agent-no-args-help",
+    "msg-agent-no-env-help",
+    "msg-agent-json-help",
+    "msg-agent-network-help",
+    "msg-agent-codex-home-help",
+    "msg-agent-profile-help",
+    "msg-agent-config-dir-help",
+    "msg-agent-permission-mode-help",
+    "msg-agent-agent-dir-help",
+    "msg-agent-session-dir-help",
+    "msg-agent-provider-help",
+    "msg-agent-thinking-help",
+    "msg-agent-config-file-help",
+    "msg-agent-added",
+    "msg-agent-changed",
+    "msg-agent-removed",
+    "msg-agent-none",
+    "header-agent",
+    "header-agent-name",
+    "header-availability",
+    "header-version",
+    "label-agent-id",
+    "label-executable",
+    "label-agent-codex-home",
+    "label-agent-profile",
+    "label-agent-config-dir",
+    "label-agent-permission-mode",
+    "label-agent-agent-dir",
+    "label-agent-session-dir",
+    "label-agent-provider",
+    "label-agent-thinking",
+    "label-agent-config-file",
+    "label-arguments",
+    "label-environment",
+    "label-availability",
+    "error-agent-duplicate",
+    "error-agent-duplicate-name",
+    "error-agent-unknown",
+    "error-agent-busy",
+    "error-agent-unknown-type",
+    "error-agent-invalid-params",
+    "error-agent-registry-invalid",
+    "usage-agent-id",
+    "usage-agent-custom-exec",
+    "usage-agent-exec-absolute",
+    "usage-agent-foreign-field",
+    "usage-agent-select",
+    "usage-agent-env-form",
+    "usage-agent-env-repeat",
+    "usage-agent-set-no-field",
+    "usage-agent-size",
+];
+
+/// Run one `lptr agent` command under one locale, with an empty CLI
+/// config and no `LPTR_POINT`.
+fn agent_in_locale(
+    data: &std::path::Path,
+    config: &std::path::Path,
+    locale: &str,
+    args: &[&str],
+) -> std::process::Output {
+    lptr_cmd(data)
+        .env("LPTR_CONFIG_DIR", config)
+        .env_remove("LPTR_POINT")
+        .env("LC_ALL", locale)
+        .env("LANG", locale)
+        .arg("agent")
+        .args(args)
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("the command runs")
+}
+
+/// The keys of the agent commands exist in the 16 locales, and an
+/// unsupported locale shows English.
+///
+/// The English block holds the listed keys and no other key. Each of the
+/// 15 other launch locales holds each key, unless the key waits for its
+/// translation. Under `fi_FI` the no-entry line of `agent list` is the
+/// English line. The JSON keys, the type words, and the availability
+/// words stay English under a launch locale.
+///
+/// The strict form of the locale clause is
+/// `pending_translation_list_is_empty`. It passes after the translation
+/// step, together with the 智能体 line of `zh-Hans`.
+///
+/// Falsification: remove `msg-agent-none` from the English catalog. The
+/// block assertion goes RED.
+#[test]
+fn agent_keys_in_every_locale() {
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let english = std::fs::read_to_string(locales_dir.join("en").join("lptr.ftl"))
+        .expect("read the English catalog");
+    let listed: std::collections::BTreeSet<String> =
+        AGENT_KEYS.iter().map(|key| key.to_string()).collect();
+    assert_eq!(
+        block_keys(&english, AGENT_KEYS_HEADER),
+        listed,
+        "the English block of the agent commands holds the listed keys"
+    );
+    let mut checked = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in AGENT_KEYS {
+            if lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key) {
+                continue;
+            }
+            assert!(keys.contains(*key), "{locale} misses {key}");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+
+    let fakes = common::agents::FakeAgents::with_all();
+    let data = TempDir::new().expect("the data folder");
+    let config = TempDir::new().expect("the config folder");
+    let _service = common::ServiceProcess::builder(data.path())
+        .env("PATH", &fakes.bin().display().to_string())
+        .env("HOME", &fakes.home().display().to_string())
+        .without_local_discovery()
+        .start();
+    let cat = lptr::i18n::Catalog::english();
+    let empty = agent_in_locale(data.path(), config.path(), "fi_FI.UTF-8", &["list"]);
+    assert_eq!(empty.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&empty.stdout).trim_end(),
+        cat.get("msg-agent-none"),
+        "the unsupported locale shows the English no-entry line"
+    );
+    let added = agent_in_locale(
+        data.path(),
+        config.path(),
+        "de_DE.UTF-8",
+        &["add", "a-1", "--type", "codex", "--name", "A"],
+    );
+    assert_eq!(added.status.code(), Some(0), "{added:?}");
+    let listed = agent_in_locale(
+        data.path(),
+        config.path(),
+        "de_DE.UTF-8",
+        &["list", "--json"],
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).expect("the list is one JSON document");
+    let row = &document["agents"][0];
+    assert_eq!(row["type"], "codex", "the type word stays English");
+    assert_eq!(
+        row["availability"]["state"], "available",
+        "the availability word stays English"
+    );
+    let keys: Vec<&String> = row.as_object().expect("a row").keys().collect();
+    assert_eq!(keys, ["availability", "id", "name", "type"]);
+}

@@ -9,9 +9,97 @@
 
 mod common;
 
-use common::agents::FakeAgents;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use common::agents::{FakeAgents, registry, registry_ids};
 use common::default_point::run_in;
-use common::services::{Fixture, Output};
+use common::log_sink::LogSink;
+use common::services::{Fixture, Output, controller_name};
+
+/// The bound of one remote command.
+///
+/// The bound is the 5 s of the spec plus the settle of the link.
+const REMOTE_BOUND: Duration = Duration::from_secs(15);
+
+/// The bound of the refusal of a Point without a grant.
+const REFUSAL_BOUND: Duration = Duration::from_secs(5);
+
+/// One linked pair with the fake `codex` on the search of the Target
+/// alone, and an empty CLI config.
+struct Pair {
+    /// The Target and the Controller.
+    fixture: Fixture,
+    /// The fake agents of the Target.
+    _fakes: FakeAgents,
+    /// The parent of the empty CLI config folder.
+    configs: tempfile::TempDir,
+}
+
+impl Pair {
+    /// Start the pair.
+    async fn start() -> Self {
+        let fixture = Fixture::start(1).await;
+        let fakes = FakeAgents::new();
+        fakes.write("codex");
+        fixture.target.daemon().agent().set_search(fakes.search());
+        fixture.controllers[0]
+            .daemon()
+            .agent()
+            .set_search(lptr_cap_agent::probe::SearchEnv::default());
+        Self {
+            fixture,
+            _fakes: fakes,
+            configs: tempfile::TempDir::new().expect("the config folder"),
+        }
+    }
+
+    /// The empty CLI config folder.
+    fn config(&self) -> std::path::PathBuf {
+        self.configs.path().join("empty")
+    }
+
+    /// The data folder of the Target.
+    fn target_dir(&self) -> &Path {
+        self.fixture.target.dir()
+    }
+
+    /// Run one `agent` command on the Controller against the Target. The
+    /// Point goes after the action word.
+    async fn remote(&self, action: &str, rest: &[&str]) -> Output {
+        let target = self.fixture.target_prefix();
+        let mut args = vec!["agent", action, target.as_str()];
+        args.extend_from_slice(rest);
+        run_in(
+            self.fixture.controllers[0].dir(),
+            &self.config(),
+            &[],
+            &args,
+        )
+        .await
+    }
+
+    /// Run one `agent` command on the Target without a Point.
+    async fn local(&self, action: &str, rest: &[&str]) -> Output {
+        let mut args = vec!["agent", action];
+        args.extend_from_slice(rest);
+        run_in(self.target_dir(), &self.config(), &[], &args).await
+    }
+}
+
+/// Check that a remote run and a local run gave the same output.
+fn same_output(remote: &Output, local: &Output, what: &str) {
+    assert_eq!(
+        remote.code, local.code,
+        "{what}: {} | {}",
+        remote.stderr, local.stderr
+    );
+    assert_eq!(
+        remote.stdout_text(),
+        local.stdout_text(),
+        "{what}: the remote output equals the local output"
+    );
+}
 
 /// The IDs of the rows of `agent list`, without the header.
 fn listed_ids(output: &Output) -> Vec<String> {
@@ -146,4 +234,294 @@ async fn lan_the_point_comes_from_the_source_chain_then_the_own_point() {
         "the invalid_params line names network: {}",
         network.stderr
     );
+}
+
+/// The five commands run on the controlled Point.
+///
+/// The Controller adds `codex-work` on the Target within the bound, then
+/// lists, shows, changes, and removes it. After each step the file of the
+/// Target holds the entry, the new profile, and then no entry. Each remote
+/// output equals the output of the local form on the Target, byte for
+/// byte. The Controller holds no registry file. The Target log holds the
+/// three change lines with the ID and the short ID of the Controller.
+///
+/// Falsification: drop the `env_keys` mapping of the relay, and let
+/// `show` take the values of the Controller. The show outputs then
+/// differ, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_the_five_commands_run_on_the_controlled_point() {
+    let log = LogSink::install();
+    let pair = Pair::start().await;
+    let add = [
+        "codex-work",
+        "--type",
+        "codex",
+        "--name",
+        "W",
+        "--codex-home",
+        "/tmp/h",
+    ];
+
+    let start = Instant::now();
+    let remote = pair.remote("add", &add).await;
+    let took = start.elapsed();
+    assert_eq!(remote.code, 0, "{}", remote.stderr);
+    assert!(took < REMOTE_BOUND, "the add took {took:?}");
+    assert_eq!(registry_ids(pair.target_dir()), ["codex-work"]);
+    let file = registry(pair.target_dir()).expect("the file of the Target");
+    assert_eq!(file["agents"][0]["fields"]["home"], "/tmp/h");
+    assert_eq!(pair.local("remove", &["codex-work"]).await.code, 0);
+    let local = pair.local("add", &add).await;
+    same_output(&remote, &local, "add");
+
+    let remote = pair.remote("list", &[]).await;
+    let local = pair.local("list", &[]).await;
+    same_output(&remote, &local, "list");
+    assert!(
+        remote.stdout_text().contains("fake codex 1.0"),
+        "{}",
+        remote.stdout_text()
+    );
+
+    let remote = pair.remote("show", &["codex-work"]).await;
+    let local = pair.local("show", &["codex-work"]).await;
+    same_output(&remote, &local, "show");
+
+    let remote = pair.remote("set", &["codex-work", "--profile", "p"]).await;
+    assert_eq!(remote.stdout_text().trim_end(), "changed: profile");
+    let file = registry(pair.target_dir()).expect("the file of the Target");
+    assert_eq!(file["agents"][0]["fields"]["profile"], "p");
+    let local = pair.local("set", &["codex-work", "--profile", "p"]).await;
+    same_output(&remote, &local, "set");
+
+    let remote = pair.remote("remove", &["codex-work"]).await;
+    assert!(
+        registry_ids(pair.target_dir()).is_empty(),
+        "the entry is gone"
+    );
+    assert_eq!(pair.local("add", &add).await.code, 0);
+    let local = pair.local("remove", &["codex-work"]).await;
+    same_output(&remote, &local, "remove");
+
+    let controller = &pair.fixture.controllers[0];
+    assert!(
+        registry(controller.dir()).is_none(),
+        "the Controller holds no registry file"
+    );
+    let short = controller.short_id();
+    for line in ["agent added", "agent changed", "agent removed"] {
+        let lines = log.lines_with(&format!("{line}: codex-work (controller {short})"));
+        assert_eq!(lines.len(), 1, "one {line} line of the stream: {lines:?}");
+    }
+}
+
+/// A Controller without a grant gets `no_grant` within 5 s.
+///
+/// The Target keeps the record of the Controller with a control link and
+/// revokes its grant. `agent list <target>` and `agent add <target>` each
+/// exit 1 with the `no_grant` line within the bound. The Target holds no
+/// registry file. Its debug log holds one `link refused` line with the
+/// purpose `agent` and the code `no_grant` per command.
+///
+/// Falsification: let the gate admit the agent stream without a grant.
+/// The list then exits 0, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_a_point_without_a_grant_gets_no_grant() {
+    let log = LogSink::install_with("info,lptr_daemon=debug");
+    let pair = Pair::start().await;
+    let controller = &pair.fixture.controllers[0];
+    pair.fixture
+        .target
+        .seed_record(controller, true, true, &controller_name(0));
+    let prefix = controller.device_id().full()[..12].to_string();
+    let revoked = run_in(
+        pair.target_dir(),
+        &pair.config(),
+        &[],
+        &["grant", "revoke", &prefix],
+    )
+    .await;
+    assert_eq!(revoked.code, 0, "the revoke: {}", revoked.stderr);
+    let refused = lptr::i18n::Catalog::english().get("error-no-grant");
+    let refusals = || {
+        log.lines_with("link refused")
+            .into_iter()
+            .filter(|line| line.contains("agent") && line.contains("no_grant"))
+            .count()
+    };
+
+    let start = Instant::now();
+    let list = pair.remote("list", &[]).await;
+    let took = start.elapsed();
+    assert_eq!(list.code, 1, "{}", list.stderr);
+    assert!(
+        list.stderr.contains(&refused),
+        "the no_grant line: {}",
+        list.stderr
+    );
+    assert!(took < REFUSAL_BOUND, "the refusal took {took:?}");
+    assert_eq!(refusals(), 1, "one refusal line of the list");
+
+    let start = Instant::now();
+    let add = pair
+        .remote("add", &["x", "--type", "codex", "--name", "x"])
+        .await;
+    let took = start.elapsed();
+    assert_eq!(add.code, 1, "{}", add.stderr);
+    assert!(
+        add.stderr.contains(&refused),
+        "the no_grant line: {}",
+        add.stderr
+    );
+    assert!(took < REFUSAL_BOUND, "the refusal took {took:?}");
+    assert_eq!(refusals(), 2, "one refusal line per command");
+    assert!(
+        registry(pair.target_dir()).is_none(),
+        "the Target writes no file"
+    );
+}
+
+/// The JSON documents carry the environment values on the own Point
+/// only.
+///
+/// The Target holds `codex-work` with `TOKEN=secret-1`. Its local `show
+/// --json` holds the value and the nine keys; its `list --json` holds the
+/// four row keys. The Controller's `show <target> --json` holds `null`
+/// for the key. No answer body of the Target holds `secret-1`. The human
+/// `show` on either Point names `TOKEN` and never the value.
+///
+/// Falsification: let `agent_info` carry the values. The remote document
+/// then holds `secret-1`, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_json_holds_env_values_on_the_own_point_only() {
+    let pair = Pair::start().await;
+    let added = pair
+        .local(
+            "add",
+            &[
+                "codex-work",
+                "--type",
+                "codex",
+                "--name",
+                "W",
+                "--env",
+                "TOKEN=secret-1",
+            ],
+        )
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+
+    let local = pair.local("show", &["codex-work", "--json"]).await;
+    let document: serde_json::Value =
+        serde_json::from_slice(&local.stdout).expect("one JSON document");
+    assert_eq!(document["env"], serde_json::json!({ "TOKEN": "secret-1" }));
+    let keys: Vec<&String> = document.as_object().expect("a document").keys().collect();
+    assert_eq!(
+        keys,
+        [
+            "args",
+            "availability",
+            "created",
+            "env",
+            "exec",
+            "fields",
+            "id",
+            "name",
+            "type"
+        ]
+    );
+    let list = pair.local("list", &["--json"]).await;
+    let listed: serde_json::Value =
+        serde_json::from_slice(&list.stdout).expect("one JSON document");
+    let row_keys: Vec<&String> = listed["agents"][0]
+        .as_object()
+        .expect("a row")
+        .keys()
+        .collect();
+    assert_eq!(row_keys, ["availability", "id", "name", "type"]);
+
+    let remote = pair.remote("show", &["codex-work", "--json"]).await;
+    assert_eq!(remote.code, 0, "{}", remote.stderr);
+    let document: serde_json::Value =
+        serde_json::from_slice(&remote.stdout).expect("one JSON document");
+    assert_eq!(document["env"], serde_json::json!({ "TOKEN": null }));
+
+    let bodies = pair.fixture.target.daemon().agent().sent_bodies();
+    assert!(!bodies.is_empty(), "the Target answered on the wire");
+    let secret = b"secret-1";
+    assert!(
+        bodies
+            .iter()
+            .all(|body| !body.windows(secret.len()).any(|part| part == secret)),
+        "no answer body of the Target holds the value"
+    );
+    for output in [
+        pair.local("show", &["codex-work"]).await,
+        pair.remote("show", &["codex-work"]).await,
+    ] {
+        let text = output.stdout_text();
+        assert!(
+            text.contains("TOKEN") && !text.contains("secret-1"),
+            "{text}"
+        );
+    }
+}
+
+/// No log line of either Service holds an argument, an environment
+/// value, or the display name.
+///
+/// Both Services log at `trace`. The Controller adds, changes, and
+/// removes `s-1` on the Target with a secret argument and two secret
+/// values. The display name is `Name-s1-only`, so a search for it finds
+/// no other text. The Target log holds the three change lines with `s-1`
+/// and the short ID of the Controller.
+///
+/// Falsification: log the request of the stream task with its `Debug`
+/// form and derive `Debug` for the message. The secret value then enters
+/// the log, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_the_logs_hold_no_argument_and_no_env_value() {
+    let log = LogSink::install_with("trace");
+    let pair = Pair::start().await;
+    let steps: [(&str, Vec<&str>); 3] = [
+        (
+            "add",
+            vec![
+                "s-1",
+                "--type",
+                "custom",
+                "--name",
+                "Name-s1-only",
+                "--exec",
+                "/bin/true",
+                "--arg",
+                "secret-arg-7",
+                "--env",
+                "TOKEN=secret-env-7",
+            ],
+        ),
+        ("set", vec!["s-1", "--env", "TOKEN=secret-env-8"]),
+        ("remove", vec!["s-1"]),
+    ];
+    for (action, rest) in &steps {
+        let output = pair.remote(action, rest).await;
+        assert_eq!(output.code, 0, "{action}: {}", output.stderr);
+    }
+    for text in [
+        "secret-arg-7",
+        "secret-env-7",
+        "secret-env-8",
+        "Name-s1-only",
+    ] {
+        assert!(
+            log.lines_with(text).is_empty(),
+            "no log line holds {text}: {:?}",
+            log.lines_with(text)
+        );
+    }
+    let short = pair.fixture.controllers[0].short_id();
+    for line in ["agent added", "agent changed", "agent removed"] {
+        let lines = log.lines_with(&format!("{line}: s-1 (controller {short})"));
+        assert_eq!(lines.len(), 1, "one {line} line: {lines:?}");
+    }
 }
