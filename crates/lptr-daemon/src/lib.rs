@@ -1024,6 +1024,9 @@ pub struct Daemon {
     /// The armed step pauses of the Service. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     step_pauses: session_lifecycle::StepPauses,
+    /// The next retire of a captured Session fails. Test use only.
+    #[cfg(test)]
+    retire_fails: std::sync::atomic::AtomicBool,
     /// The join results that a unit test hands the rejoin loop, by
     /// profile ID. The loop takes a result in place of a real join.
     /// The add of a new profile reads its result by the display name.
@@ -2417,6 +2420,8 @@ impl Daemon {
             local_open_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             step_pauses: session_lifecycle::StepPauses::default(),
+            #[cfg(test)]
+            retire_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             key_update_triggers: Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]

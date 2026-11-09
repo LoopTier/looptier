@@ -7631,6 +7631,43 @@ mod tests {
         }
     }
 
+    /// A point removal whose retire fails still drops the route records
+    /// of the removed Device. The command then reports the failure.
+    ///
+    /// Falsification: return the retire error before the hint removal in
+    /// `remove_peer_by_prefix`. The hint then stays, and the hint
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn a_failed_retire_still_drops_the_hints_of_the_removed_point() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let key = lptr_identity::SpkiDer::from(vec![41u8; 91]);
+        record_point(&daemon, &key);
+        let peer = DeviceId::from_spki(key.as_bytes());
+        let profile = "easytier-0011223344556677";
+        let mut hints = crate::network::hints::HintStore::load(tmp.path());
+        hints.put(&peer.full(), profile, "10.144.0.7", 47_100, 1000, 500);
+        hints.save().expect("the hint must reach the store");
+        daemon.fail_next_retire();
+        let params = encode_body(&PointParams {
+            point: peer.full(),
+            network: None,
+        })
+        .expect("the params encode");
+        let reply = route(&daemon, CMD_POINT_REMOVE, &params).await;
+        assert_eq!(reply_code(reply), "internal_error", "the retire failure");
+        assert!(
+            daemon.trust_store().lock().unwrap().get(&peer).is_none(),
+            "the record is gone"
+        );
+        assert!(
+            crate::network::hints::HintStore::load(tmp.path())
+                .get(&peer.full(), profile)
+                .is_none(),
+            "no hint of the removed Device stays"
+        );
+    }
+
     /// Run `grant show` and return the address and the network.
     async fn shown_address(daemon: &Arc<crate::Daemon>, peer: &DeviceId) -> (String, String) {
         let shown: GrantShowResult =
