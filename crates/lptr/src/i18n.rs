@@ -359,6 +359,7 @@ impl Catalog {
 
     /// Render a structured IPC error.
     ///
+    /// The line comes from the key of the error ([`ipc_error_key`]).
     /// Values that parse as integers are passed as `FluentValue::Number`
     /// so CLDR plural selectors work. Other values are strings.
     ///
@@ -368,7 +369,7 @@ impl Catalog {
     /// isolation marks of Fluent then wrap the whole value, and
     /// [`strip_bidi`] removes those marks alone.
     pub fn render_ipc_error(&self, err: &lptr_ipc::IpcError) -> String {
-        let key = &err.key;
+        let key = ipc_error_key(err);
         let rendered = if err.args.is_empty() {
             self.get(key)
         } else {
@@ -1257,7 +1258,26 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[INVALID_PARAMS_DETAIL_KEY];
+
+/// The catalog key of a parameter error.
+const INVALID_PARAMS_KEY: &str = "error-invalid-params";
+
+/// The catalog key of a parameter error with its detail.
+const INVALID_PARAMS_DETAIL_KEY: &str = "error-invalid-params-detail";
+
+/// The catalog key of the line of one IPC error.
+///
+/// A parameter error that names a `detail` takes the line with the
+/// detail slot. The user then reads the field and the cause, such as
+/// `address: ...`. Every other error takes its own key.
+fn ipc_error_key(err: &lptr_ipc::IpcError) -> &str {
+    if err.key == INVALID_PARAMS_KEY && err.args.contains_key("detail") {
+        INVALID_PARAMS_DETAIL_KEY
+    } else {
+        &err.key
+    }
+}
 
 /// Collect the message keys of one Fluent catalog.
 ///
@@ -2072,6 +2092,29 @@ demo-multi =
                 );
             }
         }
+    }
+
+    /// A parameter error with a detail names the detail. One without a
+    /// detail keeps the short line.
+    ///
+    /// Falsification: let `ipc_error_key` give the key of the error. The
+    /// detail then goes, and the first assertion goes RED.
+    #[test]
+    fn a_parameter_error_names_its_detail() {
+        let cat = Catalog::english();
+        let mut args = std::collections::BTreeMap::new();
+        args.insert(
+            "detail".to_string(),
+            "secret: the value holds a NUL byte".to_string(),
+        );
+        let detailed =
+            lptr_ipc::IpcError::with_args("invalid_params", "error-invalid-params", args);
+        assert_eq!(
+            cat.render_ipc_error(&detailed),
+            "invalid command parameters: secret: the value holds a NUL byte"
+        );
+        let bare = lptr_ipc::IpcError::simple("invalid_params", "error-invalid-params");
+        assert_eq!(cat.render_ipc_error(&bare), "invalid command parameters");
     }
 
     /// The placeholder guard in `render_ipc_error` must never emit a

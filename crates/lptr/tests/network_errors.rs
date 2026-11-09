@@ -98,3 +98,63 @@ fn errors() {
         "the peers-local error must point to point discover: {peers_err}"
     );
 }
+
+/// A parameter error of the Service names its detail on the CLI.
+///
+/// `network add easytier` sends a bad address, then a secret with a NUL
+/// byte. The Service refuses both before any write. The CLI prints the
+/// field and the cause of each on stderr, and nothing on stdout. It
+/// exits with the error code.
+///
+/// Falsification: let `ipc_error_key` of `lptr/src/i18n.rs` give the
+/// key of the error. The CLI then prints the short line without the
+/// detail, and the stderr assertion goes RED.
+#[test]
+fn a_parameter_error_names_its_detail_on_the_cli() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+    let cases = [
+        (
+            "not-an-address",
+            "s",
+            "address: not-an-address is not auto, an IPv4 address, or an IPv4 CIDR",
+        ),
+        ("auto", "a\0b", "secret: the value holds a NUL byte"),
+    ];
+    for (address, secret, detail) in cases {
+        let output = lptr_cmd(tmp.path())
+            .env("LC_ALL", "C")
+            .args([
+                "network",
+                "add",
+                "easytier",
+                "--name",
+                "bad-values",
+                "--network-id",
+                "n",
+                "--secret-stdin",
+                "--address",
+                address,
+            ])
+            .write_stdin(format!("{secret}\n"))
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(lptr_ipc::EXIT_CODE_ERROR),
+            "{address}: {stderr}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{address}: nothing on stdout: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            stderr,
+            format!("error: invalid command parameters: {detail}\n"),
+            "{address}: the line names the detail"
+        );
+    }
+}
