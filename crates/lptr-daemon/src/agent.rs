@@ -319,6 +319,10 @@ async fn relay(daemon: &Arc<Daemon>, command: Command) -> ServerMsg {
     // The codec checks every bound of the request before the dial.
     let body = match agent_msg::encode(&command.request) {
         Ok(body) => body,
+        // A request over one frame body breaks the size rule of an entry.
+        Err(agent_msg::AgentMsgError::BodyTooLong { .. }) => {
+            return invalid(&lptr_cap_agent::model::ModelError::Size.detail());
+        }
         Err(error) => return invalid(error.field().unwrap_or("params")),
     };
     let opened = crate::ipc_server::open_capability_stream(

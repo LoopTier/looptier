@@ -529,3 +529,31 @@ async fn lan_the_logs_hold_no_argument_and_no_env_value() {
         assert_eq!(lines.len(), 1, "one {line} line: {lines:?}");
     }
 }
+
+/// A raw `agent_add` to a controlled Point over one frame body gets the
+/// detail `size`.
+///
+/// The request skips the checks of the command line. The relay of the
+/// Controller cannot encode it as one body. It answers `invalid_params`
+/// with the detail `size`, the detail of the own Point. The Target writes
+/// no file.
+///
+/// Falsification: map every encode error of the relay to `params`. The
+/// detail then reads `params`, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_a_raw_add_over_one_frame_body_gets_the_size_detail() {
+    let linked = Linked::start().await;
+    let data = linked.fixture.controllers[0].dir().to_path_buf();
+    let target = linked.fixture.target_prefix();
+    let error = tokio::task::spawn_blocking(move || {
+        common::agents::raw_agent_add(&data, Some(&target), vec!["a".repeat(2_000); 64])
+    })
+    .await
+    .expect("the raw call ends");
+    assert_eq!(error.code, "invalid_params", "{error:?}");
+    assert_eq!(error.args["detail"], "size", "{error:?}");
+    assert!(
+        registry(linked.target_dir()).is_none(),
+        "the Target writes no file"
+    );
+}

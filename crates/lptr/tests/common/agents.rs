@@ -248,3 +248,48 @@ impl Drop for RecordingSocket {
         let _ = std::fs::remove_file(&self.path);
     }
 }
+
+/// Send one `agent_add` with `args` over the IPC socket of a data folder.
+///
+/// `point` names the Point of the request; none names the own Point.
+///
+/// The request skips the checks of the command line. The call reads the
+/// error of the reply.
+#[allow(dead_code)]
+pub fn raw_agent_add(data: &Path, point: Option<&str>, args: Vec<String>) -> lptr_ipc::IpcError {
+    use std::io::{Read, Write};
+    let params = lptr_ipc::AgentAddParams {
+        point: point.map(str::to_string),
+        network: None,
+        id: "big-1".to_string(),
+        agent_type: "codex".to_string(),
+        name: "Big".to_string(),
+        exec: None,
+        fields: Default::default(),
+        args,
+        env: Default::default(),
+    };
+    let request = lptr_ipc::ClientMsg::Request {
+        v: lptr_ipc::PROTOCOL_VERSION,
+        cmd: lptr_ipc::CMD_AGENT_ADD.to_string(),
+        params: lptr_ipc::encode_body(&params).expect("the params encode"),
+    };
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(data.join("lptr.sock")).expect("the socket");
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .expect("the timeout applies");
+    socket
+        .write_all(&lptr_ipc::encode_frame(&request).expect("the request encodes"))
+        .expect("the request goes");
+    let mut length = [0u8; 4];
+    socket.read_exact(&mut length).expect("the length");
+    let mut reply = vec![0u8; u32::from_be_bytes(length) as usize];
+    socket.read_exact(&mut reply).expect("the reply");
+    match lptr_ipc::decode_body::<lptr_ipc::ServerMsg>(&reply).expect("the reply decodes") {
+        lptr_ipc::ServerMsg::Final {
+            error: Some(error), ..
+        } => error,
+        other => panic!("an error final: {other:?}"),
+    }
+}
