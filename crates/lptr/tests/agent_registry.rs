@@ -779,8 +779,9 @@ fn raw_add(data: &Path, args: Vec<String>) -> lptr_ipc::IpcError {
 ///
 /// The rows run in order on a registry with `codex-work` and the
 /// planted entry `future-1` of an unknown type. The codes read 1, 1, 1,
-/// 2, 2, 2, 2, and 0. The rows of code 1 carry the lines of
-/// `duplicate_agent`, `unknown_agent`, and `unknown_type`.
+/// 2, 2, 2, 2, 2, and 0. The eighth row is an entry over one frame
+/// body. The rows of code 1 carry the lines of `duplicate_agent`,
+/// `unknown_agent`, and `unknown_type`.
 #[test]
 fn exit_codes_of_the_agent_commands() {
     let data = tempfile::TempDir::new().expect("the data folder");
@@ -789,7 +790,12 @@ fn exit_codes_of_the_agent_commands() {
         { "id": "future-1", "type": "future", "name": "Future", "wheels": 4 } ] }"#;
     std::fs::write(data.path().join("agents.json"), planted).expect("the plant");
     let point = Point::start_in(data, FakeAgents::with_all());
-    let cases: [(&[&str], i32, Option<&str>); 8] = [
+    let long = "a".repeat(2_000);
+    let mut big = vec!["add", "big-1", "--type", "codex", "--name", "Big"];
+    for _ in 0..64 {
+        big.extend(["--arg", long.as_str()]);
+    }
+    let cases: [(&[&str], i32, Option<&str>); 9] = [
         (
             &["add", "codex-work", "--type", "codex", "--name", "x"],
             1,
@@ -813,6 +819,7 @@ fn exit_codes_of_the_agent_commands() {
             Some("agent set needs at least one field"),
         ),
         (&["list", "--watch"], 2, None),
+        (&big, 2, Some("the Agent entry does not fit one frame body")),
         (&["remove", "codex-work"], 0, None),
     ];
     for (args, code, line) in cases {
