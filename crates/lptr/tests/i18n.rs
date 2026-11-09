@@ -2101,9 +2101,8 @@ fn agent_in_locale(
 /// English line. The JSON keys, the type words, and the availability
 /// words stay English under a launch locale.
 ///
-/// The strict form of the locale clause is
-/// `pending_translation_list_is_empty`. It passes after the translation
-/// step, together with the 智能体 line of `zh-Hans`.
+/// Under `zh-Hans` the no-entry line holds 智能体 and never 代理. The
+/// strict form of the locale clause is `pending_translation_list_is_empty`.
 ///
 /// Falsification: remove `msg-agent-none` from the English catalog. The
 /// block assertion goes RED.
@@ -2152,6 +2151,12 @@ fn agent_keys_in_every_locale() {
         String::from_utf8_lossy(&empty.stdout).trim_end(),
         cat.get("msg-agent-none"),
         "the unsupported locale shows the English no-entry line"
+    );
+    let chinese = agent_in_locale(data.path(), config.path(), "zh_CN.UTF-8", &["list"]);
+    let line = String::from_utf8_lossy(&chinese.stdout).into_owned();
+    assert!(
+        line.contains("智能体") && !line.contains("代理"),
+        "zh-Hans names the Agent with the glossary word: {line}"
     );
     let added = agent_in_locale(
         data.path(),
