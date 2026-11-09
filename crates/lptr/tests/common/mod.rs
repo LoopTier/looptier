@@ -619,6 +619,16 @@ fn service_command(discovery: LocalDiscovery) -> std::process::Command {
     }
 }
 
+/// The variable that makes a Tailscale node panic at a use of the
+/// Tailscale control plane.
+///
+/// The control client reads it when it starts against a URL of
+/// `controlplane.tailscale.com`. A login, a map poll, or a noise
+/// request of that client then panics. The `tailscale.com` module reads
+/// it in `control/controlclient/direct.go`.
+#[allow(dead_code)]
+pub const TAILSCALE_PANIC_VARIABLE: &str = "TS_PANIC_IF_HIT_MAIN_CONTROL";
+
 /// Builder for a `ServiceProcess` with extra configuration.
 #[allow(dead_code)]
 pub struct ServiceProcessBuilder {
@@ -747,6 +757,10 @@ impl ServiceProcess {
             let bus = format!("unix:path=/nonexistent-{}", std::process::id());
             cmd.env("DBUS_SYSTEM_BUS_ADDRESS", bus);
         }
+        // A Tailscale node of a test Service panics when it would use
+        // the Tailscale control plane. A test that reaches that plane by
+        // mistake thus fails at once. A case may set its own value.
+        cmd.env(TAILSCALE_PANIC_VARIABLE, "1");
         for (key, value) in &builder.env_vars {
             cmd.env(key, value);
         }

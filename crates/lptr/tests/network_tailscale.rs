@@ -1771,3 +1771,31 @@ impl HeadscaleFixture {
             .to_string()
     }
 }
+
+/// Every test Service carries the panic switch of the Tailscale control
+/// plane in its environment.
+///
+/// The node of a test Service then panics before it logs in to the
+/// Tailscale control plane. No test thus reaches that plane by mistake.
+/// The test reads the environment of the running Service from `/proc`.
+///
+/// Falsification: drop the `cmd.env` call of the panic switch in
+/// `ServiceProcess::start_inner`. The environment then lacks the
+/// variable, and the assertion goes RED.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_service_carries_the_control_plane_panic_switch() {
+    let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+    let service = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let environ = std::fs::read(format!("/proc/{}/environ", service.pid()))
+        .expect("the environment of the Service must be readable");
+    let wanted = format!("{}=1", common::TAILSCALE_PANIC_VARIABLE);
+    assert!(
+        environ
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == wanted.as_bytes()),
+        "the Service carries {wanted}"
+    );
+}
