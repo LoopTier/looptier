@@ -10816,11 +10816,13 @@ mod tests {
     /// grant of the third went. The hand-over fails, and a close of the
     /// peer finds nothing.
     /// With the grant the flow starts, and a close of the peer finds it.
-    /// The files arm answers the same way for each of the four peers.
+    /// The files arm and the agent arm answer the same way for each of
+    /// the four peers.
     ///
     /// Falsification: drop the grant check of the files arm of
     /// `StreamGate::serve`. The hand-over of a files stream to the peer
-    /// without a grant then passes, and its assertion goes RED.
+    /// without a grant then passes, and its assertion goes RED. The grant
+    /// check of the agent arm goes RED the same way.
     #[tokio::test]
     async fn the_gate_hands_over_no_stream_without_a_grant() {
         let tmp = tempfile::TempDir::new().expect("the data directory must exist");
@@ -10841,6 +10843,11 @@ mod tests {
             !gate.serve(Capability::Files, handle, &peer),
             "a peer without a record gets no files stream"
         );
+        let handle = hand_out_stream(&mut open, 12);
+        assert!(
+            !gate.serve(Capability::Agent, handle, &peer),
+            "a peer without a record gets no agent stream"
+        );
 
         // The record keeps this marker when its grant goes.
         daemon
@@ -10860,6 +10867,11 @@ mod tests {
             !gate.serve(Capability::Files, handle, &peer),
             "a peer without a grant gets no files stream"
         );
+        let handle = hand_out_stream(&mut open, 18);
+        assert!(
+            !gate.serve(Capability::Agent, handle, &peer),
+            "a peer without a grant gets no agent stream"
+        );
 
         daemon
             .trust_store()
@@ -10878,6 +10890,11 @@ mod tests {
             gate.serve(Capability::Files, handle, &peer),
             "a peer with a grant gets its files stream"
         );
+        let handle = hand_out_stream(&mut open, 14);
+        assert!(
+            gate.serve(Capability::Agent, handle, &peer),
+            "a peer with a grant gets its agent stream"
+        );
 
         daemon
             .trust_store()
@@ -10895,6 +10912,11 @@ mod tests {
         assert!(
             !gate.serve(Capability::Files, handle, &peer),
             "a peer whose grant went gets no files stream"
+        );
+        let handle = hand_out_stream(&mut open, 16);
+        assert!(
+            !gate.serve(Capability::Agent, handle, &peer),
+            "a peer whose grant went gets no agent stream"
         );
     }
 
