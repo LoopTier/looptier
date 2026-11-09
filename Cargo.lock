@@ -3227,6 +3227,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lptr-cap-agent"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "dirs 6.0.0",
+ "libc",
+ "lptr-ipc",
+ "lptr-log",
+ "lptr-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "lptr-cap-clipboard"
 version = "0.1.0"
 dependencies = [

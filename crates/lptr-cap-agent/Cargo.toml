@@ -1,0 +1,36 @@
+[package]
+name = "lptr-cap-agent"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LoopTier agent capability: the Agent registry, the probe of an executable, the agent stream protocol, and the stream task."
+
+[lints]
+workspace = true
+
+[dependencies]
+# Every message of the agent stream is one CBOR body in one DATA frame.
+ciborium = "0.2.2"
+# The probe finds the home of the Service user: `HOME`, else the passwd
+# entry of its UID.
+dirs = "6.0.0"
+# The probe ends the process group of a probe at its bound.
+libc = "0.2"
+# The error codes of the capability cross the IPC unchanged. The IPC
+# crate holds them and the result types.
+lptr-ipc = { path = "../lptr-ipc" }
+# The line catalog and the emit macro of the service log.
+lptr-log = { path = "../lptr-log" }
+# The frame bound of the protocol crate is the bound of one body.
+lptr-proto = { path = "../lptr-proto" }
+serde = { workspace = true }
+# The registry file `agents.json` is a JSON document.
+serde_json = "1"
+thiserror = { workspace = true }
+# The probe runs the executable with `tokio::process` under a bound.
+tokio = { version = "1", features = ["macros", "rt", "sync", "process", "time", "io-util"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
