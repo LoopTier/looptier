@@ -5230,7 +5230,13 @@ mod tests {
     /// Send one request through the dispatch of the IPC server and read
     /// its final.
     async fn dispatch_one(daemon: &Arc<Daemon>, cmd: &str, params: Vec<u8>) -> ServerMsg {
-        let (mut client, server) = UnixStream::pair().expect("a socket pair");
+        let folder = tempfile::TempDir::new().expect("a socket folder");
+        let path = folder.path().join("ipc.sock");
+        let listener = UnixListener::bind(&path).expect("the socket binds");
+        let mut client = UnixStream::connect(&path)
+            .await
+            .expect("the client connects");
+        let (server, _) = listener.accept().await.expect("the server accepts");
         let serving = {
             let daemon = Arc::clone(daemon);
             tokio::spawn(async move { handle_one_request(&daemon, server, 10).await })

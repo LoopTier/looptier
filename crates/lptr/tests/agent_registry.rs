@@ -646,7 +646,7 @@ fn env_keys_follow_the_form_and_repeat_once() {
         "add", "a-1", "--type", "codex", "--name", "A", "--env", "1BAD=x",
     ]);
     assert!(
-        stderr.contains("\"1BAD=x\" is no KEY=VALUE pair"),
+        stderr.contains("\"1BAD=x\" is not in the form KEY=VALUE"),
         "{stderr}"
     );
     let stderr = point.refuse(&[

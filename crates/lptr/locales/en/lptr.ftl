@@ -543,7 +543,7 @@ usage-agent-custom-exec = a custom Agent needs --exec <path>
 usage-agent-exec-absolute = the --exec path "{ $path }" is not absolute; give the full path
 usage-agent-foreign-field = the type { $type } takes no --{ $flag }; its fields are: { $flags }
 usage-agent-select = "{ $value }" is no value of --{ $flag }; use one of: { $values }
-usage-agent-env-form = "{ $value }" is no KEY=VALUE pair; KEY starts with a letter or "_" and holds only letters, digits, and "_"
+usage-agent-env-form = "{ $value }" is not in the form KEY=VALUE; KEY starts with a letter or "_" and holds only letters, digits, and "_"
 usage-agent-env-repeat = the environment key { $key } is given twice
 usage-agent-set-no-field = agent set needs at least one field to change
 
