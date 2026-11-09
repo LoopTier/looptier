@@ -71,6 +71,21 @@ pub fn install(selection: &LevelSelection) -> Result<Installed, InstallError> {
     Ok(Installed { journal })
 }
 
+/// Install a subscriber that writes to stderr alone.
+///
+/// A client process uses this form. Its lines take the form of the
+/// stderr lines of [`install`], with the same filter and the same
+/// prefix rule. The unified log of macOS gets no line of a client.
+pub fn install_stderr(selection: &LevelSelection) -> Result<Installed, InstallError> {
+    let journal = cfg!(not(target_os = "macos")) && prefix::stderr_is_journal_stream();
+    tracing_subscriber::registry()
+        .with(env_filter(selection))
+        .with(stderr_layer(journal))
+        .try_init()
+        .map_err(|error| InstallError::AlreadyInstalled(error.to_string()))?;
+    Ok(Installed { journal })
+}
+
 /// The stderr layer, with the `<N>` prefix on or off as `journal` says.
 fn stderr_layer<S>(journal: bool) -> impl Layer<S> + Send + Sync + 'static
 where

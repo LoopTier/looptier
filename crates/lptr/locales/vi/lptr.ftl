@@ -102,6 +102,7 @@ error-ping-connection-failed = kết nối đến thiết bị ngang hàng thấ
 error-internal = lỗi nội bộ: { $detail }
 error-handshake = lỗi bắt tay: { $detail }
 error-invalid-params = tham số lệnh không hợp lệ
+error-invalid-params-detail = tham số lệnh không hợp lệ: { $detail }
 
 # -- Network output --
 header-type = LOẠI

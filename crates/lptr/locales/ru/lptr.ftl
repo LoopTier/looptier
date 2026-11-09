@@ -102,6 +102,7 @@ error-ping-connection-failed = не удалось подключиться к �
 error-internal = внутренняя ошибка: { $detail }
 error-handshake = ошибка рукопожатия: { $detail }
 error-invalid-params = недопустимые параметры команды
+error-invalid-params-detail = недопустимые параметры команды: { $detail }
 
 # -- Network output --
 header-type = ТИП

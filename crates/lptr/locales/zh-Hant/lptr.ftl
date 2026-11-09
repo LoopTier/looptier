@@ -104,6 +104,7 @@ error-ping-connection-failed = 連線至對方失敗
 error-internal = 內部錯誤: { $detail }
 error-handshake = 交握錯誤: { $detail }
 error-invalid-params = 命令參數無效
+error-invalid-params-detail = 命令參數無效: { $detail }
 
 # -- Network output --
 header-type = 類型

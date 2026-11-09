@@ -2898,15 +2898,25 @@ mod tests {
     /// The core counts an edge that it did not measure yet as 500 ms. The
     /// live read and the route notice give relayed rows of 501 and 1000.
     /// These read no value. A relayed row of 499 keeps 499. A direct peer
-    /// whose connection reads 600 ms keeps 600.
+    /// whose default connection reads 600 ms keeps 600. Its other
+    /// connection reads 550 ms, so the value comes from the default
+    /// connection.
     ///
     /// Falsification: let `relayed_latency_ms` keep every value. The
     /// relayed rows of 501 and 1000 then keep their values, and the
-    /// first assertion goes RED.
+    /// first assertion goes RED. Filter the value of the default
+    /// connection at 500 ms in `connection_latency_ms`. The direct row
+    /// then reads no value, and the first assertion goes RED.
     #[test]
     fn a_placeholder_relayed_latency_reads_no_value() {
         let slow_direct = serde_json::json!({
-            "conns": [ { "conn_id": "c", "stats": { "latency_us": "600000" } } ],
+            "conns": [
+                { "conn_id": "00000001-0000-0002-0000-000300000004",
+                  "stats": { "latency_us": "550000" } },
+                { "conn_id": "0000000a-0000-000b-0000-000c0000000d",
+                  "stats": { "latency_us": "600000" } },
+            ],
+            "default_conn_id": { "part1": 10, "part2": 11, "part3": 12, "part4": 13 },
         });
         let info = serde_json::json!({ "peer_route_pairs": [
             route_facts_entry(RouteFacts { peer_id: 2, hostname: "hop-node", addr: Some(3325256706), cost: 1,

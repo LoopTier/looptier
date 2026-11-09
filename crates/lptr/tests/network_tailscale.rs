@@ -1771,3 +1771,88 @@ impl HeadscaleFixture {
             .to_string()
     }
 }
+
+/// Every test Service carries the panic switch of the Tailscale control
+/// plane in its environment.
+///
+/// The node of a test Service then panics before it logs in to the
+/// Tailscale control plane. No test thus reaches that plane by mistake.
+/// The test reads the environment of the running Service from `/proc`.
+///
+/// Falsification: drop the `cmd.env` call of the panic switch in
+/// `ServiceProcess::start_inner`, or misspell the name of the switch in
+/// the harness. The environment then lacks the variable, and the
+/// assertion goes RED.
+#[cfg(target_os = "linux")]
+#[test]
+fn lan_a_test_service_carries_the_control_plane_panic_switch() {
+    let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+    let service = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+    let environ = std::fs::read(format!("/proc/{}/environ", service.pid()))
+        .expect("the environment of the Service must be readable");
+    // The literal name, not the constant of the harness: a wrong name
+    // in the harness then fails here.
+    let wanted = b"TS_PANIC_IF_HIT_MAIN_CONTROL=1";
+    assert!(
+        environ
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == wanted.as_slice()),
+        "the Service carries TS_PANIC_IF_HIT_MAIN_CONTROL=1"
+    );
+}
+
+/// A case value of the panic switch gives way to the value of the
+/// harness.
+///
+/// The case sets `TS_PANIC_IF_HIT_MAIN_CONTROL=0` on the builder. The
+/// running Service still carries `1`, because the harness sets the
+/// switch after the variables of a case.
+///
+/// Falsification: set the switch before the variables of a case in
+/// `ServiceProcess::start_inner`. The Service then carries `0`, and the
+/// assertion goes RED.
+#[cfg(target_os = "linux")]
+#[test]
+fn lan_a_case_value_of_the_panic_switch_gives_way_to_the_harness() {
+    let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+    let service = ServiceProcess::builder(tmp.path())
+        .env("TS_PANIC_IF_HIT_MAIN_CONTROL", "0")
+        .without_local_discovery()
+        .start();
+    let environ = std::fs::read(format!("/proc/{}/environ", service.pid()))
+        .expect("the environment of the Service must be readable");
+    let entries: Vec<&[u8]> = environ.split(|byte| *byte == 0).collect();
+    assert!(
+        entries.contains(&b"TS_PANIC_IF_HIT_MAIN_CONTROL=1".as_slice()),
+        "the Service carries TS_PANIC_IF_HIT_MAIN_CONTROL=1"
+    );
+    assert!(
+        !entries.contains(&b"TS_PANIC_IF_HIT_MAIN_CONTROL=0".as_slice()),
+        "the case value gives way"
+    );
+}
+
+/// A `service run` built with `lptr_cmd` carries the panic switch.
+///
+/// The test reads the environment of the command and starts no
+/// Service.
+///
+/// Falsification: drop the switch of `lptr_cmd`. The command then lacks
+/// the variable, and the assertion goes RED.
+#[test]
+fn a_service_run_of_lptr_cmd_carries_the_panic_switch() {
+    let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+    let mut command = lptr_cmd(tmp.path());
+    command.args(["service", "run"]);
+    let switch = command
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new("TS_PANIC_IF_HIT_MAIN_CONTROL"))
+        .and_then(|(_, value)| value);
+    assert_eq!(
+        switch,
+        Some(std::ffi::OsStr::new("1")),
+        "the command carries TS_PANIC_IF_HIT_MAIN_CONTROL=1"
+    );
+}

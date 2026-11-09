@@ -325,6 +325,14 @@ pub fn write_identity(data_dir: &Path) {
 pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
     let mut cmd = Command::cargo_bin("lptr").expect("lptr binary must exist");
     cmd.env("LPTR_DATA_DIR", data_dir);
+    // A client writes log lines to stderr under `RUST_LOG`. A value in
+    // the shell of the test run would change the stderr of a case. A
+    // case therefore sets the variable itself.
+    cmd.env_remove("RUST_LOG");
+    // A `service run` of this command panics before it uses the
+    // Tailscale control plane. The returned command takes the variables
+    // of a case after this one, so no case sets the switch again.
+    cmd.env(TAILSCALE_PANIC_VARIABLE, "1");
     cmd
 }
 
@@ -620,6 +628,16 @@ fn service_command(discovery: LocalDiscovery) -> std::process::Command {
     }
 }
 
+/// The variable that makes a Tailscale node panic at a use of the
+/// Tailscale control plane.
+///
+/// The control client reads it when it starts against a URL of
+/// `controlplane.tailscale.com`. A login, a map poll, or a noise
+/// request of that client then panics. The `tailscale.com` module reads
+/// it in `control/controlclient/direct.go`.
+#[allow(dead_code)]
+pub const TAILSCALE_PANIC_VARIABLE: &str = "TS_PANIC_IF_HIT_MAIN_CONTROL";
+
 /// Builder for a `ServiceProcess` with extra configuration.
 #[allow(dead_code)]
 pub struct ServiceProcessBuilder {
@@ -751,6 +769,11 @@ impl ServiceProcess {
         for (key, value) in &builder.env_vars {
             cmd.env(key, value);
         }
+        // A Tailscale node of a test Service panics when it would use
+        // the Tailscale control plane. A test that reaches that plane by
+        // mistake thus fails at once. The switch comes after the
+        // variables of a case, so no case can turn it off.
+        cmd.env(TAILSCALE_PANIC_VARIABLE, "1");
         let mut child = cmd.spawn().expect("spawn must succeed");
         let tracked = fixture_log::Tracked::child(&cmd, &child);
 

@@ -102,6 +102,7 @@ error-ping-connection-failed = eşe bağlantı başarısız oldu
 error-internal = iç hata: { $detail }
 error-handshake = el sıkışma hatası: { $detail }
 error-invalid-params = geçersiz komut parametreleri
+error-invalid-params-detail = geçersiz komut parametreleri: { $detail }
 
 # -- Network output --
 header-type = TÜR

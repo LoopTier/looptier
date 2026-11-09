@@ -1150,8 +1150,13 @@ where
 ///
 /// A panic under the lock poisons it. The state of the manager stays
 /// readable: every transition writes whole values. The responder flow
-/// therefore takes the state as it is. A flow that passed the gate thus
-/// ends its own request after a panic under the lock.
+/// therefore takes the state as it is. An armed request guard thus
+/// attempts to end its request after a panic under the lock.
+///
+/// The flow arms the guard only after `create_inbound` returns. That
+/// call stores the request before it calls the sink of the manager. A
+/// panic of the sink thus leaves a stored request without a guard. No
+/// step of the flow ends that request.
 ///
 /// The recovery is one-sided. The steps of [`respond`] and the request
 /// guard recover. Every other holder of the lock refuses a poisoned

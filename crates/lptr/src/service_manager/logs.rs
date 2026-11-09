@@ -452,17 +452,52 @@ fn run_piped(
 /// prints no further event. A tool that ignores the signal gets a failed
 /// write next. The CLI then waits for the end of the tool. A signal to a
 /// child that already exited has no effect.
+///
+/// The call sends the signal only while the pid of an exited child stays
+/// taken ([`exited_child_keeps_pid`]). Otherwise it sends nothing. The
+/// CLI dropped its end of the pipe. The next write of the tool thus gets
+/// the signal from the kernel.
 #[cfg(unix)]
 fn end_tool(child: &mut std::process::Child) {
+    if !exited_child_keeps_pid() {
+        return;
+    }
     let Ok(pid) = libc::pid_t::try_from(child.id()) else {
         return;
     };
     // SAFETY: the pid is the one of this child. The caller has not reaped
-    // it. The kernel thus keeps the pid for it, and no other process gets
-    // the signal.
+    // it, and the disposition of `SIGCHLD` lets no automatic reap free
+    // it. No thread of the CLI changes that disposition. The kernel thus
+    // keeps the pid for the child, and no other process gets the signal.
     unsafe {
         libc::kill(pid, libc::SIGPIPE);
     }
+}
+
+/// Report whether the pid of an exited child stays taken until a wait.
+///
+/// The answer reads the disposition of `SIGCHLD` in this process
+/// ([`disposition_keeps_pid`]). A failed read gives false, so the
+/// caller sends no signal.
+#[cfg(unix)]
+fn exited_child_keeps_pid() -> bool {
+    // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: the new action is null. The call thus only writes the
+    // current disposition into `current`, which lives for the call.
+    let read = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut current) };
+    read == 0 && disposition_keeps_pid(&current)
+}
+
+/// Report whether a `SIGCHLD` disposition keeps the pid of an exited
+/// child.
+///
+/// Under `SIG_IGN` or the `SA_NOCLDWAIT` flag the kernel reaps a child
+/// at its end. Its pid is then free, and a new process can get it. Every
+/// other disposition keeps the child as a zombie until a wait.
+#[cfg(unix)]
+fn disposition_keeps_pid(action: &libc::sigaction) -> bool {
+    action.sa_sigaction != libc::SIG_IGN && action.sa_flags & libc::SA_NOCLDWAIT == 0
 }
 
 /// End `child`, the one form of the end on this platform.
@@ -575,6 +610,55 @@ mod tests {
         assert_eq!(outcome, LogsOutcome::Exited(128 + libc::SIGTERM));
         let outcome = run_tool("sh", &words(&["-c", "exit 3"])).expect("sh runs");
         assert_eq!(outcome, LogsOutcome::Exited(3));
+    }
+
+    /// A disposition of `SIGCHLD` that reaps a child at its end frees
+    /// the pid. `end_tool` then sends no signal. Every other disposition
+    /// keeps the pid.
+    ///
+    /// Falsification: let `disposition_keeps_pid` ignore `SA_NOCLDWAIT`.
+    /// The flag row goes RED. Let it ignore `SIG_IGN`, and the ignore row
+    /// goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn a_reaping_disposition_of_sigchld_frees_the_pid() {
+        // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = libc::SIG_DFL;
+        assert!(disposition_keeps_pid(&action), "the default keeps the pid");
+        action.sa_flags = libc::SA_RESTART;
+        assert!(disposition_keeps_pid(&action), "another flag keeps the pid");
+        action.sa_sigaction = libc::SIG_IGN;
+        action.sa_flags = 0;
+        assert!(!disposition_keeps_pid(&action), "SIG_IGN frees the pid");
+        action.sa_sigaction = libc::SIG_DFL;
+        action.sa_flags = libc::SA_NOCLDWAIT;
+        assert!(
+            !disposition_keeps_pid(&action),
+            "SA_NOCLDWAIT frees the pid"
+        );
+    }
+
+    /// Under the default disposition of `SIGCHLD`, `end_tool` ends a
+    /// running child with `SIGPIPE`.
+    ///
+    /// Falsification: invert the disposition check in `end_tool`. The
+    /// child then sleeps to its end with code 0, and the code assertion
+    /// goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn end_tool_sends_sigpipe_under_the_default_disposition() {
+        assert!(
+            exited_child_keeps_pid(),
+            "the test process keeps the default disposition"
+        );
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep starts");
+        end_tool(&mut child);
+        let status = child.wait().expect("the wait for the child");
+        assert_eq!(exit_code(status), 128 + libc::SIGPIPE);
     }
 
     fn args(lines: Option<u32>, follow: bool, since: Option<&str>, json: bool) -> LogsArgs {

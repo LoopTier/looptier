@@ -233,6 +233,105 @@ fn a_busy_service_prints_the_catalog_busy_line() {
     }
 }
 
+/// A client under `RUST_LOG` writes the connect cause to stderr.
+/// Without `RUST_LOG` the output stays the busy line alone.
+///
+/// The Service has a full backlog, so the connect fails with `EAGAIN`.
+/// Each run prints nothing on stdout and exits with the error code. Under
+/// `RUST_LOG=lptr=debug` one `DEBUG` line names the cause of the
+/// operating system, before the busy line. Under `RUST_LOG=lptr=info`
+/// the filter keeps that line out, and stderr holds the busy line alone.
+///
+/// Falsification: drop the `install_client_log_sink` call of `main`.
+/// The cause line then goes, and the cause assertion goes RED. Let the
+/// sink take the `debug` filter without `RUST_LOG`, and the first
+/// stderr assertion goes RED. Let the sink ignore the filter of
+/// `RUST_LOG`, and the `info` assertion goes RED.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_under_rust_log_names_the_connect_cause() {
+    let tmp = TempDir::new().unwrap();
+    let _busy = FullBacklogService::listen(tmp.path());
+    let english = lptr::i18n::Catalog::english();
+    let busy = format!(
+        "{}: {}\n",
+        english.error_prefix(),
+        english.render_client_error(&lptr::client::ClientError::Busy)
+    );
+    let os_text = std::io::Error::from_raw_os_error(libc::EAGAIN).to_string();
+    let cause = format!("connect to the service socket failed: {os_text}");
+
+    let plain = lptr_cmd(tmp.path())
+        .args(["status"])
+        .env("LC_ALL", "C")
+        .env_remove("RUST_LOG")
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let plain_err = String::from_utf8_lossy(&plain.stderr);
+    assert_eq!(
+        plain.status.code(),
+        Some(lptr_ipc::EXIT_CODE_ERROR),
+        "{plain_err}"
+    );
+    assert!(
+        plain.stdout.is_empty(),
+        "nothing on stdout without RUST_LOG"
+    );
+    assert_eq!(plain_err, busy, "the busy line alone without RUST_LOG");
+
+    let logged = lptr_cmd(tmp.path())
+        .args(["status"])
+        .env("LC_ALL", "C")
+        .env("RUST_LOG", "lptr=debug")
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let logged_err = String::from_utf8_lossy(&logged.stderr);
+    assert_eq!(
+        logged.status.code(),
+        Some(lptr_ipc::EXIT_CODE_ERROR),
+        "{logged_err}"
+    );
+    assert!(logged.stdout.is_empty(), "nothing on stdout under RUST_LOG");
+    let lines: Vec<&str> = logged_err.lines().collect();
+    let cause_line = lines
+        .iter()
+        .position(|line| line.contains(" DEBUG ") && line.ends_with(&cause))
+        .unwrap_or_else(|| panic!("a DEBUG line names the cause {cause:?}: {logged_err}"));
+    assert_eq!(
+        lines.last().map(|line| format!("{line}\n")),
+        Some(busy.clone()),
+        "the busy line ends the output: {logged_err}"
+    );
+    assert!(
+        cause_line < lines.len() - 1,
+        "the cause comes before the busy line: {logged_err}"
+    );
+
+    let filtered = lptr_cmd(tmp.path())
+        .args(["status"])
+        .env("LC_ALL", "C")
+        .env("RUST_LOG", "lptr=info")
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let filtered_err = String::from_utf8_lossy(&filtered.stderr);
+    assert_eq!(
+        filtered.status.code(),
+        Some(lptr_ipc::EXIT_CODE_ERROR),
+        "{filtered_err}"
+    );
+    assert!(
+        filtered.stdout.is_empty(),
+        "nothing on stdout under RUST_LOG=lptr=info"
+    );
+    assert_eq!(
+        filtered_err, busy,
+        "the info filter keeps the debug line out"
+    );
+}
+
 /// A busy service gives the attach the busy message of the catalog. The
 /// attach needs a terminal, so the command runs on a pty. The locale is
 /// German, so the line must come from the German catalog.

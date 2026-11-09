@@ -104,6 +104,7 @@ error-ping-connection-failed = a conexão com o peer falhou
 error-internal = erro interno: { $detail }
 error-handshake = erro de handshake: { $detail }
 error-invalid-params = parâmetros de comando inválidos
+error-invalid-params-detail = parâmetros de comando inválidos: { $detail }
 
 # -- Network output --
 header-type = TIPO

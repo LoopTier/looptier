@@ -102,6 +102,7 @@ error-ping-connection-failed = 相手への接続に失敗しました
 error-internal = 内部エラー: { $detail }
 error-handshake = ハンドシェイクエラー: { $detail }
 error-invalid-params = コマンドパラメータが無効です
+error-invalid-params-detail = コマンドパラメータが無効です: { $detail }
 
 # -- Network output --
 header-type = タイプ

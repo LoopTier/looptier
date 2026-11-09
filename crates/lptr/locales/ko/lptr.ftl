@@ -104,6 +104,7 @@ error-ping-connection-failed = 상대방에 대한 연결이 실패했습니다
 error-internal = 내부 오류: { $detail }
 error-handshake = 핸드셰이크 오류: { $detail }
 error-invalid-params = 명령 매개변수가 유효하지 않습니다
+error-invalid-params-detail = 명령 매개변수가 유효하지 않습니다: { $detail }
 
 # -- Network output --
 header-type = 유형
