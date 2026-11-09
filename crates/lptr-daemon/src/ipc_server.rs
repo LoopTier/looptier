@@ -5222,7 +5222,14 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let tmp = tempfile::TempDir::new().expect("the data directory must exist");
         let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
-        let (server, mut client) = UnixStream::pair().expect("a socket pair");
+        // Two connected streams: a listener in the folder of the test,
+        // and one connect to it.
+        let listener =
+            UnixListener::bind(tmp.path().join("serve.sock")).expect("the listener binds");
+        let mut client = UnixStream::connect(tmp.path().join("serve.sock"))
+            .await
+            .expect("the client connects");
+        let (server, _) = listener.accept().await.expect("the listener accepts");
         client.write_all(bytes).await.expect("the client writes");
         if close {
             client.shutdown().await.expect("the client closes its side");
