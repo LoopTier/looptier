@@ -681,31 +681,226 @@ mod tests {
         );
     }
 
-    /// A change that carries the type or the ID is refused as immutable.
+    /// One stream of a test: the bodies of the peer go in, the answers
+    /// of the service come out.
+    struct TestStream {
+        /// The bodies of the peer, in order.
+        inbound: std::collections::VecDeque<Vec<u8>>,
+        /// The bodies that the service sent.
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        /// Whether the service closed the stream.
+        closed: Arc<std::sync::atomic::AtomicBool>,
+        /// Whether the service reported a protocol violation.
+        violated: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AgentStream for TestStream {
+        async fn send(&mut self, body: Vec<u8>) -> Result<(), StreamGone> {
+            self.sent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(body);
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> Option<Vec<u8>> {
+            self.inbound.pop_front()
+        }
+
+        async fn close(&mut self) {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn report_violation(&mut self) {
+            self.violated
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// What one stream gave back.
+    struct Answered {
+        /// The decoded answers, in order.
+        answers: Vec<AgentMsg>,
+        /// Whether the service closed the stream.
+        closed: bool,
+        /// Whether the service reported a protocol violation.
+        violated: bool,
+    }
+
+    /// Serve one wire request body on a test stream and read the answers.
+    async fn serve_body(service: &Arc<AgentService>, body: Vec<u8>) -> Answered {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let violated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = TestStream {
+            inbound: std::collections::VecDeque::from([body]),
+            sent: Arc::clone(&sent),
+            closed: Arc::clone(&closed),
+            violated: Arc::clone(&violated),
+        };
+        Arc::clone(service).run(stream).await;
+        let answers = sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|body| agent_msg::decode(body).expect("the answer decodes"))
+            .collect();
+        Answered {
+            answers,
+            closed: closed.load(std::sync::atomic::Ordering::SeqCst),
+            violated: violated.load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
+    /// A wire `agent_set` body with `agent_type` or `id` is refused as
+    /// immutable.
+    ///
+    /// Each body gets `error { invalid_params, immutable }`, and the
+    /// stream closes with no protocol violation. The file stays byte for
+    /// byte, so the entry keeps its ID, its type, and its name.
+    ///
+    /// Falsification: drop the immutable check of `AgentService::set`.
+    /// The body with `id` and `name` then changes the name, and the test
+    /// goes RED.
     #[tokio::test]
     async fn a_set_body_with_type_or_id_is_invalid_params() {
         let (_dir, service) = service();
+        let service = Arc::new(service);
         service.add(codex("codex-work")).await.expect("the add");
-        for change in [
-            AgentChange {
-                agent_type: Some("claude".to_string()),
-                ..AgentChange::default()
-            },
-            AgentChange {
-                id: Some("other".to_string()),
-                name: Some("x".to_string()),
-                ..AgentChange::default()
-            },
-        ] {
-            let error = service
-                .set("codex-work", change)
-                .await
-                .expect_err("a refusal");
-            assert_eq!(error, AgentError::Invalid(DETAIL_IMMUTABLE.to_string()));
+        let before = std::fs::read(service.registry_path()).expect("the file");
+        let set = |agent_type: Option<&str>, id: Option<&str>| AgentMsg::AgentSet {
+            agent: "codex-work".to_string(),
+            name: Some("Other".to_string()),
+            exec: None,
+            fields: None,
+            args: None,
+            env: None,
+            agent_type: agent_type.map(str::to_string),
+            id: id.map(str::to_string),
+        };
+        for body in [set(Some("claude"), None), set(None, Some("other"))] {
+            let body = agent_msg::encode(&body).expect("the body encodes");
+            let answered = serve_body(&service, body).await;
+            assert_eq!(
+                answered.answers,
+                [AgentMsg::Error {
+                    code: "invalid_params".to_string(),
+                    detail: Some(DETAIL_IMMUTABLE.to_string()),
+                }]
+            );
+            assert!(answered.closed, "the stream closes");
+            assert!(!answered.violated, "a refusal is no protocol violation");
         }
         assert_eq!(
-            service.show("codex-work").await.expect("the show").name,
-            "Codex codex-work"
+            std::fs::read(service.registry_path()).expect("the file"),
+            before,
+            "the entry is unchanged"
+        );
+    }
+
+    /// The set rules of a change.
+    ///
+    /// A list and a map replace the whole value, and an empty value
+    /// clears a field. Each refusal leaves the file.
+    ///
+    /// Falsification: let `apply` extend the arguments in place of the
+    /// replace. The list then holds three values, and the test goes RED.
+    #[tokio::test]
+    async fn the_set_rules_replace_clear_and_refuse() {
+        let (_dir, service) = service();
+        service
+            .add(NewAgent {
+                exec: Some("/usr/bin/codex".to_string()),
+                fields: BTreeMap::from([
+                    ("home".to_string(), "/h".to_string()),
+                    ("profile".to_string(), "work".to_string()),
+                ]),
+                args: vec!["--a".to_string(), "--b".to_string()],
+                env: BTreeMap::from([("A".to_string(), "1".to_string())]),
+                ..codex("codex-work")
+            })
+            .await
+            .expect("the add");
+        service
+            .add(NewAgent {
+                agent_type: "custom".to_string(),
+                exec: Some("/bin/true".to_string()),
+                fields: BTreeMap::new(),
+                ..codex("my-1")
+            })
+            .await
+            .expect("the custom add");
+
+        let changed = service
+            .set(
+                "codex-work",
+                AgentChange {
+                    exec: Some(String::new()),
+                    fields: Some(BTreeMap::from([("profile".to_string(), String::new())])),
+                    args: Some(vec!["--x".to_string()]),
+                    env: Some(BTreeMap::from([("B".to_string(), "2".to_string())])),
+                    ..AgentChange::default()
+                },
+            )
+            .await
+            .expect("the change");
+        assert_eq!(changed, ["exec", "profile", "args", "env"]);
+        let shown = service.show("codex-work").await.expect("the show");
+        assert_eq!(shown.exec, None, "an empty exec clears the path");
+        assert_eq!(
+            shown.fields,
+            BTreeMap::from([("home".to_string(), "/h".to_string())]),
+            "an empty value clears the field and keeps the other"
+        );
+        assert_eq!(shown.args, ["--x"], "the list is replaced");
+        assert_eq!(
+            shown.env,
+            BTreeMap::from([("B".to_string(), Some("2".to_string()))]),
+            "the map is replaced"
+        );
+
+        let before = std::fs::read(service.registry_path()).expect("the file");
+        let refusals = [
+            (
+                "my-1",
+                AgentChange {
+                    exec: Some(String::new()),
+                    ..AgentChange::default()
+                },
+                AgentError::Invalid("exec".to_string()),
+            ),
+            (
+                "codex-work",
+                AgentChange {
+                    name: Some("CODEX MY-1".to_string()),
+                    ..AgentChange::default()
+                },
+                AgentError::DuplicateName("CODEX MY-1".to_string()),
+            ),
+            (
+                "codex-work",
+                AgentChange::default(),
+                AgentError::Invalid(DETAIL_NO_FIELD.to_string()),
+            ),
+            (
+                "nothing",
+                AgentChange {
+                    name: Some("x".to_string()),
+                    ..AgentChange::default()
+                },
+                AgentError::UnknownAgent {
+                    id: "nothing".to_string(),
+                    known: vec!["codex-work".to_string(), "my-1".to_string()],
+                },
+            ),
+        ];
+        for (id, change, expected) in refusals {
+            assert_eq!(service.set(id, change).await, Err(expected), "{id}");
+        }
+        assert_eq!(
+            std::fs::read(service.registry_path()).expect("the file"),
+            before,
+            "no refusal writes the file"
         );
     }
 
@@ -722,10 +917,16 @@ mod tests {
             )])),
             ..AgentChange::default()
         };
+        let before = std::fs::read(service.registry_path()).expect("the file");
         let error = service
             .set("codex-work", change)
             .await
             .expect_err("a refusal");
+        assert_eq!(
+            std::fs::read(service.registry_path()).expect("the file"),
+            before,
+            "the refusal writes nothing"
+        );
         assert_eq!(error.code(), "invalid_params");
         let detail = error.detail();
         assert!(detail.contains("codex"), "{detail}");
