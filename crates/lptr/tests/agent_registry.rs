@@ -1269,3 +1269,36 @@ fn set_over_the_size_rule_is_a_usage_error() {
     );
     assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
 }
+
+/// The command line and the Service agree at the size bound.
+///
+/// Take 14 arguments of 4 096 bytes. A last one of 3 576 bytes exits 2
+/// before the IPC call. One of 3 575 bytes adds with exit 0. The command
+/// line measures the entry with a created time of the width that the
+/// Service writes.
+///
+/// Falsification: build the entry of the command line with a created
+/// time of 0. The 3 576-byte entry then passes the command line, and the
+/// Service refuses it with exit 1.
+#[test]
+fn the_command_line_and_the_service_agree_at_the_size_bound() {
+    let point = Point::start();
+    let over_args = bound_args(14, 3_576);
+    let mut over = vec!["add", "edge-1", "--type", "codex", "--name", "Edge"];
+    over.extend(over_args.iter().map(String::as_str));
+    let refused = point.agent(&over);
+    let (_, stderr) = texts(&refused);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("the Agent entry does not fit one frame body"),
+        "{stderr}"
+    );
+    assert!(registry_bytes(point.dir()).is_none(), "no file is written");
+    let fit_args = bound_args(14, 3_575);
+    let mut fit = vec!["add", "edge-1", "--type", "codex", "--name", "Edge"];
+    fit.extend(fit_args.iter().map(String::as_str));
+    let added = point.agent(&fit);
+    let (stdout, stderr) = texts(&added);
+    assert_eq!(added.status.code(), Some(0), "{stderr}");
+    assert_eq!(stdout.trim_end(), "added \"edge-1\" (codex, available)");
+}

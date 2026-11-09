@@ -316,7 +316,9 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
                 fields: typed.clone(),
                 args: launch.arg.clone(),
                 env: env.clone(),
-                created: 0,
+                // The Service writes the time of the add. The same width
+                // here makes the two checks agree at the bound.
+                created: now_unix(),
             };
             check_entry_size(cat, &entry, "add", usage);
             let target = match target(cat, point) {
@@ -592,6 +594,14 @@ fn check_exec(
         );
     }
     Some(exec)
+}
+
+/// The current time in UTC Unix seconds.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 /// Check that the entry of a command fits one frame body of the wire.
