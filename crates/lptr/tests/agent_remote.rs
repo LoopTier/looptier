@@ -557,3 +557,53 @@ async fn lan_a_raw_add_over_one_frame_body_gets_the_size_detail() {
         "the Target writes no file"
     );
 }
+
+/// A long remote list and a remote error line equal their local forms.
+///
+/// The Target holds 2 000 planted custom entries, more than one frame
+/// body of rows. `agent list <target>` on the Controller prints the same
+/// bytes as `agent list` on the Target. `agent show <target> nothing`
+/// prints the same error line as the local form, with the known IDs.
+///
+/// Falsification: let the relay drop the `agents_more` parts. The remote
+/// list then holds fewer rows. Let it drop the detail of an error. The
+/// remote line then names no known ID. Each goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_a_long_list_and_an_error_line_equal_the_local_form() {
+    let linked = Linked::start().await;
+    let agents: Vec<serde_json::Value> = (0..2_000)
+        .map(|index| {
+            serde_json::json!({
+                "id": format!("agent-{index:04}"),
+                "type": "custom",
+                "name": format!("Agent number {index}"),
+                "exec": "/bin/true",
+                "created": 1_761_955_200u64,
+            })
+        })
+        .collect();
+    let file = serde_json::json!({ "v": 1, "agents": agents });
+    std::fs::write(
+        linked.target_dir().join(common::agents::REGISTRY_FILE),
+        serde_json::to_vec(&file).expect("the registry encodes"),
+    )
+    .expect("the plant");
+
+    let remote = linked.remote("list", &[]).await;
+    let local = linked.local("list", &[]).await;
+    assert_eq!(remote.code, 0, "{}", remote.stderr);
+    assert_eq!(remote.lines().len(), 2_001, "the header and the 2 000 rows");
+    same_output(&remote, &local, "list");
+
+    let remote = linked.remote("show", &["nothing"]).await;
+    let local = linked.local("show", &["nothing"]).await;
+    assert_eq!(remote.code, 1, "{}", remote.stderr);
+    assert!(
+        remote
+            .stderr
+            .contains("the known IDs are: agent-0000, agent-0001"),
+        "{}",
+        remote.stderr
+    );
+    assert_eq!(remote.stderr, local.stderr, "the error lines are equal");
+}
