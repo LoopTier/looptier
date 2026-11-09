@@ -210,6 +210,7 @@ impl AgentChange {
             entry.env = env;
             changed.push("env".to_string());
         }
+        model::check_size(entry)?;
         Ok(changed)
     }
 }
@@ -228,6 +229,9 @@ pub struct AgentService {
     /// The environment of the search, when it is not the one of this
     /// process.
     search: Mutex<Option<SearchEnv>>,
+    /// Every answer body that the stream task sent. Test use only.
+    #[cfg(any(test, feature = "test-hooks"))]
+    sent_bodies: Mutex<Vec<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for AgentService {
@@ -245,7 +249,19 @@ impl AgentService {
             registry: Arc::new(AgentRegistry::new(path)),
             busy,
             search: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            sent_bodies: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Every answer body that the stream task of this service sent, in
+    /// order. A test reads the wire form of the answers here.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn sent_bodies(&self) -> Vec<Vec<u8>> {
+        self.sent_bodies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The path of the registry file.
@@ -427,7 +443,7 @@ impl AgentService {
         let Some(body) = stream.recv().await else {
             return;
         };
-        let request = match agent_msg::decode(&body) {
+        let request = match agent_msg::decode_unchecked(&body) {
             Ok(request) if request.is_request() => request,
             _ => {
                 stream.report_violation().await;
@@ -435,7 +451,17 @@ impl AgentService {
             }
         };
         let peer = stream.controller_short_id().unwrap_or_default();
-        let bodies = self.answer(request, &peer).await;
+        // A request over a field bound breaks a rule, not the protocol.
+        // It gets the error answer, and the Session stays.
+        let bodies = match request.check() {
+            Ok(()) => self.answer(request, &peer).await,
+            Err(error) => vec![encode_error(&encode_failure(&error))],
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.sent_bodies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(bodies.iter().cloned());
         for body in bodies {
             if stream.send(body).await.is_err() {
                 return;
@@ -795,6 +821,100 @@ mod tests {
             std::fs::read(service.registry_path()).expect("the file"),
             before,
             "the entry is unchanged"
+        );
+    }
+
+    /// A wire request over a field bound gets `invalid_params` with the
+    /// field, and the Session stays.
+    ///
+    /// The bodies skip the encode checks: one `agent_add` holds 65
+    /// arguments, and one holds a type word of 70 bytes. Each gets
+    /// `error { invalid_params, <field> }`, the stream closes, and no
+    /// violation is reported. A body that is no CBOR map is a violation.
+    ///
+    /// Falsification: run the field bounds inside the decode of `run`.
+    /// The bodies then end as violations, and the test goes RED.
+    #[tokio::test]
+    async fn a_request_over_a_bound_gets_the_field_and_keeps_the_session() {
+        let (_dir, service) = service();
+        let service = Arc::new(service);
+        let raw = |message: &AgentMsg| {
+            let mut body = Vec::new();
+            ciborium::into_writer(message, &mut body).expect("the body writes");
+            body
+        };
+        let add = |agent_type: String, args: Vec<String>| AgentMsg::AgentAdd {
+            id: "a-1".to_string(),
+            agent_type,
+            name: "A".to_string(),
+            exec: None,
+            fields: BTreeMap::new(),
+            args,
+            env: BTreeMap::new(),
+        };
+        for (message, field) in [
+            (add("codex".to_string(), vec!["a".to_string(); 65]), "args"),
+            (add("t".repeat(70), Vec::new()), "agent_type"),
+        ] {
+            let answered = serve_body(&service, raw(&message)).await;
+            assert_eq!(
+                answered.answers,
+                [AgentMsg::Error {
+                    code: "invalid_params".to_string(),
+                    detail: Some(field.to_string()),
+                }]
+            );
+            assert!(answered.closed, "the stream closes");
+            assert!(!answered.violated, "the Session stays");
+        }
+        let answered = serve_body(&service, vec![0x01]).await;
+        assert!(
+            answered.violated,
+            "a body that is no map breaks the protocol"
+        );
+        assert!(answered.answers.is_empty());
+        assert!(
+            !service.registry_path().exists(),
+            "no refusal writes the file"
+        );
+    }
+
+    /// An entry over one frame body is refused on `add` and on `set`.
+    ///
+    /// The refusal is `invalid_params` with the detail `size`, before
+    /// any write.
+    ///
+    /// Falsification: drop the size check of `apply`. The `set` then
+    /// writes the large list, and the test goes RED.
+    #[tokio::test]
+    async fn an_entry_over_one_frame_body_is_refused_on_add_and_set() {
+        let (_dir, service) = service();
+        let large = vec!["a".repeat(2_000); 64];
+        let error = service
+            .add(NewAgent {
+                args: large.clone(),
+                ..codex("big-1")
+            })
+            .await
+            .expect_err("a refusal");
+        assert_eq!(error, AgentError::Invalid("size".to_string()));
+        assert!(!service.registry_path().exists(), "the add writes nothing");
+        service.add(codex("codex-work")).await.expect("the add");
+        let before = std::fs::read(service.registry_path()).expect("the file");
+        let error = service
+            .set(
+                "codex-work",
+                AgentChange {
+                    args: Some(large),
+                    ..AgentChange::default()
+                },
+            )
+            .await
+            .expect_err("a refusal");
+        assert_eq!(error, AgentError::Invalid("size".to_string()));
+        assert_eq!(
+            std::fs::read(service.registry_path()).expect("the file"),
+            before
         );
     }
 

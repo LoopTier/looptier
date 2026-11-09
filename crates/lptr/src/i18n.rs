@@ -1342,6 +1342,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "usage-agent-env-form",
     "usage-agent-env-repeat",
     "usage-agent-set-no-field",
+    "usage-agent-size",
 ];
 
 /// Collect the message keys of one Fluent catalog.

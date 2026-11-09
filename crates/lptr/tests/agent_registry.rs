@@ -676,6 +676,9 @@ fn env_keys_follow_the_form_and_repeat_once() {
 /// The launch arguments keep their order, and the Service refuses 65 of
 /// them with `invalid_params` and the detail `args`.
 ///
+/// An entry over one frame body exits 2 before the IPC call. The Service
+/// refuses the same body with `invalid_params` and the detail `size`.
+///
 /// Falsification: sort the arguments before the write. The file then
 /// reads `--b -y a z`, and the test goes RED.
 #[test]
@@ -707,6 +710,69 @@ fn args_keep_their_order() {
         "the invalid_params line names args: {stderr}"
     );
     assert_eq!(registry_ids(point.dir()), ["a-1"]);
+
+    // The whole entry must fit one frame body. 64 arguments of 2 000
+    // bytes pass each field bound and break the size rule.
+    let long = "a".repeat(2_000);
+    let mut args = vec!["add", "big-1", "--type", "codex", "--name", "Big"];
+    for _ in 0..64 {
+        args.extend(["--arg", long.as_str()]);
+    }
+    let before = registry_bytes(point.dir()).expect("the file");
+    let large = point.agent(&args);
+    let (_, stderr) = texts(&large);
+    assert_eq!(large.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("the Agent entry does not fit one frame body"),
+        "the usage line of the size rule: {stderr}"
+    );
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+    let error = raw_add(point.dir(), vec![long; 64]);
+    assert_eq!(error.code, "invalid_params", "{error:?}");
+    assert_eq!(error.args["detail"], "size", "{error:?}");
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+}
+
+/// Send one `agent_add` with `args` over the IPC socket of a data folder.
+///
+/// The request skips the checks of the command line. The call reads the
+/// error of the reply.
+fn raw_add(data: &Path, args: Vec<String>) -> lptr_ipc::IpcError {
+    use std::io::{Read, Write};
+    let params = lptr_ipc::AgentAddParams {
+        point: None,
+        network: None,
+        id: "big-1".to_string(),
+        agent_type: "codex".to_string(),
+        name: "Big".to_string(),
+        exec: None,
+        fields: Default::default(),
+        args,
+        env: Default::default(),
+    };
+    let request = lptr_ipc::ClientMsg::Request {
+        v: lptr_ipc::PROTOCOL_VERSION,
+        cmd: lptr_ipc::CMD_AGENT_ADD.to_string(),
+        params: lptr_ipc::encode_body(&params).expect("the params encode"),
+    };
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(data.join("lptr.sock")).expect("the socket");
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .expect("the timeout applies");
+    socket
+        .write_all(&lptr_ipc::encode_frame(&request).expect("the request encodes"))
+        .expect("the request goes");
+    let mut length = [0u8; 4];
+    socket.read_exact(&mut length).expect("the length");
+    let mut reply = vec![0u8; u32::from_be_bytes(length) as usize];
+    socket.read_exact(&mut reply).expect("the reply");
+    match lptr_ipc::decode_body::<lptr_ipc::ServerMsg>(&reply).expect("the reply decodes") {
+        lptr_ipc::ServerMsg::Final {
+            error: Some(error), ..
+        } => error,
+        other => panic!("an error final: {other:?}"),
+    }
 }
 
 /// The exit codes of the agent commands.

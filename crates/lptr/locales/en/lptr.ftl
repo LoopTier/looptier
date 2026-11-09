@@ -546,6 +546,7 @@ usage-agent-select = "{ $value }" is no value of --{ $flag }; use one of: { $val
 usage-agent-env-form = "{ $value }" is not in the form KEY=VALUE; KEY starts with a letter or "_" and holds only letters, digits, and "_"
 usage-agent-env-repeat = the environment key { $key } is given twice
 usage-agent-set-no-field = agent set needs at least one field to change
+usage-agent-size = the Agent entry does not fit one frame body of the wire; use fewer or shorter arguments and environment values
 
 # -- Service manager (install, start, stop, status) --
 service-unit-written = unit file written: { $path }

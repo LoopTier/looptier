@@ -22,7 +22,8 @@ use lptr_proto::MAX_FRAME_PAYLOAD;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    MAX_ARG_BYTES, MAX_ARGS, MAX_ENV_KEY_BYTES, MAX_ENV_KEYS, MAX_ENV_VALUE_BYTES, MAX_PATH_BYTES,
+    AgentEntry, MAX_ARG_BYTES, MAX_ARGS, MAX_ENV_KEY_BYTES, MAX_ENV_KEYS, MAX_ENV_VALUE_BYTES,
+    MAX_PATH_BYTES,
 };
 
 /// The largest body of one message, in bytes.
@@ -58,7 +59,10 @@ const LIST_HEAD_RESERVE: usize = 9;
 const CBOR_RECURSION_LIMIT: usize = 8;
 
 /// One message of the agent stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The `Debug` form names the message and its Agent ID only. It never
+/// shows an argument or an environment value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMsg {
     /// The request to list the Agents.
@@ -192,6 +196,36 @@ pub enum AgentMsg {
     },
 }
 
+impl std::fmt::Debug for AgentMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct(self.kind());
+        match self {
+            AgentMsg::AgentShow { id }
+            | AgentMsg::AgentRemove { id }
+            | AgentMsg::AgentRemoved { id }
+            | AgentMsg::AgentAdd { id, .. }
+            | AgentMsg::AgentInfo { id, .. }
+            | AgentMsg::AgentAdded { id, .. } => {
+                out.field("id", id);
+            }
+            AgentMsg::AgentSet { agent, .. } => {
+                out.field("agent", agent);
+            }
+            AgentMsg::AgentChanged { id, changed } => {
+                out.field("id", id).field("changed", changed);
+            }
+            AgentMsg::Agents { list, more } | AgentMsg::AgentsMore { list, more } => {
+                out.field("rows", &list.len()).field("more", more);
+            }
+            AgentMsg::Error { code, detail } => {
+                out.field("code", code).field("detail", detail);
+            }
+            AgentMsg::AgentList {} => {}
+        }
+        out.finish_non_exhaustive()
+    }
+}
+
 impl AgentMsg {
     /// Whether the message is a request of the Controller.
     pub fn is_request(&self) -> bool {
@@ -224,7 +258,10 @@ impl AgentMsg {
     }
 
     /// Check every field bound of the message.
-    fn check(&self) -> Result<(), AgentMsgError> {
+    ///
+    /// [`decode`] runs this check. [`decode_unchecked`] leaves it to the
+    /// caller, so a request over a bound can get its error answer.
+    pub fn check(&self) -> Result<(), AgentMsgError> {
         match self {
             AgentMsg::AgentList {} => Ok(()),
             AgentMsg::AgentShow { id } | AgentMsg::AgentRemove { id } => label("id", id),
@@ -480,6 +517,18 @@ pub fn encode(msg: &AgentMsg) -> Result<Vec<u8>, AgentMsgError> {
 /// before it reads, and it checks every field bound after it reads. The
 /// body holds exactly one CBOR value: a byte after it fails the decode.
 pub fn decode(body: &[u8]) -> Result<AgentMsg, AgentMsgError> {
+    let msg = decode_unchecked(body)?;
+    msg.check()?;
+    Ok(msg)
+}
+
+/// Decode one message from a CBOR body, without the field bounds.
+///
+/// The call checks the length of the body and the trailing bytes, as
+/// [`decode`] does. The caller runs [`AgentMsg::check`] next. A Target
+/// thus answers a request over a bound with an error and keeps the
+/// Session.
+pub fn decode_unchecked(body: &[u8]) -> Result<AgentMsg, AgentMsgError> {
     if body.len() > MAX_BODY_BYTES {
         return Err(AgentMsgError::BodyTooLong { len: body.len() });
     }
@@ -499,8 +548,53 @@ pub fn decode(body: &[u8]) -> Result<AgentMsg, AgentMsgError> {
             ),
         });
     }
-    msg.check()?;
     Ok(msg)
+}
+
+/// The length of one message in a CBOR body, in bytes, with no bound
+/// check.
+fn cbor_len(msg: &AgentMsg) -> Option<usize> {
+    let mut body = Vec::new();
+    ciborium::into_writer(msg, &mut body).ok()?;
+    Some(body.len())
+}
+
+/// Whether one entry fits one frame body on the wire.
+///
+/// Two messages carry a whole entry. The `agent_add` request carries the
+/// environment values. The `agent_info` answer carries the keys and the
+/// probe result; the check gives it the largest probe result. Both must
+/// fit [`MAX_BODY_BYTES`].
+pub fn entry_fits(entry: &AgentEntry) -> bool {
+    let add = AgentMsg::AgentAdd {
+        id: entry.id.clone(),
+        agent_type: entry.agent_type.as_word().to_string(),
+        name: entry.name.clone(),
+        exec: entry.exec.clone(),
+        fields: entry.fields.clone(),
+        args: entry.args.clone(),
+        env: entry.env.clone(),
+    };
+    let largest = Availability {
+        state: "unavailable".to_string(),
+        path: Some("p".repeat(MAX_PATH_BYTES)),
+        version: Some("v".repeat(MAX_TEXT_BYTES)),
+        cause: Some("c".repeat(MAX_LABEL_BYTES)),
+    };
+    let info = AgentMsg::AgentInfo {
+        id: entry.id.clone(),
+        agent_type: entry.agent_type.as_word().to_string(),
+        name: entry.name.clone(),
+        exec: entry.exec.clone(),
+        fields: entry.fields.clone(),
+        args: entry.args.clone(),
+        env_keys: entry.env.keys().cloned().collect(),
+        created: entry.created,
+        availability: largest,
+    };
+    [add, info]
+        .iter()
+        .all(|msg| cbor_len(msg).is_some_and(|len| len <= MAX_BODY_BYTES))
 }
 
 /// The length of one row in a CBOR body, in bytes.
@@ -673,6 +767,42 @@ mod tests {
         longer.push(0);
         assert!(decode(&longer).is_err(), "a byte after the message fails");
         assert!(decode(&[0x01]).is_err(), "a body that is no map fails");
+    }
+
+    /// The `Debug` form names the message and its ID, and never an
+    /// argument or an environment value.
+    ///
+    /// Falsification: derive `Debug` for `AgentMsg`. The text then holds
+    /// the secret value, and the test goes RED.
+    #[test]
+    fn the_debug_form_hides_args_and_env_values() {
+        let env = BTreeMap::from([("TOKEN".to_string(), "secret-env".to_string())]);
+        let messages = [
+            AgentMsg::AgentAdd {
+                id: "a-1".into(),
+                agent_type: "codex".into(),
+                name: "A".into(),
+                exec: None,
+                fields: BTreeMap::new(),
+                args: vec!["secret-arg".into()],
+                env: env.clone(),
+            },
+            AgentMsg::AgentSet {
+                agent: "a-1".into(),
+                name: None,
+                exec: None,
+                fields: None,
+                args: Some(vec!["secret-arg".into()]),
+                env: Some(env),
+                agent_type: None,
+                id: None,
+            },
+        ];
+        for message in messages {
+            let text = format!("{message:?}");
+            assert!(text.contains("a-1"), "{text}");
+            assert!(!text.contains("secret"), "{text}");
+        }
     }
 
     /// A request with 65 arguments fails the encode on the field `args`.

@@ -308,6 +308,17 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
                 usage("add", cat.get("usage-agent-custom-exec"));
             }
             let env = parse_env(cat, &launch.env, "add", usage);
+            let entry = model::AgentEntry {
+                id: id.clone(),
+                agent_type: agent_type.clone(),
+                name: name.clone(),
+                exec: exec.clone(),
+                fields: typed.clone(),
+                args: launch.arg.clone(),
+                env: env.clone(),
+                created: 0,
+            };
+            check_entry_size(cat, &entry, "add", usage);
             let target = match target(cat, point) {
                 Ok(target) => target,
                 Err(code) => return code,
@@ -421,6 +432,9 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
                 agent_type: None,
                 id: None,
             };
+            if agent_type.is_known() {
+                check_entry_size(cat, &changed_entry(&shown, &params), "set", usage);
+            }
             call(
                 cat,
                 data_dir,
@@ -578,6 +592,53 @@ fn check_exec(
         );
     }
     Some(exec)
+}
+
+/// Check that the entry of a command fits one frame body of the wire.
+///
+/// The Service runs the same check. An entry over it is a usage error.
+fn check_entry_size(cat: &Catalog, entry: &model::AgentEntry, action: &str, usage: Usage) {
+    if model::check_size(entry).is_err() {
+        usage(action, cat.get("usage-agent-size"));
+    }
+}
+
+/// The entry that a `set` gives, from the shown entry and the change.
+///
+/// A remote Point shows no environment value. Such a value counts as
+/// empty here, so the check of the command never refuses too much. The
+/// Service checks the whole entry again.
+fn changed_entry(shown: &AgentShowResult, change: &AgentSetParams) -> model::AgentEntry {
+    let mut fields = shown.fields.clone();
+    for (name, value) in change.fields.iter().flatten() {
+        if value.is_empty() {
+            fields.remove(name);
+        } else {
+            fields.insert(name.clone(), value.clone());
+        }
+    }
+    let exec = match &change.exec {
+        Some(exec) if exec.is_empty() => None,
+        Some(exec) => Some(exec.clone()),
+        None => shown.exec.clone(),
+    };
+    let env = change.env.clone().unwrap_or_else(|| {
+        shown
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone().unwrap_or_default()))
+            .collect()
+    });
+    model::AgentEntry {
+        id: shown.id.clone(),
+        agent_type: AgentType::from_word(&shown.agent_type),
+        name: change.name.clone().unwrap_or_else(|| shown.name.clone()),
+        exec,
+        fields,
+        args: change.args.clone().unwrap_or_else(|| shown.args.clone()),
+        env,
+        created: shown.created,
+    }
 }
 
 /// Read the `--env K=V` values of one command.

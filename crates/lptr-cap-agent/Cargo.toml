@@ -9,6 +9,11 @@ description = "LoopTier agent capability: the Agent registry, the probe of an ex
 [lints]
 workspace = true
 
+[features]
+# The test hook that keeps every answer body of the stream task. Only the
+# tests of the workspace turn this on.
+test-hooks = []
+
 [dependencies]
 # Every message of the agent stream is one CBOR body in one DATA frame.
 ciborium = "0.2.2"

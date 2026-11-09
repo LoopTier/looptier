@@ -329,6 +329,9 @@ pub enum ModelError {
     /// The executable path is not absolute.
     #[error("the executable path must be absolute")]
     ExecRelative,
+    /// The whole entry does not fit one frame body of the wire.
+    #[error("the Agent entry does not fit one frame body")]
+    Size,
 }
 
 impl ModelError {
@@ -346,6 +349,7 @@ impl ModelError {
                 flags,
             } => format!("{field} ({agent_type}: {flags})"),
             ModelError::ExecMissing | ModelError::ExecRelative => "exec".to_string(),
+            ModelError::Size => "size".to_string(),
         }
     }
 }
@@ -523,7 +527,21 @@ impl AgentEntry {
         check_exec(&self.agent_type, self.exec.as_deref())?;
         check_fields(&self.agent_type, &self.fields)?;
         check_args(&self.args)?;
-        check_env(&self.env)
+        check_env(&self.env)?;
+        check_size(self)
+    }
+}
+
+/// Check that the whole entry fits one frame body of the wire.
+///
+/// The `agent_add` request with the environment values must fit, and so
+/// must the `agent_info` answer with the largest probe result. Every
+/// entry of the own Point is then readable from a Controller.
+pub fn check_size(entry: &AgentEntry) -> Result<(), ModelError> {
+    if crate::agent_msg::entry_fits(entry) {
+        Ok(())
+    } else {
+        Err(ModelError::Size)
     }
 }
 
@@ -715,6 +733,46 @@ mod tests {
             Err(ModelError::Field("profile".into()))
         );
         assert_eq!(check_field_value(spec, &"p".repeat(MAX_TEXT_CHARS)), Ok(()));
+    }
+
+    /// A whole entry over one frame body breaks the size rule.
+    ///
+    /// 64 arguments of 2 000 bytes pass each field bound, but the entry
+    /// passes the frame body. The detail is `size`. 16 arguments of
+    /// 2 000 bytes fit.
+    ///
+    /// Falsification: let `entry_fits` answer true. The large entry then
+    /// passes, and the test goes RED.
+    #[test]
+    fn an_entry_over_one_frame_body_breaks_the_size_rule() {
+        let entry = |count: usize| AgentEntry {
+            id: "a-1".to_string(),
+            agent_type: AgentType::Codex,
+            name: "A".to_string(),
+            exec: None,
+            fields: BTreeMap::new(),
+            args: vec!["a".repeat(2_000); count],
+            env: BTreeMap::new(),
+            created: 1,
+        };
+        assert_eq!(
+            check_args(&entry(64).args),
+            Ok(()),
+            "each field bound holds"
+        );
+        assert_eq!(entry(64).check(), Err(ModelError::Size));
+        assert_eq!(ModelError::Size.detail(), "size");
+        assert_eq!(entry(16).check(), Ok(()));
+        let env: BTreeMap<String, String> = (0..20)
+            .map(|index| (format!("K{index}"), "v".repeat(4_000)))
+            .collect();
+        let large_env = AgentEntry { env, ..entry(0) };
+        assert_eq!(check_env(&large_env.env), Ok(()));
+        assert_eq!(
+            large_env.check(),
+            Err(ModelError::Size),
+            "the env values count in the add request"
+        );
     }
 
     /// The display name rule and the executable rule.
