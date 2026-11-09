@@ -110,7 +110,7 @@ fn errors() {
 /// key of the error. The CLI then prints the short line without the
 /// detail, and the stderr assertion goes RED.
 #[test]
-fn a_parameter_error_names_its_detail_on_the_cli() {
+fn lan_a_parameter_error_names_its_detail_on_the_cli() {
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
     let cases = [

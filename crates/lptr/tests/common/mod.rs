@@ -324,6 +324,10 @@ pub fn write_identity(data_dir: &Path) {
 pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
     let mut cmd = Command::cargo_bin("lptr").expect("lptr binary must exist");
     cmd.env("LPTR_DATA_DIR", data_dir);
+    // A client writes log lines to stderr under `RUST_LOG`. A value in
+    // the shell of the test run would change the stderr of a case. A
+    // case therefore sets the variable itself.
+    cmd.env_remove("RUST_LOG");
     cmd
 }
 

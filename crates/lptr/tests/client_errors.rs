@@ -237,14 +237,16 @@ fn a_busy_service_prints_the_catalog_busy_line() {
 /// Without `RUST_LOG` the output stays the busy line alone.
 ///
 /// The Service has a full backlog, so the connect fails with `EAGAIN`.
-/// Both runs print nothing on stdout and exit with the error code. Under
+/// Each run prints nothing on stdout and exits with the error code. Under
 /// `RUST_LOG=lptr=debug` one `DEBUG` line names the cause of the
-/// operating system, before the busy line.
+/// operating system, before the busy line. Under `RUST_LOG=lptr=info`
+/// the filter keeps that line out, and stderr holds the busy line alone.
 ///
 /// Falsification: drop the `install_client_log_sink` call of `main`.
 /// The cause line then goes, and the cause assertion goes RED. Let the
 /// sink take the `debug` filter without `RUST_LOG`, and the first
-/// stderr assertion goes RED.
+/// stderr assertion goes RED. Let the sink ignore the filter of
+/// `RUST_LOG`, and the `info` assertion goes RED.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_client_under_rust_log_names_the_connect_cause() {
@@ -305,6 +307,28 @@ fn a_client_under_rust_log_names_the_connect_cause() {
     assert!(
         cause_line < lines.len() - 1,
         "the cause comes before the busy line: {logged_err}"
+    );
+
+    let filtered = lptr_cmd(tmp.path())
+        .args(["status"])
+        .env("LC_ALL", "C")
+        .env("RUST_LOG", "lptr=info")
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let filtered_err = String::from_utf8_lossy(&filtered.stderr);
+    assert_eq!(
+        filtered.status.code(),
+        Some(lptr_ipc::EXIT_CODE_ERROR),
+        "{filtered_err}"
+    );
+    assert!(
+        filtered.stdout.is_empty(),
+        "nothing on stdout under RUST_LOG=lptr=info"
+    );
+    assert_eq!(
+        filtered_err, busy,
+        "the info filter keeps the debug line out"
     );
 }
 
