@@ -102,6 +102,7 @@ error-ping-connection-failed = la connexion au pair a échoué
 error-internal = erreur interne : { $detail }
 error-handshake = erreur de négociation : { $detail }
 error-invalid-params = paramètres de commande invalides
+error-invalid-params-detail = paramètres de commande invalides : { $detail }
 
 # -- Network output --
 header-type = TYPE

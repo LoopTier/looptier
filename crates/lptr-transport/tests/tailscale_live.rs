@@ -348,12 +348,15 @@ impl ControlFixture {
 impl ControlFixture {
     /// The node row of one hostname, as `nodes list --output json` gives
     /// it, or `None` when the control server holds no such node.
-    fn node_row(&self, name: &str) -> Option<serde_json::Value> {
+    ///
+    /// The list call runs until `deadline` at most ([`output_until`]).
+    /// The call panics when the list does not come in time.
+    fn node_row(&self, name: &str, deadline: Instant) -> Option<serde_json::Value> {
         let cfg = self.cfg.to_str().expect("the path must be text");
-        let listed = Command::new(&self.bin)
-            .args(["--config", cfg, "nodes", "list", "--output", "json"])
-            .output()
-            .expect("the node list must come from the control server");
+        let mut command = Command::new(&self.bin);
+        command.args(["--config", cfg, "nodes", "list", "--output", "json"]);
+        let listed = output_until(command, deadline)
+            .unwrap_or_else(|e| panic!("the node list must come from the control server: {e}"));
         let nodes: serde_json::Value =
             serde_json::from_slice(&listed.stdout).expect("the node list is JSON");
         nodes
@@ -412,6 +415,94 @@ impl Drop for ControlFixture {
         let _ = self.child.kill();
         self.tracked.log_stop(End::of_wait(self.child.wait()));
     }
+}
+
+/// Run `command` to its end, or until `deadline`, and give its output.
+///
+/// The child writes to two pipes. One thread per pipe reads it, so a full
+/// pipe never holds the child. A child past the deadline gets a kill and
+/// a wait, so it leaves no zombie. Its readers then end at the close of
+/// the pipes. The answer is then an error.
+fn output_until(mut command: Command, deadline: Instant) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("the spawn failed: {e}"))?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err("the call ran past its deadline".to_string());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("the wait failed: {e}"));
+            }
+        }
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    status.map(|status| std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// A child past its deadline ends with an error at the deadline. A
+/// child that ends in time gives its output.
+///
+/// The test needs no control server. `sleep 30` stands for a list call
+/// that hangs.
+///
+/// Falsification: drop the deadline branch of `output_until`. The call
+/// then waits 30 s for the child, and the time assertion goes RED.
+#[test]
+fn a_list_call_past_its_deadline_ends_at_the_deadline() {
+    let started = Instant::now();
+    let mut hung = Command::new("sleep");
+    hung.arg("30");
+    let late = output_until(hung, started + Duration::from_millis(300));
+    assert!(late.is_err(), "the hung call fails: {late:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the call ends near its deadline: {:?}",
+        started.elapsed()
+    );
+    let mut quick = Command::new("echo");
+    quick.arg("row");
+    let output = output_until(quick, Instant::now() + Duration::from_secs(10))
+        .expect("the quick call ends in time");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"row\n");
 }
 
 /// Make one reusable pre-authentication key.
@@ -1745,7 +1836,9 @@ fn epoch_secs(time: std::time::SystemTime) -> f64 {
 
 /// Wait until the row of `host` meets `ready`, and return it.
 ///
-/// The call panics with the last row when the bound passes.
+/// Each list call runs under what is left of the bound. The loop checks
+/// the bound before it takes a row and before it sleeps again. The call
+/// panics with the last row when the bound passes.
 fn wait_for_row(
     control: &ControlFixture,
     host: &str,
@@ -1755,15 +1848,15 @@ fn wait_for_row(
     let deadline = Instant::now() + bound;
     loop {
         let row = control
-            .node_row(host)
+            .node_row(host, deadline)
             .expect("the control server holds the node");
-        if ready(&row) {
-            return row;
-        }
         assert!(
             Instant::now() < deadline,
             "the row of {host} must change within {bound:?}: {row}"
         );
+        if ready(&row) {
+            return row;
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
 }
@@ -1772,15 +1865,22 @@ fn wait_for_row(
 ///
 /// The control server moves the time at each session event. A join
 /// can bring a late event, so the test waits until two reads one second
-/// apart agree. The wait ends at [`REGISTER_WAIT`].
+/// apart agree. The wait ends at [`REGISTER_WAIT`]. Each list call runs
+/// under what is left of it. The loop checks it before it takes a time
+/// and before it sleeps again.
 fn quiet_last_seen(control: &ControlFixture, host: &str) -> f64 {
     let deadline = Instant::now() + REGISTER_WAIT;
     let read = || {
-        last_seen_of(
+        let seen = last_seen_of(
             &control
-                .node_row(host)
+                .node_row(host, deadline)
                 .expect("the control server holds the node"),
-        )
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the last-seen time of {host} must stand still within {REGISTER_WAIT:?}"
+        );
+        seen
     };
     let mut before = read();
     loop {
@@ -1789,10 +1889,6 @@ fn quiet_last_seen(control: &ControlFixture, host: &str) -> f64 {
         if now == before {
             return now;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the last-seen time of {host} must stand still within {REGISTER_WAIT:?}"
-        );
         before = now;
     }
 }
@@ -1859,7 +1955,7 @@ fn lan_the_end_of_a_key_login_starts_a_new_control_client() {
         node.state_sync()
     );
     let key_row = control
-        .node_row(host)
+        .node_row(host, Instant::now() + REGISTER_WAIT)
         .expect("the control server holds the node");
     let fetches = proxy.count("GET /key");
     let noise = proxy.count(" /ts2021");

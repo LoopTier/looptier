@@ -210,6 +210,8 @@ fn run_failing_service(data_dir: &Path) -> FailedRun {
         .env("LC_ALL", "de_DE.UTF-8")
         .env("LANG", "de_DE.UTF-8")
         .env_remove("RUST_LOG")
+        // The Service panics before it uses the Tailscale control plane.
+        .env(common::TAILSCALE_PANIC_VARIABLE, "1")
         .env(
             "JOURNAL_STREAM",
             format!("{}:{}", metadata.dev(), metadata.ino()),
@@ -541,6 +543,8 @@ fn unknown_level_falls_back_to_info() {
 
     let output = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", tmp.path())
+        // The Service panics before it uses the Tailscale control plane.
+        .env(common::TAILSCALE_PANIC_VARIABLE, "1")
         .args(["service", "run", "--log-level", "loud"])
         .output()
         .expect("the lptr binary must start");

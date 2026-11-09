@@ -1130,6 +1130,16 @@ impl Daemon {
         }
     }
 
+    /// Make the next retire of a captured Session fail. Test use only.
+    ///
+    /// The retire then answers [`PeerRemovalError::LockPoisoned`] before
+    /// any step.
+    #[cfg(test)]
+    pub(crate) fn fail_next_retire(&self) {
+        self.retire_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Take the armed pause of the next trust removal. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     fn removal_scope_end_pause(&self) -> ScopeEndPause {
@@ -2175,6 +2185,13 @@ impl Daemon {
     /// The managed path marks the owner of the admission slot. Without
     /// that owner, the Session closes through the session table.
     async fn retire_captured(&self, captured: CapturedSession) -> Result<(), PeerRemovalError> {
+        #[cfg(test)]
+        if self
+            .retire_fails
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PeerRemovalError::LockPoisoned);
+        }
         let CapturedSession { peer, row, slot } = captured;
         if let Some(slot) = slot {
             let mut owner = slot.lock().await;

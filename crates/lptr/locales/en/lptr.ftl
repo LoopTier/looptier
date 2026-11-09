@@ -128,6 +128,7 @@ error-invalid-pick-number = invalid pick number
 error-internal = internal error: { $detail }
 error-handshake = handshake error: { $detail }
 error-invalid-params = invalid command parameters
+error-invalid-params-detail = invalid command parameters: { $detail }
 error-expected-input = expected a pick input message
 error-wire-responder-exited = the link responder exited before the exchange completed
 error-peer-rejected = the peer rejected the connection. The peer may have removed this device. Run `lptr point remove <point>` and send a new `lptr control request`.

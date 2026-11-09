@@ -125,6 +125,7 @@ error-invalid-pick-number = numero di scelta non valido
 error-internal = errore interno: { $detail }
 error-handshake = errore di handshake: { $detail }
 error-invalid-params = parametri del comando non validi
+error-invalid-params-detail = parametri del comando non validi: { $detail }
 error-expected-input = previsto un messaggio di input di scelta
 error-wire-responder-exited = il risponditore del collegamento è uscito prima che lo scambio si completasse
 error-peer-rejected = il peer ha rifiutato la connessione. Il peer potrebbe aver rimosso questo dispositivo. Eseguire `lptr point remove <point>` e inviare una nuova `lptr control request`.

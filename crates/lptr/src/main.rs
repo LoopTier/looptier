@@ -1302,6 +1302,15 @@ fn main() {
     let cat = Catalog::load(&[lptr::i18n::locale_from_env()]);
     let cli = parse_cli(&cat);
     let data_dir = resolve_data_dir(&cat, cli.data_dir);
+    // `service run` installs the sink of the Service itself.
+    if !matches!(
+        &cli.command,
+        Command::Service {
+            action: ServiceAction::Run { .. }
+        }
+    ) {
+        install_client_log_sink();
+    }
 
     let result = match cli.command {
         Command::Service { action } => match action {
@@ -3011,6 +3020,20 @@ fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         process::exit(EXIT_CODE_ERROR);
     }
     Ok(())
+}
+
+/// Install the stderr log sink of a client process under `RUST_LOG`.
+///
+/// The filter is the value of `RUST_LOG`, with its full directive
+/// syntax. Without `RUST_LOG`, or with a value that is no filter, the
+/// call installs nothing. The output of the client then stays as it
+/// is. A failed install has the same effect.
+fn install_client_log_sink() {
+    let env_filter = std::env::var(lptr_log::level::ENV_FILTER_VARIABLE).ok();
+    let selection = lptr_log::select(env_filter.as_deref(), None, &lptr_log::ConfigLevel::Absent);
+    if selection.source == lptr_log::LevelSource::EnvFilter {
+        let _ = lptr_log::install_stderr(&selection);
+    }
 }
 
 /// `lptr service run [--log-level <level>]`: start the daemon and keep it

@@ -102,6 +102,7 @@ error-ping-connection-failed = połączenie z węzłem nie powiodło się
 error-internal = błąd wewnętrzny: { $detail }
 error-handshake = błąd uzgadniania: { $detail }
 error-invalid-params = nieprawidłowe parametry polecenia
+error-invalid-params-detail = nieprawidłowe parametry polecenia: { $detail }
 
 # -- Network output --
 header-type = TYP
