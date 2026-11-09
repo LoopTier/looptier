@@ -654,7 +654,8 @@ fn changed_entry(shown: &AgentShowResult, change: &AgentSetParams) -> model::Age
 /// Read the `--env K=V` values of one command.
 ///
 /// A value without `=`, a key outside the key rule, and a key that
-/// repeats are usage errors. The value is the text after the first `=`.
+/// repeats are usage errors. So are more than 64 keys and a value over
+/// 4 096 bytes. The value is the text after the first `=`.
 fn parse_env(
     cat: &Catalog,
     values: &[String],
@@ -675,6 +676,14 @@ fn parse_env(
         if env.insert(key.to_string(), text.to_string()).is_some() {
             usage(action, cat.get1("usage-agent-env-repeat", "key", key));
         }
+    }
+    // The count and the value bounds hold before the IPC call too. The
+    // line is the one of the Service for the same refusal.
+    if let Err(error) = model::check_env(&env) {
+        usage(
+            action,
+            cat.get1("error-agent-invalid-params", "detail", &error.detail()),
+        );
     }
     env
 }

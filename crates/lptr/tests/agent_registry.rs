@@ -1260,3 +1260,36 @@ fn the_command_line_and_the_service_agree_at_the_size_bound() {
     assert_eq!(added.status.code(), Some(0), "{stderr}");
     assert_eq!(stdout.trim_end(), "added \"edge-1\" (codex, available)");
 }
+
+/// The count and the value bounds of `--env` are usage errors before
+/// the IPC call.
+///
+/// 65 keys and one value of 4 097 bytes each exit 2 with the line of the
+/// rule. No request reaches the socket, and no file exists.
+///
+/// Falsification: drop the bound check of `parse_env`. The request then
+/// reaches the socket, and the count goes RED.
+#[test]
+fn env_bounds_are_usage_errors_before_the_ipc_call() {
+    let point = NoService::new();
+    let keys: Vec<String> = (0..65).map(|index| format!("K{index}=v")).collect();
+    let mut args = vec!["add", "a-1", "--type", "codex", "--name", "A"];
+    for key in &keys {
+        args.extend(["--env", key.as_str()]);
+    }
+    let stderr = point.refuse(&args);
+    assert!(
+        stderr.contains("an Agent parameter breaks its rule: env"),
+        "the line of the rule: {stderr}"
+    );
+    let long = format!("K={}", "v".repeat(4_097));
+    let stderr = point.refuse(&[
+        "add", "a-1", "--type", "codex", "--name", "A", "--env", &long,
+    ]);
+    assert!(
+        stderr.contains("an Agent parameter breaks its rule: env"),
+        "the line of the rule: {stderr}"
+    );
+    let stderr = point.refuse(&["set", "a-1", "--env", &long]);
+    assert!(stderr.contains("breaks its rule: env"), "{stderr}");
+}
