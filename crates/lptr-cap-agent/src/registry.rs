@@ -33,12 +33,24 @@ pub const SCHEMA_VERSION: u32 = 1;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The on-disk form of the registry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The `Debug` form shows the version and the count of the entries
+/// only. A raw entry holds names, arguments, and values.
+#[derive(Clone, Serialize, Deserialize)]
 struct RegistryFile {
     /// The schema version: 1.
     v: u32,
     /// The raw entries, in file order.
     agents: Vec<Map<String, Value>>,
+}
+
+impl std::fmt::Debug for RegistryFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryFile")
+            .field("v", &self.v)
+            .field("agents", &self.agents.len())
+            .finish()
+    }
 }
 
 impl RegistryFile {
@@ -438,6 +450,25 @@ mod tests {
         assert_eq!(first["env"]["K"], "v");
         assert_eq!(first["created"], 1_761_955_200u64);
         assert!(first.get("exec").is_none(), "an unset exec is absent");
+    }
+
+    /// The `Debug` form of the file shows its version and its count of
+    /// entries only.
+    #[test]
+    fn the_debug_form_of_the_file_shows_no_entry() {
+        let mut raw = Map::new();
+        raw.insert("name".to_string(), Value::from("Secret Name"));
+        raw.insert("args".to_string(), serde_json::json!(["secret-arg"]));
+        let file = RegistryFile {
+            v: SCHEMA_VERSION,
+            agents: vec![raw],
+        };
+        let text = format!("{file:?}");
+        assert!(
+            !text.contains("Secret") && !text.contains("secret"),
+            "{text}"
+        );
+        assert!(text.contains("agents: 1"), "{text}");
     }
 
     /// A folder without the file reads as an empty registry.

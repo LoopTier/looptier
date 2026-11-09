@@ -218,7 +218,13 @@ impl std::fmt::Debug for AgentMsg {
                 out.field("rows", &list.len()).field("more", more);
             }
             AgentMsg::Error { code, detail } => {
-                out.field("code", code).field("detail", detail);
+                out.field("code", code);
+                // The detail of `duplicate_name` is a display name.
+                if code == lptr_ipc::ERR_DUPLICATE_NAME {
+                    out.field("detail", &detail.as_ref().map(|_| "[redacted]"));
+                } else {
+                    out.field("detail", detail);
+                }
             }
             AgentMsg::AgentList {} => {}
         }
@@ -861,6 +867,13 @@ mod tests {
             assert!(text.contains("a-1"), "{text}");
             assert!(!text.contains("secret"), "{text}");
         }
+        let taken = AgentMsg::Error {
+            code: lptr_ipc::ERR_DUPLICATE_NAME.to_string(),
+            detail: Some("Secret Name".to_string()),
+        };
+        let text = format!("{taken:?}");
+        assert!(!text.contains("Secret Name"), "{text}");
+        assert!(text.contains("duplicate_name"), "{text}");
     }
 
     /// A request with 65 arguments fails the encode on the field `args`.

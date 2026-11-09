@@ -22,7 +22,10 @@ pub const MAX_DETAIL_BYTES: usize = 4_096;
 pub const ERR_INTERNAL: &str = "internal_error";
 
 /// Why an operation of the agent capability failed.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+///
+/// The `Debug` form of [`AgentError::DuplicateName`] hides the display
+/// name.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AgentError {
     /// An Agent with the ID exists.
     #[error("an Agent with the ID {0} exists")]
@@ -68,6 +71,39 @@ pub enum AgentError {
         /// What the system reported.
         detail: String,
     },
+}
+
+impl std::fmt::Debug for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AgentError::DuplicateAgent(id) => f.debug_tuple("DuplicateAgent").field(id).finish(),
+            AgentError::DuplicateName(_) => {
+                f.debug_tuple("DuplicateName").field(&"[redacted]").finish()
+            }
+            AgentError::UnknownAgent { id, known } => f
+                .debug_struct("UnknownAgent")
+                .field("id", id)
+                .field("known", known)
+                .finish(),
+            AgentError::Busy { id, sessions } => f
+                .debug_struct("Busy")
+                .field("id", id)
+                .field("sessions", sessions)
+                .finish(),
+            AgentError::UnknownType(word) => f.debug_tuple("UnknownType").field(word).finish(),
+            AgentError::Invalid(item) => f.debug_tuple("Invalid").field(item).finish(),
+            AgentError::RegistryInvalid { path, detail } => f
+                .debug_struct("RegistryInvalid")
+                .field("path", path)
+                .field("detail", detail)
+                .finish(),
+            AgentError::Io { path, detail } => f
+                .debug_struct("Io")
+                .field("path", path)
+                .field("detail", detail)
+                .finish(),
+        }
+    }
 }
 
 impl From<ModelError> for AgentError {
@@ -171,6 +207,17 @@ pub fn ipc_error(code: &str, detail: Option<&str>, id: Option<&str>) -> IpcError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `Debug` form of a duplicate name hides the display name.
+    ///
+    /// Falsification: derive `Debug` for `AgentError`. The name then
+    /// shows, and the test goes RED.
+    #[test]
+    fn the_debug_form_of_a_duplicate_name_hides_the_name() {
+        let text = format!("{:?}", AgentError::DuplicateName("Secret Name".to_string()));
+        assert!(!text.contains("Secret Name"), "{text}");
+        assert!(text.contains("DuplicateName"), "{text}");
+    }
 
     /// Each error keeps its code, and its IPC form names its value.
     #[test]

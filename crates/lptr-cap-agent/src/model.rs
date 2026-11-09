@@ -485,8 +485,9 @@ pub fn check_env(env: &BTreeMap<String, String>) -> Result<(), ModelError> {
 /// One entry of the Agent registry.
 ///
 /// The serde form is the entry schema of `agents.json`. `exec` is
-/// absent when unset. `created` is UTC Unix seconds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// absent when unset. `created` is UTC Unix seconds. The `Debug` form
+/// never shows the display name, an argument, or an environment value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentEntry {
     /// The immutable ID.
     pub id: String,
@@ -510,6 +511,21 @@ pub struct AgentEntry {
     /// The time of the add, in UTC Unix seconds.
     #[serde(default)]
     pub created: u64,
+}
+
+impl std::fmt::Debug for AgentEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentEntry")
+            .field("id", &self.id)
+            .field("agent_type", &self.agent_type)
+            .field("name", &"[redacted]")
+            .field("exec", &self.exec)
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
+            .field("args", &self.args.len())
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("created", &self.created)
+            .finish()
+    }
 }
 
 impl AgentEntry {
@@ -773,6 +789,33 @@ mod tests {
             Err(ModelError::Size),
             "the env values count in the add request"
         );
+    }
+
+    /// The `Debug` form of an entry shows its ID, its counts, and its
+    /// environment keys only.
+    ///
+    /// Falsification: derive `Debug` for `AgentEntry`. The name, the
+    /// argument, and the value then show, and the test goes RED.
+    #[test]
+    fn the_debug_form_of_an_entry_hides_names_args_and_values() {
+        let entry = AgentEntry {
+            id: "codex-work".to_string(),
+            agent_type: AgentType::Codex,
+            name: "Secret Name".to_string(),
+            exec: None,
+            fields: BTreeMap::new(),
+            args: vec!["secret-arg".to_string()],
+            env: BTreeMap::from([("TOKEN".to_string(), "secret-env".to_string())]),
+            created: 1,
+        };
+        let text = format!("{entry:?}");
+        assert!(
+            text.contains("codex-work") && text.contains("TOKEN"),
+            "{text}"
+        );
+        for secret in ["Secret Name", "secret-arg", "secret-env"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
     }
 
     /// The display name rule and the executable rule.

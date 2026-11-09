@@ -3227,14 +3227,18 @@ impl std::fmt::Debug for AgentAddParams {
             .field("network", &self.network)
             .field("id", &self.id)
             .field("agent_type", &self.agent_type)
-            .field("name", &self.name)
+            .field("name", &REDACTED)
             .field("exec", &self.exec)
-            .field("fields", &self.fields)
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
             .field("args", &self.args.len())
             .field("env", &redacted_env(Some(&self.env)))
             .finish()
     }
 }
+
+/// The `Debug` form of a protected value: a display name, an argument,
+/// or an environment value.
+const REDACTED: &str = "[redacted]";
 
 /// The `Debug` form of an environment: each key with `[redacted]`.
 fn redacted_env(env: Option<&BTreeMap<String, String>>) -> Option<BTreeMap<&str, &'static str>> {
@@ -3289,9 +3293,15 @@ impl std::fmt::Debug for AgentSetParams {
             .field("point", &self.point)
             .field("network", &self.network)
             .field("agent", &self.agent)
-            .field("name", &self.name)
+            .field("name", &self.name.as_ref().map(|_| REDACTED))
             .field("exec", &self.exec)
-            .field("fields", &self.fields)
+            .field(
+                "fields",
+                &self
+                    .fields
+                    .as_ref()
+                    .map(|fields| fields.keys().collect::<Vec<_>>()),
+            )
             .field("args", &self.args.as_ref().map(Vec::len))
             .field("env", &redacted_env(self.env.as_ref()))
             .field("agent_type", &self.agent_type)
@@ -3322,7 +3332,9 @@ pub struct Availability {
 }
 
 /// One row of `agent_list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The `Debug` form never shows the display name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRow {
     /// The ID of the Agent.
     pub id: String,
@@ -3347,7 +3359,10 @@ pub struct AgentListResult {
 ///
 /// Each `env` value is the text on the own Point. It is `None` on a
 /// remote Point, because the Target never sends a value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The `Debug` form shows the IDs, the counts, and the environment keys.
+/// It never shows the display name, an argument, or a value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentShowResult {
     /// The ID of the Agent.
     pub id: String,
@@ -3375,7 +3390,9 @@ pub struct AgentShowResult {
 }
 
 /// The result of the `agent_add` command.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The `Debug` form never shows the display name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAddResult {
     /// The ID of the new Agent.
     pub id: String,
@@ -3386,6 +3403,44 @@ pub struct AgentAddResult {
     pub name: String,
     /// The probe result.
     pub availability: Availability,
+}
+
+impl std::fmt::Debug for AgentRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRow")
+            .field("id", &self.id)
+            .field("agent_type", &self.agent_type)
+            .field("name", &REDACTED)
+            .field("availability", &self.availability)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AgentShowResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentShowResult")
+            .field("id", &self.id)
+            .field("agent_type", &self.agent_type)
+            .field("name", &REDACTED)
+            .field("exec", &self.exec)
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
+            .field("args", &self.args.len())
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("created", &self.created)
+            .field("availability", &self.availability)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AgentAddResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentAddResult")
+            .field("id", &self.id)
+            .field("agent_type", &self.agent_type)
+            .field("name", &REDACTED)
+            .field("availability", &self.availability)
+            .finish()
+    }
 }
 
 /// The result of the `agent_set` command.
@@ -3435,6 +3490,59 @@ mod tests {
         );
     }
 
+    /// The results of the agent commands show no display name, no
+    /// argument, and no environment value in their `Debug` form.
+    ///
+    /// Falsification: derive `Debug` for `AgentShowResult`. The text then
+    /// holds the name, the argument, and the value, and the test goes RED.
+    #[test]
+    fn agent_results_debug_hides_names_args_and_values() {
+        let availability = Availability {
+            state: "available".to_string(),
+            path: Some("/bin/x".to_string()),
+            version: None,
+            cause: None,
+        };
+        let row = AgentRow {
+            id: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            name: "Secret Name".to_string(),
+            availability: availability.clone(),
+        };
+        let shown = AgentShowResult {
+            id: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            name: "Secret Name".to_string(),
+            exec: None,
+            fields: BTreeMap::new(),
+            args: vec!["secret-arg".to_string()],
+            env: BTreeMap::from([("TOKEN".to_string(), Some("secret-env".to_string()))]),
+            created: 1,
+            availability: availability.clone(),
+        };
+        let added = AgentAddResult {
+            id: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            name: "Secret Name".to_string(),
+            availability,
+        };
+        let list = AgentListResult {
+            agents: vec![row.clone()],
+        };
+        for text in [
+            format!("{row:?}"),
+            format!("{list:?}"),
+            format!("{shown:?}"),
+            format!("{added:?}"),
+        ] {
+            assert!(text.contains("codex-work"), "the ID shows: {text}");
+            for secret in ["Secret Name", "secret-arg", "secret-env"] {
+                assert!(!text.contains(secret), "{secret} in {text}");
+            }
+        }
+        assert!(format!("{shown:?}").contains("TOKEN"), "the key shows");
+    }
+
     /// The `Debug` form of the add and set bodies hides each
     /// environment value.
     ///
@@ -3460,7 +3568,16 @@ mod tests {
             args: Some(vec!["secret-arg".to_string()]),
             ..AgentSetParams::default()
         };
+        let set = AgentSetParams {
+            name: Some("Secret Name".to_string()),
+            ..set
+        };
+        let add = AgentAddParams {
+            name: "Secret Name".to_string(),
+            ..add
+        };
         for text in [format!("{add:?}"), format!("{set:?}")] {
+            assert!(!text.contains("Secret Name"), "no display name: {text}");
             assert!(text.contains("[redacted]"), "{text}");
             assert!(text.contains("TOKEN"), "{text}");
             assert!(!text.contains("secret-1"), "{text}");
