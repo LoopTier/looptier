@@ -771,3 +771,298 @@ fn exit_codes_of_the_agent_commands() {
         ["future-1", "future", "Future", "unsupported", "-"]
     );
 }
+
+/// The first entry of the registry file of a data folder.
+fn first_entry(dir: &Path) -> serde_json::Value {
+    registry(dir).expect("the file")["agents"][0].clone()
+}
+
+/// Run one command, check code 0 and its one output line.
+fn ok_line(point: &Point, args: &[&str], line: &str) {
+    let output = point.agent(args);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+    assert_eq!(stdout.trim_end(), line, "{args:?}");
+}
+
+/// Add the entry `codex-work` of the five-type case.
+fn add_codex_work(point: &Point, home: &str) {
+    ok_line(
+        point,
+        &[
+            "add",
+            "codex-work",
+            "--type",
+            "codex",
+            "--name",
+            "Codex (work)",
+            "--codex-home",
+            home,
+            "--profile",
+            "work",
+            "--arg",
+            "--model",
+            "--arg",
+            "gpt-5",
+            "--env",
+            "OPENAI_BASE_URL=https://example.invalid/v1",
+        ],
+        "added \"codex-work\" (codex, available)",
+    );
+}
+
+/// `set` changes the named field and keeps every other field.
+///
+/// `--profile other` prints `changed: profile`. `show` then reads the new
+/// profile, and the home, the name, the arguments, and the key stay. Then `--arg` replaces the list, `--no-args` empties it, `--env`
+/// replaces the map, and `--no-env` empties it. An empty profile clears
+/// the field, and `show` prints `-`. The new name reads back. After each
+/// step the file entry equals the expected entry, the created time too.
+///
+/// Falsification: let `apply` extend the arguments in place of the
+/// replace. The file then holds `--model gpt-5 --x`, and the test goes
+/// RED.
+#[test]
+fn set_changes_one_field_and_keeps_the_others() {
+    let point = Point::start();
+    let home = point.fakes.home().join("codex").display().to_string();
+    add_codex_work(&point, &home);
+    let mut expected = first_entry(point.dir());
+
+    ok_line(
+        &point,
+        &["set", "codex-work", "--profile", "other"],
+        "changed: profile",
+    );
+    expected["fields"]["profile"] = "other".into();
+    assert_eq!(first_entry(point.dir()), expected);
+    let show = point.agent(&["show", "codex-work"]);
+    let (stdout, _) = texts(&show);
+    assert_eq!(shown(&stdout, "Profile").as_deref(), Some("other"));
+    assert_eq!(shown(&stdout, "Codex home").as_ref(), Some(&home));
+    assert_eq!(shown(&stdout, "Name").as_deref(), Some("Codex (work)"));
+    assert_eq!(
+        shown(&stdout, "Arguments").as_deref(),
+        Some("--model gpt-5")
+    );
+    assert_eq!(
+        shown(&stdout, "Environment").as_deref(),
+        Some("OPENAI_BASE_URL")
+    );
+
+    let steps: [(&[&str], &str); 6] = [
+        (&["set", "codex-work", "--arg", "--x"], "changed: args"),
+        (&["set", "codex-work", "--no-args"], "changed: args"),
+        (&["set", "codex-work", "--env", "B=2"], "changed: env"),
+        (&["set", "codex-work", "--no-env"], "changed: env"),
+        (&["set", "codex-work", "--profile", ""], "changed: profile"),
+        (
+            &["set", "codex-work", "--name", "Codex (home)"],
+            "changed: name",
+        ),
+    ];
+    for (index, (args, line)) in steps.into_iter().enumerate() {
+        ok_line(&point, args, line);
+        match index {
+            0 => expected["args"] = serde_json::json!(["--x"]),
+            1 => expected["args"] = serde_json::json!([]),
+            2 => expected["env"] = serde_json::json!({ "B": "2" }),
+            3 => expected["env"] = serde_json::json!({}),
+            4 => {
+                expected["fields"]
+                    .as_object_mut()
+                    .expect("the fields")
+                    .remove("profile");
+            }
+            _ => expected["name"] = "Codex (home)".into(),
+        }
+        assert_eq!(first_entry(point.dir()), expected, "after {args:?}");
+    }
+    let show = point.agent(&["show", "codex-work"]);
+    let (stdout, _) = texts(&show);
+    assert_eq!(shown(&stdout, "Profile").as_deref(), Some("-"));
+    assert_eq!(shown(&stdout, "Name").as_deref(), Some("Codex (home)"));
+    assert_eq!(shown(&stdout, "Arguments").as_deref(), Some("-"));
+    assert_eq!(shown(&stdout, "Environment").as_deref(), Some("-"));
+    assert_eq!(shown(&stdout, "Codex home").as_ref(), Some(&home));
+}
+
+/// A registry with `codex-work` and the planted entry `future-1` of an
+/// unknown type.
+fn point_with_future() -> Point {
+    let data = tempfile::TempDir::new().expect("the data folder");
+    let planted = r#"{ "v": 1, "agents": [
+        { "id": "codex-work", "type": "codex", "name": "Codex (work)", "created": 1761955200 },
+        { "id": "future-1", "type": "future", "name": "Future", "wheels": 4 } ] }"#;
+    std::fs::write(data.path().join("agents.json"), planted).expect("the plant");
+    Point::start_in(data, FakeAgents::with_all())
+}
+
+/// `set` of a field of another type names the type and its fields.
+///
+/// `set codex-work --config-dir /x` exits 2 and names `codex`,
+/// `--codex-home`, and `--profile`. `set future-1 --name x` exits 1 with
+/// `unknown_type`. The file is unchanged after each step.
+///
+/// Falsification: let `check_fields` take a field of every type. The
+/// first command then reaches the Service and exits 1, and the test goes
+/// RED.
+#[test]
+fn set_of_a_field_of_another_type_names_the_fields() {
+    let point = point_with_future();
+    let before = registry_bytes(point.dir()).expect("the file");
+    let foreign = point.agent(&["set", "codex-work", "--config-dir", "/x"]);
+    let (_, stderr) = texts(&foreign);
+    assert_eq!(foreign.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the type codex takes no --config-dir; its fields are: --codex-home, --profile"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+    let unknown = point.agent(&["set", "future-1", "--name", "x"]);
+    let (_, stderr) = texts(&unknown);
+    assert_eq!(unknown.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the Agent type \"future\" is unknown to the Point"),
+        "the unknown_type line: {stderr}"
+    );
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+}
+
+/// `set` without a field is a usage error, and the file stays.
+#[test]
+fn set_without_a_field_is_a_usage_error() {
+    let point = point_with_future();
+    let before = registry_bytes(point.dir()).expect("the file");
+    let none = point.agent(&["set", "codex-work"]);
+    let (_, stderr) = texts(&none);
+    assert_eq!(none.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("agent set needs at least one field to change"),
+        "the no-field line: {stderr}"
+    );
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+}
+
+/// `set` takes no `--type` and no `--id`: both are immutable.
+///
+/// Each command exits 2 with the clap error of an unknown flag, and the
+/// file stays byte for byte.
+#[test]
+fn set_refuses_type_and_id() {
+    let point = point_with_future();
+    let before = registry_bytes(point.dir()).expect("the file");
+    for (flag, value) in [("--type", "claude"), ("--id", "other")] {
+        let output = point.agent(&["set", "codex-work", flag, value]);
+        let (_, stderr) = texts(&output);
+        assert_eq!(output.status.code(), Some(2), "{flag}: {stderr}");
+        assert!(
+            stderr.contains(&format!("unexpected argument '{flag}' found")),
+            "the clap unknown-flag error: {stderr}"
+        );
+    }
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+}
+
+/// `remove` drops the entry, and `list` and the file follow.
+///
+/// Falsification: let the registry keep the entry on a removal. The list
+/// then holds two rows, and the test goes RED.
+#[test]
+fn remove_drops_the_entry() {
+    let point = Point::start();
+    ok_line(
+        &point,
+        &[
+            "add",
+            "codex-work",
+            "--type",
+            "codex",
+            "--name",
+            "Codex (work)",
+        ],
+        "added \"codex-work\" (codex, available)",
+    );
+    ok_line(
+        &point,
+        &["add", "claude-1", "--type", "claude", "--name", "Claude"],
+        "added \"claude-1\" (claude, available)",
+    );
+    ok_line(&point, &["remove", "codex-work"], "removed \"codex-work\"");
+    let list = point.agent(&["list"]);
+    let (stdout, _) = texts(&list);
+    let table = rows(&stdout);
+    assert_eq!(table.len(), 2, "{stdout}");
+    assert_eq!(table[1][0], "claude-1");
+    assert_eq!(registry_ids(point.dir()), ["claude-1"]);
+}
+
+/// `show`, `set`, and `remove` of an unknown ID exit 1 with
+/// `unknown_agent`, and the line names the known IDs.
+#[test]
+fn an_unknown_id_lists_the_known_ids() {
+    let point = Point::start();
+    ok_line(
+        &point,
+        &["add", "claude-1", "--type", "claude", "--name", "Claude"],
+        "added \"claude-1\" (claude, available)",
+    );
+    let before = registry_bytes(point.dir()).expect("the file");
+    for args in [
+        &["show", "nothing"][..],
+        &["set", "nothing", "--name", "x"],
+        &["remove", "nothing"],
+    ] {
+        let output = point.agent(args);
+        let (_, stderr) = texts(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no Agent has the ID \"nothing\"; the known IDs are: claude-1"),
+            "{args:?}: the unknown_agent line: {stderr}"
+        );
+    }
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+}
+
+/// A registry file that does not parse fails every command and stays.
+///
+/// `list`, `show`, `add`, `set`, and `remove` each exit 1 with the line
+/// of `agent_registry_invalid`, the path, and a parse detail. No
+/// temporary file stays, and the file is byte-equal.
+///
+/// Falsification: let `list` answer an empty list on a broken file. The
+/// list then exits 0, and the test goes RED.
+#[test]
+fn a_broken_file_fails_every_command_and_stays() {
+    let data = tempfile::TempDir::new().expect("the data folder");
+    let broken = b"{ \"v\": 1, \"agents\": [ }";
+    std::fs::write(data.path().join("agents.json"), broken).expect("the plant");
+    let point = Point::start_in(data, FakeAgents::with_all());
+    let path = point.dir().join("agents.json").display().to_string();
+    for args in [
+        &["list"][..],
+        &["show", "x"],
+        &["add", "x", "--type", "codex", "--name", "x"],
+        &["set", "x", "--name", "y"],
+        &["remove", "x"],
+    ] {
+        let output = point.agent(args);
+        let (stdout, stderr) = texts(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?} prints no result: {stdout}");
+        let line = stderr.lines().next().unwrap_or_default();
+        assert!(
+            line.contains("the Agent registry does not parse:"),
+            "{args:?}: {stderr}"
+        );
+        assert!(line.contains(&path), "{args:?}: the path: {stderr}");
+        assert!(
+            line.contains("line 1 column"),
+            "{args:?}: the detail: {stderr}"
+        );
+    }
+    assert!(registry_temp_files(point.dir()).is_empty());
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), broken);
+}
