@@ -4678,6 +4678,7 @@ mod tests {
     }
 
     /// The profile IDs of the lifecycle lock map, in order.
+    #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
     fn lock_entries(daemon: &crate::Daemon) -> Vec<String> {
         let mut ids: Vec<String> = daemon
             .profile_locks
