@@ -769,6 +769,64 @@ mod tests {
         assert!(decode(&[0x01]).is_err(), "a body that is no map fails");
     }
 
+    /// One codex entry `edge-1` at the size bound.
+    ///
+    /// It holds `full` arguments of 4 096 bytes and one of `last` bytes.
+    /// Its created time takes 5 CBOR bytes.
+    fn edge(full: usize, last: usize) -> AgentEntry {
+        let mut args = vec!["a".repeat(4_096); full];
+        if last > 0 {
+            args.push("a".repeat(last));
+        }
+        AgentEntry {
+            id: "edge-1".to_string(),
+            agent_type: crate::model::AgentType::Codex,
+            name: "Edge".to_string(),
+            exec: None,
+            fields: BTreeMap::new(),
+            args,
+            env: BTreeMap::new(),
+            created: 1_794_000_000,
+        }
+    }
+
+    /// The `agent_add` form of an entry.
+    fn add_of(entry: &AgentEntry) -> AgentMsg {
+        AgentMsg::AgentAdd {
+            id: entry.id.clone(),
+            agent_type: entry.agent_type.as_word().to_string(),
+            name: entry.name.clone(),
+            exec: entry.exec.clone(),
+            fields: entry.fields.clone(),
+            args: entry.args.clone(),
+            env: entry.env.clone(),
+        }
+    }
+
+    /// The size rule measures the `agent_info` answer with the largest
+    /// probe result too.
+    ///
+    /// 15 arguments of 4 096 bytes fit one body as an `agent_add`. The
+    /// `agent_info` with the largest probe result does not fit, so the
+    /// rule refuses the entry. Then take 14 such arguments. A last one of
+    /// 3 575 bytes fits, and one of 3 576 bytes does not.
+    ///
+    /// Falsification: measure the `agent_add` alone, or give the probe
+    /// result no path. The 15-argument entry then fits, and the test goes
+    /// RED. Add 4 096 bytes of slack. The 3 576-byte entry then fits.
+    #[test]
+    fn the_info_side_of_the_size_rule() {
+        let wide = edge(15, 0);
+        let add = cbor_len(&add_of(&wide)).expect("the add encodes");
+        assert!(add <= MAX_BODY_BYTES, "the add body fits: {add}");
+        assert!(
+            !entry_fits(&wide),
+            "the info with the largest probe does not"
+        );
+        assert!(entry_fits(&edge(14, 3_575)), "3 575 bytes fit");
+        assert!(!entry_fits(&edge(14, 3_576)), "3 576 bytes do not");
+    }
+
     /// The `Debug` form names the message and its ID, and never an
     /// argument or an environment value.
     ///

@@ -1222,3 +1222,50 @@ fn list_and_show_json_have_the_table_fields() {
         "{stdout}"
     );
 }
+
+/// The arguments of one entry at the size bound.
+///
+/// They are `full` values of 4 096 bytes and one of `last` bytes. Each
+/// value follows `--arg`.
+fn bound_args(full: usize, last: usize) -> Vec<String> {
+    let mut args = Vec::new();
+    for _ in 0..full {
+        args.push("--arg".to_string());
+        args.push("a".repeat(4_096));
+    }
+    if last > 0 {
+        args.push("--arg".to_string());
+        args.push("a".repeat(last));
+    }
+    args
+}
+
+/// `set` over the size rule is a usage error, and the file stays.
+///
+/// The entry `small` takes 15 arguments of 4 096 bytes. Each field bound
+/// holds, but the `agent_info` answer would pass one frame body. The
+/// command exits 2 with the usage line before the IPC call.
+///
+/// Falsification: drop the size check of the `set` command. The Service
+/// then refuses with exit 1, and the test goes RED.
+#[test]
+fn set_over_the_size_rule_is_a_usage_error() {
+    let point = Point::start();
+    ok_line(
+        &point,
+        &["add", "small", "--type", "codex", "--name", "Small"],
+        "added \"small\" (codex, available)",
+    );
+    let before = registry_bytes(point.dir()).expect("the file");
+    let args = bound_args(15, 0);
+    let mut command = vec!["set", "small"];
+    command.extend(args.iter().map(String::as_str));
+    let over = point.agent(&command);
+    let (_, stderr) = texts(&over);
+    assert_eq!(over.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("the Agent entry does not fit one frame body"),
+        "the usage line of the size rule: {stderr}"
+    );
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+}
