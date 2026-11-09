@@ -3264,19 +3264,58 @@ pub(crate) async fn settle_new_node(
 ) {
     while tokio::time::Instant::now() < deadline {
         let reader = Arc::clone(stack);
-        let read = tokio::task::spawn_blocking(move || {
+        let read = read_before(deadline, move || {
             reader.status_detail().is_none_or(|status| {
                 status.get("BackendState").and_then(|v| v.as_str()) == Some("NoState")
             })
         });
-        let Ok(empty) = tokio::time::timeout_at(deadline, read).await else {
-            return;
-        };
-        if !empty.unwrap_or(false) {
+        if read.await != Some(true) {
             return;
         }
         tokio::time::sleep(LOGIN_POLL_STEP).await;
     }
+}
+
+/// Run one blocking read of a node, only when the read enters before
+/// `deadline`.
+///
+/// The read runs on a blocking thread. That thread compares the clock
+/// with `deadline` before it calls `read`. A task that enters late, for
+/// example behind a full blocking pool, thus makes no call of the node.
+/// The wait for the task ends at `deadline` too. The answer is `None`
+/// when the task entered late, when the wait passed the deadline, or
+/// when the task stopped.
+async fn read_before<T: Send + 'static>(
+    deadline: tokio::time::Instant,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let task =
+        tokio::task::spawn_blocking(move || (tokio::time::Instant::now() < deadline).then(read));
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(answer)) => answer,
+        _ => None,
+    }
+}
+
+/// The live state word and the addresses of one stack, read before
+/// `deadline` ([`read_before`]).
+async fn state_and_ips_before(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    deadline: tokio::time::Instant,
+) -> Option<(String, Vec<String>)> {
+    let stack = Arc::clone(stack);
+    read_before(deadline, move || state_and_ips_of(stack.as_ref())).await
+}
+
+/// Read the state word and the addresses of one stack on this thread.
+fn state_and_ips_of(stack: &dyn lptr_transport::stack::NetworkStack) -> (String, Vec<String>) {
+    let state = stack.state_sync().to_string();
+    let ips = stack
+        .self_addrs_sync()
+        .iter()
+        .map(|ip| ip.to_string())
+        .collect();
+    (state, ips)
 }
 
 /// The live state word and the addresses of one stack.
@@ -3284,23 +3323,19 @@ async fn live_state_and_ips(
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
 ) -> (String, Vec<String>) {
     let stack = Arc::clone(stack);
-    tokio::task::spawn_blocking(move || {
-        let state = stack.state_sync().to_string();
-        let ips = stack
-            .self_addrs_sync()
-            .iter()
-            .map(|ip| ip.to_string())
-            .collect();
-        (state, ips)
-    })
-    .await
-    .unwrap_or_else(|e| (format!("error: the status read stopped: {e}"), Vec::new()))
+    tokio::task::spawn_blocking(move || state_and_ips_of(stack.as_ref()))
+        .await
+        .unwrap_or_else(|e| (format!("error: the status read stopped: {e}"), Vec::new()))
 }
 
-/// Whether the node of a stack holds a node key.
-async fn has_node_key(stack: &Arc<dyn lptr_transport::stack::NetworkStack>) -> bool {
+/// Whether the node of a stack holds a node key, read before
+/// `deadline` ([`read_before`]).
+async fn has_node_key_before(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    deadline: tokio::time::Instant,
+) -> Option<bool> {
     let reader = Arc::clone(stack);
-    tokio::task::spawn_blocking(move || {
+    read_before(deadline, move || {
         reader.status_detail().is_some_and(|status| {
             status
                 .get("HaveNodeKey")
@@ -3309,7 +3344,6 @@ async fn has_node_key(stack: &Arc<dyn lptr_transport::stack::NetworkStack>) -> b
         })
     })
     .await
-    .unwrap_or(false)
 }
 
 /// One update message of the login stream.
@@ -3344,6 +3378,9 @@ fn login_final(
 enum LoginStart {
     /// The command ends with this reply.
     Reply(ServerMsg),
+    /// The client went before the part ended. The command writes
+    /// nothing more.
+    Gone,
     /// The node runs its login. The wait for the joined state follows.
     Wait {
         /// The stack of the node.
@@ -3371,18 +3408,34 @@ enum LoginStart {
 /// for the login URL under the join deadline. The key form hands the
 /// lock to its wait.
 ///
-/// The join deadline counts from the lock. Every status read before
-/// the login call runs under it, and no read starts past it. No login
-/// call starts past it either: the blocking task of the call checks it
-/// again when it starts. A read past the deadline fails the command
-/// with the last state word that a read gave in time. A node start past the deadline gives the
-/// node up within [`crate::NETWORK_ABANDON_DEADLINE`] more.
-async fn start_login(
+/// The join deadline D counts from the lock. The call reads the clock
+/// for D once, and no later step of the login makes it again. Every
+/// status read before the login call runs under D, and no read enters
+/// the node past it ([`read_before`]). No login call starts past D
+/// either: the blocking task of the call checks D when it enters. A
+/// read past D fails the command with the last state word that a read
+/// gave in time. A node start past D gives the node up within
+/// [`crate::NETWORK_ABANDON_DEADLINE`] more.
+///
+/// A client that goes ends the part at once in each wait that leaves no
+/// work behind. Five waits are of that kind: the lock, the settle wait,
+/// the two reads before the call, and the URL. The lock then goes
+/// with the part. The node start and the login call run to their end.
+/// A cancel of either can leave work on the node.
+async fn start_login<G>(
     daemon: &Arc<Daemon>,
     profile: &crate::network::NetworkProfile,
-    auth_key: Option<String>,
-) -> LoginStart {
-    let held = daemon.profile_lock(&profile.id).lock_owned().await;
+    auth_key: Option<zeroize::Zeroizing<String>>,
+    mut gone: std::pin::Pin<&mut G>,
+) -> LoginStart
+where
+    G: std::future::Future<Output = ()>,
+{
+    let held = tokio::select! {
+        biased;
+        held = daemon.profile_lock(&profile.id).lock_owned() => held,
+        () = gone.as_mut() => return LoginStart::Gone,
+    };
     let deadline = tokio::time::Instant::now() + crate::NETWORK_JOIN_DEADLINE;
     let profile = &match locked_profile(daemon, profile) {
         Ok(profile) => profile,
@@ -3408,7 +3461,11 @@ async fn start_login(
                     "error-internal",
                 )));
             }
-            settle_new_node(&stack, deadline).await;
+            tokio::select! {
+                biased;
+                () = settle_new_node(&stack, deadline) => {}
+                () = gone.as_mut() => return LoginStart::Gone,
+            }
             stack
         }
     };
@@ -3419,8 +3476,12 @@ async fn start_login(
     if tokio::time::Instant::now() >= deadline {
         return LoginStart::Reply(login_failed(late_login(None)));
     }
-    let Ok((state, ips)) = tokio::time::timeout_at(deadline, live_state_and_ips(&stack)).await
-    else {
+    let read = tokio::select! {
+        biased;
+        read = state_and_ips_before(&stack, deadline) => read,
+        () = gone.as_mut() => return LoginStart::Gone,
+    };
+    let Some((state, ips)) = read else {
         return LoginStart::Reply(login_failed(late_login(None)));
     };
     if state == "joined" {
@@ -3430,24 +3491,27 @@ async fn start_login(
         if tokio::time::Instant::now() >= deadline {
             return LoginStart::Reply(login_failed(late_login(Some(&state))));
         }
-        match tokio::time::timeout_at(deadline, has_node_key(&stack)).await {
-            Ok(true) => return LoginStart::Reply(login_final(profile, state, ips, true)),
-            Ok(false) => {}
-            Err(_) => return LoginStart::Reply(login_failed(late_login(Some(&state)))),
+        let read = tokio::select! {
+            biased;
+            read = has_node_key_before(&stack, deadline) => read,
+            () = gone.as_mut() => return LoginStart::Gone,
+        };
+        match read {
+            Some(true) => return LoginStart::Reply(login_final(profile, state, ips, true)),
+            Some(false) => {}
+            None => return LoginStart::Reply(login_failed(late_login(Some(&state)))),
         }
     }
     // No login call starts past the deadline. The blocking task checks
-    // the deadline again when it starts, and it takes its bound from
-    // that moment. A task that starts late thus makes no call.
-    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if left.is_zero() {
+    // the same deadline when it enters, and it takes its bound from that
+    // moment. A task that enters late thus makes no call.
+    if tokio::time::Instant::now() >= deadline {
         return LoginStart::Reply(login_failed(late_login(Some(&state))));
     }
-    let call_deadline = std::time::Instant::now() + left;
     let keyed = auth_key.is_some();
     let caller = Arc::clone(&stack);
     let call = tokio::task::spawn_blocking(move || {
-        let bound = call_deadline.saturating_duration_since(std::time::Instant::now());
+        let bound = deadline.saturating_duration_since(tokio::time::Instant::now());
         if bound.is_zero() {
             return None;
         }
@@ -3484,7 +3548,12 @@ async fn start_login(
     }
     drop(held);
     let stale = state.strip_prefix("error: ");
-    match wait_for_login_url(&stack, deadline, stale).await {
+    let waited = tokio::select! {
+        biased;
+        waited = wait_for_login_url(&stack, deadline, stale) => waited,
+        () = gone.as_mut() => return LoginStart::Gone,
+    };
+    match waited {
         Ok(Some(url)) => LoginStart::Wait {
             stack,
             url: Some(url),
@@ -3522,14 +3591,31 @@ fn late_login(state: Option<&str>) -> String {
 ///
 /// The client sends nothing during the login. Any message, and the end
 /// of the connection, end the wait of the Service. The node keeps the
-/// login.
+/// login. The params can hold the auth key, so the call wipes them at
+/// the end ([`serve_login_and_wipe`]).
 pub(crate) async fn handle_network_login_flow(
     daemon: &Arc<Daemon>,
-    params: &[u8],
+    params: &mut [u8],
     reader: tokio::net::unix::OwnedReadHalf,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
 ) -> Result<(), CodecError> {
-    serve_network_login(daemon, params, writer, crate::watch::client_gone(reader)).await
+    serve_login_and_wipe(daemon, params, writer, crate::watch::client_gone(reader)).await
+}
+
+/// Serve one login, and then wipe its params on every path.
+async fn serve_login_and_wipe<W>(
+    daemon: &Arc<Daemon>,
+    params: &mut [u8],
+    writer: &mut W,
+    gone: impl std::future::Future<Output = ()>,
+) -> Result<(), CodecError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use zeroize::Zeroize;
+    let served = serve_network_login(daemon, params, writer, gone).await;
+    params.zeroize();
+    served
 }
 
 /// Serve one login on `writer` until the node joins, fails, or the
@@ -3564,6 +3650,8 @@ where
         Ok(v) => v,
         Err(msg) => return crate::ipc_server::timed_write_msg(writer, &msg).await,
     };
+    // The decoded key wipes itself at its drop, on every path.
+    let auth_key = lp.auth_key.map(zeroize::Zeroizing::new);
     let profile = match lifecycle_profile(daemon, &lp.network) {
         Ok(found) => found,
         Err(msg) => return crate::ipc_server::timed_write_msg(writer, &msg).await,
@@ -3578,10 +3666,12 @@ where
     // node after the call can therefore go past the wait.
     let hub = Arc::clone(daemon.changes());
     let mut subscription = hub.subscribe(&[crate::watch::Source::Peers]);
-    let (stack, url) = match start_login(daemon, &profile, lp.auth_key).await {
+    tokio::pin!(gone);
+    let (stack, url) = match start_login(daemon, &profile, auth_key, gone.as_mut()).await {
         LoginStart::Reply(reply) => {
             return crate::ipc_server::timed_write_msg(writer, &reply).await;
         }
+        LoginStart::Gone => return Ok(()),
         LoginStart::Wait { stack, url } => (stack, url),
         LoginStart::KeyWait {
             stack,
@@ -3609,7 +3699,6 @@ where
             crate::ipc_server::timed_write_msg(writer, &update).await?;
         }
     }
-    tokio::pin!(gone);
     let mut check = tokio::time::interval(LOGIN_STACK_CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -3719,9 +3808,9 @@ where
         if tokio::time::Instant::now() >= deadline {
             break None;
         }
-        let state = match tokio::time::timeout_at(deadline, live_state_and_ips(stack)).await {
-            Ok((state, _)) => state,
-            Err(_) => last.clone(),
+        let state = match state_and_ips_before(stack, deadline).await {
+            Some((state, _)) => state,
+            None => last.clone(),
         };
         if state != last {
             // No update write starts past the deadline, so a client
@@ -3853,7 +3942,7 @@ async fn wait_until_joined(
 ) -> Option<(String, Vec<String>)> {
     let mut seen = None;
     while tokio::time::Instant::now() < deadline {
-        let Ok(read) = tokio::time::timeout_at(deadline, live_state_and_ips(stack)).await else {
+        let Some(read) = state_and_ips_before(stack, deadline).await else {
             break;
         };
         let joined = read.0 == "joined";
@@ -5277,8 +5366,10 @@ mod tests {
     /// A client close ends the wait of a login on the Service side.
     ///
     /// The node waits for its browser login and never joins. The client
-    /// is gone from the start. The Service sends the login URL, and the
-    /// login serve then ends with no final.
+    /// goes half a second after the start, after the login URL. The
+    /// Service sends the login URL, and the login serve then ends with
+    /// no final. A close before the URL ends the start part
+    /// ([`start_login`]), so the client goes after it here.
     ///
     /// Falsification: drop the client-close branch of the wait in
     /// `serve_network_login`. The serve waits for a report that never
@@ -5310,7 +5401,12 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         let served = tokio::time::timeout(
             Duration::from_secs(10),
-            serve_network_login(&daemon, &params, &mut out, std::future::ready(())),
+            serve_network_login(
+                &daemon,
+                &params,
+                &mut out,
+                tokio::time::sleep(Duration::from_millis(500)),
+            ),
         )
         .await;
         assert!(served.is_ok(), "the client close ends the wait");
@@ -6516,6 +6612,395 @@ mod tests {
         assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
     }
 
+    /// A runtime in paused time with one blocking thread.
+    #[cfg(feature = "net-tailscale")]
+    fn one_blocking_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .start_paused(true)
+            .enable_all()
+            .build()
+            .expect("the runtime starts")
+    }
+
+    /// Take the one blocking thread of the runtime until `release`.
+    ///
+    /// The answer comes when the hold runs. A task that the login then
+    /// puts in the pool waits behind the hold. The hold ends after 30
+    /// seconds at most.
+    #[cfg(feature = "net-tailscale")]
+    async fn hold_the_blocking_thread(
+        release: Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let running = Arc::new(AtomicBool::new(false));
+        let started = Arc::clone(&running);
+        let hold = tokio::task::spawn_blocking(move || {
+            started.store(true, Ordering::SeqCst);
+            let cap = std::time::Instant::now() + Duration::from_secs(30);
+            while !release.load(Ordering::SeqCst) && std::time::Instant::now() < cap {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let cap = std::time::Instant::now() + Duration::from_secs(10);
+        while !running.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < cap, "the hold must run");
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+        hold
+    }
+
+    /// A status read that enters its thread past the deadline reads
+    /// nothing of the node.
+    ///
+    /// The runtime has one blocking thread, and a hold takes it. The
+    /// first state read of the login queues behind the hold. The clock
+    /// then moves past the join deadline, and the login fails with the
+    /// deadline error. The hold goes next, and the queued read enters
+    /// its thread past the deadline. It makes no call of the node.
+    ///
+    /// Falsification: let `read_before` run the read without its clock
+    /// check. The late read then reads the node, and the read count
+    /// assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[test]
+    fn a_status_read_that_enters_past_the_deadline_reads_nothing() {
+        let runtime = one_blocking_thread();
+        let node = Arc::new(KeyStack::moving_to(
+            lptr_transport::stack::StackState::Joined,
+        ));
+        let (daemon, _tmp) = key_daemon(&node, "tailscale-00112233445566a1");
+        let reply = runtime.block_on(async {
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hold = hold_the_blocking_thread(Arc::clone(&release)).await;
+            let login = {
+                let daemon = Arc::clone(&daemon);
+                tokio::spawn(async move { serve_key(&daemon, std::future::pending()).await })
+            };
+            // The login queues its first read behind the hold.
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(crate::NETWORK_JOIN_DEADLINE + Duration::from_secs(1)).await;
+            let messages = login.await.expect("the login task");
+            release.store(true, std::sync::atomic::Ordering::SeqCst);
+            hold.await.expect("the hold ends");
+            // The queued read runs before this task on the one thread.
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("the pool drains");
+            messages.last().cloned().expect("a final")
+        });
+        let (code, detail) = reply_detail(reply);
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert_eq!(detail, late_login(None));
+        assert_eq!(
+            node.state_reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the late read makes no call of the node"
+        );
+        assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
+    }
+
+    /// A login task that enters its thread past the deadline touches
+    /// nothing. This holds also when the wait for it has not ended yet.
+    ///
+    /// The runtime has one blocking thread, in paused time. The first
+    /// state read puts a task of two seconds in the pool. The login task
+    /// queues behind it. The clock then moves one second past the join
+    /// deadline, inside the margin of the call. The login task enters
+    /// past the deadline, so it makes no call, and the login fails with
+    /// the deadline error.
+    ///
+    /// Falsification: drop the deadline check inside the blocking task
+    /// of `start_login`. The late task then calls the node, and the call
+    /// assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[test]
+    fn a_login_task_that_enters_past_the_deadline_touches_nothing() {
+        let runtime = one_blocking_thread();
+        let node = Arc::new(KeyStack {
+            block_pool_for: Some(Duration::from_secs(2)),
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let (daemon, _tmp) = key_daemon(&node, "tailscale-00112233445566a2");
+        let reply = runtime.block_on(async {
+            let login = {
+                let daemon = Arc::clone(&daemon);
+                tokio::spawn(async move { serve_key(&daemon, std::future::pending()).await })
+            };
+            let cap = std::time::Instant::now() + Duration::from_secs(10);
+            while node.state_reads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(std::time::Instant::now() < cap, "the first read must run");
+                std::thread::sleep(Duration::from_millis(1));
+                tokio::task::yield_now().await;
+            }
+            // The login reads the answer and queues its login task
+            // behind the task of two seconds.
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            tokio::time::advance(crate::NETWORK_JOIN_DEADLINE + Duration::from_secs(1)).await;
+            let messages = login.await.expect("the login task");
+            messages.last().cloned().expect("a final")
+        });
+        let (code, detail) = reply_detail(reply);
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert_eq!(detail, late_login(Some("needs-auth")));
+        assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
+    }
+
+    /// A stalled read of the key wait loop holds the login only until
+    /// the deadline.
+    ///
+    /// Every status read after the login call stalls on its thread. The
+    /// clock moves past the join deadline while the first read of the
+    /// wait loop stalls. The login then ends the key login and fails,
+    /// while the read still stalls.
+    ///
+    /// Falsification: run the read of the wait loop in
+    /// `serve_key_login` with no bound. The login then waits for the
+    /// stalled read, and the end assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_read_of_the_key_wait_loop_keeps_the_bound() {
+        let node = Arc::new(KeyStack {
+            stall_after_login: true,
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let (daemon, _tmp) = key_daemon(&node, "tailscale-00112233445566a3");
+        let login = {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move { serve_key(&daemon, std::future::pending()).await })
+        };
+        until_stalled(&node).await;
+        tokio::time::advance(crate::NETWORK_JOIN_DEADLINE + Duration::from_secs(1)).await;
+        let cap = std::time::Instant::now() + Duration::from_secs(5);
+        while !login.is_finished() && std::time::Instant::now() < cap {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ended = login.is_finished();
+        let returned = node.returned.load(std::sync::atomic::Ordering::SeqCst);
+        node.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(ended, "the login ends while the read stalls");
+        assert!(!returned, "the stalled read has not returned");
+        let messages = login.await.expect("the login task");
+        let (code, detail) = reply_detail(messages.last().cloned().expect("a final"));
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert_eq!(detail, NOT_JOINED);
+        assert_eq!(node.calls(), ["login", "end -", "clear"]);
+    }
+
+    /// A client that goes while the login waits for the lock ends the
+    /// login at once.
+    ///
+    /// Another command holds the lifecycle lock of the profile. The
+    /// client goes one second into the wait. The login ends then, with
+    /// no message and no call of the node.
+    ///
+    /// Falsification: wait for the lock in `start_login` without the
+    /// client. The login then waits for the lock until its own bound,
+    /// and the time assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_goes_during_the_lock_wait_ends_the_login() {
+        let node = Arc::new(KeyStack::moving_to(
+            lptr_transport::stack::StackState::Joined,
+        ));
+        let id = "tailscale-00112233445566a4";
+        let (daemon, _tmp) = key_daemon(&node, id);
+        let held = daemon.profile_lock(id).lock_owned().await;
+        let started = tokio::time::Instant::now();
+        let messages = serve_key(&daemon, tokio::time::sleep(Duration::from_secs(1))).await;
+        let waited = started.elapsed();
+        drop(held);
+        assert!(
+            waited < Duration::from_millis(1500),
+            "the login ends within 0.5 s of the close: {waited:?}"
+        );
+        assert!(messages.is_empty(), "no message: {messages:?}");
+        assert!(node.calls().is_empty(), "no call: {:?}", node.calls());
+    }
+
+    /// A client that goes during a stalled read before the login call
+    /// ends the login at once. The lock goes with it.
+    ///
+    /// The first state read of the login stalls on its thread. The
+    /// client then goes. The login ends with no message and no login
+    /// call, and the lock of the profile is free again.
+    ///
+    /// Falsification: run the state read in `start_login` without the
+    /// client. The login then waits for the stalled read, and the end
+    /// assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_goes_during_a_stalled_read_frees_the_lock() {
+        let node = Arc::new(KeyStack {
+            stalling: std::sync::atomic::AtomicBool::new(true),
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let id = "tailscale-00112233445566a5";
+        let (daemon, _tmp) = key_daemon(&node, id);
+        let (close, closed) = tokio::sync::oneshot::channel::<()>();
+        let login = {
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                serve_key(&daemon, async move {
+                    let _ = closed.await;
+                })
+                .await
+            })
+        };
+        until_stalled(&node).await;
+        let gone_at = std::time::Instant::now();
+        let _ = close.send(());
+        let cap = gone_at + Duration::from_secs(5);
+        while !login.is_finished() && std::time::Instant::now() < cap {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = gone_at.elapsed();
+        let free = daemon.profile_lock(id).try_lock().is_ok();
+        node.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(login.is_finished(), "the login ends while the read stalls");
+        assert!(
+            ended < Duration::from_millis(500),
+            "the login ends within 0.5 s of the close: {ended:?}"
+        );
+        assert!(free, "the lock of the profile is free");
+        let messages = login.await.expect("the login task");
+        assert!(messages.is_empty(), "no message: {messages:?}");
+        assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
+    }
+
+    /// A stack double of a node that waits for a login URL that never
+    /// comes. The login call takes the request at once.
+    #[cfg(feature = "net-tailscale")]
+    struct NoUrlStack;
+
+    #[cfg(feature = "net-tailscale")]
+    impl lptr_transport::stack::NetworkStack for NoUrlStack {
+        fn state_sync(&self) -> lptr_transport::stack::StackState {
+            lptr_transport::stack::StackState::NeedsAuth
+        }
+        fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+        fn peers_sync(&self) -> Vec<lptr_transport::stack::OverlayPeer> {
+            Vec::new()
+        }
+        fn status_detail(&self) -> Option<serde_json::Value> {
+            Some(serde_json::json!({ "BackendState": "NeedsLogin", "HaveNodeKey": false }))
+        }
+        fn login_interactive(
+            &self,
+            _target: lptr_transport::stack::LoginTarget<'_>,
+            _bound: std::time::Duration,
+        ) -> Result<(), lptr_transport::TransportError> {
+            Ok(())
+        }
+        fn dial(
+            &self,
+            _addr: &str,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::ConnResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn listen(
+            &self,
+            _port: u16,
+        ) -> lptr_transport::stack::BoxFut<'_, lptr_transport::stack::AcceptResult> {
+            Box::pin(async { Err(lptr_transport::TransportError::AllAddressesUnreachable) })
+        }
+        fn close(&self) -> lptr_transport::stack::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// A client that goes while a browser login waits for its URL ends
+    /// the wait at once.
+    ///
+    /// The node never gives a login URL. The client goes one second
+    /// into the wait. The login ends then, with no message.
+    ///
+    /// Falsification: wait for the URL in `start_login` without the
+    /// client. The wait then runs to the join deadline, and the time
+    /// assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_goes_during_the_url_wait_ends_the_login() {
+        let id = "tailscale-00112233445566a6";
+        let (daemon, _tmp) = key_profile(id);
+        let stack: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::new(NoUrlStack);
+        assert!(daemon.install_stack(id, &stack), "the stack installs");
+        let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLoginParams {
+            network: "ts".to_string(),
+            auth_key: None,
+        })
+        .expect("the params encode");
+        let mut out: Vec<u8> = Vec::new();
+        let started = tokio::time::Instant::now();
+        serve_network_login(
+            &daemon,
+            &params,
+            &mut out,
+            tokio::time::sleep(Duration::from_secs(1)),
+        )
+        .await
+        .expect("the login serves");
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(1500),
+            "the login ends within 0.5 s of the close: {waited:?}"
+        );
+        assert!(out.is_empty(), "no message");
+    }
+
+    /// The params of a login lose their bytes when the login ends.
+    ///
+    /// The params hold the auth key. The login joins, and the params
+    /// then hold zero bytes only.
+    ///
+    /// Falsification: drop the wipe of `serve_login_and_wipe`. The key
+    /// stays in the params, and the wipe assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_params_of_a_login_are_wiped_at_its_end() {
+        let node = Arc::new(KeyStack::moving_to(
+            lptr_transport::stack::StackState::Joined,
+        ));
+        let (daemon, _tmp) = key_daemon(&node, "tailscale-00112233445566a7");
+        let key = "odd-key-0123";
+        let mut params = lptr_ipc::encode_body(&lptr_ipc::NetworkLoginParams {
+            network: "ts".to_string(),
+            auth_key: Some(key.to_string()),
+        })
+        .expect("the params encode");
+        assert!(
+            params
+                .windows(key.len())
+                .any(|bytes| bytes == key.as_bytes()),
+            "the params hold the key"
+        );
+        let length = params.len();
+        let mut out: Vec<u8> = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            serve_login_and_wipe(&daemon, &mut params, &mut out, std::future::pending()),
+        )
+        .await
+        .expect("the login ends")
+        .expect("the login serves");
+        assert_eq!(node.calls(), ["login", "end -", "clear"], "the login joins");
+        assert_eq!(params.len(), length, "the params keep their length");
+        assert!(params.iter().all(|byte| *byte == 0), "the params are wiped");
+    }
+
     /// A late node start keeps the first join deadline.
     ///
     /// An old node of the profile still closes, and its close takes 15
@@ -6943,7 +7428,8 @@ mod tests {
 
     /// A key login keeps the lifecycle lock after its client left.
     ///
-    /// The first client goes at once. The login still runs, and it
+    /// The first client goes right after the login call. The login still
+    /// runs, and it
     /// holds the lock. A second login queues behind it and makes no
     /// call. The node then refuses the key. The first login ends it
     /// under the lock and writes nothing. The second login then runs
@@ -6965,11 +7451,19 @@ mod tests {
         });
         let id = "tailscale-00112233445566eb";
         let (daemon, _tmp) = key_daemon(&node, id);
+        let (close, closed) = tokio::sync::oneshot::channel::<()>();
         let first = {
             let daemon = Arc::clone(&daemon);
-            tokio::spawn(async move { serve_key(&daemon, std::future::ready(())).await })
+            tokio::spawn(async move {
+                serve_key(&daemon, async move {
+                    let _ = closed.await;
+                })
+                .await
+            })
         };
         node.wait_for_calls(1).await;
+        // The first client goes after the login call.
+        let _ = close.send(());
         let second = {
             let daemon = Arc::clone(&daemon);
             tokio::spawn(async move { serve_key(&daemon, std::future::pending()).await })

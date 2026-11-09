@@ -225,6 +225,28 @@ pub(crate) async fn timed_write_msg<T: serde::Serialize>(
     }
 }
 
+/// Read the first frame of a connection and decode the request in it.
+///
+/// The frame of a login holds the auth key. The call wipes the frame
+/// after the decode ([`decode_request`]).
+async fn read_request(
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
+) -> Result<ClientMsg, CodecError> {
+    let mut frame = lptr_ipc::read_frame(reader).await?;
+    decode_request(&mut frame)
+}
+
+/// Decode one request frame, and then wipe its bytes.
+///
+/// The decode takes the limits of [`read_msg`]. The wipe runs on every
+/// path, so no copy of a key in the frame stays in the freed memory.
+fn decode_request(frame: &mut [u8]) -> Result<ClientMsg, CodecError> {
+    use zeroize::Zeroize;
+    let request = lptr_ipc::decode_body(frame);
+    frame.zeroize();
+    request
+}
+
 /// Handle one request-reply exchange on an IPC connection.
 async fn handle_one_request(
     daemon: &Arc<Daemon>,
@@ -235,7 +257,7 @@ async fn handle_one_request(
 
     let (mut reader, mut writer) = stream.into_split();
 
-    let request: ClientMsg = match tokio::time::timeout(timeout, read_msg(&mut reader)).await {
+    let request: ClientMsg = match tokio::time::timeout(timeout, read_request(&mut reader)).await {
         Ok(Ok(msg)) => msg,
         Ok(Err(e)) => return Err(e),
         Err(_) => {
@@ -247,7 +269,7 @@ async fn handle_one_request(
     };
 
     match request {
-        ClientMsg::Request { v, cmd, params } => {
+        ClientMsg::Request { v, cmd, mut params } => {
             if let Some(err_msg) = router::check_version(v) {
                 timed_write_msg(&mut writer, &err_msg).await?;
                 return Ok(());
@@ -270,7 +292,7 @@ async fn handle_one_request(
             } else if cmd == CMD_TERMINAL_RESULT {
                 handle_terminal_result_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_NETWORK_LOGIN {
-                router::handle_network_login_flow(daemon, &params, reader, &mut writer).await?;
+                router::handle_network_login_flow(daemon, &mut params, reader, &mut writer).await?;
             } else if cmd == CMD_WATCH {
                 crate::watch::handle_watch_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_FILE_LS
@@ -5144,6 +5166,43 @@ fn grant_add_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decode of a request frame wipes the frame.
+    ///
+    /// The frame holds a login with an auth key. The decode gives the
+    /// request, and the frame then holds zero bytes only.
+    ///
+    /// Falsification: drop the wipe of `decode_request`. The key stays
+    /// in the frame, and the wipe assertion goes RED.
+    #[test]
+    fn the_decode_of_a_request_wipes_its_frame() {
+        let key = "odd-key-0123";
+        let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLoginParams {
+            network: "ts".to_string(),
+            auth_key: Some(key.to_string()),
+        })
+        .expect("the params encode");
+        let mut frame = lptr_ipc::encode_body(&ClientMsg::Request {
+            v: lptr_ipc::PROTOCOL_VERSION,
+            cmd: CMD_NETWORK_LOGIN.to_string(),
+            params,
+        })
+        .expect("the request encodes");
+        assert!(
+            frame
+                .windows(key.len())
+                .any(|bytes| bytes == key.as_bytes()),
+            "the frame holds the key"
+        );
+        let length = frame.len();
+        let request = decode_request(&mut frame).expect("the request decodes");
+        assert!(
+            matches!(request, ClientMsg::Request { ref cmd, .. } if cmd == CMD_NETWORK_LOGIN),
+            "the request is the login: {request:?}"
+        );
+        assert_eq!(frame.len(), length, "the frame keeps its length");
+        assert!(frame.iter().all(|byte| *byte == 0), "the frame is wiped");
+    }
 
     /// The offer handler answers the outcome of a flow that runs past
     /// the verification window.
