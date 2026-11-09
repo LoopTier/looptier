@@ -11588,16 +11588,17 @@ mod tests {
         fixture.stop().await;
     }
 
-    /// The Service registers the terminal, files, and clipboard
+    /// The Service registers the terminal, files, clipboard, and agent
     /// providers at its start.
     ///
-    /// Every Service serves the three capabilities. A peer with a grant
+    /// Every Service serves the four capabilities. A peer with a grant
     /// therefore never meets the provider refusal for them.
     ///
     /// Falsification: drop the `register` call of the terminal
     /// capability in `Daemon::with_identity`. The terminal assertions
     /// then go RED. Drop the call of the files capability, and the
-    /// files assertions go RED.
+    /// files assertions go RED. Drop the call of the agent capability,
+    /// and the agent assertion goes RED.
     #[test]
     fn terminal_provider_registered_at_start() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -11634,7 +11635,14 @@ mod tests {
                 Some(Capability::Files),
                 "the files provider serves the capability that it names"
             );
-            assert_eq!(registry.len(), 3, "the Service registers three providers");
+            assert_eq!(
+                registry
+                    .get(Capability::Agent)
+                    .map(|provider| provider.capability()),
+                Some(Capability::Agent),
+                "the Service serves the agent capability"
+            );
+            assert_eq!(registry.len(), 4, "the Service registers four providers");
         }
 
         let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);
