@@ -256,7 +256,8 @@ async fn handle_one_request(
 /// hold its key. A guard wipes the frame on every path ([`WipeOnDrop`]).
 /// The decoded params get a `Zeroizing` owner at the decode. A partial
 /// frame, a decode error, a version error, and the drop of the future
-/// thus wipe both copies.
+/// thus wipe both copies. After a good decode the frame is wiped and
+/// released at once.
 async fn serve_request(
     daemon: &Arc<Daemon>,
     frame: &mut Vec<u8>,
@@ -277,6 +278,15 @@ async fn serve_request(
         }
     }
     let request: ClientMsg = lptr_ipc::decode_body(frame.0)?;
+    // The request lives on in its decoded form. The frame is wiped and
+    // released now, so a long flow keeps no copy of it. The guard stays
+    // for the early returns above.
+    {
+        use zeroize::Zeroize;
+        frame.0.zeroize();
+        frame.0.clear();
+        frame.0.shrink_to_fit();
+    }
 
     match request {
         ClientMsg::Request { v, cmd, params } => {
@@ -5243,12 +5253,13 @@ mod tests {
     /// A login request with a wrong protocol version leaves no key in
     /// its frame.
     ///
-    /// The reply is the version error. The frame then holds zero bytes
-    /// only.
+    /// The request decodes, so the frame is wiped and released right
+    /// after the decode. The reply is the version error. The frame then
+    /// holds no byte and no memory.
     ///
-    /// Falsification: forget the wipe guard of `serve_request` in its
-    /// version branch. The key stays in the frame, and the wipe
-    /// assertion goes RED.
+    /// Falsification: drop the release of the frame after the decode in
+    /// `serve_request`. The frame then keeps its memory until the end,
+    /// and the release assertion goes RED.
     #[tokio::test]
     async fn a_version_error_wipes_the_key_of_the_request() {
         let bytes = login_frame(PROTOCOL_VERSION + 1);
@@ -5271,8 +5282,10 @@ mod tests {
             "the version error is served: {served:?}"
         );
         assert!(
-            wiped(&frame, bytes.len() - 4),
-            "the frame is wiped: {frame:?}"
+            frame.is_empty() && frame.capacity() == 0,
+            "the frame is wiped and released: {} bytes, capacity {}",
+            frame.len(),
+            frame.capacity()
         );
     }
 
