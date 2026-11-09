@@ -1780,7 +1780,7 @@ impl HeadscaleFixture {
 /// The test reads the environment of the running Service from `/proc`.
 ///
 /// Falsification: drop the `cmd.env` call of the panic switch in
-/// `ServiceProcess::start_inner`, or misspell the name of the switch in
+/// `ServiceProcess::start_inner`. Or misspell the name of the switch in
 /// the harness. The environment then lacks the variable, and the
 /// assertion goes RED.
 #[cfg(target_os = "linux")]
