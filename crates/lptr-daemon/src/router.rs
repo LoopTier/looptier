@@ -3591,31 +3591,15 @@ fn late_login(state: Option<&str>) -> String {
 ///
 /// The client sends nothing during the login. Any message, and the end
 /// of the connection, end the wait of the Service. The node keeps the
-/// login. The params can hold the auth key, so the call wipes them at
-/// the end ([`serve_login_and_wipe`]).
+/// login. The params can hold the auth key. Their owner wipes them
+/// (`ipc_server::serve_request`).
 pub(crate) async fn handle_network_login_flow(
     daemon: &Arc<Daemon>,
-    params: &mut [u8],
+    params: &[u8],
     reader: tokio::net::unix::OwnedReadHalf,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
 ) -> Result<(), CodecError> {
-    serve_login_and_wipe(daemon, params, writer, crate::watch::client_gone(reader)).await
-}
-
-/// Serve one login, and then wipe its params on every path.
-async fn serve_login_and_wipe<W>(
-    daemon: &Arc<Daemon>,
-    params: &mut [u8],
-    writer: &mut W,
-    gone: impl std::future::Future<Output = ()>,
-) -> Result<(), CodecError>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    use zeroize::Zeroize;
-    let served = serve_network_login(daemon, params, writer, gone).await;
-    params.zeroize();
-    served
+    serve_network_login(daemon, params, writer, crate::watch::client_gone(reader)).await
 }
 
 /// Serve one login on `writer` until the node joins, fails, or the
@@ -6959,46 +6943,6 @@ mod tests {
             "the login ends within 0.5 s of the close: {waited:?}"
         );
         assert!(out.is_empty(), "no message");
-    }
-
-    /// The params of a login lose their bytes when the login ends.
-    ///
-    /// The params hold the auth key. The login joins, and the params
-    /// then hold zero bytes only.
-    ///
-    /// Falsification: drop the wipe of `serve_login_and_wipe`. The key
-    /// stays in the params, and the wipe assertion goes RED.
-    #[cfg(feature = "net-tailscale")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_params_of_a_login_are_wiped_at_its_end() {
-        let node = Arc::new(KeyStack::moving_to(
-            lptr_transport::stack::StackState::Joined,
-        ));
-        let (daemon, _tmp) = key_daemon(&node, "tailscale-00112233445566a7");
-        let key = "odd-key-0123";
-        let mut params = lptr_ipc::encode_body(&lptr_ipc::NetworkLoginParams {
-            network: "ts".to_string(),
-            auth_key: Some(key.to_string()),
-        })
-        .expect("the params encode");
-        assert!(
-            params
-                .windows(key.len())
-                .any(|bytes| bytes == key.as_bytes()),
-            "the params hold the key"
-        );
-        let length = params.len();
-        let mut out: Vec<u8> = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            serve_login_and_wipe(&daemon, &mut params, &mut out, std::future::pending()),
-        )
-        .await
-        .expect("the login ends")
-        .expect("the login serves");
-        assert_eq!(node.calls(), ["login", "end -", "clear"], "the login joins");
-        assert_eq!(params.len(), length, "the params keep their length");
-        assert!(params.iter().all(|byte| *byte == 0), "the params are wiped");
     }
 
     /// A late node start keeps the first join deadline.

@@ -225,26 +225,18 @@ pub(crate) async fn timed_write_msg<T: serde::Serialize>(
     }
 }
 
-/// Read the first frame of a connection and decode the request in it.
+/// Wipe a borrowed buffer at the drop of the guard.
 ///
-/// The frame of a login holds the auth key. The call wipes the frame
-/// after the decode ([`decode_request`]).
-async fn read_request(
-    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
-) -> Result<ClientMsg, CodecError> {
-    let mut frame = lptr_ipc::read_frame(reader).await?;
-    decode_request(&mut frame)
-}
+/// The guard stands for the whole handling of one request. A return, an
+/// error, and the drop of the future all drop it. The bytes are thus
+/// wiped on every path.
+struct WipeOnDrop<'a>(&'a mut Vec<u8>);
 
-/// Decode one request frame, and then wipe its bytes.
-///
-/// The decode takes the limits of [`read_msg`]. The wipe runs on every
-/// path, so no copy of a key in the frame stays in the freed memory.
-fn decode_request(frame: &mut [u8]) -> Result<ClientMsg, CodecError> {
-    use zeroize::Zeroize;
-    let request = lptr_ipc::decode_body(frame);
-    frame.zeroize();
-    request
+impl Drop for WipeOnDrop<'_> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.as_mut_slice().zeroize();
+    }
 }
 
 /// Handle one request-reply exchange on an IPC connection.
@@ -253,12 +245,29 @@ async fn handle_one_request(
     stream: UnixStream,
     timeout_secs: u64,
 ) -> Result<(), CodecError> {
+    let (reader, writer) = stream.into_split();
+    let mut frame = Vec::new();
+    serve_request(daemon, &mut frame, reader, writer, timeout_secs).await
+}
+
+/// Read one request into `frame`, and serve it.
+///
+/// The frame holds the bytes of the request, and the params of a login
+/// hold its key. A guard wipes the frame on every path ([`WipeOnDrop`]).
+/// The decoded params get a `Zeroizing` owner at the decode. A partial
+/// frame, a decode error, a version error, and the drop of the future
+/// thus wipe both copies.
+async fn serve_request(
+    daemon: &Arc<Daemon>,
+    frame: &mut Vec<u8>,
+    mut reader: tokio::net::unix::OwnedReadHalf,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    timeout_secs: u64,
+) -> Result<(), CodecError> {
+    let frame = WipeOnDrop(frame);
     let timeout = tokio::time::Duration::from_secs(timeout_secs);
-
-    let (mut reader, mut writer) = stream.into_split();
-
-    let request: ClientMsg = match tokio::time::timeout(timeout, read_request(&mut reader)).await {
-        Ok(Ok(msg)) => msg,
+    match tokio::time::timeout(timeout, lptr_ipc::read_frame_into(&mut reader, frame.0)).await {
+        Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(e),
         Err(_) => {
             return Err(CodecError::Io(std::io::Error::new(
@@ -266,10 +275,12 @@ async fn handle_one_request(
                 "pre-request timeout",
             )));
         }
-    };
+    }
+    let request: ClientMsg = lptr_ipc::decode_body(frame.0)?;
 
     match request {
-        ClientMsg::Request { v, cmd, mut params } => {
+        ClientMsg::Request { v, cmd, params } => {
+            let params = zeroize::Zeroizing::new(params);
             if let Some(err_msg) = router::check_version(v) {
                 timed_write_msg(&mut writer, &err_msg).await?;
                 return Ok(());
@@ -292,7 +303,7 @@ async fn handle_one_request(
             } else if cmd == CMD_TERMINAL_RESULT {
                 handle_terminal_result_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_NETWORK_LOGIN {
-                router::handle_network_login_flow(daemon, &mut params, reader, &mut writer).await?;
+                router::handle_network_login_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_WATCH {
                 crate::watch::handle_watch_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_FILE_LS
@@ -5167,41 +5178,179 @@ fn grant_add_outcome(
 mod tests {
     use super::*;
 
-    /// The decode of a request frame wipes the frame.
-    ///
-    /// The frame holds a login with an auth key. The decode gives the
-    /// request, and the frame then holds zero bytes only.
-    ///
-    /// Falsification: drop the wipe of `decode_request`. The key stays
-    /// in the frame, and the wipe assertion goes RED.
-    #[test]
-    fn the_decode_of_a_request_wipes_its_frame() {
-        let key = "odd-key-0123";
+    /// The key of the login requests of the wipe tests.
+    const WIPE_KEY: &str = "odd-key-0123";
+
+    /// The bytes of one framed login request with the key of the wipe
+    /// tests, under protocol version `v`.
+    fn login_frame(v: u32) -> Vec<u8> {
         let params = lptr_ipc::encode_body(&lptr_ipc::NetworkLoginParams {
             network: "ts".to_string(),
-            auth_key: Some(key.to_string()),
+            auth_key: Some(WIPE_KEY.to_string()),
         })
         .expect("the params encode");
-        let mut frame = lptr_ipc::encode_body(&ClientMsg::Request {
-            v: lptr_ipc::PROTOCOL_VERSION,
+        lptr_ipc::encode_frame(&ClientMsg::Request {
+            v,
             cmd: CMD_NETWORK_LOGIN.to_string(),
             params,
         })
-        .expect("the request encodes");
+        .expect("the request encodes")
+    }
+
+    /// Serve one request from `bytes` into the buffer `frame`.
+    ///
+    /// The client writes `bytes`, and it closes its write side when
+    /// `close` is true. The answer is the result of the serve. A serve
+    /// that waits longer than `bound` is dropped, and the answer is then
+    /// `None`.
+    async fn serve_into(
+        frame: &mut Vec<u8>,
+        bytes: &[u8],
+        close: bool,
+        bound: std::time::Duration,
+    ) -> Option<Result<(), CodecError>> {
+        use tokio::io::AsyncWriteExt;
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let (server, mut client) = UnixStream::pair().expect("a socket pair");
+        client.write_all(bytes).await.expect("the client writes");
+        if close {
+            client.shutdown().await.expect("the client closes its side");
+        }
+        let (reader, writer) = server.into_split();
+        let served =
+            tokio::time::timeout(bound, serve_request(&daemon, frame, reader, writer, 5)).await;
+        drop(client);
+        served.ok()
+    }
+
+    /// The frame without its last two bytes. The key ends the frame, so
+    /// the part holds the first eight bytes of the key.
+    fn part_with_the_key(bytes: &[u8]) -> &[u8] {
+        let part = &bytes[..bytes.len() - 2];
         assert!(
-            frame
-                .windows(key.len())
-                .any(|bytes| bytes == key.as_bytes()),
+            part.windows(8).any(|w| w == &WIPE_KEY.as_bytes()[..8]),
+            "the part holds the key"
+        );
+        part
+    }
+
+    /// Whether `frame` holds `len` bytes and every byte is zero.
+    fn wiped(frame: &[u8], len: usize) -> bool {
+        frame.len() == len && frame.iter().all(|byte| *byte == 0)
+    }
+
+    /// A login request with a wrong protocol version leaves no key in
+    /// its frame.
+    ///
+    /// The reply is the version error. The frame then holds zero bytes
+    /// only.
+    ///
+    /// Falsification: forget the wipe guard of `serve_request` in its
+    /// version branch. The key stays in the frame, and the wipe
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn a_version_error_wipes_the_key_of_the_request() {
+        let bytes = login_frame(PROTOCOL_VERSION + 1);
+        assert!(
+            bytes
+                .windows(WIPE_KEY.len())
+                .any(|w| w == WIPE_KEY.as_bytes()),
             "the frame holds the key"
         );
-        let length = frame.len();
-        let request = decode_request(&mut frame).expect("the request decodes");
+        let mut frame = Vec::new();
+        let served = serve_into(
+            &mut frame,
+            &bytes,
+            false,
+            std::time::Duration::from_secs(10),
+        )
+        .await;
         assert!(
-            matches!(request, ClientMsg::Request { ref cmd, .. } if cmd == CMD_NETWORK_LOGIN),
-            "the request is the login: {request:?}"
+            matches!(served, Some(Ok(()))),
+            "the version error is served: {served:?}"
         );
-        assert_eq!(frame.len(), length, "the frame keeps its length");
-        assert!(frame.iter().all(|byte| *byte == 0), "the frame is wiped");
+        assert!(
+            wiped(&frame, bytes.len() - 4),
+            "the frame is wiped: {frame:?}"
+        );
+    }
+
+    /// A request that does not decode leaves no key in its frame.
+    ///
+    /// The payload holds the key after a byte that no CBOR value starts
+    /// with. The decode fails, and the frame then holds zero bytes only.
+    ///
+    /// Falsification: forget the wipe guard of `serve_request` on a
+    /// decode error. The key stays in the frame, and the wipe assertion
+    /// goes RED.
+    #[tokio::test]
+    async fn a_decode_error_wipes_the_key_of_the_request() {
+        let mut payload = vec![0xff];
+        payload.extend_from_slice(WIPE_KEY.as_bytes());
+        let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(&payload);
+        let mut frame = Vec::new();
+        let served = serve_into(&mut frame, &bytes, true, std::time::Duration::from_secs(10)).await;
+        assert!(
+            matches!(served, Some(Err(CodecError::CborDecode { .. }))),
+            "the decode fails: {served:?}"
+        );
+        assert!(
+            wiped(&frame, payload.len()),
+            "the frame is wiped: {frame:?}"
+        );
+    }
+
+    /// A partial request leaves no key in its frame.
+    ///
+    /// The header names the whole frame, and the client closes before
+    /// its last two bytes. The read fails, and the frame then holds zero bytes
+    /// only.
+    ///
+    /// Falsification: drop the wipe guard of `serve_request`. The bytes
+    /// that came stay in the frame, and the wipe assertion goes RED.
+    #[tokio::test]
+    async fn a_partial_request_wipes_its_bytes() {
+        let bytes = login_frame(PROTOCOL_VERSION);
+        let part = part_with_the_key(&bytes);
+        let mut frame = Vec::new();
+        let served = serve_into(&mut frame, part, true, std::time::Duration::from_secs(10)).await;
+        assert!(
+            matches!(served, Some(Err(CodecError::ConnectionClosed))),
+            "the read fails: {served:?}"
+        );
+        assert!(
+            wiped(&frame, bytes.len() - 4),
+            "the frame is wiped: {frame:?}"
+        );
+    }
+
+    /// A request whose serve is dropped leaves no key in its frame.
+    ///
+    /// The client sends the frame without its last two bytes and keeps
+    /// the connection open. The test drops the serve while it reads. The frame then
+    /// holds zero bytes only.
+    ///
+    /// Falsification: drop the wipe guard of `serve_request`. The bytes
+    /// that came stay in the frame, and the wipe assertion goes RED.
+    #[tokio::test]
+    async fn a_dropped_serve_wipes_the_bytes_of_its_request() {
+        let bytes = login_frame(PROTOCOL_VERSION);
+        let part = part_with_the_key(&bytes);
+        let mut frame = Vec::new();
+        let served = serve_into(
+            &mut frame,
+            part,
+            false,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert!(served.is_none(), "the serve still reads: {served:?}");
+        assert!(
+            wiped(&frame, bytes.len() - 4),
+            "the frame is wiped: {frame:?}"
+        );
     }
 
     /// The offer handler answers the outcome of a flow that runs past

@@ -256,6 +256,23 @@ pub async fn read_msg<T: serde::de::DeserializeOwned>(
 pub async fn read_frame(
     reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
 ) -> Result<Vec<u8>, CodecError> {
+    let mut payload = Vec::new();
+    read_frame_into(reader, &mut payload).await?;
+    Ok(payload)
+}
+
+/// Read one length-prefixed frame into `payload`, a buffer of the caller.
+///
+/// The call reads the 4-byte length header and validates the size cap.
+/// It then sizes `payload` to the length and reads the payload bytes into
+/// it. The old content of `payload` goes first. The caller owns the
+/// buffer on every path, also after a partial read. A caller that must
+/// wipe the bytes can thus wipe them after an error or a cancel too. The
+/// reader of a request with a key is such a caller.
+pub async fn read_frame_into(
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
+    payload: &mut Vec<u8>,
+) -> Result<(), CodecError> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -271,15 +288,16 @@ pub async fn read_frame(
             limit: MAX_MESSAGE_SIZE,
         });
     }
-    let mut payload = vec![0u8; len as usize];
-    match reader.read_exact(&mut payload).await {
+    payload.clear();
+    payload.resize(len as usize, 0);
+    match reader.read_exact(payload).await {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
             return Err(CodecError::ConnectionClosed);
         }
         Err(e) => return Err(CodecError::Io(e)),
     }
-    Ok(payload)
+    Ok(())
 }
 
 /// Write one payload as a length-prefixed frame to an async writer.
@@ -3608,6 +3626,36 @@ mod tests {
             }
             _ => panic!("expected Request"),
         }
+    }
+
+    /// A partial frame leaves its bytes in the buffer of the caller.
+    ///
+    /// The header names ten bytes, and four come before the close. The
+    /// read fails, and the buffer holds the four bytes. The caller can
+    /// therefore wipe them.
+    ///
+    /// Falsification: let `read_frame_into` read into a buffer of its
+    /// own. The buffer of the caller then stays empty, and the length
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn a_partial_frame_stays_in_the_buffer_of_the_caller() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(&10u32.to_be_bytes()).await.unwrap();
+        client.write_all(b"abcd").await.unwrap();
+        drop(client);
+        let mut payload = Vec::new();
+        let read = read_frame_into(&mut server, &mut payload).await;
+        assert!(
+            matches!(read, Err(CodecError::ConnectionClosed)),
+            "{read:?}"
+        );
+        assert_eq!(payload.len(), 10, "the buffer holds the sized frame");
+        assert_eq!(
+            &payload[..4],
+            b"abcd",
+            "the buffer holds the bytes that came"
+        );
     }
 
     /// A raw frame round-trips, and the size cap holds in both directions.
