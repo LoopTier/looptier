@@ -3267,11 +3267,21 @@ pub(crate) async fn start_tailscale_node(
 /// state word says nothing before that point. The wait ends at
 /// `deadline`: each status read runs under it, and no read starts past
 /// it. A read that stalls thus holds the wait until the deadline at
-/// most.
+/// most. A read that stopped ends the wait, and the caller goes on as
+/// after the deadline.
 pub(crate) async fn settle_new_node(
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     deadline: tokio::time::Instant,
 ) {
+    let _ = settle_or_stopped(stack, deadline).await;
+}
+
+/// The settle wait of [`settle_new_node`], with the cause of a read
+/// that stopped as its error.
+async fn settle_or_stopped(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
     while tokio::time::Instant::now() < deadline {
         let reader = Arc::clone(stack);
         let read = read_before(deadline, move || {
@@ -3279,11 +3289,19 @@ pub(crate) async fn settle_new_node(
                 status.get("BackendState").and_then(|v| v.as_str()) == Some("NoState")
             })
         });
-        if !matches!(read.await, Ok(Some(true))) {
-            return;
+        match read.await {
+            Ok(Some(true)) => {}
+            Ok(_) => return Ok(()),
+            Err(stopped) => return Err(stopped_read(&stopped)),
         }
         tokio::time::sleep(LOGIN_POLL_STEP).await;
     }
+    Ok(())
+}
+
+/// The cause of a status read whose task stopped.
+fn stopped_read(stopped: &tokio::task::JoinError) -> String {
+    format!("the status read stopped: {stopped}")
 }
 
 /// Run one blocking read of a node, only when the read enters before
@@ -3318,14 +3336,22 @@ async fn state_and_ips_before(
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     deadline: tokio::time::Instant,
 ) -> Option<(String, Vec<String>)> {
-    let stack = Arc::clone(stack);
-    match read_before(deadline, move || state_and_ips_of(stack.as_ref())).await {
+    match state_and_ips_or_stopped(stack, deadline).await {
         Ok(read) => read,
-        Err(stopped) => Some((
-            format!("error: the status read stopped: {stopped}"),
-            Vec::new(),
-        )),
+        Err(cause) => Some((format!("error: {cause}"), Vec::new())),
     }
+}
+
+/// The read of [`state_and_ips_before`], with the cause of a read that
+/// stopped as its error.
+async fn state_and_ips_or_stopped(
+    stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<(String, Vec<String>)>, String> {
+    let stack = Arc::clone(stack);
+    read_before(deadline, move || state_and_ips_of(stack.as_ref()))
+        .await
+        .map_err(|stopped| stopped_read(&stopped))
 }
 
 /// Read the state word and the addresses of one stack on this thread.
@@ -3352,11 +3378,11 @@ async fn live_state_and_ips(
 /// Whether the node of a stack holds a node key, read before
 /// `deadline` ([`read_before`]).
 ///
-/// A read that stopped counts as no node key.
+/// A read that stopped gives its cause as the error.
 async fn has_node_key_before(
     stack: &Arc<dyn lptr_transport::stack::NetworkStack>,
     deadline: tokio::time::Instant,
-) -> Option<bool> {
+) -> Result<Option<bool>, String> {
     let reader = Arc::clone(stack);
     read_before(deadline, move || {
         reader.status_detail().is_some_and(|status| {
@@ -3367,7 +3393,7 @@ async fn has_node_key_before(
         })
     })
     .await
-    .unwrap_or(Some(false))
+    .map_err(|stopped| stopped_read(&stopped))
 }
 
 /// One update message of the login stream.
@@ -3485,10 +3511,14 @@ where
                     "error-internal",
                 )));
             }
-            tokio::select! {
+            let settled = tokio::select! {
                 biased;
-                () = settle_new_node(&stack, deadline) => {}
+                settled = settle_or_stopped(&stack, deadline) => settled,
                 () = gone.as_mut() => return LoginStart::Gone,
+            };
+            // A stopped read fails the login before the login call.
+            if let Err(cause) = settled {
+                return LoginStart::Reply(login_failed(cause));
             }
             stack
         }
@@ -3502,10 +3532,14 @@ where
     }
     let read = tokio::select! {
         biased;
-        read = state_and_ips_before(&stack, deadline) => read,
+        read = state_and_ips_or_stopped(&stack, deadline) => read,
         () = gone.as_mut() => return LoginStart::Gone,
     };
-    let Some((state, ips)) = read else {
+    // A stopped read fails the login before the login call.
+    let Some((state, ips)) = (match read {
+        Ok(read) => read,
+        Err(cause) => return LoginStart::Reply(login_failed(cause)),
+    }) else {
         return LoginStart::Reply(login_failed(late_login(None)));
     };
     if state == "joined" {
@@ -3521,9 +3555,11 @@ where
             () = gone.as_mut() => return LoginStart::Gone,
         };
         match read {
-            Some(true) => return LoginStart::Reply(login_final(profile, state, ips, true)),
-            Some(false) => {}
-            None => return LoginStart::Reply(login_failed(late_login(Some(&state)))),
+            Ok(Some(true)) => return LoginStart::Reply(login_final(profile, state, ips, true)),
+            Ok(Some(false)) => {}
+            Ok(None) => return LoginStart::Reply(login_failed(late_login(Some(&state)))),
+            // A stopped read fails the login before the login call.
+            Err(cause) => return LoginStart::Reply(login_failed(cause)),
         }
     }
     // No login call starts past the deadline. The blocking task checks
@@ -5810,6 +5846,8 @@ mod tests {
         panic_after_login: bool,
         /// The state reads panic from now on.
         panicking: std::sync::atomic::AtomicBool,
+        /// Every read of the status detail panics.
+        panic_detail: bool,
         /// The count of state reads.
         state_reads: std::sync::atomic::AtomicUsize,
         /// The clock time of each state read.
@@ -5847,6 +5885,7 @@ mod tests {
                 block_pool_after_end: None,
                 panic_after_login: false,
                 panicking: std::sync::atomic::AtomicBool::new(false),
+                panic_detail: false,
                 state_reads: std::sync::atomic::AtomicUsize::new(0),
                 read_times: std::sync::Mutex::new(Vec::new()),
                 detail_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -5942,6 +5981,7 @@ mod tests {
             if self.stall_detail {
                 self.wait_for_release();
             }
+            assert!(!self.panic_detail, "the detail read panics in this test");
             let backend = if self.no_state {
                 "NoState"
             } else {
@@ -7017,6 +7057,87 @@ mod tests {
             "the end takes the cause: {calls:?}"
         );
         assert_eq!(calls[2], "clear");
+    }
+
+    /// Run a key login whose pre-login read stops. The login must fail
+    /// at once with the cause and make no login call.
+    #[cfg(feature = "net-tailscale")]
+    async fn a_stopped_pre_login_read_fails_the_login(
+        daemon: &Arc<crate::Daemon>,
+        node: &KeyStack,
+    ) {
+        let started = tokio::time::Instant::now();
+        let messages = serve_key(daemon, std::future::pending()).await;
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(1),
+            "the login fails at once: {waited:?}"
+        );
+        let (code, detail) = reply_detail(messages.last().cloned().expect("a final"));
+        assert_eq!(code, ERR_LOGIN_FAILED);
+        assert!(
+            detail.starts_with("the status read stopped"),
+            "the reply names the stopped read: {detail}"
+        );
+        assert!(node.calls().is_empty(), "no login call: {:?}", node.calls());
+    }
+
+    /// A first state read that stops fails the login before the login
+    /// call.
+    ///
+    /// Falsification: let `start_login` take a stopped first read as the
+    /// error state of the node. The login then calls the node, and the
+    /// call assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_first_state_read_starts_no_login_call() {
+        let node = Arc::new(KeyStack {
+            panicking: std::sync::atomic::AtomicBool::new(true),
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let (daemon, _tmp) = key_daemon(&node, "tailscale-00112233445566c1");
+        a_stopped_pre_login_read_fails_the_login(&daemon, &node).await;
+    }
+
+    /// A node-key read that stops fails the login before the login call.
+    ///
+    /// The node reads `joining`, and its node-key read panics.
+    ///
+    /// Falsification: let `has_node_key_before` count a stopped read as
+    /// a late read. The login then fails with the deadline error, and
+    /// the detail assertion goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_node_key_read_starts_no_login_call() {
+        let node = Arc::new(KeyStack {
+            state: std::sync::Mutex::new(lptr_transport::stack::StackState::Joining),
+            panic_detail: true,
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let (daemon, _tmp) = key_daemon(&node, "tailscale-00112233445566c2");
+        a_stopped_pre_login_read_fails_the_login(&daemon, &node).await;
+    }
+
+    /// A settle read that stops fails the login before the login call.
+    ///
+    /// The login starts the node of the profile, and its settle read
+    /// panics.
+    ///
+    /// Falsification: let the settle wait go on after a stopped read.
+    /// The wait then runs to the join deadline, and the time assertion
+    /// goes RED.
+    #[cfg(feature = "net-tailscale")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_settle_read_starts_no_login_call() {
+        let node = Arc::new(KeyStack {
+            panic_detail: true,
+            ..KeyStack::moving_to(lptr_transport::stack::StackState::Joined)
+        });
+        let id = "tailscale-00112233445566c3";
+        let (daemon, _tmp) = key_profile(id);
+        let stack: Arc<dyn lptr_transport::stack::NetworkStack> = Arc::clone(&node) as _;
+        daemon.set_rejoin_result(id, Ok(stack));
+        a_stopped_pre_login_read_fails_the_login(&daemon, &node).await;
     }
 
     /// Run a key login on `node` in paused time with one blocking
