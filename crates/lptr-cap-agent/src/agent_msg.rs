@@ -261,7 +261,7 @@ impl AgentMsg {
     ///
     /// [`decode`] runs this check. [`decode_unchecked`] leaves it to the
     /// caller, so a request over a bound can get its error answer.
-    pub fn check(&self) -> Result<(), AgentMsgError> {
+    pub(crate) fn check(&self) -> Result<(), AgentMsgError> {
         match self {
             AgentMsg::AgentList {} => Ok(()),
             AgentMsg::AgentShow { id } | AgentMsg::AgentRemove { id } => label("id", id),
@@ -528,7 +528,7 @@ pub fn decode(body: &[u8]) -> Result<AgentMsg, AgentMsgError> {
 /// [`decode`] does. The caller runs [`AgentMsg::check`] next. A Target
 /// thus answers a request over a bound with an error and keeps the
 /// Session.
-pub fn decode_unchecked(body: &[u8]) -> Result<AgentMsg, AgentMsgError> {
+pub(crate) fn decode_unchecked(body: &[u8]) -> Result<AgentMsg, AgentMsgError> {
     if body.len() > MAX_BODY_BYTES {
         return Err(AgentMsgError::BodyTooLong { len: body.len() });
     }
@@ -565,7 +565,7 @@ fn cbor_len(msg: &AgentMsg) -> Option<usize> {
 /// environment values. The `agent_info` answer carries the keys and the
 /// probe result; the check gives it the largest probe result. Both must
 /// fit [`MAX_BODY_BYTES`].
-pub fn entry_fits(entry: &AgentEntry) -> bool {
+pub(crate) fn entry_fits(entry: &AgentEntry) -> bool {
     let add = AgentMsg::AgentAdd {
         id: entry.id.clone(),
         agent_type: entry.agent_type.as_word().to_string(),

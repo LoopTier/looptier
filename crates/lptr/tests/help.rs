@@ -335,6 +335,7 @@ fn network_login_help_comes_from_the_catalog() {
 /// The help of `lptr` lists the summary of the group. The help of the
 /// group lists the summary of each of the five commands. The help of
 /// `agent add` holds the help of each typed flag and the example line.
+/// The help of `agent list` holds the help of the Point and of `--json`.
 ///
 /// Falsification: let `localize_help` in `main.rs` match the group name
 /// `agents`. The summaries then come from the doc comments, and the
@@ -390,6 +391,11 @@ fn agent_help_comes_from_the_catalog() {
         assert!(add.contains(&help), "{key}: {help}: {add}");
     }
     assert!(add.contains("Example: `lptr agent add codex-work"), "{add}");
+    let list = run(&["agent", "list", "--help"]);
+    for key in ["msg-agent-point-help", "msg-agent-json-help"] {
+        let help = flat(&cat.get(key));
+        assert!(list.contains(&help), "{key}: {help}: {list}");
+    }
     let set = run(&["agent", "set", "--help"]);
     for key in ["msg-agent-no-args-help", "msg-agent-no-env-help"] {
         let help = flat(&cat.get(key));
