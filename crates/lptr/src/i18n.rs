@@ -1258,7 +1258,7 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[INVALID_PARAMS_DETAIL_KEY];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
 
 /// The catalog key of a parameter error.
 const INVALID_PARAMS_KEY: &str = "error-invalid-params";

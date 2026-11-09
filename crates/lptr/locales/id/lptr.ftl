@@ -102,6 +102,7 @@ error-ping-connection-failed = koneksi ke rekan gagal
 error-internal = galat internal: { $detail }
 error-handshake = galat jabat tangan: { $detail }
 error-invalid-params = parameter perintah tidak valid
+error-invalid-params-detail = parameter perintah tidak valid: { $detail }
 
 # -- Network output --
 header-type = TIPE
