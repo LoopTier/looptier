@@ -125,6 +125,11 @@ async fn lan_the_point_comes_from_the_source_chain_then_the_own_point() {
         "{}",
         positional.stdout_text()
     );
+    assert!(
+        !positional.stderr.contains("Point:"),
+        "a positional value prints no Point line: {}",
+        positional.stderr
+    );
 
     let network = run_in(
         controller.dir(),
