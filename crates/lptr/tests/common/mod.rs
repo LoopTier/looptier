@@ -1,5 +1,6 @@
 //! Shared test helpers for `lptr` CLI tests.
 
+pub mod agents;
 pub mod deep;
 pub mod default_point;
 pub mod easytier;
