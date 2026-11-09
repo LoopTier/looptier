@@ -461,8 +461,8 @@ pub const HOLDER_UNAVAILABLE: Line = Line::new(Level::WARN, "session holder unav
 /// A command found a service socket and failed to connect to it. The
 /// command prints the busy line of its catalog (`error-service-busy`).
 /// This line keeps the cause of the operating system. A client process
-/// installs no log sink, so the line reaches no output today. Only a
-/// subscriber in the same process, such as a test capture, reads it.
+/// installs a stderr sink only under `RUST_LOG`. A filter that turns on
+/// `debug` for the target `lptr` then shows this line on stderr.
 pub const CLIENT_CONNECT_FAILED: Line = Line::new(
     Level::DEBUG,
     "connect to the service socket failed: {error}",
