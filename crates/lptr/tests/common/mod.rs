@@ -329,7 +329,8 @@ pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
     // case therefore sets the variable itself.
     cmd.env_remove("RUST_LOG");
     // A `service run` of this command panics before it uses the
-    // Tailscale control plane.
+    // Tailscale control plane. The returned command takes the variables
+    // of a case after this one, so no case sets the switch again.
     cmd.env(TAILSCALE_PANIC_VARIABLE, "1");
     cmd
 }
