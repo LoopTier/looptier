@@ -1421,6 +1421,13 @@ mod tests {
             (CMD_AGENT_ADD, FILES),
             (CMD_AGENT_SET, FILES),
             (CMD_AGENT_REMOVE, FILES),
+            (CMD_AGENT_SESSION_NEW, TERMINAL),
+            (CMD_AGENT_SESSION_ATTACH, TERMINAL),
+            (CMD_AGENT_SESSION_LIST, TERMINAL),
+            (CMD_AGENT_SESSION_SHOW, TERMINAL),
+            (CMD_AGENT_SESSION_SEND, TERMINAL),
+            (CMD_AGENT_SESSION_INTERRUPT, TERMINAL),
+            (CMD_AGENT_SESSION_STOP, TERMINAL),
             // The snapshot of a watch is its first reply; no deadline follows it.
             (CMD_WATCH, SIMPLE),
         ];

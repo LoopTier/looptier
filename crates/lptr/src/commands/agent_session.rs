@@ -924,16 +924,15 @@ mod tests {
     use super::*;
 
     /// A selector of the command line: a name, or `$` and an ID. `@` with
-    /// a native ID passes where the command takes it.
+    /// a native ID passes where the command takes it. Elsewhere `@` starts
+    /// a plain name.
     #[test]
     fn the_selector_rules() {
         assert!(check_selector("task-1", false).is_ok());
         assert!(check_selector("$0a1b2c3d", false).is_ok());
         assert!(check_selector("@019a", true).is_ok());
-        assert!(
-            check_selector("@019a", false).is_err(),
-            "only attach takes @"
-        );
+        // Without the native form, `@019a` is a plain session name.
+        assert!(check_selector("@019a", false).is_ok());
         assert!(check_selector("@", true).is_err());
         assert!(check_selector("a:b", false).is_err());
     }
