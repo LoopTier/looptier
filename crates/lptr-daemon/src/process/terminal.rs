@@ -3376,8 +3376,9 @@ mod tests {
     /// nothing.
     ///
     /// The task binds the holder socket of the data directory and takes
-    /// one connection. It runs the `hello` exchange, reads the request,
-    /// and answers `attached`. It then sends `outputs` output messages of
+    /// one connection. A `watch` of the mirror closes at once, and the
+    /// next connection counts. It runs the `hello` exchange, reads the
+    /// request, and answers `attached`. It then sends `outputs` output messages of
     /// [`MAX_DATA_BYTES`] bytes and reads no byte. The receiver fires when
     /// the relay closes the connection. An abort of the task closes the
     /// connection, as the death of the holder process does.
@@ -3391,13 +3392,21 @@ mod tests {
             .expect("the socket must bind");
         let (closed_tx, closed_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let (mut connection, _) = listener.accept().await.expect("the relay must connect");
-            socket::exchange_hello(&mut connection, socket::HOLDER_PROTOCOL)
-                .await
-                .expect("the hello must pass");
-            socket::read_msg(&mut connection)
-                .await
-                .expect("the request must come");
+            // The relay brings the mirror up to date before an attach. The
+            // holder of the test closes that feed at once, so the mirror
+            // reads no holder, and the relay connection follows.
+            let mut connection = loop {
+                let (mut connection, _) = listener.accept().await.expect("the relay must connect");
+                socket::exchange_hello(&mut connection, socket::HOLDER_PROTOCOL)
+                    .await
+                    .expect("the hello must pass");
+                let request = socket::read_msg(&mut connection)
+                    .await
+                    .expect("the request must come");
+                if !matches!(request, SessionMsg::Watch {}) {
+                    break connection;
+                }
+            };
             let attached = SessionMsg::Attached {
                 session: "abcd1234".to_string(),
                 name: "load".to_string(),
