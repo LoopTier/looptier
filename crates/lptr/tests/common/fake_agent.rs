@@ -568,6 +568,21 @@ pub struct ControlClient {
 impl ControlClient {
     /// Start a control client of the Controller of a bench.
     pub fn spawn(bench: &AgentBench, session: &str) -> Self {
+        Self::spawn_to(bench, session, None)
+    }
+
+    /// Start a control client whose error output goes to a file.
+    pub fn spawn_logged(bench: &AgentBench, session: &str, stderr: &Path) -> Self {
+        Self::spawn_to(bench, session, Some(stderr))
+    }
+
+    /// Start a control client; its error output goes to `stderr` or
+    /// nowhere.
+    fn spawn_to(bench: &AgentBench, session: &str, stderr: Option<&Path>) -> Self {
+        let stderr = match stderr {
+            Some(path) => Stdio::from(std::fs::File::create(path).expect("the error file")),
+            None => Stdio::null(),
+        };
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
         command
             .args(["agent", "session", "attach", "--control"])
@@ -579,7 +594,7 @@ impl ControlClient {
             .env("LC_ALL", "C")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         let mut child = command.spawn().expect("the lptr binary must start");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("the output pipe");

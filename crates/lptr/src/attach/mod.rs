@@ -299,16 +299,19 @@ pub async fn run(
 
     // The start of the attach: the session starts, then the client joins.
     let joined = async {
-        if reads_resumed {
-            wait_resumed(&mut server).await?;
-        }
-        wait_attached(&mut server, |message| {
+        let resumed = if reads_resumed {
+            wait_resumed(&mut server).await?.resumed
+        } else {
+            false
+        };
+        let joined = wait_attached(&mut server, |message| {
             log.record(message);
             replica.take(message);
         })
-        .await
+        .await?;
+        Ok::<_, ClientError>((resumed, joined))
     };
-    let joined = match joined.await {
+    let (resumed, joined) = match joined.await {
         Ok(joined) => joined,
         Err(error) => {
             let code = report(cat, &error);
@@ -322,6 +325,9 @@ pub async fn run(
     let pane = joined.pane;
 
     let shown_name = visible_one_line(&joined.name);
+    if resumed {
+        eprint_line(cat.get1("msg-agent-session-resumed", "name", &shown_name));
+    }
     let hint = match keys {
         DetachKeys::Off => cat.get1("msg-attach-hint-off", "name", &shown_name),
         DetachKeys::Sequence(_) => {

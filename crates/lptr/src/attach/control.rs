@@ -841,12 +841,14 @@ pub async fn run(
     }
     let mut server = client::spawn_server_reader(reader);
     let joined = async {
-        if reads_resumed {
-            wait_resumed(&mut server).await?;
-        }
-        wait_attached(&mut server, |_| {}).await
+        let resumed = if reads_resumed {
+            wait_resumed(&mut server).await?.resumed
+        } else {
+            false
+        };
+        Ok::<_, ClientError>((resumed, wait_attached(&mut server, |_| {}).await?))
     };
-    let joined = match joined.await {
+    let (resumed, joined) = match joined.await {
         Ok(joined) => joined,
         Err(error) => {
             let code = report(cat, &error);
@@ -857,6 +859,11 @@ pub async fn run(
         }
     };
     let shown_name = visible_one_line(&joined.name);
+    // The resume line goes to the error output: the standard output holds
+    // the JSON lines alone.
+    if resumed {
+        crate::output::eprint_line(cat.get1("msg-agent-session-resumed", "name", &shown_name));
+    }
     let started = EndSignals::new().and_then(|signals| {
         let (lines, printed) = print_lines()?;
         Ok((signals, lines, printed, read_requests()?))

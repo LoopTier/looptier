@@ -973,6 +973,74 @@ async fn an_old_holder_refuses_the_start_form() {
     assert!(bench.fakes.starts("codex-work").is_empty());
 }
 
+/// An attach that resumes an ended session prints the resume line.
+///
+/// The Claude Code fixture of `task-1` exits on its stop key, and the row
+/// reads `ended`. A control attach then starts the resume form: the
+/// fixture starts again with `--resume` and its session ID. The error
+/// output of the client holds the resume line, and the JSON lines start
+/// with `attached`. A second attach of the running session prints no
+/// resume line.
+///
+/// Falsification: let `attach/control.rs` drop the `resumed` answer. The
+/// resume line then stays out, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attach_that_resumes_prints_the_resume_line() {
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    bench.add("claude-1", FakeType::Claude, Hup::Default).await;
+    bench.new_detached("claude-1", "task-1", &work).await;
+    assert!(bench.fakes.wait_ready("claude-1", 1, WAIT_BOUND));
+    let native = bench.row("task-1").await.expect("the row")["native_id"].clone();
+    let prefix = bench.prefix();
+    let stop = bench
+        .on_controller(&["agent", "session", "send", &prefix, "task-1", "\u{4}\u{4}"])
+        .await;
+    assert_eq!(stop.code, 0, "{}", stop.stderr);
+    assert!(
+        eventually(WAIT_BOUND, || async {
+            bench
+                .row("task-1")
+                .await
+                .is_some_and(|row| row["state"] == "ended")
+        })
+        .await,
+        "the row reads ended"
+    );
+
+    let errors = bench.folder("errors");
+    let line = "the session task-1 started again with the resume form of its type";
+    let first = errors.join("first.txt");
+    let control = ControlClient::spawn_logged(&bench, "task-1", &first);
+    assert_eq!(control.next_type().as_deref(), Some("attached"));
+    assert!(
+        bench.fakes.wait_ready("claude-1", 2, WAIT_BOUND),
+        "the resume starts"
+    );
+    let args = bench.fakes.last_args("claude-1");
+    assert_eq!(
+        args[..2],
+        [
+            "--resume".to_string(),
+            native.as_str().unwrap_or("").to_string()
+        ]
+    );
+    assert_eq!(control.detach(), Some(0));
+    let text = std::fs::read_to_string(&first).expect("the error output");
+    assert!(text.contains(line), "{text}");
+
+    let second = errors.join("second.txt");
+    let control = ControlClient::spawn_logged(&bench, "task-1", &second);
+    assert_eq!(control.next_type().as_deref(), Some("attached"));
+    assert_eq!(control.detach(), Some(0));
+    let text = std::fs::read_to_string(&second).expect("the error output");
+    assert!(
+        !text.contains(line),
+        "a running session has no resume: {text}"
+    );
+    assert_eq!(bench.fakes.starts("claude-1").len(), 2, "no third start");
+}
+
 /// One Controller in the test process and one Target as its own
 /// `lptr service run` process, with the holder of the case.
 ///
