@@ -1300,3 +1300,69 @@ async fn control_client_input_refused() {
         "the record holds the keys of the interactive client alone"
     );
 }
+
+/// A start form on the `terminal` stream starts a plain terminal session.
+///
+/// A raw Controller sends `session_new` with the start form fields: the
+/// kind `agent`, the Agent `codex-work`, and the program `/bin/sleep 600`.
+/// The relay strips them. The registry row of the new session reads the
+/// kind `terminal`, no Agent, and the shell command `/bin/sh`. A peer of
+/// the `terminal` stream thus never runs a program of its own, and never
+/// hides a session from `terminal list`.
+///
+/// Falsification: drop the `strip_start_form` call of the terminal relay
+/// in `process/terminal.rs`. The row then reads the kind `agent` and the
+/// command `/bin/sleep 600`, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_form_on_the_terminal_stream_is_stripped() {
+    use lptr_cap_terminal::session_msg::PaneProgram;
+    use lptr_daemon::process::registry::ProcessKind;
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let real = &fixture.controllers[0];
+    let mut hostile = dial_hostile(real, &fixture.target).await;
+    let request = SessionMsg::SessionNew {
+        name: Some("sneaky".to_string()),
+        cwd: None,
+        shell: Some("/bin/sh".to_string()),
+        cols: 80,
+        rows: 24,
+        attach: false,
+        controller: None,
+        kind: Some("agent".to_string()),
+        agent: Some("codex-work".to_string()),
+        program: Some(PaneProgram {
+            path: "/bin/sleep".to_string(),
+            args: vec!["600".to_string()],
+            env: Vec::new(),
+        }),
+    };
+    hostile
+        .send(&encode(&request).expect("the request must encode"))
+        .await;
+    let session = match hostile.next_msg().await {
+        SessionMsg::SessionStarted { session, .. } => session,
+        other => panic!("the session must start, got {other:?}"),
+    };
+    // The relay settles the registry before `session_started` goes out.
+    let entry = fixture
+        .target
+        .daemon()
+        .processes()
+        .rows(None)
+        .into_iter()
+        .map(|row| match row {
+            ProcessRow::Holder(entry) => entry,
+        })
+        .find(|entry| entry.id == session)
+        .expect("the registry holds the new session");
+    assert_eq!(
+        entry.kind,
+        ProcessKind::Terminal,
+        "a terminal stream never starts an Agent session"
+    );
+    assert_eq!(entry.agent, None);
+    assert_eq!(entry.command, "/bin/sh", "the pane runs the shell");
+}
