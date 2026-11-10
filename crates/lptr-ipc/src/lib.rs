@@ -544,6 +544,61 @@ pub const ERR_AGENT_REGISTRY_INVALID: &str = "agent_registry_invalid";
 /// argument names the item.
 pub const ERR_INVALID_PARAMS: &str = "invalid_params";
 
+/// Error code of an Agent session: the probe of the executable failed.
+/// The `detail` argument holds the probe result.
+pub const ERR_AGENT_UNAVAILABLE: &str = "agent_unavailable";
+/// Error code of an Agent session: the pty took no more bytes for 5 s.
+pub const ERR_INPUT_STALLED: &str = "input_stalled";
+/// Error code of an Agent session: `send` or `interrupt` on an ended
+/// session. The line names `agent session attach`.
+pub const ERR_SESSION_ENDED: &str = "session_ended";
+/// Error code of an Agent session: a custom Agent has no resume form.
+pub const ERR_NO_RESUME_FORM: &str = "no_resume_form";
+/// Error code of an Agent session: the record holds no native session
+/// ID, so no resume runs.
+pub const ERR_NATIVE_ID_UNKNOWN: &str = "native_id_unknown";
+/// Error code of the branch step: the directory is no git work tree.
+pub const ERR_NOT_A_GIT_TREE: &str = "not_a_git_tree";
+/// Error code of the branch step: the tree holds tracked changes.
+pub const ERR_TREE_DIRTY: &str = "tree_dirty";
+/// Error code of the branch step: no branch of that name exists. The
+/// `detail` argument lists the branches.
+pub const ERR_BRANCH_NOT_FOUND: &str = "branch_not_found";
+/// Error code of the branch step: `git checkout` failed. The `detail`
+/// argument holds the text of git.
+pub const ERR_CHECKOUT_FAILED: &str = "checkout_failed";
+/// Error code of the branch step: no `git` is on the search path of the
+/// Service.
+pub const ERR_GIT_UNAVAILABLE: &str = "git_unavailable";
+/// Warning code of `agent session list --all`: the store of one Agent
+/// did not read. The `detail` holds the path or the command.
+pub const ERR_STORE_UNREADABLE: &str = "store_unreadable";
+
+/// The error codes of the Agent sessions, each with its message key.
+pub const AGENT_SESSION_ERROR_CODES: &[(&str, &str)] = &[
+    (ERR_AGENT_UNAVAILABLE, "error-agent-unavailable"),
+    (ERR_INPUT_STALLED, "error-agent-input-stalled"),
+    (ERR_SESSION_ENDED, "error-agent-session-ended"),
+    (ERR_NO_RESUME_FORM, "error-agent-no-resume-form"),
+    (ERR_NATIVE_ID_UNKNOWN, "error-agent-native-id-unknown"),
+    (ERR_NOT_A_GIT_TREE, "error-agent-not-a-git-tree"),
+    (ERR_TREE_DIRTY, "error-agent-tree-dirty"),
+    (ERR_BRANCH_NOT_FOUND, "error-agent-branch-not-found"),
+    (ERR_CHECKOUT_FAILED, "error-agent-checkout-failed"),
+    (ERR_GIT_UNAVAILABLE, "error-agent-git-unavailable"),
+    (ERR_STORE_UNREADABLE, "msg-agent-store-warning"),
+];
+
+/// The message key of one error code of the Agent sessions.
+///
+/// A code outside [`AGENT_SESSION_ERROR_CODES`] gives nothing.
+pub fn agent_session_error_key(code: &str) -> Option<&'static str> {
+    AGENT_SESSION_ERROR_CODES
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, key)| *key)
+}
+
 /// Error code of the files capability: the path does not exist.
 pub const ERR_NOT_FOUND: &str = "not_found";
 /// Error code of the files capability: the name exists.
@@ -802,6 +857,27 @@ pub const CMD_AGENT_ADD: &str = "agent_add";
 pub const CMD_AGENT_SET: &str = "agent_set";
 /// Command name: remove one Agent from the registry of a Point.
 pub const CMD_AGENT_REMOVE: &str = "agent_remove";
+/// Command name: start an Agent session on a Point.
+///
+/// The params are [`AgentSessionNewParams`]. Without `attach` the final
+/// carries [`AgentSessionNewResult`]. With it the reply is the stream of
+/// [`CMD_TERMINAL_ATTACH`] after one update of [`AgentSessionResumed`].
+pub const CMD_AGENT_SESSION_NEW: &str = "agent_session_new";
+/// Command name: attach to an Agent session of a Point.
+///
+/// The params are [`AgentSessionAttachParams`]. The reply is the stream
+/// of [`CMD_TERMINAL_ATTACH`]. Its first update is [`AgentSessionResumed`].
+pub const CMD_AGENT_SESSION_ATTACH: &str = "agent_session_attach";
+/// Command name: list the Agent sessions of a Point.
+pub const CMD_AGENT_SESSION_LIST: &str = "agent_session_list";
+/// Command name: show one Agent session of a Point.
+pub const CMD_AGENT_SESSION_SHOW: &str = "agent_session_show";
+/// Command name: write a prompt into the input of an Agent session.
+pub const CMD_AGENT_SESSION_SEND: &str = "agent_session_send";
+/// Command name: send the interrupt key of the type to an Agent session.
+pub const CMD_AGENT_SESSION_INTERRUPT: &str = "agent_session_interrupt";
+/// Command name: stop one Agent session of a Point.
+pub const CMD_AGENT_SESSION_STOP: &str = "agent_session_stop";
 /// Command name: follow the state of one read command.
 ///
 /// The params are [`WatchParams`]. The reply is a stream. The first
@@ -891,6 +967,13 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_AGENT_ADD,
     CMD_AGENT_SET,
     CMD_AGENT_REMOVE,
+    CMD_AGENT_SESSION_NEW,
+    CMD_AGENT_SESSION_ATTACH,
+    CMD_AGENT_SESSION_LIST,
+    CMD_AGENT_SESSION_SHOW,
+    CMD_AGENT_SESSION_SEND,
+    CMD_AGENT_SESSION_INTERRUPT,
+    CMD_AGENT_SESSION_STOP,
     CMD_WATCH,
 ];
 
@@ -2627,7 +2710,7 @@ pub struct TerminalShowResult {
 }
 
 /// One attached client of a terminal session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalClientEntry {
     /// The client ID that the session holder gave.
     pub client: u32,
@@ -3460,6 +3543,289 @@ pub struct AgentRemoveResult {
 }
 
 // ---------------------------------------------------------------------------
+// The Agent session commands
+// ---------------------------------------------------------------------------
+
+/// Parameters for the `agent_session_new` command.
+///
+/// A missing `point` names the own Point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSessionNewParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// The ID of the Agent.
+    pub agent: String,
+    /// The absolute session directory on the Point.
+    pub cwd: String,
+    /// The branch to check out before the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The LoopTier name of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The first number of columns.
+    pub cols: u16,
+    /// The first number of rows.
+    pub rows: u16,
+    /// Whether the attach flow follows the start.
+    pub attach: bool,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// The final reply of the `agent_session_new` command without an attach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionNewResult {
+    /// The LoopTier ID of the session (8 hex characters).
+    pub id: String,
+    /// The LoopTier name of the session.
+    pub name: String,
+    /// The holder session ID of the current process.
+    pub session: String,
+    /// The pane ID.
+    pub pane: u32,
+    /// The native session ID, when the Target knows it at the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<String>,
+}
+
+/// Parameters for the `agent_session_attach` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSessionAttachParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// The selector: a name, `$` and the LoopTier ID, or `@` and a native
+    /// session ID.
+    pub session: String,
+    /// The Agent of an `@` selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The number of columns of the client terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    /// The number of rows of the client terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    /// Whether the client is a control client.
+    pub control: bool,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// The first update of an Agent session attach.
+///
+/// `resumed` is true when the attach started a new process with the
+/// resume form of the type. The attach flow of [`CMD_TERMINAL_ATTACH`]
+/// follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionResumed {
+    /// The LoopTier ID of the session.
+    pub id: String,
+    /// The holder session ID of the current process.
+    pub session: String,
+    /// The pane ID.
+    pub pane: u32,
+    /// Whether the attach started a new process.
+    pub resumed: bool,
+}
+
+/// Parameters for the `agent_session_list` command.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentSessionListParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// Keep the rows of this Agent alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Add the saved sessions of the stores of the agents.
+    #[serde(default)]
+    pub all: bool,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// One Agent session of a list or a show reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionEntry {
+    /// The LoopTier ID (8 hex characters).
+    pub id: String,
+    /// The LoopTier name.
+    pub name: String,
+    /// The Agent ID.
+    pub agent: String,
+    /// The display name of the Agent; empty when the Agent left the
+    /// registry.
+    pub agent_name: String,
+    /// The type word of the Agent.
+    #[serde(rename = "type")]
+    pub agent_type: String,
+    /// The absolute session directory.
+    pub directory: String,
+    /// The branch of the directory at the start, when git named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The creation time, in milliseconds since the Unix epoch.
+    pub created: u64,
+    /// The short Device ID of the Controller that created the session.
+    pub creator_short_id: String,
+    /// The display name of that Controller on the Target.
+    pub creator_name: String,
+    /// The state word: `running` or `ended`.
+    pub state: String,
+    /// The holder session ID of the current process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The process ID of the current process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// The start time of the current process, in milliseconds since the
+    /// Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
+    /// The number of attached clients; 0 for an ended session.
+    pub attached: u32,
+    /// The native session ID, when the Target knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<String>,
+}
+
+/// One saved session of the store of an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSessionEntry {
+    /// The Agent ID.
+    pub agent: String,
+    /// The type word of the Agent.
+    #[serde(rename = "type")]
+    pub agent_type: String,
+    /// The native session ID.
+    pub native_id: String,
+    /// The directory of the saved session, when the store names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+    /// The time of the saved session, in milliseconds since the Unix
+    /// epoch, when the store names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<u64>,
+}
+
+/// One store of an agent that did not read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreWarning {
+    /// The Agent ID.
+    pub agent: String,
+    /// The warning code: [`ERR_STORE_UNREADABLE`].
+    pub code: String,
+    /// The path or the command of the store.
+    pub detail: String,
+}
+
+/// The final reply of the `agent_session_list` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionListResult {
+    /// The state of the session holder: `running`, `absent`, or
+    /// `needs_restart`.
+    pub holder: String,
+    /// The Agent sessions of the records, in the order of creation.
+    pub sessions: Vec<AgentSessionEntry>,
+    /// The saved sessions of `--all`.
+    #[serde(default)]
+    pub saved: Vec<SavedSessionEntry>,
+    /// The stores of `--all` that did not read.
+    #[serde(default)]
+    pub warnings: Vec<StoreWarning>,
+}
+
+/// Parameters for a command that names one Agent session of a Point.
+///
+/// `agent_session_show`, `agent_session_interrupt`, and
+/// `agent_session_stop` take this body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSessionParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// The selector: a name, or `$` and the LoopTier ID.
+    pub session: String,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// The final reply of the `agent_session_show` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionShowResult {
+    /// The session, with the fields of a list row.
+    pub session: AgentSessionEntry,
+    /// The attached clients, in the order of their attach.
+    pub clients: Vec<TerminalClientEntry>,
+}
+
+/// Parameters for the `agent_session_send` command.
+///
+/// The prompt crosses the IPC socket here. The `Debug` form shows its
+/// length and never a byte.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AgentSessionSendParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// The selector: a name, or `$` and the LoopTier ID.
+    pub session: String,
+    /// The prompt, at most 1 000 000 bytes.
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+impl std::fmt::Debug for AgentSessionSendParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSessionSendParams")
+            .field("point", &self.point)
+            .field("session", &self.session)
+            .field("data", &self.data.len())
+            .field("network", &self.network)
+            .finish()
+    }
+}
+
+/// The final reply of the `agent_session_send` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionSendResult {
+    /// The LoopTier ID of the session.
+    pub id: String,
+    /// The number of prompt bytes that reached the agent.
+    pub bytes: u64,
+}
+
+/// The final reply of the `agent_session_interrupt` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionActionResult {
+    /// The LoopTier ID of the session.
+    pub id: String,
+}
+
+/// The final reply of the `agent_session_stop` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionStopResult {
+    /// The LoopTier ID of the session that ended.
+    pub id: String,
+    /// The holder session ID of the process that ended, or empty for a
+    /// record that read `ended`.
+    pub session: String,
+    /// How the process ended. A record that read `ended` gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<ProcessEnd>,
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -3487,6 +3853,59 @@ mod tests {
         assert!(
             !WATCH_COMMANDS.iter().any(|cmd| cmd.starts_with("agent_")),
             "no agent command has a watch form"
+        );
+    }
+
+    /// The seven Agent session commands stand on the IPC surface. Each
+    /// error code has its message key. The send params hide the prompt.
+    ///
+    /// Falsification: drop `CMD_AGENT_SESSION_STOP` from `REQUEST_KINDS`.
+    /// The loop then goes RED on that name.
+    #[test]
+    fn request_kinds_hold_the_agent_session_commands() {
+        let names = [
+            (CMD_AGENT_SESSION_NEW, "agent_session_new"),
+            (CMD_AGENT_SESSION_ATTACH, "agent_session_attach"),
+            (CMD_AGENT_SESSION_LIST, "agent_session_list"),
+            (CMD_AGENT_SESSION_SHOW, "agent_session_show"),
+            (CMD_AGENT_SESSION_SEND, "agent_session_send"),
+            (CMD_AGENT_SESSION_INTERRUPT, "agent_session_interrupt"),
+            (CMD_AGENT_SESSION_STOP, "agent_session_stop"),
+        ];
+        for (kind, name) in names {
+            assert_eq!(kind, name);
+            assert!(REQUEST_KINDS.contains(&kind), "the surface serves {kind}");
+        }
+        let codes = [
+            "agent_unavailable",
+            "input_stalled",
+            "session_ended",
+            "no_resume_form",
+            "native_id_unknown",
+            "not_a_git_tree",
+            "tree_dirty",
+            "branch_not_found",
+            "checkout_failed",
+            "git_unavailable",
+            "store_unreadable",
+        ];
+        for code in codes {
+            assert!(
+                agent_session_error_key(code).is_some(),
+                "{code} has a message key"
+            );
+        }
+        assert_eq!(agent_session_error_key("no_link"), None);
+        let params = AgentSessionSendParams {
+            point: None,
+            session: "task-1".to_string(),
+            data: b"secret-prompt".to_vec(),
+            network: None,
+        };
+        let text = format!("{params:?}");
+        assert!(
+            text.contains("task-1") && !text.contains("secret"),
+            "{text}"
         );
     }
 
