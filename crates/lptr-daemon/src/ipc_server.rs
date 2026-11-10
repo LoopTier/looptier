@@ -1670,6 +1670,7 @@ fn agent_session_command(cmd: &str, params: &[u8]) -> Option<AgentSessionCommand
                     session: p.session,
                     data: p.data,
                     more: false,
+                    paste: p.paste,
                 },
                 AgentSessionFlow::Send,
             ))
@@ -1817,9 +1818,19 @@ async fn handle_agent_session_flow(
     let Some(command) = agent_session_command(cmd, params) else {
         return timed_write_msg(writer, &agent_session_invalid("params")).await;
     };
-    // The codec checks every bound of the request before the dial.
-    let body = match agent_msg::encode(&command.request) {
-        Ok(body) => body,
+    // The codec checks every bound of the request before the dial. A
+    // prompt crosses the stream as one send and its parts.
+    let bodies = match &command.request {
+        AgentMsg::AgentSessionSend {
+            session,
+            data,
+            paste,
+            ..
+        } => agent_msg::split_send(session, data, *paste),
+        request => agent_msg::encode(request).map(|body| vec![body]),
+    };
+    let bodies = match bodies {
+        Ok(bodies) => bodies,
         Err(error) => {
             let reply = agent_session_invalid(error.field().unwrap_or("params"));
             return timed_write_msg(writer, &reply).await;
@@ -1839,8 +1850,15 @@ async fn handle_agent_session_flow(
         Ok(handle) => handle,
         Err(reply) => return timed_write_msg(writer, &reply).await,
     };
-    if handle.send(body).await.is_err() {
-        return timed_write_msg(writer, &exec_session_lost()).await;
+    for (index, body) in bodies.into_iter().enumerate() {
+        if handle.send(body).await.is_err() {
+            if index == 0 {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+            // The Target ended the stream after a part. Its answer, if it
+            // sent one, waits in the stream.
+            break;
+        }
     }
     let failed = |code: String, detail: Option<String>| {
         ServerMsg::err(agent_session_error(
@@ -6103,6 +6121,7 @@ mod tests {
                     point: point.clone(),
                     session: "task-1".to_string(),
                     data: b"x".to_vec(),
+                    paste: false,
                     network: None,
                 }),
             ),

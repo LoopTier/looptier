@@ -31,10 +31,10 @@ use crate::commands::agent::{Target, Usage, call, target};
 /// The cell of a value that the Target does not know.
 const NO_VALUE: &str = "-";
 
-/// The most bytes of one prompt.
+/// The most bytes of one prompt: the bound of the `agent` stream.
 ///
 /// The bound stays under the message cap of the IPC socket.
-pub const MAX_PROMPT_BYTES: usize = 1_000_000;
+pub const MAX_PROMPT_BYTES: usize = lptr_cap_agent::agent_msg::MAX_PROMPT_BYTES;
 
 /// The first character of a selector that names a saved session by its
 /// native session ID.
@@ -160,13 +160,13 @@ pub enum AgentSessionAction {
     )]
     Send {
         /// `[<point>] <session> [<prompt>]`, split by the count of the
-        /// values and `--stdin`.
+        /// values and `--stdin`. A prompt that starts with a hyphen comes
+        /// after `--`, so a flag after the values stays a flag.
         #[arg(
             value_names = ["point", "session", "prompt"],
             num_args = 1..=3,
             required = true,
-            hide = true,
-            allow_hyphen_values = true
+            hide = true
         )]
         args: Vec<String>,
         /// Read the whole prompt from the standard input.
@@ -405,6 +405,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentSessionAction, usage: Us
                 point: target.value(),
                 session,
                 data,
+                paste: stdin,
                 network,
             };
             call(

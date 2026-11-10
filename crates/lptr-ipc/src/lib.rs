@@ -3780,6 +3780,10 @@ pub struct AgentSessionSendParams {
     /// The prompt, at most 1 000 000 bytes.
     #[serde(with = "serde_bytes")]
     pub data: Vec<u8>,
+    /// Whether the prompt takes the paste form also without a line feed:
+    /// a prompt from the standard input.
+    #[serde(default)]
+    pub paste: bool,
     /// The network of the Session: `local` or a network profile name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
@@ -3791,6 +3795,7 @@ impl std::fmt::Debug for AgentSessionSendParams {
             .field("point", &self.point)
             .field("session", &self.session)
             .field("data", &self.data.len())
+            .field("paste", &self.paste)
             .field("network", &self.network)
             .finish()
     }
@@ -3900,6 +3905,7 @@ mod tests {
             point: None,
             session: "task-1".to_string(),
             data: b"secret-prompt".to_vec(),
+            paste: false,
             network: None,
         };
         let text = format!("{params:?}");

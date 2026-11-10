@@ -58,6 +58,10 @@ pub const MAX_CHANGED: usize = 16;
 /// stream in parts.
 pub const MAX_SEND_BLOCK_BYTES: usize = 32_768;
 
+/// The largest prompt of one `agent_session_send` with its parts, in
+/// bytes. The bound stays under the message cap of the Local IPC.
+pub const MAX_PROMPT_BYTES: usize = 1_000_000;
+
 /// How a stopped Agent session ended: the three results of a terminal
 /// stop.
 ///
@@ -274,6 +278,10 @@ pub enum AgentMsg {
         data: Vec<u8>,
         /// Whether `agent_session_send_more` parts follow.
         more: bool,
+        /// Whether the prompt takes the paste form also without a line
+        /// feed. A prompt from the standard input takes it.
+        #[serde(default)]
+        paste: bool,
     },
     /// A further part of the prompt of `agent_session_send`.
     AgentSessionSendMore {
@@ -432,10 +440,12 @@ impl std::fmt::Debug for AgentMsg {
                 session,
                 data,
                 more,
+                paste,
             } => {
                 out.field("session", session)
                     .field("bytes", &data.len())
-                    .field("more", more);
+                    .field("more", more)
+                    .field("paste", paste);
             }
             AgentMsg::AgentSessionSendMore { data, more } => {
                 out.field("bytes", &data.len()).field("more", more);
@@ -827,6 +837,44 @@ fn pack<T>(
         }
     }
     Ok(parts)
+}
+
+/// Split a prompt into the bodies of `agent_session_send` and its parts.
+///
+/// The first body is `agent_session_send` with the selector and the paste
+/// flag. Each later body is `agent_session_send_more`. Each body carries
+/// at most [`MAX_SEND_BLOCK_BYTES`] prompt bytes, in order, and every body
+/// but the last carries `more: true`. An empty prompt gives one body. A
+/// prompt over [`MAX_PROMPT_BYTES`] gives the field error `data`.
+pub fn split_send(session: &str, data: &[u8], paste: bool) -> Result<Vec<Vec<u8>>, AgentMsgError> {
+    bound("data", data.len(), MAX_PROMPT_BYTES)?;
+    let blocks: Vec<&[u8]> = if data.is_empty() {
+        vec![data]
+    } else {
+        data.chunks(MAX_SEND_BLOCK_BYTES).collect()
+    };
+    let last = blocks.len() - 1;
+    blocks
+        .into_iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let more = index < last;
+            let msg = if index == 0 {
+                AgentMsg::AgentSessionSend {
+                    session: session.to_string(),
+                    data: block.to_vec(),
+                    more,
+                    paste,
+                }
+            } else {
+                AgentMsg::AgentSessionSendMore {
+                    data: block.to_vec(),
+                    more,
+                }
+            };
+            encode(&msg)
+        })
+        .collect()
 }
 
 /// Split a session list into the bodies of its parts.
@@ -1410,6 +1458,7 @@ mod tests {
                 session: "task-1".into(),
                 data: vec![b'x'; MAX_SEND_BLOCK_BYTES],
                 more: true,
+                paste: true,
             },
             AgentMsg::AgentSessionSendMore {
                 data: b"rest".to_vec(),
@@ -1516,6 +1565,7 @@ mod tests {
             session: "task-1".into(),
             data: vec![b'x'; MAX_SEND_BLOCK_BYTES + 1],
             more: false,
+            paste: false,
         };
         assert_eq!(encode(&big).expect_err("too long").field(), Some("data"));
         let text = format!(
@@ -1524,6 +1574,7 @@ mod tests {
                 session: "task-1".into(),
                 data: b"secret-prompt".to_vec(),
                 more: false,
+                paste: false,
             }
         );
         assert!(!text.contains("secret"), "{text}");
@@ -1751,6 +1802,67 @@ mod tests {
                 list: Vec::new(),
                 more: false
             }]
+        );
+    }
+
+    /// A prompt crosses the stream as one send and its parts, in order.
+    ///
+    /// A prompt of 70 000 bytes gives three bodies: one send and two
+    /// parts. Each body carries at most 32 768 bytes, every body but the
+    /// last says `more`, and the blocks join to the prompt. The paste flag
+    /// rides on the first body. An empty prompt gives one body. A prompt
+    /// over 1 000 000 bytes gives the field error `data`.
+    ///
+    /// Falsification: let `split_send` put every block in a send body.
+    /// The second body then decodes as a send, and the test goes RED.
+    #[test]
+    fn a_prompt_splits_into_send_parts() {
+        let prompt: Vec<u8> = (0..70_000u32).map(|index| (index % 251) as u8).collect();
+        let bodies = split_send("task-1", &prompt, true).expect("the split");
+        assert_eq!(bodies.len(), 3);
+        let mut joined = Vec::new();
+        for (index, body) in bodies.iter().enumerate() {
+            let more = index < 2;
+            match decode(body).expect("the body decodes") {
+                AgentMsg::AgentSessionSend {
+                    session,
+                    data,
+                    more: got,
+                    paste,
+                } if index == 0 => {
+                    assert_eq!(session, "task-1");
+                    assert!(paste, "the paste flag rides on the send");
+                    assert_eq!(got, more);
+                    assert!(data.len() <= MAX_SEND_BLOCK_BYTES);
+                    joined.extend(data);
+                }
+                AgentMsg::AgentSessionSendMore { data, more: got } if index > 0 => {
+                    assert_eq!(got, more);
+                    assert!(data.len() <= MAX_SEND_BLOCK_BYTES);
+                    joined.extend(data);
+                }
+                other => panic!("body {index}: {}", other.kind()),
+            }
+        }
+        assert_eq!(joined, prompt, "the blocks join to the prompt");
+        let empty = split_send("task-1", b"", false).expect("the split");
+        assert_eq!(empty.len(), 1);
+        assert!(matches!(
+            decode(&empty[0]),
+            Ok(AgentMsg::AgentSessionSend { more: false, paste: false, ref data, .. }) if data.is_empty()
+        ));
+        let over = vec![b'x'; MAX_PROMPT_BYTES + 1];
+        assert_eq!(
+            split_send("task-1", &over, false)
+                .expect_err("over the bound")
+                .field(),
+            Some("data")
+        );
+        assert_eq!(
+            split_send("task-1", &over[1..], false)
+                .expect("at the bound")
+                .len(),
+            31
         );
     }
 }

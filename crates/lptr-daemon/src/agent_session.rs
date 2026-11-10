@@ -22,13 +22,20 @@
 //! with a native session ID starts again with the resume form of its type
 //! at the next attach.
 //!
+//! A send writes the key bytes of a prompt to the pane through the
+//! key-sequence input of the holder, with no attach. An interrupt writes
+//! the interrupt key of the type the same way. A key of two writes waits
+//! the pause of its type between them.
+//!
 //! No log line holds a prompt, a key, an argument, a variable value, or a
 //! native session ID. A start, a resume, and an end each give one debug
-//! line with the LoopTier ID and the type.
+//! line with the LoopTier ID and the type. A send and an interrupt each
+//! give one debug line with the LoopTier ID and the byte lengths.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use lptr_cap_agent::agent_msg::{self, AgentMsg, SessionEnd};
 use lptr_cap_agent::launch::{self, Launch, LaunchError};
@@ -37,7 +44,7 @@ use lptr_cap_agent::records::{
     self, Creator, ProcessRef, RecordError, RecordStore, STATE_RUNNING, SessionRecord,
 };
 use lptr_cap_agent::{AgentError, AgentService};
-use lptr_cap_terminal::client::HolderConnection;
+use lptr_cap_terminal::client::{HolderConnection, InputError};
 use lptr_cap_terminal::holder::HolderError;
 use lptr_cap_terminal::session_msg::{
     self as session_msg, ClientInfo, ClientKind, ControllerInfo, ERR_HOLDER_LOST,
@@ -46,7 +53,7 @@ use lptr_cap_terminal::session_msg::{
 };
 use lptr_ipc::{
     AgentSessionEntry, ERR_AGENT_UNAVAILABLE, ERR_INVALID_PARAMS, ERR_NATIVE_ID_UNKNOWN,
-    ERR_NO_RESUME_FORM, ERR_UNKNOWN_COMMAND, ProcessEnd, TerminalClientEntry,
+    ERR_NO_RESUME_FORM, ERR_SESSION_ENDED, ERR_UNKNOWN_COMMAND, ProcessEnd, TerminalClientEntry,
 };
 
 use crate::process::registry::{ProcessRegistry, ProcessStopError};
@@ -62,6 +69,12 @@ const NAME_ATTEMPTS: usize = 64;
 
 /// The internal error code of a failed read or write of the records.
 const ERR_INTERNAL: &str = "internal_error";
+
+/// The bound of the wait for one further part of a prompt.
+const SEND_PART_BOUND: Duration = Duration::from_secs(10);
+
+/// The detail of a refusal of the prompt bytes.
+const DETAIL_DATA: &str = "data";
 
 /// A refusal of a session request: one code and its detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,7 +251,7 @@ impl AgentSessions {
         self: Arc<Self>,
         request: AgentMsg,
         sender: StreamSender,
-        receiver: StreamReceiver,
+        mut receiver: StreamReceiver,
         controller: ControllerInfo,
         early_credit: u32,
         flow: FlowEntry,
@@ -335,16 +348,28 @@ impl AgentSessions {
                 None
             }
             AgentMsg::AgentSessionStop { session } => {
-                let body = match self.stop(&session).await {
-                    Ok(stopped) => agent_msg::encode(&stopped).unwrap_or_else(|error| {
-                        Refusal::with(ERR_INTERNAL, error.to_string()).body()
-                    }),
-                    Err(refusal) => refusal.body(),
-                };
-                let _ = sender.send(body).await;
+                let stopped = self.stop(&session).await;
+                let _ = sender.send(answer_body(stopped)).await;
                 None
             }
-            // The key-sequence requests come with the send story.
+            AgentMsg::AgentSessionSend {
+                session,
+                data,
+                more,
+                paste,
+            } => {
+                let sent = match read_prompt(data, more, &sender, &mut receiver, &flow).await {
+                    Ok(prompt) => self.send(&session, &prompt, paste, &flow).await,
+                    Err(refusal) => Err(refusal),
+                };
+                let _ = sender.send(answer_body(sent)).await;
+                None
+            }
+            AgentMsg::AgentSessionInterrupt { session } => {
+                let interrupted = self.interrupt(&session, &flow).await;
+                let _ = sender.send(answer_body(interrupted)).await;
+                None
+            }
             _ => {
                 let _ = sender.send(Refusal::code(ERR_UNKNOWN_COMMAND).body()).await;
                 None
@@ -812,6 +837,128 @@ impl AgentSessions {
         })
     }
 
+    /// Write the key bytes of one prompt to the pane of a session.
+    ///
+    /// The bytes are the prompt and the Enter key of the type. A prompt
+    /// with a line feed, and a prompt with `paste`, stand inside the paste
+    /// markers. The bytes go in blocks of at most 32 768 bytes, each on a
+    /// UTF-8 character edge, in order. The answer counts every byte that
+    /// reached the pane. An `ended` record gives `session_ended`.
+    async fn send(
+        &self,
+        selector: &str,
+        prompt: &[u8],
+        paste: bool,
+        flow: &FlowEntry,
+    ) -> Result<AgentMsg, Refusal> {
+        let (record, session, keys) = self.running(selector).await?;
+        let bytes = launch::prompt_keys(&keys, prompt, paste);
+        let blocks = launch::cut_blocks(&bytes, launch::MAX_BLOCK_BYTES);
+        let sizes: Vec<usize> = blocks.iter().map(|block| block.len()).collect();
+        self.write_keys(&session, &blocks, Duration::ZERO, flow)
+            .await?;
+        tracing::debug!(
+            id = %record.id,
+            bytes = bytes.len(),
+            blocks = ?sizes,
+            "agent session send"
+        );
+        Ok(AgentMsg::AgentSessionSent {
+            id: record.id,
+            bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        })
+    }
+
+    /// Write the interrupt key of the type to the pane of a session.
+    ///
+    /// A key of two writes waits the pause of its type between them. The
+    /// key goes also when the agent runs no response. An `ended` record
+    /// gives `session_ended`.
+    async fn interrupt(&self, selector: &str, flow: &FlowEntry) -> Result<AgentMsg, Refusal> {
+        let (record, session, keys) = self.running(selector).await?;
+        let interrupt = keys.interrupt;
+        self.write_keys(&session, interrupt.writes, interrupt.pause, flow)
+            .await?;
+        tracing::debug!(
+            id = %record.id,
+            bytes = interrupt.bytes().len(),
+            writes = interrupt.writes.len(),
+            "agent session interrupt"
+        );
+        Ok(AgentMsg::AgentSessionInterrupted { id: record.id })
+    }
+
+    /// The record of a running session, its holder session ID, and the
+    /// key table of its type.
+    ///
+    /// A record without a process reads `ended` and gives
+    /// `session_ended`. No resume runs, so no key reaches a start dialog.
+    async fn running(
+        &self,
+        selector: &str,
+    ) -> Result<(SessionRecord, String, launch::KeyTable), Refusal> {
+        let records = self.reconcile().await?;
+        let record = find(&records, selector)?.clone();
+        let Some(session) = record
+            .process
+            .as_ref()
+            .map(|process| process.session.clone())
+        else {
+            return Err(Refusal::code(ERR_SESSION_ENDED));
+        };
+        let agent_type = AgentType::from_word(&record.agent_type);
+        let table = launch::table(&agent_type)
+            .ok_or_else(|| Refusal::with(lptr_ipc::ERR_UNKNOWN_TYPE, record.agent_type.clone()))?;
+        Ok((record, session, table.keys))
+    }
+
+    /// Write key bytes to the pane of one holder session, in order.
+    ///
+    /// All writes share one holder connection. Each write waits for the
+    /// answer of the one before, and `pause` passes between two writes. A
+    /// holder that lost the session gives `session_ended`: the process
+    /// ended in between. A stall gives `input_stalled`, and the bytes
+    /// before it stay in the pane.
+    async fn write_keys(
+        &self,
+        session: &str,
+        writes: &[&[u8]],
+        pause: Duration,
+        flow: &FlowEntry,
+    ) -> Result<(), Refusal> {
+        let selector = id_selector(session);
+        let probe = SessionMsg::SessionInput {
+            session: selector.clone(),
+            data: Vec::new(),
+        };
+        // A revoke that came first writes nothing.
+        if !flow.admit(false) {
+            return Err(Refusal::code(lptr_ipc::ERR_NO_GRANT));
+        }
+        let mut connection = self
+            .terminal
+            .connect_holder(&probe)
+            .await
+            .map_err(|error| holder_refusal(&error))?;
+        if !connection.serves_programs() {
+            return Err(Refusal::code(ERR_HOLDER_VERSION));
+        }
+        for (index, write) in writes.iter().enumerate() {
+            if index > 0 && !pause.is_zero() {
+                tokio::time::sleep(pause).await;
+            }
+            match connection.input(&selector, write.to_vec()).await {
+                Ok(_) => {}
+                Err(InputError::Holder(code)) if code == ERR_SESSION_NOT_FOUND => {
+                    return Err(Refusal::code(ERR_SESSION_ENDED));
+                }
+                Err(InputError::Holder(code)) => return Err(Refusal::code(&code)),
+                Err(InputError::Connection(error)) => return Err(holder_refusal(&error)),
+            }
+        }
+        Ok(())
+    }
+
     /// The display names of the Agents, by ID. A registry that does not
     /// read gives no name.
     async fn agent_names(&self) -> BTreeMap<String, String> {
@@ -822,6 +969,62 @@ impl AgentSessions {
             .into_iter()
             .map(|entry| (entry.id, entry.name))
             .collect()
+    }
+}
+
+/// Read the whole prompt of a send: the first block and every part.
+///
+/// Each part gives its bytes back to the Controller as credit. A part
+/// that does not come within [`SEND_PART_BOUND`], a prompt over
+/// [`agent_msg::MAX_PROMPT_BYTES`], and a close of the flow give
+/// `invalid_params` with the detail `data`. A body that is not a part
+/// breaks the protocol of the stream.
+async fn read_prompt(
+    first: Vec<u8>,
+    more: bool,
+    sender: &StreamSender,
+    receiver: &mut StreamReceiver,
+    flow: &FlowEntry,
+) -> Result<Vec<u8>, Refusal> {
+    let refused = || Refusal::with(ERR_INVALID_PARAMS, DETAIL_DATA);
+    let mut prompt = first;
+    let mut more = more;
+    while more {
+        let event = tokio::select! {
+            biased;
+            () = flow.closed() => return Err(refused()),
+            event = tokio::time::timeout(SEND_PART_BOUND, receiver.recv()) => event,
+        };
+        let body = match event {
+            Ok(Some(StreamEvent::Data(body))) => body,
+            Ok(Some(StreamEvent::Credit(_))) => continue,
+            Ok(Some(StreamEvent::Closed) | None) | Err(_) => return Err(refused()),
+        };
+        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        let _ = sender.grant_credit(taken).await;
+        match agent_msg::decode(&body) {
+            Ok(AgentMsg::AgentSessionSendMore { data, more: next }) => {
+                if prompt.len() + data.len() > agent_msg::MAX_PROMPT_BYTES {
+                    return Err(refused());
+                }
+                prompt.extend_from_slice(&data);
+                more = next;
+            }
+            _ => {
+                sender.report_violation().await;
+                return Err(refused());
+            }
+        }
+    }
+    Ok(prompt)
+}
+
+/// The body of one answer: the message, or the refusal.
+fn answer_body(answer: Result<AgentMsg, Refusal>) -> Vec<u8> {
+    match answer {
+        Ok(message) => agent_msg::encode(&message)
+            .unwrap_or_else(|error| Refusal::with(ERR_INTERNAL, error.to_string()).body()),
+        Err(refusal) => refusal.body(),
     }
 }
 
