@@ -884,3 +884,96 @@ async fn unknown_session() {
     );
     assert!(alive(shell), "no command reached the shell");
 }
+
+/// The terminal commands keep to the terminal sessions.
+///
+/// The Target runs the terminal session `t1` and the Agent session `a1`.
+/// `terminal list` and its JSON show `t1` alone. `terminal show a1`,
+/// `terminal attach a1`, and `terminal exec --session a1` give
+/// `session_not_found`. `terminal new --name a1` gives `name_in_use`: the
+/// two kinds share one name space.
+///
+/// Falsification: drop the `without_agent_rows` filter of the terminal
+/// relay. The list then shows `a1`, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_sessions_stay_out_of_the_terminal_commands() {
+    use common::fake_agent::{AgentBench, FakeType, Hup};
+    let bench = AgentBench::start().await;
+    let prefix = bench.prefix();
+    let first = bench
+        .on_controller(&["terminal", "new", &prefix, "-d", "--name", "t1"])
+        .await;
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    let work = bench.folder("work");
+    bench.new_detached("codex-work", "a1", &work).await;
+    assert!(
+        bench
+            .fakes
+            .wait_ready("codex-work", 1, Duration::from_secs(20))
+    );
+
+    let table = bench.on_controller(&["terminal", "list", &prefix]).await;
+    assert_eq!(table.code, 0, "{}", table.stderr);
+    let names: Vec<String> = table
+        .lines()
+        .iter()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next().map(str::to_string))
+        .collect();
+    assert_eq!(names, ["t1"], "{}", table.stdout_text());
+    let json = bench
+        .on_controller(&["terminal", "list", &prefix, "--json"])
+        .await;
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON");
+    assert_eq!(json["sessions"].as_array().map(Vec::len), Some(1), "{json}");
+    assert_eq!(json["sessions"][0]["name"], "t1");
+
+    let not_found = squash(&english().get("error-session-not-found"));
+    for args in [
+        vec!["terminal", "show", prefix.as_str(), "a1"],
+        vec![
+            "terminal",
+            "exec",
+            prefix.as_str(),
+            "--session",
+            "a1",
+            "--",
+            "true",
+        ],
+    ] {
+        let refused = bench.on_controller(&args).await;
+        assert_eq!(refused.code, 1, "{args:?}: {}", refused.stderr);
+        assert!(
+            squash(&refused.stderr).contains(&not_found),
+            "{args:?}: {}",
+            refused.stderr
+        );
+    }
+    let config = bench.config().display().to_string();
+    let mut attach = PtyClient::spawn(
+        bench.fixture.controllers[0].dir(),
+        &["terminal", "attach", &prefix, "a1"],
+        &[("LPTR_CONFIG_DIR", &config)],
+        80,
+        24,
+    );
+    let status = attach.wait_exit(PTY_BOUND).expect("the attach ends");
+    assert_eq!(status.code(), Some(1));
+    // The screen wraps the line, so the compare drops every space.
+    let bare = |text: &str| text.split_whitespace().collect::<String>();
+    assert!(
+        bare(&attach.screen_text()).contains(&bare(&not_found)),
+        "{}",
+        attach.screen_text()
+    );
+    let taken = bench
+        .on_controller(&["terminal", "new", &prefix, "-d", "--name", "a1"])
+        .await;
+    assert_eq!(taken.code, 1, "{}", taken.stderr);
+    assert!(
+        squash(&taken.stderr).contains(&squash(&english().get("error-name-in-use"))),
+        "{}",
+        taken.stderr
+    );
+}

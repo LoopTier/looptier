@@ -1,0 +1,1178 @@
+//! Command-line cases of the Agent sessions.
+//!
+//! One Target and one Controller run inside the test process. The test
+//! starts the session holder of the Target itself, with a temporary
+//! `HOME`, so no pane reads a profile of the host. Each Agent of a case
+//! runs a fake agent script of `common::fake_agent`. Every command reads
+//! an empty CLI config folder of the case.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::default_point::run_in;
+use common::fake_agent::{AgentBench as Bench, FakeAgent, FakeType, HomeHolder, Hup, store_files};
+use common::holders::{HolderGuard, PidFileGuard, send_signal};
+use common::pty::{PTY_BOUND, PtyClient};
+
+/// The bound of one wait of a case.
+const WAIT_BOUND: Duration = Duration::from_secs(20);
+
+/// The bound of the start of a session on a reachable Point.
+const START_BOUND: Duration = Duration::from_secs(10);
+
+/// The bound of a stop.
+const STOP_BOUND: Duration = Duration::from_secs(5);
+
+/// The detach key of the default sequence: `ctrl-\` then `d`.
+const DETACH: &[u8] = b"\x1cd";
+
+/// The variable of the CLI config folder.
+const CONFIG_DIR_VAR: &str = "LPTR_CONFIG_DIR";
+
+/// Wait until an async check passes, with a bound.
+async fn eventually<F, Fut>(bound: Duration, mut check: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// The mode bits of a file.
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .expect("the file exists")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// The fake agent of each type records its keys and ends on its stop
+/// key.
+///
+/// Each script starts under a pty with the arguments and the variables
+/// of its type. It prints `ready`, then the typed line, and then
+/// `interrupted` after the interrupt key of its type. Its stop key ends
+/// it with code 0. `keys.txt` holds each byte as hex. The script wrote the
+/// store entry of its layout. Codex writes a rollout with a
+/// `session_meta` line, and Claude Code a transcript with `cwd` on its
+/// third line. Pi writes a file with the version 3 header, and OpenCode
+/// answers its JSON list. The custom script
+/// writes none, and its interrupt key is Ctrl+C.
+///
+/// Falsification: give the custom type the interrupt key `1b` in
+/// `FakeType::interrupt_hex`. The custom script then prints no
+/// `interrupted` line for Ctrl+C, and the case goes RED.
+#[test]
+fn the_fixture_records_keys_and_exits_on_its_stop_key() {
+    let fakes = FakeAgent::new();
+    let root = tempfile::TempDir::new().expect("the root");
+    for kind in FakeType::ALL {
+        let name = format!("self-{}", kind.word());
+        let script = fakes.write(&name, kind, Hup::Default);
+        let home = root.path().join(format!("{name}-home"));
+        std::fs::create_dir_all(&home).expect("the home");
+        let home_text = home.display().to_string();
+        let session_id = "019a2b3c-0000-4000-8000-000000000001";
+        let (args, env): (Vec<&str>, Vec<(&str, &str)>) = match kind {
+            FakeType::Codex => (vec!["--profile", "work"], vec![("CODEX_HOME", &home_text)]),
+            FakeType::Claude => (
+                vec!["--session-id", session_id],
+                vec![("CLAUDE_CONFIG_DIR", &home_text)],
+            ),
+            FakeType::Pi => (vec!["--session-dir", &home_text], Vec::new()),
+            FakeType::Opencode | FakeType::Custom => (Vec::new(), Vec::new()),
+        };
+        let mut client = PtyClient::spawn_program(&script, &args, &env, 80, 24);
+        assert!(client.wait_text("ready", PTY_BOUND), "{name}: ready");
+        client.type_bytes(b"hello\r");
+        assert!(client.wait_text("hello", PTY_BOUND), "{name}: the line");
+        // The read of the byte after an Esc waits 0.2 s first.
+        client.type_bytes(kind.interrupt_key());
+        assert!(
+            client.wait_text("interrupted", PTY_BOUND),
+            "{name}: the interrupt: {}",
+            client.screen_text()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        client.type_bytes(kind.stop_key());
+        let status = client
+            .wait_exit(PTY_BOUND)
+            .expect("the stop key ends the script");
+        assert_eq!(status.code(), Some(0), "{name}: the stop key exits 0");
+        let keys = fakes.keys(&name);
+        assert_eq!(
+            &keys[..6],
+            ["68", "65", "6c", "6c", "6f", "0d"],
+            "{name}: the keys of the line"
+        );
+        assert!(
+            keys.contains(&kind.interrupt_hex().to_string()),
+            "{name}: {keys:?}"
+        );
+        assert_eq!(fakes.last(&name, "TERM").as_deref(), Some("xterm-256color"));
+        let stored = store_files(&home);
+        match kind {
+            FakeType::Codex => {
+                assert_eq!(stored.len(), 1, "{name}: {stored:?}");
+                let file = stored[0]
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                assert!(
+                    file.starts_with("rollout-") && file.ends_with(".jsonl"),
+                    "{file}"
+                );
+                let first = std::fs::read_to_string(&stored[0]).expect("the rollout");
+                let meta: serde_json::Value =
+                    serde_json::from_str(first.lines().next().unwrap_or("")).expect("JSON");
+                assert_eq!(meta["type"], "session_meta");
+                assert!(meta["payload"]["cwd"].is_string());
+            }
+            FakeType::Claude => {
+                assert_eq!(stored.len(), 1, "{name}: {stored:?}");
+                assert!(stored[0].ends_with(format!("{session_id}.jsonl")));
+                let text = std::fs::read_to_string(&stored[0]).expect("the transcript");
+                let third: serde_json::Value =
+                    serde_json::from_str(text.lines().nth(2).unwrap_or("")).expect("JSON");
+                assert!(third["cwd"].is_string(), "{text}");
+            }
+            FakeType::Pi => {
+                assert_eq!(stored.len(), 1, "{name}: {stored:?}");
+                let text = std::fs::read_to_string(&stored[0]).expect("the session file");
+                let header: serde_json::Value =
+                    serde_json::from_str(text.lines().next().unwrap_or("")).expect("JSON");
+                assert_eq!(header["type"], "session");
+                assert_eq!(header["version"], 3);
+            }
+            FakeType::Opencode => {
+                let listed = Command::new(&script)
+                    .args(["session", "list", "--format", "json"])
+                    .output()
+                    .expect("the list runs");
+                let json: serde_json::Value =
+                    serde_json::from_slice(&listed.stdout).expect("the answer is JSON");
+                assert!(json[0]["id"].is_string(), "{json}");
+            }
+            FakeType::Custom => assert!(stored.is_empty()),
+        }
+        let version = Command::new(&script)
+            .arg("--version")
+            .output()
+            .expect("the version runs");
+        assert!(String::from_utf8_lossy(&version.stdout).starts_with("fake "));
+    }
+}
+
+/// `new -d` starts the program of each type, and `list` shows the row.
+///
+/// The Controller starts `task-1` with the Codex fixture. `new` prints
+/// the name and exits 0 within the start bound. The record of the
+/// fixture holds the executable path, `--profile work`, `CODEX_HOME`,
+/// the marker variable, and `TERM`. The list row and the JSON carry the
+/// keys of the spec. The record file has mode 0600 with one running
+/// record and its process. The other four types start too, each with its
+/// mapped flags and variables. A second `new --name task-1` gives
+/// `name_in_use`, and a relative `--cwd` exits 2 before any IPC call.
+///
+/// Falsification: drop the `--profile` flag of the Codex table in
+/// `launch.rs`. The record of the fixture then lacks it, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_detached_starts_the_program_and_lists_it() {
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    let script = bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    let started_at = Instant::now();
+    let started = bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(
+        started_at.elapsed() < START_BOUND,
+        "{:?}",
+        started_at.elapsed()
+    );
+    assert_eq!(started.stdout_text().trim(), "task-1");
+    assert!(
+        bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND),
+        "the fixture starts"
+    );
+    let home = bench.folder("codex-work-codex-home").display().to_string();
+    assert_eq!(
+        bench.fakes.last("codex-work", "argv0").as_deref(),
+        Some(script.display().to_string().as_str())
+    );
+    assert_eq!(bench.fakes.last_args("codex-work"), ["--profile", "work"]);
+    assert_eq!(
+        bench.fakes.last("codex-work", "CODEX_HOME").as_deref(),
+        Some(home.as_str())
+    );
+    assert_eq!(
+        bench.fakes.last("codex-work", "LPTR_FAKE_MARK").as_deref(),
+        Some("m")
+    );
+    assert_eq!(
+        bench.fakes.last("codex-work", "TERM").as_deref(),
+        Some("xterm-256color")
+    );
+    assert_eq!(
+        bench.fakes.last("codex-work", "PWD").as_deref(),
+        Some(work.display().to_string().as_str())
+    );
+
+    let prefix = bench.prefix();
+    let table = bench
+        .on_controller(&["agent", "session", "list", &prefix])
+        .await;
+    assert_eq!(table.code, 0, "{}", table.stderr);
+    let lines = table.lines();
+    assert!(lines[0].starts_with("NAME"), "{}", lines[0]);
+    for header in ["AGENT", "DIRECTORY", "BRANCH", "STATE", "NATIVE"] {
+        assert!(lines[0].contains(header), "{}", lines[0]);
+    }
+    let row = lines
+        .iter()
+        .find(|line| line.starts_with("task-1"))
+        .expect("the row");
+    assert!(row.contains("codex-work"), "{row}");
+    assert!(row.contains(&work.display().to_string()), "{row}");
+    assert!(row.contains("running"), "{row}");
+
+    let json = bench.list_json().await;
+    assert_eq!(json["holder"], "running");
+    assert_eq!(json["saved"], serde_json::json!([]));
+    assert_eq!(json["warnings"], serde_json::json!([]));
+    let row = &json["sessions"][0];
+    for key in [
+        "id",
+        "name",
+        "agent",
+        "agent_name",
+        "type",
+        "directory",
+        "created",
+        "creator_short_id",
+        "creator_name",
+        "state",
+        "session",
+        "pid",
+        "started",
+        "attached",
+    ] {
+        assert!(row.get(key).is_some(), "the row holds {key}: {row}");
+    }
+    assert_eq!(row["name"], "task-1");
+    assert_eq!(row["agent"], "codex-work");
+    assert_eq!(row["type"], "codex");
+    assert_eq!(row["state"], "running");
+    assert_eq!(row["directory"], work.display().to_string());
+    assert!(row.get("native_id").is_none(), "no native ID yet: {row}");
+    assert_eq!(
+        row["pid"].as_i64(),
+        bench.fakes.pid("codex-work").map(i64::from),
+        "the PID is the one of the fixture"
+    );
+
+    let records_path = bench.fixture.target.dir().join("agent-sessions.json");
+    assert_eq!(mode_of(&records_path), 0o600);
+    let records = bench.records();
+    assert_eq!(records["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(records["sessions"][0]["state"], "running");
+    assert_eq!(records["sessions"][0]["process"]["session"], row["session"]);
+
+    let types = [
+        ("claude-1", FakeType::Claude, "task-2"),
+        ("pi-1", FakeType::Pi, "task-3"),
+        ("opencode-1", FakeType::Opencode, "task-4"),
+        ("my-1", FakeType::Custom, "task-5"),
+    ];
+    for (agent, kind, name) in types {
+        bench.add(agent, kind, Hup::Default).await;
+        let started = bench.new_detached(agent, name, &work).await;
+        assert_eq!(started.stdout_text().trim(), name);
+        assert!(
+            bench.fakes.wait_ready(agent, 1, WAIT_BOUND),
+            "{agent} starts"
+        );
+    }
+    let claude_args = bench.fakes.last_args("claude-1");
+    assert_eq!(
+        claude_args[..3],
+        ["--permission-mode", "plan", "--session-id"]
+    );
+    let uuid = claude_args[3].clone();
+    assert_eq!(
+        bench.fakes.last("claude-1", "CLAUDE_CONFIG_DIR").as_deref(),
+        Some(
+            bench
+                .folder("claude-1-claude")
+                .display()
+                .to_string()
+                .as_str()
+        )
+    );
+    let claude_row = bench.row("task-2").await.expect("the claude row");
+    assert_eq!(
+        claude_row["native_id"], uuid,
+        "Claude Code knows its ID at once"
+    );
+    assert_eq!(
+        bench.fakes.last_args("pi-1"),
+        [
+            "--session-dir",
+            &bench.folder("pi-1-pi-sessions").display().to_string(),
+            "--provider",
+            "anthropic",
+            "--thinking",
+            "low"
+        ]
+    );
+    assert_eq!(
+        bench.fakes.last("pi-1", "PI_CODING_AGENT_DIR").as_deref(),
+        Some(bench.folder("pi-1-pi").display().to_string().as_str())
+    );
+    assert!(bench.fakes.last_args("opencode-1").is_empty());
+    assert_eq!(
+        bench.fakes.last("opencode-1", "OPENCODE_CONFIG").as_deref(),
+        Some(
+            bench
+                .folder("opencode-1-opencode.json")
+                .display()
+                .to_string()
+                .as_str()
+        )
+    );
+    assert!(bench.fakes.last_args("my-1").is_empty());
+    assert_eq!(
+        bench.records()["sessions"].as_array().map(Vec::len),
+        Some(5)
+    );
+
+    let cwd = work.display().to_string();
+    let again = bench
+        .on_controller(&[
+            "agent",
+            "session",
+            "new",
+            &prefix,
+            "--agent",
+            "codex-work",
+            "--cwd",
+            &cwd,
+            "--name",
+            "task-1",
+            "-d",
+        ])
+        .await;
+    assert_eq!(again.code, 1, "{}", again.stderr);
+    assert!(
+        again.stderr.contains("share one name space"),
+        "{}",
+        again.stderr
+    );
+
+    let socket = common::agents::RecordingSocket::listen(&bench.folder("no-service"));
+    let relative = run_in(
+        &bench.folder("no-service"),
+        &bench.config(),
+        &[],
+        &[
+            "agent",
+            "session",
+            "new",
+            &prefix,
+            "--agent",
+            "codex-work",
+            "--cwd",
+            "work",
+            "-d",
+        ],
+    )
+    .await;
+    assert_eq!(relative.code, 2, "{}", relative.stderr);
+    assert_eq!(socket.connections(), 0, "no IPC call");
+    assert_eq!(
+        bench.records()["sessions"].as_array().map(Vec::len),
+        Some(5)
+    );
+}
+
+/// One `agent session attach --control` process with a reader thread.
+struct ControlClient {
+    /// The process.
+    child: std::process::Child,
+    /// The standard input; its close detaches.
+    stdin: Option<std::process::ChildStdin>,
+    /// The lines of the standard output.
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl ControlClient {
+    /// Start a control client of the Controller of a bench.
+    fn spawn(bench: &Bench, session: &str) -> Self {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        command
+            .args(["agent", "session", "attach", "--control"])
+            .arg(bench.prefix())
+            .arg(session)
+            .env("LPTR_DATA_DIR", bench.fixture.controllers[0].dir())
+            .env(CONFIG_DIR_VAR, bench.config())
+            .env_remove("LPTR_POINT")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("the lptr binary must start");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("the output pipe");
+        let (lines_tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if lines_tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    /// The `type` of the next JSON line, within a bound.
+    fn next_type(&self) -> Option<String> {
+        let line = self.lines.recv_timeout(WAIT_BOUND).ok()?;
+        let json: serde_json::Value = serde_json::from_str(&line).expect("each line is JSON");
+        json["type"].as_str().map(str::to_string)
+    }
+
+    /// Close the input, which detaches, and wait for the exit code.
+    fn detach(mut self) -> Option<i32> {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + WAIT_BOUND;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        None
+    }
+}
+
+/// `attach` shows the screen of the agent, and a detach leaves the
+/// session.
+///
+/// The Controller attaches to `task-1` under a pty. The replica shows
+/// `ready` within 10 s, and a typed line comes back from the fixture. The
+/// detach returns within 1 s with code 0. The row still reads `running`
+/// with ATTACHED 0. A second attach shows the same screen, and the row
+/// reads ATTACHED 1 while it runs. A control client prints `attached`,
+/// then `snapshot` before any output line, and its end detaches. On the
+/// Target, an attach without a Point reaches the session of the own
+/// Point.
+///
+/// Falsification: let the attach flow of `ipc_server.rs` skip the
+/// `resumed` update. The client then reads the update as the attach
+/// answer and fails, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_shows_the_screen_and_detach_keeps_it() {
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let prefix = bench.prefix();
+
+    let attached_at = Instant::now();
+    let mut client = bench.pty(&["agent", "session", "attach", &prefix, "task-1"]);
+    assert!(
+        client.wait_text("ready", START_BOUND),
+        "the screen shows ready: {}",
+        client.screen_text()
+    );
+    assert!(attached_at.elapsed() < START_BOUND);
+    client.type_bytes(b"first line\r");
+    assert!(
+        client.wait_text("first line", PTY_BOUND),
+        "{}",
+        client.screen_text()
+    );
+    let detached_at = Instant::now();
+    client.type_bytes(DETACH);
+    let status = client.wait_exit(PTY_BOUND).expect("the client ends");
+    assert!(
+        detached_at.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        detached_at.elapsed()
+    );
+    assert_eq!(status.code(), Some(0), "a detach exits 0");
+    assert!(
+        eventually(WAIT_BOUND, || async {
+            bench
+                .row("task-1")
+                .await
+                .is_some_and(|row| row["attached"] == 0)
+        })
+        .await,
+        "the row reads ATTACHED 0"
+    );
+    let row = bench.row("task-1").await.expect("the row");
+    assert_eq!(row["state"], "running");
+
+    let mut second = bench.pty(&["agent", "session", "attach", &prefix, "task-1"]);
+    assert!(
+        second.wait_text("first line", START_BOUND),
+        "the second attach shows the same screen: {}",
+        second.screen_text()
+    );
+    assert!(
+        eventually(WAIT_BOUND, || async {
+            bench
+                .row("task-1")
+                .await
+                .is_some_and(|row| row["attached"] == 1)
+        })
+        .await,
+        "the row reads ATTACHED 1 while the client runs"
+    );
+    second.type_bytes(DETACH);
+    assert_eq!(
+        second.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+        Some(0)
+    );
+
+    let control = ControlClient::spawn(&bench, "task-1");
+    assert_eq!(control.next_type().as_deref(), Some("attached"));
+    assert_eq!(control.next_type().as_deref(), Some("snapshot"));
+    assert_eq!(control.detach(), Some(0), "the end of the input detaches");
+
+    let config = bench.config().display().to_string();
+    let mut own = PtyClient::spawn(
+        bench.fixture.target.dir(),
+        &["agent", "session", "attach", "task-1"],
+        &[(CONFIG_DIR_VAR, &config)],
+        80,
+        24,
+    );
+    assert!(
+        own.wait_text("first line", START_BOUND),
+        "the own Point attach: {}",
+        own.screen_text()
+    );
+    own.type_bytes(DETACH);
+    let code = own.wait_exit(PTY_BOUND).and_then(|status| status.code());
+    assert_eq!(code, Some(0), "the own Point detach: {}", own.screen_text());
+}
+
+/// `show` prints the fields of the record and of the process.
+///
+/// One control client stays attached. The text form names the session,
+/// its ID, the Agent ID and its display name, and the type. It names the
+/// directory, the branch `-` of a plain folder, the creator, and the
+/// creation time. A duration, `running`, the holder session ID, and the
+/// PID follow. The native ID reads `-`. One client line has the kind
+/// `control`. The JSON carries the
+/// same fields with English keys. A `$<id>` selector gives the same JSON.
+///
+/// Falsification: let `entry_row` of `agent_session.rs` give no `pid`.
+/// The PID line then reads `-`, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn show_prints_the_fields_and_json() {
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let control = ControlClient::spawn(&bench, "task-1");
+    assert_eq!(control.next_type().as_deref(), Some("attached"));
+    let prefix = bench.prefix();
+    let shown = bench
+        .on_controller(&["agent", "session", "show", &prefix, "task-1"])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let text = shown.stdout_text();
+    let field = |label: &str| -> String {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{label}:")))
+            .map(|value| value.trim().to_string())
+            .unwrap_or_else(|| panic!("the line {label}: {text}"))
+    };
+    let json = bench
+        .on_controller(&["agent", "session", "show", &prefix, "task-1", "--json"])
+        .await;
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON");
+    let id = json["id"].as_str().expect("the ID").to_string();
+    let pid = bench.fakes.pid("codex-work").expect("the PID");
+    assert_eq!(field("Name"), "task-1");
+    assert_eq!(field("Session ID"), id);
+    assert!(field("Agent").starts_with("codex-work"), "{text}");
+    assert_eq!(field("Type"), "codex");
+    assert_eq!(field("Directory"), work.display().to_string());
+    assert_eq!(field("Branch"), "-");
+    assert!(!field("Creator").is_empty());
+    assert!(field("Created").contains("UTC"), "{text}");
+    assert!(field("Duration").ends_with('s'), "{text}");
+    assert_eq!(field("State"), "running");
+    assert_eq!(
+        field("Holder session"),
+        json["session"].as_str().unwrap_or("")
+    );
+    assert_eq!(field("PID"), pid.to_string());
+    assert_eq!(field("Native ID"), "-");
+    let clients: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("Client:"))
+        .collect();
+    assert_eq!(clients.len(), 1, "{text}");
+    assert!(clients[0].ends_with("control"), "{}", clients[0]);
+
+    for key in [
+        "id",
+        "name",
+        "agent",
+        "agent_name",
+        "type",
+        "directory",
+        "created",
+        "creator_short_id",
+        "creator_name",
+        "state",
+        "session",
+        "pid",
+        "started",
+        "attached",
+        "clients",
+    ] {
+        assert!(json.get(key).is_some(), "the JSON holds {key}: {json}");
+    }
+    assert_eq!(json["agent_name"], "codex-work");
+    assert_eq!(json["clients"][0]["kind"], "control");
+    assert_eq!(json["pid"].as_i64(), Some(i64::from(pid)));
+    let by_id = bench
+        .on_controller(&[
+            "agent",
+            "session",
+            "show",
+            &prefix,
+            &format!("${id}"),
+            "--json",
+        ])
+        .await;
+    assert_eq!(by_id.code, 0, "{}", by_id.stderr);
+    let by_id: serde_json::Value = serde_json::from_slice(&by_id.stdout).expect("JSON");
+    assert_eq!(by_id["id"], json["id"]);
+    assert_eq!(by_id["session"], json["session"]);
+    assert_eq!(control.detach(), Some(0));
+}
+
+/// The registry rows of the Agent sessions, and `stop` with the three
+/// results.
+///
+/// Three sessions run: one fixture ends on SIGHUP, one exits 7 on it,
+/// and one ignores it. `process list --type agent` on the Target shows
+/// the rows with the kind `agent`. Each row holds the command text of the
+/// fixture, the directory, and the PID. `--type terminal` omits them.
+/// The busy check of the registry names the sessions of each Agent.
+/// Each stop returns within its bound and prints its result. The results
+/// are signal 1, code 7, and the PID of the process that still runs. Each record is
+/// gone after its stop. `process stop` of a fourth session ends it, and
+/// its record then reads `ended` with no process.
+///
+/// Falsification: in `stop` of `agent_session.rs`, keep the record of a
+/// stopped session. The record count after the stops then reads 3, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_gives_the_three_results() {
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    let _deaf = PidFileGuard(vec![bench.fakes.pid_file("deaf-1")]);
+    let cases = [
+        ("plain-1", Hup::Default, "s-plain"),
+        ("coded-1", Hup::Exit(7), "s-coded"),
+        ("deaf-1", Hup::Ignore, "s-deaf"),
+        ("fourth-1", Hup::Default, "s-fourth"),
+    ];
+    for (agent, hup, name) in cases {
+        let script = bench.add(agent, FakeType::Codex, hup).await;
+        bench.new_detached(agent, name, &work).await;
+        assert!(bench.fakes.wait_ready(agent, 1, WAIT_BOUND), "{agent}");
+        let _ = script;
+    }
+    let listed = bench
+        .on_target(&["process", "list", "--type", "agent", "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    let rows = listed["processes"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 4, "{listed}");
+    for row in &rows {
+        assert_eq!(row["kind"], "agent", "{row}");
+        assert_eq!(row["cwd"], work.display().to_string());
+        assert!(
+            row["command"]
+                .as_str()
+                .is_some_and(|command| command.ends_with("--profile work")),
+            "{row}"
+        );
+    }
+    let plain_pid = bench.fakes.pid("plain-1").expect("the PID");
+    assert!(
+        rows.iter()
+            .any(|row| row["pid"].as_i64() == Some(i64::from(plain_pid))),
+        "{listed}"
+    );
+    let terminal = bench
+        .on_target(&["process", "list", "--type", "terminal", "--json"])
+        .await;
+    let terminal: serde_json::Value = serde_json::from_slice(&terminal.stdout).expect("JSON");
+    assert_eq!(terminal["processes"], serde_json::json!([]), "{terminal}");
+    let processes = bench.fixture.target.daemon().processes();
+    assert_eq!(processes.agent_sessions("plain-1"), ["s-plain"]);
+    assert_eq!(processes.agent_sessions("coded-1"), ["s-coded"]);
+    let shown = bench
+        .on_target(&["process", "show", rows[0]["id"].as_str().unwrap_or("")])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    assert!(
+        shown.stdout_text().contains("agent"),
+        "{}",
+        shown.stdout_text()
+    );
+
+    let prefix = bench.prefix();
+    let deaf_pid = bench.fakes.pid("deaf-1").expect("the PID");
+    let expected = [
+        (
+            "s-plain",
+            "the agent ended by signal 1".to_string(),
+            STOP_BOUND,
+        ),
+        (
+            "s-coded",
+            "the agent ended by itself with code 7".to_string(),
+            STOP_BOUND,
+        ),
+        (
+            "s-deaf",
+            format!("the session closed, and the agent still runs as process {deaf_pid}"),
+            STOP_BOUND + Duration::from_secs(2),
+        ),
+    ];
+    for (name, line, bound) in expected {
+        let stopping = Instant::now();
+        let stopped = bench
+            .on_controller(&["agent", "session", "stop", &prefix, name])
+            .await;
+        assert!(
+            stopping.elapsed() < bound,
+            "{name}: {:?}",
+            stopping.elapsed()
+        );
+        assert_eq!(stopped.code, 0, "{name}: {}", stopped.stderr);
+        assert_eq!(stopped.stdout_text().trim(), line, "{name}");
+        assert!(bench.row(name).await.is_none(), "{name}: the row is gone");
+    }
+    assert!(
+        common::holders::alive(deaf_pid),
+        "the deaf agent still runs"
+    );
+    assert_eq!(
+        bench.records()["sessions"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let fourth = bench
+        .on_target(&["process", "list", "--type", "agent", "--json"])
+        .await;
+    let fourth: serde_json::Value = serde_json::from_slice(&fourth.stdout).expect("JSON");
+    let fourth_id = fourth["processes"][0]["id"]
+        .as_str()
+        .expect("the row")
+        .to_string();
+    let ended = bench.on_target(&["process", "stop", &fourth_id]).await;
+    assert_eq!(ended.code, 0, "{}", ended.stderr);
+    let row = bench.row("s-fourth").await.expect("the record stays");
+    assert_eq!(row["state"], "ended");
+    assert!(row.get("session").is_none(), "{row}");
+    assert!(bench.records()["sessions"][0].get("process").is_none());
+    assert_eq!(bench.records()["sessions"][0]["state"], "ended");
+}
+
+/// `new` with an unavailable executable or a bad directory starts
+/// nothing.
+///
+/// The executable of `gone-1` does not exist. `new` exits 1 with the
+/// `agent_unavailable` line and the probed path. No row, no record, and
+/// no registry entry exist after it.
+///
+/// Falsification: let `available_path` of `agent_session.rs` answer the
+/// configured path without the probe. The start then runs, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_with_an_unavailable_executable_starts_nothing() {
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            "gone-1",
+            "--type",
+            "codex",
+            "--name",
+            "Gone",
+            "--exec",
+            "/nonexistent/fake/codex",
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    let prefix = bench.prefix();
+    let cwd = work.display().to_string();
+    let started = bench
+        .on_controller(&[
+            "agent", "session", "new", &prefix, "--agent", "gone-1", "--cwd", &cwd, "-d",
+        ])
+        .await;
+    assert_eq!(started.code, 1, "{}", started.stderr);
+    assert!(
+        started.stderr.contains("does not run")
+            && started.stderr.contains("/nonexistent/fake/codex"),
+        "{}",
+        started.stderr
+    );
+    assert_eq!(bench.list_json().await["sessions"], serde_json::json!([]));
+    assert!(
+        !bench
+            .fixture
+            .target
+            .dir()
+            .join("agent-sessions.json")
+            .exists()
+    );
+    assert!(
+        bench
+            .fixture
+            .target
+            .daemon()
+            .processes()
+            .rows(None)
+            .is_empty()
+    );
+}
+
+/// `new --cwd` with a file starts nothing.
+///
+/// The fixture Agent exists, and the directory is a file. `new` exits 1
+/// with `cwd_missing` or `cwd_unreadable`. No row, no record, no registry
+/// entry, and no record file of the fixture exist after it.
+///
+/// Falsification: map the refusal of `checked_cwd` to `invalid_params`.
+/// The line then names neither directory code, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_with_a_missing_directory_starts_nothing() {
+    let bench = Bench::start().await;
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    let file = bench.folder("work").join("a-file");
+    std::fs::write(&file, b"not a folder").expect("the file");
+    let prefix = bench.prefix();
+    let cwd = file.display().to_string();
+    let started = bench
+        .on_controller(&[
+            "agent",
+            "session",
+            "new",
+            &prefix,
+            "--agent",
+            "codex-work",
+            "--cwd",
+            &cwd,
+            "-d",
+        ])
+        .await;
+    assert_eq!(started.code, 1, "{}", started.stderr);
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
+    let missing = english.get("error-cwd-missing");
+    let unreadable = english.get("error-cwd-unreadable");
+    assert!(
+        started.stderr.contains(&missing) || started.stderr.contains(&unreadable),
+        "{}",
+        started.stderr
+    );
+    assert_eq!(bench.list_json().await["sessions"], serde_json::json!([]));
+    assert!(
+        !bench
+            .fixture
+            .target
+            .dir()
+            .join("agent-sessions.json")
+            .exists()
+    );
+    assert!(
+        bench
+            .fixture
+            .target
+            .daemon()
+            .processes()
+            .rows(None)
+            .is_empty()
+    );
+    assert!(
+        bench.fakes.starts("codex-work").is_empty(),
+        "the fixture never ran"
+    );
+}
+
+/// A holder of the range 1 to 2 refuses the start form, and the terminal
+/// sessions go on.
+///
+/// The holder of the Target offers 1 to 2, so the ranges meet at 2. One
+/// terminal session runs. `agent session new -d` exits 1 with the
+/// `holder_version` line, which names the restart of the holder. `terminal
+/// list` reads the holder as running and lists the terminal session.
+/// `terminal new -d` still works. No record is written.
+///
+/// Falsification: let `start_on` answer `holder_unavailable` for a holder
+/// that serves no program. The line then names no restart, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_holder_refuses_the_start_form() {
+    let bench = Bench::start_with_range(Some("1-2")).await;
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    let prefix = bench.prefix();
+    let first = bench
+        .on_controller(&["terminal", "new", &prefix, "-d", "--name", "t1"])
+        .await;
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let cwd = bench.folder("work").display().to_string();
+    let started = bench
+        .on_controller(&[
+            "agent",
+            "session",
+            "new",
+            &prefix,
+            "--agent",
+            "codex-work",
+            "--cwd",
+            &cwd,
+            "-d",
+        ])
+        .await;
+    assert_eq!(started.code, 1, "{}", started.stderr);
+    assert!(
+        started.stderr.contains("Restart the holder"),
+        "{}",
+        started.stderr
+    );
+    let listed = bench
+        .on_controller(&["terminal", "list", &prefix, "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    assert_eq!(listed["holder"], "running");
+    assert_eq!(listed["sessions"][0]["name"], "t1");
+    let second = bench
+        .on_controller(&["terminal", "new", &prefix, "-d", "--name", "t2"])
+        .await;
+    assert_eq!(second.code, 0, "{}", second.stderr);
+    assert!(
+        !bench
+            .fixture
+            .target
+            .dir()
+            .join("agent-sessions.json")
+            .exists()
+    );
+    assert!(bench.fakes.starts("codex-work").is_empty());
+}
+
+/// A Service restart keeps the Agent session listed and attachable.
+///
+/// The Target runs as its own `lptr service run` process, with the
+/// holder of the case. The Controller starts `task-1` with the Codex
+/// fixture. SIGINT stops the Target, and a new start serves the same
+/// data folder. A list within 10 s reads `running` with the same
+/// LoopTier ID and the same holder session ID. An attach shows the screen
+/// within 5 s of the start. The fixture never started again: its PID in
+/// `show` is the first one. The Service tries the default port first, so
+/// the case carries the `lan_` prefix.
+///
+/// Falsification: let `reconcile` of `agent_session.rs` end every record
+/// at the first read after a start. The row then reads `ended`, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_a_service_restart_keeps_the_session() {
+    use common::ServiceProcess;
+    use common::seeded::{Markers, write_trust};
+    let mut controller = common::services::Service::start();
+    controller.serve_ipc();
+    let target_dir = tempfile::TempDir::new().expect("the data folder");
+    let _guard = HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
+    common::write_identity(target_dir.path());
+    write_trust(
+        target_dir.path(),
+        &[(
+            controller.dir(),
+            Markers {
+                grant: Some(1_789_000_000),
+                link: None,
+            },
+        )],
+    );
+    let root = tempfile::TempDir::new().expect("the root");
+    let home = root.path().join("home");
+    let work = root.path().join("work");
+    let codex_home = root.path().join("codex-home");
+    for folder in [&home, &work, &codex_home] {
+        std::fs::create_dir_all(folder).expect("the folder");
+    }
+    let holder = HomeHolder::start(target_dir.path(), &home, None);
+    let mut target = ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .start();
+    controller.seed_peer_process(target_dir.path(), "target", target.port);
+    let (target_id, _) = common::seeded::identity_id(target_dir.path());
+    let prefix = target_id[..12].to_string();
+    let configs = tempfile::TempDir::new().expect("the configs");
+    let config = configs.path().join("empty");
+    let fakes = FakeAgent::new();
+    let script = fakes.write("codex-work", FakeType::Codex, Hup::Default);
+    let script_text = script.display().to_string();
+    let home_text = codex_home.display().to_string();
+    let added = run_in(
+        target_dir.path(),
+        &config,
+        &[],
+        &[
+            "agent",
+            "add",
+            "codex-work",
+            "--type",
+            "codex",
+            "--name",
+            "Codex",
+            "--exec",
+            &script_text,
+            "--codex-home",
+            &home_text,
+        ],
+    )
+    .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    let cwd = work.display().to_string();
+    let started = run_in(
+        controller.dir(),
+        &config,
+        &[],
+        &[
+            "agent",
+            "session",
+            "new",
+            &prefix,
+            "--agent",
+            "codex-work",
+            "--cwd",
+            &cwd,
+            "--name",
+            "task-1",
+            "-d",
+        ],
+    )
+    .await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    assert!(fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let first_pid = fakes.pid("codex-work").expect("the PID");
+    let listed = |dir: PathBuf| {
+        let config = config.clone();
+        let prefix = prefix.clone();
+        async move {
+            let listed = run_in(
+                &dir,
+                &config,
+                &[],
+                &["agent", "session", "list", &prefix, "--json"],
+            )
+            .await;
+            if listed.code != 0 {
+                return None;
+            }
+            let json: serde_json::Value = serde_json::from_slice(&listed.stdout).ok()?;
+            json["sessions"].as_array()?.first().cloned()
+        }
+    };
+    let before = listed(controller.dir().to_path_buf())
+        .await
+        .expect("the row");
+
+    send_signal(target.pid(), libc::SIGINT);
+    assert!(target.wait(WAIT_BOUND).is_some(), "the Service stops");
+    let target_again = ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .start();
+    controller.seed_peer_process(target_dir.path(), "target", target_again.port);
+    let back = Instant::now();
+    let mut after = None;
+    while back.elapsed() < Duration::from_secs(10) {
+        if let Some(row) = listed(controller.dir().to_path_buf()).await {
+            after = Some(row);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let after = after.expect("the list answers within 10 s");
+    assert_eq!(after["state"], "running", "{after}");
+    assert_eq!(after["id"], before["id"]);
+    assert_eq!(after["session"], before["session"]);
+    let config_text = config.display().to_string();
+    let mut client = PtyClient::spawn(
+        controller.dir(),
+        &["agent", "session", "attach", &prefix, "task-1"],
+        &[(CONFIG_DIR_VAR, &config_text)],
+        80,
+        24,
+    );
+    assert!(
+        client.wait_text("ready", Duration::from_secs(5)),
+        "{}",
+        client.screen_text()
+    );
+    assert!(back.elapsed() < Duration::from_secs(10));
+    client.type_bytes(DETACH);
+    assert_eq!(
+        client.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+        Some(0)
+    );
+    let shown = run_in(
+        controller.dir(),
+        &config,
+        &[],
+        &["agent", "session", "show", &prefix, "task-1", "--json"],
+    )
+    .await;
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+    assert_eq!(
+        shown["pid"].as_i64(),
+        Some(i64::from(first_pid)),
+        "the same process"
+    );
+    assert_eq!(fakes.starts("codex-work").len(), 1, "no second start");
+    drop(target_again);
+    drop(holder);
+}
