@@ -2030,6 +2030,7 @@ const AGENT_KEYS: &[&str] = &[
     "msg-agent-agent-dir-help",
     "msg-agent-session-dir-help",
     "msg-agent-provider-help",
+    "msg-agent-pi-model-help",
     "msg-agent-thinking-help",
     "msg-agent-config-file-help",
     "msg-agent-added",
@@ -2049,6 +2050,7 @@ const AGENT_KEYS: &[&str] = &[
     "label-agent-agent-dir",
     "label-agent-session-dir",
     "label-agent-provider",
+    "label-agent-pi-model",
     "label-agent-thinking",
     "label-agent-config-file",
     "label-arguments",
@@ -2069,6 +2071,7 @@ const AGENT_KEYS: &[&str] = &[
     "usage-agent-env-form",
     "usage-agent-env-repeat",
     "usage-agent-set-no-field",
+    "usage-agent-pi-model-needed",
     "usage-agent-size",
 ];
 

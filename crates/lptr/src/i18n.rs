@@ -1336,6 +1336,9 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "usage-agent-session-prompt-both",
     "usage-agent-session-prompt-none",
     "usage-agent-session-prompt-too-large",
+    "msg-agent-pi-model-help",
+    "label-agent-pi-model",
+    "usage-agent-pi-model-needed",
 ];
 
 /// The catalog key of a parameter error.

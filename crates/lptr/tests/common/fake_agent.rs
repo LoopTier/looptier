@@ -447,6 +447,8 @@ impl AgentBench {
                 folder("pi-sessions"),
                 "--provider".into(),
                 "anthropic".into(),
+                "--pi-model".into(),
+                "claude-sonnet".into(),
                 "--thinking".into(),
                 "low".into(),
             ],

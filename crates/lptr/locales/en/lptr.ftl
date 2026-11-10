@@ -508,6 +508,7 @@ msg-agent-permission-mode-help = The Claude Code permission mode: default, accep
 msg-agent-agent-dir-help = The Pi agent folder (type pi).
 msg-agent-session-dir-help = The Pi session folder (type pi).
 msg-agent-provider-help = The Pi provider (type pi).
+msg-agent-pi-model-help = The Pi model pattern, at most 256 bytes. A provider needs it (type pi).
 msg-agent-thinking-help = The Pi thinking level: default, off, minimal, low, medium, high, xhigh, or max (type pi).
 msg-agent-config-file-help = The OpenCode configuration file (type opencode).
 msg-agent-added = added "{ $id }" ({ $type }, { $state })
@@ -527,6 +528,7 @@ label-agent-permission-mode = Permission mode
 label-agent-agent-dir = Agent folder
 label-agent-session-dir = Session folder
 label-agent-provider = Provider
+label-agent-pi-model = Model
 label-agent-thinking = Thinking
 label-agent-config-file = Configuration file
 label-arguments = Arguments
@@ -547,6 +549,7 @@ usage-agent-select = "{ $value }" is no value of --{ $flag }; use one of: { $val
 usage-agent-env-form = "{ $value }" is not in the form KEY=VALUE; KEY starts with a letter or "_" and holds only letters, digits, and "_"
 usage-agent-env-repeat = the environment key { $key } is given twice
 usage-agent-set-no-field = agent set needs at least one field to change
+usage-agent-pi-model-needed = a Pi provider needs a model; give --pi-model <pattern>
 usage-agent-size = the Agent entry does not fit one frame body of the wire; use fewer or shorter arguments and environment values
 
 # -- Agent sessions --

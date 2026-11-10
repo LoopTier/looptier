@@ -189,6 +189,9 @@ pub struct AgentFields {
     /// The Pi provider.
     #[arg(long, value_name = "name")]
     provider: Option<String>,
+    /// The Pi model pattern.
+    #[arg(long = "pi-model", value_name = "pattern")]
+    pi_model: Option<String>,
     /// The Pi thinking level.
     #[arg(long, value_name = "level")]
     thinking: Option<String>,
@@ -209,6 +212,7 @@ impl AgentFields {
             ("agent-dir", &self.agent_dir),
             ("session-dir", &self.session_dir),
             ("provider", &self.provider),
+            ("pi-model", &self.pi_model),
             ("thinking", &self.thinking),
             ("config-file", &self.config_file),
         ]
@@ -313,6 +317,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
             let (point, id) = point_and_id(args, "add", cat, usage);
             let agent_type = AgentType::from_word(&agent_type);
             let typed = check_fields(cat, &agent_type, &fields, "add", usage);
+            check_dependent_fields(cat, &agent_type, &typed, "add", usage);
             let exec = check_exec(cat, &agent_type, launch.exec, "add", usage);
             if agent_type == AgentType::Custom && exec.is_none() {
                 usage("add", cat.get("usage-agent-custom-exec"));
@@ -445,7 +450,9 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
                 id: None,
             };
             if agent_type.is_known() {
-                check_entry_size(cat, &changed_entry(&shown, &params), "set", usage);
+                let changed = changed_entry(&shown, &params);
+                check_dependent_fields(cat, &agent_type, &changed.fields, "set", usage);
+                check_entry_size(cat, &changed, "set", usage);
             }
             call(
                 cat,
@@ -582,6 +589,20 @@ fn check_fields(
         typed.insert(spec.json.to_string(), value.to_string());
     }
     typed
+}
+
+/// Check the rules between the typed fields of the entry that a command
+/// gives or leaves: a Pi provider needs a model.
+fn check_dependent_fields(
+    cat: &Catalog,
+    agent_type: &AgentType,
+    fields: &BTreeMap<String, String>,
+    action: &str,
+    usage: Usage,
+) {
+    if model::check_dependent_fields(agent_type, fields) == Err(model::ModelError::ModelMissing) {
+        usage(action, cat.get("usage-agent-pi-model-needed"));
+    }
 }
 
 /// Check the executable path of one command: it must be absolute.
@@ -819,6 +840,7 @@ fn field_label(cat: &Catalog, flag: &str) -> String {
         "agent-dir" => "label-agent-agent-dir",
         "session-dir" => "label-agent-session-dir",
         "provider" => "label-agent-provider",
+        "pi-model" => "label-agent-pi-model",
         "thinking" => "label-agent-thinking",
         "config-file" => "label-agent-config-file",
         other => return other.to_string(),
@@ -1015,6 +1037,7 @@ pub fn localize_help(group: clap::Command, cat: &Catalog) -> clap::Command {
                 "agent_dir" => "msg-agent-agent-dir-help",
                 "session_dir" => "msg-agent-session-dir-help",
                 "provider" => "msg-agent-provider-help",
+                "pi_model" => "msg-agent-pi-model-help",
                 "thinking" => "msg-agent-thinking-help",
                 "config_file" => "msg-agent-config-file-help",
                 _ => return arg,

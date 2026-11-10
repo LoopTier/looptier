@@ -384,6 +384,7 @@ fn agent_help_comes_from_the_catalog() {
         "msg-agent-agent-dir-help",
         "msg-agent-session-dir-help",
         "msg-agent-provider-help",
+        "msg-agent-pi-model-help",
         "msg-agent-thinking-help",
         "msg-agent-config-file-help",
     ] {

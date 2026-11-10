@@ -342,6 +342,8 @@ fn add_of_each_type_lists_and_shows_its_fields() {
                 &pi_sessions,
                 "--provider",
                 "anthropic",
+                "--pi-model",
+                "claude-sonnet",
                 "--thinking",
                 "high",
             ],
@@ -429,6 +431,7 @@ fn add_of_each_type_lists_and_shows_its_fields() {
                 ("Agent folder", pi_agent.clone()),
                 ("Session folder", pi_sessions.clone()),
                 ("Provider", "anthropic".into()),
+                ("Model", "claude-sonnet".into()),
                 ("Thinking", "high".into()),
             ],
         ),
@@ -515,6 +518,8 @@ fn add_of_each_type_lists_and_shows_its_fields() {
     assert!(codex.get("exec").is_none(), "an unset exec is absent");
     assert_eq!(entries[1]["fields"]["permission_mode"], "plan");
     assert_eq!(entries[2]["fields"]["thinking"], "high");
+    assert_eq!(entries[2]["fields"]["provider"], "anthropic");
+    assert_eq!(entries[2]["fields"]["model"], "claude-sonnet");
     assert_eq!(entries[3]["fields"]["config_file"], oc_file.as_str());
     assert_eq!(entries[4]["exec"], custom.as_str());
     assert_eq!(registry_mode(point.dir()), Some(0o600));
@@ -960,6 +965,60 @@ fn set_of_a_field_of_another_type_names_the_fields() {
         "the unknown_type line: {stderr}"
     );
     assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+}
+
+/// A Pi provider without a model is a usage error on `add` and `set`.
+///
+/// `set pi-2 --provider anthropic` on an entry with no provider and no
+/// model exits 2 and names `--pi-model`. So does `add pi-3 --type pi
+/// --provider anthropic`. The file is unchanged after both. A set of
+/// the provider with `--pi-model` then passes.
+///
+/// Falsification: let the command line skip its dependent-field check. The set then
+/// reaches the Service and exits 1, and the test goes RED.
+#[test]
+fn a_pi_provider_without_a_model_is_a_usage_error() {
+    let point = Point::start();
+    ok_line(
+        &point,
+        &["add", "pi-2", "--type", "pi", "--name", "Pi 2"],
+        "added \"pi-2\" (pi, available)",
+    );
+    let before = registry_bytes(point.dir()).expect("the file");
+    let set = point.agent(&["set", "pi-2", "--provider", "anthropic"]);
+    let (_, stderr) = texts(&set);
+    assert_eq!(set.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("a Pi provider needs a model; give --pi-model <pattern>"),
+        "{stderr}"
+    );
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+    let add = point.agent(&[
+        "add",
+        "pi-3",
+        "--type",
+        "pi",
+        "--name",
+        "Pi 3",
+        "--provider",
+        "anthropic",
+    ]);
+    let (_, stderr) = texts(&add);
+    assert_eq!(add.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--pi-model"), "{stderr}");
+    assert_eq!(registry_bytes(point.dir()).expect("the file"), before);
+    ok_line(
+        &point,
+        &[
+            "set",
+            "pi-2",
+            "--provider",
+            "anthropic",
+            "--pi-model",
+            "claude-sonnet",
+        ],
+        "changed: model, provider",
+    );
 }
 
 /// `set` without a field is a usage error, and the file stays.

@@ -336,6 +336,8 @@ async fn new_detached_starts_the_program_and_lists_it() {
             &bench.folder("pi-1-pi-sessions").display().to_string(),
             "--provider",
             "anthropic",
+            "--model",
+            "claude-sonnet",
             "--thinking",
             "low"
         ]

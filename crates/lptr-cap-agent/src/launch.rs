@@ -187,6 +187,7 @@ const PI: TypeTable = TypeTable {
     flags: &[
         ("session_dir", "--session-dir"),
         ("provider", "--provider"),
+        ("model", "--model"),
         ("thinking", "--thinking"),
     ],
     vars: &[("agent_dir", "PI_CODING_AGENT_DIR")],
@@ -520,7 +521,8 @@ mod tests {
     /// then `--profile`, and `CODEX_HOME`. Claude Code gives
     /// `CLAUDE_CONFIG_DIR`, `--permission-mode`, and `--session-id` with
     /// the fresh UUID of version 4. Pi gives `PI_CODING_AGENT_DIR`,
-    /// `--session-dir`, `--provider`, and `--thinking`. OpenCode gives
+    /// `--session-dir`, `--provider` with `--model`, and `--thinking`. A Pi
+    /// model without a provider gives `--model` alone. OpenCode gives
     /// `OPENCODE_CONFIG`. The Advanced arguments follow the typed flags.
     /// The Advanced variable `MARK` stays, and a typed variable wins over
     /// an Advanced one of the same name.
@@ -601,6 +603,7 @@ mod tests {
                 ("agent_dir", "/h/pi"),
                 ("session_dir", "/h/pi/sessions"),
                 ("provider", "anthropic"),
+                ("model", "claude-sonnet"),
                 ("thinking", "low"),
             ],
             &["--x"],
@@ -614,12 +617,17 @@ mod tests {
                 "/h/pi/sessions",
                 "--provider",
                 "anthropic",
+                "--model",
+                "claude-sonnet",
                 "--thinking",
                 "low",
                 "--x"
             ])
         );
         assert_eq!(launch.env, vars(&[("PI_CODING_AGENT_DIR", "/h/pi")]));
+        let model_alone = entry(AgentType::Pi, &[("model", "claude-sonnet")], &[], &[]);
+        let launch = start_form(&model_alone, "/bin/pi", None).expect("the pi form");
+        assert_eq!(launch.args, words(&["--model", "claude-sonnet"]));
 
         let opencode = entry(
             AgentType::Opencode,

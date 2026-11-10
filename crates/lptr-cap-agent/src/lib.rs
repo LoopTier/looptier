@@ -205,6 +205,7 @@ impl AgentChange {
                 changed.push(name);
             }
         }
+        model::check_dependent_fields(&entry.agent_type, &entry.fields)?;
         if let Some(args) = self.args {
             model::check_args(&args)?;
             entry.args = args;
@@ -1089,5 +1090,70 @@ mod tests {
         let detail = error.detail();
         assert!(detail.contains("codex"), "{detail}");
         assert!(detail.contains("--codex-home, --profile"), "{detail}");
+    }
+
+    /// A Pi body with a provider and no model is refused on add and set.
+    ///
+    /// The add of such a body gives `invalid_params` with the detail
+    /// `model`, and no file exists. A Pi entry with neither field adds.
+    /// A set of the provider alone on it gives the same refusal, and the
+    /// file stays byte for byte. A set of both passes.
+    ///
+    /// Falsification: drop the dependent-field check of `AgentChange::apply`. The set
+    /// of the provider alone then passes, and the test goes RED.
+    #[tokio::test]
+    async fn a_pi_provider_without_a_model_is_refused() {
+        let (dir, service) = service();
+        let pi = |id: &str, fields: &[(&str, &str)]| NewAgent {
+            id: id.to_string(),
+            agent_type: "pi".to_string(),
+            name: format!("Pi {id}"),
+            fields: fields
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            ..NewAgent::default()
+        };
+        let error = service
+            .add(pi("pi-3", &[("provider", "anthropic")]))
+            .await
+            .expect_err("a refusal");
+        assert_eq!(error.code(), "invalid_params", "{error}");
+        assert_eq!(error.detail(), "model", "{error}");
+        assert!(
+            !dir.path().join(registry::FILE_NAME).exists(),
+            "no file exists"
+        );
+
+        service.add(pi("pi-2", &[])).await.expect("the add");
+        let before = std::fs::read(service.registry_path()).expect("the file");
+        let change = |fields: &[(&str, &str)]| AgentChange {
+            fields: Some(
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            ),
+            ..AgentChange::default()
+        };
+        let error = service
+            .set("pi-2", change(&[("provider", "anthropic")]))
+            .await
+            .expect_err("a refusal");
+        assert_eq!(error.code(), "invalid_params", "{error}");
+        assert_eq!(error.detail(), "model", "{error}");
+        assert_eq!(
+            std::fs::read(service.registry_path()).expect("the file"),
+            before,
+            "the refusal writes nothing"
+        );
+        let changed = service
+            .set(
+                "pi-2",
+                change(&[("provider", "anthropic"), ("model", "claude-sonnet")]),
+            )
+            .await
+            .expect("both fields pass");
+        assert_eq!(changed, ["model", "provider"]);
     }
 }
