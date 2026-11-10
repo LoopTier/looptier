@@ -2,7 +2,8 @@
 //!
 //! An Agent session runs the executable of an Agent in a pane of the
 //! session holder. [`start_form`] builds the program of a new session
-//! from the entry: the path, the arguments, and the variables. Each typed
+//! from the entry: the path, the arguments, and the variables. A type can
+//! put fixed words before the typed flags of every launch. Each typed
 //! field maps to one flag or one variable of the agent. An unset field
 //! adds nothing. The Advanced arguments follow the typed flags. The
 //! Advanced variables come before the mapped ones, so a typed field wins
@@ -103,9 +104,24 @@ pub struct KeyTable {
     pub stop: &'static [u8],
 }
 
+/// The form of the resume of one Agent type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeForm {
+    /// A flag that takes the native session ID, before the launch flags:
+    /// `--resume <id> <flags>`.
+    Flag(&'static str),
+    /// A subcommand before the launch flags, with the native session ID
+    /// after them: `resume <flags> <id>`. The subcommand reads its options
+    /// before its positional values.
+    Subcommand(&'static str),
+}
+
 /// The launch table of one Agent type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeTable {
+    /// The fixed words before the typed flags of every launch and every
+    /// resume.
+    pub launch_args: &'static [&'static str],
     /// The typed fields that map to a flag: the JSON name and the flag.
     /// They keep the order of the field table of the type.
     pub flags: &'static [(&'static str, &'static str)],
@@ -115,9 +131,8 @@ pub struct TypeTable {
     /// The flag that names a fresh native session ID at the start, when
     /// the type takes one.
     pub session_id_flag: Option<&'static str>,
-    /// The words before the native session ID in the resume form; none
-    /// when the type has no resume form.
-    pub resume: Option<&'static [&'static str]>,
+    /// The resume form; none when the type has no resume form.
+    pub resume: Option<ResumeForm>,
     /// The key table.
     pub keys: KeyTable,
 }
@@ -133,12 +148,20 @@ const TUI_KEYS: KeyTable = KeyTable {
     stop: CTRL_D,
 };
 
+/// The words that keep a Codex turn inside the process of its pane.
+///
+/// Without them an eligible launch starts a shared background server of
+/// Codex and runs its turns there. A stop of the session closes the pty
+/// of the pane, and a turn could then run on in that server.
+pub const CODEX_LAUNCH_ARGS: &[&str] = &["--disable", "daemon_auto_start"];
+
 /// The table of `codex`.
 const CODEX: TypeTable = TypeTable {
+    launch_args: CODEX_LAUNCH_ARGS,
     flags: &[("profile", "--profile")],
     vars: &[("home", "CODEX_HOME")],
     session_id_flag: None,
-    resume: Some(&["resume"]),
+    resume: Some(ResumeForm::Subcommand("resume")),
     keys: KeyTable {
         stop: b"/quit\r",
         ..TUI_KEYS
@@ -147,10 +170,11 @@ const CODEX: TypeTable = TypeTable {
 
 /// The table of `claude`.
 const CLAUDE: TypeTable = TypeTable {
+    launch_args: &[],
     flags: &[("permission_mode", "--permission-mode")],
     vars: &[("config_dir", "CLAUDE_CONFIG_DIR")],
     session_id_flag: Some("--session-id"),
-    resume: Some(&["--resume"]),
+    resume: Some(ResumeForm::Flag("--resume")),
     keys: KeyTable {
         stop: b"\x04\x04",
         ..TUI_KEYS
@@ -159,6 +183,7 @@ const CLAUDE: TypeTable = TypeTable {
 
 /// The table of `pi`.
 const PI: TypeTable = TypeTable {
+    launch_args: &[],
     flags: &[
         ("session_dir", "--session-dir"),
         ("provider", "--provider"),
@@ -166,17 +191,18 @@ const PI: TypeTable = TypeTable {
     ],
     vars: &[("agent_dir", "PI_CODING_AGENT_DIR")],
     session_id_flag: None,
-    resume: Some(&["--session"]),
+    resume: Some(ResumeForm::Flag("--session")),
     keys: TUI_KEYS,
 };
 
 /// The table of `opencode`: the interrupt key is two Esc writes with
 /// [`OPENCODE_PAUSE`] between them.
 const OPENCODE: TypeTable = TypeTable {
+    launch_args: &[],
     flags: &[],
     vars: &[("config_file", "OPENCODE_CONFIG")],
     session_id_flag: None,
-    resume: Some(&["--session"]),
+    resume: Some(ResumeForm::Flag("--session")),
     keys: KeyTable {
         interrupt: InterruptKey {
             writes: &[ESC, ESC],
@@ -189,6 +215,7 @@ const OPENCODE: TypeTable = TypeTable {
 /// The table of `custom`: no typed field, no resume form, and Ctrl+C as
 /// the interrupt key.
 const CUSTOM: TypeTable = TypeTable {
+    launch_args: &[],
     flags: &[],
     vars: &[],
     session_id_flag: None,
@@ -259,9 +286,14 @@ pub enum LaunchError {
     UnknownType(String),
 }
 
-/// The typed flags of an entry, in the order of the table.
+/// The fixed words and the typed flags of an entry, in the order of the
+/// table.
 fn typed_flags(table: &TypeTable, entry: &AgentEntry) -> Vec<String> {
-    let mut args = Vec::new();
+    let mut args: Vec<String> = table
+        .launch_args
+        .iter()
+        .map(|word| (*word).to_string())
+        .collect();
     for (field, flag) in table.flags {
         let Some(value) = entry.fields.get(*field).filter(|value| !value.is_empty()) else {
             continue;
@@ -295,8 +327,8 @@ fn variables(table: &TypeTable, entry: &AgentEntry) -> Vec<(String, String)> {
 ///
 /// `path` is the executable that the probe found. `native_id` is the
 /// fresh native session ID of a type with a session ID flag (see
-/// [`fresh_native_id`]). The arguments are the typed flags, the session
-/// ID flag, and then the Advanced arguments.
+/// [`fresh_native_id`]). The arguments are the fixed words of the type,
+/// the typed flags, the session ID flag, and then the Advanced arguments.
 pub fn start_form(
     entry: &AgentEntry,
     path: &str,
@@ -319,19 +351,32 @@ pub fn start_form(
 
 /// The program that opens the saved session `native_id` again.
 ///
-/// The arguments are the resume words of the type and the ID, the typed
-/// flags, and then the Advanced arguments. The variables are those of
-/// [`start_form`]. A custom Agent gives [`LaunchError::NoResumeForm`].
+/// The launch flags are the fixed words of the type, the typed flags,
+/// and the Advanced arguments. A resume flag and the ID come before the
+/// launch flags. A resume subcommand comes before them, and the ID comes
+/// last. The variables are those of [`start_form`]. A custom Agent gives
+/// [`LaunchError::NoResumeForm`].
 pub fn resume_form(entry: &AgentEntry, path: &str, native_id: &str) -> Result<Launch, LaunchError> {
     let table = table(&entry.agent_type)
         .ok_or_else(|| LaunchError::UnknownType(entry.agent_type.as_word().to_string()))?;
-    let words = table
+    let form = table
         .resume
         .ok_or_else(|| LaunchError::NoResumeForm(entry.agent_type.as_word().to_string()))?;
-    let mut args: Vec<String> = words.iter().map(|word| (*word).to_string()).collect();
-    args.push(native_id.to_string());
-    args.extend(typed_flags(table, entry));
-    args.extend(entry.args.iter().cloned());
+    let mut flags = typed_flags(table, entry);
+    flags.extend(entry.args.iter().cloned());
+    let args = match form {
+        ResumeForm::Flag(flag) => {
+            let mut args = vec![flag.to_string(), native_id.to_string()];
+            args.extend(flags);
+            args
+        }
+        ResumeForm::Subcommand(word) => {
+            let mut args = vec![word.to_string()];
+            args.extend(flags);
+            args.push(native_id.to_string());
+            args
+        }
+    };
     Ok(Launch {
         path: path.to_string(),
         args,
@@ -471,7 +516,8 @@ mod tests {
 
     /// Each type maps its typed fields to its flags and variables.
     ///
-    /// Codex gives `CODEX_HOME` and `--profile`. Claude Code gives
+    /// Codex gives `--disable daemon_auto_start` before every typed flag,
+    /// then `--profile`, and `CODEX_HOME`. Claude Code gives
     /// `CLAUDE_CONFIG_DIR`, `--permission-mode`, and `--session-id` with
     /// the fresh UUID of version 4. Pi gives `PI_CODING_AGENT_DIR`,
     /// `--session-dir`, `--provider`, and `--thinking`. OpenCode gives
@@ -481,7 +527,8 @@ mod tests {
     ///
     /// Falsification: put the Advanced variables after the mapped ones in
     /// `variables`. The Advanced `CODEX_HOME` then wins, and the test goes
-    /// RED.
+    /// RED. Drop the fixed words of the Codex table. The Codex arguments
+    /// then start with `--profile`, and the test goes RED.
     #[test]
     fn each_type_maps_its_fields() {
         let codex = entry(
@@ -494,7 +541,14 @@ mod tests {
         assert_eq!(launch.path, "/bin/codex");
         assert_eq!(
             launch.args,
-            words(&["--profile", "work", "--model", "gpt-5"])
+            words(&[
+                "--disable",
+                "daemon_auto_start",
+                "--profile",
+                "work",
+                "--model",
+                "gpt-5"
+            ])
         );
         assert_eq!(
             launch.env,
@@ -605,12 +659,14 @@ mod tests {
         ] {
             let empty = entry(agent_type.clone(), &[], &[], &[]);
             let launch = start_form(&empty, "/bin/agent", None).expect("the form");
-            assert!(launch.args.is_empty(), "{agent_type}: {:?}", launch.args);
+            let fixed = table(&agent_type).expect("a table").launch_args;
+            assert_eq!(launch.args, words(fixed), "{agent_type}: {:?}", launch.args);
             assert!(launch.env.is_empty(), "{agent_type}");
         }
         let blank = entry(AgentType::Codex, &[("home", ""), ("profile", "")], &[], &[]);
         let launch = start_form(&blank, "/bin/codex", None).expect("the form");
-        assert!(launch.args.is_empty() && launch.env.is_empty());
+        assert_eq!(launch.args, words(CODEX_LAUNCH_ARGS), "no typed flag");
+        assert!(launch.env.is_empty());
         let pi = entry(AgentType::Pi, &[("thinking", "default")], &[], &[]);
         let launch = start_form(&pi, "/bin/pi", None).expect("the form");
         assert!(launch.args.is_empty(), "{:?}", launch.args);
@@ -660,19 +716,29 @@ mod tests {
 
     /// Each type builds its resume form with the native ID.
     ///
-    /// Codex: `resume <id>` and its flags. Claude Code: `--resume <id>`
-    /// and its flags, with no `--session-id`. Pi and OpenCode:
-    /// `--session <id>`. The variables are those of the start form. A
-    /// custom Agent has no resume form.
+    /// Codex: `resume`, `--disable daemon_auto_start`, its flags, and the ID
+    /// last. Claude Code: `--resume <id>` and its flags, with no
+    /// `--session-id`. Pi and OpenCode: `--session <id>`. The variables are
+    /// those of the start form. A custom Agent has no resume form.
     ///
     /// Falsification: give Pi the resume words of Claude Code. The Pi
-    /// form then reads `--resume`, and the test goes RED.
+    /// form then reads `--resume`, and the test goes RED. Put the Codex ID
+    /// right after `resume`. The Codex form then differs, and the test
+    /// goes RED.
     #[test]
     fn each_type_builds_its_resume_form() {
         let cases = [
             (
                 entry(AgentType::Codex, &[("profile", "work")], &["--a"], &[]),
-                words(&["resume", "019a", "--profile", "work", "--a"]),
+                words(&[
+                    "resume",
+                    "--disable",
+                    "daemon_auto_start",
+                    "--profile",
+                    "work",
+                    "--a",
+                    "019a",
+                ]),
             ),
             (
                 entry(AgentType::Claude, &[("permission_mode", "plan")], &[], &[]),

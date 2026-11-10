@@ -211,7 +211,11 @@ async fn new_detached_starts_the_program_and_lists_it() {
         bench.fakes.last("codex-work", "argv0").as_deref(),
         Some(script.display().to_string().as_str())
     );
-    assert_eq!(bench.fakes.last_args("codex-work"), ["--profile", "work"]);
+    assert_eq!(
+        bench.fakes.last_args("codex-work"),
+        ["--disable", "daemon_auto_start", "--profile", "work"],
+        "the Codex launch keeps its turns in its own process"
+    );
     assert_eq!(
         bench.fakes.last("codex-work", "CODEX_HOME").as_deref(),
         Some(home.as_str())

@@ -554,7 +554,8 @@ for word in "$@"; do
   esac
   prev="$word"
 done
-if [ "$1" = resume ]; then resume="$2"; fi
+# The resume subcommand of Codex takes its options first and the ID last.
+if [ "$1" = resume ]; then for word in "$@"; do resume="$word"; done; fi
 {
   echo "start $$"
   echo "argv0=$0"
