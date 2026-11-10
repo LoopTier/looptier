@@ -304,8 +304,8 @@ async fn a_prompt_with_a_line_feed_uses_the_paste_form() {
 /// A prompt over the event cap crosses the holder in blocks, in order.
 ///
 /// A prompt of 69 999 bytes of three-byte characters goes in by
-/// `send --stdin`. The fake agent gets every byte in order inside one
-/// paste pair, then `0d`. The command exits 0 within 5 s. The debug log
+/// `send --stdin`. The fake agent gets every byte in order between the
+/// two paste markers, then `0d`. The command exits 0 within 5 s. The debug log
 /// of the Service holds one send line with three blocks of at most
 /// 32 768 bytes each. No log line holds a character of the prompt.
 ///
@@ -352,7 +352,7 @@ async fn a_large_prompt_is_split_on_a_character_edge() {
     );
     assert!(
         bench.fakes.keys("codex-1") == want,
-        "the bytes arrive in order inside one paste pair"
+        "the bytes arrive in order between the two paste markers"
     );
     let lines = sink.lines_with("agent session send");
     assert_eq!(lines.len(), 1, "{lines:?}");
