@@ -914,6 +914,9 @@ mod tests {
             shell_pid: 4242,
             attached: 0,
             state: "running".to_string(),
+            kind: "terminal".to_string(),
+            agent: None,
+            command: None,
         };
         HolderEntry {
             summary: Some(Box::new(summary)),

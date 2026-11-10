@@ -41,7 +41,19 @@ pub const LOCK_NAME: &str = "holder.lock";
 /// notice before the close of a feed that fell behind (see
 /// [`WATCH_LAGGED_VERSION`]), and the notice before the close of a feed
 /// that the holder could not set up (see [`WATCH_FAILED_VERSION`]).
-pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 2 };
+/// Version 3 adds the start form, the kind of a session, and the
+/// key-sequence input (see [`PROGRAM_VERSION`]).
+pub const HOLDER_PROTOCOL: VersionRange = VersionRange { min: 1, max: 3 };
+
+/// The first holder protocol version that serves the start form and the
+/// key-sequence input.
+///
+/// From this version on, `session_new` takes `kind`, `agent`, and
+/// `program`. The summary of a session carries `kind`, `agent`, and
+/// `command`. `session_input` writes keys to a pane with no client. A
+/// connection of an earlier version never carries these messages. The
+/// client refuses them with `holder_version`, and so does the holder.
+pub const PROGRAM_VERSION: u32 = 3;
 
 /// The first holder protocol version whose watch feed carries
 /// `session_changed`.
@@ -431,8 +443,8 @@ mod tests {
     /// The table covers equal ranges, overlapping ranges in both orders,
     /// and ranges that do not meet. The socket part runs the exchange
     /// against the connection handler of the holder, whose range is
-    /// 1..=2. A client of 1..=3 agrees on version 2, and a client of 1..=1
-    /// on version 1. A client of 3..=3 gets the error code
+    /// 1..=3. A client of 1..=4 agrees on version 3, and a client of 1..=1
+    /// on version 1. A client of 4..=4 gets the error code
     /// `holder_version`, and the holder closes the connection.
     ///
     /// Falsification: let `common_max` answer `self.max`. The ranges
@@ -461,10 +473,10 @@ mod tests {
                 "the rule must be the same from both ends: {theirs} and {ours}"
             );
         }
-        assert_eq!(HOLDER_PROTOCOL, range(1, 2), "the holder range");
+        assert_eq!(HOLDER_PROTOCOL, range(1, 3), "the holder range");
 
         // Clients with a range that meets the holder range.
-        for (ours, expected) in [(range(1, 3), 2), (range(1, 1), 1)] {
+        for (ours, expected) in [(range(1, 4), 3), (range(1, 1), 1)] {
             let (mut client, server) = connected().await;
             let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
             let agreed = exchange_hello(&mut client, ours)
@@ -472,7 +484,7 @@ mod tests {
                 .expect("the ranges meet");
             assert_eq!(
                 agreed.version, expected,
-                "the common maximum of {ours} and 1..=2"
+                "the common maximum of {ours} and 1..=3"
             );
             assert_eq!(agreed.peer, HOLDER_PROTOCOL);
             assert_eq!(agreed.peer_build, BUILD);
@@ -483,12 +495,12 @@ mod tests {
         // A client with a range that does not meet the holder range.
         let (mut client, server) = connected().await;
         let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
-        let error = exchange_hello(&mut client, range(3, 3))
+        let error = exchange_hello(&mut client, range(4, 4))
             .await
             .expect_err("the ranges do not meet");
         match &error {
             HolderError::Version { ours, peer } => {
-                assert_eq!(*ours, range(3, 3));
+                assert_eq!(*ours, range(4, 4));
                 assert_eq!(*peer, HOLDER_PROTOCOL);
             }
             other => panic!("expected the version refusal, got {other:?}"),

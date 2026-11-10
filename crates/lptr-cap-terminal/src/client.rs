@@ -59,9 +59,51 @@ impl HolderConnection {
         self.holder_pid
     }
 
+    /// Report whether the holder of this connection serves the start
+    /// form and the key-sequence input.
+    pub fn serves_programs(&self) -> bool {
+        self.agreed.version >= socket::PROGRAM_VERSION
+    }
+
     /// Send one message to the holder.
+    ///
+    /// A message of a later holder protocol version never goes out on
+    /// this connection. The call then gives [`HolderError::NeedsVersion`]
+    /// with the code `holder_version`. An older holder would read the
+    /// start form as a plain `session_new` and start a shell.
     pub async fn send(&mut self, msg: &SessionMsg) -> Result<(), HolderError> {
+        let needed = msg.needs_version();
+        if needed > self.agreed.version {
+            return Err(HolderError::NeedsVersion {
+                needed,
+                agreed: self.agreed.version,
+            });
+        }
         socket::write_msg(&mut self.stream, msg).await
+    }
+
+    /// Write keys to the pane of one session, and wait for the answer.
+    ///
+    /// `session` is a selector: a name, or `$` and an ID. `data` holds at
+    /// most [`MAX_DATA_BYTES`](crate::session_msg::MAX_DATA_BYTES). The
+    /// answer is the session ID. An `error` of the holder gives its code
+    /// in [`InputError::Holder`]: `input_stalled` or `session_not_found`.
+    /// More calls may follow on the same connection, in order. A holder
+    /// before protocol version 3 gets nothing.
+    pub async fn input(&mut self, session: &str, data: Vec<u8>) -> Result<String, InputError> {
+        self.send(&SessionMsg::SessionInput {
+            session: session.to_string(),
+            data,
+        })
+        .await?;
+        match self.recv().await? {
+            SessionMsg::SessionInputDone { session } => Ok(session),
+            SessionMsg::Error { code, .. } => Err(InputError::Holder(code)),
+            other => Err(InputError::Connection(HolderError::Unexpected {
+                got: other.kind(),
+                expected: "session_input_done",
+            })),
+        }
     }
 
     /// Receive one message from the holder.
@@ -73,6 +115,17 @@ impl HolderConnection {
     pub fn into_stream(self) -> UnixStream {
         self.stream
     }
+}
+
+/// Why a key-sequence input did not reach the pane.
+#[derive(Debug, thiserror::Error)]
+pub enum InputError {
+    /// The holder answered with an error code of the session protocol.
+    #[error("the holder refused the input: {0}")]
+    Holder(String),
+    /// The connection failed, or the holder runs an older protocol.
+    #[error(transparent)]
+    Connection(#[from] HolderError),
 }
 
 /// Connect to the running holder of a data directory.

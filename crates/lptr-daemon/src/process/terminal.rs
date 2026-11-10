@@ -1551,6 +1551,9 @@ mod tests {
                 rows: 24,
                 attach: false,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             })
             .await
             .expect("the request must go out");
@@ -1763,6 +1766,9 @@ mod tests {
             rows: 24,
             attach: true,
             controller: None,
+            kind: None,
+            agent: None,
+            program: None,
         });
         created.observe(&SessionMsg::SessionStarted {
             session: "abcd1234".to_string(),
@@ -1781,6 +1787,9 @@ mod tests {
             rows: 24,
             attach: false,
             controller: None,
+            kind: None,
+            agent: None,
+            program: None,
         });
         detached_new.observe(&attached);
         assert!(!detached_new.admits(&keys), "a start without an attach");
@@ -1852,6 +1861,9 @@ mod tests {
                 rows: 24,
                 attach: false,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             })
             .await
             .expect("the request must go out");
@@ -1987,6 +1999,9 @@ mod tests {
                 rows: 24,
                 attach: false,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             })
             .await
             .expect("the request must go out");
@@ -3040,6 +3055,9 @@ mod tests {
                 rows: 24,
                 attach: false,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             })
             .await
             .expect("the request must go out");
@@ -3664,6 +3682,9 @@ mod tests {
             rows: 24,
             attach: false,
             controller: None,
+            kind: None,
+            agent: None,
+            program: None,
         };
         session
             .events

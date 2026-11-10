@@ -2780,6 +2780,9 @@ fn session_request(
                 rows: p.rows,
                 attach: p.attach,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             };
             Some((p.point, p.network, request, flow))
         }
@@ -6496,6 +6499,9 @@ mod tests {
             shell_pid: 42,
             attached: 2,
             state: "running".to_string(),
+            kind: "terminal".to_string(),
+            agent: None,
+            command: None,
         };
         let client = |client: u32, kind: ClientKind| ClientInfo {
             client,

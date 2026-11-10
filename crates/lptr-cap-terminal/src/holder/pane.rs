@@ -37,7 +37,7 @@ use tokio::time::Instant;
 
 use crate::holder::pty::{self, StartError};
 use crate::session_msg::{
-    self, Cursor, MAX_DATA_BYTES, SessionMsg, ShellEnd, SizeTooLarge, SnapshotHead,
+    self, Cursor, MAX_DATA_BYTES, PaneProgram, SessionMsg, ShellEnd, SizeTooLarge, SnapshotHead,
     check_pane_size, split_scrollback, split_snapshot,
 };
 
@@ -136,13 +136,41 @@ impl Pane {
     /// registration with the reactor follow, and the shell comes last. A failure starts
     /// no process and leaves no descriptor open.
     pub fn start(shell: &Path, cwd: &Path, cols: u16, rows: u16) -> Result<Self, StartError> {
+        Self::start_with(shell, None, cwd, cols, rows)
+    }
+
+    /// Start a program in a new pty, through the login shell.
+    ///
+    /// The checks and the pty are those of [`Pane::start`]. The shell runs
+    /// `-l -c` with the joined program (see [`pty::spawn_program`]).
+    pub fn start_program(
+        shell: &Path,
+        program: &PaneProgram,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, StartError> {
+        Self::start_with(shell, Some(program), cwd, cols, rows)
+    }
+
+    /// Start the shell, or a program through the shell, in a new pty.
+    fn start_with(
+        shell: &Path,
+        program: Option<&PaneProgram>,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, StartError> {
         check_pane_size(cols, rows)?;
         pty::check_shell(shell)?;
         let opened = pty::open_pty(cols, rows)?;
         // The registration comes before the shell. A failed registration
         // then leaves no process behind.
         let master = register(opened.master)?;
-        let child = pty::spawn_shell(shell, cwd, opened.slave)?;
+        let child = match program {
+            Some(program) => pty::spawn_program(shell, program, cwd, opened.slave)?,
+            None => pty::spawn_shell(shell, cwd, opened.slave)?,
+        };
         let shell_pid = child
             .id()
             .ok_or_else(|| StartError::ResourceExhausted(io::Error::other("no shell pid")))?;

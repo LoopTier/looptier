@@ -7,6 +7,12 @@
 //! The command is `<shell> -l`. The child keeps the environment of the
 //! holder, plus `TERM` and `COLORTERM`. No service manager takes part.
 //!
+//! The start form of an Agent session runs `<shell> -l -c <joined>`.
+//! `<joined>` is `exec` and each word of the program in single quotes, so
+//! the shell replaces itself with the program. The profile of the user
+//! thus sets the search path and the keys of the provider first. The
+//! variables of the program apply after `TERM` and `COLORTERM`.
+//!
 //! Every check runs before any process starts: the start directory, the
 //! shell, then the pty. A failure maps to one error code of the session
 //! protocol.
@@ -17,7 +23,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use crate::session_msg::{
-    ERR_PTY_UNAVAILABLE, ERR_RESOURCE_EXHAUSTED, ERR_SHELL_INVALID, SizeTooLarge,
+    ERR_PTY_UNAVAILABLE, ERR_RESOURCE_EXHAUSTED, ERR_SHELL_INVALID, PaneProgram, SizeTooLarge,
 };
 use crate::spawn::{CwdError, DescriptorSweep, reset_signals};
 
@@ -163,6 +169,84 @@ pub(crate) fn spawn_shell(
     cwd: &Path,
     slave: OwnedFd,
 ) -> Result<tokio::process::Child, StartError> {
+    let mut command = tokio::process::Command::new(shell);
+    command.arg("-l");
+    spawn_on_pty(command, cwd, slave)
+}
+
+/// Start a pane program through `<shell> -l -c` on the slave end of a
+/// pty.
+///
+/// The command text is [`join_program`] of the path and the arguments.
+/// The child has the rules of [`spawn_shell`]. They are the new session,
+/// the controlling terminal, and the UTF-8 input. They are also the
+/// signal reset and the descriptor sweep. Its environment is the one of the holder, `TERM`,
+/// `COLORTERM`, and then the variables of the program in order. A later
+/// variable of the same name wins.
+pub(crate) fn spawn_program(
+    shell: &Path,
+    program: &PaneProgram,
+    cwd: &Path,
+    slave: OwnedFd,
+) -> Result<tokio::process::Child, StartError> {
+    let mut command = tokio::process::Command::new(shell);
+    command
+        .arg("-l")
+        .arg("-c")
+        .arg(join_program(&program.path, &program.args));
+    let mut command = spawn_command_env(command);
+    for (name, value) in &program.env {
+        command.env(name, value);
+    }
+    spawn_prepared(command, cwd, slave)
+}
+
+/// Join the path and the arguments of a pane program for `sh -c`.
+///
+/// The text is `exec` and each word in single quotes. A `'` inside a
+/// word becomes `'\''`: the quote ends, an escaped quote follows, and the
+/// quote starts again. The shell thus reads each word as it is, with
+/// spaces, quotes, and any other character. The `exec` makes the shell
+/// replace itself with the program.
+///
+/// [`crate::spawn::join_words`] joins the words of an exec child with one
+/// space and no quotes. That form is for a command line that the user
+/// typed. This form is for the words of an Agent entry.
+pub fn join_program(path: &str, args: &[String]) -> String {
+    let mut text = String::from("exec");
+    for word in std::iter::once(path).chain(args.iter().map(String::as_str)) {
+        text.push_str(" '");
+        text.push_str(&word.replace('\'', "'\\''"));
+        text.push('\'');
+    }
+    text
+}
+
+/// Set the two pane variables on a command.
+fn spawn_command_env(mut command: tokio::process::Command) -> tokio::process::Command {
+    command
+        .env("TERM", PANE_TERM)
+        .env("COLORTERM", PANE_COLORTERM);
+    command
+}
+
+/// Start a command of a pane on the slave end of a pty.
+fn spawn_on_pty(
+    command: tokio::process::Command,
+    cwd: &Path,
+    slave: OwnedFd,
+) -> Result<tokio::process::Child, StartError> {
+    spawn_prepared(spawn_command_env(command), cwd, slave)
+}
+
+/// Start a command of a pane whose environment is set.
+///
+/// See [`spawn_shell`] for the rules of the child.
+fn spawn_prepared(
+    mut command: tokio::process::Command,
+    cwd: &Path,
+    slave: OwnedFd,
+) -> Result<tokio::process::Child, StartError> {
     #[cfg(test)]
     if let Some(errno) = tests::take_fault(tests::Step::Spawn) {
         return Err(spawn_error(io::Error::from_raw_os_error(errno)));
@@ -171,12 +255,8 @@ pub(crate) fn spawn_shell(
         .map_err(|error| StartError::ResourceExhausted(io::Error::other(error.to_string())))?;
     let stdin = slave.try_clone().map_err(spawn_error)?;
     let stdout = slave.try_clone().map_err(spawn_error)?;
-    let mut command = tokio::process::Command::new(shell);
     command
-        .arg("-l")
         .current_dir(cwd)
-        .env("TERM", PANE_TERM)
-        .env("COLORTERM", PANE_COLORTERM)
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(slave));

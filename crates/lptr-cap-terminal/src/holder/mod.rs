@@ -26,7 +26,14 @@
 //!   and of an exec child, for the registry mirror of the Service; on
 //!   that connection `child_end_seen` confirms one end record;
 //! - `child_stop` ends one running exec child by its ID, for `process
-//!   stop` of the Service.
+//!   stop` of the Service;
+//! - `session_input` writes keys to the pane of one session with no
+//!   client, for the Service; more of them may follow on the connection.
+//!
+//! From holder protocol version 3 on, `session_new` takes the start form:
+//! a `program` runs in the pane through the login shell, in place of the
+//! shell alone. The session then carries the kind `agent`, the opaque
+//! Agent ID, and the command text of the program.
 //!
 //! A request that this holder does not serve closes the connection. The
 //! attach flow carries keys, sizes, the screen output, the snapshots, and
@@ -58,9 +65,10 @@ use tokio::task::JoinSet;
 use crate::config::TerminalConfig;
 use crate::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, ERR_CONTROL_CLIENT,
-    ERR_CWD_UNREADABLE, ERR_HOLDER_LOST, ERR_HOLDER_VERSION, ERR_PROCESS_NOT_FOUND,
-    ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, ERR_WATCH_FAILED, HolderState, SessionMsg,
-    SessionMsgError, SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
+    ERR_CWD_UNREADABLE, ERR_HOLDER_LOST, ERR_HOLDER_VERSION, ERR_INPUT_STALLED,
+    ERR_PROCESS_NOT_FOUND, ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, ERR_WATCH_FAILED,
+    HolderState, KIND_TERMINAL, PaneProgram, SessionMsg, SessionMsgError, SessionSummary, ShellEnd,
+    check_pane_size, split_session_info, split_sessions,
 };
 use crate::spawn::{
     END_BOUND, LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
@@ -104,6 +112,13 @@ pub const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// The state word of a running terminal session.
 pub const STATE_RUNNING: &str = "running";
+
+/// The bound of one key-sequence input for room in the pane.
+///
+/// A pane whose program reads no keys holds the input. At this bound the
+/// holder answers [`ERR_INPUT_STALLED`]. The bytes of earlier messages
+/// stay in the pane.
+pub const INPUT_BOUND: Duration = Duration::from_secs(5);
 
 /// The reason word of a shell that ended.
 pub const REASON_SHELL_EXIT: &str = "shell_exit";
@@ -188,6 +203,12 @@ pub(crate) struct NewSession {
     pub rows: u16,
     /// The Controller that asked for the session.
     pub creator: ControllerInfo,
+    /// The kind word of the session; [`KIND_TERMINAL`] when absent.
+    pub kind: Option<String>,
+    /// The Agent ID of an Agent session, as opaque text.
+    pub agent: Option<String>,
+    /// The program of the pane. Without one the pane runs the shell.
+    pub program: Option<PaneProgram>,
 }
 
 #[cfg(test)]
@@ -201,6 +222,9 @@ impl NewSession {
             cols: pty::DEFAULT_COLS,
             rows: pty::DEFAULT_ROWS,
             creator: unknown_controller(),
+            kind: None,
+            agent: None,
+            program: None,
         }
     }
 }
@@ -464,8 +488,11 @@ impl Holder {
         // A test holds the start here, with no lock of the table.
         #[cfg(test)]
         tests::pause_before_start_blocking(&name);
-        let pane =
-            Pane::start(&shell, &cwd, request.cols, request.rows).map_err(|error| error.code())?;
+        let pane = match &request.program {
+            Some(program) => Pane::start_program(&shell, program, &cwd, request.cols, request.rows),
+            None => Pane::start(&shell, &cwd, request.cols, request.rows),
+        }
+        .map_err(|error| error.code())?;
         let created = now_millis();
         let summary = SessionSummary {
             id: id.clone(),
@@ -477,6 +504,9 @@ impl Holder {
             shell_pid: pane.shell_pid(),
             attached: 0,
             state: STATE_RUNNING.to_string(),
+            kind: request.kind.unwrap_or_else(|| KIND_TERMINAL.to_string()),
+            agent: request.agent,
+            command: request.program.as_ref().map(PaneProgram::command_text),
         };
         let (handle, inbox) = pane::channels();
         let mut entry = SessionEntry {
@@ -968,6 +998,31 @@ impl Holder {
         .await;
     }
 
+    /// Write keys to the pane of the session that a selector names.
+    ///
+    /// The bytes go to the pane unchanged, behind the keys that wait
+    /// there. The answer is the session ID. No session gives
+    /// [`ERR_SESSION_NOT_FOUND`]. A pane that takes no keys within
+    /// [`INPUT_BOUND`] gives [`ERR_INPUT_STALLED`], and the bytes do not
+    /// go.
+    pub(crate) async fn input(
+        &self,
+        selector: &str,
+        data: Vec<u8>,
+    ) -> Result<String, &'static str> {
+        let (session, keys) = {
+            let mut table = self.table();
+            let entry = table.find_mut(selector).ok_or(ERR_SESSION_NOT_FOUND)?;
+            (entry.summary.id.clone(), entry.pane.keys.clone())
+        };
+        match tokio::time::timeout(INPUT_BOUND, keys.send(data)).await {
+            Ok(Ok(())) => Ok(session),
+            // The pane ended, and the session leaves the table.
+            Ok(Err(_)) => Err(ERR_SESSION_NOT_FOUND),
+            Err(_) => Err(ERR_INPUT_STALLED),
+        }
+    }
+
     /// Give the next client ID.
     fn next_client(&self) -> u32 {
         self.last_client
@@ -1015,6 +1070,9 @@ fn add_padding(list: &mut Vec<SessionSummary>) {
             shell_pid: 0,
             attached: 0,
             state: STATE_RUNNING.to_string(),
+            kind: KIND_TERMINAL.to_string(),
+            agent: None,
+            command: None,
         });
     }
 }
@@ -1190,6 +1248,12 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 }
             }
         }
+        // A message of a later version than the connection never runs.
+        // A Service of this build refuses it before the send, so only
+        // another client reaches this answer.
+        ref request if request.needs_version() > agreed.version => {
+            send(&mut stream, &error(ERR_HOLDER_VERSION)).await;
+        }
         SessionMsg::SessionNew {
             name,
             cwd,
@@ -1198,6 +1262,9 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
             rows,
             attach,
             controller,
+            kind,
+            agent,
+            program,
         } => {
             let request = NewSession {
                 name,
@@ -1206,6 +1273,9 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 cols,
                 rows,
                 creator: controller.unwrap_or_else(unknown_controller),
+                kind,
+                agent,
+                program,
             };
             // The creator counts from the insert of the session on. A
             // shell that ends at once thus still gives it the end.
@@ -1303,7 +1373,33 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
             };
             send(&mut stream, &answer).await;
         }
+        first @ SessionMsg::SessionInput { .. } => serve_input(&holder, stream, first).await,
         _ => {}
+    }
+}
+
+/// Serve the key-sequence inputs of one connection, in order.
+///
+/// Each `session_input` gets its answer before the holder reads the next
+/// message. The answer is `session_input_done`, or an `error` with
+/// [`ERR_INPUT_STALLED`] or [`ERR_SESSION_NOT_FOUND`]. The connection
+/// ends at any other message, at its close, and when no next message
+/// comes within [`REQUEST_TIMEOUT`]. The input needs no client, so no
+/// attach, no size change, and no `session_changed` event comes from it.
+async fn serve_input(holder: &Arc<Holder>, mut stream: UnixStream, first: SessionMsg) {
+    let mut next = Some(first);
+    while let Some(SessionMsg::SessionInput { session, data }) = next.take() {
+        let answer = match holder.input(&session, data).await {
+            Ok(session) => SessionMsg::SessionInputDone { session },
+            Err(code) => error(code),
+        };
+        if !send(&mut stream, &answer).await {
+            return;
+        }
+        next = match tokio::time::timeout(REQUEST_TIMEOUT, socket::read_msg(&mut stream)).await {
+            Ok(Ok(message)) => Some(message),
+            _ => None,
+        };
     }
 }
 
@@ -1616,6 +1712,17 @@ pub enum HolderError {
         peer: VersionRange,
     },
 
+    /// The message needs a later holder protocol version than the
+    /// connection agreed. The holder runs an older build, and a restart
+    /// of the holder gives the later version.
+    #[error("the message needs holder protocol version {needed}, the connection agreed {agreed}")]
+    NeedsVersion {
+        /// The version that the message needs.
+        needed: u32,
+        /// The version of the connection.
+        agreed: u32,
+    },
+
     /// The peer runs as another user.
     #[error("the peer runs as user {uid}, not as the user of this process")]
     ForeignPeer {
@@ -1664,7 +1771,7 @@ impl HolderError {
     /// every other error by its own rule.
     pub fn code(&self) -> Option<&'static str> {
         match self {
-            Self::Version { .. } => Some(ERR_HOLDER_VERSION),
+            Self::Version { .. } | Self::NeedsVersion { .. } => Some(ERR_HOLDER_VERSION),
             _ => None,
         }
     }
@@ -1750,6 +1857,9 @@ mod tests {
                 rows: size.1,
                 attach: true,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             };
             socket::write_msg(&mut stream, &request)
                 .await
@@ -2446,6 +2556,9 @@ mod tests {
                 rows: 24,
                 attach: true,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             };
             socket::write_msg(&mut stream, &request)
                 .await
@@ -2524,6 +2637,9 @@ mod tests {
             rows: 24,
             attach: true,
             controller: None,
+            kind: None,
+            agent: None,
+            program: None,
         };
         socket::write_msg(&mut stream, &request)
             .await
@@ -2649,6 +2765,9 @@ mod tests {
                     shell_pid: 1,
                     attached: 0,
                     state: STATE_RUNNING.to_string(),
+                    kind: "terminal".to_string(),
+                    agent: None,
+                    command: None,
                 },
                 pane_id,
                 pane,

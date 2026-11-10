@@ -6,11 +6,12 @@
 //! under the user of the test, and every case ends its process before it
 //! returns.
 
-use lptr_cap_terminal::client::{HolderConnection, connect};
+use lptr_cap_terminal::client::{HolderConnection, InputError, connect};
 use lptr_cap_terminal::holder::serve_as_until;
-use lptr_cap_terminal::holder::socket::socket_path;
+use lptr_cap_terminal::holder::socket::{VersionRange, exchange_hello, read_msg, socket_path};
 use lptr_cap_terminal::session_msg::{
-    ERR_CWD_MISSING, ERR_CWD_UNREADABLE, ERR_SPAWN_FAILED, FD_STDERR, SessionMsg,
+    ERR_CWD_MISSING, ERR_CWD_UNREADABLE, ERR_HOLDER_VERSION, ERR_INPUT_STALLED, ERR_SPAWN_FAILED,
+    FD_STDERR, KIND_AGENT, MAX_DATA_BYTES, PaneProgram, SessionMsg, SessionMsgError, encode,
 };
 use lptr_cap_terminal::spawn::{
     CreditWindow, CwdError, END_GRACE, END_LAST_STEP, ExecEnd, FALLBACK_SHELL, LoginShell,
@@ -1212,4 +1213,356 @@ async fn a_descriptor_above_four_thousand_does_not_reach_the_child() {
         bound > high,
         "the sweep must cover the high descriptor: {bound}"
     );
+}
+
+/// Write one executable script into a folder and answer its path.
+fn script(dir: &Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("the script must be written");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .expect("the script must run");
+    path.display().to_string()
+}
+
+/// Wait until a file exists and holds `wanted`, and answer its text.
+async fn wait_for_text(path: &Path, wanted: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if wanted(&text) {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{path:?} must reach its text, it holds {text:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+impl TestHolder {
+    /// Start one Agent session whose pane runs `program`, and answer the
+    /// session ID.
+    async fn start_program(&self, name: &str, program: PaneProgram, cwd: &Path) -> String {
+        let mut connection = connect(self.dir.path())
+            .await
+            .expect("the holder must answer");
+        assert!(connection.serves_programs(), "this holder serves version 3");
+        connection
+            .send(&SessionMsg::SessionNew {
+                name: Some(name.to_string()),
+                cwd: Some(cwd.display().to_string()),
+                shell: None,
+                cols: 80,
+                rows: 24,
+                attach: false,
+                controller: None,
+                kind: Some(KIND_AGENT.to_string()),
+                agent: Some("codex-work".to_string()),
+                program: Some(program),
+            })
+            .await
+            .expect("the start must go out");
+        match tokio::time::timeout(STEP, connection.recv()).await {
+            Ok(Ok(SessionMsg::SessionStarted { session, .. })) => session,
+            other => panic!("the session must start: {other:?}"),
+        }
+    }
+}
+
+/// A program with a spaced argument runs through the login shell and
+/// reads its variables.
+///
+/// The script writes the count of its arguments, each argument on one
+/// line, the variable `MARK`, and `TERM`. The arguments hold a space, a
+/// `'`, and non-ASCII characters. Each one arrives whole. `MARK` comes
+/// twice in the list of the program, and the later value wins. `TERM` is
+/// the one of every pane.
+///
+/// Falsification: join the program with `spawn::join_words` in
+/// `pty::spawn_program`. The spaced argument then arrives as two, and
+/// the count assertion goes RED.
+#[tokio::test]
+async fn a_program_runs_with_a_spaced_argument_and_its_variables() {
+    let work = tempfile::TempDir::new().expect("the work folder must exist");
+    let holder = TestHolder::start(sh_user(work.path())).await;
+    let out = work.path().join("out");
+    let path = script(
+        work.path(),
+        "fake-agent",
+        &format!(
+            "{{ echo \"$#\"; for word in \"$@\"; do echo \"$word\"; done; echo \"$MARK\"; echo \"$TERM\"; }} > '{}'\nexec sleep 600",
+            out.display()
+        ),
+    );
+    let program = PaneProgram {
+        path,
+        args: vec![
+            "two words".to_string(),
+            "it's".to_string(),
+            "é ü".to_string(),
+        ],
+        env: vec![
+            ("MARK".to_string(), "first".to_string()),
+            ("MARK".to_string(), "second".to_string()),
+        ],
+    };
+    holder.start_program("task-1", program, work.path()).await;
+    let text = wait_for_text(&out, |text| text.lines().count() >= 6).await;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        ["3", "two words", "it's", "é ü", "second", "xterm-256color"],
+        "each word arrives whole, and the later variable wins"
+    );
+}
+
+/// The key-sequence inputs of one connection reach the pane in order.
+///
+/// The script sets its pty raw and copies every byte to a file. A watch
+/// feed reads the list first. Three `session_input` messages on one
+/// connection each get `session_input_done` with the session ID. The file
+/// then holds the three blocks in order, with the CR unchanged. The feed
+/// gets no event in the next half second: an input attaches no client.
+///
+/// Falsification: let `serve_input` answer the first message only. The
+/// second input then gets no answer, and the case goes RED.
+#[tokio::test]
+async fn session_input_writes_the_bytes_in_order() {
+    let work = tempfile::TempDir::new().expect("the work folder must exist");
+    let holder = TestHolder::start(sh_user(work.path())).await;
+    let out = work.path().join("keys");
+    let ready = work.path().join("ready");
+    let path = script(
+        work.path(),
+        "reader",
+        &format!(
+            "stty raw -echo\n: > '{}'\nexec cat > '{}'",
+            ready.display(),
+            out.display()
+        ),
+    );
+    let program = PaneProgram {
+        path,
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    let session = holder.start_program("keys", program, work.path()).await;
+    wait_for_text(&ready, |_| ready.exists()).await;
+
+    let mut feed = connect(holder.dir.path())
+        .await
+        .expect("the holder must answer");
+    feed.send(&SessionMsg::Watch {})
+        .await
+        .expect("the watch must go out");
+    match tokio::time::timeout(STEP, feed.recv()).await {
+        Ok(Ok(SessionMsg::Sessions {
+            list, more: false, ..
+        })) => {
+            assert_eq!(list.len(), 1, "the feed lists the session");
+            assert_eq!(list[0].kind, KIND_AGENT);
+            assert_eq!(list[0].agent.as_deref(), Some("codex-work"));
+        }
+        other => panic!("the feed must start with the list: {other:?}"),
+    }
+
+    let mut connection = connect(holder.dir.path())
+        .await
+        .expect("the holder must answer");
+    for block in [&b"one "[..], b"two\r", b"three"] {
+        let answered = tokio::time::timeout(STEP, connection.input("keys", block.to_vec()))
+            .await
+            .expect("the input must answer inside the bound")
+            .expect("the input must pass");
+        assert_eq!(answered, session, "the answer names the session ID");
+    }
+    let text = wait_for_text(&out, |text| text.len() >= 13).await;
+    assert_eq!(
+        text, "one two\rthree",
+        "the bytes arrive in order, unchanged"
+    );
+    let quiet = tokio::time::timeout(Duration::from_millis(500), feed.recv()).await;
+    assert!(quiet.is_err(), "no event comes from an input: {quiet:?}");
+}
+
+/// A `session_input` over the block bound never reaches the pane.
+///
+/// The encode refuses a block of 32 769 bytes. A body built by hand
+/// fails the decode of the holder: the holder closes the connection with
+/// no answer. The pane reads no byte.
+///
+/// Falsification: drop the `data` bound of `session_input` in
+/// `SessionMsg::check`. The holder then writes the block, and the file
+/// assertion goes RED.
+#[tokio::test]
+async fn session_input_over_the_cap_is_refused() {
+    let work = tempfile::TempDir::new().expect("the work folder must exist");
+    let holder = TestHolder::start(sh_user(work.path())).await;
+    let out = work.path().join("keys");
+    let ready = work.path().join("ready");
+    let path = script(
+        work.path(),
+        "reader",
+        &format!(
+            "stty raw -echo\n: > '{}'\nexec cat > '{}'",
+            ready.display(),
+            out.display()
+        ),
+    );
+    let program = PaneProgram {
+        path,
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    holder.start_program("keys", program, work.path()).await;
+    wait_for_text(&ready, |_| ready.exists()).await;
+
+    let oversized = SessionMsg::SessionInput {
+        session: "keys".to_string(),
+        data: vec![b'x'; MAX_DATA_BYTES + 1],
+    };
+    assert!(
+        matches!(
+            encode(&oversized),
+            Err(SessionMsgError::FieldTooLong { field: "data", .. })
+        ),
+        "the encode refuses the block"
+    );
+    let mut raw_body = Vec::new();
+    ciborium::into_writer(&oversized, &mut raw_body).expect("the raw body writes");
+    let connection = connect(holder.dir.path())
+        .await
+        .expect("the holder must answer");
+    let mut stream = connection.into_stream();
+    lptr_ipc::write_frame(&mut stream, &raw_body)
+        .await
+        .expect("the raw frame must go out");
+    let answer = tokio::time::timeout(STEP, read_msg(&mut stream))
+        .await
+        .expect("the holder must close inside the bound");
+    assert!(answer.is_err(), "the holder answers nothing: {answer:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        std::fs::read(&out).unwrap_or_default(),
+        Vec::<u8>::new(),
+        "the pane reads no byte"
+    );
+}
+
+/// A pane that reads no keys answers `input_stalled` after the bound.
+///
+/// The script sets its pty raw and sleeps. Blocks of 32 768 bytes then
+/// fill the pty, the store of the pane, and the key channel. Each block
+/// before that gets its answer at once. The first block that finds no
+/// room answers `input_stalled` after 5 s, and before 8 s.
+///
+/// Falsification: drop the timeout of `Holder::input`. The full block
+/// then waits for good, and the step bound of the case goes RED.
+#[tokio::test]
+async fn a_stalled_pty_gives_input_stalled() {
+    let work = tempfile::TempDir::new().expect("the work folder must exist");
+    let holder = TestHolder::start(sh_user(work.path())).await;
+    let ready = work.path().join("ready");
+    let path = script(
+        work.path(),
+        "deaf",
+        &format!("stty raw -echo\n: > '{}'\nexec sleep 600", ready.display()),
+    );
+    let program = PaneProgram {
+        path,
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    holder.start_program("deaf", program, work.path()).await;
+    wait_for_text(&ready, |_| ready.exists()).await;
+
+    let mut connection = connect(holder.dir.path())
+        .await
+        .expect("the holder must answer");
+    let mut taken = 0;
+    let stalled = loop {
+        assert!(taken < 64, "the pane must stall within 64 blocks");
+        let started = Instant::now();
+        let answer =
+            tokio::time::timeout(STEP, connection.input("deaf", vec![b'k'; MAX_DATA_BYTES]))
+                .await
+                .expect("each input answers inside the step bound");
+        match answer {
+            Ok(_) => taken += 1,
+            Err(InputError::Holder(code)) => break (code, started.elapsed()),
+            Err(error) => panic!("the input must answer: {error}"),
+        }
+    };
+    assert!(taken > 0, "the first blocks find room");
+    assert_eq!(stalled.0, ERR_INPUT_STALLED);
+    assert!(
+        stalled.1 >= Duration::from_millis(4_900) && stalled.1 < Duration::from_secs(8),
+        "the stall answers after the bound: {:?}",
+        stalled.1
+    );
+}
+
+/// A holder of the range 1 to 2 gets no start form and no input.
+///
+/// A fake holder in the test answers the `hello` with the range 1 to 2.
+/// The connection then agrees version 2. The start form and the
+/// key-sequence input fail at the client with `holder_version`, and the
+/// fake holder reads no message. A plain `session_list` still goes out.
+///
+/// Falsification: drop the version check of `HolderConnection::send`.
+/// The start form then reaches the fake holder, and the case goes RED.
+#[tokio::test]
+async fn an_old_range_refuses_a_program() {
+    let dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let listener =
+        tokio::net::UnixListener::bind(socket_path(dir.path())).expect("the socket must bind");
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("one connection must come");
+        exchange_hello(&mut stream, VersionRange { min: 1, max: 2 })
+            .await
+            .expect("the hello must pass");
+        let first = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut stream)).await;
+        let _ = seen_tx.send(
+            first
+                .ok()
+                .and_then(Result::ok)
+                .map(|message| message.kind()),
+        );
+    });
+    let mut connection = connect(dir.path()).await.expect("the fake must answer");
+    assert_eq!(connection.version(), 2, "the ranges meet at 2");
+    assert!(!connection.serves_programs());
+    let start = SessionMsg::SessionNew {
+        name: None,
+        cwd: None,
+        shell: None,
+        cols: 80,
+        rows: 24,
+        attach: false,
+        controller: None,
+        kind: Some(KIND_AGENT.to_string()),
+        agent: Some("codex-work".to_string()),
+        program: Some(PaneProgram {
+            path: "/bin/true".to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+        }),
+    };
+    let refused = connection.send(&start).await.expect_err("the start fails");
+    assert_eq!(refused.code(), Some(ERR_HOLDER_VERSION), "{refused}");
+    match connection.input("task-1", b"x".to_vec()).await {
+        Err(InputError::Connection(error)) => {
+            assert_eq!(error.code(), Some(ERR_HOLDER_VERSION), "{error}");
+        }
+        other => panic!("the input fails with holder_version: {other:?}"),
+    }
+    connection
+        .send(&SessionMsg::SessionList { controller: None })
+        .await
+        .expect("a plain request still goes out");
+    let seen = seen_rx.await.expect("the fake must report");
+    assert_eq!(seen, Some("session_list"), "the fake reads the list alone");
 }

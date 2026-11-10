@@ -341,6 +341,9 @@ async fn oversize_pane_refused() {
                 shell_pid: 0,
                 attached: 0,
                 state: "running".to_string(),
+                kind: "terminal".to_string(),
+                agent: None,
+                command: None,
             })
             .collect(),
         children: Vec::new(),
@@ -1051,6 +1054,9 @@ async fn forged_controller_field() {
         rows: 24,
         attach: true,
         controller: Some(forged.clone()),
+        kind: None,
+        agent: None,
+        program: None,
     };
     hostile
         .send(&encode(&request).expect("the request must encode"))

@@ -529,6 +529,9 @@ fn sigterm_case() -> Option<u64> {
                     rows: 24,
                     attach: false,
                     controller: None,
+                    kind: None,
+                    agent: None,
+                    program: None,
                 })
                 .await
                 .expect("the request must go out");
