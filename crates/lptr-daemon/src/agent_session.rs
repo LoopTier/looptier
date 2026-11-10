@@ -416,8 +416,8 @@ impl AgentSessions {
         let entry = self.agent.entry(&request.agent).await?;
         let path = self.available_path(&entry).await?;
         let cwd = checked_cwd(&request.cwd).await?;
-        // The branch step: a checkout of the named branch, else a read
-        // of the current branch that never fails the start.
+        // The branch step checks the named branch out. Without a branch
+        // the start reads the current branch, and that read never fails.
         let git = self.agent.git();
         let branch = match request.branch {
             Some(branch) => {

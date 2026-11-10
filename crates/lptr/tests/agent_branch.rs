@@ -36,8 +36,8 @@ const AUTHOR: [&str; 4] = [
 const LOG_FILTER: &str = "info,lptr_daemon=debug";
 
 /// A wrapper of the real git that records each call. It runs git
-/// without the global and the system configuration, and with a ceiling
-/// at the temporary root of the case.
+/// without the global and the system configuration. The ceiling of git
+/// is the temporary root of the case.
 const RECORDING_GIT: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> '@CALLS@'
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES='@ROOT@' exec '@GIT@' "$@"
@@ -510,8 +510,8 @@ async fn file_agent_starts_in_the_folder() {
 /// `file agent` on a file or a missing path fails before any session.
 ///
 /// The case starts `f1` in the folder first. The start on the file exits
-/// 1 with the `not_a_folder` line, and the start on the missing path
-/// exits 1 with the `not_found` line. The list then holds `f1` alone.
+/// 1 with the `not_a_folder` line. The start on the missing path exits 1
+/// with the `not_found` line. The list then holds `f1` alone.
 /// The Service log holds one session start line: the one of `f1`.
 ///
 /// Falsification: skip the folder check of `file agent`. The file then
