@@ -1518,7 +1518,10 @@ async fn agent_sessions_list_with_the_agent_kind() {
     assert_eq!(row["kind"], "agent");
     assert_eq!(
         row["command"],
-        format!("{} --profile work", script.display())
+        format!(
+            "{} --disable daemon_auto_start --profile work",
+            script.display()
+        )
     );
     assert_eq!(row["cwd"], work.display().to_string());
     assert_eq!(
