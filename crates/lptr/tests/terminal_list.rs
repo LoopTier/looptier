@@ -889,12 +889,15 @@ async fn unknown_session() {
 ///
 /// The Target runs the terminal session `t1` and the Agent session `a1`.
 /// `terminal list` and its JSON show `t1` alone. `terminal show a1`,
-/// `terminal attach a1`, and `terminal exec --session a1` give
-/// `session_not_found`. `terminal new --name a1` gives `name_in_use`: the
-/// two kinds share one name space.
+/// `terminal attach a1`, `terminal exec --session a1`, and `terminal stop
+/// a1` give `session_not_found`. The Agent session still runs after them:
+/// the fake agent lives, and its row reads `running`. `terminal new
+/// --name a1` gives `name_in_use`: the two kinds share one name space.
 ///
 /// Falsification: drop the `without_agent_rows` filter of the terminal
-/// relay. The list then shows `a1`, and the case goes RED.
+/// relay. The list then shows `a1`, and the case goes RED. Let the Agent
+/// check of the relay skip `session_stop`. The stop then ends `a1`, and
+/// the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agent_sessions_stay_out_of_the_terminal_commands() {
     use common::fake_agent::{AgentBench, FakeType, Hup};
@@ -941,6 +944,7 @@ async fn agent_sessions_stay_out_of_the_terminal_commands() {
             "--",
             "true",
         ],
+        vec!["terminal", "stop", prefix.as_str(), "a1"],
     ] {
         let refused = bench.on_controller(&args).await;
         assert_eq!(refused.code, 1, "{args:?}: {}", refused.stderr);
@@ -967,6 +971,10 @@ async fn agent_sessions_stay_out_of_the_terminal_commands() {
         "{}",
         attach.screen_text()
     );
+    let pid = bench.fakes.pid("codex-work").expect("the PID");
+    assert!(alive(pid), "the Agent session runs on");
+    let row = bench.row("a1").await.expect("the Agent row");
+    assert_eq!(row["state"], "running", "{row}");
     let taken = bench
         .on_controller(&["terminal", "new", &prefix, "-d", "--name", "a1"])
         .await;
