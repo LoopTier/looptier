@@ -237,7 +237,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
             json,
         } => {
             let (point, _) = defaults::split_point(point, 0);
-            let target = match target(cat, data_dir, point) {
+            let target = match target(cat, point) {
                 Ok(target) => target,
                 Err(code) => return code,
             };
@@ -266,7 +266,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
             json,
         } => {
             let (point, id) = point_and_id(args, "show", cat, usage);
-            let target = match target(cat, data_dir, point) {
+            let target = match target(cat, point) {
                 Ok(target) => target,
                 Err(code) => return code,
             };
@@ -321,7 +321,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
                 created: now_unix(),
             };
             check_entry_size(cat, &entry, "add", usage);
-            let target = match target(cat, data_dir, point) {
+            let target = match target(cat, point) {
                 Ok(target) => target,
                 Err(code) => return code,
             };
@@ -372,7 +372,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
                 usage("set", cat.get("usage-agent-set-no-field"));
             }
             let env = parse_env(cat, &launch.env, "set", usage);
-            let target = match target(cat, data_dir, point) {
+            let target = match target(cat, point) {
                 Ok(target) => target,
                 Err(code) => return code,
             };
@@ -450,7 +450,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
         }
         AgentAction::Remove { args, network } => {
             let (point, id) = point_and_id(args, "remove", cat, usage);
-            let target = match target(cat, data_dir, point) {
+            let target = match target(cat, point) {
                 Ok(target) => target,
                 Err(code) => return code,
             };
@@ -496,45 +496,15 @@ impl Target {
 /// The positional value wins, then `LPTR_POINT`, then the default Point
 /// of the config. Without any of them the command runs on this Point.
 /// Another failure prints its line and gives code 1.
-fn target(cat: &Catalog, data_dir: &Path, positional: Option<String>) -> Result<Target, i32> {
+fn target(cat: &Catalog, positional: Option<String>) -> Result<Target, i32> {
     match defaults::resolve_point_here(positional) {
         Ok(point) => {
-            // A value of `LPTR_POINT` or of the config can name this
-            // Point. Such a Point prints no `Point:` line, as a positional
-            // own prefix does.
-            let from_source = !matches!(point.source, defaults::PointSource::Positional);
-            if !(from_source && is_own_point(data_dir, &point.value)) {
-                point.announce(cat);
-            }
+            point.announce(cat);
             Ok(Target::Point(point))
         }
         Err(DefaultsError::NoDefaultPoint) => Ok(Target::Own),
         Err(error) => Err(error.report(cat)),
     }
-}
-
-/// Whether a Point value is a prefix of the Device ID of this Point.
-///
-/// The call asks the Service for its Device ID. The match follows the
-/// prefix rule of the Service: at least four characters, any case. A
-/// Service that does not answer gives false; the command then reports
-/// its own error.
-fn is_own_point(data_dir: &Path, value: &str) -> bool {
-    if value.chars().count() < lptr_identity::device_id::MIN_PREFIX_LEN {
-        return false;
-    }
-    let Ok(runtime) = tokio::runtime::Runtime::new() else {
-        return false;
-    };
-    let Ok(Some(body)) = runtime.block_on(client::call_simple(data_dir, lptr_ipc::CMD_SELF)) else {
-        return false;
-    };
-    let Ok(own) = lptr_ipc::decode_body::<lptr_ipc::SelfInfo>(&body) else {
-        return false;
-    };
-    own.device_id
-        .to_ascii_lowercase()
-        .starts_with(&value.to_ascii_lowercase())
 }
 
 /// Split `[<point>] <id>` and check the ID rule.
