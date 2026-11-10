@@ -1156,4 +1156,48 @@ mod tests {
             .expect("both fields pass");
         assert_eq!(changed, ["model", "provider"]);
     }
+
+    /// A session body on a gate without the session provider gets
+    /// `no_provider`.
+    ///
+    /// The registry part of the capability serves the stream alone: a
+    /// gate built without the session provider. Each session body then
+    /// gets `error { no_provider }`, and the stream closes with no
+    /// protocol violation.
+    ///
+    /// Falsification: let the session arm of `answer` give
+    /// `unknown_command`. The code then differs, and the test goes RED.
+    #[tokio::test]
+    async fn a_session_body_without_the_session_provider_gets_no_provider() {
+        let (_dir, service) = service();
+        let service = Arc::new(service);
+        let bodies = [
+            AgentMsg::AgentSessionList {
+                agent: None,
+                all: false,
+            },
+            AgentMsg::AgentSessionInterrupt {
+                session: "task-1".to_string(),
+            },
+        ];
+        for body in bodies {
+            let kind = body.kind();
+            let answered = serve_body(
+                &service,
+                agent_msg::encode(&body).expect("the body encodes"),
+            )
+            .await;
+            assert_eq!(answered.answers.len(), 1, "{kind}");
+            assert!(
+                matches!(
+                    &answered.answers[0],
+                    AgentMsg::Error { code, .. } if code == lptr_ipc::ERR_NO_PROVIDER
+                ),
+                "{kind}: {}",
+                answered.answers[0].kind()
+            );
+            assert!(answered.closed, "{kind}: the stream closes");
+            assert!(!answered.violated, "{kind}: no protocol violation");
+        }
+    }
 }
