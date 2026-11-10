@@ -1,0 +1,564 @@
+//! Command-line cases of the branch step and of `file agent`.
+//!
+//! One Target and one Controller run inside the test process, with the
+//! fake agents of `common::fake_agent`. Each case makes its git trees in
+//! a temporary folder of its own. The test runs git with no global and
+//! no system configuration, with a ceiling at that folder, and with a
+//! fixed author. The Target finds a recording wrapper of the same git as
+//! its whole search path, so the case reads every git call of the
+//! Service. No case reaches a tree outside its temporary folder.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use common::fake_agent::{AgentBench as Bench, FakeType, Hup};
+use common::log_sink::LogSink;
+use common::services::Output;
+
+/// The bound of one wait of a case.
+const WAIT_BOUND: Duration = Duration::from_secs(20);
+
+/// The Agent of every case.
+const AGENT: &str = "codex-work";
+
+/// The fixed author of every commit of a test tree.
+const AUTHOR: [&str; 4] = [
+    "-c",
+    "user.name=LoopTier Test",
+    "-c",
+    "user.email=test@example.invalid",
+];
+
+/// The log filter that keeps the session start lines.
+const LOG_FILTER: &str = "info,lptr_daemon=debug";
+
+/// A wrapper of the real git that records each call. It runs git
+/// without the global and the system configuration, and with a ceiling
+/// at the temporary root of the case.
+const RECORDING_GIT: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> '@CALLS@'
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES='@ROOT@' exec '@GIT@' "$@"
+"#;
+
+/// The English catalog of the expected lines.
+fn english() -> lptr::i18n::Catalog {
+    lptr::i18n::Catalog::load(&["en".parse().expect("a tag")])
+}
+
+/// The text of a test path for a single-quoted shell word.
+fn quoted(path: &Path) -> String {
+    let text = path.display().to_string();
+    assert!(!text.contains('\''), "the test path holds no quote: {text}");
+    text
+}
+
+/// The real git of the search path of the test process.
+fn real_git() -> PathBuf {
+    let path_var = std::env::var_os("PATH").expect("the tests need a PATH");
+    std::env::split_paths(&path_var)
+        .map(|folder| folder.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("the tests need git on the PATH")
+}
+
+/// Run the real git in `dir` with the test environment, and answer its
+/// trimmed output. The call must pass.
+fn git(root: &Path, dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new(real_git())
+        .arg("-C")
+        .arg(dir)
+        .args(AUTHOR)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CEILING_DIRECTORIES", root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The current branch of a tree, as git reads it.
+fn branch_of(root: &Path, dir: &Path) -> String {
+    git(root, dir, &["branch", "--show-current"])
+}
+
+/// The git trees of one case and the git calls of its Target.
+struct Trees {
+    /// The temporary root: the ceiling of every git call.
+    root: PathBuf,
+    /// The call file of the recording wrapper.
+    calls: PathBuf,
+}
+
+impl Trees {
+    /// Make the root under the bench, and give the Target the recording
+    /// wrapper as its whole search path.
+    fn install(bench: &Bench) -> Self {
+        let root = bench
+            .folder("git")
+            .canonicalize()
+            .expect("the git root resolves");
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).expect("the wrapper folder");
+        let calls = root.join("calls");
+        let script = RECORDING_GIT
+            .replace("@CALLS@", &quoted(&calls))
+            .replace("@ROOT@", &quoted(&root))
+            .replace("@GIT@", &quoted(&real_git()));
+        let wrapper = bin.join("git");
+        std::fs::write(&wrapper, script).expect("the wrapper writes");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("the wrapper mode");
+        set_path(bench, &bin);
+        Self { root, calls }
+    }
+
+    /// A tree with the branches `main` and `work`, one commit on each,
+    /// and a clean tree on `main`.
+    fn tree(&self, name: &str) -> PathBuf {
+        let dir = self.root.join(name);
+        std::fs::create_dir(&dir).expect("the tree folder");
+        git(&self.root, &dir, &["init", "-q", "-b", "main"]);
+        assert_eq!(
+            PathBuf::from(git(&self.root, &dir, &["rev-parse", "--show-toplevel"])),
+            dir,
+            "the tree is its own toplevel"
+        );
+        std::fs::write(dir.join("a.txt"), "one\n").expect("a.txt");
+        git(&self.root, &dir, &["add", "a.txt"]);
+        git(&self.root, &dir, &["commit", "-q", "-m", "one"]);
+        git(&self.root, &dir, &["checkout", "-q", "-b", "work"]);
+        std::fs::write(dir.join("b.txt"), "two\n").expect("b.txt");
+        git(&self.root, &dir, &["add", "b.txt"]);
+        git(&self.root, &dir, &["commit", "-q", "-m", "two"]);
+        git(&self.root, &dir, &["checkout", "-q", "main"]);
+        assert_eq!(branch_of(&self.root, &dir), "main");
+        dir
+    }
+
+    /// The git calls of the Target, one line per call, and a fresh file
+    /// after the read.
+    fn take_calls(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(&self.calls).unwrap_or_default();
+        let _ = std::fs::remove_file(&self.calls);
+        text.lines().map(str::to_string).collect()
+    }
+}
+
+/// Give the Target one folder as its whole search path.
+fn set_path(bench: &Bench, folder: &Path) {
+    bench
+        .fixture
+        .target
+        .daemon()
+        .agent()
+        .set_search(lptr_cap_agent::probe::SearchEnv {
+            path_var: Some(folder.as_os_str().to_owned()),
+            home: Some(bench.root.path().join("home")),
+        });
+}
+
+/// Start one session of the Agent from the Controller with `-d`.
+async fn new_in(bench: &Bench, cwd: &Path, extra: &[&str]) -> Output {
+    let prefix = bench.prefix();
+    let cwd = cwd.display().to_string();
+    let mut args = vec![
+        "agent", "session", "new", &prefix, "--agent", AGENT, "--cwd", &cwd,
+    ];
+    args.extend_from_slice(extra);
+    args.push("-d");
+    bench.on_controller(&args).await
+}
+
+/// One field of the human `show` of a session.
+async fn shown_field(bench: &Bench, session: &str, label: &str) -> String {
+    let prefix = bench.prefix();
+    let shown = bench
+        .on_controller(&["agent", "session", "show", &prefix, session])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let text = shown.stdout_text();
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{label}:")))
+        .map(|value| value.trim().to_string())
+        .unwrap_or_else(|| panic!("the line {label}: {text}"))
+}
+
+/// The JSON of `show` of a session.
+async fn shown_json(bench: &Bench, session: &str) -> serde_json::Value {
+    let prefix = bench.prefix();
+    let shown = bench
+        .on_controller(&["agent", "session", "show", &prefix, session, "--json"])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    serde_json::from_slice(&shown.stdout).expect("the show is JSON")
+}
+
+/// No session, no record, and no start of the fake agent.
+async fn assert_nothing_started(bench: &Bench) {
+    assert_eq!(bench.list_json().await["sessions"], serde_json::json!([]));
+    assert!(
+        !bench
+            .fixture
+            .target
+            .dir()
+            .join("agent-sessions.json")
+            .exists(),
+        "no record file"
+    );
+    assert!(
+        bench.fakes.starts(AGENT).is_empty(),
+        "the fixture never ran"
+    );
+}
+
+/// A start with `--branch work` checks the branch out, and a start
+/// without `--branch` reads the current branch with no checkout.
+///
+/// The tree has the branches `main` and `work` and a clean `main`. The
+/// first start reads `work` in git and in `show`. The Target ran the
+/// five calls of the branch step in order. The second start reads
+/// `work` in `show` too. Its one git call is the current branch read.
+///
+/// Falsification: drop the checkout call of the branch step. The tree
+/// then stays on `main`, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_with_a_branch_checks_it_out() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let trees = Trees::install(&bench);
+    let repo = trees.tree("repo");
+    let prefix = format!("-C {}", repo.display());
+
+    let first = new_in(&bench, &repo, &["--branch", "work", "--name", "b1"]).await;
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    assert_eq!(first.stdout_text(), "b1\n");
+    assert_eq!(branch_of(&trees.root, &repo), "work");
+    assert!(repo.join("b.txt").exists(), "the work commit is out");
+    assert_eq!(shown_field(&bench, "b1", "Branch").await, "work");
+    assert_eq!(shown_json(&bench, "b1").await["branch"], "work");
+    assert_eq!(
+        trees.take_calls(),
+        vec![
+            format!("{prefix} rev-parse --is-inside-work-tree"),
+            format!("{prefix} status --porcelain --untracked-files=no"),
+            format!("{prefix} branch --list --format=%(refname:short)"),
+            format!("{prefix} branch --show-current"),
+            format!("{prefix} checkout work"),
+        ]
+    );
+
+    let second = new_in(&bench, &repo, &["--name", "b2"]).await;
+    assert_eq!(second.code, 0, "{}", second.stderr);
+    assert_eq!(shown_field(&bench, "b2", "Branch").await, "work");
+    assert_eq!(
+        trees.take_calls(),
+        vec![format!("{prefix} branch --show-current")],
+        "the start without a branch runs no checkout"
+    );
+    assert_eq!(branch_of(&trees.root, &repo), "work");
+    assert!(bench.fakes.wait_ready(AGENT, 2, WAIT_BOUND), "both run");
+}
+
+/// A branch that does not exist lists the branches, and nothing starts.
+///
+/// The start exits 1 with the `branch_not_found` line, which lists `main`
+/// and `work`. The tree stays on `main`. No session, no record, and no
+/// fake agent exist.
+///
+/// Falsification: give no detail with `branch_not_found`. The line then
+/// lists no branch, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_branch_lists_the_branches() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let trees = Trees::install(&bench);
+    let repo = trees.tree("repo");
+
+    let started = new_in(&bench, &repo, &["--branch", "nope"]).await;
+    assert_eq!(started.code, 1, "{}", started.stderr);
+    let line = english().get1("error-agent-branch-not-found", "detail", "main, work");
+    assert!(started.stderr.contains(&line), "{}", started.stderr);
+    assert_eq!(branch_of(&trees.root, &repo), "main");
+    assert!(
+        !trees
+            .take_calls()
+            .iter()
+            .any(|call| call.contains(" checkout ")),
+        "no checkout ran"
+    );
+    assert_nothing_started(&bench).await;
+}
+
+/// A tracked change refuses the checkout, and the tree stays as it was.
+///
+/// The copy has one changed tracked file. The start exits 1 with the
+/// `tree_dirty` line. The status of git and the branch read as before,
+/// and no checkout ran. Nothing starts.
+///
+/// Falsification: drop the status call of the branch step. The change
+/// then reaches the checkout, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dirty_tree_refuses_the_checkout() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let trees = Trees::install(&bench);
+    let dirty = trees.tree("dirty");
+    std::fs::write(dirty.join("a.txt"), "changed\n").expect("a.txt");
+    let before = git(&trees.root, &dirty, &["status", "--porcelain"]);
+    assert_eq!(before, "M a.txt");
+
+    let started = new_in(&bench, &dirty, &["--branch", "work"]).await;
+    assert_eq!(started.code, 1, "{}", started.stderr);
+    let line = english().get("error-agent-tree-dirty");
+    assert!(started.stderr.contains(&line), "{}", started.stderr);
+    assert_eq!(git(&trees.root, &dirty, &["status", "--porcelain"]), before);
+    assert_eq!(branch_of(&trees.root, &dirty), "main");
+    assert_eq!(
+        std::fs::read_to_string(dirty.join("a.txt")).expect("a.txt"),
+        "changed\n"
+    );
+    assert!(
+        !trees
+            .take_calls()
+            .iter()
+            .any(|call| call.contains(" checkout ")),
+        "no checkout ran"
+    );
+    assert_nothing_started(&bench).await;
+}
+
+/// An untracked file does not block the checkout.
+///
+/// The copy has one untracked file and no tracked change. The start
+/// exits 0, and the tree reads `work`. The untracked file stays.
+///
+/// Falsification: drop `--untracked-files=no` from the status call. The
+/// untracked file then reads as a change, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untracked_file_does_not_block_the_checkout() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let trees = Trees::install(&bench);
+    let untracked = trees.tree("untracked");
+    std::fs::write(untracked.join("new.txt"), "untracked\n").expect("new.txt");
+    assert_eq!(
+        git(&trees.root, &untracked, &["status", "--porcelain"]),
+        "?? new.txt"
+    );
+
+    let started = new_in(&bench, &untracked, &["--branch", "work", "--name", "u1"]).await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    assert_eq!(branch_of(&trees.root, &untracked), "work");
+    assert!(
+        untracked.join("new.txt").exists(),
+        "the untracked file stays"
+    );
+    assert_eq!(shown_field(&bench, "u1", "Branch").await, "work");
+}
+
+/// A folder that is no git tree refuses a branch.
+///
+/// The plain folder has no `.git`, and the ceiling of the git calls is
+/// its parent. The start exits 1 with the `not_a_git_tree` line, and
+/// nothing starts.
+///
+/// Falsification: let a failed `rev-parse` pass. The step then reads the
+/// folder as a tree, the later calls fail, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_folder_refuses_a_branch() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let trees = Trees::install(&bench);
+    let plain = trees.root.join("plain");
+    std::fs::create_dir(&plain).expect("the plain folder");
+    assert!(!plain.join(".git").exists());
+
+    let started = new_in(&bench, &plain, &["--branch", "main"]).await;
+    assert_eq!(started.code, 1, "{}", started.stderr);
+    let line = english().get("error-agent-not-a-git-tree");
+    assert!(started.stderr.contains(&line), "{}", started.stderr);
+    assert_nothing_started(&bench).await;
+}
+
+/// A Target without git names the absent git for a branch, and a start
+/// without a branch still runs.
+///
+/// The search path of the Target is one empty folder. The start with
+/// `--branch work` exits 1 with the `git_unavailable` line, and the tree
+/// stays on `main`. The start without `--branch` exits 0, and `show`
+/// prints the branch `-`.
+///
+/// Falsification: give `not_a_git_tree` for a git that does not start.
+/// The first start then prints the wrong line, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_absent_git_names_itself() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let trees = Trees::install(&bench);
+    let repo = trees.tree("repo");
+    let empty = trees.root.join("empty-bin");
+    std::fs::create_dir(&empty).expect("the empty folder");
+    set_path(&bench, &empty);
+
+    let refused = new_in(&bench, &repo, &["--branch", "work"]).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    let line = english().get("error-agent-git-unavailable");
+    assert!(refused.stderr.contains(&line), "{}", refused.stderr);
+    assert_eq!(branch_of(&trees.root, &repo), "main");
+    assert_nothing_started(&bench).await;
+
+    let started = new_in(&bench, &repo, &["--name", "n1"]).await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    assert_eq!(shown_field(&bench, "n1", "Branch").await, "-");
+    assert_eq!(
+        shown_json(&bench, "n1").await["branch"],
+        serde_json::Value::Null
+    );
+}
+
+/// The folders of the `file agent` cases: a folder, a link to it, and a
+/// file, all on the Target.
+struct Files {
+    /// The folder.
+    work: PathBuf,
+    /// The relative link to the folder.
+    link: PathBuf,
+    /// The file.
+    file: PathBuf,
+    /// A path that does not exist.
+    missing: PathBuf,
+}
+
+impl Files {
+    /// Make the folder, the link, and the file under the bench.
+    fn make(bench: &Bench) -> Self {
+        let files = bench
+            .folder("files")
+            .canonicalize()
+            .expect("the folder resolves");
+        let work = files.join("work");
+        std::fs::create_dir(&work).expect("the folder");
+        let link = files.join("to-work");
+        std::os::unix::fs::symlink("work", &link).expect("the link");
+        let file = files.join("a-file");
+        std::fs::write(&file, b"F").expect("the file");
+        Self {
+            work,
+            link,
+            file,
+            missing: files.join("nosuch"),
+        }
+    }
+}
+
+/// One `file agent` command of the Controller with `-d`.
+async fn file_agent(bench: &Bench, path: &Path, extra: &[&str]) -> Output {
+    let remote = format!("{}:{}", bench.prefix(), path.display());
+    let mut args = vec!["file", "agent", &remote, "--agent", AGENT];
+    args.extend_from_slice(extra);
+    args.push("-d");
+    bench.on_controller(&args).await
+}
+
+/// `file agent` follows a link to a folder and starts the session there.
+///
+/// The start prints `f1`. `show` reads the absolute path of the link as
+/// the directory: the path as named, as `file terminal` keeps it. The
+/// fake agent runs in the folder behind the link.
+///
+/// Falsification: drop the name of the start in `file agent`. The start
+/// then prints `0`, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_agent_starts_in_the_folder() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let files = Files::make(&bench);
+
+    let started = file_agent(&bench, &files.link, &["--name", "f1"]).await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    assert_eq!(started.stdout_text(), "f1\n");
+    let named = files.link.display().to_string();
+    assert_eq!(shown_field(&bench, "f1", "Directory").await, named);
+    assert_eq!(shown_json(&bench, "f1").await["directory"], named.as_str());
+    assert!(
+        bench.fakes.wait_ready(AGENT, 1, WAIT_BOUND),
+        "the agent runs"
+    );
+    let pwd = bench
+        .fakes
+        .last(AGENT, "PWD")
+        .expect("the fixture names PWD");
+    assert_eq!(
+        Path::new(&pwd).canonicalize().expect("the PWD resolves"),
+        files.work,
+        "the agent runs in the folder"
+    );
+}
+
+/// `file agent` on a file or a missing path fails before any session.
+///
+/// The case starts `f1` in the folder first. The start on the file exits
+/// 1 with the `not_a_folder` line, and the start on the missing path
+/// exits 1 with the `not_found` line. The list then holds `f1` alone.
+/// The Service log holds one session start line: the one of `f1`.
+///
+/// Falsification: skip the folder check of `file agent`. The file then
+/// reaches the start, the Target refuses it with a directory code, and
+/// the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_agent_fails_before_any_session_on_a_file() {
+    let log = LogSink::install_with(LOG_FILTER);
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let files = Files::make(&bench);
+    let started = file_agent(&bench, &files.work, &["--name", "f1"]).await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    assert!(
+        bench.fakes.wait_ready(AGENT, 1, WAIT_BOUND),
+        "the agent runs"
+    );
+
+    let on_file = file_agent(&bench, &files.file, &[]).await;
+    assert_eq!(on_file.code, 1, "{}", on_file.stderr);
+    assert_eq!(
+        on_file.stderr.lines().collect::<Vec<_>>(),
+        vec![format!("error: {} is not a folder", files.file.display())]
+    );
+    let on_missing = file_agent(&bench, &files.missing, &[]).await;
+    assert_eq!(on_missing.code, 1, "{}", on_missing.stderr);
+    assert_eq!(
+        on_missing.stderr.lines().collect::<Vec<_>>(),
+        vec![format!(
+            "error: {} does not exist on the target point",
+            files.missing.display()
+        )]
+    );
+
+    let names: Vec<String> = bench.list_json().await["sessions"]
+        .as_array()
+        .expect("the list holds sessions")
+        .iter()
+        .filter_map(|row| row["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(names, vec!["f1".to_string()]);
+    assert_eq!(bench.fakes.starts(AGENT).len(), 1, "one fixture start");
+    assert_eq!(
+        log.lines_with("agent session start").len(),
+        1,
+        "one session start: {:?}",
+        log.lines_with("session start")
+    );
+    assert!(log.lines_with("terminal session start").is_empty());
+}
