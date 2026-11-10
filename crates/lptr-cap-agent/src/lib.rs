@@ -284,6 +284,14 @@ impl AgentService {
         *self.search.lock().unwrap_or_else(PoisonError::into_inner) = Some(env);
     }
 
+    /// The git of the branch step: the `PATH` of the next search.
+    ///
+    /// The Service runs the `git` of its own search path. A host that set
+    /// another search with [`AgentService::set_search`] gets its `PATH`.
+    pub fn git(&self) -> git::Git {
+        git::Git::new(self.search().path_var)
+    }
+
     /// The environment of the next search.
     fn search(&self) -> SearchEnv {
         self.search

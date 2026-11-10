@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lptr_cap_agent::agent_msg::{self, AgentMsg, SessionEnd};
+use lptr_cap_agent::git::GitError;
 use lptr_cap_agent::launch::{self, Launch, LaunchError};
 use lptr_cap_agent::model::{AgentEntry, AgentType};
 use lptr_cap_agent::records::{
@@ -127,6 +128,15 @@ impl From<AgentError> for Refusal {
 impl From<RecordError> for Refusal {
     fn from(error: RecordError) -> Self {
         Self::with(ERR_INTERNAL, error.to_string())
+    }
+}
+
+impl From<GitError> for Refusal {
+    fn from(error: GitError) -> Self {
+        Self {
+            code: error.code().to_string(),
+            detail: error.detail(),
+        }
     }
 }
 
@@ -406,12 +416,16 @@ impl AgentSessions {
         let entry = self.agent.entry(&request.agent).await?;
         let path = self.available_path(&entry).await?;
         let cwd = checked_cwd(&request.cwd).await?;
-        // The checkout of a branch comes with the branch story. Until
-        // then a start names the current branch alone.
-        if request.branch.is_some() {
-            return Err(Refusal::with(ERR_INVALID_PARAMS, "branch"));
-        }
-        let branch = lptr_cap_agent::git::current_branch(&cwd).await;
+        // The branch step: a checkout of the named branch, else a read
+        // of the current branch that never fails the start.
+        let git = self.agent.git();
+        let branch = match request.branch {
+            Some(branch) => {
+                git.check_out(&cwd, &branch).await?;
+                Some(branch)
+            }
+            None => git.current_branch(&cwd).await,
+        };
         let native_id = launch::fresh_native_id(&entry.agent_type);
         let program = launch::start_form(&entry, &path, native_id.as_deref())?;
         let records = self.reconcile().await?;
@@ -681,7 +695,7 @@ impl AgentSessions {
         let path = self.available_path(&entry).await?;
         let program = launch::resume_form(&entry, &path, &native_id)?;
         let cwd = checked_cwd(&record.directory).await?;
-        let branch = lptr_cap_agent::git::current_branch(&cwd).await;
+        let branch = self.agent.git().current_branch(&cwd).await;
         let launched = self
             .launch_pane(
                 controller,

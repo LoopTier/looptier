@@ -158,7 +158,7 @@ impl AgentError {
 }
 
 /// Cut a detail text to [`MAX_DETAIL_BYTES`] at a character boundary.
-fn cut_detail(mut text: String) -> String {
+pub(crate) fn cut_detail(mut text: String) -> String {
     if text.len() <= MAX_DETAIL_BYTES {
         return text;
     }
