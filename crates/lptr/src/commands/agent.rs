@@ -136,6 +136,13 @@ pub enum AgentAction {
         #[arg(long, value_name = "name")]
         network: Option<String>,
     },
+    /// The Agent sessions of a Point.
+    ///
+    /// Example: `lptr agent session new <point> --agent codex-work --cwd /src -d`.
+    Session {
+        #[command(subcommand)]
+        action: crate::commands::agent_session::AgentSessionAction,
+    },
     /// Remove an Agent from a Point.
     ///
     /// Example: `lptr agent remove codex-work`.
@@ -231,6 +238,9 @@ pub type Usage = fn(&str, String) -> !;
 /// Run one `agent` action and return the exit code.
 pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) -> i32 {
     match action {
+        AgentAction::Session { action } => {
+            crate::commands::agent_session::run(cat, data_dir, action, usage)
+        }
         AgentAction::List {
             point,
             network,
@@ -474,7 +484,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
 }
 
 /// The Point of one command.
-enum Target {
+pub(crate) enum Target {
     /// No source names a Point: the command runs on this Point.
     Own,
     /// A source names a Point.
@@ -483,7 +493,7 @@ enum Target {
 
 impl Target {
     /// The Point value of the IPC params; none for this Point.
-    fn value(&self) -> Option<String> {
+    pub(crate) fn value(&self) -> Option<String> {
         match self {
             Target::Own => None,
             Target::Point(point) => Some(point.value.clone()),
@@ -496,7 +506,7 @@ impl Target {
 /// The positional value wins, then `LPTR_POINT`, then the default Point
 /// of the config. Without any of them the command runs on this Point.
 /// Another failure prints its line and gives code 1.
-fn target(cat: &Catalog, positional: Option<String>) -> Result<Target, i32> {
+pub(crate) fn target(cat: &Catalog, positional: Option<String>) -> Result<Target, i32> {
     match defaults::resolve_point_here(positional) {
         Ok(point) => {
             point.announce(cat);
@@ -692,7 +702,7 @@ fn parse_env(
 ///
 /// A failure prints its error line with the line of the Point source,
 /// and gives code 1.
-fn fetch<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+pub(crate) fn fetch<P: serde::Serialize, R: serde::de::DeserializeOwned>(
     cat: &Catalog,
     data_dir: &Path,
     target: &Target,
@@ -721,7 +731,7 @@ fn fetch<P: serde::Serialize, R: serde::de::DeserializeOwned>(
 }
 
 /// Send one request, print its result with `print`, and give the code.
-fn call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+pub(crate) fn call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
     cat: &Catalog,
     data_dir: &Path,
     target: &Target,
@@ -980,6 +990,7 @@ pub fn localize_help(group: clap::Command, cat: &Catalog) -> clap::Command {
                 "`lptr agent set codex-work --profile home`",
             ),
             "remove" => ("msg-agent-remove-help", "`lptr agent remove codex-work`"),
+            "session" => return crate::commands::agent_session::localize_help(action, cat),
             _ => return action,
         };
         let about = cat.get(about);

@@ -2598,14 +2598,20 @@ fn agent_usage(action: &str, message: String) -> ! {
 
 /// Stop one action of a command group with a usage error in the clap
 /// format, code 2.
+///
+/// `action` names one action, or a nested group and its action with one
+/// space between them, such as `session new`.
 fn action_usage(group: &str, action: &str, message: String) -> ! {
     use clap::CommandFactory;
     let mut root = Cli::command();
     root.build();
-    match root
-        .find_subcommand_mut(group)
-        .and_then(|group| group.find_subcommand_mut(action))
-    {
+    let found = action
+        .split(' ')
+        .try_fold(root.find_subcommand_mut(group), |command, name| {
+            Some(command?.find_subcommand_mut(name))
+        })
+        .flatten();
+    match found {
         Some(command) => command
             .error(clap::error::ErrorKind::InvalidValue, message)
             .exit(),
@@ -2783,7 +2789,7 @@ fn cmd_terminal_attach(
     runtime.block_on(lptr::attach::run(
         cat,
         data_dir,
-        point,
+        Some(point),
         network,
         target,
         detach_keys,
@@ -2912,7 +2918,11 @@ fn cmd_terminal_control(
         }
     };
     runtime.block_on(lptr::attach::control::run(
-        cat, data_dir, point, network, session,
+        cat,
+        data_dir,
+        Some(point),
+        network,
+        lptr::attach::Target::Existing { session },
     ))
 }
 

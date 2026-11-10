@@ -1,6 +1,7 @@
 //! CLI command handlers.
 
 pub mod agent;
+pub mod agent_session;
 pub mod clipboard;
 pub mod control;
 pub mod files;

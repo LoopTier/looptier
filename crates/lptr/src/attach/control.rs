@@ -46,14 +46,14 @@ use data_encoding::BASE64;
 use lptr_cap_terminal::session_msg::{
     ERR_CONTROL_CLIENT, Joined, ScrollbackAnswer, ScrollbackError, ScrollbackJoin, SessionMsg,
 };
-use lptr_ipc::{CMD_TERMINAL_ATTACH, ServerMsg, TerminalAttachParams, encode_body};
+use lptr_ipc::ServerMsg;
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::{
-    DETACH_BOUND, EndSignals, Outbox, Outcome, WriterTask, finish, report, stream_error,
-    wait_attached, write_messages,
+    DETACH_BOUND, EndSignals, Outbox, Outcome, Target, WriterTask, finish, report, stream_error,
+    wait_attached, wait_resumed, write_messages,
 };
 use crate::client::{self, ClientError};
 use crate::defaults::ResolvedPoint;
@@ -816,21 +816,19 @@ fn print_lines() -> io::Result<(mpsc::Sender<String>, oneshot::Receiver<io::Resu
 /// end of the session give the exit code 0. A failure gives 1, a stopped
 /// Service gives 3, and a signal gives 1. Every line that the client
 /// rendered reaches the output before the end, unless a signal ends it.
+///
+/// `target` is a running terminal session or an Agent session. `point`
+/// is none for an Agent session of the own Point.
 pub async fn run(
     cat: &Catalog,
     data_dir: &Path,
-    point: &ResolvedPoint,
+    point: Option<&ResolvedPoint>,
     network: Option<String>,
-    session: String,
+    target: Target,
 ) -> i32 {
-    let params = match encode_body(&TerminalAttachParams {
-        point: point.value.clone(),
-        session,
-        cols: None,
-        rows: None,
-        control: true,
-        network,
-    }) {
+    let reads_resumed = target.reads_resumed();
+    let (cmd, params) = target.request(point.map(|point| point.value.clone()), network, None, true);
+    let params = match params {
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
     };
@@ -838,15 +836,23 @@ pub async fn run(
         Ok(connection) => connection,
         Err(error) => return report(cat, &error),
     };
-    if let Err(error) = client::send_request(&mut writer, CMD_TERMINAL_ATTACH, &params).await {
+    if let Err(error) = client::send_request(&mut writer, cmd, &params).await {
         return report(cat, &error);
     }
     let mut server = client::spawn_server_reader(reader);
-    let joined = match wait_attached(&mut server, |_| {}).await {
+    let joined = async {
+        if reads_resumed {
+            wait_resumed(&mut server).await?;
+        }
+        wait_attached(&mut server, |_| {}).await
+    };
+    let joined = match joined.await {
         Ok(joined) => joined,
         Err(error) => {
             let code = report(cat, &error);
-            point.print_error_note(cat, &error);
+            if let Some(point) = point {
+                point.print_error_note(cat, &error);
+            }
             return code;
         }
     };

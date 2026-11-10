@@ -1,4 +1,8 @@
-//! The attach client of `terminal new` and `terminal attach`.
+//! The attach client of `terminal new` and `terminal attach`, and of
+//! `agent session new` and `agent session attach`.
+//!
+//! An Agent session attach first reads one update: the `resumed` answer
+//! of the Target. The attach flow of a terminal session then follows.
 //!
 //! The client puts the local terminal in raw mode, keeps a replica of the
 //! pane grid, and draws each change from that replica. The keys of the
@@ -32,8 +36,10 @@ use std::time::Duration;
 use lptr_cap_terminal::config::{KEY_DETACH_KEYS, TerminalConfig};
 use lptr_cap_terminal::session_msg::{self, SessionMsg};
 use lptr_ipc::{
-    CMD_TERMINAL_ATTACH, CMD_TERMINAL_NEW, EXIT_CODE_ERROR, EXIT_CODE_STOPPED, ServerMsg,
-    TerminalAttachParams, TerminalNewParams, encode_body,
+    AgentSessionAttachParams, AgentSessionNewParams, AgentSessionResumed, CMD_AGENT_SESSION_ATTACH,
+    CMD_AGENT_SESSION_NEW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_NEW, EXIT_CODE_ERROR,
+    EXIT_CODE_STOPPED, ServerMsg, TerminalAttachParams, TerminalNewParams, decode_body,
+    encode_body,
 };
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
@@ -127,6 +133,105 @@ pub enum Target {
         /// The selector: a session name, or `$` and a session ID.
         session: String,
     },
+    /// Start an Agent session and attach to it.
+    AgentNew {
+        /// The Agent ID.
+        agent: String,
+        /// The absolute session directory on the Point.
+        cwd: String,
+        /// The branch to check out first.
+        branch: Option<String>,
+        /// The LoopTier name.
+        name: Option<String>,
+    },
+    /// Attach to an Agent session. An ended session starts again with
+    /// the resume form of its type.
+    AgentExisting {
+        /// The selector: a name, `$` and the LoopTier ID, or `@` and a
+        /// native session ID.
+        session: String,
+        /// The Agent of an `@` selector.
+        agent: Option<String>,
+    },
+}
+
+impl Target {
+    /// Whether the first update of the attach is the `resumed` answer of
+    /// an Agent session.
+    fn reads_resumed(&self) -> bool {
+        matches!(self, Target::AgentNew { .. } | Target::AgentExisting { .. })
+    }
+
+    /// The command and the params of the attach request.
+    ///
+    /// `point` is the Point value; none names the own Point of an Agent
+    /// session. A terminal command always names a Point.
+    fn request(
+        self,
+        point: Option<String>,
+        network: Option<String>,
+        size: Option<(u16, u16)>,
+        control: bool,
+    ) -> (&'static str, Result<Vec<u8>, lptr_ipc::CodecError>) {
+        let (cols, rows) = size.unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+        match self {
+            Target::New { name, cwd, shell } => (
+                CMD_TERMINAL_NEW,
+                encode_body(&TerminalNewParams {
+                    point: point.unwrap_or_default(),
+                    name,
+                    cwd,
+                    shell,
+                    cols,
+                    rows,
+                    attach: true,
+                    network,
+                }),
+            ),
+            Target::Existing { session } => (
+                CMD_TERMINAL_ATTACH,
+                encode_body(&TerminalAttachParams {
+                    point: point.unwrap_or_default(),
+                    session,
+                    cols: size.map(|size| size.0),
+                    rows: size.map(|size| size.1),
+                    control,
+                    network,
+                }),
+            ),
+            Target::AgentNew {
+                agent,
+                cwd,
+                branch,
+                name,
+            } => (
+                CMD_AGENT_SESSION_NEW,
+                encode_body(&AgentSessionNewParams {
+                    point,
+                    agent,
+                    cwd,
+                    branch,
+                    name,
+                    cols,
+                    rows,
+                    attach: true,
+                    network,
+                }),
+            ),
+            Target::AgentExisting { session, agent } => (
+                CMD_AGENT_SESSION_ATTACH,
+                encode_body(&AgentSessionAttachParams {
+                    point,
+                    session,
+                    agent,
+                    cols: size.map(|size| size.0),
+                    rows: size.map(|size| size.1),
+                    control,
+                    network,
+                }),
+            ),
+        }
+    }
 }
 
 /// How an attach ended.
@@ -151,11 +256,12 @@ enum Outcome {
 /// Run one attach and return the exit code of the command.
 ///
 /// `detach_keys` is the value of the `--detach-keys` flag. The command
-/// line checked its format.
+/// line checked its format. `point` is none for an Agent session of the
+/// own Point.
 pub async fn run(
     cat: &Catalog,
     data_dir: &Path,
-    point: &ResolvedPoint,
+    point: Option<&ResolvedPoint>,
     network: Option<String>,
     target: Target,
     detach_keys: Option<String>,
@@ -173,32 +279,9 @@ pub async fn run(
         Err(code) => return code,
     };
     let (cols, rows) = raw::terminal_size(1).unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
-    let (cmd, params) = match target {
-        Target::New { name, cwd, shell } => (
-            CMD_TERMINAL_NEW,
-            encode_body(&TerminalNewParams {
-                point: point.value.clone(),
-                name,
-                cwd,
-                shell,
-                cols,
-                rows,
-                attach: true,
-                network: network.clone(),
-            }),
-        ),
-        Target::Existing { session } => (
-            CMD_TERMINAL_ATTACH,
-            encode_body(&TerminalAttachParams {
-                point: point.value.clone(),
-                session,
-                cols: Some(cols),
-                rows: Some(rows),
-                control: false,
-                network: network.clone(),
-            }),
-        ),
-    };
+    let reads_resumed = target.reads_resumed();
+    let point_value = point.map(|point| point.value.clone());
+    let (cmd, params) = target.request(point_value, network, Some((cols, rows)), false);
     let params = match params {
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
@@ -215,16 +298,23 @@ pub async fn run(
     let mut log = EventLog::open();
 
     // The start of the attach: the session starts, then the client joins.
-    let joined = match wait_attached(&mut server, |message| {
-        log.record(message);
-        replica.take(message);
-    })
-    .await
-    {
+    let joined = async {
+        if reads_resumed {
+            wait_resumed(&mut server).await?;
+        }
+        wait_attached(&mut server, |message| {
+            log.record(message);
+            replica.take(message);
+        })
+        .await
+    };
+    let joined = match joined.await {
         Ok(joined) => joined,
         Err(error) => {
             let code = report(cat, &error);
-            point.print_error_note(cat, &error);
+            if let Some(point) = point {
+                point.print_error_note(cat, &error);
+            }
             return code;
         }
     };
@@ -270,6 +360,32 @@ pub async fn run(
     drop(writer_task);
     drop(raw_mode);
     finish(cat, outcome, &shown_name)
+}
+
+/// Wait for the `resumed` answer of an Agent session attach.
+///
+/// The answer is the first update. A refusal of the Service or the
+/// Target gives its error. The wait has the bound [`attach_bound`].
+pub(crate) async fn wait_resumed(
+    server: &mut mpsc::Receiver<Result<ServerMsg, ClientError>>,
+) -> Result<AgentSessionResumed, ClientError> {
+    let bound = attach_bound();
+    let message = tokio::time::timeout(bound, server.recv())
+        .await
+        .map_err(|_| ClientError::NoReply(bound.as_secs()))?;
+    match message {
+        Some(Ok(ServerMsg::Update { body })) => {
+            decode_body(&body).map_err(|error| ClientError::Protocol(error.to_string()))
+        }
+        Some(Ok(ServerMsg::Final {
+            error: Some(error), ..
+        })) => Err(ClientError::IpcError(error)),
+        Some(Ok(ServerMsg::Final { .. })) => {
+            Err(ClientError::Protocol("an empty reply".to_string()))
+        }
+        Some(Err(error)) => Err(stream_error(error)),
+        None => Err(ClientError::ServiceStopped),
+    }
 }
 
 /// Wait for the attach answer of the Target.

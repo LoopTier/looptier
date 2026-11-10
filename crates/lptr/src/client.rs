@@ -325,6 +325,15 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         CMD_AGENT_LIST | CMD_AGENT_SHOW | CMD_AGENT_ADD | CMD_AGENT_SET | CMD_AGENT_REMOVE => {
             Some(FILES_FIRST_READ_TIMEOUT_SECS)
         }
+        // An Agent session command opens its stream on the path of a
+        // terminal command. Its start waits for the holder.
+        CMD_AGENT_SESSION_NEW
+        | CMD_AGENT_SESSION_ATTACH
+        | CMD_AGENT_SESSION_LIST
+        | CMD_AGENT_SESSION_SHOW
+        | CMD_AGENT_SESSION_SEND
+        | CMD_AGENT_SESSION_INTERRUPT
+        | CMD_AGENT_SESSION_STOP => Some(TERMINAL_FIRST_READ_TIMEOUT_SECS),
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
 }
