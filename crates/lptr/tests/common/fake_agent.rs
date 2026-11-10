@@ -6,9 +6,14 @@
 //! start it records its process ID, its arguments, and its variables in
 //! `record.txt` of its state folder. It writes one store entry in the
 //! layout of its type. It then sets its pty raw, prints `ready`, and reads
-//! one byte at a time. Each byte goes to `keys.txt` as two hex digits. A
-//! CR prints the line that it read. The interrupt key of its type prints
-//! `interrupted`. The stop key of its type ends it with code 0. The
+//! one byte at a time. Each byte goes to `keys.txt` as two hex digits.
+//! `key-times.txt` holds the same digits with the time of the read in
+//! seconds, from `EPOCHREALTIME` of bash 5. A CR prints the line that it
+//! read. The interrupt key of its type prints `interrupted`. The OpenCode
+//! script takes a lone Esc as the first half: it prints `esc again to
+//! interrupt`, and a second lone Esc within 5 s prints `interrupted`. Two
+//! Esc bytes in one write print nothing. The stop key of its type ends it
+//! with code 0. The
 //! bracketed paste markers switch the paste mode, and a CR inside a paste
 //! stays in the line.
 //!
@@ -23,8 +28,9 @@
 //! `read -n 1 -d ''` in place of `read -N 1`, so bash 3.2 of macOS reads
 //! them too. The read of the byte after an Esc has a bound of 0.2 s.
 //! bash 3.2 takes whole seconds for that bound, and its `$!` of a process
-//! substitution is unverified. The Mac phase of the iteration checks the
-//! fixture there.
+//! substitution is unverified. bash 3.2 has no `EPOCHREALTIME`, so its
+//! key times are empty. The Mac phase of the iteration checks the fixture
+//! there.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -88,6 +94,15 @@ impl FakeType {
         match self {
             FakeType::Custom => b"\x03",
             _ => b"\x1b",
+        }
+    }
+
+    /// The number of interrupt key writes that stop a turn: two for
+    /// OpenCode, one for every other type.
+    pub fn interrupt_writes(self) -> usize {
+        match self {
+            FakeType::Opencode => 2,
+            _ => 1,
         }
     }
 
@@ -211,6 +226,30 @@ impl FakeAgent {
     /// The hex digits of every key that a script read, in order.
     pub fn keys(&self, name: &str) -> Vec<String> {
         std::fs::read_to_string(self.state_of(name).join("keys.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Every key that a script read, with the time of its read in
+    /// seconds. A shell without `EPOCHREALTIME` gives no time.
+    pub fn key_times(&self, name: &str) -> Vec<(String, Option<f64>)> {
+        std::fs::read_to_string(self.state_of(name).join("key-times.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let (hex, time) = line.split_once(' ').unwrap_or((line, ""));
+                (hex.to_string(), time.trim().parse().ok())
+            })
+            .collect()
+    }
+
+    /// The lines that a script printed to its pty, from `printed.txt` of
+    /// its state folder. A typed line reads `line <text>`, with `\n` for
+    /// each line feed of a paste.
+    pub fn printed(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.state_of(name).join("printed.txt"))
             .unwrap_or_default()
             .lines()
             .map(str::to_string)
@@ -514,6 +553,99 @@ impl AgentBench {
     }
 }
 
+/// One `agent session attach --control` process with a reader thread.
+#[allow(dead_code)]
+pub struct ControlClient {
+    /// The process.
+    child: std::process::Child,
+    /// The standard input; its close detaches.
+    stdin: Option<std::process::ChildStdin>,
+    /// The lines of the standard output.
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+#[allow(dead_code)]
+impl ControlClient {
+    /// Start a control client of the Controller of a bench.
+    pub fn spawn(bench: &AgentBench, session: &str) -> Self {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        command
+            .args(["agent", "session", "attach", "--control"])
+            .arg(bench.prefix())
+            .arg(session)
+            .env("LPTR_DATA_DIR", bench.fixture.controllers[0].dir())
+            .env(CONFIG_DIR_VAR, bench.config())
+            .env_remove("LPTR_POINT")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("the lptr binary must start");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("the output pipe");
+        let (lines_tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if lines_tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    /// The `type` of the next JSON line, within a bound.
+    pub fn next_type(&self) -> Option<String> {
+        self.next_json()?["type"].as_str().map(str::to_string)
+    }
+
+    /// The next JSON line, within a bound.
+    pub fn next_json(&self) -> Option<serde_json::Value> {
+        let line = self.lines.recv_timeout(BENCH_BOUND).ok()?;
+        Some(serde_json::from_str(&line).expect("each line is JSON"))
+    }
+
+    /// Read lines until an `output` event holds `text`, within a bound.
+    pub fn wait_output(&self, text: &str) -> bool {
+        let deadline = Instant::now() + BENCH_BOUND;
+        let mut seen = String::new();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(line) = self.lines.recv_timeout(left) else {
+                return false;
+            };
+            let json: serde_json::Value = serde_json::from_str(&line).expect("each line is JSON");
+            if json["type"] == "output" {
+                seen.push_str(json["data"].as_str().unwrap_or_default());
+                if seen.contains(text) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Close the input, which detaches, and wait for the exit code.
+    pub fn detach(mut self) -> Option<i32> {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + BENCH_BOUND;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        None
+    }
+}
+
 impl Drop for AgentBench {
     fn drop(&mut self) {
         // The holder ends first: its panes close, and each fake agent
@@ -621,13 +753,21 @@ stty raw -echo
 exec 3< <(exec cat)
 reader=$!
 trap 'kill "$reader" 2>/dev/null' EXIT
-printf 'ready\r\n'
+# The key files stay open, so a read of many keys opens no file per key.
+exec 4>> "$state/keys.txt" 5>> "$state/key-times.txt" 6>> "$state/printed.txt"
+say() {
+  printf '%s\r\n' "$1"
+  printf '%s\n' "$1" >&6
+}
+say ready
 echo ready >> "$state/ready"
 line=""
 paste=0
 ctrl_d=0
+esc_at=""
 record_key() {
-  printf '%02x\n' "'$1" >> "$state/keys.txt"
+  printf '%02x\n' "'$1" >&4
+  printf '%02x %s\n' "'$1" "${EPOCHREALTIME-}" >&5
 }
 while IFS= read -r -n 1 -d '' -u 3 key; do
   record_key "$key"
@@ -648,11 +788,19 @@ while IFS= read -r -n 1 -d '' -u 3 key; do
             201~) paste=0 ;;
           esac
         fi
+      elif [ "$type" = opencode ]; then
+        if [ -n "$esc_at" ] && [ $((SECONDS - esc_at)) -le 5 ]; then
+          say interrupted
+          esc_at=""
+        else
+          say 'esc again to interrupt'
+          esc_at=$SECONDS
+        fi
       elif [ "$interrupt" = 1b ]; then
-        printf 'interrupted\r\n'
+        say interrupted
       fi ;;
     $'\x03')
-      if [ "$interrupt" = 03 ]; then printf 'interrupted\r\n'; fi ;;
+      if [ "$interrupt" = 03 ]; then say interrupted; fi ;;
     $'\x04')
       ctrl_d=$((ctrl_d + 1))
       case "$type" in
@@ -668,6 +816,7 @@ while IFS= read -r -n 1 -d '' -u 3 key; do
           exit 0
         fi
         printf '%s\r\n' "${line//$'\n'/$'\r\n'}"
+        printf 'line %s\n' "${line//$'\n'/\\n}" >&6
         line=""
       fi ;;
     *)

@@ -1,0 +1,566 @@
+//! Command-line cases of `agent session send` and `agent session
+//! interrupt`.
+//!
+//! One Target and one Controller run inside the test process. The test
+//! starts the session holder of the Target with a temporary `HOME`. Each
+//! Agent runs a fake agent script of `common::fake_agent`. The keys file
+//! of a script gives the bytes that reached its pane, in order.
+
+mod common;
+
+use std::io::Write;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use common::fake_agent::{AgentBench as Bench, ControlClient, FakeType, Hup};
+use common::log_sink::LogSink;
+use common::services::{Fixture, Guard, Output, wait_for_output};
+
+/// The bound of one wait of a case.
+const WAIT_BOUND: Duration = Duration::from_secs(20);
+
+/// The bound of `send` and `interrupt` on a reachable Point.
+const COMMAND_BOUND: Duration = Duration::from_secs(5);
+
+/// The variable of the CLI config folder.
+const CONFIG_DIR_VAR: &str = "LPTR_CONFIG_DIR";
+
+/// The hex digits of the paste start marker `ESC [ 200 ~`.
+const PASTE_START: [&str; 6] = ["1b", "5b", "32", "30", "30", "7e"];
+
+/// The hex digits of the paste end marker `ESC [ 201 ~`.
+const PASTE_END: [&str; 6] = ["1b", "5b", "32", "30", "31", "7e"];
+
+/// The hex digits of a run of bytes.
+fn hex(bytes: &[u8]) -> Vec<String> {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The hex digits of a prompt in the paste form with the Enter key.
+fn pasted(prompt: &[u8]) -> Vec<String> {
+    let mut keys: Vec<String> = PASTE_START.iter().map(|key| key.to_string()).collect();
+    keys.extend(hex(prompt));
+    keys.extend(PASTE_END.iter().map(|key| key.to_string()));
+    keys.push("0d".to_string());
+    keys
+}
+
+/// Wait until a check passes, with a bound.
+fn wait_until(bound: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    check()
+}
+
+/// Run one command on the Controller and measure its time.
+async fn timed(bench: &Bench, args: &[&str]) -> (Output, Duration) {
+    let started = Instant::now();
+    let output = bench.on_controller(args).await;
+    (output, started.elapsed())
+}
+
+/// Run one `lptr` command against a data directory with bytes on its
+/// standard input, and measure its time.
+async fn with_stdin(
+    data_dir: &Path,
+    config: &Path,
+    args: &[&str],
+    input: Vec<u8>,
+) -> (Output, Duration) {
+    let mut command = Fixture::command(data_dir, "C");
+    command
+        .env(CONFIG_DIR_VAR, config)
+        .env_remove("LPTR_POINT")
+        .stdin(Stdio::piped())
+        .args(args);
+    let started = Instant::now();
+    let mut child = command.spawn().expect("the lptr binary must start");
+    let mut stdin = child.stdin.take().expect("the input pipe");
+    // A command that refuses early closes its end; the write then fails.
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let output = wait_for_output(Guard::new(child)).await;
+    let elapsed = started.elapsed();
+    let _ = writer.join();
+    (output, elapsed)
+}
+
+/// Add one Agent of a type, start its session with `-d`, and wait until
+/// its fake agent is ready.
+async fn start(bench: &Bench, agent: &str, kind: FakeType, name: &str) {
+    bench.add(agent, kind, Hup::Default).await;
+    let work = bench.folder(&format!("{agent}-work"));
+    bench.new_detached(agent, name, &work).await;
+    assert!(
+        bench.fakes.wait_ready(agent, 1, WAIT_BOUND),
+        "{agent} starts"
+    );
+}
+
+/// The ID of the Agent of one type in a case of every type.
+fn agent_of(kind: FakeType) -> String {
+    format!("{}-1", kind.word())
+}
+
+/// The session name of the Agent of one type in a case of every type.
+fn session_of(kind: FakeType) -> String {
+    format!("task-{}", kind.word())
+}
+
+/// One line reaches the agent as keys and Enter, with no attach.
+///
+/// A control client is attached to the Claude Code session `task-1`.
+/// `send <point> task-1 "run the tests"` exits 0 within 5 s and prints the
+/// byte count 14. `keys.txt` holds the bytes of the text, then `0d`, and
+/// nothing else. The control client gets the echoed line as `output`.
+/// `show` reads one attached client: the send added none. An empty
+/// prompt sends `0d` alone.
+///
+/// Falsification: let `prompt_keys` of `launch.rs` leave out the Enter
+/// key. `keys.txt` then ends without `0d`, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_one_line_reaches_the_agent() {
+    let bench = Bench::start().await;
+    start(&bench, "claude-1", FakeType::Claude, "task-1").await;
+    let control = ControlClient::spawn(&bench, "task-1");
+    assert_eq!(control.next_type().as_deref(), Some("attached"));
+    let prefix = bench.prefix();
+
+    let (sent, took) = timed(
+        &bench,
+        &[
+            "agent",
+            "session",
+            "send",
+            &prefix,
+            "task-1",
+            "run the tests",
+        ],
+    )
+    .await;
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+    assert!(took < COMMAND_BOUND, "the send took {took:?}");
+    assert_eq!(sent.stdout_text().trim(), "sent 14 bytes");
+    let mut want = hex(b"run the tests");
+    want.push("0d".to_string());
+    assert!(
+        wait_until(WAIT_BOUND, || bench.fakes.keys("claude-1") == want),
+        "the keys: {:?}",
+        bench.fakes.keys("claude-1")
+    );
+    assert!(
+        control.wait_output("run the tests"),
+        "the control client sees the echo"
+    );
+    let shown = bench
+        .on_controller(&["agent", "session", "show", &prefix, "task-1", "--json"])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+    assert_eq!(shown["attached"], 1, "the send added no client: {shown}");
+
+    let (empty, _) = timed(&bench, &["agent", "session", "send", &prefix, "task-1", ""]).await;
+    assert_eq!(empty.code, 0, "{}", empty.stderr);
+    assert_eq!(empty.stdout_text().trim(), "sent 1 bytes");
+    want.push("0d".to_string());
+    assert!(
+        wait_until(WAIT_BOUND, || bench.fakes.keys("claude-1") == want),
+        "the empty prompt sends Enter alone: {:?}",
+        bench.fakes.keys("claude-1")
+    );
+    assert_eq!(control.detach(), Some(0));
+}
+
+/// A prompt from the standard input takes the paste form.
+///
+/// For each type, `send --stdin` with three lines gives the start marker,
+/// the bytes, the end marker, and `0d`. The fake agent prints one prompt
+/// of three lines. A one-line prompt from the standard input takes the
+/// paste form too. A prompt with `--stdin` is a usage error, exit 2.
+///
+/// Falsification: let the command line send `paste: false` for a prompt
+/// from the standard input. The one-line prompt then has no markers, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stdin_prompt_uses_the_paste_form() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let config = bench.config();
+    let controller = bench.fixture.controllers[0].dir().to_path_buf();
+    for kind in FakeType::ALL {
+        let (agent, name) = (agent_of(kind), session_of(kind));
+        start(&bench, &agent, kind, &name).await;
+        let three = b"one\ntwo\nthree".to_vec();
+        let (sent, took) = with_stdin(
+            &controller,
+            &config,
+            &["agent", "session", "send", &prefix, &name, "--stdin"],
+            three.clone(),
+        )
+        .await;
+        assert_eq!(sent.code, 0, "{agent}: {}", sent.stderr);
+        assert!(took < COMMAND_BOUND, "{agent}: {took:?}");
+        let mut want = pasted(&three);
+        assert!(
+            wait_until(WAIT_BOUND, || bench.fakes.keys(&agent) == want),
+            "{agent}: {:?}",
+            bench.fakes.keys(&agent)
+        );
+        assert!(
+            wait_until(WAIT_BOUND, || bench
+                .fakes
+                .printed(&agent)
+                .contains(&"line one\\ntwo\\nthree".to_string())),
+            "{agent}: one prompt of three lines: {:?}",
+            bench.fakes.printed(&agent)
+        );
+
+        let (one, _) = with_stdin(
+            &controller,
+            &config,
+            &["agent", "session", "send", &prefix, &name, "--stdin"],
+            b"single".to_vec(),
+        )
+        .await;
+        assert_eq!(one.code, 0, "{agent}: {}", one.stderr);
+        want.extend(pasted(b"single"));
+        assert!(
+            wait_until(WAIT_BOUND, || bench.fakes.keys(&agent) == want),
+            "{agent}: a one-line prompt of stdin: {:?}",
+            bench.fakes.keys(&agent)
+        );
+    }
+    let (both, _) = with_stdin(
+        &controller,
+        &config,
+        &[
+            "agent",
+            "session",
+            "send",
+            &prefix,
+            "task-codex",
+            "x",
+            "--stdin",
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(both.code, 2, "{}", both.stderr);
+    assert!(
+        both.stderr
+            .contains("give the prompt as an argument or with --stdin, not both"),
+        "{}",
+        both.stderr
+    );
+}
+
+/// A prompt argument with a line feed takes the paste form.
+///
+/// For each type, `send "a\nb"` with a real line feed gives the start
+/// marker, `61 0a 62`, the end marker, and `0d`. The fake agent prints
+/// one prompt of two lines.
+///
+/// Falsification: let `prompt_keys` take the paste form only on the flag.
+/// The prompt then reaches the agent as two submits, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_with_a_line_feed_uses_the_paste_form() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    for kind in FakeType::ALL {
+        let (agent, name) = (agent_of(kind), session_of(kind));
+        start(&bench, &agent, kind, &name).await;
+        let (sent, took) = timed(
+            &bench,
+            &["agent", "session", "send", &prefix, &name, "a\nb"],
+        )
+        .await;
+        assert_eq!(sent.code, 0, "{agent}: {}", sent.stderr);
+        assert!(took < COMMAND_BOUND, "{agent}: {took:?}");
+        let want = pasted(b"a\nb");
+        assert!(
+            wait_until(WAIT_BOUND, || bench.fakes.keys(&agent) == want),
+            "{agent}: {:?}",
+            bench.fakes.keys(&agent)
+        );
+        assert!(
+            wait_until(WAIT_BOUND, || bench
+                .fakes
+                .printed(&agent)
+                .contains(&"line a\\nb".to_string())),
+            "{agent}: one prompt of two lines: {:?}",
+            bench.fakes.printed(&agent)
+        );
+    }
+}
+
+/// A prompt over the event cap crosses the holder in blocks, in order.
+///
+/// A prompt of 69 999 bytes of three-byte characters goes in by
+/// `send --stdin`. The fake agent gets every byte in order inside one
+/// paste pair, then `0d`. The command exits 0 within 5 s. The debug log
+/// of the Service holds one send line with three blocks of at most
+/// 32 768 bytes each. No log line holds a character of the prompt.
+///
+/// Falsification: let `send` of `agent_session.rs` write the key bytes
+/// as one block. The holder then refuses the input over its cap, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_prompt_is_split_on_a_character_edge() {
+    let sink = LogSink::install_with("info,lptr_daemon=debug");
+    let bench = Bench::start().await;
+    start(&bench, "codex-1", FakeType::Codex, "task-1").await;
+    let prompt = "あ".repeat(70_000 / 3).into_bytes();
+    assert_eq!(prompt.len(), 69_999);
+    let (sent, took) = with_stdin(
+        bench.fixture.controllers[0].dir(),
+        &bench.config(),
+        &[
+            "agent",
+            "session",
+            "send",
+            &bench.prefix(),
+            "task-1",
+            "--stdin",
+        ],
+        prompt.clone(),
+    )
+    .await;
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+    assert!(took < COMMAND_BOUND, "the send took {took:?}");
+    let want = pasted(&prompt);
+    assert_eq!(
+        sent.stdout_text().trim(),
+        format!("sent {} bytes", want.len())
+    );
+    assert!(
+        wait_until(Duration::from_secs(60), || bench
+            .fakes
+            .keys("codex-1")
+            .len()
+            >= want.len()),
+        "every byte arrives: {} of {}",
+        bench.fakes.keys("codex-1").len(),
+        want.len()
+    );
+    assert!(
+        bench.fakes.keys("codex-1") == want,
+        "the bytes arrive in order inside one paste pair"
+    );
+    let lines = sink.lines_with("agent session send");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let blocks: Vec<usize> = lines[0]
+        .split("blocks=[")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .map(|list| {
+            list.split(", ")
+                .map(|size| size.parse().expect("a block size"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(blocks.len(), 3, "{}", lines[0]);
+    assert!(blocks.iter().all(|size| *size <= 32_768), "{}", lines[0]);
+    assert_eq!(blocks.iter().sum::<usize>(), want.len());
+    assert!(
+        sink.lines_with("あ").is_empty(),
+        "no log line holds the prompt"
+    );
+}
+
+/// A prompt over 1 000 000 bytes is a usage error before any IPC call.
+///
+/// `send --stdin` with 1 000 001 bytes exits 2 with the `prompt_too_large`
+/// line. The keys of the fake agent stay as they were, and the debug log
+/// of the Service holds no send line. The same command against a data
+/// directory with no Service exits 2 as well: no IPC call ran.
+///
+/// Falsification: let the command line skip its bound check. The
+/// Controller then refuses the params with exit 1, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_over_the_bound_is_a_usage_error() {
+    let sink = LogSink::install_with("info,lptr_daemon=debug");
+    let bench = Bench::start().await;
+    start(&bench, "codex-1", FakeType::Codex, "task-1").await;
+    let prefix = bench.prefix();
+    let args = ["agent", "session", "send", &prefix, "task-1", "--stdin"];
+    let (refused, _) = with_stdin(
+        bench.fixture.controllers[0].dir(),
+        &bench.config(),
+        &args,
+        vec![b'x'; 1_000_001],
+    )
+    .await;
+    assert_eq!(refused.code, 2, "{}", refused.stderr);
+    assert!(
+        refused
+            .stderr
+            .contains("the prompt holds 1000000+ bytes; the limit is 1000000 bytes"),
+        "{}",
+        refused.stderr
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(bench.fakes.keys("codex-1").is_empty(), "no key arrived");
+    assert!(sink.lines_with("agent session send").is_empty());
+
+    let empty = tempfile::TempDir::new().expect("a data folder");
+    let (offline, _) =
+        with_stdin(empty.path(), &bench.config(), &args, vec![b'x'; 1_000_001]).await;
+    assert_eq!(offline.code, 2, "no IPC call: {}", offline.stderr);
+}
+
+/// `interrupt` sends the interrupt key of each type.
+///
+/// Each command exits 0 within 5 s. `keys.txt` ends with the interrupt
+/// key of the type: `1b` for Codex, Claude Code, and Pi, and `03` for a
+/// custom Agent. For OpenCode it ends with two reads of `1b` at least
+/// 250 ms apart. Each fake agent prints `interrupted`.
+///
+/// Falsification: set the pause of the OpenCode key to 0 in `launch.rs`.
+/// The two Esc bytes then arrive together, the fake prints no
+/// `interrupted`, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_sends_the_key_of_each_type() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    for kind in FakeType::ALL {
+        let (agent, name) = (agent_of(kind), session_of(kind));
+        start(&bench, &agent, kind, &name).await;
+        let (done, took) = timed(&bench, &["agent", "session", "interrupt", &prefix, &name]).await;
+        assert_eq!(done.code, 0, "{agent}: {}", done.stderr);
+        assert!(took < COMMAND_BOUND, "{agent}: {took:?}");
+        assert_eq!(done.stdout_text().trim(), "sent the interrupt key");
+        let key = kind.interrupt_hex().to_string();
+        let writes = kind.interrupt_writes();
+        assert!(
+            wait_until(WAIT_BOUND, || bench.fakes.keys(&agent).len() >= writes),
+            "{agent}: {:?}",
+            bench.fakes.keys(&agent)
+        );
+        assert_eq!(
+            bench.fakes.keys(&agent),
+            vec![key; writes],
+            "{agent}: the keys end with the interrupt key"
+        );
+        if kind == FakeType::Opencode {
+            let times = bench.fakes.key_times(&agent);
+            let (Some(first), Some(second)) = (times[0].1, times[1].1) else {
+                panic!("{agent}: each read has its time: {times:?}");
+            };
+            assert!(
+                second - first >= 0.25,
+                "{agent}: the reads are {:.3} s apart",
+                second - first
+            );
+        }
+        assert!(
+            wait_until(WAIT_BOUND, || bench
+                .fakes
+                .printed(&agent)
+                .contains(&"interrupted".to_string())),
+            "{agent}: {:?}",
+            bench.fakes.printed(&agent)
+        );
+    }
+}
+
+/// `interrupt` while the agent waits at its input still sends the key.
+///
+/// The fake agent of `task-1` waits at its input. `interrupt` exits 0,
+/// `keys.txt` holds the key, and `show` still reads `running`.
+///
+/// Falsification: let `interrupt` of `agent_session.rs` answer before the
+/// write. `keys.txt` then stays empty, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_while_idle_exits_zero() {
+    let bench = Bench::start().await;
+    start(&bench, "pi-1", FakeType::Pi, "task-1").await;
+    let prefix = bench.prefix();
+    let (done, took) = timed(
+        &bench,
+        &["agent", "session", "interrupt", &prefix, "task-1"],
+    )
+    .await;
+    assert_eq!(done.code, 0, "{}", done.stderr);
+    assert!(took < COMMAND_BOUND, "{took:?}");
+    assert_eq!(bench.fakes.keys("pi-1"), ["1b"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let shown = bench
+        .on_controller(&["agent", "session", "show", &prefix, "task-1", "--json"])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+    assert_eq!(shown["state"], "running", "{shown}");
+}
+
+/// `send` and `interrupt` on an ended session name `attach`.
+///
+/// The fake agent of `task-1` exits on its stop key, and `list` reads
+/// `ended`. `send task-1 "x"` and `interrupt task-1` each exit 1 with the
+/// `session_ended` line, which names `lptr agent session attach`. The
+/// record stays `ended`, the fake agent started once, and `process list
+/// --type agent` is empty.
+///
+/// Falsification: let `running` of `agent_session.rs` take a record with
+/// no process as running. The commands then reach no pane and fail with
+/// another line, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_on_an_ended_session_names_attach() {
+    let bench = Bench::start().await;
+    start(&bench, "codex-1", FakeType::Codex, "task-1").await;
+    let prefix = bench.prefix();
+    let (quit, _) = timed(
+        &bench,
+        &["agent", "session", "send", &prefix, "task-1", "/quit"],
+    )
+    .await;
+    assert_eq!(quit.code, 0, "{}", quit.stderr);
+    let mut ended = false;
+    let deadline = Instant::now() + WAIT_BOUND;
+    while Instant::now() < deadline {
+        if bench
+            .row("task-1")
+            .await
+            .is_some_and(|row| row["state"] == "ended")
+        {
+            ended = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ended, "the list reads ended");
+
+    for args in [
+        vec!["agent", "session", "send", &prefix, "task-1", "x"],
+        vec!["agent", "session", "interrupt", &prefix, "task-1"],
+    ] {
+        let (refused, _) = timed(&bench, &args).await;
+        assert_eq!(refused.code, 1, "{args:?}: {}", refused.stderr);
+        assert!(
+            refused.stderr.contains(
+                "the agent of this session ended; start it again with: lptr agent session attach"
+            ),
+            "{args:?}: {}",
+            refused.stderr
+        );
+    }
+    assert_eq!(bench.records()["sessions"][0]["state"], "ended");
+    assert_eq!(bench.fakes.starts("codex-1").len(), 1, "no new start");
+    let listed = bench
+        .on_target(&["process", "list", "--type", "agent", "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    assert_eq!(
+        listed["processes"].as_array().map(Vec::len),
+        Some(0),
+        "{listed}"
+    );
+}

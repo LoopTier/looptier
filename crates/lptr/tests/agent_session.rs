@@ -9,11 +9,13 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::default_point::run_in;
-use common::fake_agent::{AgentBench as Bench, FakeAgent, FakeType, HomeHolder, Hup, store_files};
+use common::fake_agent::{
+    AgentBench as Bench, ControlClient, FakeAgent, FakeType, HomeHolder, Hup, store_files,
+};
 use common::holders::{HolderGuard, PidFileGuard, send_signal};
 use common::pty::{PTY_BOUND, PtyClient};
 
@@ -63,8 +65,11 @@ fn mode_of(path: &Path) -> u32 {
 ///
 /// Each script starts under a pty with the arguments and the variables
 /// of its type. It prints `ready`, then the typed line, and then
-/// `interrupted` after the interrupt key of its type. Its stop key ends
-/// it with code 0. `keys.txt` holds each byte as hex. The script wrote the
+/// `interrupted` after the interrupt key of its type. For OpenCode that
+/// key is two lone Esc writes, and the first prints `esc again to
+/// interrupt`. Its stop key ends it with code 0. `keys.txt` holds each
+/// byte as hex, and `key-times.txt` adds the time of each read. The
+/// script wrote the
 /// store entry of its layout. Codex writes a rollout with a
 /// `session_meta` line, and Claude Code a transcript with `cwd` on its
 /// third line. Pi writes a file with the version 3 header, and OpenCode
@@ -98,12 +103,31 @@ fn the_fixture_records_keys_and_exits_on_its_stop_key() {
         assert!(client.wait_text("ready", PTY_BOUND), "{name}: ready");
         client.type_bytes(b"hello\r");
         assert!(client.wait_text("hello", PTY_BOUND), "{name}: the line");
-        // The read of the byte after an Esc waits 0.2 s first.
-        client.type_bytes(kind.interrupt_key());
+        // The read of the byte after an Esc waits 0.2 s first. OpenCode
+        // takes the second of two lone Esc writes as the interrupt.
+        for write in 0..kind.interrupt_writes() {
+            if write > 0 {
+                assert!(
+                    client.wait_text("esc again to interrupt", PTY_BOUND),
+                    "{name}: the first Esc: {}",
+                    client.screen_text()
+                );
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            client.type_bytes(kind.interrupt_key());
+        }
         assert!(
             client.wait_text("interrupted", PTY_BOUND),
             "{name}: the interrupt: {}",
             client.screen_text()
+        );
+        assert!(
+            fakes
+                .printed(&name)
+                .iter()
+                .any(|line| line == "interrupted"),
+            "{name}: {:?}",
+            fakes.printed(&name)
         );
         std::thread::sleep(Duration::from_millis(300));
         client.type_bytes(kind.stop_key());
@@ -120,6 +144,16 @@ fn the_fixture_records_keys_and_exits_on_its_stop_key() {
         assert!(
             keys.contains(&kind.interrupt_hex().to_string()),
             "{name}: {keys:?}"
+        );
+        let times = fakes.key_times(&name);
+        assert_eq!(
+            times.iter().map(|(hex, _)| hex.clone()).collect::<Vec<_>>(),
+            keys,
+            "{name}: one time line per key"
+        );
+        assert!(
+            times.iter().all(|(_, time)| time.is_some()),
+            "{name}: bash 5 gives each key its time: {times:?}"
         );
         assert_eq!(fakes.last(&name, "TERM").as_deref(), Some("xterm-256color"));
         let stored = store_files(&home);
@@ -410,74 +444,6 @@ async fn new_detached_starts_the_program_and_lists_it() {
         bench.records()["sessions"].as_array().map(Vec::len),
         Some(5)
     );
-}
-
-/// One `agent session attach --control` process with a reader thread.
-struct ControlClient {
-    /// The process.
-    child: std::process::Child,
-    /// The standard input; its close detaches.
-    stdin: Option<std::process::ChildStdin>,
-    /// The lines of the standard output.
-    lines: std::sync::mpsc::Receiver<String>,
-}
-
-impl ControlClient {
-    /// Start a control client of the Controller of a bench.
-    fn spawn(bench: &Bench, session: &str) -> Self {
-        let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
-        command
-            .args(["agent", "session", "attach", "--control"])
-            .arg(bench.prefix())
-            .arg(session)
-            .env("LPTR_DATA_DIR", bench.fixture.controllers[0].dir())
-            .env(CONFIG_DIR_VAR, bench.config())
-            .env_remove("LPTR_POINT")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = command.spawn().expect("the lptr binary must start");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("the output pipe");
-        let (lines_tx, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(stdout).lines() {
-                let Ok(line) = line else { return };
-                if lines_tx.send(line).is_err() {
-                    return;
-                }
-            }
-        });
-        Self {
-            child,
-            stdin,
-            lines,
-        }
-    }
-
-    /// The `type` of the next JSON line, within a bound.
-    fn next_type(&self) -> Option<String> {
-        let line = self.lines.recv_timeout(WAIT_BOUND).ok()?;
-        let json: serde_json::Value = serde_json::from_str(&line).expect("each line is JSON");
-        json["type"].as_str().map(str::to_string)
-    }
-
-    /// Close the input, which detaches, and wait for the exit code.
-    fn detach(mut self) -> Option<i32> {
-        drop(self.stdin.take());
-        let deadline = Instant::now() + WAIT_BOUND;
-        while Instant::now() < deadline {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return status.code();
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        None
-    }
 }
 
 /// `attach` shows the screen of the agent, and a detach leaves the
