@@ -11153,7 +11153,8 @@ mod tests {
             !gate.serve(Capability::Terminal, handle, &peer),
             "a peer whose grant went gets no flow"
         );
-        assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+        // The agent stream of the grant is a flow too, until a close.
+        assert_eq!(daemon.terminal().close_flows_of(&peer), 1);
         let handle = hand_out_stream(&mut open, 6);
         assert!(
             !gate.serve(Capability::Files, handle, &peer),

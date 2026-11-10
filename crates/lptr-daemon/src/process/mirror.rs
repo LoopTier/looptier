@@ -2078,7 +2078,7 @@ mod tests {
     /// A holder of a range that does not meet needs a restart.
     ///
     /// The mirror holds session A, and the holder state reads `running`. The
-    /// holder answers the `hello` with the range 3..=3 and keeps the
+    /// holder answers the `hello` with the range 4..=4 and keeps the
     /// connection open. The connect of the mirror fails on the version. The
     /// call answers that no feed runs. The holder state reads
     /// `needs_restart`, and the mirror keeps its row.
@@ -2094,7 +2094,7 @@ mod tests {
         let mirror = HolderMirror::new(Arc::clone(&processes), data_dir.clone());
         earlier_feed(&processes);
         bare_holder(&data_dir, |mut connection| async move {
-            let range = socket::VersionRange { min: 3, max: 3 };
+            let range = socket::VersionRange { min: 4, max: 4 };
             let _ = socket::exchange_hello(&mut connection, range).await;
             std::future::pending::<()>().await;
         });

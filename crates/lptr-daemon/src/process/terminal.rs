@@ -600,7 +600,7 @@ impl TerminalService {
     ) {
         if scope == RelayScope::Terminal {
             request.strip_start_form();
-            if self.names_agent_session(&request).await {
+            if self.names_agent_session(&request) {
                 send_error(&sender, ERR_SESSION_NOT_FOUND).await;
                 sender.close().await;
                 return;
@@ -907,10 +907,10 @@ impl TerminalService {
     /// Report whether the selector of a request names an Agent session.
     ///
     /// The mirror of the holder knows the kind of each session. The check
-    /// brings the mirror up to date first. A request without a selector,
-    /// and a selector of no known session, name none: the holder then
-    /// answers as before.
-    async fn names_agent_session(&self, request: &SessionMsg) -> bool {
+    /// reads the mirror as it stands and opens no holder connection. A
+    /// request without a selector names none, and neither does a selector
+    /// of no known session. The holder then answers as before.
+    fn names_agent_session(&self, request: &SessionMsg) -> bool {
         let selector = match request {
             SessionMsg::SessionAttach { session, .. }
             | SessionMsg::SessionShow { session, .. }
@@ -921,7 +921,6 @@ impl TerminalService {
             } => session,
             _ => return false,
         };
-        self.mirror.ensure().await;
         self.processes
             .session_by_selector(selector)
             .is_some_and(|entry| entry.kind == crate::process::registry::ProcessKind::Agent)
