@@ -18,11 +18,15 @@
 //! [`prompt_keys`] builds the key bytes of one prompt, and [`cut_blocks`]
 //! cuts them into the blocks of the key-sequence input of the holder.
 //!
-//! Some cells of the key table rest on documentation and wait for a live
-//! check with the real agent: the interrupt key of Codex, and whether
-//! each terminal UI turns the bracketed paste mode on. The pane grid of
-//! the holder records that mode (`?2004`) as the mode bit
-//! `BRACKETED_PASTE` of its snapshot.
+//! Each cell of the key table rests on a check with the installed agent.
+//! The four terminal UIs turn the bracketed paste mode on (`?2004`), so
+//! a prompt of several lines arrives as one prompt. Codex, Claude Code,
+//! and Pi stop a turn at one Esc. OpenCode stops a turn only at a second
+//! Esc that arrives in a read of its own. Two Esc bytes in one write do
+//! nothing there. Its interrupt key is thus two writes with a pause
+//! between them (see [`InterruptKey`]).
+
+use std::time::Duration;
 
 use crate::model::{AgentEntry, AgentType};
 
@@ -48,6 +52,39 @@ const CTRL_D: &[u8] = b"\x04";
 /// of the holder socket.
 pub const MAX_BLOCK_BYTES: usize = 32_768;
 
+/// The interrupt key of one Agent type.
+///
+/// Each write goes to the pane as one key-sequence input of the holder,
+/// in order. The sender waits `pause` between two writes, so the agent
+/// reads each write on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterruptKey {
+    /// The writes, in order. The list is never empty.
+    pub writes: &'static [&'static [u8]],
+    /// The pause between two writes. A key of one write has no pause.
+    pub pause: Duration,
+}
+
+impl InterruptKey {
+    /// The bytes of every write, in order.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.writes.concat()
+    }
+}
+
+/// The interrupt key of one Esc.
+const ESC_ONCE: InterruptKey = InterruptKey {
+    writes: &[ESC],
+    pause: Duration::ZERO,
+};
+
+/// The pause between the two Esc writes of OpenCode.
+///
+/// OpenCode takes the second Esc as the stop of the turn when it comes
+/// within 5 s of the first. The checks with OpenCode passed at 100 ms,
+/// at 300 ms, and at 4 s.
+pub const OPENCODE_PAUSE: Duration = Duration::from_millis(300);
+
 /// The key bytes of one Agent type.
 ///
 /// `stop` is for reference: the stop of a session closes the pty and
@@ -61,7 +98,7 @@ pub struct KeyTable {
     /// The end marker of the paste form.
     pub paste_end: &'static [u8],
     /// The interrupt key.
-    pub interrupt: &'static [u8],
+    pub interrupt: InterruptKey,
     /// The stop key of the agent; empty when the type has none.
     pub stop: &'static [u8],
 }
@@ -85,15 +122,14 @@ pub struct TypeTable {
     pub keys: KeyTable,
 }
 
-/// The key table of the four agents with a terminal UI of their own.
+/// The key table of the agents with a terminal UI of their own.
 ///
-/// The interrupt key is Esc. For Codex the default key is unverified in
-/// the source; a live check confirms it.
+/// The interrupt key is one Esc.
 const TUI_KEYS: KeyTable = KeyTable {
     enter: ENTER,
     paste_start: PASTE_START,
     paste_end: PASTE_END,
-    interrupt: ESC,
+    interrupt: ESC_ONCE,
     stop: CTRL_D,
 };
 
@@ -134,13 +170,20 @@ const PI: TypeTable = TypeTable {
     keys: TUI_KEYS,
 };
 
-/// The table of `opencode`.
+/// The table of `opencode`: the interrupt key is two Esc writes with
+/// [`OPENCODE_PAUSE`] between them.
 const OPENCODE: TypeTable = TypeTable {
     flags: &[],
     vars: &[("config_file", "OPENCODE_CONFIG")],
     session_id_flag: None,
     resume: Some(&["--session"]),
-    keys: TUI_KEYS,
+    keys: KeyTable {
+        interrupt: InterruptKey {
+            writes: &[ESC, ESC],
+            pause: OPENCODE_PAUSE,
+        },
+        ..TUI_KEYS
+    },
 };
 
 /// The table of `custom`: no typed field, no resume form, and Ctrl+C as
@@ -154,7 +197,10 @@ const CUSTOM: TypeTable = TypeTable {
         enter: ENTER,
         paste_start: PASTE_START,
         paste_end: PASTE_END,
-        interrupt: CTRL_C,
+        interrupt: InterruptKey {
+            writes: &[CTRL_C],
+            pause: Duration::ZERO,
+        },
         stop: b"",
     },
 };
@@ -661,13 +707,16 @@ mod tests {
     /// The key table of each type, and the key bytes of a prompt.
     ///
     /// Enter is CR for every type. The paste markers are `ESC [ 200 ~`
-    /// and `ESC [ 201 ~`. The interrupt key is Esc for the four agents
-    /// and Ctrl+C for a custom Agent. A one-line prompt is its bytes and
-    /// CR. A prompt with a line feed, and a prompt of the paste form, stand
-    /// inside the markers. An empty prompt is CR alone.
+    /// and `ESC [ 201 ~`. The interrupt key is one write of Esc for Codex,
+    /// Claude Code, and Pi. For OpenCode it is two writes of Esc with a
+    /// pause of 300 ms. A custom Agent takes one write of Ctrl+C. A one-line
+    /// prompt is its bytes and CR. A prompt with a line feed, and a prompt
+    /// of the paste form, stand inside the markers. An empty prompt is CR
+    /// alone.
     ///
     /// Falsification: give the custom type Esc as its interrupt key. The
-    /// custom row then reads `1b`, and the test goes RED.
+    /// custom row then reads `1b`, and the test goes RED. Give OpenCode
+    /// one Esc write. Its row then holds one write, and the test goes RED.
     #[test]
     fn the_key_table_of_each_type() {
         for agent_type in [
@@ -678,12 +727,20 @@ mod tests {
         ] {
             let keys = table(&agent_type).expect("a table").keys;
             assert_eq!(keys.enter, b"\r");
-            assert_eq!(keys.interrupt, b"\x1b", "{agent_type}");
             assert_eq!(keys.paste_start, b"\x1b[200~");
             assert_eq!(keys.paste_end, b"\x1b[201~");
         }
+        for agent_type in [AgentType::Codex, AgentType::Claude, AgentType::Pi] {
+            let interrupt = table(&agent_type).expect("a table").keys.interrupt;
+            assert_eq!(interrupt.writes, [&b"\x1b"[..]], "{agent_type}");
+            assert_eq!(interrupt.pause, Duration::ZERO, "{agent_type}");
+        }
+        let opencode = table(&AgentType::Opencode).expect("a table").keys.interrupt;
+        assert_eq!(opencode.writes, [&b"\x1b"[..], &b"\x1b"[..]]);
+        assert_eq!(opencode.pause, Duration::from_millis(300));
+        assert_eq!(opencode.bytes(), b"\x1b\x1b");
         let custom = table(&AgentType::Custom).expect("a table").keys;
-        assert_eq!(custom.interrupt, b"\x03");
+        assert_eq!(custom.interrupt.writes, [&b"\x03"[..]]);
         assert!(custom.stop.is_empty());
         assert_eq!(
             table(&AgentType::Claude).expect("a table").keys.stop,
