@@ -425,4 +425,44 @@ mod tests {
         assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(id, "0a1b2c3d");
     }
+
+    /// Writers on many threads lose no record.
+    ///
+    /// Eight threads each add 25 records through `update` at the same
+    /// time. Every one of the 200 records is in the file at the end, once.
+    ///
+    /// Falsification: drop the lock of `RecordStore::update`. Two writers
+    /// then read the same file, the later write drops a record, and the
+    /// test goes RED.
+    #[test]
+    fn writers_on_many_threads_keep_every_record() {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let store = Arc::new(RecordStore::new(dir.path().join(FILE_NAME)));
+        let threads: Vec<_> = (0..8u32)
+            .map(|thread| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    for index in 0..25u32 {
+                        let number = thread * 1_000 + index;
+                        let id = format!("{number:08x}");
+                        let name = format!("task-{number}");
+                        store
+                            .update(|records| {
+                                records.push(record(&id, &name));
+                                Ok::<_, RecordError>(((), true))
+                            })
+                            .expect("the write");
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("the writer ends");
+        }
+        let loaded = store.load().expect("the read");
+        let ids: std::collections::BTreeSet<&str> =
+            loaded.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(loaded.len(), 200, "every record is in the file");
+        assert_eq!(ids.len(), 200, "each record is there once");
+    }
 }
