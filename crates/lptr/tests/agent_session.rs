@@ -973,6 +973,168 @@ async fn an_old_holder_refuses_the_start_form() {
     assert!(bench.fakes.starts("codex-work").is_empty());
 }
 
+/// One Controller in the test process and one Target as its own
+/// `lptr service run` process, with the holder of the case.
+///
+/// The Target holds the Agent `codex-work` of the Codex fixture, and the
+/// Controller started its session `task-1` with `-d`.
+struct ProcessBench {
+    /// The fake agent scripts.
+    fakes: FakeAgent,
+    /// The Target Service process.
+    target: common::ServiceProcess,
+    /// The holder of the Target. It ends before the data folder.
+    holder: Option<HomeHolder>,
+    /// The Controller.
+    controller: common::services::Service,
+    /// The prefix of the Target.
+    prefix: String,
+    /// The empty CLI config folder.
+    config: PathBuf,
+    /// The end of every holder of the Target data folder.
+    _guard: HolderGuard,
+    /// The parent of the config folder.
+    _configs: tempfile::TempDir,
+    /// The home, the work folder, and the Codex home.
+    _root: tempfile::TempDir,
+    /// The data folder of the Target.
+    target_dir: tempfile::TempDir,
+}
+
+impl ProcessBench {
+    /// Start the two Services and the holder, add the Agent, and start
+    /// `task-1`.
+    async fn start() -> Self {
+        use common::seeded::{Markers, write_trust};
+        let mut controller = common::services::Service::start();
+        controller.serve_ipc();
+        let target_dir = tempfile::TempDir::new().expect("the data folder");
+        let guard = HolderGuard {
+            data_dir: target_dir.path().to_path_buf(),
+        };
+        common::write_identity(target_dir.path());
+        write_trust(
+            target_dir.path(),
+            &[(
+                controller.dir(),
+                Markers {
+                    grant: Some(1_789_000_000),
+                    link: None,
+                },
+            )],
+        );
+        let root = tempfile::TempDir::new().expect("the root");
+        let home = root.path().join("home");
+        let work = root.path().join("work");
+        let codex_home = root.path().join("codex-home");
+        for folder in [&home, &work, &codex_home] {
+            std::fs::create_dir_all(folder).expect("the folder");
+        }
+        let holder = HomeHolder::start(target_dir.path(), &home, None);
+        let target = common::ServiceProcess::builder(target_dir.path())
+            .without_local_discovery()
+            .start();
+        controller.seed_peer_process(target_dir.path(), "target", target.port);
+        let (target_id, _) = common::seeded::identity_id(target_dir.path());
+        let prefix = target_id[..12].to_string();
+        let configs = tempfile::TempDir::new().expect("the configs");
+        let config = configs.path().join("empty");
+        let fakes = FakeAgent::new();
+        let script = fakes.write("codex-work", FakeType::Codex, Hup::Default);
+        let script_text = script.display().to_string();
+        let home_text = codex_home.display().to_string();
+        let added = run_in(
+            target_dir.path(),
+            &config,
+            &[],
+            &[
+                "agent",
+                "add",
+                "codex-work",
+                "--type",
+                "codex",
+                "--name",
+                "Codex",
+                "--exec",
+                &script_text,
+                "--codex-home",
+                &home_text,
+            ],
+        )
+        .await;
+        assert_eq!(added.code, 0, "{}", added.stderr);
+        let cwd = work.display().to_string();
+        let bench = Self {
+            fakes,
+            target,
+            holder: Some(holder),
+            controller,
+            prefix,
+            config,
+            _guard: guard,
+            _configs: configs,
+            _root: root,
+            target_dir,
+        };
+        let started = bench
+            .run(&[
+                "agent",
+                "session",
+                "new",
+                &bench.prefix,
+                "--agent",
+                "codex-work",
+                "--cwd",
+                &cwd,
+                "--name",
+                "task-1",
+                "-d",
+            ])
+            .await;
+        assert_eq!(started.code, 0, "{}", started.stderr);
+        assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+        bench
+    }
+
+    /// Run one command on the Controller.
+    async fn run(&self, args: &[&str]) -> common::services::Output {
+        run_in(self.controller.dir(), &self.config, &[], args).await
+    }
+
+    /// The first row of the JSON session list, or nothing when the list
+    /// fails.
+    async fn first_row(&self) -> Option<serde_json::Value> {
+        let listed = self
+            .run(&["agent", "session", "list", &self.prefix, "--json"])
+            .await;
+        if listed.code != 0 {
+            return None;
+        }
+        let json: serde_json::Value = serde_json::from_slice(&listed.stdout).ok()?;
+        json["sessions"].as_array()?.first().cloned()
+    }
+
+    /// Stop the Target with SIGINT and start it again on the same data
+    /// folder. The holder and its panes run on.
+    fn restart(&mut self) {
+        send_signal(self.target.pid(), libc::SIGINT);
+        assert!(self.target.wait(WAIT_BOUND).is_some(), "the Service stops");
+        self.target = common::ServiceProcess::builder(self.target_dir.path())
+            .without_local_discovery()
+            .start();
+        self.controller
+            .seed_peer_process(self.target_dir.path(), "target", self.target.port);
+    }
+}
+
+impl Drop for ProcessBench {
+    fn drop(&mut self) {
+        // The holder ends first: its panes close, and each fake agent
+        // gets its hang-up.
+        drop(self.holder.take());
+    }
+}
+
 /// A Service restart keeps the Agent session listed and attachable.
 ///
 /// The Target runs as its own `lptr service run` process, with the
@@ -980,129 +1142,25 @@ async fn an_old_holder_refuses_the_start_form() {
 /// fixture. SIGINT stops the Target, and a new start serves the same
 /// data folder. A list within 10 s reads `running` with the same
 /// LoopTier ID and the same holder session ID. An attach shows the screen
-/// within 5 s of the start. The fixture never started again: its PID in
-/// `show` is the first one. The Service tries the default port first, so
-/// the case carries the `lan_` prefix.
+/// within 5 s of the attach start and within 10 s of the Service start.
+/// The fixture never started again: its PID in `show` is the first one.
+/// The Service tries the default port first, so the case carries the
+/// `lan_` prefix.
 ///
 /// Falsification: let `reconcile` of `agent_session.rs` end every record
 /// at the first read after a start. The row then reads `ended`, and the
 /// case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_a_service_restart_keeps_the_session() {
-    use common::ServiceProcess;
-    use common::seeded::{Markers, write_trust};
-    let mut controller = common::services::Service::start();
-    controller.serve_ipc();
-    let target_dir = tempfile::TempDir::new().expect("the data folder");
-    let _guard = HolderGuard {
-        data_dir: target_dir.path().to_path_buf(),
-    };
-    common::write_identity(target_dir.path());
-    write_trust(
-        target_dir.path(),
-        &[(
-            controller.dir(),
-            Markers {
-                grant: Some(1_789_000_000),
-                link: None,
-            },
-        )],
-    );
-    let root = tempfile::TempDir::new().expect("the root");
-    let home = root.path().join("home");
-    let work = root.path().join("work");
-    let codex_home = root.path().join("codex-home");
-    for folder in [&home, &work, &codex_home] {
-        std::fs::create_dir_all(folder).expect("the folder");
-    }
-    let holder = HomeHolder::start(target_dir.path(), &home, None);
-    let mut target = ServiceProcess::builder(target_dir.path())
-        .without_local_discovery()
-        .start();
-    controller.seed_peer_process(target_dir.path(), "target", target.port);
-    let (target_id, _) = common::seeded::identity_id(target_dir.path());
-    let prefix = target_id[..12].to_string();
-    let configs = tempfile::TempDir::new().expect("the configs");
-    let config = configs.path().join("empty");
-    let fakes = FakeAgent::new();
-    let script = fakes.write("codex-work", FakeType::Codex, Hup::Default);
-    let script_text = script.display().to_string();
-    let home_text = codex_home.display().to_string();
-    let added = run_in(
-        target_dir.path(),
-        &config,
-        &[],
-        &[
-            "agent",
-            "add",
-            "codex-work",
-            "--type",
-            "codex",
-            "--name",
-            "Codex",
-            "--exec",
-            &script_text,
-            "--codex-home",
-            &home_text,
-        ],
-    )
-    .await;
-    assert_eq!(added.code, 0, "{}", added.stderr);
-    let cwd = work.display().to_string();
-    let started = run_in(
-        controller.dir(),
-        &config,
-        &[],
-        &[
-            "agent",
-            "session",
-            "new",
-            &prefix,
-            "--agent",
-            "codex-work",
-            "--cwd",
-            &cwd,
-            "--name",
-            "task-1",
-            "-d",
-        ],
-    )
-    .await;
-    assert_eq!(started.code, 0, "{}", started.stderr);
-    assert!(fakes.wait_ready("codex-work", 1, WAIT_BOUND));
-    let first_pid = fakes.pid("codex-work").expect("the PID");
-    let listed = |dir: PathBuf| {
-        let config = config.clone();
-        let prefix = prefix.clone();
-        async move {
-            let listed = run_in(
-                &dir,
-                &config,
-                &[],
-                &["agent", "session", "list", &prefix, "--json"],
-            )
-            .await;
-            if listed.code != 0 {
-                return None;
-            }
-            let json: serde_json::Value = serde_json::from_slice(&listed.stdout).ok()?;
-            json["sessions"].as_array()?.first().cloned()
-        }
-    };
-    let before = listed(controller.dir().to_path_buf())
-        .await
-        .expect("the row");
+    let mut bench = ProcessBench::start().await;
+    let first_pid = bench.fakes.pid("codex-work").expect("the PID");
+    let before = bench.first_row().await.expect("the row");
 
-    send_signal(target.pid(), libc::SIGINT);
-    assert!(target.wait(WAIT_BOUND).is_some(), "the Service stops");
-    let target_again = ServiceProcess::builder(target_dir.path())
-        .without_local_discovery()
-        .start();
-    controller.seed_peer_process(target_dir.path(), "target", target_again.port);
+    bench.restart();
     let back = Instant::now();
     let mut after = None;
     while back.elapsed() < Duration::from_secs(10) {
-        if let Some(row) = listed(controller.dir().to_path_buf()).await {
+        if let Some(row) = bench.first_row().await {
             after = Some(row);
             break;
         }
@@ -1112,10 +1170,10 @@ async fn lan_a_service_restart_keeps_the_session() {
     assert_eq!(after["state"], "running", "{after}");
     assert_eq!(after["id"], before["id"]);
     assert_eq!(after["session"], before["session"]);
-    let config_text = config.display().to_string();
+    let config_text = bench.config.display().to_string();
     let mut client = PtyClient::spawn(
-        controller.dir(),
-        &["agent", "session", "attach", &prefix, "task-1"],
+        bench.controller.dir(),
+        &["agent", "session", "attach", &bench.prefix, "task-1"],
         &[(CONFIG_DIR_VAR, &config_text)],
         80,
         24,
@@ -1131,20 +1189,67 @@ async fn lan_a_service_restart_keeps_the_session() {
         client.wait_exit(PTY_BOUND).and_then(|status| status.code()),
         Some(0)
     );
-    let shown = run_in(
-        controller.dir(),
-        &config,
-        &[],
-        &["agent", "session", "show", &prefix, "task-1", "--json"],
-    )
-    .await;
+    let shown = bench
+        .run(&[
+            "agent",
+            "session",
+            "show",
+            &bench.prefix,
+            "task-1",
+            "--json",
+        ])
+        .await;
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("JSON");
     assert_eq!(
         shown["pid"].as_i64(),
         Some(i64::from(first_pid)),
         "the same process"
     );
-    assert_eq!(fakes.starts("codex-work").len(), 1, "no second start");
-    drop(target_again);
-    drop(holder);
+    assert_eq!(bench.fakes.starts("codex-work").len(), 1, "no second start");
+}
+
+/// A terminal command right after a Service restart misses the Agent
+/// session.
+///
+/// `terminal show task-1` gives `session_not_found` before the restart.
+/// After the restart it is the first command of the Target, before any
+/// mirror feed. It still gives `session_not_found`, and so does a
+/// `terminal stop task-1` after it. The fixture process runs on, and the
+/// row reads `running`. The Service tries the default port first, so the
+/// case carries the `lan_` prefix.
+///
+/// Falsification: drop the mirror wait of the terminal relay in
+/// `process/terminal.rs`. The first `show` then finds no Agent row, the
+/// holder answers it, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_a_terminal_command_after_a_restart_misses_the_agent_session() {
+    let mut bench = ProcessBench::start().await;
+    let pid = bench.fakes.pid("codex-work").expect("the PID");
+    let not_found = "no terminal session of that name or ID runs on the target point";
+    let before = bench
+        .run(&["terminal", "show", &bench.prefix, "task-1"])
+        .await;
+    assert_eq!(before.code, 1, "before the restart: {}", before.stderr);
+    assert!(before.stderr.contains(not_found), "{}", before.stderr);
+
+    bench.restart();
+    let first = bench
+        .run(&["terminal", "show", &bench.prefix, "task-1"])
+        .await;
+    assert_eq!(
+        first.code,
+        1,
+        "the first command after the restart: {}{}",
+        first.stdout_text(),
+        first.stderr
+    );
+    assert!(first.stderr.contains(not_found), "{}", first.stderr);
+    let stop = bench
+        .run(&["terminal", "stop", &bench.prefix, "task-1"])
+        .await;
+    assert_eq!(stop.code, 1, "{}", stop.stderr);
+    assert!(stop.stderr.contains(not_found), "{}", stop.stderr);
+    assert!(common::holders::alive(pid), "the Agent session runs on");
+    let row = bench.first_row().await.expect("the row");
+    assert_eq!(row["state"], "running", "{row}");
 }

@@ -600,6 +600,12 @@ impl TerminalService {
     ) {
         if scope == RelayScope::Terminal {
             request.strip_start_form();
+            // After a Service restart the mirror holds no row until its
+            // first feed. A request that names a session thus waits for
+            // the feed, so an Agent session never reads as unknown.
+            if session_selector(&request).is_some() {
+                self.mirror.ensure().await;
+            }
             if self.names_agent_session(&request) {
                 send_error(&sender, ERR_SESSION_NOT_FOUND).await;
                 sender.close().await;
@@ -907,19 +913,13 @@ impl TerminalService {
     /// Report whether the selector of a request names an Agent session.
     ///
     /// The mirror of the holder knows the kind of each session. The check
-    /// reads the mirror as it stands and opens no holder connection. A
-    /// request without a selector names none, and neither does a selector
-    /// of no known session. The holder then answers as before.
+    /// reads the mirror as it stands and opens no holder connection. The
+    /// relay brings the mirror up to date first. A request without a
+    /// selector names none, and neither does a selector of no known
+    /// session. The holder then answers as before.
     fn names_agent_session(&self, request: &SessionMsg) -> bool {
-        let selector = match request {
-            SessionMsg::SessionAttach { session, .. }
-            | SessionMsg::SessionShow { session, .. }
-            | SessionMsg::SessionStop { session, .. } => session,
-            SessionMsg::ExecStart {
-                session: Some(session),
-                ..
-            } => session,
-            _ => return false,
+        let Some(selector) = session_selector(request) else {
+            return false;
         };
         self.processes
             .session_by_selector(selector)
@@ -961,6 +961,21 @@ impl TerminalService {
             });
         };
         connect_or_start(&self.data_dir, &exe).await
+    }
+}
+
+/// The session selector of a request that names one session: an attach,
+/// a show, a stop, and an exec in a session.
+fn session_selector(request: &SessionMsg) -> Option<&str> {
+    match request {
+        SessionMsg::SessionAttach { session, .. }
+        | SessionMsg::SessionShow { session, .. }
+        | SessionMsg::SessionStop { session, .. } => Some(session),
+        SessionMsg::ExecStart {
+            session: Some(session),
+            ..
+        } => Some(session),
+        _ => None,
     }
 }
 
