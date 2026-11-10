@@ -1808,7 +1808,7 @@ mod tests {
     /// A prompt crosses the stream as one send and its parts, in order.
     ///
     /// A prompt of 70 000 bytes gives three bodies: one send and two
-    /// parts. Each body carries at most 32 768 bytes, every body but the
+    /// parts. Each body carries at most 32 768 bytes. Every body but the
     /// last says `more`, and the blocks join to the prompt. The paste flag
     /// rides on the first body. An empty prompt gives one body. A prompt
     /// over 1 000 000 bytes gives the field error `data`.

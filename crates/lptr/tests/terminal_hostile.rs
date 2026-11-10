@@ -1307,8 +1307,8 @@ async fn control_client_input_refused() {
 /// kind `agent`, the Agent `codex-work`, and the program `/bin/sleep 600`.
 /// The relay strips them. The registry row of the new session reads the
 /// kind `terminal`, no Agent, and the shell command `/bin/sh`. A peer of
-/// the `terminal` stream thus never runs a program of its own, and never
-/// hides a session from `terminal list`.
+/// the `terminal` stream thus never runs a program of its own. It never
+/// hides a session from `terminal list` either.
 ///
 /// Falsification: drop the `strip_start_form` call of the terminal relay
 /// in `process/terminal.rs`. The row then reads the kind `agent` and the

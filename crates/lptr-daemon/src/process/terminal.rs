@@ -964,8 +964,9 @@ impl TerminalService {
     }
 }
 
-/// The session selector of a request that names one session: an attach,
-/// a show, a stop, and an exec in a session.
+/// The session selector of a request that names one session.
+///
+/// Such a request is an attach, a show, a stop, or an exec in a session.
 fn session_selector(request: &SessionMsg) -> Option<&str> {
     match request {
         SessionMsg::SessionAttach { session, .. }
@@ -3393,7 +3394,7 @@ mod tests {
         let (closed_tx, closed_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
             // The relay brings the mirror up to date before an attach. The
-            // holder of the test closes that feed at once, so the mirror
+            // holder of the test closes that feed at once. The mirror then
             // reads no holder, and the relay connection follows.
             let mut connection = loop {
                 let (mut connection, _) = listener.accept().await.expect("the relay must connect");

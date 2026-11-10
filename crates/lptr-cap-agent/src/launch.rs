@@ -152,7 +152,7 @@ const TUI_KEYS: KeyTable = KeyTable {
 ///
 /// Without them an eligible launch starts a shared background server of
 /// Codex and runs its turns there. A stop of the session closes the pty
-/// of the pane, and a turn could then run on in that server.
+/// of the pane. A turn could then run on in that server.
 pub const CODEX_LAUNCH_ARGS: &[&str] = &["--disable", "daemon_auto_start"];
 
 /// The table of `codex`.
@@ -328,8 +328,9 @@ fn variables(table: &TypeTable, entry: &AgentEntry) -> Vec<(String, String)> {
 ///
 /// `path` is the executable that the probe found. `native_id` is the
 /// fresh native session ID of a type with a session ID flag (see
-/// [`fresh_native_id`]). The arguments are the fixed words of the type,
-/// the typed flags, the session ID flag, and then the Advanced arguments.
+/// [`fresh_native_id`]). The arguments start with the fixed words of the
+/// type and the typed flags. The session ID flag and the Advanced
+/// arguments follow.
 pub fn start_form(
     entry: &AgentEntry,
     path: &str,

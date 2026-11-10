@@ -378,8 +378,8 @@ async fn a_large_prompt_is_split_on_a_character_edge() {
 /// A prompt over 1 000 000 bytes is a usage error before any IPC call.
 ///
 /// `send --stdin` with 1 000 001 bytes exits 2 with the `prompt_too_large`
-/// line. The keys of the fake agent stay as they were, and the debug log
-/// of the Service holds no send line. The same command against a data
+/// line. The keys of the fake agent stay as they were. The debug log of
+/// the Service holds no send line. The same command against a data
 /// directory with no Service exits 2 as well: no IPC call ran.
 ///
 /// Falsification: let the command line skip its bound check. The
@@ -419,8 +419,8 @@ async fn a_prompt_over_the_bound_is_a_usage_error() {
 /// `interrupt` sends the interrupt key of each type.
 ///
 /// Each command exits 0 within 5 s. `keys.txt` ends with the interrupt
-/// key of the type: `1b` for Codex, Claude Code, and Pi, and `03` for a
-/// custom Agent. For OpenCode it ends with two reads of `1b` at least
+/// key of the type. That key is `1b` for Codex, Claude Code, and Pi. It
+/// is `03` for a custom Agent. For OpenCode it ends with two reads of `1b` at least
 /// 250 ms apart. Each fake agent prints `interrupted`.
 ///
 /// Falsification: set the pause of the OpenCode key to 0 in `launch.rs`.

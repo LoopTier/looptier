@@ -591,8 +591,9 @@ fn check_fields(
     typed
 }
 
-/// Check the rules between the typed fields of the entry that a command
-/// gives or leaves: a Pi provider needs a model.
+/// Check the rules between the typed fields of an entry after a command.
+///
+/// A Pi provider needs a model.
 fn check_dependent_fields(
     cat: &Catalog,
     agent_type: &AgentType,

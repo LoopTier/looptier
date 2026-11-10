@@ -974,11 +974,11 @@ impl AgentSessions {
 
 /// Read the whole prompt of a send: the first block and every part.
 ///
-/// Each part gives its bytes back to the Controller as credit. A part
+/// Each part gives its bytes back to the Controller as credit. Three
+/// faults give `invalid_params` with the detail `data`. They are a part
 /// that does not come within [`SEND_PART_BOUND`], a prompt over
-/// [`agent_msg::MAX_PROMPT_BYTES`], and a close of the flow give
-/// `invalid_params` with the detail `data`. A body that is not a part
-/// breaks the protocol of the stream.
+/// [`agent_msg::MAX_PROMPT_BYTES`], and a close of the flow. A body that
+/// is not a part breaks the protocol of the stream.
 async fn read_prompt(
     first: Vec<u8>,
     more: bool,
