@@ -214,6 +214,73 @@ pub enum AgentSessionAction {
     },
 }
 
+/// The values of one Agent session start, after the checks of the
+/// command line.
+pub(crate) struct NewSession {
+    /// The Agent ID.
+    pub agent: String,
+    /// The absolute session directory on the Point.
+    pub cwd: String,
+    /// The existing branch to check out before the start.
+    pub branch: Option<String>,
+    /// The session name.
+    pub name: Option<String>,
+    /// Return at once, without an attach.
+    pub detached: bool,
+    /// The network of the Session.
+    pub network: Option<String>,
+}
+
+/// Start one Agent session on a Point and return the exit code.
+///
+/// Without `detached` the command attaches. With it the command prints
+/// the session name. `file agent` comes here with the absolute path of
+/// its folder.
+pub(crate) fn start(cat: &Catalog, data_dir: &Path, target: &Target, new: NewSession) -> i32 {
+    let NewSession {
+        agent,
+        cwd,
+        branch,
+        name,
+        detached,
+        network,
+    } = new;
+    if !detached {
+        let attach = lptr::attach::Target::AgentNew {
+            agent,
+            cwd,
+            branch,
+            name,
+        };
+        return run_attach(cat, data_dir, target, network, attach, None, false);
+    }
+    let params = AgentSessionNewParams {
+        point: target.value(),
+        agent,
+        cwd,
+        branch,
+        name,
+        cols: crate::commands::terminal::DEFAULT_COLS,
+        rows: crate::commands::terminal::DEFAULT_ROWS,
+        attach: false,
+        network,
+    };
+    call(
+        cat,
+        data_dir,
+        target,
+        CMD_AGENT_SESSION_NEW,
+        &params,
+        |started: AgentSessionNewResult| {
+            print_line(cat.get1(
+                "msg-agent-session-started",
+                "name",
+                &visible_one_line(&started.name),
+            ));
+        },
+    )
+}
+
 /// Run one `agent session` action and return the exit code.
 pub fn run(cat: &Catalog, data_dir: &Path, action: AgentSessionAction, usage: Usage) -> i32 {
     match action {
@@ -242,40 +309,15 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentSessionAction, usage: Us
                 Ok(target) => target,
                 Err(code) => return code,
             };
-            if !detached {
-                let attach = lptr::attach::Target::AgentNew {
-                    agent,
-                    cwd,
-                    branch,
-                    name,
-                };
-                return run_attach(cat, data_dir, &target, network, attach, None, false);
-            }
-            let params = AgentSessionNewParams {
-                point: target.value(),
+            let new = NewSession {
                 agent,
                 cwd,
                 branch,
                 name,
-                cols: crate::commands::terminal::DEFAULT_COLS,
-                rows: crate::commands::terminal::DEFAULT_ROWS,
-                attach: false,
+                detached,
                 network,
             };
-            call(
-                cat,
-                data_dir,
-                &target,
-                CMD_AGENT_SESSION_NEW,
-                &params,
-                |started: AgentSessionNewResult| {
-                    print_line(cat.get1(
-                        "msg-agent-session-started",
-                        "name",
-                        &visible_one_line(&started.name),
-                    ));
-                },
-            )
+            start(cat, data_dir, &target, new)
         }
         AgentSessionAction::Attach {
             args,
@@ -471,7 +513,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentSessionAction, usage: Us
 }
 
 /// Check an Agent ID of the command line: a usage error, code 2.
-fn check_agent_id(cat: &Catalog, agent: &str, action: &str, usage: Usage) {
+pub(crate) fn check_agent_id(cat: &Catalog, agent: &str, action: &str, usage: Usage) {
     if lptr_cap_agent::model::check_id(agent).is_err() {
         usage(
             action,

@@ -1339,6 +1339,8 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-agent-pi-model-help",
     "label-agent-pi-model",
     "usage-agent-pi-model-needed",
+    "msg-file-agent-help",
+    "msg-file-agent-directory-help",
 ];
 
 /// The catalog key of a parameter error.

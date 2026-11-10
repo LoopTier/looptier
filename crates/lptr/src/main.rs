@@ -737,6 +737,36 @@ enum FileAction {
         #[arg(short = 'd', long = "detached")]
         detached: bool,
     },
+    /// Start an Agent session in one folder of a Point.
+    ///
+    /// The command checks the folder first, as `file terminal` does. A
+    /// missing path or a file fails before any session exists. The
+    /// session then starts as with `agent session new`, in the absolute
+    /// path of the folder.
+    ///
+    /// Example: `lptr file agent <point>:~/project --agent codex-work -d`.
+    #[command(
+        override_usage = "lptr file agent [<point>:]<directory> --agent <agent> [--branch <branch>] [--name <name>] [-d | --detached] [--network <name>]"
+    )]
+    Agent {
+        /// `[<point>:]<directory>`: the folder on the Point.
+        #[arg(value_name = "remote")]
+        remote: String,
+        #[command(flatten)]
+        network: NetworkArg,
+        /// The Agent ID.
+        #[arg(long, value_name = "agent")]
+        agent: String,
+        /// The existing branch to check out before the start.
+        #[arg(long, value_name = "branch")]
+        branch: Option<String>,
+        /// The session name.
+        #[arg(long, value_name = "name", value_parser = commands::terminal::parse_session_name)]
+        name: Option<String>,
+        /// Start the session and return at once, without an attach.
+        #[arg(short = 'd', long = "detached")]
+        detached: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1166,6 +1196,12 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
         if group.get_name() == "agent" {
             return commands::agent::localize_help(group, cat);
         }
+        if group.get_name() == "file" {
+            return group.mut_subcommands(|action| match action.get_name() {
+                "agent" => localize_file_agent_help(action, cat),
+                _ => action,
+            });
+        }
         if group.get_name() != "service" {
             return group;
         }
@@ -1178,6 +1214,30 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
             "logs" => localize_logs_help(action, cat),
             _ => action,
         })
+    })
+}
+
+/// Set the help texts of `file agent` from the catalog.
+///
+/// The flags that `agent session new` shares take its texts.
+fn localize_file_agent_help(action: clap::Command, cat: &Catalog) -> clap::Command {
+    let action = set_about(
+        action,
+        cat,
+        cat.get("msg-file-agent-help"),
+        "`lptr file agent <point>:~/project --agent codex-work -d`",
+    );
+    action.mut_args(|arg| {
+        let key = match arg.get_id().as_str() {
+            "remote" => "msg-file-agent-directory-help",
+            "agent" => "msg-agent-session-agent-help",
+            "branch" => "msg-agent-session-branch-help",
+            "name" => "msg-agent-session-name-help",
+            "detached" => "msg-agent-session-detached-help",
+            "network" => "msg-agent-network-help",
+            _ => return arg,
+        };
+        arg.help(cat.get(key))
     })
 }
 
@@ -2356,6 +2416,48 @@ fn main() {
                     }
                 }
             }
+            FileAction::Agent {
+                remote,
+                network,
+                agent,
+                branch,
+                name,
+                detached,
+            } => {
+                commands::agent_session::check_agent_id(&cat, &agent, "agent", file_usage);
+                let (point, path) = defaults::split_remote(&remote);
+                let point = connect_point(&cat, point);
+                // The folder first: no session starts for a missing path
+                // or a file.
+                let mut cwd = String::new();
+                let checked = run_async(async {
+                    cwd = commands::files::terminal_folder(
+                        &data_dir,
+                        point.value.clone(),
+                        network.network.clone(),
+                        path,
+                    )
+                    .await?;
+                    Ok(())
+                });
+                match with_point_note(&cat, &point, checked) {
+                    Err(error) => Err(error),
+                    Ok(()) => {
+                        let new = commands::agent_session::NewSession {
+                            agent,
+                            cwd,
+                            branch,
+                            name,
+                            detached,
+                            network: network.network,
+                        };
+                        let target = commands::agent::Target::Point(point);
+                        process::exit(commands::agent_session::start(
+                            &cat, &data_dir, &target, new,
+                        ));
+                    }
+                }
+            }
             FileAction::Cat { remote, network } => {
                 let (point, path) = defaults::split_remote(&remote);
                 let point = connect_point(&cat, point);
@@ -2589,6 +2691,11 @@ fn clipboard_set_source(
 /// code 2.
 fn clipboard_usage(action: &str, message: String) -> ! {
     action_usage("clipboard", action, message)
+}
+
+/// Stop one `file` action with a usage error in the clap format, code 2.
+fn file_usage(action: &str, message: String) -> ! {
+    action_usage("file", action, message)
 }
 
 /// Stop one `agent` action with a usage error in the clap format, code 2.
