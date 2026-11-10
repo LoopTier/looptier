@@ -5,7 +5,9 @@
 //! types, the entry, the ID rule, the typed fields, and the bounds.
 //! [`registry`] holds the file and its lock. [`probe`] finds the
 //! executable of an entry and runs its version flag under a bound.
-//! [`agent_msg`] holds the messages of the `agent` stream.
+//! [`agent_msg`] holds the messages of the `agent` stream. [`launch`]
+//! builds the program of an Agent session from an entry, and [`records`]
+//! keeps the Agent session records of the Point.
 //!
 //! [`AgentService`] runs the five operations on the own registry. The
 //! Service of the Point calls it for a local request. It also gives each
@@ -14,8 +16,10 @@
 
 pub mod agent_msg;
 pub mod error;
+pub mod launch;
 pub mod model;
 pub mod probe;
+pub mod records;
 pub mod registry;
 
 use std::collections::BTreeMap;

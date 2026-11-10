@@ -20,6 +20,9 @@ ciborium = "0.2.2"
 # The probe finds the home of the Service user: `HOME`, else the passwd
 # entry of its UID.
 dirs = "6.0.0"
+# The LoopTier ID of a session record comes from the random source of
+# the system. So does the native session ID of a Claude Code start.
+getrandom = "0.4"
 # The probe ends the process group of a probe at its bound.
 libc = "0.2"
 # The error codes of the capability cross the IPC unchanged. The IPC
@@ -37,5 +40,7 @@ thiserror = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt", "sync", "process", "time", "io-util"] }
 
 [dev-dependencies]
+# The launch tests run the program join of the session holder.
+lptr-cap-terminal = { path = "../lptr-cap-terminal" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

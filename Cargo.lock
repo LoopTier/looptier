@@ -3233,7 +3233,9 @@ version = "0.1.0"
 dependencies = [
  "ciborium",
  "dirs 6.0.0",
+ "getrandom 0.4.3",
  "libc",
+ "lptr-cap-terminal",
  "lptr-ipc",
  "lptr-log",
  "lptr-proto",

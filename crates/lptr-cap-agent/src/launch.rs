@@ -1,0 +1,743 @@
+//! The launch mapping, the resume form, and the key table of each type.
+//!
+//! An Agent session runs the executable of an Agent in a pane of the
+//! session holder. [`start_form`] builds the program of a new session
+//! from the entry: the path, the arguments, and the variables. Each typed
+//! field maps to one flag or one variable of the agent. An unset field
+//! adds nothing. The Advanced arguments follow the typed flags. The
+//! Advanced variables come before the mapped ones, so a typed field wins
+//! when both name one variable. [`resume_form`] builds the program that
+//! opens a saved session of the agent again, with its native session ID.
+//!
+//! The holder joins the words with single quotes and runs them through
+//! the login shell of the Service user. This module therefore quotes
+//! nothing.
+//!
+//! The [`KeyTable`] of a type names the bytes of the Enter key, of the
+//! bracketed paste markers, of the interrupt key, and of the stop key.
+//! [`prompt_keys`] builds the key bytes of one prompt, and [`cut_blocks`]
+//! cuts them into the blocks of the key-sequence input of the holder.
+//!
+//! Some cells of the key table rest on documentation and wait for a live
+//! check with the real agent: the interrupt key of Codex, and whether
+//! each terminal UI turns the bracketed paste mode on. The pane grid of
+//! the holder records that mode (`?2004`) as the mode bit
+//! `BRACKETED_PASTE` of its snapshot.
+
+use crate::model::{AgentEntry, AgentType};
+
+/// The bytes of the Enter key: CR, the byte that a terminal sends.
+pub const ENTER: &[u8] = b"\r";
+
+/// The start marker of a bracketed paste: `ESC [ 200 ~`.
+pub const PASTE_START: &[u8] = b"\x1b[200~";
+
+/// The end marker of a bracketed paste: `ESC [ 201 ~`.
+pub const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// The Esc key.
+const ESC: &[u8] = b"\x1b";
+
+/// The Ctrl+C key.
+const CTRL_C: &[u8] = b"\x03";
+
+/// The Ctrl+D key.
+const CTRL_D: &[u8] = b"\x04";
+
+/// The largest block of one key-sequence input, in bytes: the block bound
+/// of the holder socket.
+pub const MAX_BLOCK_BYTES: usize = 32_768;
+
+/// The key bytes of one Agent type.
+///
+/// `stop` is for reference: the stop of a session closes the pty and
+/// never sends it. The fake agent of the tests and the live cases use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyTable {
+    /// The Enter key.
+    pub enter: &'static [u8],
+    /// The start marker of the paste form.
+    pub paste_start: &'static [u8],
+    /// The end marker of the paste form.
+    pub paste_end: &'static [u8],
+    /// The interrupt key.
+    pub interrupt: &'static [u8],
+    /// The stop key of the agent; empty when the type has none.
+    pub stop: &'static [u8],
+}
+
+/// The launch table of one Agent type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeTable {
+    /// The typed fields that map to a flag: the JSON name and the flag.
+    /// They keep the order of the field table of the type.
+    pub flags: &'static [(&'static str, &'static str)],
+    /// The typed fields that map to a variable: the JSON name and the
+    /// variable.
+    pub vars: &'static [(&'static str, &'static str)],
+    /// The flag that names a fresh native session ID at the start, when
+    /// the type takes one.
+    pub session_id_flag: Option<&'static str>,
+    /// The words before the native session ID in the resume form; none
+    /// when the type has no resume form.
+    pub resume: Option<&'static [&'static str]>,
+    /// The key table.
+    pub keys: KeyTable,
+}
+
+/// The key table of the four agents with a terminal UI of their own.
+///
+/// The interrupt key is Esc. For Codex the default key is unverified in
+/// the source; a live check confirms it.
+const TUI_KEYS: KeyTable = KeyTable {
+    enter: ENTER,
+    paste_start: PASTE_START,
+    paste_end: PASTE_END,
+    interrupt: ESC,
+    stop: CTRL_D,
+};
+
+/// The table of `codex`.
+const CODEX: TypeTable = TypeTable {
+    flags: &[("profile", "--profile")],
+    vars: &[("home", "CODEX_HOME")],
+    session_id_flag: None,
+    resume: Some(&["resume"]),
+    keys: KeyTable {
+        stop: b"/quit\r",
+        ..TUI_KEYS
+    },
+};
+
+/// The table of `claude`.
+const CLAUDE: TypeTable = TypeTable {
+    flags: &[("permission_mode", "--permission-mode")],
+    vars: &[("config_dir", "CLAUDE_CONFIG_DIR")],
+    session_id_flag: Some("--session-id"),
+    resume: Some(&["--resume"]),
+    keys: KeyTable {
+        stop: b"\x04\x04",
+        ..TUI_KEYS
+    },
+};
+
+/// The table of `pi`.
+const PI: TypeTable = TypeTable {
+    flags: &[
+        ("session_dir", "--session-dir"),
+        ("provider", "--provider"),
+        ("thinking", "--thinking"),
+    ],
+    vars: &[("agent_dir", "PI_CODING_AGENT_DIR")],
+    session_id_flag: None,
+    resume: Some(&["--session"]),
+    keys: TUI_KEYS,
+};
+
+/// The table of `opencode`.
+const OPENCODE: TypeTable = TypeTable {
+    flags: &[],
+    vars: &[("config_file", "OPENCODE_CONFIG")],
+    session_id_flag: None,
+    resume: Some(&["--session"]),
+    keys: TUI_KEYS,
+};
+
+/// The table of `custom`: no typed field, no resume form, and Ctrl+C as
+/// the interrupt key.
+const CUSTOM: TypeTable = TypeTable {
+    flags: &[],
+    vars: &[],
+    session_id_flag: None,
+    resume: None,
+    keys: KeyTable {
+        enter: ENTER,
+        paste_start: PASTE_START,
+        paste_end: PASTE_END,
+        interrupt: CTRL_C,
+        stop: b"",
+    },
+};
+
+/// The value of the Pi thinking level that adds no flag.
+const THINKING_DEFAULT: &str = "default";
+
+/// The launch table of one type. A type that this build does not know
+/// has none.
+pub fn table(agent_type: &AgentType) -> Option<&'static TypeTable> {
+    match agent_type {
+        AgentType::Codex => Some(&CODEX),
+        AgentType::Claude => Some(&CLAUDE),
+        AgentType::Pi => Some(&PI),
+        AgentType::Opencode => Some(&OPENCODE),
+        AgentType::Custom => Some(&CUSTOM),
+        AgentType::Unknown(_) => None,
+    }
+}
+
+/// The program of one pane: the path, the arguments, and the variables.
+///
+/// The `Debug` form names the path and the counts. It never shows an
+/// argument or a variable value: either can carry a secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Launch {
+    /// The absolute path of the executable.
+    pub path: String,
+    /// The arguments, in order.
+    pub args: Vec<String>,
+    /// The variables, in order. A later variable of one name wins.
+    pub env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch")
+            .field("path", &self.path)
+            .field("args", &self.args.len())
+            .field(
+                "env",
+                &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// Why a launch form did not build.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LaunchError {
+    /// The type has no resume form: a custom Agent.
+    #[error("the Agent type {0} has no resume form")]
+    NoResumeForm(String),
+    /// This build does not know the type.
+    #[error("the Agent type {0} is unknown to this build")]
+    UnknownType(String),
+}
+
+/// The typed flags of an entry, in the order of the table.
+fn typed_flags(table: &TypeTable, entry: &AgentEntry) -> Vec<String> {
+    let mut args = Vec::new();
+    for (field, flag) in table.flags {
+        let Some(value) = entry.fields.get(*field).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        if *field == "thinking" && value == THINKING_DEFAULT {
+            continue;
+        }
+        args.push((*flag).to_string());
+        args.push(value.clone());
+    }
+    args
+}
+
+/// The variables of an entry: the Advanced ones first, then the mapped
+/// ones, so a typed field wins.
+fn variables(table: &TypeTable, entry: &AgentEntry) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = entry
+        .env
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    for (field, var) in table.vars {
+        if let Some(value) = entry.fields.get(*field).filter(|value| !value.is_empty()) {
+            env.push(((*var).to_string(), value.clone()));
+        }
+    }
+    env
+}
+
+/// The program of a new Agent session.
+///
+/// `path` is the executable that the probe found. `native_id` is the
+/// fresh native session ID of a type with a session ID flag (see
+/// [`fresh_native_id`]). The arguments are the typed flags, the session
+/// ID flag, and then the Advanced arguments.
+pub fn start_form(
+    entry: &AgentEntry,
+    path: &str,
+    native_id: Option<&str>,
+) -> Result<Launch, LaunchError> {
+    let table = table(&entry.agent_type)
+        .ok_or_else(|| LaunchError::UnknownType(entry.agent_type.as_word().to_string()))?;
+    let mut args = typed_flags(table, entry);
+    if let (Some(flag), Some(id)) = (table.session_id_flag, native_id) {
+        args.push(flag.to_string());
+        args.push(id.to_string());
+    }
+    args.extend(entry.args.iter().cloned());
+    Ok(Launch {
+        path: path.to_string(),
+        args,
+        env: variables(table, entry),
+    })
+}
+
+/// The program that opens the saved session `native_id` again.
+///
+/// The arguments are the resume words of the type and the ID, the typed
+/// flags, and then the Advanced arguments. The variables are those of
+/// [`start_form`]. A custom Agent gives [`LaunchError::NoResumeForm`].
+pub fn resume_form(entry: &AgentEntry, path: &str, native_id: &str) -> Result<Launch, LaunchError> {
+    let table = table(&entry.agent_type)
+        .ok_or_else(|| LaunchError::UnknownType(entry.agent_type.as_word().to_string()))?;
+    let words = table
+        .resume
+        .ok_or_else(|| LaunchError::NoResumeForm(entry.agent_type.as_word().to_string()))?;
+    let mut args: Vec<String> = words.iter().map(|word| (*word).to_string()).collect();
+    args.push(native_id.to_string());
+    args.extend(typed_flags(table, entry));
+    args.extend(entry.args.iter().cloned());
+    Ok(Launch {
+        path: path.to_string(),
+        args,
+        env: variables(table, entry),
+    })
+}
+
+/// A fresh native session ID for a type that takes one at the start.
+///
+/// Claude Code takes `--session-id` with a UUID of version 4. Every other
+/// type gives none: the Target reads its ID from the store of the agent.
+/// A failed read of the random source gives none too.
+pub fn fresh_native_id(agent_type: &AgentType) -> Option<String> {
+    let table = table(agent_type)?;
+    table.session_id_flag?;
+    uuid_v4()
+}
+
+/// A random UUID of version 4 in its text form, lowercase.
+///
+/// The 16 bytes come from the random source of the system. The version
+/// nibble is 4, and the variant bits are `10` (RFC 9562, section 5.4).
+pub fn uuid_v4() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+/// The key bytes of one prompt.
+///
+/// A prompt without a line feed is its bytes and the Enter key. With
+/// `paste` the bytes stand inside the paste markers, and the Enter key
+/// follows. A prompt with a line feed takes the paste form too. An empty prompt without
+/// `paste` is the Enter key alone.
+pub fn prompt_keys(keys: &KeyTable, prompt: &[u8], paste: bool) -> Vec<u8> {
+    let paste = paste || prompt.contains(&b'\n');
+    let mut bytes = Vec::with_capacity(prompt.len() + 16);
+    if paste {
+        bytes.extend_from_slice(keys.paste_start);
+        bytes.extend_from_slice(prompt);
+        bytes.extend_from_slice(keys.paste_end);
+    } else {
+        bytes.extend_from_slice(prompt);
+    }
+    bytes.extend_from_slice(keys.enter);
+    bytes
+}
+
+/// Cut key bytes into blocks of at most `max` bytes, each on a UTF-8
+/// character edge.
+///
+/// A cut never falls before a continuation byte of UTF-8, so no
+/// character of a valid text spans two blocks. A run of more than three
+/// continuation bytes is no UTF-8: the cut then falls at `max`. The
+/// blocks join to the input in order. An empty input gives no block.
+pub fn cut_blocks(bytes: &[u8], max: usize) -> Vec<&[u8]> {
+    let max = max.max(4);
+    let mut blocks = Vec::new();
+    let mut rest = bytes;
+    while rest.len() > max {
+        let mut cut = max;
+        let mut steps = 0;
+        while cut > 0 && steps < 3 && is_continuation(rest[cut]) {
+            cut -= 1;
+            steps += 1;
+        }
+        if is_continuation(rest[cut]) || cut == 0 {
+            cut = max;
+        }
+        let (block, tail) = rest.split_at(cut);
+        blocks.push(block);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        blocks.push(rest);
+    }
+    blocks
+}
+
+/// Whether one byte continues a UTF-8 character.
+fn is_continuation(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// One entry of a type with the given fields, Advanced arguments, and
+    /// variables.
+    fn entry(
+        agent_type: AgentType,
+        fields: &[(&str, &str)],
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> AgentEntry {
+        AgentEntry {
+            id: format!("{}-work", agent_type.as_word()),
+            agent_type,
+            name: "Work".to_string(),
+            exec: None,
+            fields: fields
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            env: env
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<BTreeMap<_, _>>(),
+            created: 1_794_000_000,
+        }
+    }
+
+    /// The words of a list of texts.
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| word.to_string()).collect()
+    }
+
+    /// The variables of a list of name and value texts.
+    fn vars(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// Each type maps its typed fields to its flags and variables.
+    ///
+    /// Codex gives `CODEX_HOME` and `--profile`. Claude Code gives
+    /// `CLAUDE_CONFIG_DIR`, `--permission-mode`, and `--session-id` with
+    /// the fresh UUID of version 4. Pi gives `PI_CODING_AGENT_DIR`,
+    /// `--session-dir`, `--provider`, and `--thinking`. OpenCode gives
+    /// `OPENCODE_CONFIG`. The Advanced arguments follow the typed flags.
+    /// The Advanced variable `MARK` stays, and a typed variable wins over
+    /// an Advanced one of the same name.
+    ///
+    /// Falsification: put the Advanced variables after the mapped ones in
+    /// `variables`. The Advanced `CODEX_HOME` then wins, and the test goes
+    /// RED.
+    #[test]
+    fn each_type_maps_its_fields() {
+        let codex = entry(
+            AgentType::Codex,
+            &[("home", "/h/codex"), ("profile", "work")],
+            &["--model", "gpt-5"],
+            &[("CODEX_HOME", "/advanced"), ("MARK", "m")],
+        );
+        let launch = start_form(&codex, "/bin/codex", None).expect("the codex form");
+        assert_eq!(launch.path, "/bin/codex");
+        assert_eq!(
+            launch.args,
+            words(&["--profile", "work", "--model", "gpt-5"])
+        );
+        assert_eq!(
+            launch.env,
+            vars(&[
+                ("CODEX_HOME", "/advanced"),
+                ("MARK", "m"),
+                ("CODEX_HOME", "/h/codex")
+            ]),
+            "the typed variable comes last, so it wins"
+        );
+
+        let claude = entry(
+            AgentType::Claude,
+            &[("config_dir", "/h/claude"), ("permission_mode", "plan")],
+            &["--verbose"],
+            &[("MARK", "m")],
+        );
+        let id = fresh_native_id(&AgentType::Claude).expect("a UUID for claude");
+        let launch = start_form(&claude, "/bin/claude", Some(&id)).expect("the claude form");
+        assert_eq!(
+            launch.args,
+            words(&[
+                "--permission-mode",
+                "plan",
+                "--session-id",
+                &id,
+                "--verbose"
+            ])
+        );
+        assert_eq!(
+            launch.env,
+            vars(&[("MARK", "m"), ("CLAUDE_CONFIG_DIR", "/h/claude")])
+        );
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|part| part.len()).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12],
+            "{id}"
+        );
+        assert!(parts[2].starts_with('4'), "version 4: {id}");
+        assert!(
+            matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'),
+            "variant 10: {id}"
+        );
+        assert_ne!(fresh_native_id(&AgentType::Claude), Some(id));
+
+        let pi = entry(
+            AgentType::Pi,
+            &[
+                ("agent_dir", "/h/pi"),
+                ("session_dir", "/h/pi/sessions"),
+                ("provider", "anthropic"),
+                ("thinking", "low"),
+            ],
+            &["--x"],
+            &[],
+        );
+        let launch = start_form(&pi, "/bin/pi", None).expect("the pi form");
+        assert_eq!(
+            launch.args,
+            words(&[
+                "--session-dir",
+                "/h/pi/sessions",
+                "--provider",
+                "anthropic",
+                "--thinking",
+                "low",
+                "--x"
+            ])
+        );
+        assert_eq!(launch.env, vars(&[("PI_CODING_AGENT_DIR", "/h/pi")]));
+
+        let opencode = entry(
+            AgentType::Opencode,
+            &[("config_file", "/h/oc.json")],
+            &[],
+            &[],
+        );
+        let launch = start_form(&opencode, "/bin/opencode", None).expect("the opencode form");
+        assert!(launch.args.is_empty());
+        assert_eq!(launch.env, vars(&[("OPENCODE_CONFIG", "/h/oc.json")]));
+        for agent_type in [AgentType::Codex, AgentType::Pi, AgentType::Opencode] {
+            assert_eq!(fresh_native_id(&agent_type), None, "{agent_type}");
+        }
+        assert_eq!(
+            start_form(
+                &entry(AgentType::Unknown("gemini".into()), &[], &[], &[]),
+                "/x",
+                None
+            ),
+            Err(LaunchError::UnknownType("gemini".to_string()))
+        );
+    }
+
+    /// An empty optional field adds no flag and no variable, and
+    /// `thinking: default` adds no flag.
+    ///
+    /// Falsification: drop the `default` check of `typed_flags`. The Pi
+    /// entry then gives `--thinking default`, and the test goes RED.
+    #[test]
+    fn an_empty_optional_field_adds_no_flag() {
+        for agent_type in [
+            AgentType::Codex,
+            AgentType::Claude,
+            AgentType::Pi,
+            AgentType::Opencode,
+            AgentType::Custom,
+        ] {
+            let empty = entry(agent_type.clone(), &[], &[], &[]);
+            let launch = start_form(&empty, "/bin/agent", None).expect("the form");
+            assert!(launch.args.is_empty(), "{agent_type}: {:?}", launch.args);
+            assert!(launch.env.is_empty(), "{agent_type}");
+        }
+        let blank = entry(AgentType::Codex, &[("home", ""), ("profile", "")], &[], &[]);
+        let launch = start_form(&blank, "/bin/codex", None).expect("the form");
+        assert!(launch.args.is_empty() && launch.env.is_empty());
+        let pi = entry(AgentType::Pi, &[("thinking", "default")], &[], &[]);
+        let launch = start_form(&pi, "/bin/pi", None).expect("the form");
+        assert!(launch.args.is_empty(), "{:?}", launch.args);
+        let claude = entry(AgentType::Claude, &[], &[], &[]);
+        let launch = start_form(&claude, "/bin/claude", None).expect("the form");
+        assert!(launch.args.is_empty(), "no ID gives no session ID flag");
+    }
+
+    /// The join of the holder keeps each word of a custom entry whole.
+    ///
+    /// The custom entry carries an argument with a space, a `'`, and
+    /// non-ASCII characters. The program of the entry goes through the
+    /// join of the holder. The text is `exec` and each word in single
+    /// quotes, with `'` as `'\''`. `/bin/sh -c` of that text with `printf`
+    /// in place of the path prints each word on its own line.
+    ///
+    /// Falsification: join with `spawn::join_words` in place of
+    /// `pty::join_program`. The spaced argument then prints as two lines,
+    /// and the test goes RED.
+    #[test]
+    fn the_join_quotes_each_word() {
+        let custom = AgentEntry {
+            exec: Some("/usr/local/bin/my-agent".to_string()),
+            ..entry(AgentType::Custom, &[], &["two words", "it's", "é ü"], &[])
+        };
+        let launch = start_form(&custom, "/usr/local/bin/my-agent", None).expect("the form");
+        let joined = lptr_cap_terminal::holder::pty::join_program(&launch.path, &launch.args);
+        assert_eq!(
+            joined,
+            "exec '/usr/local/bin/my-agent' 'two words' 'it'\\''s' 'é ü'"
+        );
+        let printed = lptr_cap_terminal::holder::pty::join_program(
+            "printf",
+            &[vec!["%s\\n".to_string()], launch.args].concat(),
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&printed)
+            .output()
+            .expect("the shell runs");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "two words\nit's\né ü\n",
+            "each word arrives whole"
+        );
+    }
+
+    /// Each type builds its resume form with the native ID.
+    ///
+    /// Codex: `resume <id>` and its flags. Claude Code: `--resume <id>`
+    /// and its flags, with no `--session-id`. Pi and OpenCode:
+    /// `--session <id>`. The variables are those of the start form. A
+    /// custom Agent has no resume form.
+    ///
+    /// Falsification: give Pi the resume words of Claude Code. The Pi
+    /// form then reads `--resume`, and the test goes RED.
+    #[test]
+    fn each_type_builds_its_resume_form() {
+        let cases = [
+            (
+                entry(AgentType::Codex, &[("profile", "work")], &["--a"], &[]),
+                words(&["resume", "019a", "--profile", "work", "--a"]),
+            ),
+            (
+                entry(AgentType::Claude, &[("permission_mode", "plan")], &[], &[]),
+                words(&["--resume", "019a", "--permission-mode", "plan"]),
+            ),
+            (
+                entry(AgentType::Pi, &[("provider", "openai")], &[], &[]),
+                words(&["--session", "019a", "--provider", "openai"]),
+            ),
+            (
+                entry(AgentType::Opencode, &[("config_file", "/c")], &[], &[]),
+                words(&["--session", "019a"]),
+            ),
+        ];
+        for (agent, expected) in cases {
+            let launch = resume_form(&agent, "/bin/agent", "019a").expect("the resume form");
+            assert_eq!(launch.args, expected, "{}", agent.agent_type);
+            assert_eq!(
+                launch.env,
+                start_form(&agent, "/bin/agent", None)
+                    .expect("the start form")
+                    .env
+            );
+        }
+        let custom = entry(AgentType::Custom, &[], &[], &[]);
+        assert_eq!(
+            resume_form(&custom, "/bin/agent", "019a"),
+            Err(LaunchError::NoResumeForm("custom".to_string()))
+        );
+    }
+
+    /// The key table of each type, and the key bytes of a prompt.
+    ///
+    /// Enter is CR for every type. The paste markers are `ESC [ 200 ~`
+    /// and `ESC [ 201 ~`. The interrupt key is Esc for the four agents
+    /// and Ctrl+C for a custom Agent. A one-line prompt is its bytes and
+    /// CR. A prompt with a line feed, and a prompt of the paste form, stand
+    /// inside the markers. An empty prompt is CR alone.
+    ///
+    /// Falsification: give the custom type Esc as its interrupt key. The
+    /// custom row then reads `1b`, and the test goes RED.
+    #[test]
+    fn the_key_table_of_each_type() {
+        for agent_type in [
+            AgentType::Codex,
+            AgentType::Claude,
+            AgentType::Pi,
+            AgentType::Opencode,
+        ] {
+            let keys = table(&agent_type).expect("a table").keys;
+            assert_eq!(keys.enter, b"\r");
+            assert_eq!(keys.interrupt, b"\x1b", "{agent_type}");
+            assert_eq!(keys.paste_start, b"\x1b[200~");
+            assert_eq!(keys.paste_end, b"\x1b[201~");
+        }
+        let custom = table(&AgentType::Custom).expect("a table").keys;
+        assert_eq!(custom.interrupt, b"\x03");
+        assert!(custom.stop.is_empty());
+        assert_eq!(
+            table(&AgentType::Claude).expect("a table").keys.stop,
+            b"\x04\x04"
+        );
+        assert_eq!(
+            table(&AgentType::Codex).expect("a table").keys.stop,
+            b"/quit\r"
+        );
+        assert!(table(&AgentType::Unknown("x".into())).is_none());
+
+        let keys = TUI_KEYS;
+        assert_eq!(
+            prompt_keys(&keys, b"run the tests", false),
+            b"run the tests\r"
+        );
+        assert_eq!(
+            prompt_keys(&keys, b"a\nb", false),
+            b"\x1b[200~a\nb\x1b[201~\r"
+        );
+        assert_eq!(
+            prompt_keys(&keys, b"one line", true),
+            b"\x1b[200~one line\x1b[201~\r"
+        );
+        assert_eq!(prompt_keys(&keys, b"", false), b"\r");
+    }
+
+    /// The cut keeps each character whole and every byte in order.
+    ///
+    /// Take a prompt of 70 000 bytes of three-byte characters in the
+    /// paste form. It gives three blocks of at most 32 768 bytes. No block starts
+    /// with a continuation byte, and each block is valid UTF-8. The
+    /// blocks join to the input. The paste markers count in the first and
+    /// the last block.
+    ///
+    /// Falsification: cut at the bound alone, with no step back. A block
+    /// then starts inside a character, and the test goes RED.
+    #[test]
+    fn the_cut_keeps_a_character_whole() {
+        let prompt = "あ".repeat(70_000 / 3);
+        let bytes = prompt_keys(&TUI_KEYS, prompt.as_bytes(), true);
+        let blocks = cut_blocks(&bytes, MAX_BLOCK_BYTES);
+        assert_eq!(blocks.len(), 3, "70 000 bytes give three blocks");
+        for block in &blocks {
+            assert!(block.len() <= MAX_BLOCK_BYTES, "{}", block.len());
+            assert!(!is_continuation(block[0]), "no block starts in a character");
+            assert!(std::str::from_utf8(block).is_ok(), "each block is UTF-8");
+        }
+        assert!(blocks[0].starts_with(PASTE_START));
+        assert!(blocks[2].ends_with(b"\x1b[201~\r"));
+        assert_eq!(blocks.concat(), bytes, "the blocks join to the input");
+        assert!(cut_blocks(b"", MAX_BLOCK_BYTES).is_empty());
+        assert_eq!(cut_blocks(b"\r", MAX_BLOCK_BYTES), [&b"\r"[..]]);
+        let noise = [0x80u8; 10];
+        assert_eq!(cut_blocks(&noise, 4).concat(), noise, "no UTF-8 still cuts");
+    }
+}

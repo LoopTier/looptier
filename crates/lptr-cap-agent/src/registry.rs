@@ -344,7 +344,7 @@ fn raw_entry(
 /// the file over `path`. A failed write leaves the old file and no
 /// temporary file. The rename needs the same folder, because a rename
 /// works inside one file system alone.
-fn replace_file(path: &Path, content: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn replace_file(path: &Path, content: &[u8]) -> Result<(), std::io::Error> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
