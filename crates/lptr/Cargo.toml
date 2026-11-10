@@ -66,6 +66,9 @@ i18n-embed = { version = "0.16", features = ["fluent-system"] }
 libc = "0.2"
 # The clipboard command reads the PNG signature of the clipboard crate.
 lptr-cap-clipboard = { path = "../lptr-cap-clipboard" }
+# The Agent model: the ID rule, the types, and the typed fields. The
+# `agent` commands check them before the IPC call.
+lptr-cap-agent = { path = "../lptr-cap-agent" }
 # The time rule and the path text of the files capability.
 lptr-cap-files = { path = "../lptr-cap-files" }
 # The hidden `holder` command runs the session holder of this crate.
@@ -118,6 +121,8 @@ lptr-identity = { path = "../lptr-identity" }
 lptr-log = { path = "../lptr-log", features = ["test-util"] }
 # The transfer tests corrupt one chunk and hold a read on the Target.
 lptr-cap-files = { path = "../lptr-cap-files", features = ["test-hooks"] }
+# The remote agent cases read the answer bodies of the Target.
+lptr-cap-agent = { path = "../lptr-cap-agent", features = ["test-hooks"] }
 # The silent put case lowers the end bound of a put in the Service.
 lptr-daemon = { path = "../lptr-daemon", default-features = false, features = ["test-util"] }
 lptr-proto = { path = "../lptr-proto" }

@@ -68,6 +68,11 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_PROCESS_LIST => handle_process_list(daemon, params).await,
         CMD_PROCESS_SHOW => handle_process_show(daemon, params).await,
         CMD_PROCESS_STOP => handle_process_stop(daemon, params).await,
+        // The IPC server serves the agent commands before the router. The
+        // arms keep a direct call of the router on the same path.
+        CMD_AGENT_LIST | CMD_AGENT_SHOW | CMD_AGENT_ADD | CMD_AGENT_SET | CMD_AGENT_REMOVE => {
+            crate::agent::handle_command(daemon, cmd, params).await
+        }
         _ => unknown_command(cmd),
     }
 }

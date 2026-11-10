@@ -401,3 +401,54 @@ fn a_planted_stopped_tailscale_profile_reads_stopped() {
     assert_eq!(cells.get(2), Some(&"stopped"), "the state cell: {row}");
     assert_eq!(cells.get(3), Some(&"-"), "the address cell: {row}");
 }
+
+/// The agent commands work on the local-only build.
+///
+/// A Service of this build has the fake `codex` alone on its `PATH`.
+/// `agent add`, `agent list`, and `agent remove` each exit 0. The list
+/// reads `available`. The file holds the entry after the add and no
+/// entry after the removal.
+///
+/// Falsification: let the agent provider depend on an overlay feature.
+/// The commands then meet no flow on this build, and the test goes RED.
+#[test]
+fn agent_commands_on_a_local_only_build() {
+    let fakes = common::agents::FakeAgents::new();
+    fakes.write("codex");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let config = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::builder(tmp.path())
+        .env("PATH", &fakes.bin().display().to_string())
+        .env("HOME", &fakes.home().display().to_string())
+        .without_local_discovery()
+        .start();
+    let agent = |args: &[&str]| {
+        lptr_cmd(tmp.path())
+            .env("LC_ALL", "C")
+            .env("LPTR_CONFIG_DIR", config.path())
+            .env_remove("LPTR_POINT")
+            .arg("agent")
+            .args(args)
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .expect("the agent command must run")
+    };
+    let added = agent(&["add", "a-1", "--type", "codex", "--name", "A"]);
+    assert_eq!(added.status.code(), Some(0), "{added:?}");
+    assert_eq!(common::agents::registry_ids(tmp.path()), ["a-1"]);
+    let list = agent(&["list"]);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    let out = String::from_utf8_lossy(&list.stdout);
+    let row = out.lines().nth(1).unwrap_or_default();
+    assert!(
+        row.starts_with("a-1") && row.contains(" available "),
+        "the list reads available: {out}"
+    );
+    let removed = agent(&["remove", "a-1"]);
+    assert_eq!(removed.status.code(), Some(0), "{removed:?}");
+    assert!(
+        common::agents::registry(tmp.path()).is_some(),
+        "the file stays"
+    );
+    assert!(common::agents::registry_ids(tmp.path()).is_empty());
+}

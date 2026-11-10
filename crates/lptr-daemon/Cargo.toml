@@ -31,6 +31,9 @@ workspace = true
 
 [dependencies]
 ciborium = "0.2.2"
+# The agent capability: the Agent registry, the probe, and the agent
+# stream protocol.
+lptr-cap-agent = { path = "../lptr-cap-agent" }
 # The signal numbers of the system. The end of a process reads them.
 libc = "0.2"
 # The clipboard capability: the clipboard messages, the platform

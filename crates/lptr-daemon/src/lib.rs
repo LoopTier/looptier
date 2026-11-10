@@ -4,6 +4,7 @@
 //! local TCP listener, registers the DNS-SD advertisement, and handles IPC
 //! requests over a Unix domain socket.
 
+pub mod agent;
 mod clipboard;
 /// The files capability: the provider and the stream adapter.
 pub mod files;
@@ -18,6 +19,7 @@ pub mod watch;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use ipc_server::FilesInputHold;
+pub use lptr_cap_agent::AgentService;
 pub use lptr_cap_files::FilesService;
 pub use process::{
     HolderEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow, ProcessState,
@@ -941,6 +943,12 @@ pub struct Daemon {
     /// The provider registry holds it under the files capability. The
     /// session task gives every admitted files stream to it.
     files: Arc<FilesService>,
+    /// The agent capability of the Service.
+    ///
+    /// The provider registry holds it under the agent capability. The
+    /// session task gives every admitted agent stream to it, and a local
+    /// `agent` command calls it directly.
+    agent: Arc<AgentService>,
     /// The most `file put` input bytes that one relay held ahead of the
     /// Target credit.
     files_put_ahead: std::sync::atomic::AtomicU64,
@@ -1267,8 +1275,8 @@ impl std::fmt::Display for Capability {
 
 /// The Service component that serves one capability.
 ///
-/// The Service registers the terminal, files, and clipboard providers
-/// at its start.
+/// The Service registers the terminal, files, clipboard, and agent
+/// providers at its start.
 pub trait Provider: Send + Sync {
     /// The capability that this provider serves.
     fn capability(&self) -> Capability;
@@ -1521,6 +1529,8 @@ pub struct StreamGate {
     echo: Arc<std::sync::atomic::AtomicBool>,
     /// The clipboard capability of the Service, when it serves one.
     clipboard: Option<Arc<lptr_cap_clipboard::ClipboardService>>,
+    /// The agent capability of the Service, when it serves one.
+    agent: Option<Arc<AgentService>>,
 }
 
 impl StreamGate {
@@ -1539,7 +1549,16 @@ impl StreamGate {
             #[cfg(any(test, feature = "test-util"))]
             echo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             clipboard: None,
+            agent: None,
         }
+    }
+
+    /// Give the gate the agent capability of the Service.
+    ///
+    /// A gate without it closes every admitted agent stream.
+    pub fn with_agent(mut self, agent: Option<Arc<AgentService>>) -> Self {
+        self.agent = agent;
+        self
     }
 
     /// Give the gate the clipboard capability of the Service.
@@ -1624,6 +1643,35 @@ impl StreamGate {
                 };
                 self.files
                     .serve(files::FilesStreamHandle::new(handle, controller));
+                drop(store);
+                true
+            }
+            Capability::Agent => {
+                let Some(agent) = &self.agent else {
+                    return false;
+                };
+                // The hand-over runs under the trust lock, as for the
+                // files capability.
+                let Ok(store) = self.trust_store.lock() else {
+                    return false;
+                };
+                let Some(record) = store
+                    .get(peer)
+                    .filter(|record| record.control_grant.is_some())
+                else {
+                    return false;
+                };
+                let controller = process::terminal::controller_of(peer, &record.display_name);
+                let short_id = controller.short_id.clone();
+                let controller = lptr_cap_files::files_msg::ControllerInfo {
+                    id: controller.id,
+                    short_id: controller.short_id,
+                    name: controller.name,
+                };
+                agent.serve(agent::AgentStreamHandle::new(
+                    files::FilesStreamHandle::new(handle, controller),
+                    short_id,
+                ));
                 drop(store);
                 true
             }
@@ -2335,6 +2383,9 @@ impl Daemon {
         // admits a terminal stream of a peer that holds a grant.
         let processes = Arc::new(ProcessRegistry::new());
         processes.set_changes(Arc::clone(&changes));
+        // The agent capability reads its registry at each command. A
+        // removal asks the process registry for the running sessions.
+        let agent = Arc::new(agent::service(&data_dir, &processes));
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
         // The clipboard capability starts its platform actor here. The
         // trusted Point records resolve the short ID of an origin mark.
@@ -2356,6 +2407,7 @@ impl Daemon {
                 registry.register(Arc::clone(&terminal) as Arc<dyn Provider>);
                 registry.register(Arc::clone(&clipboard) as Arc<dyn Provider>);
                 registry.register(Arc::clone(&files) as Arc<dyn Provider>);
+                registry.register(Arc::clone(&agent) as Arc<dyn Provider>);
             }
             Err(_) => {
                 return Err(DaemonError::Io {
@@ -2400,6 +2452,7 @@ impl Daemon {
             terminal,
             clipboard,
             files,
+            agent,
             files_put_ahead: std::sync::atomic::AtomicU64::new(0),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
             changes,
@@ -2534,7 +2587,8 @@ impl Daemon {
             Arc::clone(&self.terminal),
             Arc::clone(&self.files),
         )
-        .with_clipboard(Some(Arc::clone(&self.clipboard)));
+        .with_clipboard(Some(Arc::clone(&self.clipboard)))
+        .with_agent(Some(Arc::clone(&self.agent)));
         #[cfg(any(test, feature = "test-util"))]
         {
             gate.echo = Arc::clone(&self.echo_streams);
@@ -2704,6 +2758,11 @@ impl Daemon {
     /// Return the files capability of this Service.
     pub fn files(&self) -> &Arc<FilesService> {
         &self.files
+    }
+
+    /// Return the agent capability of this Service.
+    pub fn agent(&self) -> &Arc<AgentService> {
+        &self.agent
     }
 
     /// Return the most `file put` input bytes that one relay held ahead
@@ -10766,11 +10825,13 @@ mod tests {
     /// grant of the third went. The hand-over fails, and a close of the
     /// peer finds nothing.
     /// With the grant the flow starts, and a close of the peer finds it.
-    /// The files arm answers the same way for each of the four peers.
+    /// The files arm and the agent arm answer the same way for each of
+    /// the four peers.
     ///
     /// Falsification: drop the grant check of the files arm of
     /// `StreamGate::serve`. The hand-over of a files stream to the peer
-    /// without a grant then passes, and its assertion goes RED.
+    /// without a grant then passes, and its assertion goes RED. The grant
+    /// check of the agent arm goes RED the same way.
     #[tokio::test]
     async fn the_gate_hands_over_no_stream_without_a_grant() {
         let tmp = tempfile::TempDir::new().expect("the data directory must exist");
@@ -10791,6 +10852,11 @@ mod tests {
             !gate.serve(Capability::Files, handle, &peer),
             "a peer without a record gets no files stream"
         );
+        let handle = hand_out_stream(&mut open, 12);
+        assert!(
+            !gate.serve(Capability::Agent, handle, &peer),
+            "a peer without a record gets no agent stream"
+        );
 
         // The record keeps this marker when its grant goes.
         daemon
@@ -10810,6 +10876,11 @@ mod tests {
             !gate.serve(Capability::Files, handle, &peer),
             "a peer without a grant gets no files stream"
         );
+        let handle = hand_out_stream(&mut open, 18);
+        assert!(
+            !gate.serve(Capability::Agent, handle, &peer),
+            "a peer without a grant gets no agent stream"
+        );
 
         daemon
             .trust_store()
@@ -10828,6 +10899,11 @@ mod tests {
             gate.serve(Capability::Files, handle, &peer),
             "a peer with a grant gets its files stream"
         );
+        let handle = hand_out_stream(&mut open, 14);
+        assert!(
+            gate.serve(Capability::Agent, handle, &peer),
+            "a peer with a grant gets its agent stream"
+        );
 
         daemon
             .trust_store()
@@ -10845,6 +10921,11 @@ mod tests {
         assert!(
             !gate.serve(Capability::Files, handle, &peer),
             "a peer whose grant went gets no files stream"
+        );
+        let handle = hand_out_stream(&mut open, 16);
+        assert!(
+            !gate.serve(Capability::Agent, handle, &peer),
+            "a peer whose grant went gets no agent stream"
         );
     }
 
@@ -11538,16 +11619,17 @@ mod tests {
         fixture.stop().await;
     }
 
-    /// The Service registers the terminal, files, and clipboard
+    /// The Service registers the terminal, files, clipboard, and agent
     /// providers at its start.
     ///
-    /// Every Service serves the three capabilities. A peer with a grant
+    /// Every Service serves the four capabilities. A peer with a grant
     /// therefore never meets the provider refusal for them.
     ///
     /// Falsification: drop the `register` call of the terminal
     /// capability in `Daemon::with_identity`. The terminal assertions
     /// then go RED. Drop the call of the files capability, and the
-    /// files assertions go RED.
+    /// files assertions go RED. Drop the call of the agent capability,
+    /// and the agent assertion goes RED.
     #[test]
     fn terminal_provider_registered_at_start() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -11584,7 +11666,14 @@ mod tests {
                 Some(Capability::Files),
                 "the files provider serves the capability that it names"
             );
-            assert_eq!(registry.len(), 3, "the Service registers three providers");
+            assert_eq!(
+                registry
+                    .get(Capability::Agent)
+                    .map(|provider| provider.capability()),
+                Some(Capability::Agent),
+                "the Service serves the agent capability"
+            );
+            assert_eq!(registry.len(), 4, "the Service registers four providers");
         }
 
         let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);

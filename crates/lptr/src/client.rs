@@ -320,6 +320,11 @@ pub fn first_reply_deadline(cmd: &str) -> Option<u64> {
         | CMD_FILE_MKDIR | CMD_FILE_TOUCH | CMD_FILE_MV | CMD_FILE_RM => {
             Some(FILES_FIRST_READ_TIMEOUT_SECS)
         }
+        // An agent command opens its stream on the path of a files
+        // command. The same bound thus holds its one reply.
+        CMD_AGENT_LIST | CMD_AGENT_SHOW | CMD_AGENT_ADD | CMD_AGENT_SET | CMD_AGENT_REMOVE => {
+            Some(FILES_FIRST_READ_TIMEOUT_SECS)
+        }
         _ => Some(CLIENT_REPLY_TIMEOUT_SECS),
     }
 }
@@ -1402,6 +1407,11 @@ mod tests {
             (CMD_FILE_TOUCH, FILES),
             (CMD_FILE_MV, FILES),
             (CMD_FILE_RM, FILES),
+            (CMD_AGENT_LIST, FILES),
+            (CMD_AGENT_SHOW, FILES),
+            (CMD_AGENT_ADD, FILES),
+            (CMD_AGENT_SET, FILES),
+            (CMD_AGENT_REMOVE, FILES),
             // The snapshot of a watch is its first reply; no deadline follows it.
             (CMD_WATCH, SIMPLE),
         ];

@@ -804,10 +804,107 @@ async fn a_files_request_names_the_authenticated_controller() {
     );
 }
 
+/// An agent stream from a Point without a grant is refused.
+///
+/// The Target controls the peer, and the peer holds no grant. The
+/// `agent` stream gets `no_grant` and closes. No stream starts its work,
+/// and the agent capability writes no registry file.
+///
+/// Falsification: admit the agent capability in the gate without the
+/// grant check. The answer then admits the stream, and the test goes
+/// RED.
+#[tokio::test]
+async fn agent_stream_without_grant_gets_no_grant() {
+    let fixture = Fixture::start(Relation::ControlLink);
+    let mut controller = fixture.linked_controller().await;
+    let stream_id = controller.open("agent").await;
+    let answer = controller.answer(stream_id).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_NO_GRANT),
+        "the peer without a grant gets the grant refusal: {answer:?}"
+    );
+    assert!(answer.closed, "the Target must close the refused stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        0,
+        "a refused stream starts no work"
+    );
+    assert!(
+        !fixture.daemon.agent().registry_path().exists(),
+        "the refusal writes no registry"
+    );
+}
+
+/// A granted agent stream reaches the agent capability.
+///
+/// The peer holds a grant and opens an `agent` stream. The gate admits
+/// it, and the count of admitted streams rises by one. An `agent_list`
+/// gets `agents` with an empty list and `more: false`, and the Target
+/// closes the stream.
+///
+/// Falsification: drop the agent arm of `StreamGate::serve`. The stream
+/// then closes with no answer, and the test goes RED.
+#[tokio::test]
+async fn granted_agent_stream_reaches_the_service() {
+    use lptr_cap_agent::agent_msg::{AgentMsg, decode, encode};
+    let fixture = Fixture::start(Relation::Grant);
+    fixture
+        .daemon
+        .agent()
+        .set_search(lptr_cap_agent::probe::SearchEnv::default());
+    let mut controller = fixture.linked_controller().await;
+    let before = fixture.admitted_streams();
+    let stream_id = controller.open("agent").await;
+    assert!(controller.answer(stream_id).await.admits());
+    assert_eq!(
+        fixture.admitted_streams(),
+        before + 1,
+        "the admitted stream starts the work of its provider"
+    );
+    let frame = controller
+        .session
+        .mux_mut()
+        .build_data_frame(
+            stream_id,
+            &encode(&AgentMsg::AgentList {}).expect("the request encodes"),
+        )
+        .expect("the data frame must build");
+    write_frame(&mut controller.stream, &frame)
+        .await
+        .expect("the request must reach the Target");
+    let mut answer = None;
+    let mut closed = false;
+    while !closed {
+        let frame = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut controller.stream))
+            .await
+            .expect("the Target must answer inside the deadline")
+            .expect("the frame must arrive");
+        match controller.session.mux_mut().process_frame(&frame) {
+            Ok(Some(MuxEvent::Data {
+                stream_id: id,
+                data,
+            })) if id == stream_id => {
+                answer = Some(decode(&data).expect("the answer decodes"));
+            }
+            Ok(Some(MuxEvent::StreamClosed { stream_id: id })) if id == stream_id => closed = true,
+            // A credit of the Target is no answer.
+            _ => {}
+        }
+    }
+    assert_eq!(
+        answer,
+        Some(AgentMsg::Agents {
+            list: Vec::new(),
+            more: false
+        })
+    );
+}
+
 /// Every capability without a provider names that capability.
 ///
-/// The peer holds a grant. The Service serves the terminal and the
-/// files and the clipboard capability. Every other purpose gets the
+/// The peer holds a grant. The Service serves the terminal, the files,
+/// the clipboard, and the agent capability. Every other purpose gets the
 /// provider refusal. The line of the CLI names that capability.
 ///
 /// Falsification: answer every purpose with the terminal capability.
@@ -821,6 +918,7 @@ async fn terminal_stream_with_grant_gets_no_provider() {
         if purpose == Capability::Terminal.as_wire()
             || purpose == Capability::Files.as_wire()
             || purpose == Capability::Clipboard.as_wire()
+            || purpose == Capability::Agent.as_wire()
         {
             // The Service serves these capabilities. The cases of each
             // provider cover the admission of its stream.

@@ -2866,6 +2866,8 @@ mod tests {
             child: false,
             handle: None,
             summary: None,
+            kind: crate::process::registry::ProcessKind::Terminal,
+            agent: None,
         }
     }
 

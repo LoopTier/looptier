@@ -334,6 +334,13 @@ async fn serve_request(
                 || cmd == CMD_TERMINAL_STOP
             {
                 handle_terminal_session_flow(daemon, &cmd, &params, reader, &mut writer).await?;
+            } else if cmd == CMD_AGENT_LIST
+                || cmd == CMD_AGENT_SHOW
+                || cmd == CMD_AGENT_ADD
+                || cmd == CMD_AGENT_SET
+                || cmd == CMD_AGENT_REMOVE
+            {
+                handle_agent_flow(daemon, &cmd, &params, &mut writer).await?;
             } else {
                 let reply = router::route(daemon, &cmd, &params).await;
                 timed_write_msg(&mut writer, &reply).await?;
@@ -1502,6 +1509,20 @@ async fn handle_files_flow(
     client.abort();
     handle.close().await;
     result
+}
+
+/// Serve one agent command and write its one final.
+///
+/// The own Point reads its registry. A controlled Point gets one `agent`
+/// stream; see [`crate::agent`].
+async fn handle_agent_flow(
+    daemon: &Arc<Daemon>,
+    cmd: &str,
+    params: &[u8],
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let reply = crate::agent::handle_command(daemon, cmd, params).await;
+    timed_write_msg(writer, &reply).await
 }
 
 /// Build the request of one files command.
@@ -5432,6 +5453,122 @@ mod tests {
         let result: ControlRequestResult = decode_body(&body).expect("the result");
         assert!(result.linked, "the outcome of the flow: {result:?}");
         assert_eq!(result.state, "linked");
+    }
+
+    /// Send one request through the dispatch of the IPC server and read
+    /// its final.
+    async fn dispatch_one(daemon: &Arc<Daemon>, cmd: &str, params: Vec<u8>) -> ServerMsg {
+        let folder = tempfile::TempDir::new().expect("a socket folder");
+        let path = folder.path().join("ipc.sock");
+        let listener = UnixListener::bind(&path).expect("the socket binds");
+        let mut client = UnixStream::connect(&path)
+            .await
+            .expect("the client connects");
+        let (server, _) = listener.accept().await.expect("the server accepts");
+        let serving = {
+            let daemon = Arc::clone(daemon);
+            tokio::spawn(async move { handle_one_request(&daemon, server, 10).await })
+        };
+        let request = ClientMsg::Request {
+            v: PROTOCOL_VERSION,
+            cmd: cmd.to_string(),
+            params,
+        };
+        write_msg(&mut client, &request)
+            .await
+            .expect("the request goes");
+        let reply: ServerMsg = read_msg(&mut client).await.expect("the final");
+        serving
+            .await
+            .expect("the server task ends")
+            .expect("the exchange ends");
+        reply
+    }
+
+    /// The five agent commands reach the agent flow, not the unknown
+    /// command.
+    ///
+    /// The Service has an empty registry. `show`, `set`, and `remove` of
+    /// an unknown ID answer `unknown_agent`. `add` with a bad ID answers
+    /// `invalid_params`, and `list` answers an empty list.
+    ///
+    /// Falsification: drop `CMD_AGENT_SET` from the dispatch rows and
+    /// from the router arms. The router then answers `unknown_command`,
+    /// and the test goes RED.
+    #[tokio::test]
+    async fn the_five_agent_commands_dispatch() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        daemon
+            .agent()
+            .set_search(lptr_cap_agent::probe::SearchEnv::default());
+        let code = |reply: &ServerMsg| match reply {
+            ServerMsg::Final {
+                error: Some(error), ..
+            } => Some(error.code.clone()),
+            _ => None,
+        };
+        let one = |agent: &str| AgentParams {
+            point: None,
+            network: None,
+            agent: agent.to_string(),
+        };
+        let show = encode_body(&one("nothing")).expect("encodes");
+        let remove = show.clone();
+        let set = encode_body(&AgentSetParams {
+            agent: "nothing".to_string(),
+            name: Some("x".to_string()),
+            ..AgentSetParams::default()
+        })
+        .expect("encodes");
+        let add = encode_body(&AgentAddParams {
+            point: None,
+            network: None,
+            id: "-bad".to_string(),
+            agent_type: "codex".to_string(),
+            name: "x".to_string(),
+            exec: None,
+            fields: BTreeMap::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        })
+        .expect("encodes");
+        for (cmd, params, expected) in [
+            (CMD_AGENT_SHOW, show, ERR_UNKNOWN_AGENT),
+            (CMD_AGENT_SET, set, ERR_UNKNOWN_AGENT),
+            (CMD_AGENT_REMOVE, remove, ERR_UNKNOWN_AGENT),
+            (CMD_AGENT_ADD, add, ERR_INVALID_PARAMS),
+        ] {
+            let reply = dispatch_one(&daemon, cmd, params).await;
+            assert_eq!(code(&reply).as_deref(), Some(expected), "{cmd}: {reply:?}");
+        }
+        let list = encode_body(&AgentListParams::default()).expect("encodes");
+        let reply = dispatch_one(&daemon, CMD_AGENT_LIST, list).await;
+        let ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } = reply
+        else {
+            panic!("an ok final: {reply:?}");
+        };
+        let result: AgentListResult = decode_body(&body).expect("the result");
+        assert!(result.agents.is_empty());
+        let network = encode_body(&AgentListParams {
+            point: None,
+            network: Some("local".to_string()),
+        })
+        .expect("encodes");
+        let reply = dispatch_one(&daemon, CMD_AGENT_LIST, network).await;
+        match reply {
+            ServerMsg::Final {
+                error: Some(error), ..
+            } => {
+                assert_eq!(error.code, ERR_INVALID_PARAMS);
+                assert_eq!(error.args["detail"], "network");
+            }
+            other => panic!("the network refusal: {other:?}"),
+        }
     }
 
     /// A legal large reply (300 KiB) passes end to end through

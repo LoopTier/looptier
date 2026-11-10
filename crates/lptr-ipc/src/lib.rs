@@ -527,6 +527,23 @@ pub fn clipboard_error_key(code: &str) -> Option<&'static str> {
     Some(key)
 }
 
+/// Error code of the agent capability: an Agent with the ID exists.
+pub const ERR_DUPLICATE_AGENT: &str = "duplicate_agent";
+/// Error code of the agent capability: no Agent holds the ID.
+pub const ERR_UNKNOWN_AGENT: &str = "unknown_agent";
+/// Error code of the agent capability: a session of the Agent runs, so
+/// the removal waits for its end.
+pub const ERR_AGENT_BUSY: &str = "agent_busy";
+/// Error code of the agent capability: the type word is not a type of
+/// this build.
+pub const ERR_UNKNOWN_TYPE: &str = "unknown_type";
+/// Error code of the agent capability: the Agent registry file does not
+/// parse. No command rewrites it.
+pub const ERR_AGENT_REGISTRY_INVALID: &str = "agent_registry_invalid";
+/// Error code: a parameter of a command breaks its rule. The `detail`
+/// argument names the item.
+pub const ERR_INVALID_PARAMS: &str = "invalid_params";
+
 /// Error code of the files capability: the path does not exist.
 pub const ERR_NOT_FOUND: &str = "not_found";
 /// Error code of the files capability: the name exists.
@@ -775,6 +792,16 @@ pub const CMD_FILE_MV: &str = "file_mv";
 /// [`FileManageResult::Plan`]. The client may send one [`StopInput`]: the
 /// Target then stops before its next entry.
 pub const CMD_FILE_RM: &str = "file_rm";
+/// Command name: list the Agents of a Point with their availability.
+pub const CMD_AGENT_LIST: &str = "agent_list";
+/// Command name: show one Agent of a Point.
+pub const CMD_AGENT_SHOW: &str = "agent_show";
+/// Command name: add one Agent to the registry of a Point.
+pub const CMD_AGENT_ADD: &str = "agent_add";
+/// Command name: change the fields of one Agent of a Point.
+pub const CMD_AGENT_SET: &str = "agent_set";
+/// Command name: remove one Agent from the registry of a Point.
+pub const CMD_AGENT_REMOVE: &str = "agent_remove";
 /// Command name: follow the state of one read command.
 ///
 /// The params are [`WatchParams`]. The reply is a stream. The first
@@ -859,6 +886,11 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_FILE_TOUCH,
     CMD_FILE_MV,
     CMD_FILE_RM,
+    CMD_AGENT_LIST,
+    CMD_AGENT_SHOW,
+    CMD_AGENT_ADD,
+    CMD_AGENT_SET,
+    CMD_AGENT_REMOVE,
     CMD_WATCH,
 ];
 
@@ -3125,12 +3157,437 @@ pub enum ChangeBody {
 }
 
 // ---------------------------------------------------------------------------
+// The agent commands
+// ---------------------------------------------------------------------------
+
+/// Parameters for the `agent_list` command.
+///
+/// A missing `point` names the own Point. The Service then reads its
+/// own registry and opens no Session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentListParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// Parameters for the `agent_show` and `agent_remove` commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The ID of the Agent.
+    pub agent: String,
+}
+
+/// Parameters for the `agent_add` command.
+///
+/// An environment value crosses the IPC socket here. The `Debug` form
+/// shows the keys and never a value.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AgentAddParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The immutable ID of the new Agent.
+    pub id: String,
+    /// The type word: `codex`, `claude`, `pi`, `opencode`, or `custom`.
+    #[serde(rename = "type")]
+    pub agent_type: String,
+    /// The display name.
+    pub name: String,
+    /// The configured absolute path of the executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<String>,
+    /// The typed fields of the type, keyed by their JSON name.
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+    /// The launch arguments, in their order.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The environment of the launch.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for AgentAddParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentAddParams")
+            .field("point", &self.point)
+            .field("network", &self.network)
+            .field("id", &self.id)
+            .field("agent_type", &self.agent_type)
+            .field("name", &REDACTED)
+            .field("exec", &self.exec)
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
+            .field("args", &self.args.len())
+            .field("env", &redacted_env(Some(&self.env)))
+            .finish()
+    }
+}
+
+/// The `Debug` form of a protected value: a display name, an argument,
+/// or an environment value.
+const REDACTED: &str = "[redacted]";
+
+/// The `Debug` form of an environment: each key with `[redacted]`.
+fn redacted_env(env: Option<&BTreeMap<String, String>>) -> Option<BTreeMap<&str, &'static str>> {
+    env.map(|env| env.keys().map(|key| (key.as_str(), "[redacted]")).collect())
+}
+
+/// Parameters for the `agent_set` command.
+///
+/// Every field but `agent` is optional, and an absent field keeps its
+/// value. An empty text clears an optional typed field or the
+/// executable path of a known type. A list or a map replaces the whole
+/// value; an empty one clears it. The `Debug` form never shows an
+/// environment value.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct AgentSetParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The ID of the Agent to change.
+    pub agent: String,
+    /// The new display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The new executable path; an empty text clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<String>,
+    /// The typed fields to change; an empty value clears one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, String>>,
+    /// The new launch arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// The new environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    /// A new type. The type is immutable: the Service refuses a body
+    /// that carries one.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// A new ID. The ID is immutable: the Service refuses a body that
+    /// carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl std::fmt::Debug for AgentSetParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSetParams")
+            .field("point", &self.point)
+            .field("network", &self.network)
+            .field("agent", &self.agent)
+            .field("name", &self.name.as_ref().map(|_| REDACTED))
+            .field("exec", &self.exec)
+            .field(
+                "fields",
+                &self
+                    .fields
+                    .as_ref()
+                    .map(|fields| fields.keys().collect::<Vec<_>>()),
+            )
+            .field("args", &self.args.as_ref().map(Vec::len))
+            .field("env", &redacted_env(self.env.as_ref()))
+            .field("agent_type", &self.agent_type)
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+/// The probe result of one Agent.
+///
+/// `state` is `available`, `unavailable`, or `unsupported`. `path` is
+/// the probed path. `version` is the first line of the version output.
+/// `cause` is the word of an `unavailable` state. An absent value is
+/// `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Availability {
+    /// The state word.
+    pub state: String,
+    /// The probed path.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The probed version.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The cause word of an `unavailable` state.
+    #[serde(default)]
+    pub cause: Option<String>,
+}
+
+/// One row of `agent_list`.
+///
+/// The `Debug` form never shows the display name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRow {
+    /// The ID of the Agent.
+    pub id: String,
+    /// The type word.
+    #[serde(rename = "type")]
+    pub agent_type: String,
+    /// The display name.
+    pub name: String,
+    /// The probe result.
+    pub availability: Availability,
+}
+
+/// The result of the `agent_list` command: the rows in the order of
+/// the registry file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentListResult {
+    /// The rows.
+    pub agents: Vec<AgentRow>,
+}
+
+/// The result of the `agent_show` command.
+///
+/// Each `env` value is the text on the own Point. It is `None` on a
+/// remote Point, because the Target never sends a value.
+///
+/// The `Debug` form shows the IDs, the counts, and the environment keys.
+/// It never shows the display name, an argument, or a value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentShowResult {
+    /// The ID of the Agent.
+    pub id: String,
+    /// The type word.
+    #[serde(rename = "type")]
+    pub agent_type: String,
+    /// The display name.
+    pub name: String,
+    /// The configured path of the executable.
+    #[serde(default)]
+    pub exec: Option<String>,
+    /// The typed fields that hold a value, keyed by their JSON name.
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+    /// The launch arguments.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The environment keys with their values.
+    #[serde(default)]
+    pub env: BTreeMap<String, Option<String>>,
+    /// The time of the add, in UTC Unix seconds.
+    pub created: u64,
+    /// The probe result.
+    pub availability: Availability,
+}
+
+/// The result of the `agent_add` command.
+///
+/// The `Debug` form never shows the display name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAddResult {
+    /// The ID of the new Agent.
+    pub id: String,
+    /// The type word.
+    #[serde(rename = "type")]
+    pub agent_type: String,
+    /// The display name.
+    pub name: String,
+    /// The probe result.
+    pub availability: Availability,
+}
+
+impl std::fmt::Debug for AgentRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRow")
+            .field("id", &self.id)
+            .field("agent_type", &self.agent_type)
+            .field("name", &REDACTED)
+            .field("availability", &self.availability)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AgentShowResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentShowResult")
+            .field("id", &self.id)
+            .field("agent_type", &self.agent_type)
+            .field("name", &REDACTED)
+            .field("exec", &self.exec)
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
+            .field("args", &self.args.len())
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("created", &self.created)
+            .field("availability", &self.availability)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AgentAddResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentAddResult")
+            .field("id", &self.id)
+            .field("agent_type", &self.agent_type)
+            .field("name", &REDACTED)
+            .field("availability", &self.availability)
+            .finish()
+    }
+}
+
+/// The result of the `agent_set` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSetResult {
+    /// The ID of the Agent.
+    pub id: String,
+    /// The names of the fields that the command carried.
+    pub changed: Vec<String>,
+}
+
+/// The result of the `agent_remove` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRemoveResult {
+    /// The ID of the removed Agent.
+    pub id: String,
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The five agent commands stand on the IPC surface.
+    ///
+    /// Falsification: drop `CMD_AGENT_SET` from `REQUEST_KINDS`. The
+    /// loop then goes RED on that name.
+    #[test]
+    fn request_kinds_hold_the_agent_commands() {
+        let names = [
+            (CMD_AGENT_LIST, "agent_list"),
+            (CMD_AGENT_SHOW, "agent_show"),
+            (CMD_AGENT_ADD, "agent_add"),
+            (CMD_AGENT_SET, "agent_set"),
+            (CMD_AGENT_REMOVE, "agent_remove"),
+        ];
+        for (kind, name) in names {
+            assert_eq!(kind, name);
+            assert!(REQUEST_KINDS.contains(&kind), "the surface serves {kind}");
+        }
+        assert!(
+            !WATCH_COMMANDS.iter().any(|cmd| cmd.starts_with("agent_")),
+            "no agent command has a watch form"
+        );
+    }
+
+    /// The results of the agent commands show no display name, no
+    /// argument, and no environment value in their `Debug` form.
+    ///
+    /// Falsification: derive `Debug` for `AgentShowResult`. The text then
+    /// holds the name, the argument, and the value, and the test goes RED.
+    #[test]
+    fn agent_results_debug_hides_names_args_and_values() {
+        let availability = Availability {
+            state: "available".to_string(),
+            path: Some("/bin/x".to_string()),
+            version: None,
+            cause: None,
+        };
+        let row = AgentRow {
+            id: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            name: "Secret Name".to_string(),
+            availability: availability.clone(),
+        };
+        let shown = AgentShowResult {
+            id: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            name: "Secret Name".to_string(),
+            exec: None,
+            fields: BTreeMap::new(),
+            args: vec!["secret-arg".to_string()],
+            env: BTreeMap::from([("TOKEN".to_string(), Some("secret-env".to_string()))]),
+            created: 1,
+            availability: availability.clone(),
+        };
+        let added = AgentAddResult {
+            id: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            name: "Secret Name".to_string(),
+            availability,
+        };
+        let list = AgentListResult {
+            agents: vec![row.clone()],
+        };
+        for text in [
+            format!("{row:?}"),
+            format!("{list:?}"),
+            format!("{shown:?}"),
+            format!("{added:?}"),
+        ] {
+            assert!(text.contains("codex-work"), "the ID shows: {text}");
+            for secret in ["Secret Name", "secret-arg", "secret-env"] {
+                assert!(!text.contains(secret), "{secret} in {text}");
+            }
+        }
+        assert!(format!("{shown:?}").contains("TOKEN"), "the key shows");
+    }
+
+    /// The `Debug` form of the add and set bodies hides each
+    /// environment value.
+    ///
+    /// Falsification: derive `Debug` for `AgentAddParams`. The value
+    /// then shows in the text, and the test goes RED.
+    #[test]
+    fn agent_params_debug_redacts_env_values() {
+        let env = BTreeMap::from([("TOKEN".to_string(), "secret-1".to_string())]);
+        let add = AgentAddParams {
+            point: None,
+            network: None,
+            id: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            name: "Codex".to_string(),
+            exec: None,
+            fields: BTreeMap::new(),
+            args: vec!["secret-arg".to_string()],
+            env: env.clone(),
+        };
+        let set = AgentSetParams {
+            agent: "codex-work".to_string(),
+            env: Some(env),
+            args: Some(vec!["secret-arg".to_string()]),
+            ..AgentSetParams::default()
+        };
+        let set = AgentSetParams {
+            name: Some("Secret Name".to_string()),
+            ..set
+        };
+        let add = AgentAddParams {
+            name: "Secret Name".to_string(),
+            ..add
+        };
+        for text in [format!("{add:?}"), format!("{set:?}")] {
+            assert!(!text.contains("Secret Name"), "no display name: {text}");
+            assert!(text.contains("[redacted]"), "{text}");
+            assert!(text.contains("TOKEN"), "{text}");
+            assert!(!text.contains("secret-1"), "{text}");
+            assert!(!text.contains("secret-arg"), "{text}");
+        }
+        let body = encode_body(&add).expect("the body encodes");
+        let back: AgentAddParams = decode_body(&body).expect("the body decodes");
+        assert_eq!(back.env.get("TOKEN").map(String::as_str), Some("secret-1"));
+        assert_eq!(back.agent_type, "codex");
+    }
 
     /// The skip update of a watch keeps its wire words: `skip` and
     /// `code`. A hand-written body decodes to the update, and the update

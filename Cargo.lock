@@ -3194,6 +3194,7 @@ dependencies = [
  "libc",
  "libproc",
  "lptr",
+ "lptr-cap-agent",
  "lptr-cap-clipboard",
  "lptr-cap-files",
  "lptr-cap-terminal",
@@ -3224,6 +3225,23 @@ dependencies = [
  "vte",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "lptr-cap-agent"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "dirs 6.0.0",
+ "libc",
+ "lptr-ipc",
+ "lptr-log",
+ "lptr-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
@@ -3303,6 +3321,7 @@ dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
  "libc",
+ "lptr-cap-agent",
  "lptr-cap-clipboard",
  "lptr-cap-files",
  "lptr-cap-terminal",

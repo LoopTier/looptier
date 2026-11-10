@@ -329,3 +329,76 @@ fn network_login_help_comes_from_the_catalog() {
         "the command words stay English: {stderr}"
     );
 }
+
+/// The help of the agent rows comes from the catalog.
+///
+/// The help of `lptr` lists the summary of the group. The help of the
+/// group lists the summary of each of the five commands. The help of
+/// `agent add` holds the help of each typed flag and the example line.
+/// The help of `agent list` holds the help of the Point and of `--json`.
+///
+/// Falsification: let `localize_help` in `main.rs` match the group name
+/// `agents`. The summaries then come from the doc comments, and the
+/// assertions go RED.
+#[test]
+fn agent_help_comes_from_the_catalog() {
+    let tmp = TempDir::new().expect("a data directory");
+    let cat = lptr::i18n::Catalog::english();
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let run = |args: &[&str]| {
+        let output = lptr_cmd(tmp.path())
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .args(args)
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("the command must run");
+        assert_eq!(output.status.code(), Some(0), "{args:?}: the help exits 0");
+        flat(&String::from_utf8_lossy(&output.stdout))
+    };
+    let top = run(&["--help"]);
+    assert!(top.contains(&cat.get("msg-agent-help")), "{top}");
+    let group = run(&["agent", "--help"]);
+    for key in [
+        "msg-agent-list-help",
+        "msg-agent-show-help",
+        "msg-agent-add-help",
+        "msg-agent-set-help",
+        "msg-agent-remove-help",
+    ] {
+        let about = flat(&cat.get(key));
+        assert!(group.contains(&about), "{key}: {about}: {group}");
+    }
+    let add = run(&["agent", "add", "--help"]);
+    for key in [
+        "msg-agent-type-help",
+        "msg-agent-name-help",
+        "msg-agent-exec-help",
+        "msg-agent-arg-help",
+        "msg-agent-env-help",
+        "msg-agent-network-help",
+        "msg-agent-codex-home-help",
+        "msg-agent-profile-help",
+        "msg-agent-config-dir-help",
+        "msg-agent-permission-mode-help",
+        "msg-agent-agent-dir-help",
+        "msg-agent-session-dir-help",
+        "msg-agent-provider-help",
+        "msg-agent-thinking-help",
+        "msg-agent-config-file-help",
+    ] {
+        let help = flat(&cat.get(key));
+        assert!(add.contains(&help), "{key}: {help}: {add}");
+    }
+    assert!(add.contains("Example: `lptr agent add codex-work"), "{add}");
+    let list = run(&["agent", "list", "--help"]);
+    for key in ["msg-agent-point-help", "msg-agent-json-help"] {
+        let help = flat(&cat.get(key));
+        assert!(list.contains(&help), "{key}: {help}: {list}");
+    }
+    let set = run(&["agent", "set", "--help"]);
+    for key in ["msg-agent-no-args-help", "msg-agent-no-env-help"] {
+        let help = flat(&cat.get(key));
+        assert!(set.contains(&help), "{key}: {help}: {set}");
+    }
+}

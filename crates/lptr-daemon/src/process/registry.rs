@@ -20,10 +20,10 @@ use tokio::sync::Notify;
 pub enum ProcessKind {
     /// One command of the terminal capability.
     Terminal,
-    /// One process of the agent capability.
+    /// One session of an Agent.
     ///
-    /// The value is reserved. No capability of this release registers
-    /// an entry with it, so a filter on it gives the empty list.
+    /// The mirror entry of such a session names its Agent. No source of
+    /// this release fills one yet, so a filter on it gives the empty list.
     Agent,
 }
 
@@ -104,6 +104,12 @@ pub struct HolderEntry {
     /// `terminal list` watch takes its rows from it. An exec child holds
     /// none. The box keeps the entry small in a change event.
     pub summary: Option<Box<SessionSummary>>,
+    /// What the process serves. The holder feed gives
+    /// [`ProcessKind::Terminal`].
+    pub kind: ProcessKind,
+    /// The ID of the Agent of a session of kind [`ProcessKind::Agent`].
+    /// Every other entry holds none.
+    pub agent: Option<String>,
 }
 
 impl HolderEntry {
@@ -114,7 +120,7 @@ impl HolderEntry {
     pub fn to_info(&self) -> ProcessInfo {
         ProcessInfo {
             id: self.id.clone(),
-            kind: ProcessKind::Terminal.as_str().to_string(),
+            kind: self.kind.as_str().to_string(),
             controller_short_id: self.controller_short_id.clone(),
             controller_name: self.controller_name.clone(),
             started: crate::format_unix_time(self.started_at),
@@ -336,8 +342,8 @@ impl ProcessRegistry {
 
     /// Return every row of one kind, in start order.
     ///
-    /// A process of the holder is of the terminal kind. `kind` of `None`
-    /// keeps every row.
+    /// The kind of a row is the kind of its entry. `kind` of `None` keeps
+    /// every row.
     pub fn rows(&self, kind: Option<ProcessKind>) -> Vec<ProcessRow> {
         self.rows_then(kind, || {})
     }
@@ -356,17 +362,42 @@ impl ProcessRegistry {
         after_read: impl FnOnce(),
     ) -> Vec<ProcessRow> {
         let mirror = self.mirror();
-        let mut rows: Vec<Ranked<HolderEntry>> =
-            if kind.is_none_or(|wanted| wanted == ProcessKind::Terminal) {
-                mirror.values().cloned().collect()
-            } else {
-                Vec::new()
-            };
+        let mut rows: Vec<Ranked<HolderEntry>> = mirror
+            .values()
+            .filter(|ranked| kind.is_none_or(|wanted| wanted == ranked.entry.kind))
+            .cloned()
+            .collect();
         after_read();
         drop(mirror);
         rows.sort_by_key(|ranked| ranked.rank);
         rows.into_iter()
             .map(|ranked| ProcessRow::Holder(ranked.entry))
+            .collect()
+    }
+
+    /// Return the names of the running sessions of one Agent, in start
+    /// order.
+    ///
+    /// A running session of an Agent is a row of kind
+    /// [`ProcessKind::Agent`] whose Agent field holds `agent`. The name
+    /// is the session name of its summary, else the registry ID.
+    ///
+    /// Lock order: the mirror alone.
+    pub fn agent_sessions(&self, agent: &str) -> Vec<String> {
+        let mirror = self.mirror();
+        let mut rows: Vec<&Ranked<HolderEntry>> = mirror
+            .values()
+            .filter(|ranked| {
+                ranked.entry.kind == ProcessKind::Agent
+                    && ranked.entry.agent.as_deref() == Some(agent)
+            })
+            .collect();
+        rows.sort_by_key(|ranked| ranked.rank);
+        rows.into_iter()
+            .map(|ranked| match &ranked.entry.summary {
+                Some(summary) => summary.name.clone(),
+                None => ranked.entry.id.clone(),
+            })
             .collect()
     }
 
@@ -862,8 +893,74 @@ mod tests {
             child: false,
             handle: None,
             summary: None,
+            kind: ProcessKind::Terminal,
+            agent: None,
         }
     }
+    /// One Agent session of the mirror for `agent`, with the session
+    /// name `name` in its summary.
+    fn agent_session_row(id: &str, agent: &str, name: &str, controller: &DeviceId) -> HolderEntry {
+        let summary = SessionSummary {
+            id: id.to_string(),
+            name: name.to_string(),
+            shell: "/bin/sh".to_string(),
+            start_dir: "/tmp".to_string(),
+            created: 1_700_000_000_000,
+            creator: lptr_cap_terminal::session_msg::ControllerInfo {
+                id: controller.full(),
+                short_id: controller.short(),
+                name: "desk".to_string(),
+            },
+            shell_pid: 4242,
+            attached: 0,
+            state: "running".to_string(),
+        };
+        HolderEntry {
+            summary: Some(Box::new(summary)),
+            kind: ProcessKind::Agent,
+            agent: Some(agent.to_string()),
+            ..session_row(id, controller)
+        }
+    }
+
+    /// `agent_sessions` names the Agent rows of one Agent alone.
+    ///
+    /// The mirror holds a row of kind `agent` for `codex-work` with the
+    /// session name `task-1`, and a terminal row. The call for
+    /// `codex-work` gives `task-1`; the call for `other` gives nothing.
+    /// The kind filter of `rows` reads the field of the entry.
+    ///
+    /// Falsification: drop the kind check of `agent_sessions`. A
+    /// terminal row with the Agent field then counts, and the test goes
+    /// RED.
+    #[test]
+    fn agent_sessions_names_the_rows_of_one_agent() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(61);
+        registry.mirror_add(agent_session_row(
+            "a9e0c001",
+            "codex-work",
+            "task-1",
+            &controller,
+        ));
+        registry.mirror_add(session_row("5e55c002", &controller));
+        registry.mirror_add(HolderEntry {
+            agent: Some("codex-work".to_string()),
+            ..session_row("5e55c003", &controller)
+        });
+        assert_eq!(registry.agent_sessions("codex-work"), ["task-1"]);
+        assert!(registry.agent_sessions("other").is_empty());
+        assert_eq!(row_ids(&registry, Some(ProcessKind::Agent)), ["a9e0c001"]);
+        assert_eq!(
+            row_ids(&registry, Some(ProcessKind::Terminal)),
+            ["5e55c002", "5e55c003"]
+        );
+        let rows = registry.rows(Some(ProcessKind::Agent));
+        assert_eq!(entry_of(&rows[0]).to_info().kind, "agent");
+        assert!(registry.mirror_remove("a9e0c001"));
+        assert!(registry.agent_sessions("codex-work").is_empty());
+    }
+
     /// A stop publishes its mark as two mirror changes. The mark goes on
     /// at its start and off at its end, in that order.
     ///

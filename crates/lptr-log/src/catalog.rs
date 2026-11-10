@@ -574,6 +574,15 @@ pub const INBOUND_CONNECTION_CLOSED_PEER: Line = Line::new(
 
 /// A files request arrived.
 pub const FILES_REQUEST: Line = Line::new(Level::INFO, "files request {request} (peer {peer})");
+/// A Controller added an Agent on this Point. The line names the ID of
+/// the Agent and the short ID of the Controller, never a value of it.
+pub const AGENT_ADDED: Line = Line::new(Level::INFO, "agent added: {id} (controller {controller})");
+/// A Controller changed an Agent on this Point.
+pub const AGENT_CHANGED: Line =
+    Line::new(Level::INFO, "agent changed: {id} (controller {controller})");
+/// A Controller removed an Agent on this Point.
+pub const AGENT_REMOVED: Line =
+    Line::new(Level::INFO, "agent removed: {id} (controller {controller})");
 /// A files write ended.
 pub const FILES_WRITE_ENDED: Line =
     Line::new(Level::INFO, "files write ended: {chunks} chunks, {outcome}");
@@ -698,6 +707,9 @@ pub const LINES: &[&Line] = &[
     &FAILURE_COUNTER_SAVE_FAILED,
     &INBOUND_CONNECTION_CLOSED_PEER,
     &FILES_REQUEST,
+    &AGENT_ADDED,
+    &AGENT_CHANGED,
+    &AGENT_REMOVED,
     &FILES_WRITE_ENDED,
     &CLIPBOARD_DISPLAY_CONNECTED,
     &CLIPBOARD_PASTEBOARD_EXCEPTION,

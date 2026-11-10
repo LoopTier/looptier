@@ -791,6 +791,27 @@ impl Catalog {
         args.insert("name", FluentValue::from(name));
         strip_bidi(&self.loader.get_args_concrete("msg-process-stopped", args))
     }
+    /// The line of `agent add`: the ID, the type word, and the
+    /// availability word.
+    pub fn agent_added(&self, id: &str, agent_type: &str, state: &str) -> String {
+        self.get3(
+            "msg-agent-added",
+            "id",
+            id,
+            "type",
+            agent_type,
+            "state",
+            state,
+        )
+    }
+    /// The line of `agent set`: the names of the changed fields.
+    pub fn agent_changed(&self, fields: &str) -> String {
+        self.get1("msg-agent-changed", "fields", fields)
+    }
+    /// The line of `agent remove`.
+    pub fn agent_removed(&self, id: &str) -> String {
+        self.get1("msg-agent-removed", "id", id)
+    }
     /// Message that names the process and its own exit code.
     ///
     /// `id` is the process ID, and `code` is the exit code of the
