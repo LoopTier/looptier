@@ -54,6 +54,9 @@ pub struct ProcessRef {
     pub pid: u32,
     /// The start time, in milliseconds since the Unix epoch.
     pub started: u64,
+    /// The pane ID of the process in the holder.
+    #[serde(default)]
+    pub pane: u32,
 }
 
 /// One Agent session record.
@@ -294,6 +297,7 @@ mod tests {
                 session: "5e551010".to_string(),
                 pid: 4242,
                 started: 1_794_000_000_000,
+                pane: 1,
             }),
         }
     }

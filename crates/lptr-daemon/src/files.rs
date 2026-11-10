@@ -65,6 +65,20 @@ impl FilesStreamHandle {
         }
     }
 
+    /// Wrap one admitted stream whose first body the caller read.
+    ///
+    /// The body waits in the queue as if it came now. Its credit goes
+    /// back to the peer at its read, as for every body.
+    pub(crate) fn with_first(
+        handle: StreamHandle,
+        controller: ControllerInfo,
+        first: Vec<u8>,
+    ) -> Self {
+        let mut wrapped = Self::new(handle, controller);
+        wrapped.inbound.push_back(first);
+        wrapped
+    }
+
     /// Read the next event of the stream.
     ///
     /// A body of the peer goes to the queue, and a credit grant applies.

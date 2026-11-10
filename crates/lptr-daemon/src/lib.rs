@@ -5,6 +5,7 @@
 //! requests over a Unix domain socket.
 
 pub mod agent;
+pub mod agent_session;
 mod clipboard;
 /// The files capability: the provider and the stream adapter.
 pub mod files;
@@ -949,6 +950,9 @@ pub struct Daemon {
     /// session task gives every admitted agent stream to it, and a local
     /// `agent` command calls it directly.
     agent: Arc<AgentService>,
+    /// The Agent sessions of the Service. The stream gate gives each
+    /// session request of an agent stream to them.
+    agent_sessions: Arc<agent_session::AgentSessions>,
     /// The most `file put` input bytes that one relay held ahead of the
     /// Target credit.
     files_put_ahead: std::sync::atomic::AtomicU64,
@@ -1531,6 +1535,8 @@ pub struct StreamGate {
     clipboard: Option<Arc<lptr_cap_clipboard::ClipboardService>>,
     /// The agent capability of the Service, when it serves one.
     agent: Option<Arc<AgentService>>,
+    /// The Agent sessions of the Service, when it serves them.
+    agent_sessions: Option<Arc<agent_session::AgentSessions>>,
 }
 
 impl StreamGate {
@@ -1550,7 +1556,20 @@ impl StreamGate {
             echo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             clipboard: None,
             agent: None,
+            agent_sessions: None,
         }
+    }
+
+    /// Give the gate the Agent sessions of the Service.
+    ///
+    /// A gate without them gives every agent stream to the registry part
+    /// of the capability. A session request then gets `no_provider`.
+    pub fn with_agent_sessions(
+        mut self,
+        sessions: Option<Arc<agent_session::AgentSessions>>,
+    ) -> Self {
+        self.agent_sessions = sessions;
+        self
     }
 
     /// Give the gate the agent capability of the Service.
@@ -1662,16 +1681,29 @@ impl StreamGate {
                     return false;
                 };
                 let controller = process::terminal::controller_of(peer, &record.display_name);
-                let short_id = controller.short_id.clone();
-                let controller = lptr_cap_files::files_msg::ControllerInfo {
-                    id: controller.id,
-                    short_id: controller.short_id,
-                    name: controller.name,
-                };
-                agent.serve(agent::AgentStreamHandle::new(
-                    files::FilesStreamHandle::new(handle, controller),
-                    short_id,
-                ));
+                match &self.agent_sessions {
+                    // The flow enters the flow table under the trust lock,
+                    // so a revoke closes the attach of an Agent session.
+                    Some(sessions) => agent_session::serve_stream(
+                        Arc::clone(sessions),
+                        Arc::clone(agent),
+                        handle,
+                        controller,
+                        self.terminal.open_flow(peer),
+                    ),
+                    None => {
+                        let short_id = controller.short_id.clone();
+                        let controller = lptr_cap_files::files_msg::ControllerInfo {
+                            id: controller.id,
+                            short_id: controller.short_id,
+                            name: controller.name,
+                        };
+                        agent.serve(agent::AgentStreamHandle::new(
+                            files::FilesStreamHandle::new(handle, controller),
+                            short_id,
+                        ));
+                    }
+                }
                 drop(store);
                 true
             }
@@ -2386,7 +2418,17 @@ impl Daemon {
         // The agent capability reads its registry at each command. A
         // removal asks the process registry for the running sessions.
         let agent = Arc::new(agent::service(&data_dir, &processes));
-        let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
+        let terminal = Arc::new(TerminalService::new(
+            Arc::clone(&processes),
+            data_dir.clone(),
+        ));
+        // The Agent sessions keep their records in the data folder. They
+        // start each session in the holder of the terminal capability.
+        let agent_sessions = Arc::new(agent_session::AgentSessions::new(
+            &data_dir,
+            Arc::clone(&agent),
+            Arc::clone(&terminal),
+        ));
         // The clipboard capability starts its platform actor here. The
         // trusted Point records resolve the short ID of an origin mark.
         // Each clipboard stream reads the grant from the same store and
@@ -2453,6 +2495,7 @@ impl Daemon {
             clipboard,
             files,
             agent,
+            agent_sessions,
             files_put_ahead: std::sync::atomic::AtomicU64::new(0),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
             changes,
@@ -2588,7 +2631,8 @@ impl Daemon {
             Arc::clone(&self.files),
         )
         .with_clipboard(Some(Arc::clone(&self.clipboard)))
-        .with_agent(Some(Arc::clone(&self.agent)));
+        .with_agent(Some(Arc::clone(&self.agent)))
+        .with_agent_sessions(Some(Arc::clone(&self.agent_sessions)));
         #[cfg(any(test, feature = "test-util"))]
         {
             gate.echo = Arc::clone(&self.echo_streams);
@@ -2763,6 +2807,33 @@ impl Daemon {
     /// Return the agent capability of this Service.
     pub fn agent(&self) -> &Arc<AgentService> {
         &self.agent
+    }
+
+    /// Return the Agent sessions of this Service.
+    pub fn agent_sessions(&self) -> &Arc<agent_session::AgentSessions> {
+        &self.agent_sessions
+    }
+
+    /// Open one agent stream to the own Point.
+    ///
+    /// The Target end of two local stream ends goes to the agent
+    /// capability of this Service. An admitted stream of a remote
+    /// Controller takes the same path. This Point is the Controller: its Device ID and its
+    /// display name name the creator of a session. The answer is the
+    /// Controller end.
+    pub(crate) fn open_local_agent_stream(&self) -> StreamHandle {
+        let (controller_end, target_end) = local_stream_ends();
+        let own = self.identity.device_id().clone();
+        let controller = process::terminal::controller_of(&own, self.identity.display_name());
+        let flow = self.terminal.open_flow(&own);
+        agent_session::serve_stream(
+            Arc::clone(&self.agent_sessions),
+            Arc::clone(&self.agent),
+            target_end,
+            controller,
+            flow,
+        );
+        controller_end
     }
 
     /// Return the most `file put` input bytes that one relay held ahead
@@ -6350,6 +6421,172 @@ fn hand_out_stream(open: &mut OpenStreams, stream_id: u32) -> StreamHandle {
         },
         receiver: StreamReceiver { rx: event_rx },
     }
+}
+
+/// Build two stream handles whose ends meet inside this Service.
+///
+/// A command of the own Point runs the provider of its capability on the
+/// path of a remote stream. One handle takes the part of the Controller,
+/// and the other the part of the Target. Each body of one end reaches the
+/// other end as one data event, in order. A credit report of one end
+/// reaches the other end as credit. The credit rule of a Session holds.
+/// A body waits until the other end granted room for its charge. The
+/// first window is [`INITIAL_STREAM_CREDIT`]. A close sends the
+/// bodies that wait first. A close of either end, a protocol violation,
+/// and the drop of a handle close both ends.
+pub(crate) fn local_stream_ends() -> (StreamHandle, StreamHandle) {
+    let (controller_end, controller_side) = local_end();
+    let (target_end, target_side) = local_end();
+    let (closed, _) = tokio::sync::watch::channel(false);
+    let closed = Arc::new(closed);
+    let to_target = Arc::new(lptr_cap_terminal::spawn::CreditWindow::new(
+        lptr_proto::INITIAL_STREAM_CREDIT,
+    ));
+    let to_controller = Arc::new(lptr_cap_terminal::spawn::CreditWindow::new(
+        lptr_proto::INITIAL_STREAM_CREDIT,
+    ));
+    let LocalSide {
+        data: controller_data,
+        control: controller_control,
+        events: controller_events,
+    } = controller_side;
+    let LocalSide {
+        data: target_data,
+        control: target_control,
+        events: target_events,
+    } = target_side;
+    tokio::spawn(forward_local(
+        LocalSide {
+            data: controller_data,
+            control: controller_control,
+            events: target_events.clone(),
+        },
+        Arc::clone(&to_target),
+        Arc::clone(&to_controller),
+        Arc::clone(&closed),
+    ));
+    tokio::spawn(forward_local(
+        LocalSide {
+            data: target_data,
+            control: target_control,
+            events: controller_events,
+        },
+        to_controller,
+        to_target,
+        closed,
+    ));
+    drop(target_events);
+    (controller_end, target_end)
+}
+
+/// The receivers of one end of a local stream, and the events of the
+/// other end.
+struct LocalSide {
+    /// The bodies of the end.
+    data: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    /// The control messages of the end.
+    control: tokio::sync::mpsc::Receiver<StreamControl>,
+    /// The events of the other end.
+    events: tokio::sync::mpsc::Sender<StreamEvent>,
+}
+
+/// Build the handle of one local end and the receivers of its channels.
+fn local_end() -> (StreamHandle, LocalSide) {
+    let (data_tx, data_rx) = tokio::sync::mpsc::channel(STREAM_OUTBOUND_DEPTH);
+    let (control_tx, control_rx) = tokio::sync::mpsc::channel(STREAM_CONTROL_DEPTH);
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(STREAM_INBOUND_DEPTH);
+    let handle = StreamHandle {
+        id: 0,
+        sender: StreamSender {
+            data: data_tx,
+            control: control_tx,
+        },
+        receiver: StreamReceiver { rx: event_rx },
+    };
+    let side = LocalSide {
+        data: data_rx,
+        control: control_rx,
+        events: event_tx,
+    };
+    (handle, side)
+}
+
+/// Carry the bodies and the reports of one local end to the other end.
+///
+/// `send_window` holds the credit that the other end granted to this
+/// end. `grant_window` holds the credit of this end to the other end. A
+/// credit report of this end refills it, and the other end reads it as
+/// credit. The task ends at a close, a violation, or the drop of either
+/// end. The drop of its channels then ends the other end too.
+async fn forward_local(
+    mut side: LocalSide,
+    send_window: Arc<lptr_cap_terminal::spawn::CreditWindow>,
+    grant_window: Arc<lptr_cap_terminal::spawn::CreditWindow>,
+    closed: Arc<tokio::sync::watch::Sender<bool>>,
+) {
+    /// One turn of the task.
+    enum Step {
+        /// The other end closed.
+        Ended,
+        /// A control message of this end, or the drop of its channel.
+        Control(Option<StreamControl>),
+        /// A body of this end, or the drop of its channel.
+        Body(Option<Vec<u8>>),
+    }
+    let mut ended = closed.subscribe();
+    loop {
+        let step = tokio::select! {
+            biased;
+            _ = ended.wait_for(|closed| *closed) => Step::Ended,
+            control = side.control.recv() => Step::Control(control),
+            body = side.data.recv() => Step::Body(body),
+        };
+        match step {
+            Step::Ended => break,
+            Step::Control(Some(StreamControl::Consumed(bytes))) => {
+                let charge = lptr_proto::data_charge(usize::try_from(bytes).unwrap_or(usize::MAX));
+                grant_window.give(charge);
+                if side.events.send(StreamEvent::Credit(charge)).await.is_err() {
+                    break;
+                }
+            }
+            Step::Control(Some(StreamControl::Close(answer))) => {
+                // A close sends the bodies that wait first, as a Session
+                // does, while the other end grants room for them.
+                while let Ok(body) = side.data.try_recv() {
+                    let charge = lptr_proto::data_charge(body.len());
+                    let granted = tokio::select! {
+                        _ = send_window.take(charge, charge) => true,
+                        _ = ended.wait_for(|closed| *closed) => false,
+                    };
+                    if !granted || side.events.send(StreamEvent::Data(body)).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = side.events.send(StreamEvent::Closed).await;
+                if let Some(answer) = answer {
+                    let _ = answer.send(());
+                }
+                break;
+            }
+            Step::Control(Some(StreamControl::Violation) | None) | Step::Body(None) => {
+                let _ = side.events.send(StreamEvent::Closed).await;
+                break;
+            }
+            Step::Body(Some(body)) => {
+                let charge = lptr_proto::data_charge(body.len());
+                // The body waits for the room that the other end granted.
+                let granted = tokio::select! {
+                    _ = send_window.take(charge, charge) => true,
+                    _ = ended.wait_for(|closed| *closed) => false,
+                };
+                if !granted || side.events.send(StreamEvent::Data(body)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    closed.send_replace(true);
 }
 
 /// Send what the credit allows, then close one handed-out stream.

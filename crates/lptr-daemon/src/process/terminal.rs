@@ -154,7 +154,7 @@ struct FlowSignal {
 /// The drop removes the entry. Every end of a flow therefore leaves the
 /// table. A panic and an abort of the task of the flow do so too.
 #[derive(Debug)]
-struct FlowEntry {
+pub(crate) struct FlowEntry {
     /// The table that holds the entry.
     table: Arc<Mutex<FlowTable>>,
     /// The peer of the flow.
@@ -169,7 +169,7 @@ struct FlowEntry {
 
 impl FlowEntry {
     /// Wait until a revoke or a removal closes the flow.
-    async fn closed(&self) {
+    pub(crate) async fn closed(&self) {
         crate::session_lifecycle::wait_for_cancel(self.closed.clone()).await;
     }
 
@@ -184,7 +184,7 @@ impl FlowEntry {
     /// close can come first: then no process starts. Else the close finds
     /// the flow in flight and waits for the answer of the start. No start
     /// of the peer thus passes a revoke or a removal unseen.
-    fn admit(&self, starts: bool) -> bool {
+    pub(crate) fn admit(&self, starts: bool) -> bool {
         let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         let open = table
             .open
@@ -206,7 +206,7 @@ impl FlowEntry {
     /// that goes on. A flow that ends keeps its mark until the drop of
     /// its entry. A close thus also waits for its last body and for the
     /// close of its stream.
-    fn set_in_flight(&self, in_flight: bool) {
+    pub(crate) fn set_in_flight(&self, in_flight: bool) {
         self.in_flight.store(in_flight, Ordering::SeqCst);
     }
 }
@@ -407,7 +407,11 @@ impl TerminalService {
     }
 
     /// Enter one flow of a peer in the flow table.
-    fn open_flow(&self, peer: &DeviceId) -> FlowEntry {
+    ///
+    /// The agent capability enters each of its streams here too. A revoke
+    /// then closes the attach of an Agent session as it closes a terminal
+    /// attach.
+    pub(crate) fn open_flow(&self, peer: &DeviceId) -> FlowEntry {
         let (close, closed) = watch::channel(false);
         let in_flight = Arc::new(AtomicBool::new(false));
         let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
@@ -524,7 +528,15 @@ impl TerminalService {
                     // the holder connection closes. The holder lets the
                     // client go, and the session stays.
                     service
-                        .relay(sender.clone(), receiver, request, controller, credit, &flow)
+                        .relay(
+                            RelayScope::Terminal,
+                            sender.clone(),
+                            receiver,
+                            request,
+                            controller,
+                            credit,
+                            &flow,
+                        )
                         .await;
                 }
                 // Every other first message is a protocol violation. The
@@ -571,8 +583,14 @@ impl TerminalService {
     /// holder connection, or a write to the holder fails. A write that
     /// waits fails too when the holder connection ends. The relay thus
     /// sees the end also while the stream holds no credit for the reader.
-    async fn relay(
+    ///
+    /// A `terminal` stream keeps to the sessions of the kind `terminal`
+    /// (see [`RelayScope`]). The agent capability relays the attach of an
+    /// Agent session with the scope [`RelayScope::Agent`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn relay(
         &self,
+        scope: RelayScope,
         sender: StreamSender,
         mut receiver: StreamReceiver,
         mut request: SessionMsg,
@@ -580,6 +598,14 @@ impl TerminalService {
         early_credit: u32,
         entry: &FlowEntry,
     ) {
+        if scope == RelayScope::Terminal {
+            request.strip_start_form();
+            if self.names_agent_session(&request).await {
+                send_error(&sender, ERR_SESSION_NOT_FOUND).await;
+                sender.close().await;
+                return;
+            }
+        }
         // The log lines of an exec name the peer, never a word of the
         // command. The start line holds the byte length of the text alone.
         let peer = controller.short_id.clone();
@@ -730,6 +756,11 @@ impl TerminalService {
                         break;
                     };
                     flow.observe(&message);
+                    // A list of a terminal stream names no Agent session.
+                    let body = match scope {
+                        RelayScope::Terminal => without_agent_rows(&message).unwrap_or(body),
+                        RelayScope::Agent => body,
+                    };
                     // The registry shows a start or an end before the
                     // Controller reads it.
                     match &message {
@@ -873,11 +904,55 @@ impl TerminalService {
         }
     }
 
+    /// Report whether the selector of a request names an Agent session.
+    ///
+    /// The mirror of the holder knows the kind of each session. The check
+    /// brings the mirror up to date first. A request without a selector,
+    /// and a selector of no known session, name none: the holder then
+    /// answers as before.
+    async fn names_agent_session(&self, request: &SessionMsg) -> bool {
+        let selector = match request {
+            SessionMsg::SessionAttach { session, .. }
+            | SessionMsg::SessionShow { session, .. }
+            | SessionMsg::SessionStop { session, .. } => session,
+            SessionMsg::ExecStart {
+                session: Some(session),
+                ..
+            } => session,
+            _ => return false,
+        };
+        self.mirror.ensure().await;
+        self.processes
+            .session_by_selector(selector)
+            .is_some_and(|entry| entry.kind == crate::process::registry::ProcessKind::Agent)
+    }
+
+    /// The mirror of the holder in the process registry.
+    pub(crate) fn mirror(&self) -> &Arc<HolderMirror> {
+        &self.mirror
+    }
+
+    /// Bring the mirror up to date, and report whether it shows the
+    /// holder as it is.
+    ///
+    /// The answer is true when a feed runs, and when the last feed found
+    /// no holder. A holder of another protocol range, and a feed that
+    /// failed, give false: the mirror then keeps its last rows.
+    pub(crate) async fn mirror_is_current(&self) -> bool {
+        if self.mirror.ensure().await {
+            return true;
+        }
+        self.processes.holder_known() == Some(HolderState::Absent)
+    }
+
     /// Connect to the session holder for one request.
     ///
     /// A request that creates a session starts the holder when none
     /// answers. Every other request only connects.
-    async fn connect_holder(&self, request: &SessionMsg) -> Result<HolderConnection, HolderError> {
+    pub(crate) async fn connect_holder(
+        &self,
+        request: &SessionMsg,
+    ) -> Result<HolderConnection, HolderError> {
         if !starts_holder(request) {
             return connect(&self.data_dir).await;
         }
@@ -948,6 +1023,59 @@ async fn write_holder(
 async fn write_body(writer: &mut tokio::net::unix::OwnedWriteHalf, body: &[u8]) -> bool {
     use tokio::io::AsyncWriteExt;
     lptr_ipc::write_frame(writer, body).await.is_ok() && writer.flush().await.is_ok()
+}
+
+/// The sessions that one relay serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayScope {
+    /// A `terminal` stream. The start form of a request goes away. A
+    /// selector of an Agent session gives `session_not_found`. A list
+    /// answer names no Agent session.
+    Terminal,
+    /// The attach of an Agent session for the agent capability. The
+    /// relay copies every body unchanged.
+    Agent,
+}
+
+/// The body of a list answer without its Agent sessions.
+///
+/// The answer is nothing when the message is no list part. It is
+/// nothing when no row of it is an Agent session. The relay then keeps
+/// the body as it is.
+/// A part keeps its `more` flag, so the order of the parts stays.
+fn without_agent_rows(message: &SessionMsg) -> Option<Vec<u8>> {
+    let filtered = match message {
+        SessionMsg::Sessions {
+            holder,
+            list,
+            children,
+            more,
+        } if list.iter().any(|summary| summary.is_agent()) => SessionMsg::Sessions {
+            holder: *holder,
+            list: list
+                .iter()
+                .filter(|summary| !summary.is_agent())
+                .cloned()
+                .collect(),
+            children: children.clone(),
+            more: *more,
+        },
+        SessionMsg::SessionsMore {
+            list,
+            children,
+            more,
+        } if list.iter().any(|summary| summary.is_agent()) => SessionMsg::SessionsMore {
+            list: list
+                .iter()
+                .filter(|summary| !summary.is_agent())
+                .cloned()
+                .collect(),
+            children: children.clone(),
+            more: *more,
+        },
+        _ => return None,
+    };
+    session_msg::encode(&filtered).ok()
 }
 
 /// Report whether a request starts the holder when none answers.

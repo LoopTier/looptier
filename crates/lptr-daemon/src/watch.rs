@@ -1788,12 +1788,13 @@ impl WatchView for ProcessListView {
 // ---------------------------------------------------------------------------
 
 /// The rows of `terminal list` among the entries of the mirror: one per
-/// terminal session, in start order.
+/// terminal session, in start order. An Agent session is no row of it.
 fn session_rows<'a>(
     entries: impl IntoIterator<Item = &'a HolderEntry>,
 ) -> Vec<TerminalSessionEntry> {
     entries
         .into_iter()
+        .filter(|entry| entry.kind == crate::process::registry::ProcessKind::Terminal)
         .filter_map(|entry| entry.summary.as_deref().cloned())
         .map(crate::ipc_server::session_entry)
         .collect()

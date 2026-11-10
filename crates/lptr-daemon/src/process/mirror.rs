@@ -674,7 +674,23 @@ pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
 /// The entry names the session by its ID. It also names the creator, the
 /// creation time, and the start directory. The shell is the command text, and
 /// the process ID is the one of the shell.
+///
+/// An Agent session of the holder gives an entry of the kind
+/// [`ProcessKind::Agent`] with its Agent ID. Its command text is the path
+/// and the arguments of its program.
 pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
+    let (kind, agent, command) = if summary.is_agent() {
+        (
+            ProcessKind::Agent,
+            summary.agent.clone(),
+            summary
+                .command
+                .clone()
+                .unwrap_or_else(|| summary.shell.clone()),
+        )
+    } else {
+        (ProcessKind::Terminal, None, summary.shell.clone())
+    };
     HolderEntry {
         id: summary.id.clone(),
         controller_id: summary.creator.id.clone(),
@@ -682,14 +698,14 @@ pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
         controller_name: summary.creator.name.clone(),
         started_at: summary.created / 1000,
         cwd: summary.start_dir.clone(),
-        command: summary.shell.clone(),
+        command,
         pid: summary.shell_pid,
         session: None,
         child: false,
         handle: None,
         summary: Some(Box::new(summary.clone())),
-        kind: ProcessKind::Terminal,
-        agent: None,
+        kind,
+        agent,
     }
 }
 

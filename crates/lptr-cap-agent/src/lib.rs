@@ -16,6 +16,7 @@
 
 pub mod agent_msg;
 pub mod error;
+pub mod git;
 pub mod launch;
 pub mod model;
 pub mod probe;
@@ -336,27 +337,49 @@ impl AgentService {
             .collect())
     }
 
+    /// Read one entry of the registry.
+    ///
+    /// An ID that no entry holds gives [`AgentError::UnknownAgent`] with
+    /// the known IDs. The call runs no probe.
+    pub async fn entry(&self, id: &str) -> Result<AgentEntry, AgentError> {
+        let wanted = id.to_string();
+        self.blocking(move |registry| {
+            let stored = registry.load()?;
+            let known: Vec<String> = stored
+                .iter()
+                .map(|stored| stored.entry().id.clone())
+                .collect();
+            stored
+                .into_iter()
+                .find(|stored| stored.entry().id == wanted)
+                .map(|stored| match stored {
+                    Stored::Known(entry) | Stored::Unknown(entry) => entry,
+                })
+                .ok_or(AgentError::UnknownAgent { id: wanted, known })
+        })
+        .await
+    }
+
+    /// Read every entry of the registry, in file order, with no probe.
+    pub async fn entries(&self) -> Result<Vec<AgentEntry>, AgentError> {
+        let stored = self.blocking(AgentRegistry::load).await?;
+        Ok(stored
+            .into_iter()
+            .map(|stored| match stored {
+                Stored::Known(entry) | Stored::Unknown(entry) => entry,
+            })
+            .collect())
+    }
+
+    /// Probe the executable of one entry, as `agent show` does.
+    pub async fn probe_entry(&self, entry: &AgentEntry) -> lptr_ipc::Availability {
+        probe::probe(&entry.agent_type, entry.exec.as_deref(), &self.search()).await
+    }
+
     /// Show one entry with its availability and its environment values.
     pub async fn show(&self, id: &str) -> Result<AgentShowResult, AgentError> {
-        let wanted = id.to_string();
-        let entry = self
-            .blocking(move |registry| {
-                let stored = registry.load()?;
-                let known: Vec<String> = stored
-                    .iter()
-                    .map(|stored| stored.entry().id.clone())
-                    .collect();
-                stored
-                    .into_iter()
-                    .find(|stored| stored.entry().id == wanted)
-                    .map(|stored| match stored {
-                        Stored::Known(entry) | Stored::Unknown(entry) => entry,
-                    })
-                    .ok_or(AgentError::UnknownAgent { id: wanted, known })
-            })
-            .await?;
-        let availability =
-            probe::probe(&entry.agent_type, entry.exec.as_deref(), &self.search()).await;
+        let entry = self.entry(id).await?;
+        let availability = self.probe_entry(&entry).await;
         Ok(AgentShowResult {
             id: entry.id,
             agent_type: entry.agent_type.as_word().to_string(),
@@ -561,6 +584,17 @@ impl AgentService {
                 );
                 AgentMsg::AgentRemoved { id }
             }),
+            // A session request needs the session host of the Service.
+            // A service without one has no provider for it.
+            request if request.is_session_request() => {
+                let message = AgentMsg::Error {
+                    code: lptr_ipc::ERR_NO_PROVIDER.to_string(),
+                    detail: None,
+                };
+                return agent_msg::encode(&message)
+                    .map(|body| vec![body])
+                    .unwrap_or_default();
+            }
             // The caller passes requests alone.
             _ => return Vec::new(),
         };

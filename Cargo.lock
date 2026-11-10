@@ -3240,6 +3240,7 @@ dependencies = [
  "lptr-log",
  "lptr-proto",
  "serde",
+ "serde_bytes",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
