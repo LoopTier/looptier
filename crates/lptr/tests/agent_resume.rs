@@ -329,6 +329,94 @@ async fn each_type_stores_its_native_id() {
     assert!(record.get("native_id").is_none(), "{record}");
 }
 
+/// The list calls of the OpenCode fake agent: the working folder and the
+/// arguments of each.
+fn list_calls(bench: &Bench, agent: &str) -> Vec<(String, String)> {
+    std::fs::read_to_string(bench.fakes.state_of(agent).join("opencode-list-calls.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once('|'))
+        .map(|(folder, args)| (folder.to_string(), args.to_string()))
+        .collect()
+}
+
+/// The native ID read of one Agent runs at most once per second.
+///
+/// The OpenCode fake agent of `task-opencode` wrote no store entry, so
+/// its record never gets a native ID. Each `show` needs the ID. One read
+/// of the store is two list calls. The first runs in a new folder of the
+/// data folder, and the second in the session directory. Each call has the
+/// arguments `session list --format json -n 10000`. Five `show` commands
+/// in a row give at most one read per started second. After a wait of
+/// more than one second, the next `show` reads the store again.
+///
+/// Falsification: set `NATIVE_READ_GAP` of `agent_session.rs` to zero.
+/// Each `show` then reads the store, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_native_id_read_runs_at_most_once_per_second() {
+    let bench = Bench::start().await;
+    let kind = FakeType::Opencode;
+    let agent = agent_of(kind);
+    let session = session_of(kind);
+    bench.add(&agent, kind, Hup::Default).await;
+    std::fs::write(bench.fakes.state_of(&agent).join("no-store"), "").expect("the mark");
+    let work = work_of(&bench, kind);
+    bench.new_detached(&agent, &session, &work).await;
+    assert!(bench.fakes.wait_ready(&agent, 1, WAIT_BOUND));
+    assert!(
+        list_calls(&bench, &agent).is_empty(),
+        "a start reads no store"
+    );
+
+    let started = Instant::now();
+    for _ in 0..5 {
+        let json = shown(&bench, &session).await;
+        assert!(json.get("native_id").is_none(), "{json}");
+    }
+    let elapsed = started.elapsed();
+    let calls = list_calls(&bench, &agent);
+    assert_eq!(calls.len() % 2, 0, "two calls per read: {calls:?}");
+    let reads = calls.len() / 2;
+    assert!(reads >= 1, "the first show reads the store");
+    assert!(
+        u64::try_from(reads).unwrap_or(u64::MAX) <= 1 + elapsed.as_secs(),
+        "{reads} reads in {elapsed:?}: at most one per second"
+    );
+    let data_dir = bench
+        .fixture
+        .target
+        .dir()
+        .canonicalize()
+        .expect("the data folder resolves");
+    let work_text = work
+        .canonicalize()
+        .expect("the work folder resolves")
+        .display()
+        .to_string();
+    for pair in calls.chunks(2) {
+        assert_eq!(
+            Path::new(&pair[0].0).parent(),
+            Some(data_dir.as_path()),
+            "the first call runs in a folder of the data folder"
+        );
+        assert_eq!(
+            pair[1].0, work_text,
+            "the second call: the session directory"
+        );
+        for (_, args) in pair {
+            assert_eq!(args, "session list --format json -n 10000");
+        }
+    }
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    shown(&bench, &session).await;
+    assert_eq!(
+        list_calls(&bench, &agent).len(),
+        calls.len() + 2,
+        "a show after the gap reads the store once more"
+    );
+}
+
 /// The arguments of the resume form of one type, for one native ID.
 fn resume_args(bench: &Bench, kind: FakeType, native: &str) -> Vec<String> {
     let agent = agent_of(kind);
