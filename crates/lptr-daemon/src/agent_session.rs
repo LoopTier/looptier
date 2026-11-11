@@ -304,7 +304,9 @@ impl AgentSessions {
     ///
     /// The call starts no feed. It trusts the mirror only after a feed
     /// gave its list, or found no holder. Before that the mirror of a new
-    /// Service is empty, and every record keeps its state.
+    /// Service is empty, and every record keeps its state. The caller is
+    /// the follower task, which calls after a change of the mirror only
+    /// (see [`follow`]).
     async fn end_gone(&self) {
         let known = matches!(
             self.processes().holder_known(),
@@ -1409,20 +1411,27 @@ impl AgentSessions {
 /// Follow the mirror of the holder for the Agent sessions.
 ///
 /// The task wakes at each change of the mirror and marks the records
-/// whose process left it. It registers its wake-up before each check, so
-/// a change during the check starts one more check. The task ends when
-/// the Agent sessions are gone.
+/// whose process left it. It registers its next wake-up before each
+/// check, so a change during the check starts one more check. The task
+/// ends when the Agent sessions are gone.
+///
+/// The task runs no check before the first change. The first feed of a
+/// Service names the state of the holder first. A moment later it puts
+/// its list in the mirror. A check in that moment would read an empty mirror
+/// of a running holder, and it would end every record. Each change of
+/// the mirror comes after its list, so a check after a change reads the
+/// list.
 async fn follow(sessions: Weak<AgentSessions>, processes: Arc<ProcessRegistry>) {
+    let mut changed = Box::pin(processes.mirror_change());
+    changed.as_mut().enable();
     loop {
-        let changed = processes.mirror_change();
-        tokio::pin!(changed);
+        changed.as_mut().await;
+        changed = Box::pin(processes.mirror_change());
         changed.as_mut().enable();
         let Some(sessions) = sessions.upgrade() else {
             return;
         };
         sessions.end_gone().await;
-        drop(sessions);
-        changed.await;
     }
 }
 
