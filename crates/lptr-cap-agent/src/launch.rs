@@ -148,6 +148,21 @@ const TUI_KEYS: KeyTable = KeyTable {
     stop: CTRL_D,
 };
 
+/// The variable that names the home of Codex. Its `sessions` folder is
+/// the store of the saved sessions.
+pub const CODEX_HOME_VAR: &str = "CODEX_HOME";
+
+/// The variable that names the config folder of Claude Code. Its
+/// `projects` folder is the store of the saved sessions.
+pub const CLAUDE_CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
+
+/// The variable that names the agent folder of Pi. Its `sessions` folder
+/// is the default store of the saved sessions.
+pub const PI_AGENT_DIR_VAR: &str = "PI_CODING_AGENT_DIR";
+
+/// The JSON name of the Pi field that names a session folder.
+pub const PI_SESSION_DIR_FIELD: &str = "session_dir";
+
 /// The words that keep a Codex turn inside the process of its pane.
 ///
 /// Without them an eligible launch starts a shared background server of
@@ -159,7 +174,7 @@ pub const CODEX_LAUNCH_ARGS: &[&str] = &["--disable", "daemon_auto_start"];
 const CODEX: TypeTable = TypeTable {
     launch_args: CODEX_LAUNCH_ARGS,
     flags: &[("profile", "--profile")],
-    vars: &[("home", "CODEX_HOME")],
+    vars: &[("home", CODEX_HOME_VAR)],
     session_id_flag: None,
     resume: Some(ResumeForm::Subcommand("resume")),
     keys: KeyTable {
@@ -172,7 +187,7 @@ const CODEX: TypeTable = TypeTable {
 const CLAUDE: TypeTable = TypeTable {
     launch_args: &[],
     flags: &[("permission_mode", "--permission-mode")],
-    vars: &[("config_dir", "CLAUDE_CONFIG_DIR")],
+    vars: &[("config_dir", CLAUDE_CONFIG_DIR_VAR)],
     session_id_flag: Some("--session-id"),
     resume: Some(ResumeForm::Flag("--resume")),
     keys: KeyTable {
@@ -185,12 +200,12 @@ const CLAUDE: TypeTable = TypeTable {
 const PI: TypeTable = TypeTable {
     launch_args: &[],
     flags: &[
-        ("session_dir", "--session-dir"),
+        (PI_SESSION_DIR_FIELD, "--session-dir"),
         ("provider", "--provider"),
         ("model", "--model"),
         ("thinking", "--thinking"),
     ],
-    vars: &[("agent_dir", "PI_CODING_AGENT_DIR")],
+    vars: &[("agent_dir", PI_AGENT_DIR_VAR)],
     session_id_flag: None,
     resume: Some(ResumeForm::Flag("--session")),
     keys: TUI_KEYS,
@@ -322,6 +337,14 @@ fn variables(table: &TypeTable, entry: &AgentEntry) -> Vec<(String, String)> {
         }
     }
     env
+}
+
+/// The variables of every launch of an entry, in order.
+///
+/// A later variable of one name wins. A type that this build does not
+/// know gives none.
+pub fn environment(entry: &AgentEntry) -> Vec<(String, String)> {
+    table(&entry.agent_type).map_or_else(Vec::new, |table| variables(table, entry))
 }
 
 /// The program of a new Agent session.

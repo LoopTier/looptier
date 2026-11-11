@@ -7,7 +7,9 @@
 //! executable of an entry and runs its version flag under a bound.
 //! [`agent_msg`] holds the messages of the `agent` stream. [`launch`]
 //! builds the program of an Agent session from an entry, and [`records`]
-//! keeps the Agent session records of the Point.
+//! keeps the Agent session records of the Point. [`git`] runs the branch
+//! step of a start. [`stores`] reads the saved sessions that each agent
+//! keeps in its own store.
 //!
 //! [`AgentService`] runs the five operations on the own registry. The
 //! Service of the Point calls it for a local request. It also gives each
@@ -22,6 +24,7 @@ pub mod model;
 pub mod probe;
 pub mod records;
 pub mod registry;
+pub mod stores;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -290,6 +293,27 @@ impl AgentService {
     /// another search with [`AgentService::set_search`] gets its `PATH`.
     pub fn git(&self) -> git::Git {
         git::Git::new(self.search().path_var)
+    }
+
+    /// What a read of the store of one entry needs from this Service.
+    ///
+    /// The home is the one of the executable search, and so is the path
+    /// of the executable. `data_dir` is the data folder of the Service.
+    /// `record_dirs` holds the directories of the session records of the
+    /// Agent, newest record first.
+    pub fn store_env(
+        &self,
+        entry: &AgentEntry,
+        data_dir: &Path,
+        record_dirs: Vec<String>,
+    ) -> stores::StoreEnv {
+        let search = self.search();
+        stores::StoreEnv {
+            exec: probe::locate(&entry.agent_type, entry.exec.as_deref(), &search),
+            home: search.home,
+            data_dir: data_dir.to_path_buf(),
+            record_dirs,
+        }
     }
 
     /// The environment of the next search.

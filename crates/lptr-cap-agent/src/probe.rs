@@ -160,6 +160,18 @@ fn find(agent_type: &AgentType, exec: Option<&str>, env: &SearchEnv) -> Search {
     }
 }
 
+/// The path of the executable of one entry, with no run.
+///
+/// The search is the one of [`probe`]: the configured path, else the
+/// first match on the search folders. The answer is nothing when no
+/// regular file with the executable bit matches.
+pub fn locate(agent_type: &AgentType, exec: Option<&str>, env: &SearchEnv) -> Option<PathBuf> {
+    match find(agent_type, exec, env) {
+        Search::Executable(path) => Some(path),
+        Search::NotExecutable(_) | Search::NotFound(_) => None,
+    }
+}
+
 /// An `unavailable` result with the path and one cause.
 fn unavailable(path: Option<&Path>, cause: impl Into<String>) -> Availability {
     Availability {
@@ -318,7 +330,7 @@ fn version_line(output: &[u8]) -> Option<String> {
 }
 
 /// Send SIGKILL to one process group of a probe.
-fn kill_group(group: i32) {
+pub(crate) fn kill_group(group: i32) {
     if group <= 0 {
         return;
     }
