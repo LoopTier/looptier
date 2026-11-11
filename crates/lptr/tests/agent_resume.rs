@@ -1,0 +1,1157 @@
+//! Command-line cases of the resume of an Agent session and of the saved
+//! sessions of the agent stores.
+//!
+//! One Target and one Controller run inside the test process, with the
+//! session holder of the case. Each Agent runs a fake agent script of
+//! `common::fake_agent`. The script writes one store entry of its type
+//! at each new start. A case plants the other store entries itself.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use common::fake_agent::{AgentBench as Bench, ControlClient, FakeType, Hup, store_files};
+use common::log_sink::LogSink;
+use common::pty::PTY_BOUND;
+
+/// The bound of one wait of a case.
+const WAIT_BOUND: Duration = Duration::from_secs(20);
+
+/// The bound of the start of a session on a reachable Point.
+const START_BOUND: Duration = Duration::from_secs(10);
+
+/// The detach key of the default sequence: `ctrl-\` then `d`.
+const DETACH: &[u8] = b"\x1cd";
+
+/// The filter of the captured log: the debug lines of the Service.
+const LOG_FILTER: &str = "info,lptr_daemon=debug";
+
+/// The four types with a store, in the order of the type list.
+const STORE_TYPES: [FakeType; 4] = [
+    FakeType::Codex,
+    FakeType::Claude,
+    FakeType::Pi,
+    FakeType::Opencode,
+];
+
+/// The time of every planted store entry: 2026-11-01T10:00:00.000Z.
+const PLANTED_TIME: &str = "2026-11-01T10:00:00.000Z";
+
+/// [`PLANTED_TIME`] in milliseconds since the Unix epoch.
+const PLANTED_MILLIS: u64 = 1_793_527_200_000;
+
+/// The resume line of an attach that started an ended session again.
+const RESUME_LINE: &str = "started again with the resume form of its type";
+
+/// The ID of the Agent of one type.
+fn agent_of(kind: FakeType) -> String {
+    format!("{}-1", kind.word())
+}
+
+/// The session name of the Agent of one type.
+fn session_of(kind: FakeType) -> String {
+    format!("task-{}", kind.word())
+}
+
+/// The work folder of the Agent of one type.
+fn work_of(bench: &Bench, kind: FakeType) -> PathBuf {
+    bench.folder(&format!("{}-work", agent_of(kind)))
+}
+
+/// The folder of one typed field of an Agent, as `AgentBench::add` names
+/// it.
+fn field_folder(bench: &Bench, agent: &str, name: &str) -> PathBuf {
+    bench.folder(&format!("{agent}-{name}"))
+}
+
+/// Add the Agent of one type, start its session with `-d`, and wait
+/// until its fake agent is ready.
+async fn start(bench: &Bench, kind: FakeType) {
+    let agent = agent_of(kind);
+    bench.add(&agent, kind, Hup::Default).await;
+    bench
+        .new_detached(&agent, &session_of(kind), &work_of(bench, kind))
+        .await;
+    assert!(
+        bench.fakes.wait_ready(&agent, 1, WAIT_BOUND),
+        "{agent} starts"
+    );
+}
+
+/// The JSON of `agent session show` of one session.
+async fn shown(bench: &Bench, session: &str) -> serde_json::Value {
+    let prefix = bench.prefix();
+    let output = bench
+        .on_controller(&["agent", "session", "show", &prefix, session, "--json"])
+        .await;
+    assert_eq!(output.code, 0, "show {session}: {}", output.stderr);
+    serde_json::from_slice(&output.stdout).expect("the show is JSON")
+}
+
+/// The record of one session name in the record file of the Target.
+fn record_of(bench: &Bench, name: &str) -> Option<serde_json::Value> {
+    bench.records()["sessions"].as_array().and_then(|records| {
+        records
+            .iter()
+            .find(|record| record["name"] == name)
+            .cloned()
+    })
+}
+
+/// The native session ID that the fake agent of one type gave its own
+/// store entry.
+///
+/// Claude Code got the ID in `--session-id`. The Codex ID is the part of
+/// the rollout file name after the time. The Pi ID is the `id` of the
+/// header line. The OpenCode ID is the `id` of its list entry.
+fn own_native_id(bench: &Bench, kind: FakeType) -> String {
+    let agent = agent_of(kind);
+    match kind {
+        FakeType::Claude => {
+            let args = bench.fakes.last_args(&agent);
+            let flag = args
+                .iter()
+                .position(|arg| arg == "--session-id")
+                .expect("the session ID flag");
+            args[flag + 1].clone()
+        }
+        FakeType::Codex => {
+            let files = store_files(&field_folder(bench, &agent, "codex-home"));
+            let name = files[0]
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("the rollout name")
+                .to_string();
+            name["rollout-".len() + 20..name.len() - ".jsonl".len()].to_string()
+        }
+        FakeType::Pi => {
+            let files = store_files(&field_folder(bench, &agent, "pi-sessions"));
+            let text = std::fs::read_to_string(&files[0]).expect("the session file");
+            let header: serde_json::Value =
+                serde_json::from_str(text.lines().next().unwrap_or("")).expect("the header");
+            header["id"].as_str().expect("the header ID").to_string()
+        }
+        FakeType::Opencode => {
+            let text = std::fs::read_to_string(
+                bench.fakes.state_of(&agent).join("opencode-sessions.jsonl"),
+            )
+            .expect("the list file");
+            let entry: serde_json::Value =
+                serde_json::from_str(text.lines().next().unwrap_or("")).expect("the entry");
+            entry["id"].as_str().expect("the entry ID").to_string()
+        }
+        FakeType::Custom => unreachable!("a custom Agent has no store"),
+    }
+}
+
+/// Plant one saved session in the store of the Agent of one type.
+///
+/// `time` is an RFC 3339 text, and `millis` is the same time in
+/// milliseconds. The Codex rollout goes to a date folder of the Codex
+/// home. The Claude Code transcript goes to a project folder, with the
+/// time as its modification time. The Pi file goes directly to the
+/// session folder. The OpenCode entry goes to the list file of the fake
+/// agent.
+fn plant(bench: &Bench, kind: FakeType, id: &str, directory: &str, time: &str, millis: u64) {
+    let agent = agent_of(kind);
+    match kind {
+        FakeType::Codex => {
+            let folder = field_folder(bench, &agent, "codex-home").join("sessions/2026/11/01");
+            std::fs::create_dir_all(&folder).expect("the date folder");
+            std::fs::write(
+                folder.join(format!("rollout-2026-11-01T02-00-00-{id}.jsonl")),
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{directory}\",\"timestamp\":\"{time}\"}}}}\n"
+                ),
+            )
+            .expect("the rollout writes");
+        }
+        FakeType::Claude => {
+            let folder = field_folder(bench, &agent, "claude").join("projects/-planted");
+            std::fs::create_dir_all(&folder).expect("the project folder");
+            let path = folder.join(format!("{id}.jsonl"));
+            std::fs::write(
+                &path,
+                format!(
+                    "{{\"type\":\"summary\"}}\n{{\"type\":\"user\",\"cwd\":\"{directory}\"}}\n"
+                ),
+            )
+            .expect("the transcript writes");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("the transcript opens")
+                .set_modified(UNIX_EPOCH + Duration::from_millis(millis))
+                .expect("the time sets");
+        }
+        FakeType::Pi => {
+            plant_pi(
+                &field_folder(bench, &agent, "pi-sessions"),
+                id,
+                directory,
+                time,
+            );
+        }
+        FakeType::Opencode => {
+            use std::io::Write;
+            let mut list = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(bench.fakes.state_of(&agent).join("opencode-sessions.jsonl"))
+                .expect("the list file opens");
+            writeln!(
+                list,
+                "{{\"id\":\"{id}\",\"title\":\"planted\",\"updated\":{millis},\"created\":{millis},\"projectId\":\"global\",\"directory\":\"{directory}\"}}"
+            )
+            .expect("the entry writes");
+        }
+        FakeType::Custom => unreachable!("a custom Agent has no store"),
+    }
+}
+
+/// Plant one Pi session file with a version 3 header in a folder.
+fn plant_pi(folder: &Path, id: &str, directory: &str, time: &str) {
+    std::fs::create_dir_all(folder).expect("the session folder");
+    std::fs::write(
+        folder.join(format!("2026-11-01T10-00-00-000Z_{id}.jsonl")),
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"{time}\",\"cwd\":\"{directory}\"}}\n"
+        ),
+    )
+    .expect("the session file writes");
+}
+
+/// Send the stop key of its type to one session. Then wait until the
+/// record file reads `ended` with no process.
+///
+/// The wait reads the record file alone. No command runs in it, so the
+/// state comes from the end of the process itself.
+async fn end_by_stop_key(bench: &Bench, kind: FakeType, session: &str) {
+    let prefix = bench.prefix();
+    // `send` adds the Enter key. The Codex stop key is `/quit` and Enter.
+    let keys = match kind {
+        FakeType::Codex | FakeType::Custom => "/quit",
+        FakeType::Claude => "\u{4}\u{4}",
+        FakeType::Pi | FakeType::Opencode => "\u{4}",
+    };
+    let sent = bench
+        .on_controller(&["agent", "session", "send", &prefix, session, keys])
+        .await;
+    assert_eq!(sent.code, 0, "the stop key of {session}: {}", sent.stderr);
+    let ended = common::holders::wait_until(WAIT_BOUND, || {
+        record_of(bench, session)
+            .is_some_and(|record| record["state"] == "ended" && record.get("process").is_none())
+    });
+    assert!(
+        ended,
+        "the record of {session} reads ended with no command: {}",
+        bench.records()
+    );
+}
+
+/// The native session ID is stored per type.
+///
+/// One session of each of the four types with a store runs, and one
+/// custom session. Each fake agent wrote its store entry with the session
+/// directory. The case then plants a newer entry of another directory in
+/// each store. `show` within 3 s of the start gives the ID of the own
+/// entry. Claude Code shows the UUID of `--session-id`. Codex shows the
+/// ID of the rollout file name. Pi shows the `id` of the header line.
+/// OpenCode shows the `id` of its list answer. The planted entry of the other
+/// directory is not taken. The record file holds each `native_id`. The
+/// text form of `show` prints the ID, and the custom session shows `-`.
+///
+/// Falsification: drop the directory match of `pick_native_id` in
+/// `agent_session.rs`. Each record then takes the newer planted entry,
+/// and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_type_stores_its_native_id() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let later = "2099-01-01T00:00:00.000Z";
+    let later_millis = 4_070_908_800_000;
+    for kind in STORE_TYPES {
+        let started_at = Instant::now();
+        start(&bench, kind).await;
+        let session = session_of(kind);
+        let own = own_native_id(&bench, kind);
+        plant(
+            &bench,
+            kind,
+            "planted-other",
+            "/planted/other",
+            later,
+            later_millis,
+        );
+        let json = shown(&bench, &session).await;
+        assert!(
+            started_at.elapsed() < Duration::from_secs(3),
+            "{session}: the show comes within 3 s of the start: {:?}",
+            started_at.elapsed()
+        );
+        assert_eq!(json["native_id"], own, "{session}: {json}");
+        let record = record_of(&bench, &session).expect("the record");
+        assert_eq!(record["native_id"], own, "{session}: {record}");
+        assert_eq!(record["state"], "running");
+        let text = bench
+            .on_controller(&["agent", "session", "show", &prefix, &session])
+            .await;
+        assert_eq!(text.code, 0, "{}", text.stderr);
+        assert!(
+            text.stdout_text()
+                .lines()
+                .any(|line| line.starts_with("Native ID:") && line.ends_with(&own)),
+            "{session}: {}",
+            text.stdout_text()
+        );
+    }
+
+    bench.add("my-1", FakeType::Custom, Hup::Default).await;
+    bench
+        .new_detached("my-1", "task-custom", &bench.folder("my-work"))
+        .await;
+    assert!(bench.fakes.wait_ready("my-1", 1, WAIT_BOUND));
+    let json = shown(&bench, "task-custom").await;
+    assert!(json.get("native_id").is_none(), "{json}");
+    let text = bench
+        .on_controller(&["agent", "session", "show", &prefix, "task-custom"])
+        .await;
+    assert!(
+        text.stdout_text()
+            .lines()
+            .any(|line| line.starts_with("Native ID:") && line.trim_end().ends_with('-')),
+        "{}",
+        text.stdout_text()
+    );
+    let record = record_of(&bench, "task-custom").expect("the custom record");
+    assert!(record.get("native_id").is_none(), "{record}");
+}
+
+/// The arguments of the resume form of one type, for one native ID.
+fn resume_args(bench: &Bench, kind: FakeType, native: &str) -> Vec<String> {
+    let agent = agent_of(kind);
+    let words: Vec<String> = match kind {
+        FakeType::Codex => vec![
+            "resume".into(),
+            "--disable".into(),
+            "daemon_auto_start".into(),
+            "--profile".into(),
+            "work".into(),
+            native.into(),
+        ],
+        FakeType::Claude => vec![
+            "--resume".into(),
+            native.into(),
+            "--permission-mode".into(),
+            "plan".into(),
+        ],
+        FakeType::Pi => vec![
+            "--session".into(),
+            native.into(),
+            "--session-dir".into(),
+            field_folder(bench, &agent, "pi-sessions")
+                .display()
+                .to_string(),
+            "--provider".into(),
+            "anthropic".into(),
+            "--model".into(),
+            "claude-sonnet".into(),
+            "--thinking".into(),
+            "low".into(),
+        ],
+        FakeType::Opencode => vec!["--session".into(), native.into()],
+        FakeType::Custom => unreachable!("a custom Agent has no resume form"),
+    };
+    words
+}
+
+/// The mapped variable of one type and the folder that it names.
+fn mapped_variable(bench: &Bench, kind: FakeType) -> (&'static str, PathBuf) {
+    let agent = agent_of(kind);
+    match kind {
+        FakeType::Codex => ("CODEX_HOME", field_folder(bench, &agent, "codex-home")),
+        FakeType::Claude => ("CLAUDE_CONFIG_DIR", field_folder(bench, &agent, "claude")),
+        FakeType::Pi => ("PI_CODING_AGENT_DIR", field_folder(bench, &agent, "pi")),
+        FakeType::Opencode => (
+            "OPENCODE_CONFIG",
+            field_folder(bench, &agent, "opencode.json"),
+        ),
+        FakeType::Custom => unreachable!("a custom Agent maps no variable"),
+    }
+}
+
+/// The first update of a raw `agent_session_attach` call on the
+/// Controller, as its IPC body.
+async fn first_attach_update(bench: &Bench, session: &str) -> lptr_ipc::AgentSessionResumed {
+    let params = lptr_ipc::AgentSessionAttachParams {
+        point: Some(bench.prefix()),
+        session: session.to_string(),
+        agent: None,
+        cols: None,
+        rows: None,
+        control: true,
+        network: None,
+    };
+    let body = lptr_ipc::encode_body(&params).expect("the params encode");
+    let (mut reader, mut writer) =
+        lptr::client::open_connection(bench.fixture.controllers[0].dir())
+            .await
+            .expect("the IPC connection");
+    lptr::client::send_request(&mut writer, lptr_ipc::CMD_AGENT_SESSION_ATTACH, &body)
+        .await
+        .expect("the request");
+    let first = tokio::time::timeout(WAIT_BOUND, lptr::client::read_first_server_msg(&mut reader))
+        .await
+        .expect("the first message comes within the bound")
+        .expect("the first message");
+    match first {
+        lptr_ipc::ServerMsg::Update { body } => {
+            lptr_ipc::decode_body(&body).expect("the update is the resumed answer")
+        }
+        other => panic!("the first message is no update: {other:?}"),
+    }
+    // The drop of the connection detaches the client.
+}
+
+/// `attach` after the end of the process runs the resume form of the
+/// type.
+///
+/// One session of each of the four types runs and holds its native ID.
+/// The fake agent of each exits on its stop key. The record file then
+/// reads `ended` with no process, before any command reads it. `list`
+/// reads `ended` with ATTACHED 0.
+///
+/// The attach of each type starts the fake agent again, in the session
+/// directory. The start has the mapped variable and the marker variable. The
+/// arguments are the resume form of the type. They are `resume --disable
+/// daemon_auto_start --profile work <id>`, `--resume <id>` and the typed
+/// flag, and `--session <id>` and the typed flags. The first two types
+/// attach under a pty: the resume line prints before the screen shows
+/// `ready`. The third type attaches through a raw IPC call. Its first
+/// update is `resumed` with `resumed: true`. The update holds the
+/// LoopTier ID and the new holder session. The fourth type attaches with `--control`, which
+/// prints the resume line on its error output.
+///
+/// `show` then reads `running`, the same LoopTier ID and name, the same
+/// native ID, and a new holder session ID. A second attach of the
+/// running record shows the screen, prints no resume line, and starts no
+/// further process.
+///
+/// Falsification: let `resume_form` of `launch.rs` put the ID of a
+/// resume flag after the launch flags. The arguments of the second type
+/// then start with the typed flag, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_after_the_end_runs_the_resume_form() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let errors = bench.folder("errors");
+    for kind in STORE_TYPES {
+        let agent = agent_of(kind);
+        let session = session_of(kind);
+        start(&bench, kind).await;
+        let before = shown(&bench, &session).await;
+        let native = before["native_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{session} holds its native ID: {before}"))
+            .to_string();
+        end_by_stop_key(&bench, kind, &session).await;
+        let row = bench.row(&session).await.expect("the row");
+        assert_eq!(row["state"], "ended", "{row}");
+        assert_eq!(row["attached"], 0, "{row}");
+        assert!(row.get("session").is_none(), "{row}");
+
+        // The attach that resumes: one form per type.
+        match kind {
+            FakeType::Codex | FakeType::Claude => {
+                let mut client = bench.pty(&["agent", "session", "attach", &prefix, &session]);
+                assert!(
+                    client.wait_text("ready", START_BOUND),
+                    "{session}: the screen of the resumed agent: {}",
+                    client.screen_text()
+                );
+                assert!(
+                    client.raw_text().contains(RESUME_LINE),
+                    "{session}: the interactive attach prints the resume line: {}",
+                    client.raw_text()
+                );
+                client.type_bytes(DETACH);
+                assert_eq!(
+                    client.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+                    Some(0),
+                    "{session}: the detach"
+                );
+            }
+            FakeType::Pi => {
+                let update = first_attach_update(&bench, &session).await;
+                assert!(update.resumed, "{session}: the first update: {update:?}");
+                assert_eq!(update.id, before["id"].as_str().unwrap_or(""));
+                assert_ne!(update.session, before["session"].as_str().unwrap_or(""));
+            }
+            _ => {
+                let file = errors.join(format!("{session}.txt"));
+                let control = ControlClient::spawn_logged(&bench, &session, &file);
+                assert_eq!(control.next_type().as_deref(), Some("attached"));
+                assert_eq!(control.detach(), Some(0));
+                let text = std::fs::read_to_string(&file).expect("the error output");
+                assert!(text.contains(RESUME_LINE), "{session}: {text}");
+            }
+        }
+        assert!(
+            bench.fakes.wait_ready(&agent, 2, WAIT_BOUND),
+            "{agent} starts again"
+        );
+        assert_eq!(
+            bench.fakes.last_args(&agent),
+            resume_args(&bench, kind, &native),
+            "{agent}: the resume form"
+        );
+        assert_eq!(
+            bench.fakes.last(&agent, "resume").as_deref(),
+            Some(native.as_str())
+        );
+        assert_eq!(
+            bench.fakes.last(&agent, "PWD").as_deref(),
+            Some(work_of(&bench, kind).display().to_string().as_str()),
+            "{agent}: the session directory"
+        );
+        let (variable, folder) = mapped_variable(&bench, kind);
+        assert_eq!(
+            bench.fakes.last(&agent, variable).as_deref(),
+            Some(folder.display().to_string().as_str()),
+            "{agent}: the mapped variable"
+        );
+        assert_eq!(
+            bench.fakes.last(&agent, "LPTR_FAKE_MARK").as_deref(),
+            Some("m")
+        );
+
+        let after = shown(&bench, &session).await;
+        assert_eq!(after["state"], "running", "{after}");
+        assert_eq!(after["id"], before["id"], "the LoopTier ID stays");
+        assert_eq!(after["name"], before["name"], "the name stays");
+        assert_eq!(after["native_id"], before["native_id"]);
+        assert!(after["session"].is_string(), "{after}");
+        assert_ne!(
+            after["session"], before["session"],
+            "the holder session is new"
+        );
+        assert_eq!(
+            after["pid"].as_i64(),
+            bench.fakes.pid(&agent).map(i64::from),
+            "the PID is the one of the resumed agent"
+        );
+
+        // A running record attaches with no further process.
+        let mut again = bench.pty(&["agent", "session", "attach", &prefix, &session]);
+        assert!(
+            again.wait_text("ready", START_BOUND),
+            "{session}: the screen of the running agent: {}",
+            again.screen_text()
+        );
+        assert!(
+            !again.raw_text().contains(RESUME_LINE),
+            "{session}: a running record has no resume line: {}",
+            again.raw_text()
+        );
+        again.type_bytes(DETACH);
+        assert_eq!(
+            again.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+            Some(0)
+        );
+        assert_eq!(bench.fakes.starts(&agent).len(), 2, "{agent}: two starts");
+        assert_eq!(
+            shown(&bench, &session).await["session"],
+            after["session"],
+            "the second attach keeps the holder session"
+        );
+    }
+}
+
+/// Run `attach --control` of one session as a plain command, and answer
+/// its output. A refused attach ends at once.
+async fn refused_attach(bench: &Bench, session: &str) -> common::services::Output {
+    let prefix = bench.prefix();
+    bench
+        .on_controller(&["agent", "session", "attach", "--control", &prefix, session])
+        .await
+}
+
+/// Check that no Agent process runs on the Target.
+async fn assert_no_agent_process(bench: &Bench) {
+    let listed = bench
+        .on_target(&["process", "list", "--type", "agent", "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    assert_eq!(
+        listed["processes"].as_array().map(Vec::len),
+        Some(0),
+        "{listed}"
+    );
+}
+
+/// A custom Agent has no resume form.
+///
+/// The custom session `task-custom` ends on its stop key, and `list`
+/// reads `ended`. `attach` exits 1 with the `no_resume_form` line. The
+/// record stays `ended` with no process, the script started once, and no
+/// Agent process runs.
+///
+/// Falsification: drop the custom check of `resume` in
+/// `agent_session.rs`. The attach then answers `native_id_unknown`, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custom_session_refuses_the_resume() {
+    let bench = Bench::start().await;
+    bench.add("my-1", FakeType::Custom, Hup::Default).await;
+    bench
+        .new_detached("my-1", "task-custom", &bench.folder("my-work"))
+        .await;
+    assert!(bench.fakes.wait_ready("my-1", 1, WAIT_BOUND));
+    end_by_stop_key(&bench, FakeType::Custom, "task-custom").await;
+    assert_eq!(
+        bench.row("task-custom").await.expect("the row")["state"],
+        "ended"
+    );
+
+    let refused = refused_attach(&bench, "task-custom").await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused
+            .stderr
+            .contains("a custom Agent has no resume form, so its session cannot start again"),
+        "{}",
+        refused.stderr
+    );
+    let row = bench.row("task-custom").await.expect("the row");
+    assert_eq!(row["state"], "ended", "{row}");
+    let record = record_of(&bench, "task-custom").expect("the record");
+    assert_eq!(record["state"], "ended");
+    assert!(record.get("process").is_none(), "{record}");
+    assert_eq!(bench.fakes.starts("my-1").len(), 1, "no second start");
+    assert_no_agent_process(&bench).await;
+}
+
+/// A record without a native ID refuses the resume.
+///
+/// The Codex fake agent of `task-1` writes no store entry, so the store
+/// folder of its home never exists. Its session ends on its stop key.
+/// `attach` exits 1 with the `native_id_unknown` line. The record stays
+/// `ended` with no native ID, the script started once, and no Agent
+/// process runs. The log holds a debug line of the failed store read. It
+/// names the Agent and the code, and no path.
+///
+/// Falsification: let `resume` of `agent_session.rs` start the launch
+/// form when the record holds no native ID. The script then starts
+/// again, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_without_a_native_id_refuses_the_resume() {
+    let sink = LogSink::install_with(LOG_FILTER);
+    let bench = Bench::start().await;
+    let agent = agent_of(FakeType::Codex);
+    bench.add(&agent, FakeType::Codex, Hup::Default).await;
+    std::fs::write(bench.fakes.state_of(&agent).join("no-store"), "").expect("the mark");
+    let work = work_of(&bench, FakeType::Codex);
+    bench.new_detached(&agent, "task-1", &work).await;
+    assert!(bench.fakes.wait_ready(&agent, 1, WAIT_BOUND));
+    end_by_stop_key(&bench, FakeType::Codex, "task-1").await;
+    assert_eq!(
+        bench.row("task-1").await.expect("the row")["state"],
+        "ended"
+    );
+
+    let refused = refused_attach(&bench, "task-1").await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused
+            .stderr
+            .contains("the native session ID of this session is unknown"),
+        "{}",
+        refused.stderr
+    );
+    let record = record_of(&bench, "task-1").expect("the record");
+    assert_eq!(record["state"], "ended");
+    assert!(record.get("process").is_none(), "{record}");
+    assert!(record.get("native_id").is_none(), "{record}");
+    assert_eq!(bench.fakes.starts(&agent).len(), 1, "no second start");
+    assert_no_agent_process(&bench).await;
+
+    let failures = sink.lines_with("agent store read failed");
+    assert!(!failures.is_empty(), "the failed read gives a debug line");
+    let home = field_folder(&bench, &agent, "codex-home")
+        .display()
+        .to_string();
+    for line in &failures {
+        assert!(line.contains(&agent), "{line}");
+        assert!(line.contains("store_unreadable"), "{line}");
+        assert!(!line.contains(&home), "no path of the home: {line}");
+    }
+}
+
+/// The saved rows of a `list --all` JSON document.
+fn saved_rows(json: &serde_json::Value) -> Vec<serde_json::Value> {
+    json["saved"].as_array().cloned().unwrap_or_default()
+}
+
+/// `list --all` adds the saved sessions of each store layout.
+///
+/// Five Agents stand for the five layouts. They are Codex, Claude Code,
+/// Pi with a session folder, Pi with the default store, and OpenCode. Each store
+/// holds two entries. The fake agent of a running session wrote one, and
+/// its record holds that native ID. The case planted the other one.
+///
+/// The table of `list --all` shows one saved row per store. The row
+/// holds the Agent ID, the planted native ID, its directory, its time,
+/// and the state `saved`. The entry that a record holds shows in its
+/// session row alone. `--all --json` carries each saved row with
+/// `agent`, `type`, `native_id`, `directory`, and `created`, and no
+/// warning. `--all --agent` keeps the rows and the store of one Agent. A
+/// list without `--all` has no saved row.
+///
+/// Falsification: drop the held filter of `records_and_saved` in
+/// `agent_session.rs`. The entry of each record then shows as a saved row
+/// too, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_all_adds_the_saved_sessions_of_each_layout() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    // (the Agent ID, the type word, the planted ID, the planted directory)
+    let mut planted: Vec<(String, &str, String, String)> = Vec::new();
+    for kind in STORE_TYPES {
+        start(&bench, kind).await;
+        let id = format!("planted-{}", kind.word());
+        let directory = format!("/planted/{}", kind.word());
+        plant(&bench, kind, &id, &directory, PLANTED_TIME, PLANTED_MILLIS);
+        planted.push((agent_of(kind), kind.word(), id, directory));
+    }
+    // The fifth layout: a Pi Agent with an agent folder and no session
+    // folder. Its store is `sessions/--<path>--/` of the agent folder.
+    let script = bench.fakes.write("pi-2", FakeType::Pi, Hup::Default);
+    let agent_dir = bench.folder("pi-2-agent");
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            "pi-2",
+            "--type",
+            "pi",
+            "--name",
+            "pi-2",
+            "--exec",
+            &script.display().to_string(),
+            "--agent-dir",
+            &agent_dir.display().to_string(),
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    let pi_work = bench.folder("pi-2-work");
+    bench.new_detached("pi-2", "task-pi-2", &pi_work).await;
+    assert!(bench.fakes.wait_ready("pi-2", 1, WAIT_BOUND));
+    let own_files = store_files(&agent_dir.join("sessions"));
+    assert_eq!(own_files.len(), 1, "{own_files:?}");
+    let own_folder = own_files[0]
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    assert!(
+        own_folder.starts_with("--") && own_folder.ends_with("--"),
+        "the default store has a path folder: {own_folder}"
+    );
+    plant_pi(
+        &agent_dir.join("sessions/--planted-pi-2--"),
+        "planted-pi-2",
+        "/planted/pi-2",
+        PLANTED_TIME,
+    );
+    planted.push((
+        "pi-2".to_string(),
+        "pi",
+        "planted-pi-2".to_string(),
+        "/planted/pi-2".to_string(),
+    ));
+
+    let json = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all", "--json"])
+        .await;
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON");
+    assert_eq!(json["warnings"], serde_json::json!([]), "{json}");
+    let sessions = json["sessions"].as_array().expect("the session rows");
+    assert_eq!(sessions.len(), 5, "{json}");
+    let saved = saved_rows(&json);
+    assert_eq!(saved.len(), 5, "one saved row per store: {json}");
+    for (agent, word, id, directory) in &planted {
+        let row = saved
+            .iter()
+            .find(|row| row["agent"] == agent.as_str())
+            .unwrap_or_else(|| panic!("the saved row of {agent}: {json}"));
+        assert_eq!(row["type"], *word, "{row}");
+        assert_eq!(row["native_id"], id.as_str(), "{row}");
+        assert_eq!(row["directory"], directory.as_str(), "{row}");
+        assert_eq!(row["created"].as_u64(), Some(PLANTED_MILLIS), "{row}");
+        // The entry of the record shows in the session row alone.
+        let held = sessions
+            .iter()
+            .find(|session| session["agent"] == agent.as_str())
+            .and_then(|session| session["native_id"].as_str())
+            .unwrap_or_else(|| panic!("the record of {agent} holds its native ID: {json}"));
+        assert_ne!(held, id.as_str());
+        assert!(
+            saved.iter().all(|row| row["native_id"] != held),
+            "the held entry of {agent} is not repeated: {json}"
+        );
+    }
+
+    let table = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all"])
+        .await;
+    assert_eq!(table.code, 0, "{}", table.stderr);
+    assert!(table.stderr.is_empty(), "no warning: {}", table.stderr);
+    let lines = table.lines();
+    let time = lptr_daemon::format_unix_time(PLANTED_MILLIS / 1000);
+    for (agent, _, id, directory) in &planted {
+        let row = lines
+            .iter()
+            .find(|line| line.trim_end().ends_with(id.as_str()))
+            .unwrap_or_else(|| panic!("the saved row of {id}: {}", table.stdout_text()));
+        for cell in [agent.as_str(), directory.as_str(), time.as_str(), "saved"] {
+            assert!(row.contains(cell), "the cell {cell}: {row}");
+        }
+    }
+    assert_eq!(
+        lines.iter().filter(|line| line.contains("saved")).count(),
+        5,
+        "{}",
+        table.stdout_text()
+    );
+    assert_eq!(
+        lines.iter().filter(|line| line.contains("running")).count(),
+        5,
+        "{}",
+        table.stdout_text()
+    );
+
+    let codex = agent_of(FakeType::Codex);
+    let one = bench
+        .on_controller(&[
+            "agent", "session", "list", &prefix, "--all", "--agent", &codex, "--json",
+        ])
+        .await;
+    assert_eq!(one.code, 0, "{}", one.stderr);
+    let one: serde_json::Value = serde_json::from_slice(&one.stdout).expect("JSON");
+    let saved = saved_rows(&one);
+    assert_eq!(saved.len(), 1, "{one}");
+    assert_eq!(saved[0]["agent"], codex.as_str());
+    assert_eq!(saved[0]["native_id"], "planted-codex");
+    assert_eq!(one["sessions"].as_array().map(Vec::len), Some(1), "{one}");
+
+    let plain = bench.list_json().await;
+    assert_eq!(plain["saved"], serde_json::json!([]));
+    assert_eq!(plain["sessions"].as_array().map(Vec::len), Some(5));
+}
+
+/// `attach @<native-id> --agent` starts a new session from a saved one.
+///
+/// The Codex store holds one planted session of the folder `saved-work`.
+/// No record exists. The attach under a pty shows the screen of the fake
+/// agent. The script started with the resume form in that folder. `list`
+/// shows one `running` session with a generated name and that native ID.
+/// `--all` shows no saved row for it. A second attach of the same
+/// form enters that session and starts no further process. An ID that
+/// the store does not hold exits 1 and starts nothing. The form without
+/// `--agent` exits 2 before any start.
+///
+/// Falsification: let `start_saved` of `agent_session.rs` take the
+/// home in place of the directory of the saved entry. The script then starts in another folder, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_at_native_id_starts_a_new_session() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let agent = agent_of(FakeType::Codex);
+    bench.add(&agent, FakeType::Codex, Hup::Default).await;
+    let saved_work = bench.folder("saved-work");
+    let native = "0a1b2c3d-0000-7000-8000-00000000beef";
+    plant(
+        &bench,
+        FakeType::Codex,
+        native,
+        &saved_work.display().to_string(),
+        PLANTED_TIME,
+        PLANTED_MILLIS,
+    );
+    let selector = format!("@{native}");
+
+    let without = bench
+        .on_controller(&["agent", "session", "attach", &prefix, &selector])
+        .await;
+    assert_eq!(without.code, 2, "{}", without.stderr);
+    assert!(
+        without.stderr.contains("needs --agent"),
+        "{}",
+        without.stderr
+    );
+    let unknown = bench
+        .on_controller(&[
+            "agent",
+            "session",
+            "attach",
+            "--control",
+            &prefix,
+            "@no-such-id",
+            "--agent",
+            &agent,
+        ])
+        .await;
+    assert_eq!(unknown.code, 1, "{}", unknown.stderr);
+    assert!(bench.fakes.starts(&agent).is_empty(), "nothing started yet");
+    assert!(
+        bench.records()["sessions"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+
+    let mut client = bench.pty(&[
+        "agent", "session", "attach", &prefix, &selector, "--agent", &agent,
+    ]);
+    assert!(
+        client.wait_text("ready", START_BOUND),
+        "the screen of the saved session: {}",
+        client.screen_text()
+    );
+    client.type_bytes(DETACH);
+    assert_eq!(
+        client.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+        Some(0)
+    );
+    assert_eq!(
+        bench.fakes.last_args(&agent),
+        [
+            "resume",
+            "--disable",
+            "daemon_auto_start",
+            "--profile",
+            "work",
+            native
+        ],
+        "the resume form"
+    );
+    assert_eq!(
+        bench.fakes.last(&agent, "PWD").as_deref(),
+        Some(saved_work.display().to_string().as_str()),
+        "the directory of the saved entry"
+    );
+
+    let listed = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all", "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    let sessions = listed["sessions"].as_array().expect("the rows");
+    assert_eq!(sessions.len(), 1, "{listed}");
+    let row = &sessions[0];
+    assert_eq!(row["state"], "running", "{row}");
+    assert_eq!(row["native_id"], native, "{row}");
+    assert_eq!(row["agent"], agent.as_str());
+    assert_eq!(row["directory"], saved_work.display().to_string());
+    assert_eq!(row["name"], "0", "a generated name: {row}");
+    assert!(
+        saved_rows(&listed).is_empty(),
+        "the record holds the saved entry now: {listed}"
+    );
+
+    let mut again = bench.pty(&[
+        "agent", "session", "attach", &prefix, &selector, "--agent", &agent,
+    ]);
+    assert!(
+        again.wait_text("ready", START_BOUND),
+        "the second attach enters the session: {}",
+        again.screen_text()
+    );
+    again.type_bytes(DETACH);
+    assert_eq!(
+        again.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+        Some(0)
+    );
+    assert_eq!(bench.fakes.starts(&agent).len(), 1, "one start");
+    assert_eq!(
+        bench.records()["sessions"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
+/// The restore of the mode of a folder at the end of a case.
+struct ModeGuard(PathBuf);
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// `list --all` with stores that do not read still lists the sessions.
+///
+/// Two custom sessions run. Three Agents have a store that fails. The
+/// Codex home does not exist. The Pi session folder has mode 0000. The
+/// OpenCode fake agent exits 1 on its list command. `list --all` exits 0
+/// and prints the two session rows. Its error output holds one warning
+/// line per failed Agent. The line names the Agent and the path of the
+/// store, or the list command. `--all --json` exits 0 with the two rows,
+/// no saved row, and three `warnings` entries of the code
+/// `store_unreadable`. The log of the Service holds one debug line per
+/// failed store of one list. Each line names the Agent and the code, and
+/// none holds a path of the homes.
+///
+/// Falsification: let `records_and_saved` of `agent_session.rs` answer
+/// the error of the first failed store. The list then exits 1, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_all_warns_on_an_unreadable_store() {
+    let sink = LogSink::install_with(LOG_FILTER);
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    bench.add("my-1", FakeType::Custom, Hup::Default).await;
+    let work = bench.folder("my-work");
+    for name in ["task-1", "task-2"] {
+        bench.new_detached("my-1", name, &work).await;
+    }
+    assert!(bench.fakes.wait_ready("my-1", 2, WAIT_BOUND));
+
+    // The Codex home of this Agent does not exist.
+    let codex_script = bench
+        .fakes
+        .write("codex-bad", FakeType::Codex, Hup::Default);
+    let absent_home = bench.root.path().join("absent-codex-home");
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            "codex-bad",
+            "--type",
+            "codex",
+            "--name",
+            "codex-bad",
+            "--exec",
+            &codex_script.display().to_string(),
+            "--codex-home",
+            &absent_home.display().to_string(),
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    // The Pi session folder does not read.
+    bench.add("pi-bad", FakeType::Pi, Hup::Default).await;
+    let pi_sessions = field_folder(&bench, "pi-bad", "pi-sessions");
+    std::fs::set_permissions(&pi_sessions, std::fs::Permissions::from_mode(0o000))
+        .expect("the mode");
+    let _mode = ModeGuard(pi_sessions.clone());
+    // The OpenCode list command exits 1.
+    let opencode_script = bench
+        .add("opencode-bad", FakeType::Opencode, Hup::Default)
+        .await;
+    std::fs::write(
+        bench
+            .fakes
+            .state_of("opencode-bad")
+            .join("opencode-list.exit"),
+        "1\n",
+    )
+    .expect("the exit file");
+    let details = [
+        (
+            "codex-bad",
+            absent_home.join("sessions").display().to_string(),
+        ),
+        (
+            "pi-bad",
+            pi_sessions
+                .canonicalize()
+                .expect("the folder resolves")
+                .display()
+                .to_string(),
+        ),
+        (
+            "opencode-bad",
+            format!(
+                "{} session list --format json -n 10000",
+                opencode_script.display()
+            ),
+        ),
+    ];
+
+    let logged_before = sink.lines_with("agent store read failed").len();
+    let table = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all"])
+        .await;
+    assert_eq!(table.code, 0, "{}", table.stderr);
+    let failures: Vec<String> =
+        sink.lines_with("agent store read failed")[logged_before..].to_vec();
+    let lines = table.lines();
+    for name in ["task-1", "task-2"] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(name) && line.contains("running")),
+            "the row of {name}: {}",
+            table.stdout_text()
+        );
+    }
+    let warnings: Vec<&str> = table
+        .stderr
+        .lines()
+        .filter(|line| line.contains("did not read"))
+        .collect();
+    assert_eq!(warnings.len(), 3, "one line per Agent: {}", table.stderr);
+    for (agent, detail) in &details {
+        let line = format!("the saved sessions of the Agent {agent} did not read: {detail}");
+        assert!(
+            warnings.iter().any(|warning| warning.contains(&line)),
+            "the warning of {agent}: {}",
+            table.stderr
+        );
+    }
+
+    assert_eq!(
+        failures.len(),
+        3,
+        "one debug line per failure: {failures:?}"
+    );
+    for (agent, _) in &details {
+        let line = failures
+            .iter()
+            .find(|line| line.contains(agent))
+            .unwrap_or_else(|| panic!("the debug line of {agent}: {failures:?}"));
+        assert!(line.contains("store_unreadable"), "{line}");
+        assert!(line.contains("DEBUG"), "{line}");
+    }
+    let root = bench.root.path().display().to_string();
+    assert!(
+        failures.iter().all(|line| !line.contains(&root)),
+        "no path of the homes: {failures:?}"
+    );
+
+    let json = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all", "--json"])
+        .await;
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    assert!(
+        !json.stderr.contains("did not read"),
+        "the JSON form carries the warnings in its document: {}",
+        json.stderr
+    );
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON");
+    assert_eq!(json["sessions"].as_array().map(Vec::len), Some(2), "{json}");
+    assert_eq!(json["saved"], serde_json::json!([]), "{json}");
+    let warnings = json["warnings"].as_array().expect("the warnings");
+    assert_eq!(warnings.len(), 3, "{json}");
+    for (agent, detail) in &details {
+        let warning = warnings
+            .iter()
+            .find(|warning| warning["agent"] == *agent)
+            .unwrap_or_else(|| panic!("the warning of {agent}: {json}"));
+        assert_eq!(warning["code"], "store_unreadable", "{warning}");
+        assert_eq!(warning["detail"], detail.as_str(), "{warning}");
+    }
+}

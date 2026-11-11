@@ -1064,6 +1064,95 @@ async fn an_attach_that_resumes_prints_the_resume_line() {
     assert_eq!(bench.fakes.starts("claude-1").len(), 2, "no third start");
 }
 
+/// The end of the holder sets the record to `ended`, and an attach
+/// resumes the session on a new holder.
+///
+/// The Claude Code session `task-1` runs with one attached control
+/// client. SIGTERM ends the holder of the Target, as a reboot ends it.
+/// The client returns. The record file then reads `ended` with no
+/// process, before any command reads it. `list` reads `ended` with
+/// the holder `absent`. A new holder starts on the same data folder. An
+/// attach under a pty shows the screen of the agent again. The script
+/// started a second time with `--resume` and the native ID. The row
+/// reads `running` with the same LoopTier ID and a new holder session.
+///
+/// Falsification: let `end_gone` of `agent_session.rs` skip a holder
+/// that is absent. The record file then keeps `running` until a command
+/// reads it, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_end_sets_the_record_ended() {
+    let mut bench = Bench::start().await;
+    let work = bench.folder("work");
+    bench.add("claude-1", FakeType::Claude, Hup::Default).await;
+    bench.new_detached("claude-1", "task-1", &work).await;
+    assert!(bench.fakes.wait_ready("claude-1", 1, WAIT_BOUND));
+    let before = bench.row("task-1").await.expect("the row");
+    let native = before["native_id"]
+        .as_str()
+        .expect("the native ID")
+        .to_string();
+    let control = ControlClient::spawn(&bench, "task-1");
+    assert_eq!(control.next_type().as_deref(), Some("attached"));
+    assert!(
+        eventually(WAIT_BOUND, || async {
+            bench
+                .row("task-1")
+                .await
+                .is_some_and(|row| row["attached"] == 1)
+        })
+        .await,
+        "one client is attached"
+    );
+
+    // The drop of the holder sends SIGTERM and waits for its end.
+    drop(bench.holder.take());
+    let ended = common::holders::wait_until(WAIT_BOUND, || {
+        let record = &bench.records()["sessions"][0];
+        record["state"] == "ended" && record.get("process").is_none()
+    });
+    assert!(
+        ended,
+        "the record reads ended with no command: {}",
+        bench.records()
+    );
+    let listed = bench.list_json().await;
+    assert_eq!(listed["holder"], "absent", "{listed}");
+    assert_eq!(listed["sessions"][0]["state"], "ended", "{listed}");
+    assert_eq!(listed["sessions"][0]["attached"], 0, "{listed}");
+    assert!(
+        control.detach().is_some(),
+        "the attached client returns after the holder end"
+    );
+
+    let home = bench.root.path().join("home");
+    bench.holder = Some(HomeHolder::start(bench.fixture.target.dir(), &home, None));
+    let prefix = bench.prefix();
+    let mut client = bench.pty(&["agent", "session", "attach", &prefix, "task-1"]);
+    assert!(
+        client.wait_text("ready", START_BOUND),
+        "the resumed agent shows its screen: {}",
+        client.screen_text()
+    );
+    assert!(
+        bench.fakes.wait_ready("claude-1", 2, WAIT_BOUND),
+        "the script starts again"
+    );
+    assert_eq!(
+        bench.fakes.last_args("claude-1")[..2],
+        ["--resume".to_string(), native.clone()]
+    );
+    client.type_bytes(DETACH);
+    assert_eq!(
+        client.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+        Some(0)
+    );
+    let after = bench.row("task-1").await.expect("the row");
+    assert_eq!(after["state"], "running", "{after}");
+    assert_eq!(after["id"], before["id"], "the LoopTier ID stays");
+    assert_ne!(after["session"], before["session"], "a new holder session");
+    assert_eq!(bench.list_json().await["holder"], "running");
+}
+
 /// One Controller in the test process and one Target as its own
 /// `lptr service run` process, with the holder of the case.
 ///
