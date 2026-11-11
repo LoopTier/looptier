@@ -393,17 +393,17 @@ async fn the_native_id_read_runs_at_most_once_per_second() {
         .expect("the work folder resolves")
         .display()
         .to_string();
-    for pair in calls.chunks(2) {
+    for read in calls.chunks(2) {
         assert_eq!(
-            Path::new(&pair[0].0).parent(),
+            Path::new(&read[0].0).parent(),
             Some(data_dir.as_path()),
             "the first call runs in a folder of the data folder"
         );
         assert_eq!(
-            pair[1].0, work_text,
+            read[1].0, work_text,
             "the second call: the session directory"
         );
-        for (_, args) in pair {
+        for (_, args) in read {
             assert_eq!(args, "session list --format json -n 10000");
         }
     }
