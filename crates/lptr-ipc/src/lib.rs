@@ -3861,6 +3861,32 @@ mod tests {
         );
     }
 
+    /// The send params of an older client have no `paste` field, and they
+    /// decode with `paste: false`.
+    ///
+    /// The body is a CBOR map with the fields `point`, `session`, and
+    /// `data` alone.
+    ///
+    /// Falsification: drop the serde default of `paste` in
+    /// `AgentSessionSendParams`. The body then does not decode, and the
+    /// test goes RED.
+    #[test]
+    fn send_params_without_the_paste_field_decode_as_false() {
+        use ciborium::value::Value;
+        let text = |text: &str| Value::Text(text.to_string());
+        let map = Value::Map(vec![
+            (text("point"), text("p")),
+            (text("session"), text("task-1")),
+            (text("data"), Value::Bytes(b"hi".to_vec())),
+        ]);
+        let mut body = Vec::new();
+        ciborium::into_writer(&map, &mut body).expect("the map encodes");
+        let params: AgentSessionSendParams = decode_body(&body).expect("the old params decode");
+        assert!(!params.paste);
+        assert_eq!(params.data, b"hi");
+        assert_eq!(params.session, "task-1");
+    }
+
     /// The seven Agent session commands stand on the IPC surface. Each
     /// error code has its message key. The send params hide the prompt.
     ///

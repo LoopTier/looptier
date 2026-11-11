@@ -1418,6 +1418,38 @@ mod tests {
     /// Every session message round-trips with its bounds, and the long
     /// answers split into parts.
     ///
+    /// A send of an older Controller has no `paste` field, and it decodes
+    /// with `paste: false`.
+    ///
+    /// The body is a CBOR map with the fields `type`, `session`, `data`,
+    /// and `more` alone.
+    ///
+    /// Falsification: drop the serde default of `paste` in
+    /// `AgentSessionSend`. The body then does not decode, and the test
+    /// goes RED.
+    #[test]
+    fn a_send_without_the_paste_field_decodes_as_false() {
+        use ciborium::value::Value;
+        let text = |text: &str| Value::Text(text.to_string());
+        let map = Value::Map(vec![
+            (text("type"), text("agent_session_send")),
+            (text("session"), text("task-1")),
+            (text("data"), Value::Bytes(b"hi".to_vec())),
+            (text("more"), Value::Bool(false)),
+        ]);
+        let mut body = Vec::new();
+        ciborium::into_writer(&map, &mut body).expect("the map encodes");
+        assert_eq!(
+            decode(&body),
+            Ok(AgentMsg::AgentSessionSend {
+                session: "task-1".to_string(),
+                data: b"hi".to_vec(),
+                more: false,
+                paste: false,
+            })
+        );
+    }
+
     /// Each message of the session part of the stream survives the encode
     /// and the decode. A session name over 256 bytes and a prompt block
     /// over 32 768 bytes fail the encode. 2 000 rows and 2 000 saved
