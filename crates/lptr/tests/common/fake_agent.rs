@@ -770,9 +770,10 @@ reader=$!
 trap 'kill "$reader" 2>/dev/null' EXIT
 # The key files stay open, so a read of many keys opens no file per key.
 exec 4>> "$state/keys.txt" 5>> "$state/key-times.txt" 6>> "$state/printed.txt"
+# The file line comes first. A test that saw the pty line thus finds it.
 say() {
-  printf '%s\r\n' "$1"
   printf '%s\n' "$1" >&6
+  printf '%s\r\n' "$1"
 }
 say ready
 echo ready >> "$state/ready"
@@ -830,8 +831,8 @@ while IFS= read -r -n 1 -d '' -u 3 key; do
         if { [ "$type" = codex ] || [ "$type" = custom ]; } && [ "$line" = "/quit" ]; then
           exit 0
         fi
-        printf '%s\r\n' "${line//$'\n'/$'\r\n'}"
         printf 'line %s\n' "${line//$'\n'/\\n}" >&6
+        printf '%s\r\n' "${line//$'\n'/$'\r\n'}"
         line=""
       fi ;;
     *)
