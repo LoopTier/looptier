@@ -279,9 +279,15 @@ impl PaneIo {
     ///
     /// The call waits until the pty takes at least one byte. It is cancel
     /// safe.
+    ///
+    /// After the shell and every other process closed the slave end, a
+    /// full pty takes no further byte. The call then answers a broken
+    /// pipe error. The reactor keeps the closed state of the descriptor
+    /// ready for good. A wait for the next readiness would thus never end.
     pub async fn write_some(&self, data: &[u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.master.writable().await?;
+            let slave_closed = guard.ready().is_write_closed();
             let answer = guard.try_io(|master| {
                 // SAFETY: `data` is a live buffer of `data.len()` bytes, and
                 // `write` reads at most that many.
@@ -296,6 +302,9 @@ impl PaneIo {
                 Ok(Ok(written)) => return Ok(written),
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(error)) => return Err(error),
+                // The slave end is closed and the pty is full. Nobody
+                // reads the keys, and the closed state never clears.
+                Err(_) if slave_closed => return Err(io::ErrorKind::BrokenPipe.into()),
                 Err(_) => continue,
             }
         }
@@ -1628,6 +1637,52 @@ mod tests {
             }),
             ack: oneshot::channel().0,
         }
+    }
+
+    /// A write to a pane whose shell ended gives an error and never hangs.
+    ///
+    /// The shell of the pane exits at once, so the slave end of the pty
+    /// closes. The case then writes 100 000 bytes to the pane. The pty
+    /// takes the bytes that fit its buffer. The next write gives a broken
+    /// pipe error within the bound.
+    ///
+    /// The pane runs on a thread and a runtime of its own. A write loop
+    /// that never yields would hold the runtime of the test too. The
+    /// test thread waits for the answer of that thread with a bound.
+    ///
+    /// Falsification: drop the `slave_closed` arm of `write_some`. The
+    /// write then loops for ever on a pty that takes no byte. No answer
+    /// comes within the bound, and the test goes RED.
+    #[test]
+    fn a_write_after_the_shell_exit_gives_an_error() {
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the runtime must build");
+            let outcome = runtime.block_on(async {
+                let dir = tempfile::tempdir().expect("the directory must open");
+                let mut pane = Pane::start(Path::new("/usr/bin/true"), dir.path(), 80, 24)
+                    .expect("the pane must start");
+                pane.wait().await.expect("the shell must end");
+                let data = vec![b'z'; 100_000];
+                let mut written = 0;
+                while written < data.len() {
+                    match pane.write_some(&data[written..]).await {
+                        Ok(count) => written += count,
+                        Err(error) => return (written, Some(error.kind())),
+                    }
+                }
+                (written, None)
+            });
+            let _ = answer.send(outcome);
+        });
+        let (written, error) = answered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the write to an ended pane must answer within the bound");
+        assert!(written < 100_000, "a closed pty takes {written} bytes");
+        assert_eq!(error, Some(io::ErrorKind::BrokenPipe));
     }
 
     /// A client whose attach waits when the shell ends gets the end of the
