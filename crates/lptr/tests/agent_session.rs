@@ -1076,9 +1076,14 @@ async fn an_attach_that_resumes_prints_the_resume_line() {
 /// started a second time with `--resume` and the native ID. The row
 /// reads `running` with the same LoopTier ID and a new holder session.
 ///
+/// SIGKILL then ends the new holder. A holder that dies this way sends
+/// no end of its sessions. The Service finds the closed feed and reads
+/// the holder as absent. The record file reads `ended` again, with no
+/// command.
+///
 /// Falsification: let `end_gone` of `agent_session.rs` skip a holder
-/// that is absent. The record file then keeps `running` until a command
-/// reads it, and the case goes RED.
+/// that is absent. After the SIGKILL the record file then keeps
+/// `running` until a command reads it, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_holder_end_sets_the_record_ended() {
     let mut bench = Bench::start().await;
@@ -1151,6 +1156,20 @@ async fn a_holder_end_sets_the_record_ended() {
     assert_eq!(after["id"], before["id"], "the LoopTier ID stays");
     assert_ne!(after["session"], before["session"], "a new holder session");
     assert_eq!(bench.list_json().await["holder"], "running");
+
+    // A holder that dies at once sends no end of its sessions.
+    let holders = common::holders::holder_pids(bench.fixture.target.dir());
+    assert_eq!(holders.len(), 1, "one holder: {holders:?}");
+    send_signal(holders[0], libc::SIGKILL);
+    let ended = common::holders::wait_until(WAIT_BOUND, || {
+        let record = &bench.records()["sessions"][0];
+        record["state"] == "ended" && record.get("process").is_none()
+    });
+    assert!(
+        ended,
+        "the record reads ended after the holder died: {}",
+        bench.records()
+    );
 }
 
 /// One Controller in the test process and one Target as its own
