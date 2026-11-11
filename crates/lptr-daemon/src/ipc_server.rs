@@ -1692,6 +1692,7 @@ fn agent_session_invalid(detail: &str) -> ServerMsg {
 /// client.
 ///
 /// A code of the Agent sessions gets its message key with the detail.
+/// It also gets the Agent ID of the request, when the request names one.
 /// `session_not_found` and `name_in_use` get the lines of an Agent
 /// session. Every other code of the session protocol takes the terminal
 /// line. Every code of the registry takes the line of the registry.
@@ -1709,7 +1710,11 @@ pub(crate) fn agent_session_error(
         args
     };
     if let Some(key) = agent_session_error_key(code) {
-        return IpcError::with_args(code, key, args(detail));
+        let mut args = args(detail);
+        if let Some(agent) = agent {
+            args.insert("agent".to_string(), agent.to_string());
+        }
+        return IpcError::with_args(code, key, args);
     }
     match code {
         msg::ERR_SESSION_NOT_FOUND => {

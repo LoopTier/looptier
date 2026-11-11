@@ -383,6 +383,12 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentSessionAction, usage: Us
                         print_line(list_json(&result));
                     } else {
                         print!("{}", list_table(cat, &result));
+                        // The JSON form carries the warnings in its
+                        // document. The table form names each on the
+                        // error output.
+                        for line in warning_lines(cat, &result) {
+                            lptr::output::eprint_line(line);
+                        }
                     }
                 },
             )
@@ -736,6 +742,26 @@ pub fn list_table(cat: &Catalog, result: &AgentSessionListResult) -> String {
         table.push('\n');
     }
     table
+}
+
+/// The warning lines of `agent session list --all`.
+///
+/// Each store that did not read gives one line. The line names the Agent
+/// ID, and the path or the command.
+pub fn warning_lines(cat: &Catalog, result: &AgentSessionListResult) -> Vec<String> {
+    result
+        .warnings
+        .iter()
+        .map(|warning| {
+            cat.get2(
+                "msg-agent-store-warning",
+                "agent",
+                &visible_one_line(&warning.agent),
+                "detail",
+                &visible_one_line(&warning.detail),
+            )
+        })
+        .collect()
 }
 
 /// The cells of one row of the session table.

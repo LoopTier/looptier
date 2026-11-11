@@ -17,10 +17,20 @@
 //! program, the holder, and the record. A failed step starts nothing. An
 //! attach relays the stream to one holder connection, as the terminal
 //! relay does. A record whose process ended by itself reads `ended`. The
-//! Service finds that end when a command reads the records: the mirror of
-//! the holder then holds no session of the record. An `ended` record
-//! with a native session ID starts again with the resume form of its type
-//! at the next attach.
+//! Service finds that end in the mirror of the holder: the mirror then
+//! holds no session of the record. A follower task marks the record at
+//! each change of the mirror, and each command checks again. An `ended`
+//! record with a native session ID starts again with the resume form of
+//! its type at the next attach.
+//!
+//! The agent gives each session a native session ID of its own. Claude
+//! Code takes the ID at its start. For the other types the Service reads
+//! the store of the agent when a command needs the ID (see
+//! [`lptr_cap_agent::stores`]). It takes the newest entry of the session
+//! directory whose time is at or after the start. `list --all` adds the
+//! saved sessions of each store that no record holds. An attach of the
+//! form `@<native-id>` starts a new Agent session with the resume form
+//! in the directory of a saved session.
 //!
 //! A send writes the key bytes of a prompt to the pane through the
 //! key-sequence input of the holder, with no attach. An interrupt writes
@@ -32,10 +42,10 @@
 //! line with the LoopTier ID and the type. A send and an interrupt each
 //! give one debug line with the LoopTier ID and the byte lengths.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use lptr_cap_agent::agent_msg::{self, AgentMsg, SessionEnd};
 use lptr_cap_agent::git::GitError;
@@ -44,17 +54,19 @@ use lptr_cap_agent::model::{AgentEntry, AgentType};
 use lptr_cap_agent::records::{
     self, Creator, ProcessRef, RecordError, RecordStore, STATE_RUNNING, SessionRecord,
 };
+use lptr_cap_agent::stores::{self, SavedSession, StoreError, StoreRead};
 use lptr_cap_agent::{AgentError, AgentService};
 use lptr_cap_terminal::client::{HolderConnection, InputError};
 use lptr_cap_terminal::holder::HolderError;
 use lptr_cap_terminal::session_msg::{
-    self as session_msg, ClientInfo, ClientKind, ControllerInfo, ERR_HOLDER_LOST,
+    self as session_msg, ClientInfo, ClientKind, ControllerInfo, ERR_CWD_MISSING, ERR_HOLDER_LOST,
     ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION, ERR_NAME_IN_USE, ERR_SESSION_NOT_FOUND,
-    ID_SELECTOR_PREFIX, KIND_AGENT, PaneProgram, SessionMsg, id_selector,
+    HolderState, ID_SELECTOR_PREFIX, KIND_AGENT, PaneProgram, SessionMsg, id_selector,
 };
 use lptr_ipc::{
     AgentSessionEntry, ERR_AGENT_UNAVAILABLE, ERR_INVALID_PARAMS, ERR_NATIVE_ID_UNKNOWN,
-    ERR_NO_RESUME_FORM, ERR_SESSION_ENDED, ERR_UNKNOWN_COMMAND, ProcessEnd, TerminalClientEntry,
+    ERR_NO_RESUME_FORM, ERR_SESSION_ENDED, ERR_UNKNOWN_COMMAND, ProcessEnd, SavedSessionEntry,
+    StoreWarning, TerminalClientEntry,
 };
 
 use crate::process::registry::{ProcessRegistry, ProcessStopError};
@@ -76,6 +88,17 @@ const SEND_PART_BOUND: Duration = Duration::from_secs(10);
 
 /// The detail of a refusal of the prompt bytes.
 const DETAIL_DATA: &str = "data";
+
+/// The detail of an attach of a saved session that names no Agent.
+const DETAIL_AGENT: &str = "agent";
+
+/// The shortest time between two reads of the store of one Agent for a
+/// native session ID.
+const NATIVE_READ_GAP: Duration = Duration::from_secs(1);
+
+/// The longest detail of one store warning, in bytes. The warnings of a
+/// list share the first frame of its answer.
+const MAX_WARNING_DETAIL_BYTES: usize = 512;
 
 /// A refusal of a session request: one code and its detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +163,12 @@ impl From<GitError> for Refusal {
     }
 }
 
+impl From<StoreError> for Refusal {
+    fn from(error: StoreError) -> Self {
+        Self::with(error.code(), warning_detail(error.detail()))
+    }
+}
+
 impl From<LaunchError> for Refusal {
     fn from(error: LaunchError) -> Self {
         match error {
@@ -190,6 +219,24 @@ pub struct AgentSessions {
     agent: Arc<AgentService>,
     /// The terminal capability: the holder, its mirror, and the relay.
     terminal: Arc<TerminalService>,
+    /// The data folder of the Service.
+    data_dir: PathBuf,
+    /// The time of the last native ID read of the store of each Agent.
+    native_reads: Mutex<HashMap<String, Instant>>,
+    /// The task that follows the mirror of the holder, once it runs.
+    follower: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for AgentSessions {
+    fn drop(&mut self) {
+        let follower = self
+            .follower
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(task) = follower.take() {
+            task.abort();
+        }
+    }
 }
 
 impl AgentSessions {
@@ -199,6 +246,25 @@ impl AgentSessions {
             records: Arc::new(RecordStore::new(data_dir.join(records::FILE_NAME))),
             agent,
             terminal,
+            data_dir: data_dir.to_path_buf(),
+            native_reads: Mutex::new(HashMap::new()),
+            follower: Mutex::new(None),
+        }
+    }
+
+    /// Start the task that follows the mirror of the holder, once.
+    ///
+    /// The task marks a record as `ended` when its process leaves the
+    /// mirror. It thus sets the state at the end of the process, with no
+    /// command. The first session request of a Service starts the task,
+    /// and the drop of the Agent sessions stops it.
+    pub(crate) fn follow_mirror(self: &Arc<Self>) {
+        let mut follower = self.follower.lock().unwrap_or_else(PoisonError::into_inner);
+        if follower.is_none() {
+            *follower = Some(tokio::spawn(follow(
+                Arc::downgrade(self),
+                Arc::clone(self.processes()),
+            )));
         }
     }
 
@@ -230,6 +296,31 @@ impl AgentSessions {
     /// found no holder. Without one the records stay as they are.
     async fn reconcile(&self) -> Result<Vec<SessionRecord>, Refusal> {
         let current = self.terminal.mirror_is_current().await;
+        self.mark_gone(current).await
+    }
+
+    /// Mark the records whose process left the mirror, after a change of
+    /// the mirror.
+    ///
+    /// The call starts no feed. It trusts the mirror only after a feed
+    /// gave its list, or found no holder. Before that the mirror of a new
+    /// Service is empty, and every record keeps its state.
+    async fn end_gone(&self) {
+        let known = matches!(
+            self.processes().holder_known(),
+            Some(HolderState::Running | HolderState::Absent)
+        );
+        if known && let Err(refusal) = self.mark_gone(true).await {
+            tracing::debug!(code = %refusal.code, "agent session records did not update");
+        }
+    }
+
+    /// Read the records. With `current`, mark each record whose process
+    /// the mirror does not hold as `ended`.
+    ///
+    /// The mark and its debug line come under the lock of the records, so
+    /// each end gives one line.
+    async fn mark_gone(&self, current: bool) -> Result<Vec<SessionRecord>, Refusal> {
         let processes = Arc::clone(self.processes());
         self.update(move |records| {
             let mut changed = false;
@@ -244,6 +335,134 @@ impl AgentSessions {
                         record.end();
                         changed = true;
                     }
+                }
+            }
+            Ok((records.clone(), changed))
+        })
+        .await
+    }
+
+    /// Read the records as a command needs them.
+    ///
+    /// The call marks the ended records first. It then reads the store
+    /// of each Agent that has a record without a native session ID. One
+    /// Agent gets at most one such read per [`NATIVE_READ_GAP`].
+    async fn current(&self) -> Result<Vec<SessionRecord>, Refusal> {
+        let records = self.reconcile().await?;
+        let agents: Vec<String> = {
+            let mut reads = self
+                .native_reads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut agents: Vec<String> = Vec::new();
+            for record in records.iter().filter(|record| wants_native_id(record)) {
+                let recent = reads
+                    .get(&record.agent)
+                    .is_some_and(|last| last.elapsed() < NATIVE_READ_GAP);
+                if !recent && !agents.contains(&record.agent) {
+                    reads.insert(record.agent.clone(), Instant::now());
+                    agents.push(record.agent.clone());
+                }
+            }
+            agents
+        };
+        if agents.is_empty() {
+            return Ok(records);
+        }
+        let entries: Vec<AgentEntry> = self
+            .agent
+            .entries()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| agents.contains(&entry.id))
+            .collect();
+        let reads = self.read_stores(entries, &records).await;
+        self.learn_native_ids(records, &reads).await
+    }
+
+    /// Read the store of each entry, all at the same time.
+    ///
+    /// The answer keeps the order of `entries`. A read that fails gives
+    /// one debug line with the ID of the Agent and the code.
+    async fn read_stores(
+        &self,
+        entries: Vec<AgentEntry>,
+        records: &[SessionRecord],
+    ) -> Vec<(AgentEntry, Result<StoreRead, StoreError>)> {
+        let tasks: Vec<_> = entries
+            .into_iter()
+            .map(|entry| {
+                let env = self.agent.store_env(
+                    &entry,
+                    &self.data_dir,
+                    record_directories(records, &entry.id),
+                );
+                tokio::spawn(async move {
+                    let read = stores::read(&entry, &env).await;
+                    (entry, read)
+                })
+            })
+            .collect();
+        let mut reads = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            // A read task that ended without its answer gives no store.
+            let Ok((entry, read)) = task.await else {
+                continue;
+            };
+            if let Err(error) = &read {
+                tracing::debug!(
+                    agent = %entry.id,
+                    code = error.code(),
+                    "agent store read failed"
+                );
+            }
+            reads.push((entry, read));
+        }
+        reads
+    }
+
+    /// Give each record without a native session ID its ID from a read
+    /// of the store of its Agent.
+    ///
+    /// The ID of a record is the newest entry of its directory whose time
+    /// is at or after its creation. An ID that another record holds is
+    /// not taken. A found ID stays in the record.
+    async fn learn_native_ids(
+        &self,
+        records: Vec<SessionRecord>,
+        reads: &[(AgentEntry, Result<StoreRead, StoreError>)],
+    ) -> Result<Vec<SessionRecord>, Refusal> {
+        let saved: HashMap<String, Vec<SavedSession>> = reads
+            .iter()
+            .filter_map(|(entry, read)| {
+                let read = read.as_ref().ok()?;
+                Some((entry.id.clone(), read.sessions.clone()))
+            })
+            .collect();
+        let wanted = records
+            .iter()
+            .any(|record| wants_native_id(record) && saved.contains_key(&record.agent));
+        if !wanted {
+            return Ok(records);
+        }
+        self.update(move |records| {
+            let mut held: HashSet<(String, String)> = records
+                .iter()
+                .filter_map(|record| Some((record.agent.clone(), record.native_id.clone()?)))
+                .collect();
+            let mut changed = false;
+            for record in records.iter_mut().filter(|record| wants_native_id(record)) {
+                let Some(sessions) = saved.get(&record.agent) else {
+                    continue;
+                };
+                let found = pick_native_id(record, sessions, |id| {
+                    held.contains(&(record.agent.clone(), id.to_string()))
+                });
+                if let Some(id) = found {
+                    held.insert((record.agent.clone(), id.clone()));
+                    record.native_id = Some(id);
+                    changed = true;
                 }
             }
             Ok((records.clone(), changed))
@@ -266,6 +485,7 @@ impl AgentSessions {
         early_credit: u32,
         flow: FlowEntry,
     ) {
+        self.follow_mirror();
         let attach = match request {
             AgentMsg::AgentSessionNew {
                 agent,
@@ -442,6 +662,25 @@ impl AgentSessions {
                 flow,
             )
             .await?;
+        let record = self
+            .record_launch(controller, &entry, &cwd, branch, native_id, &launched)
+            .await?;
+        Ok((record, launched))
+    }
+
+    /// Write the record of a process that a start put in a pane.
+    ///
+    /// A record that does not write stops the process again: no record
+    /// would hold it.
+    async fn record_launch(
+        &self,
+        controller: &ControllerInfo,
+        entry: &AgentEntry,
+        cwd: &Path,
+        branch: Option<String>,
+        native_id: Option<String>,
+        launched: &Launched,
+    ) -> Result<SessionRecord, Refusal> {
         let record = SessionRecord {
             id: String::new(),
             name: launched.name.clone(),
@@ -475,7 +714,7 @@ impl AgentSessions {
         match written {
             Ok(record) => {
                 log_start(&record, "agent session start");
-                Ok((record, launched))
+                Ok(record)
             }
             Err(refusal) => {
                 // No record holds the process, so it stops again.
@@ -644,23 +883,42 @@ impl AgentSessions {
     /// Prepare the attach of one selector.
     ///
     /// A running record answers at once. An `ended` record starts its
-    /// resume form first. The answer is the first message of the attach.
+    /// resume form first. A selector of the form `@<native-id>` names a
+    /// session of the Agent `agent` by its native session ID. A record
+    /// that holds the ID serves it. Without such a record the attach
+    /// starts a saved session of the store (see
+    /// [`AgentSessions::start_saved`]). The answer is the first message
+    /// of the attach.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_attach(
         &self,
         controller: &ControllerInfo,
         selector: &str,
-        _agent: Option<&str>,
+        agent: Option<&str>,
         cols: Option<u16>,
         rows: Option<u16>,
         flow: &FlowEntry,
     ) -> Result<AgentMsg, Refusal> {
-        // The attach of a saved session comes with the resume story.
-        if selector.starts_with(NATIVE_SELECTOR_PREFIX) {
-            return Err(Refusal::with(ERR_INVALID_PARAMS, "session"));
-        }
-        let records = self.reconcile().await?;
-        let record = find(&records, selector)?.clone();
+        let records = self.current().await?;
+        let record = match selector.strip_prefix(NATIVE_SELECTOR_PREFIX) {
+            Some(native_id) => {
+                let Some(agent) = agent else {
+                    return Err(Refusal::with(ERR_INVALID_PARAMS, DETAIL_AGENT));
+                };
+                let held = records.iter().find(|record| {
+                    record.agent == agent && record.native_id.as_deref() == Some(native_id)
+                });
+                match held {
+                    Some(record) => record.clone(),
+                    None => {
+                        return self
+                            .start_saved(controller, agent, native_id, &records, cols, rows, flow)
+                            .await;
+                    }
+                }
+            }
+            None => find(&records, selector)?.clone(),
+        };
         if let Some(process) = &record.process {
             return Ok(AgentMsg::AgentSessionResumed {
                 id: record.id,
@@ -670,6 +928,79 @@ impl AgentSessions {
             });
         }
         self.resume(controller, record, cols, rows, flow).await
+    }
+
+    /// Start a new Agent session from a saved session of a store.
+    ///
+    /// The store of the Agent must hold the native session ID. The new
+    /// process runs the resume form of the type in the directory of the
+    /// saved session. The session gets a generated name and a new record
+    /// with the native ID. A custom Agent gives `no_resume_form`. A store
+    /// that does not read gives `store_unreadable`. An ID that the store
+    /// does not hold gives `session_not_found`. Each refusal starts
+    /// nothing.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_saved(
+        &self,
+        controller: &ControllerInfo,
+        agent: &str,
+        native_id: &str,
+        records: &[SessionRecord],
+        cols: Option<u16>,
+        rows: Option<u16>,
+        flow: &FlowEntry,
+    ) -> Result<AgentMsg, Refusal> {
+        let entry = self.agent.entry(agent).await?;
+        if !stores::has_store(&entry.agent_type) {
+            return Err(Refusal::code(ERR_NO_RESUME_FORM));
+        }
+        let mut reads = self.read_stores(vec![entry.clone()], records).await;
+        let read = match reads.pop() {
+            Some((_, read)) => read?,
+            None => return Err(Refusal::code(ERR_INTERNAL)),
+        };
+        let saved = read
+            .sessions
+            .into_iter()
+            .find(|session| session.native_id == native_id)
+            .ok_or_else(|| Refusal::code(ERR_SESSION_NOT_FOUND))?;
+        let Some(directory) = saved.directory else {
+            return Err(Refusal::code(ERR_CWD_MISSING));
+        };
+        let path = self.available_path(&entry).await?;
+        let program = launch::resume_form(&entry, &path, native_id)?;
+        let cwd = checked_cwd(&directory).await?;
+        let branch = self.agent.git().current_branch(&cwd).await;
+        let names = self.free_names(records, None)?;
+        let launched = self
+            .launch_pane(
+                controller,
+                &entry,
+                program,
+                &cwd,
+                names,
+                cols.unwrap_or(lptr_cap_terminal::holder::pty::DEFAULT_COLS),
+                rows.unwrap_or(lptr_cap_terminal::holder::pty::DEFAULT_ROWS),
+                flow,
+            )
+            .await?;
+        let record = self
+            .record_launch(
+                controller,
+                &entry,
+                &cwd,
+                branch,
+                Some(native_id.to_string()),
+                &launched,
+            )
+            .await?;
+        // No record that read `ended` started again: the session is new.
+        Ok(AgentMsg::AgentSessionResumed {
+            id: record.id,
+            session: launched.session,
+            pane: launched.pane,
+            resumed: false,
+        })
     }
 
     /// Start the resume form of an `ended` record, and mark it running.
@@ -737,10 +1068,16 @@ impl AgentSessions {
 
     /// The bodies of a list answer.
     ///
-    /// The saved sessions of the stores come with the resume story. The
-    /// answer thus holds no saved row and no warning yet.
-    async fn list(&self, agent: Option<&str>, _all: bool) -> Result<Vec<Vec<u8>>, Refusal> {
-        let records = self.reconcile().await?;
+    /// With `all`, the answer adds the saved sessions of the stores of
+    /// the Agents, or of the Agent `agent` alone. A saved session whose
+    /// native ID a record holds is not repeated. A store that does not
+    /// read gives one warning and never fails the list.
+    async fn list(&self, agent: Option<&str>, all: bool) -> Result<Vec<Vec<u8>>, Refusal> {
+        let (records, saved, warnings) = if all {
+            self.records_and_saved(agent).await?
+        } else {
+            (self.current().await?, Vec::new(), Vec::new())
+        };
         let names = self.agent_names().await;
         let processes = self.processes();
         let rows: Vec<AgentSessionEntry> = records
@@ -749,13 +1086,89 @@ impl AgentSessions {
             .map(|record| entry_row(record, &names, processes))
             .collect();
         let holder = crate::ipc_server::holder_word(processes.holder_state());
-        agent_msg::split_sessions(holder, rows, Vec::new(), Vec::new())
+        agent_msg::split_sessions(holder, rows, saved, warnings)
             .map_err(|error| Refusal::with(ERR_INTERNAL, error.to_string()))
+    }
+
+    /// The records, the saved sessions of the stores, and the warnings.
+    ///
+    /// One read of each store serves two uses. It gives the native
+    /// session IDs that the records still miss, and it gives the saved
+    /// rows. A failed store thus gives one debug line per list.
+    async fn records_and_saved(
+        &self,
+        agent: Option<&str>,
+    ) -> Result<
+        (
+            Vec<SessionRecord>,
+            Vec<SavedSessionEntry>,
+            Vec<StoreWarning>,
+        ),
+        Refusal,
+    > {
+        let records = self.reconcile().await?;
+        let entries: Vec<AgentEntry> = self
+            .agent
+            .entries()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| agent.is_none_or(|agent| entry.id == agent))
+            .filter(|entry| stores::has_store(&entry.agent_type))
+            .collect();
+        {
+            let mut reads = self
+                .native_reads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for entry in &entries {
+                reads.insert(entry.id.clone(), Instant::now());
+            }
+        }
+        let reads = self.read_stores(entries, &records).await;
+        let records = self.learn_native_ids(records, &reads).await?;
+        let mut saved = Vec::new();
+        let mut warnings = Vec::new();
+        for (entry, read) in reads {
+            let warn = |detail: &str| StoreWarning {
+                agent: entry.id.clone(),
+                code: lptr_ipc::ERR_STORE_UNREADABLE.to_string(),
+                detail: warning_detail(detail),
+            };
+            let read = match read {
+                Ok(read) => read,
+                Err(error) => {
+                    warnings.push(warn(error.detail()));
+                    continue;
+                }
+            };
+            if let Some(bound) = &read.bound {
+                warnings.push(warn(bound));
+            }
+            let held: HashSet<&str> = records
+                .iter()
+                .filter(|record| record.agent == entry.id)
+                .filter_map(|record| record.native_id.as_deref())
+                .collect();
+            saved.extend(
+                read.sessions
+                    .into_iter()
+                    .filter(|session| !held.contains(session.native_id.as_str()))
+                    .map(|session| SavedSessionEntry {
+                        agent: entry.id.clone(),
+                        agent_type: entry.agent_type.as_word().to_string(),
+                        native_id: session.native_id,
+                        directory: session.directory,
+                        created: session.created,
+                    }),
+            );
+        }
+        Ok((records, saved, warnings))
     }
 
     /// The bodies of a show answer.
     async fn show(&self, selector: &str) -> Result<Vec<Vec<u8>>, Refusal> {
-        let records = self.reconcile().await?;
+        let records = self.current().await?;
         let record = find(&records, selector)?;
         let names = self.agent_names().await;
         let row = entry_row(record, &names, self.processes());
@@ -815,7 +1228,8 @@ impl AgentSessions {
     ///
     /// A running process ends as a terminal session ends. The holder
     /// closes its pty and reports one of the three results. An `ended`
-    /// record goes with no result.
+    /// record goes with no result. The stop reads no store: the record
+    /// goes, and no native session ID serves it.
     async fn stop(&self, selector: &str) -> Result<AgentMsg, Refusal> {
         let records = self.reconcile().await?;
         let record = find(&records, selector)?.clone();
@@ -836,12 +1250,18 @@ impl AgentSessions {
             None => (String::new(), None),
         };
         let id = record.id.clone();
-        self.update(move |records| {
-            records.retain(|stored| stored.id != id);
-            Ok(((), true))
-        })
-        .await?;
-        if record.process.is_some() {
+        // The follower can mark the record first. It then wrote the end
+        // line, and this call writes none.
+        let ran = self
+            .update(move |records| {
+                let ran = records
+                    .iter()
+                    .any(|stored| stored.id == id && stored.process.is_some());
+                records.retain(|stored| stored.id != id);
+                Ok((ran, true))
+            })
+            .await?;
+        if ran {
             log_end(&record);
         }
         Ok(AgentMsg::AgentSessionStopped {
@@ -911,7 +1331,7 @@ impl AgentSessions {
         &self,
         selector: &str,
     ) -> Result<(SessionRecord, String, launch::KeyTable), Refusal> {
-        let records = self.reconcile().await?;
+        let records = self.current().await?;
         let record = find(&records, selector)?.clone();
         let Some(session) = record
             .process
@@ -984,6 +1404,101 @@ impl AgentSessions {
             .map(|entry| (entry.id, entry.name))
             .collect()
     }
+}
+
+/// Follow the mirror of the holder for the Agent sessions.
+///
+/// The task wakes at each change of the mirror and marks the records
+/// whose process left it. It registers its wake-up before each check, so
+/// a change during the check starts one more check. The task ends when
+/// the Agent sessions are gone.
+async fn follow(sessions: Weak<AgentSessions>, processes: Arc<ProcessRegistry>) {
+    loop {
+        let changed = processes.mirror_change();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let Some(sessions) = sessions.upgrade() else {
+            return;
+        };
+        sessions.end_gone().await;
+        drop(sessions);
+        changed.await;
+    }
+}
+
+/// Whether a record still misses the native session ID that a store of
+/// its type can give.
+fn wants_native_id(record: &SessionRecord) -> bool {
+    record.native_id.is_none() && stores::has_store(&AgentType::from_word(&record.agent_type))
+}
+
+/// The directories of the records of one Agent, newest record first,
+/// each once.
+fn record_directories(records: &[SessionRecord], agent: &str) -> Vec<String> {
+    let mut own: Vec<&SessionRecord> = records
+        .iter()
+        .filter(|record| record.agent == agent)
+        .collect();
+    own.sort_by_key(|record| std::cmp::Reverse(record.created));
+    let mut directories: Vec<String> = Vec::new();
+    for record in own {
+        if !directories.contains(&record.directory) {
+            directories.push(record.directory.clone());
+        }
+    }
+    directories
+}
+
+/// Whether two directory texts name one directory.
+///
+/// Equal texts do. So do two texts with one canonical path: an agent can
+/// name its directory through another link than the record.
+fn same_directory(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (Path::new(a).canonicalize(), Path::new(b).canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The native session ID of one record among the saved sessions of the
+/// store of its Agent.
+///
+/// `sessions` come newest first. The answer is the first session that
+/// meets two rules. Its directory is the directory of the record. Its
+/// time is at or after the creation of the record. A session without a
+/// time, and a session that `held` names, are not taken.
+fn pick_native_id(
+    record: &SessionRecord,
+    sessions: &[SavedSession],
+    held: impl Fn(&str) -> bool,
+) -> Option<String> {
+    sessions
+        .iter()
+        .filter(|session| session.created.is_some_and(|time| time >= record.created))
+        .filter(|session| !held(&session.native_id))
+        .find(|session| {
+            session
+                .directory
+                .as_deref()
+                .is_some_and(|directory| same_directory(directory, &record.directory))
+        })
+        .map(|session| session.native_id.clone())
+}
+
+/// The detail of one store warning: the path or the command, cut to
+/// [`MAX_WARNING_DETAIL_BYTES`] at a character boundary.
+fn warning_detail(detail: &str) -> String {
+    if detail.len() <= MAX_WARNING_DETAIL_BYTES {
+        return detail.to_string();
+    }
+    let mut cut = MAX_WARNING_DETAIL_BYTES - '…'.len_utf8();
+    while !detail.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &detail[..cut])
 }
 
 /// Read the whole prompt of a send: the first block and every part.
@@ -1246,4 +1761,120 @@ pub(crate) fn serve_stream(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One record of an Agent in a directory, created at a time.
+    fn record(agent: &str, directory: &str, created: u64) -> SessionRecord {
+        SessionRecord {
+            id: format!("{created:08x}"),
+            name: format!("task-{created}"),
+            agent: agent.to_string(),
+            agent_type: "codex".to_string(),
+            directory: directory.to_string(),
+            branch: None,
+            native_id: None,
+            created,
+            creator: Creator {
+                id: "c".repeat(52),
+                short_id: "cccccccc".to_string(),
+                name: "desk".to_string(),
+            },
+            state: STATE_RUNNING.to_string(),
+            process: None,
+        }
+    }
+
+    /// One saved session of a store.
+    fn saved(id: &str, directory: Option<&str>, created: Option<u64>) -> SavedSession {
+        SavedSession {
+            native_id: id.to_string(),
+            directory: directory.map(str::to_string),
+            created,
+        }
+    }
+
+    /// The native ID of a record is the newest entry of its directory at
+    /// or after its creation.
+    ///
+    /// The store holds five entries, newest first. An entry of another
+    /// directory is not taken, and neither is an entry without a
+    /// directory or without a time. An entry before the creation of the
+    /// record is not taken. An entry at the creation time is. An ID that
+    /// another record holds is left to that record. A directory that
+    /// resolves to the directory of the record through a link matches.
+    ///
+    /// Falsification: drop the time filter of `pick_native_id`. The
+    /// record of the later time then takes the older entry, and the test
+    /// goes RED.
+    #[test]
+    fn the_native_id_is_the_newest_entry_of_the_directory() {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let work = dir.path().canonicalize().expect("the folder").join("work");
+        std::fs::create_dir(&work).expect("the work folder");
+        let link = work.with_file_name("link");
+        std::os::unix::fs::symlink(&work, &link).expect("the link");
+        let work = work.display().to_string();
+        let sessions = [
+            saved("other-dir", Some("/elsewhere"), Some(900)),
+            saved("no-dir", None, Some(800)),
+            saved("no-time", Some(&work), None),
+            saved("newest", Some(&work), Some(700)),
+            saved("at-start", Some(&work), Some(500)),
+            saved("before", Some(&work), Some(499)),
+        ];
+        let free = |_: &str| false;
+        assert_eq!(
+            pick_native_id(&record("a", &work, 500), &sessions, free),
+            Some("newest".to_string())
+        );
+        assert_eq!(
+            pick_native_id(&record("a", &work, 500), &sessions, |id| id == "newest"),
+            Some("at-start".to_string()),
+            "an ID of another record is not taken"
+        );
+        assert_eq!(
+            pick_native_id(&record("a", &work, 701), &sessions, free),
+            None,
+            "every entry of the directory is older than the record"
+        );
+        assert_eq!(
+            pick_native_id(&record("a", "/nowhere", 0), &sessions, free),
+            None
+        );
+        let through_link = link.display().to_string();
+        assert_eq!(
+            pick_native_id(&record("a", &through_link, 500), &sessions, free),
+            Some("newest".to_string()),
+            "a link to the directory names the same directory"
+        );
+    }
+
+    /// The record directories of an Agent come newest record first, each
+    /// once, and without the records of another Agent.
+    #[test]
+    fn the_record_directories_of_an_agent() {
+        let records = [
+            record("a", "/one", 10),
+            record("b", "/other", 40),
+            record("a", "/two", 30),
+            record("a", "/one", 20),
+        ];
+        assert_eq!(record_directories(&records, "a"), ["/two", "/one"]);
+        assert_eq!(record_directories(&records, "b"), ["/other"]);
+        assert!(record_directories(&records, "c").is_empty());
+    }
+
+    /// A long warning detail is cut at a character boundary.
+    #[test]
+    fn a_warning_detail_is_cut() {
+        assert_eq!(warning_detail("/short"), "/short");
+        let long = "é".repeat(MAX_WARNING_DETAIL_BYTES);
+        let cut = warning_detail(&long);
+        assert!(cut.len() <= MAX_WARNING_DETAIL_BYTES, "{}", cut.len());
+        assert!(cut.ends_with('…'));
+    }
 }

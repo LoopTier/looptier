@@ -19,8 +19,16 @@
 //!
 //! SIGHUP ends a script by the default action, unless the case names
 //! another rule (see [`Hup`]). The OpenCode script answers
-//! `session list --format json` from `opencode-sessions.json` of its
-//! state folder.
+//! `session list --format json` from `opencode-sessions.jsonl` of its
+//! state folder: one entry per line. It records the working folder and
+//! the arguments of each list call in `opencode-list-calls.txt`. A file
+//! `opencode-list.exit` holds another exit code of the list.
+//!
+//! The store entry of a start carries the start time in milliseconds.
+//! The Codex rollout sits in a date folder below `sessions` of its home.
+//! The Pi file sits directly in its session folder, or in a `--<path>--`
+//! folder of the default store of its agent folder. A file `no-store` in
+//! the state folder keeps a start from its store entry.
 //!
 //! The scripts run under `/bin/bash`. A `read -n` of bash on a terminal
 //! turns CR into LF and turns the signal keys on. The script thus reads
@@ -29,8 +37,8 @@
 //! them too. The read of the byte after an Esc has a bound of 0.2 s.
 //! bash 3.2 takes whole seconds for that bound, and its `$!` of a process
 //! substitution is unverified. bash 3.2 has no `EPOCHREALTIME`, so its
-//! key times are empty. The Mac phase of the iteration checks the fixture
-//! there.
+//! key times are empty. Its store time is then the next whole second. The
+//! Mac phase of the iteration checks the fixture there.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -682,11 +690,14 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 if [ "$type" = opencode ] && [ "$1" = session ] && [ "$2" = list ]; then
+  printf '%s|%s\n' "$PWD" "$*" >> "$state/opencode-list-calls.txt"
   if [ -f "$state/opencode-list.exit" ]; then
     read -r code < "$state/opencode-list.exit"
     exit "$code"
   fi
-  cat "$state/opencode-sessions.json" 2>/dev/null || echo '[]'
+  printf '['
+  if [ -f "$state/opencode-sessions.jsonl" ]; then paste -s -d , "$state/opencode-sessions.jsonl"; fi
+  printf ']\n'
   exit 0
 fi
 @HUP@
@@ -726,16 +737,30 @@ new_id() {
   printf '%04x%04x-%04x-4%03x-%04x-%04x%04x%04x' $RANDOM $RANDOM $RANDOM \
     $((RANDOM & 4095)) $(((RANDOM & 16383) | 32768)) $RANDOM $RANDOM $RANDOM
 }
-now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
-if [ -z "$resume" ]; then
+# The start time, in seconds and milliseconds. A shell without
+# EPOCHREALTIME takes the next whole second. The time of a store entry is
+# thus never before the start of the process.
+if [ -n "${EPOCHREALTIME-}" ]; then
+  secs=${EPOCHREALTIME%.*}
+  micros=${EPOCHREALTIME#*.}
+  millis=${micros:0:3}
+else
+  secs=$(($(date +%s) + 1))
+  millis=000
+fi
+# The UTC text of the start time in one format: GNU date, else BSD date.
+utc() { date -u -d "@$secs" "$1" 2>/dev/null || date -u -r "$secs" "$1"; }
+now="$(utc +%Y-%m-%dT%H:%M:%S).${millis}Z"
+if [ -z "$resume" ] && [ ! -f "$state/no-store" ]; then
   case "$type" in
     codex)
       if [ -n "${CODEX_HOME-}" ]; then
         id=$(new_id)
-        folder="$CODEX_HOME/sessions/$(date -u +%Y/%m/%d)"
+        # The date folders and the file name hold local time, with no zone.
+        folder="$CODEX_HOME/sessions/$(date +%Y/%m/%d)"
         mkdir -p "$folder"
         printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"%s","cwd":"%s","timestamp":"%s"}}\n' \
-          "$now" "$id" "$PWD" "$now" > "$folder/rollout-$(date -u +%Y-%m-%dT%H-%M-%S)-$id.jsonl"
+          "$now" "$id" "$PWD" "$now" > "$folder/rollout-$(date +%Y-%m-%dT%H-%M-%S)-$id.jsonl"
       fi ;;
     claude)
       if [ -n "${CLAUDE_CONFIG_DIR-}" ] && [ -n "$session_id" ]; then
@@ -748,18 +773,25 @@ if [ -z "$resume" ]; then
         } > "$CLAUDE_CONFIG_DIR/projects/$project/$session_id.jsonl"
       fi ;;
     pi)
+      # A session folder holds its files directly. The default store has
+      # one folder per working folder.
+      folder=""
       if [ -n "$session_dir" ]; then
-        id=$(new_id)
+        folder="$session_dir"
+      elif [ -n "${PI_CODING_AGENT_DIR-}" ]; then
         trimmed="${PWD#/}"
-        folder="$session_dir/--${trimmed//\//-}--"
+        folder="$PI_CODING_AGENT_DIR/sessions/--${trimmed//\//-}--"
+      fi
+      if [ -n "$folder" ]; then
+        id=$(new_id)
         mkdir -p "$folder"
         printf '{"type":"session","id":"%s","version":3,"timestamp":"%s","cwd":"%s"}\n' \
-          "$id" "$now" "$PWD" > "$folder/$(date -u +%Y-%m-%dT%H-%M-%S-000Z)_$id.jsonl"
+          "$id" "$now" "$PWD" > "$folder/$(utc +%Y-%m-%dT%H-%M-%S)-${millis}Z_$id.jsonl"
       fi ;;
     opencode)
       id=$(new_id)
-      printf '[{"id":"ses_%s","directory":"%s","time":{"created":%s000}}]\n' \
-        "$id" "$PWD" "$(date +%s)" > "$state/opencode-sessions.json" ;;
+      printf '{"id":"ses_%s","title":"fake","updated":%s%s,"created":%s%s,"projectId":"global","directory":"%s"}\n' \
+        "$id" "$secs" "$millis" "$secs" "$millis" "$PWD" >> "$state/opencode-sessions.jsonl" ;;
   esac
 fi
 stty raw -echo

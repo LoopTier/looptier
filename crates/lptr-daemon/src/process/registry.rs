@@ -539,6 +539,14 @@ impl ProcessRegistry {
             .contains(id)
     }
 
+    /// The next change of the mirror, as a wake-up.
+    ///
+    /// A caller enables the wake-up before it reads the mirror. A change
+    /// after that read then reaches the caller.
+    pub(crate) fn mirror_change(&self) -> tokio::sync::futures::Notified<'_> {
+        self.mirror_changed.notified()
+    }
+
     /// Wait until the mirror holds an ID, or no longer holds it.
     ///
     /// The call returns true when the mirror reached that state, and

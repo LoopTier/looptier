@@ -50,6 +50,20 @@ where
     false
 }
 
+/// The native session ID of the one rollout below a Codex home.
+///
+/// The fake agent wrote the rollout. The ID is the part of the file name
+/// after the time.
+fn rollout_id(home: &Path) -> String {
+    let files = store_files(home);
+    assert_eq!(files.len(), 1, "one rollout: {files:?}");
+    let name = files[0]
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the rollout name");
+    name["rollout-".len() + 20..name.len() - ".jsonl".len()].to_string()
+}
+
 /// The mode bits of a file.
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
@@ -215,7 +229,8 @@ fn the_fixture_records_keys_and_exits_on_its_stop_key() {
 /// the name and exits 0 within the start bound. The record of the
 /// fixture holds the executable path, `--profile work`, `CODEX_HOME`,
 /// the marker variable, and `TERM`. The list row and the JSON carry the
-/// keys of the spec. The record file has mode 0600 with one running
+/// keys of the spec. The row holds the native ID of the rollout that the
+/// fixture wrote. The record file has mode 0600 with one running
 /// record and its process. The other four types start too, each with its
 /// mapped flags and variables. A second `new --name task-1` gives
 /// `name_in_use`, and a relative `--cwd` exits 2 before any IPC call.
@@ -313,7 +328,11 @@ async fn new_detached_starts_the_program_and_lists_it() {
     assert_eq!(row["type"], "codex");
     assert_eq!(row["state"], "running");
     assert_eq!(row["directory"], work.display().to_string());
-    assert!(row.get("native_id").is_none(), "no native ID yet: {row}");
+    assert_eq!(
+        row["native_id"],
+        rollout_id(&bench.folder("codex-work-codex-home")),
+        "the list reads the native ID from the store: {row}"
+    );
     assert_eq!(
         row["pid"].as_i64(),
         bench.fakes.pid("codex-work").map(i64::from),
@@ -557,8 +576,8 @@ async fn attach_shows_the_screen_and_detach_keeps_it() {
 /// its ID, the Agent ID and its display name, and the type. It names the
 /// directory, the branch `-` of a plain folder, the creator, and the
 /// creation time. A duration, `running`, the holder session ID, and the
-/// PID follow. The native ID reads `-`. One client line has the kind
-/// `control`. The JSON carries the
+/// PID follow. The native ID is the ID of the rollout of the fixture. One
+/// client line has the kind `control`. The JSON carries the
 /// same fields with English keys. A `$<id>` selector gives the same JSON.
 ///
 /// Falsification: let `entry_row` of `agent_session.rs` give no `pid`.
@@ -606,7 +625,11 @@ async fn show_prints_the_fields_and_json() {
         json["session"].as_str().unwrap_or("")
     );
     assert_eq!(field("PID"), pid.to_string());
-    assert_eq!(field("Native ID"), "-");
+    assert_eq!(
+        field("Native ID"),
+        rollout_id(&bench.folder("codex-work-codex-home"))
+    );
+    assert_eq!(json["native_id"], field("Native ID").as_str());
     let clients: Vec<&str> = text
         .lines()
         .filter(|line| line.starts_with("Client:"))
