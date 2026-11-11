@@ -121,7 +121,8 @@ fn session_of(kind: FakeType) -> String {
 /// byte count 14. `keys.txt` holds the bytes of the text, then `0d`, and
 /// nothing else. The control client gets the echoed line as `output`.
 /// `show` reads one attached client: the send added none. An empty
-/// prompt sends `0d` alone.
+/// prompt sends `0d` alone. So does an empty prompt from the standard
+/// input: it has no paste markers.
 ///
 /// Falsification: let `prompt_keys` of `launch.rs` leave out the Enter
 /// key. `keys.txt` then ends without `0d`, and the case goes RED.
@@ -173,6 +174,21 @@ async fn send_one_line_reaches_the_agent() {
     assert!(
         wait_until(WAIT_BOUND, || bench.fakes.keys("claude-1") == want),
         "the empty prompt sends Enter alone: {:?}",
+        bench.fakes.keys("claude-1")
+    );
+    let (empty, _) = with_stdin(
+        bench.fixture.controllers[0].dir(),
+        &bench.config(),
+        &["agent", "session", "send", &prefix, "task-1", "--stdin"],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(empty.code, 0, "{}", empty.stderr);
+    assert_eq!(empty.stdout_text().trim(), "sent 1 bytes");
+    want.push("0d".to_string());
+    assert!(
+        wait_until(WAIT_BOUND, || bench.fakes.keys("claude-1") == want),
+        "the empty prompt from the standard input sends Enter alone: {:?}",
         bench.fakes.keys("claude-1")
     );
     assert_eq!(control.detach(), Some(0));

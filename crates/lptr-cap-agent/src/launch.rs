@@ -444,10 +444,11 @@ pub fn uuid_v4() -> Option<String> {
 ///
 /// A prompt without a line feed is its bytes and the Enter key. With
 /// `paste` the bytes stand inside the paste markers, and the Enter key
-/// follows. A prompt with a line feed takes the paste form too. An empty prompt without
-/// `paste` is the Enter key alone.
+/// follows. A prompt with a line feed takes the paste form too. An empty
+/// prompt is the Enter key alone, also with `paste`: no empty pair of
+/// markers goes to the agent.
 pub fn prompt_keys(keys: &KeyTable, prompt: &[u8], paste: bool) -> Vec<u8> {
-    let paste = paste || prompt.contains(&b'\n');
+    let paste = !prompt.is_empty() && (paste || prompt.contains(&b'\n'));
     let mut bytes = Vec::with_capacity(prompt.len() + 16);
     if paste {
         bytes.extend_from_slice(keys.paste_start);
@@ -864,6 +865,11 @@ mod tests {
             b"\x1b[200~one line\x1b[201~\r"
         );
         assert_eq!(prompt_keys(&keys, b"", false), b"\r");
+        assert_eq!(
+            prompt_keys(&keys, b"", true),
+            b"\r",
+            "an empty prompt has no paste markers"
+        );
     }
 
     /// The cut keeps each character whole and every byte in order.
