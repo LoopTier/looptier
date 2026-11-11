@@ -580,3 +580,148 @@ async fn send_on_an_ended_session_names_attach() {
         "{listed}"
     );
 }
+
+/// Add a custom Agent that runs a plain script. Then start its session
+/// with `-d`, and wait until the script is ready.
+async fn start_plain(bench: &Bench, agent: &str, body: &str, name: &str) {
+    let script = bench.fakes.write_plain(agent, body);
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            agent,
+            "--type",
+            "custom",
+            "--name",
+            agent,
+            "--exec",
+            &script.display().to_string(),
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    start_again(bench, agent, name, 1).await;
+}
+
+/// Start one more session of a plain script Agent, and wait until the
+/// script printed `ready` `count` times.
+async fn start_again(bench: &Bench, agent: &str, name: &str, count: usize) {
+    let work = bench.folder(&format!("{agent}-work"));
+    bench.new_detached(agent, name, &work).await;
+    assert!(
+        bench.fakes.wait_plain_ready(agent, count, WAIT_BOUND),
+        "{agent} starts"
+    );
+}
+
+/// The line of a send to a session whose agent ended.
+const ENDED_LINE: &str =
+    "the agent of this session ended; start it again with: lptr agent session attach";
+
+/// A large send to an agent that exits gives `session_ended`, and the
+/// holder stays usable.
+///
+/// The agent of `task-1` reads one byte and exits. A prompt of 900 000
+/// bytes comes from the standard input. The pane cannot hold that many
+/// bytes, so a part of the prompt still waits when the agent exits. The
+/// holder then answers `session_not_found` for that part. `send` exits 1
+/// with the `session_ended` line, well inside 5 s. The row reads `ended`.
+/// A new session of the same Agent starts, so the holder serves on. The
+/// holder ends within 5 s of a SIGTERM.
+///
+/// Falsification: drop the `slave_closed` arm of `write_some` in
+/// `holder/pane.rs`. The pane then loops on a pty that takes no byte. The
+/// send gets no `session_ended`, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_send_to_an_agent_that_exits_reads_session_ended() {
+    let bench = Bench::start().await;
+    let _left = common::holders::PidFileGuard(vec![bench.fakes.pid_file("shot")]);
+    start_plain(
+        &bench,
+        "shot",
+        "IFS= read -r -n 1 -d '' key\nexit 0",
+        "task-1",
+    )
+    .await;
+    let prefix = bench.prefix();
+    let holders = common::holders::holder_pids(bench.fixture.target.dir());
+    assert_eq!(holders.len(), 1, "one holder: {holders:?}");
+
+    let (sent, took) = with_stdin(
+        bench.fixture.controllers[0].dir(),
+        &bench.config(),
+        &["agent", "session", "send", &prefix, "task-1", "--stdin"],
+        vec![b'z'; 900_000],
+    )
+    .await;
+    assert_eq!(sent.code, 1, "{} {}", sent.stdout_text(), sent.stderr);
+    assert!(sent.stderr.contains(ENDED_LINE), "{}", sent.stderr);
+    assert!(took < COMMAND_BOUND, "the send returns at once: {took:?}");
+
+    let mut ended = false;
+    let deadline = Instant::now() + WAIT_BOUND;
+    while Instant::now() < deadline && !ended {
+        ended = bench
+            .row("task-1")
+            .await
+            .is_some_and(|row| row["state"] == "ended");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ended, "the row reads ended");
+
+    start_again(&bench, "shot", "task-2", 2).await;
+    let row = bench.row("task-2").await.expect("the new row");
+    assert_eq!(row["state"], "running", "{row}");
+
+    // The holder is a child of this process. After its end it waits for
+    // the drop of the bench, and it then counts as gone.
+    common::holders::send_signal(holders[0], libc::SIGTERM);
+    assert!(
+        wait_until(COMMAND_BOUND, || !common::holders::alive(holders[0])),
+        "the holder ends on SIGTERM"
+    );
+}
+
+/// A send to an agent that reads nothing gives `input_stalled`.
+///
+/// The agent of `task-1` never reads its input. A prompt of 900 000
+/// bytes fills the pty and the queue of the pane. The holder answers
+/// `input_stalled` after its bound of 5 s. `send` exits 1 with the line
+/// of that code, and not with the `session_ended` line. The session
+/// still runs, and `stop` ends it.
+///
+/// Falsification: let `write_keys` of `agent_session.rs` answer
+/// `session_ended` for every holder code. The line of the stall then
+/// stays out, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_to_an_agent_that_reads_nothing_reads_input_stalled() {
+    let bench = Bench::start().await;
+    let _left = common::holders::PidFileGuard(vec![bench.fakes.pid_file("deaf")]);
+    start_plain(&bench, "deaf", "exec sleep 600", "task-1").await;
+    let prefix = bench.prefix();
+    let (sent, took) = with_stdin(
+        bench.fixture.controllers[0].dir(),
+        &bench.config(),
+        &["agent", "session", "send", &prefix, "task-1", "--stdin"],
+        vec![b'z'; 900_000],
+    )
+    .await;
+    assert_eq!(sent.code, 1, "{} {}", sent.stdout_text(), sent.stderr);
+    assert!(
+        sent.stderr.contains(
+            "the agent took no input for 5 seconds; the earlier input stays in the agent"
+        ),
+        "{}",
+        sent.stderr
+    );
+    assert!(!sent.stderr.contains(ENDED_LINE), "{}", sent.stderr);
+    assert!(
+        took >= Duration::from_secs(4) && took < Duration::from_secs(15),
+        "the holder waits its bound: {took:?}"
+    );
+    let row = bench.row("task-1").await.expect("the row");
+    assert_eq!(row["state"], "running", "{row}");
+    let stopped = bench
+        .on_controller(&["agent", "session", "stop", &prefix, "task-1"])
+        .await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+}

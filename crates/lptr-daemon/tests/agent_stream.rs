@@ -261,3 +261,129 @@ async fn a_request_with_a_bad_id_gets_invalid_params() {
         "the Session stays"
     );
 }
+
+/// The bodies of one send to the session `task-1`: `parts` blocks of the
+/// largest size. The last body carries `more: last_more`.
+fn send_bodies(parts: usize, last_more: bool) -> Vec<Vec<u8>> {
+    use lptr_cap_agent::agent_msg::MAX_SEND_BLOCK_BYTES;
+    (0..parts)
+        .map(|index| {
+            let data = vec![b'z'; MAX_SEND_BLOCK_BYTES];
+            let more = index + 1 < parts || last_more;
+            let message = if index == 0 {
+                AgentMsg::AgentSessionSend {
+                    session: "task-1".to_string(),
+                    data,
+                    more,
+                    paste: false,
+                }
+            } else {
+                AgentMsg::AgentSessionSendMore { data, more }
+            };
+            encode(&message).expect("the part encodes")
+        })
+        .collect()
+}
+
+/// Read the answers of one stream until the Target closes it, with a
+/// bound for each frame.
+async fn answers_within(
+    fixture: &mut ExecFixture,
+    stream_id: u32,
+    bound: std::time::Duration,
+) -> Vec<AgentMsg> {
+    let mut out = Vec::new();
+    loop {
+        match fixture.next_event_within(bound).await {
+            MuxEvent::Data {
+                stream_id: id,
+                data,
+            } if id == stream_id => out.push(decode(&data).expect("the answer decodes")),
+            MuxEvent::StreamClosed { stream_id: id } if id == stream_id => return out,
+            _ => continue,
+        }
+    }
+}
+
+/// The refusal of the prompt bytes of a send.
+fn data_refusal() -> AgentMsg {
+    AgentMsg::Error {
+        code: "invalid_params".to_string(),
+        detail: Some("data".to_string()),
+    }
+}
+
+/// A prompt whose parts pass 1 000 000 bytes is refused at once.
+///
+/// The peer sends 31 parts of 32 768 bytes, and the last part ends the
+/// prompt. The parts hold 1 015 808 bytes. The Target answers
+/// `invalid_params` with the detail `data` and closes the stream. The
+/// answer comes at the part that passes the bound, long before the bound
+/// of a part. A prompt of 30 parts stays under the bound: its answer is
+/// `session_not_found`, because no session `task-1` exists.
+///
+/// Falsification: drop the size check of `read_prompt` in
+/// `agent_session.rs`. The Target then takes the whole prompt and
+/// answers `session_not_found`, and the test goes RED.
+#[tokio::test]
+async fn a_prompt_over_the_bound_is_refused() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = open_agent(&mut fixture).await;
+    let started = std::time::Instant::now();
+    for body in send_bodies(31, false) {
+        fixture.send_body(stream_id, &body).await;
+    }
+    let bound = std::time::Duration::from_secs(8);
+    let got = answers_within(&mut fixture, stream_id, bound).await;
+    assert_eq!(got, [data_refusal()], "the prompt over the bound");
+    assert!(
+        started.elapsed() < bound,
+        "the refusal does not wait for a further part: {:?}",
+        started.elapsed()
+    );
+
+    let stream_id = open_agent(&mut fixture).await;
+    for body in send_bodies(30, false) {
+        fixture.send_body(stream_id, &body).await;
+    }
+    let got = answers_within(&mut fixture, stream_id, bound).await;
+    assert_eq!(
+        got,
+        [AgentMsg::Error {
+            code: "session_not_found".to_string(),
+            detail: None,
+        }],
+        "a prompt of 983 040 bytes passes the read"
+    );
+}
+
+/// A part of a prompt that does not come within 10 s ends the send.
+///
+/// The peer sends the first block with `more: true` and then nothing.
+/// The Target answers `invalid_params` with the detail `data` and closes
+/// the stream. The answer comes after the bound of one part, and not
+/// long after it.
+///
+/// Falsification: drop the bound of `read_prompt` in `agent_session.rs`.
+/// The Target then waits for the part with no end. No answer comes, and
+/// the test goes RED.
+#[tokio::test]
+async fn a_prompt_part_that_does_not_come_is_refused() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = open_agent(&mut fixture).await;
+    let started = std::time::Instant::now();
+    for body in send_bodies(1, true) {
+        fixture.send_body(stream_id, &body).await;
+    }
+    let got = answers_within(&mut fixture, stream_id, std::time::Duration::from_secs(18)).await;
+    let elapsed = started.elapsed();
+    assert_eq!(got, [data_refusal()], "the part that never comes");
+    assert!(
+        elapsed >= std::time::Duration::from_secs(9),
+        "the Target waits the bound of one part: {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(16),
+        "the Target does not wait much longer: {elapsed:?}"
+    );
+}

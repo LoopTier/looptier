@@ -184,6 +184,35 @@ impl FakeAgent {
         path
     }
 
+    /// Write a plain script `name`, mode 0755, and answer its path.
+    ///
+    /// The script is no fake agent of a type: a case names its whole
+    /// behavior in `body`. It writes its process ID to `pid` of its state
+    /// folder. It sets its pty raw, prints `ready`, and adds one line to
+    /// `ready`. Then `body` runs. A custom Agent takes such a script.
+    pub fn write_plain(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.bin.path().join(name);
+        let state = self.state_of(name);
+        std::fs::create_dir_all(&state).expect("the state folder");
+        let script = format!(
+            "#!/bin/bash\nexport LC_ALL=C\nstate='{}'\necho $$ > \"$state/pid\"\n\
+             stty raw -echo\nprintf 'ready\\r\\n'\necho ready >> \"$state/ready\"\n{body}\n",
+            state.display()
+        );
+        std::fs::write(&path, script).expect("the script writes");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("the mode applies");
+        path
+    }
+
+    /// Wait until a plain script printed `ready` `count` times.
+    pub fn wait_plain_ready(&self, name: &str, count: usize, bound: std::time::Duration) -> bool {
+        super::holders::wait_until(bound, || {
+            std::fs::read_to_string(self.state_of(name).join("ready"))
+                .is_ok_and(|text| text.lines().count() >= count)
+        })
+    }
+
     /// The text of `record.txt` of a script.
     pub fn record_text(&self, name: &str) -> String {
         std::fs::read_to_string(self.state_of(name).join("record.txt")).unwrap_or_default()
