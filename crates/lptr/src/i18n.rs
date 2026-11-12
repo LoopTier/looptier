@@ -168,6 +168,15 @@ impl Catalog {
         strip_bidi(&self.loader.get_args_concrete(key, args))
     }
 
+    /// Look up a message with one numeric argument and one text
+    /// argument. The number selects the plural form.
+    pub fn get_count1(&self, key: &str, count: &str, value: i64, n1: &str, v1: &str) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert(count, FluentValue::from(value));
+        args.insert(n1, FluentValue::String(v1.into()));
+        strip_bidi(&self.loader.get_args_concrete(key, args))
+    }
+
     /// Look up a message with two numeric arguments.
     pub fn getn2(&self, key: &str, n1: &str, v1: i64, n2: &str, v2: i64) -> String {
         let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
@@ -1319,6 +1328,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-agent-session-resumed",
     "msg-agent-session-list-empty",
     "msg-agent-store-warning",
+    "msg-agent-saved-left-out",
     "error-agent-unavailable",
     "error-agent-input-stalled",
     "error-agent-session-ended",

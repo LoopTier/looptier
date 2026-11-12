@@ -594,6 +594,11 @@ msg-agent-session-stopped-ended = the record of the ended session is gone
 msg-agent-session-resumed = the session { $name } started again with the resume form of its type
 msg-agent-session-list-empty = no Agent session exists on the target point; start one with: lptr agent session new
 msg-agent-store-warning = the saved sessions of the Agent { $agent } did not read: { $detail }
+msg-agent-saved-left-out =
+    { $count ->
+        [one] the list leaves out { $count } older saved session of the Agent { $agent }; attach to it with: lptr agent session attach '@<native-id>' --agent { $agent }
+       *[other] the list leaves out { $count } older saved sessions of the Agent { $agent }; attach to one with: lptr agent session attach '@<native-id>' --agent { $agent }
+    }
 error-agent-unavailable = the executable of the Agent does not run: { $detail }; check it with: lptr agent show
 error-agent-input-stalled = the agent took no input for 5 seconds; the earlier input stays in the agent
 error-agent-session-ended = the agent of this session ended; start it again with: lptr agent session attach

@@ -100,6 +100,19 @@ const NATIVE_READ_GAP: Duration = Duration::from_secs(1);
 /// list share the first frame of its answer.
 const MAX_WARNING_DETAIL_BYTES: usize = 512;
 
+/// The most saved sessions of one Agent in a list answer: the newest
+/// ones. One warning of the Agent names the count that is left out.
+pub const MAX_SAVED_ROWS: usize = 200;
+
+/// What a read of the stores serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreUse {
+    /// The native session IDs of the records that miss one.
+    NativeIds,
+    /// The saved sessions of the whole store.
+    Saved,
+}
+
 /// A refusal of a session request: one code and its detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refusal {
@@ -348,7 +361,8 @@ impl AgentSessions {
     ///
     /// The call marks the ended records first. It then reads the store
     /// of each Agent that has a record without a native session ID. One
-    /// Agent gets at most one such read per [`NATIVE_READ_GAP`].
+    /// Agent gets at most one such read per [`NATIVE_READ_GAP`]. The read
+    /// of an OpenCode store lists the directories of those records alone.
     async fn current(&self) -> Result<Vec<SessionRecord>, Refusal> {
         let records = self.reconcile().await?;
         let agents: Vec<String> = {
@@ -379,29 +393,42 @@ impl AgentSessions {
             .into_iter()
             .filter(|entry| agents.contains(&entry.id))
             .collect();
-        let reads = self.read_stores(entries, &records).await;
+        let reads = self
+            .read_stores(entries, &records, StoreUse::NativeIds)
+            .await;
         self.learn_native_ids(records, &reads).await
     }
 
     /// Read the store of each entry, all at the same time.
     ///
     /// The answer keeps the order of `entries`. A read that fails gives
-    /// one debug line with the ID of the Agent and the code.
+    /// one debug line with the ID of the Agent and the code. A read for
+    /// the native IDs names the directories of the records that miss
+    /// their ID. A read for the saved sessions names every directory of
+    /// the records of the Agent.
     async fn read_stores(
         &self,
         entries: Vec<AgentEntry>,
         records: &[SessionRecord],
+        store_use: StoreUse,
     ) -> Vec<(AgentEntry, Result<StoreRead, StoreError>)> {
         let tasks: Vec<_> = entries
             .into_iter()
             .map(|entry| {
+                let wanted = |record: &SessionRecord| match store_use {
+                    StoreUse::NativeIds => wants_native_id(record),
+                    StoreUse::Saved => true,
+                };
                 let env = self.agent.store_env(
                     &entry,
                     &self.data_dir,
-                    record_directories(records, &entry.id),
+                    record_directories(records, &entry.id, wanted),
                 );
                 tokio::spawn(async move {
-                    let read = stores::read(&entry, &env).await;
+                    let read = match store_use {
+                        StoreUse::NativeIds => stores::read_for_native_ids(&entry, &env).await,
+                        StoreUse::Saved => stores::read(&entry, &env).await,
+                    };
                     (entry, read)
                 })
             })
@@ -956,7 +983,9 @@ impl AgentSessions {
         if !stores::has_store(&entry.agent_type) {
             return Err(Refusal::code(ERR_NO_RESUME_FORM));
         }
-        let mut reads = self.read_stores(vec![entry.clone()], records).await;
+        let mut reads = self
+            .read_stores(vec![entry.clone()], records, StoreUse::Saved)
+            .await;
         let read = match reads.pop() {
             Some((_, read)) => read?,
             None => return Err(Refusal::code(ERR_INTERNAL)),
@@ -1096,7 +1125,9 @@ impl AgentSessions {
     ///
     /// One read of each store serves two uses. It gives the native
     /// session IDs that the records still miss, and it gives the saved
-    /// rows. A failed store thus gives one debug line per list.
+    /// rows. A failed store thus gives one debug line per list. One Agent
+    /// gives at most its [`MAX_SAVED_ROWS`] newest saved sessions. One
+    /// warning of the Agent then names the count that is left out.
     async fn records_and_saved(
         &self,
         agent: Option<&str>,
@@ -1127,7 +1158,7 @@ impl AgentSessions {
                 reads.insert(entry.id.clone(), Instant::now());
             }
         }
-        let reads = self.read_stores(entries, &records).await;
+        let reads = self.read_stores(entries, &records, StoreUse::Saved).await;
         let records = self.learn_native_ids(records, &reads).await?;
         let mut saved = Vec::new();
         let mut warnings = Vec::new();
@@ -1152,18 +1183,28 @@ impl AgentSessions {
                 .filter(|record| record.agent == entry.id)
                 .filter_map(|record| record.native_id.as_deref())
                 .collect();
-            saved.extend(
-                read.sessions
-                    .into_iter()
-                    .filter(|session| !held.contains(session.native_id.as_str()))
-                    .map(|session| SavedSessionEntry {
-                        agent: entry.id.clone(),
-                        agent_type: entry.agent_type.as_word().to_string(),
-                        native_id: session.native_id,
-                        directory: session.directory,
-                        created: session.created,
-                    }),
-            );
+            // The sessions come newest first, so the first rows stay.
+            let mut rows: Vec<SavedSession> = read
+                .sessions
+                .into_iter()
+                .filter(|session| !held.contains(session.native_id.as_str()))
+                .collect();
+            let left_out = rows.len().saturating_sub(MAX_SAVED_ROWS);
+            rows.truncate(MAX_SAVED_ROWS);
+            if left_out > 0 {
+                warnings.push(StoreWarning {
+                    agent: entry.id.clone(),
+                    code: lptr_ipc::WARN_SAVED_LEFT_OUT.to_string(),
+                    detail: left_out.to_string(),
+                });
+            }
+            saved.extend(rows.into_iter().map(|session| SavedSessionEntry {
+                agent: entry.id.clone(),
+                agent_type: entry.agent_type.as_word().to_string(),
+                native_id: session.native_id,
+                directory: session.directory,
+                created: session.created,
+            }));
         }
         Ok((records, saved, warnings))
     }
@@ -1441,12 +1482,16 @@ fn wants_native_id(record: &SessionRecord) -> bool {
     record.native_id.is_none() && stores::has_store(&AgentType::from_word(&record.agent_type))
 }
 
-/// The directories of the records of one Agent, newest record first,
-/// each once.
-fn record_directories(records: &[SessionRecord], agent: &str) -> Vec<String> {
+/// The directories of the records of one Agent that `wanted` keeps,
+/// newest record first, each once.
+fn record_directories(
+    records: &[SessionRecord],
+    agent: &str,
+    wanted: impl Fn(&SessionRecord) -> bool,
+) -> Vec<String> {
     let mut own: Vec<&SessionRecord> = records
         .iter()
-        .filter(|record| record.agent == agent)
+        .filter(|record| record.agent == agent && wanted(record))
         .collect();
     own.sort_by_key(|record| std::cmp::Reverse(record.created));
     let mut directories: Vec<String> = Vec::new();
@@ -1863,7 +1908,8 @@ mod tests {
     }
 
     /// The record directories of an Agent come newest record first, each
-    /// once, and without the records of another Agent.
+    /// once, and without the records of another Agent. A filter keeps the
+    /// records that miss their native ID.
     #[test]
     fn the_record_directories_of_an_agent() {
         let records = [
@@ -1872,9 +1918,18 @@ mod tests {
             record("a", "/two", 30),
             record("a", "/one", 20),
         ];
-        assert_eq!(record_directories(&records, "a"), ["/two", "/one"]);
-        assert_eq!(record_directories(&records, "b"), ["/other"]);
-        assert!(record_directories(&records, "c").is_empty());
+        let every = |_: &SessionRecord| true;
+        assert_eq!(record_directories(&records, "a", every), ["/two", "/one"]);
+        assert_eq!(record_directories(&records, "b", every), ["/other"]);
+        assert!(record_directories(&records, "c", every).is_empty());
+        // A read for the native IDs keeps the records that miss one.
+        let mut known = records.to_vec();
+        known[2].native_id = Some("n-2".to_string());
+        assert_eq!(
+            record_directories(&known, "a", wants_native_id),
+            ["/one"],
+            "the record of /two holds its ID"
+        );
     }
 
     /// A long warning detail is cut at a character boundary.

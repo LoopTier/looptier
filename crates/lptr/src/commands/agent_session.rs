@@ -747,19 +747,29 @@ pub fn list_table(cat: &Catalog, result: &AgentSessionListResult) -> String {
 /// The warning lines of `agent session list --all`.
 ///
 /// Each store that did not read gives one line. The line names the Agent
-/// ID, and the path or the command.
+/// ID, and the path or the command. An Agent with more saved sessions
+/// than the list shows gives one line with the count that is left out.
 pub fn warning_lines(cat: &Catalog, result: &AgentSessionListResult) -> Vec<String> {
     result
         .warnings
         .iter()
         .map(|warning| {
-            cat.get2(
-                "msg-agent-store-warning",
-                "agent",
-                &visible_one_line(&warning.agent),
-                "detail",
-                &visible_one_line(&warning.detail),
-            )
+            let agent = visible_one_line(&warning.agent);
+            let left_out = (warning.code == lptr_ipc::WARN_SAVED_LEFT_OUT)
+                .then(|| warning.detail.parse::<i64>().ok())
+                .flatten();
+            match left_out {
+                Some(count) => {
+                    cat.get_count1("msg-agent-saved-left-out", "count", count, "agent", &agent)
+                }
+                None => cat.get2(
+                    "msg-agent-store-warning",
+                    "agent",
+                    &agent,
+                    "detail",
+                    &visible_one_line(&warning.detail),
+                ),
+            }
         })
         .collect()
 }
@@ -1004,6 +1014,52 @@ mod tests {
         assert!(check_selector("@019a", false).is_ok());
         assert!(check_selector("@", true).is_err());
         assert!(check_selector("a:b", false).is_err());
+    }
+
+    /// A warning of saved sessions that are left out prints its count
+    /// line, with the singular form for one session. A store that did not
+    /// read prints the store line with its detail.
+    ///
+    /// Falsification: print every warning with the store line. The count
+    /// lines then read "did not read", and the test goes RED.
+    #[test]
+    fn the_warning_lines() {
+        let cat = Catalog::english();
+        let warning = |code: &str, detail: &str| lptr_ipc::StoreWarning {
+            agent: "codex-work".to_string(),
+            code: code.to_string(),
+            detail: detail.to_string(),
+        };
+        let result = AgentSessionListResult {
+            holder: "running".to_string(),
+            sessions: Vec::new(),
+            saved: Vec::new(),
+            warnings: vec![
+                warning("saved_left_out", "1"),
+                warning("saved_left_out", "37"),
+                warning("store_unreadable", "/home/u/.codex/sessions"),
+            ],
+        };
+        let lines = warning_lines(&cat, &result);
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0]
+                .starts_with("the list leaves out 1 older saved session of the Agent codex-work;"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with(
+                "the list leaves out 37 older saved sessions of the Agent codex-work;"
+            ),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].ends_with("--agent codex-work"), "{}", lines[1]);
+        assert_eq!(
+            lines[2],
+            "the saved sessions of the Agent codex-work did not read: /home/u/.codex/sessions"
+        );
     }
 
     /// The duration reads in hours, minutes, and seconds.

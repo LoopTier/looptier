@@ -577,6 +577,10 @@ pub const ERR_GIT_UNAVAILABLE: &str = "git_unavailable";
 /// Warning code of `agent session list --all`: the store of one Agent
 /// did not read. The `detail` holds the path or the command.
 pub const ERR_STORE_UNREADABLE: &str = "store_unreadable";
+/// Warning code of `agent session list --all`: the list leaves out the
+/// older saved sessions of one Agent. The `detail` holds their count as
+/// a decimal number.
+pub const WARN_SAVED_LEFT_OUT: &str = "saved_left_out";
 
 /// The error codes of the Agent sessions, each with its message key.
 pub const AGENT_SESSION_ERROR_CODES: &[(&str, &str)] = &[
@@ -3738,14 +3742,20 @@ pub struct SavedSessionEntry {
     pub created: Option<u64>,
 }
 
-/// One store of an agent that did not read.
+/// One warning of the saved sessions of an Agent.
+///
+/// A store that did not read gives [`ERR_STORE_UNREADABLE`] with its
+/// path or its command. A list that leaves saved sessions out gives
+/// [`WARN_SAVED_LEFT_OUT`] with their count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreWarning {
     /// The Agent ID.
     pub agent: String,
-    /// The warning code: [`ERR_STORE_UNREADABLE`].
+    /// The warning code: [`ERR_STORE_UNREADABLE`] or
+    /// [`WARN_SAVED_LEFT_OUT`].
     pub code: String,
-    /// The path or the command of the store.
+    /// The path or the command of the store, or the count of the saved
+    /// sessions that are left out.
     pub detail: String,
 }
 

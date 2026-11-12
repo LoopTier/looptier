@@ -147,7 +147,9 @@ pub struct StoreEnv {
     /// empty folder there.
     pub data_dir: PathBuf,
     /// The directories of the session records of the Agent, newest
-    /// record first. The OpenCode reader lists each of them.
+    /// record first. The OpenCode reader lists each of them. For a read
+    /// of the native session IDs, they are the directories of the
+    /// sessions that miss their ID.
     pub record_dirs: Vec<String>,
 }
 
@@ -254,16 +256,57 @@ fn file_store(entry: &AgentEntry, home: Option<&Path>) -> Result<FileStore, Stor
 /// the agent with the variables of its launch. A custom Agent gives
 /// [`StoreError::NoStore`].
 pub async fn read(entry: &AgentEntry, env: &StoreEnv) -> Result<StoreRead, StoreError> {
+    read_scope(entry, env, Scope::Store).await
+}
+
+/// Read the store of one Agent entry for the native session IDs of its
+/// new sessions.
+///
+/// `env.record_dirs` holds the directories of the sessions that miss
+/// their ID, newest first. The OpenCode reader lists those directories
+/// alone, one call each. A reader of files reads its store as [`read`]
+/// does.
+pub async fn read_for_native_ids(
+    entry: &AgentEntry,
+    env: &StoreEnv,
+) -> Result<StoreRead, StoreError> {
+    read_scope(entry, env, Scope::SessionDirs).await
+}
+
+/// How much of a store one read covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The whole store: the read of the saved sessions.
+    Store,
+    /// The lists of the session directories alone: the read of a native
+    /// session ID.
+    SessionDirs,
+}
+
+/// Read the store of one Agent entry in one scope.
+async fn read_scope(
+    entry: &AgentEntry,
+    env: &StoreEnv,
+    scope: Scope,
+) -> Result<StoreRead, StoreError> {
     let mut read = match entry.agent_type {
         AgentType::Opencode => {
             let variables = launch::environment(entry);
-            opencode::read(
-                env.exec.as_deref(),
-                &variables,
-                &env.data_dir,
-                &env.record_dirs,
-            )
-            .await?
+            match scope {
+                Scope::Store => {
+                    opencode::read(
+                        env.exec.as_deref(),
+                        &variables,
+                        &env.data_dir,
+                        &env.record_dirs,
+                    )
+                    .await?
+                }
+                Scope::SessionDirs => {
+                    opencode::read_session_dirs(env.exec.as_deref(), &variables, &env.record_dirs)
+                        .await?
+                }
+            }
         }
         _ => {
             let store = file_store(entry, env.home.as_deref())?;

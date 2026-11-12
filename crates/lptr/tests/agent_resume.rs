@@ -262,6 +262,10 @@ async fn end_by_stop_key(bench: &Bench, kind: FakeType, session: &str) {
 /// OpenCode shows the `id` of its list answer. The planted entry of the other
 /// directory is not taken. The record file holds each `native_id`. The
 /// text form of `show` prints the ID, and the custom session shows `-`.
+/// The read of the OpenCode ID ran one list call, in the session
+/// directory. A second OpenCode session starts in another directory.
+/// Its read is one more call, in that directory alone. The first session
+/// holds its ID.
 ///
 /// Falsification: drop the directory match of `pick_native_id` in
 /// `agent_session.rs`. Each record then takes the newer planted entry,
@@ -308,6 +312,46 @@ async fn each_type_stores_its_native_id() {
         );
     }
 
+    let opencode_work = work_of(&bench, FakeType::Opencode)
+        .canonicalize()
+        .expect("the work folder resolves")
+        .display()
+        .to_string();
+    assert_eq!(
+        list_calls(&bench, &agent_of(FakeType::Opencode)),
+        vec![(
+            opencode_work,
+            "session list --format json -n 10000".to_string()
+        )],
+        "the native ID read is one list call in the session directory"
+    );
+    let opencode = agent_of(FakeType::Opencode);
+    let second_work = bench.folder("opencode-second");
+    bench
+        .new_detached(&opencode, "task-opencode-2", &second_work)
+        .await;
+    assert!(bench.fakes.wait_ready(&opencode, 2, WAIT_BOUND));
+    // The Agent gets one read per second, and its last read is recent.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let second = shown(&bench, "task-opencode-2").await;
+    assert!(second["native_id"].is_string(), "{second}");
+    assert_ne!(
+        second["native_id"],
+        shown(&bench, &session_of(FakeType::Opencode)).await["native_id"],
+        "each session holds its own ID"
+    );
+    let calls = list_calls(&bench, &opencode);
+    assert_eq!(calls.len(), 2, "one more list call: {calls:?}");
+    assert_eq!(
+        calls[1].0,
+        second_work
+            .canonicalize()
+            .expect("the second folder resolves")
+            .display()
+            .to_string(),
+        "the call runs in the directory of the session that misses its ID"
+    );
+
     bench.add("my-1", FakeType::Custom, Hup::Default).await;
     bench
         .new_detached("my-1", "task-custom", &bench.folder("my-work"))
@@ -344,11 +388,11 @@ fn list_calls(bench: &Bench, agent: &str) -> Vec<(String, String)> {
 ///
 /// The OpenCode fake agent of `task-opencode` wrote no store entry, so
 /// its record never gets a native ID. Each `show` needs the ID. One read
-/// of the store is two list calls. The first runs in a new folder of the
-/// data folder, and the second in the session directory. Each call has the
-/// arguments `session list --format json -n 10000`. Five `show` commands
-/// in a row give at most one read per started second. After a wait of
-/// more than one second, the next `show` reads the store again.
+/// of the store is one list call, in the session directory. No call runs
+/// in a folder of the data folder. Each call has the arguments `session
+/// list --format json -n 10000`. Five `show` commands in a row give at
+/// most one read per started second. After a wait of more than one
+/// second, the next `show` reads the store again.
 ///
 /// Falsification: set `NATIVE_READ_GAP` of `agent_session.rs` to zero.
 /// Each `show` then reads the store, and the case goes RED.
@@ -375,44 +419,30 @@ async fn the_native_id_read_runs_at_most_once_per_second() {
     }
     let elapsed = started.elapsed();
     let calls = list_calls(&bench, &agent);
-    assert_eq!(calls.len() % 2, 0, "two calls per read: {calls:?}");
-    let reads = calls.len() / 2;
+    let reads = calls.len();
     assert!(reads >= 1, "the first show reads the store");
     assert!(
         u64::try_from(reads).unwrap_or(u64::MAX) <= 1 + elapsed.as_secs(),
         "{reads} reads in {elapsed:?}: at most one per second"
     );
-    let data_dir = bench
-        .fixture
-        .target
-        .dir()
-        .canonicalize()
-        .expect("the data folder resolves");
     let work_text = work
         .canonicalize()
         .expect("the work folder resolves")
         .display()
         .to_string();
-    for read in calls.chunks(2) {
+    for (folder, args) in &calls {
         assert_eq!(
-            Path::new(&read[0].0).parent(),
-            Some(data_dir.as_path()),
-            "the first call runs in a folder of the data folder"
+            *folder, work_text,
+            "each call runs in the session directory"
         );
-        assert_eq!(
-            read[1].0, work_text,
-            "the second call: the session directory"
-        );
-        for (_, args) in read {
-            assert_eq!(args, "session list --format json -n 10000");
-        }
+        assert_eq!(args, "session list --format json -n 10000");
     }
 
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     shown(&bench, &session).await;
     assert_eq!(
         list_calls(&bench, &agent).len(),
-        calls.len() + 2,
+        calls.len() + 1,
         "a show after the gap reads the store once more"
     );
 }
@@ -1069,6 +1099,154 @@ async fn attach_at_native_id_starts_a_new_session() {
         bench.records()["sessions"].as_array().map(Vec::len),
         Some(1)
     );
+}
+
+/// `list --all` shows the 200 newest saved sessions of an Agent, and
+/// `attach @<native-id>` finds an older one.
+///
+/// The Codex store holds 203 saved sessions, each with its own time. The
+/// Pi store holds two. `list --all --json` carries 200 saved rows of the
+/// Codex Agent: the 200 newest, newest first. One warning of that Agent
+/// has the code `saved_left_out` and the count 3. The Pi Agent keeps its
+/// two rows and has no warning. The table form exits 0 and prints the
+/// count line of the Codex Agent on its error output. `--agent` of the Pi
+/// Agent gives no warning line.
+///
+/// The oldest Codex session is not in the list. The attach with its
+/// native ID still starts it. The fake agent runs the resume form with
+/// that ID, in the directory of the saved session.
+///
+/// Falsification: drop the truncation of `records_and_saved` in
+/// `agent_session.rs`. The list then carries 203 rows, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_all_keeps_the_newest_saved_sessions_of_an_agent() {
+    const PLANTED: usize = 203;
+    const SHOWN: usize = 200;
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let codex = agent_of(FakeType::Codex);
+    let pi = agent_of(FakeType::Pi);
+    bench.add(&codex, FakeType::Codex, Hup::Default).await;
+    bench.add(&pi, FakeType::Pi, Hup::Default).await;
+    let saved_work = bench.folder("saved-work").display().to_string();
+    // The session of the index 0 is the oldest one.
+    for index in 0..PLANTED {
+        let offset = u64::try_from(index).expect("a small index");
+        plant(
+            &bench,
+            FakeType::Codex,
+            &format!("planted-{index:03}"),
+            &saved_work,
+            &format!("2026-11-01T10:{:02}:{:02}.000Z", offset / 60, offset % 60),
+            PLANTED_MILLIS + offset * 1_000,
+        );
+    }
+    for id in ["pi-one", "pi-two"] {
+        plant(
+            &bench,
+            FakeType::Pi,
+            id,
+            &saved_work,
+            PLANTED_TIME,
+            PLANTED_MILLIS,
+        );
+    }
+
+    let listed = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all", "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    let saved = saved_rows(&json);
+    let of_codex: Vec<&str> = saved
+        .iter()
+        .filter(|row| row["agent"] == codex.as_str())
+        .filter_map(|row| row["native_id"].as_str())
+        .collect();
+    let newest: Vec<String> = (PLANTED - SHOWN..PLANTED)
+        .rev()
+        .map(|index| format!("planted-{index:03}"))
+        .collect();
+    assert_eq!(of_codex.len(), SHOWN, "the saved rows of the Agent");
+    assert_eq!(of_codex, newest, "the 200 newest sessions, newest first");
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|row| row["agent"] == pi.as_str())
+            .count(),
+        2,
+        "another Agent keeps its rows"
+    );
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([{ "agent": codex, "code": "saved_left_out", "detail": "3" }]),
+        "one warning of the Agent names the count"
+    );
+
+    let table = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all"])
+        .await;
+    assert_eq!(table.code, 0, "{}", table.stderr);
+    let line = lptr::i18n::Catalog::english().get_count1(
+        "msg-agent-saved-left-out",
+        "count",
+        3,
+        "agent",
+        &codex,
+    );
+    assert!(line.contains("3 older saved sessions"), "{line}");
+    assert_eq!(
+        table.stderr.lines().filter(|found| **found == line).count(),
+        1,
+        "one count line: {}",
+        table.stderr
+    );
+    assert!(
+        !table.stdout_text().contains("planted-002"),
+        "an older session is no row"
+    );
+    assert!(table.stdout_text().contains("planted-003"));
+    let of_pi = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all", "--agent", &pi])
+        .await;
+    assert_eq!(of_pi.code, 0, "{}", of_pi.stderr);
+    assert_eq!(of_pi.stderr, "", "no warning for an Agent under the bound");
+
+    // The oldest session is left out of the list, and the attach finds it.
+    let oldest = "planted-000";
+    assert!(!of_codex.contains(&oldest));
+    let mut client = bench.pty(&[
+        "agent",
+        "session",
+        "attach",
+        &prefix,
+        &format!("@{oldest}"),
+        "--agent",
+        &codex,
+    ]);
+    assert!(
+        client.wait_text("ready", START_BOUND),
+        "the screen of the saved session: {}",
+        client.screen_text()
+    );
+    client.type_bytes(DETACH);
+    assert_eq!(
+        client.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+        Some(0)
+    );
+    assert_eq!(
+        bench.fakes.last_args(&codex).last().map(String::as_str),
+        Some(oldest),
+        "the resume form takes the native ID"
+    );
+    assert_eq!(
+        bench.fakes.last(&codex, "PWD").as_deref(),
+        Some(saved_work.as_str())
+    );
+    let row = bench.row("0").await.expect("the new session");
+    assert_eq!(row["state"], "running", "{row}");
+    assert_eq!(row["native_id"], oldest, "{row}");
 }
 
 /// The restore of the mode of a folder at the end of a case.

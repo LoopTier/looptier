@@ -24,6 +24,11 @@
 //! A call that fails gives [`StoreError::Unreadable`] with the command:
 //! a start that fails, an exit code other than 0, a call past its bound,
 //! and an answer that is no JSON list.
+//!
+//! The read for the native session ID of a new session is shorter (see
+//! [`read_session_dirs`]). It runs the command in the directories of the
+//! sessions that miss their ID, and in no other folder. One session thus
+//! costs one call.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -174,14 +179,32 @@ pub async fn read(
     data_dir: &Path,
     record_dirs: &[String],
 ) -> Result<StoreRead, StoreError> {
-    read_within(exec, variables, data_dir, record_dirs, LIST_BOUND).await
+    read_within(exec, variables, Some(data_dir), record_dirs, LIST_BOUND).await
+}
+
+/// Read the list of the session directories alone.
+///
+/// The read serves the native session ID of a new session. `dirs` holds
+/// the directories of the sessions that miss their ID, newest first.
+/// Each distinct directory gets one call, at most [`MAX_RECORD_DIRS`] of
+/// them. No call runs in an empty folder: the entry of a session is in
+/// the list of its own directory.
+pub async fn read_session_dirs(
+    exec: Option<&Path>,
+    variables: &[(String, String)],
+    dirs: &[String],
+) -> Result<StoreRead, StoreError> {
+    read_within(exec, variables, None, dirs, LIST_BOUND).await
 }
 
 /// Read the store with one bound per call. A test sets a short bound.
+///
+/// With a data folder the first call runs in a new empty folder of it.
+/// Without one the calls run in `record_dirs` alone.
 async fn read_within(
     exec: Option<&Path>,
     variables: &[(String, String)],
-    data_dir: &Path,
+    data_dir: Option<&Path>,
     record_dirs: &[String],
     bound: Duration,
 ) -> Result<StoreRead, StoreError> {
@@ -204,7 +227,7 @@ async fn read_within(
             sessions.push(session);
         }
     };
-    {
+    if let Some(data_dir) = data_dir {
         let empty = EmptyFolder::new(data_dir).map_err(|_| failed())?;
         let listed = list_in(exec, variables, &empty.0, bound)
             .await
@@ -319,7 +342,7 @@ if [ -f "$here/answers/$name.json" ]; then cat "$here/answers/$name.json"; else 
             read_within(
                 Some(&self.exec),
                 &variables,
-                &self.root.join("data"),
+                Some(&self.root.join("data")),
                 dirs,
                 bound,
             )
@@ -484,6 +507,57 @@ if [ -f "$here/answers/$name.json" ]; then cat "$here/answers/$name.json"; else 
             tree(&case.root.join("data")),
             before,
             "the read leaves no file"
+        );
+    }
+
+    /// The read for a native session ID calls the session directories
+    /// alone.
+    ///
+    /// Two sessions miss their ID, in two directories. One directory
+    /// comes twice. The read runs two calls: one in each directory, in
+    /// the given order. No call runs in a folder of the data folder, and
+    /// the data folder stays empty. Each call has the list arguments and
+    /// the variable of the launch. The entries of both answers come back.
+    /// A call that fails gives the command as the unreadable store.
+    ///
+    /// Falsification: let `read_session_dirs` call the empty folder too.
+    /// The read then runs three calls, and the test goes RED.
+    #[tokio::test]
+    async fn the_native_id_read_calls_the_session_directories_alone() {
+        let case = Case::new();
+        case.answer("global", &format!("[{}]", entry("ses_global", "/plain", 9)));
+        case.answer("s1", &format!("[{}]", entry("ses_one", "/work/s1", 30)));
+        case.answer("s2", &format!("[{}]", entry("ses_two", "/work/s2", 20)));
+        let dirs = vec![case.work("s1"), case.work("s2"), case.work("s1")];
+        let variables = vec![("OPENCODE_CONFIG".to_string(), "/etc/oc.json".to_string())];
+        let read = read_session_dirs(Some(&case.exec), &variables, &dirs)
+            .await
+            .expect("the read");
+
+        let calls = case.calls();
+        let called: Vec<&str> = calls.iter().map(|call| call[0].as_str()).collect();
+        assert_eq!(called, [case.work("s1"), case.work("s2")]);
+        for call in &calls {
+            assert_eq!(call[2], "session list --format json -n 10000");
+            assert_eq!(call[3], "/etc/oc.json", "the variable of the launch");
+        }
+        let ids: Vec<&str> = read
+            .sessions
+            .iter()
+            .map(|session| session.native_id.as_str())
+            .collect();
+        assert_eq!(ids, ["ses_one", "ses_two"]);
+        assert_eq!(read.bound, None);
+        let left: Vec<_> = std::fs::read_dir(case.root.join("data"))
+            .expect("the data folder")
+            .flatten()
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        case.control("exit", "1");
+        assert_eq!(
+            read_session_dirs(Some(&case.exec), &variables, &dirs).await,
+            Err(StoreError::Unreadable(case.command()))
         );
     }
 
