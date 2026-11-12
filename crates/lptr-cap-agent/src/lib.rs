@@ -37,7 +37,7 @@ use crate::agent_msg::AgentMsg;
 pub use crate::error::AgentError;
 use crate::model::{AgentEntry, AgentType};
 use crate::probe::SearchEnv;
-use crate::registry::{AgentRegistry, Stored};
+use crate::registry::{AgentRegistry, StartMark, Stored};
 
 /// The names of the running sessions of one Agent.
 ///
@@ -428,6 +428,20 @@ impl AgentService {
         .await
     }
 
+    /// Read one entry of the registry for a session start.
+    ///
+    /// The answer holds the entry and the mark of the start. A removal of
+    /// the Agent is refused while the mark exists (see
+    /// [`AgentRegistry::entry_for_start`]). The caller holds the mark
+    /// until its session runs in the holder, or until its start failed.
+    /// An ID that no entry holds gives [`AgentError::UnknownAgent`] with
+    /// the known IDs. The call runs no probe.
+    pub async fn entry_for_start(&self, id: &str) -> Result<(AgentEntry, StartMark), AgentError> {
+        let wanted = id.to_string();
+        self.blocking(move |registry| registry.entry_for_start(&wanted))
+            .await
+    }
+
     /// Read every entry of the registry, in file order, with no probe.
     pub async fn entries(&self) -> Result<Vec<AgentEntry>, AgentError> {
         let stored = self.blocking(AgentRegistry::load).await?;
@@ -516,7 +530,7 @@ impl AgentService {
     }
 
     /// Remove one entry. A running session of the Agent refuses the
-    /// removal, and the entry stays.
+    /// removal, and the entry stays. So does a session start that runs.
     pub async fn remove(&self, id: &str) -> Result<(), AgentError> {
         let id = id.to_string();
         let busy = Arc::clone(&self.busy);

@@ -72,6 +72,30 @@ esac
 exit 0
 "#;
 
+/// A fake git whose checkout waits for the case. It runs no real git.
+///
+/// The checkout call writes the file `waiting`. It then waits for the
+/// file `go`, for 30 s at most. The other calls answer a clean tree on
+/// `main` with the branches `main` and `work`.
+const GATED_GIT: &str = r#"#!/bin/sh
+PATH=/usr/bin:/bin
+here='@HERE@'
+shift 2
+case "$1" in
+  checkout)
+    : > "$here/waiting"
+    n=0
+    while [ ! -e "$here/go" ] && [ "$n" -lt 600 ]; do
+      sleep 0.05
+      n=$((n + 1))
+    done ;;
+  rev-parse) echo true ;;
+  for-each-ref) printf 'main\nwork\n' ;;
+  branch) echo main ;;
+esac
+exit 0
+"#;
+
 /// The English catalog of the expected lines.
 fn english() -> lptr::i18n::Catalog {
     lptr::i18n::Catalog::load(&["en".parse().expect("a tag")])
@@ -581,6 +605,91 @@ async fn an_absent_git_names_itself() {
         bench.fakes.starts(AGENT).len(),
         starts_before,
         "no agent started after a timeout"
+    );
+}
+
+/// A removal of the Agent during the branch step of a start is refused.
+///
+/// The checkout of the start waits in a fake git. In that time the
+/// removal of the Agent on the Target exits 1 with the `agent_busy` line.
+/// The line names no session: none runs yet. The Agent stays in the
+/// registry. No fake agent ran, and no record file exists. The checkout
+/// then goes on. The start exits 0, and its session runs for an Agent
+/// that the registry holds. After the stop of the session the removal
+/// exits 0: the start left no mark.
+///
+/// Falsification: read the entry of `start` with no start mark. The
+/// removal during the checkout then exits 0, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_during_the_branch_step_is_refused() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let trees = Trees::install(&bench);
+    let repo = trees.tree("repo");
+    let gated = trees.root.join("gated-bin");
+    std::fs::create_dir(&gated).expect("the fake folder");
+    let fake = gated.join("git");
+    std::fs::write(&fake, GATED_GIT.replace("@HERE@", &quoted(&gated)))
+        .expect("the fake git writes");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+        .expect("the fake git mode");
+    set_path(&bench, &gated);
+    let record_file = bench.fixture.target.dir().join("agent-sessions.json");
+
+    // The checkout goes on before any check of the case, so a failed
+    // check leaves no start that waits.
+    let during_checkout = async {
+        let deadline = tokio::time::Instant::now() + WAIT_BOUND;
+        let mut waits = gated.join("waiting").exists();
+        while !waits && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waits = gated.join("waiting").exists();
+        }
+        let refused = bench.on_target(&["agent", "remove", AGENT]).await;
+        let shown = bench.on_target(&["agent", "show", AGENT]).await;
+        let starts = bench.fakes.starts(AGENT).len();
+        let recorded = record_file.exists();
+        std::fs::write(gated.join("go"), "").expect("the checkout goes on");
+        (waits, refused, shown, starts, recorded)
+    };
+    let (started, (waits, refused, shown, starts, recorded)) = tokio::join!(
+        new_in(&bench, &repo, &["--branch", "work", "--name", "r1"]),
+        during_checkout
+    );
+
+    assert!(waits, "the checkout of the start waits");
+    assert_eq!(refused.code, 1, "{}", refused.stdout_text());
+    let line = english().get2("error-agent-busy", "id", AGENT, "sessions", "-");
+    assert!(refused.stderr.contains(&line), "{}", refused.stderr);
+    assert_eq!(shown.code, 0, "the Agent stays: {}", shown.stderr);
+    assert_eq!(starts, 0, "no agent ran before the end of the checkout");
+    assert!(!recorded, "no record before the end of the checkout");
+
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    assert_eq!(started.stdout_text(), "r1\n");
+    assert!(
+        bench.fakes.wait_ready(AGENT, 1, WAIT_BOUND),
+        "the agent runs"
+    );
+    let row = bench.row("r1").await.expect("the row of r1");
+    assert_eq!(row["state"], "running", "{row}");
+    assert_eq!(row["agent"], AGENT, "{row}");
+    let held = bench.on_target(&["agent", "show", AGENT]).await;
+    assert_eq!(
+        held.code, 0,
+        "the registry holds the Agent: {}",
+        held.stderr
+    );
+
+    let stopped = bench
+        .on_controller(&["agent", "session", "stop", &bench.prefix(), "r1"])
+        .await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    let removed = bench.on_target(&["agent", "remove", AGENT]).await;
+    assert_eq!(
+        removed.code, 0,
+        "the start left no mark: {}",
+        removed.stderr
     );
 }
 

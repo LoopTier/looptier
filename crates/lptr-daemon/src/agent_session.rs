@@ -14,7 +14,11 @@
 //!
 //! A start runs the steps of the spec in order: the Agent entry, the
 //! probe of its executable, the session directory, the branch, the
-//! program, the holder, and the record. A failed step starts nothing. An
+//! program, the holder, and the record. A failed step starts nothing.
+//! Each path that puts a process in a pane reads its entry with a start
+//! mark, and it holds the mark to its end. A removal of the Agent is
+//! refused while the mark exists. So no session starts for an Agent
+//! that a removal took in the middle of the start. An
 //! attach relays the stream to one holder connection, as the terminal
 //! relay does. A record whose process ended by itself reads `ended`. The
 //! Service finds that end in the mirror of the holder: the mirror then
@@ -786,13 +790,18 @@ impl AgentSessions {
     ///
     /// The answer is the record and the launched process. A failed step
     /// starts nothing and writes no record.
+    ///
+    /// The start holds the start mark of its Agent from the read of the
+    /// entry to its end. The branch step can take a long time, and the
+    /// mirror does not hold the session of this start yet. The mark
+    /// refuses a removal of the Agent in that time.
     async fn start(
         &self,
         controller: &ControllerInfo,
         request: NewRequest,
         flow: &FlowEntry,
     ) -> Result<(SessionRecord, Launched), Refusal> {
-        let entry = self.agent.entry(&request.agent).await?;
+        let (entry, _start_mark) = self.agent.entry_for_start(&request.agent).await?;
         let path = self.available_path(&entry).await?;
         let cwd = checked_cwd(&request.cwd).await?;
         // The branch step checks the named branch out. Without a branch
@@ -1097,7 +1106,8 @@ impl AgentSessions {
     /// with the native ID. A custom Agent gives `no_resume_form`. A store
     /// that does not read gives `store_unreadable`. An ID that the store
     /// does not hold gives `session_not_found`. Each refusal starts
-    /// nothing.
+    /// nothing. The call holds the start mark of the Agent to its end, as
+    /// a start does.
     #[allow(clippy::too_many_arguments)]
     async fn start_saved(
         &self,
@@ -1109,7 +1119,7 @@ impl AgentSessions {
         rows: Option<u16>,
         flow: &FlowEntry,
     ) -> Result<AgentMsg, Refusal> {
-        let entry = self.agent.entry(agent).await?;
+        let (entry, _start_mark) = self.agent.entry_for_start(agent).await?;
         if !stores::has_store(&entry.agent_type) {
             return Err(Refusal::code(ERR_NO_RESUME_FORM));
         }
@@ -1174,6 +1184,8 @@ impl AgentSessions {
     /// A custom Agent gives `no_resume_form`, and a record without a
     /// native ID gives `native_id_unknown`. Each refusal keeps the record
     /// `ended`. The resume runs no checkout: it reads the current branch.
+    /// The call holds the start mark of the Agent to its end, as a start
+    /// does.
     async fn resume(
         &self,
         controller: &ControllerInfo,
@@ -1188,7 +1200,7 @@ impl AgentSessions {
         let Some(native_id) = record.native_id.clone() else {
             return Err(Refusal::code(ERR_NATIVE_ID_UNKNOWN));
         };
-        let entry = self.agent.entry(&record.agent).await?;
+        let (entry, _start_mark) = self.agent.entry_for_start(&record.agent).await?;
         let path = self.available_path(&entry).await?;
         let program = launch::resume_form(&entry, &path, &native_id)?;
         let cwd = checked_cwd(&record.directory).await?;
@@ -2289,5 +2301,138 @@ mod tests {
             asked.elapsed()
         );
         assert_eq!(count(), 1, "the second read starts no list call");
+    }
+
+    /// A removal is refused while a start of a saved session or a resume
+    /// runs.
+    ///
+    /// The executable of the Agent `oc-1` is a script. Its list call
+    /// waits for a file of the test. With a mark file, its version call
+    /// waits for a second file. An attach of `@ses_none` reads the entry
+    /// and waits in the list call of the store. The removal of `oc-1` in
+    /// that time gives the busy error with no session name. After the
+    /// list call the attach fails with `session_not_found`. An attach of
+    /// the `ended` record `task-7` then reads the entry and waits in the
+    /// version call of the probe. The removal is refused again. The
+    /// resume then fails at its directory, which does not exist. No
+    /// start runs after it, so the last removal passes.
+    ///
+    /// Falsification: read the entry of `resume` with no start mark. The
+    /// second removal then passes, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_is_refused_while_a_saved_start_or_a_resume_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().expect("a folder");
+        let root = tmp.path().canonicalize().expect("the root");
+        let data = root.join("data");
+        std::fs::create_dir(&data).expect("the folder");
+        let here = root.display().to_string();
+        assert!(!here.contains('\''), "the test path holds no quote: {here}");
+        // Each wait of the script ends by itself after 20 s.
+        let script = root.join("gated-agent");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nhere='{here}'\nif [ \"$1\" = session ]; then\n  gate=list\n\
+                 elif [ -e \"$here/slow-probe\" ]; then\n  gate=probe\nelse\n  echo 1.0.0\n  exit 0\nfi\n\
+                 : > \"$here/waiting-$gate\"\nn=0\n\
+                 while [ ! -e \"$here/go-$gate\" ] && [ $n -lt 400 ]; do\n  sleep 0.05\n  n=$((n + 1))\ndone\n\
+                 if [ $gate = list ]; then\n  echo '[]'\nelse\n  echo 1.0.0\nfi\n"
+            ),
+        )
+        .expect("the script writes");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("the mode applies");
+
+        let daemon = Arc::new(crate::Daemon::start(data).expect("the daemon starts"));
+        daemon
+            .agent()
+            .set_search(lptr_cap_agent::probe::SearchEnv::default());
+        daemon
+            .agent()
+            .add(lptr_cap_agent::NewAgent {
+                id: "oc-1".to_string(),
+                agent_type: "opencode".to_string(),
+                name: "Gated Agent".to_string(),
+                exec: Some(script.display().to_string()),
+                ..lptr_cap_agent::NewAgent::default()
+            })
+            .await
+            .expect("the add");
+        let sessions = Arc::clone(daemon.agent_sessions());
+        let peer = lptr_identity::DeviceId::from_spki(&[61; 91]);
+        let attach = |selector: &'static str, agent: Option<&'static str>| {
+            let sessions = Arc::clone(&sessions);
+            let flow = daemon.terminal().open_flow(&peer);
+            let controller = ControllerInfo {
+                id: "c".repeat(52),
+                short_id: "cccccccc".to_string(),
+                name: "desk".to_string(),
+            };
+            tokio::spawn(async move {
+                sessions
+                    .prepare_attach(&controller, selector, agent, None, None, &flow)
+                    .await
+            })
+        };
+        let wait_for = |name: &'static str| {
+            let file = root.join(name);
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !file.exists() {
+                    assert!(Instant::now() < deadline, "the file {name} comes");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let busy = Err(AgentError::Busy {
+            id: "oc-1".to_string(),
+            sessions: Vec::new(),
+        });
+        let bound = Duration::from_secs(15);
+
+        let saved_start = attach("@ses_none", Some("oc-1"));
+        wait_for("waiting-list").await;
+        assert_eq!(
+            daemon.agent().remove("oc-1").await,
+            busy,
+            "the start of a saved session runs"
+        );
+        std::fs::write(root.join("go-list"), "").expect("the list call goes on");
+        let answer = tokio::time::timeout(bound, saved_start)
+            .await
+            .expect("the saved start ends")
+            .expect("the task of the saved start");
+        assert_eq!(answer, Err(Refusal::code(ERR_SESSION_NOT_FOUND)));
+
+        let ended = SessionRecord {
+            agent_type: "opencode".to_string(),
+            native_id: Some("ses_1".to_string()),
+            state: records::STATE_ENDED.to_string(),
+            ..record("oc-1", &root.join("gone").display().to_string(), 7)
+        };
+        sessions
+            .records()
+            .update(move |records| {
+                records.push(ended);
+                Ok::<_, RecordError>(((), true))
+            })
+            .expect("the write");
+        std::fs::write(root.join("slow-probe"), "").expect("the probe mark");
+        let resume = attach("task-7", None);
+        wait_for("waiting-probe").await;
+        assert_eq!(daemon.agent().remove("oc-1").await, busy, "the resume runs");
+        std::fs::write(root.join("go-probe"), "").expect("the probe goes on");
+        let answer = tokio::time::timeout(bound, resume)
+            .await
+            .expect("the resume ends")
+            .expect("the task of the resume");
+        assert_eq!(answer, Err(Refusal::code(ERR_CWD_MISSING)));
+
+        daemon
+            .agent()
+            .remove("oc-1")
+            .await
+            .expect("no start runs: the removal passes");
     }
 }
