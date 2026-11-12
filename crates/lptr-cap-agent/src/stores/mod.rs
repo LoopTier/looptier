@@ -477,14 +477,24 @@ fn open_regular(path: &Path) -> Result<std::fs::File, StoreError> {
 /// The first line of one file of a store, as JSON.
 ///
 /// A file that does not open or read gives the error of its path. A
-/// first line over 1 MiB, and a line that is no JSON, give nothing.
+/// first line over 1 MiB, and a line that is no JSON, give nothing. The
+/// line feed at the end of a line does not count.
+///
+/// The read takes one byte more than the bound. A longer line thus
+/// shows before the parse, and the reader refuses it. A cut at the bound
+/// alone would pass a JSON value that only spaces follow.
 fn first_json_line(path: &Path) -> Result<Option<serde_json::Value>, StoreError> {
     let file = open_regular(path)?;
     let mut line = Vec::new();
-    std::io::BufReader::new(file.take(MAX_LINE_BYTES))
+    std::io::BufReader::new(file.take(MAX_LINE_BYTES + 1))
         .read_until(b'\n', &mut line)
         .map_err(|_| unreadable(path))?;
-    Ok(serde_json::from_slice(&line).ok())
+    let text = line.strip_suffix(b"\n").unwrap_or(&line);
+    let over = u64::try_from(text.len()).is_ok_and(|bytes| bytes > MAX_LINE_BYTES);
+    if over {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(text).ok())
 }
 
 /// The name of a session file without its `.jsonl` ending.
@@ -1041,9 +1051,9 @@ mod tests {
     ///
     /// The bound is 1 048 576 bytes. A Pi session file holds a valid
     /// header line of more than 1 MiB.
-    /// The reader cuts the line at the bound, so it is no JSON and no
-    /// session. A header line just under the bound still reads. So does
-    /// the small file beside them.
+    /// The reader refuses the line, so it is no session. A header line
+    /// just under the bound still reads. So does the small file beside
+    /// them.
     ///
     /// Falsification: read the first line with no bound in
     /// `first_json_line`. The long header then reads as a session, and
@@ -1072,6 +1082,55 @@ mod tests {
             .map(|session| session.native_id.as_str())
             .collect();
         assert_eq!(ids, ["near", "small"], "the long header is no session");
+    }
+
+    /// A first line that spaces carry over the bound is no session.
+    ///
+    /// Each Pi session file holds a valid header, then spaces, then a
+    /// line feed. The line of the file `at` is 1 048 576 bytes without
+    /// its line feed: it reads. So does a line of that length at the end
+    /// of a file, with no line feed. The line of the file `over` is one
+    /// byte longer: it is no session. Neither is a line that more than
+    /// 1 MiB of spaces follow. A cut of these lines at the bound leaves a
+    /// valid JSON value. The parse alone thus does not refuse them.
+    ///
+    /// Falsification: read no byte past the bound in `first_json_line`.
+    /// The cut lines then parse, and the test goes RED.
+    #[test]
+    fn a_first_line_that_spaces_carry_over_the_bound_is_no_session() {
+        let (_dir, root) = root();
+        let bound = usize::try_from(MAX_LINE_BYTES).expect("the bound fits");
+        let header = |id: &str| {
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-11-10T03:10:48.116Z\",\"cwd\":\"/w\"}}"
+            )
+        };
+        // A header with spaces up to `length` bytes, and then `end`.
+        let padded = |id: &str, length: usize, end: &str| {
+            let head = header(id);
+            format!("{head}{}{end}", " ".repeat(length - head.len()))
+        };
+        write(&root.join("2026_at.jsonl"), &padded("at", bound, "\n"));
+        write(&root.join("2027_end.jsonl"), &padded("end", bound, ""));
+        write(
+            &root.join("2028_over.jsonl"),
+            &padded("over", bound + 1, "\n"),
+        );
+        write(
+            &root.join("2029_last.jsonl"),
+            &padded("last", bound + 1, ""),
+        );
+        write(
+            &root.join("2030_far.jsonl"),
+            &padded("far", 2 * bound + 4_096, "\n"),
+        );
+        let read = pi::read_session_dir(&root).expect("the read");
+        let ids: Vec<&str> = read
+            .sessions
+            .iter()
+            .map(|session| session.native_id.as_str())
+            .collect();
+        assert_eq!(ids, ["end", "at"], "a line over the bound is no session");
     }
 
     /// A FIFO, a link to it, and a socket in a store block no reader. The
