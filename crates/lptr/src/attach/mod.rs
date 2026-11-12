@@ -1038,6 +1038,48 @@ mod tests {
         );
     }
 
+    /// The early end of an agent is a success for a new Agent session
+    /// alone.
+    ///
+    /// `agent session new` starts a session. Each other target does not:
+    /// an attach to an Agent session, and both terminal targets. The
+    /// `session_ended` error of the Service is the early end. Another
+    /// error of the Service is not, and neither is a stopped Service.
+    ///
+    /// Falsification: let `starts_agent_session` take each Agent target.
+    /// An attach to an ended session then exits 0, and the test goes RED.
+    #[test]
+    fn the_early_end_counts_for_a_new_agent_session_alone() {
+        let new = Target::AgentNew {
+            agent: "codex-work".to_string(),
+            cwd: "/work".to_string(),
+            branch: None,
+            name: None,
+        };
+        let existing = Target::AgentExisting {
+            session: "task-1".to_string(),
+            agent: None,
+        };
+        let terminal_new = Target::New {
+            name: None,
+            cwd: None,
+            shell: None,
+        };
+        let terminal = Target::Existing {
+            session: "t1".to_string(),
+        };
+        assert!(new.starts_agent_session());
+        for other in [existing, terminal_new, terminal] {
+            assert!(!other.starts_agent_session(), "{other:?}");
+        }
+
+        let error = |code: &str| ClientError::IpcError(lptr_ipc::IpcError::simple(code, "a-key"));
+        assert!(ended_before_join(&error("session_ended")));
+        assert!(!ended_before_join(&error("session_not_found")));
+        assert!(!ended_before_join(&error("holder_lost")));
+        assert!(!ended_before_join(&ClientError::ServiceStopped));
+    }
+
     /// The attach wait on a silent Service ends at the terminal deadline.
     ///
     /// The reply channel stays open and carries nothing. The wait then
