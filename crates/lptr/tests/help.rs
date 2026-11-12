@@ -411,8 +411,9 @@ fn agent_help_comes_from_the_catalog() {
 /// group. The help of that group lists the summary of each of the seven
 /// commands. The help of each command holds the help of its own flags and
 /// its example line. The help of `list` holds `--all` and `--watch`. The
-/// help of `file agent` holds its summary and its directory line. An
-/// unsupported locale gives the same English text.
+/// help of `send` says that a prompt with a leading hyphen goes after
+/// `--`. The help of `file agent` holds its summary and its directory
+/// line. An unsupported locale gives the same English text.
 ///
 /// Falsification: let `localize_help` of `agent_session.rs` match the
 /// action name `create`. The help of `new` then comes from the doc
@@ -501,6 +502,12 @@ fn agent_session_help_comes_from_the_catalog() {
             "{action}: an unsupported locale shows the English help"
         );
     }
+    // The values of `send` are hidden. Its help names the rule of a
+    // prompt that starts with a hyphen.
+    let send = run(&["agent", "session", "send", "--help"]);
+    let prompt = flat(&cat.get("msg-agent-session-prompt-help"));
+    assert!(prompt.contains("after '--'"), "{prompt}");
+    assert!(send.contains(&prompt), "{prompt}: {send}");
     let file_agent = run(&["file", "agent", "--help"]);
     for key in [
         "msg-file-agent-help",

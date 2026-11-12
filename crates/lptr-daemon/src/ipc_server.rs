@@ -1721,13 +1721,15 @@ pub(crate) fn agent_session_error(
             IpcError::with_args(code, "error-agent-session-not-found", args(detail))
         }
         msg::ERR_NAME_IN_USE => IpcError::with_args(code, "error-agent-name-in-use", args(detail)),
+        // The holder runs a version without the start form of an Agent
+        // session. Its terminal sessions still work.
+        msg::ERR_HOLDER_VERSION => IpcError::simple(code, "error-agent-holder-version"),
         msg::ERR_CWD_MISSING
         | msg::ERR_CWD_UNREADABLE
         | msg::ERR_SHELL_INVALID
         | msg::ERR_PTY_UNAVAILABLE
         | msg::ERR_RESOURCE_EXHAUSTED
         | msg::ERR_SIZE_TOO_LARGE
-        | msg::ERR_HOLDER_VERSION
         | msg::ERR_HOLDER_LOST
         | msg::ERR_HOLDER_UNAVAILABLE
         | msg::ERR_CONTROL_CLIENT => terminal_error(code),

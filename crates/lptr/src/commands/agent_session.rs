@@ -483,10 +483,11 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentSessionAction, usage: Us
                 CMD_AGENT_SESSION_SEND,
                 &params,
                 |sent: AgentSessionSendResult| {
-                    print_line(cat.get1(
+                    // The number selects the plural form of the line.
+                    print_line(cat.getn1(
                         "msg-agent-session-sent",
                         "bytes",
-                        &sent.bytes.to_string(),
+                        i64::try_from(sent.bytes).unwrap_or(i64::MAX),
                     ));
                 },
             )
@@ -1104,7 +1105,17 @@ pub fn localize_help(group: clap::Command, cat: &Catalog) -> clap::Command {
         };
         let name = action.get_name().to_string();
         let about = cat.get(about);
-        let long = format!("{about}\n\n{}", cat.service_help_example(example));
+        // The values of `send` are hidden, so its long help names the
+        // rules of the prompt.
+        let long = if name == "send" {
+            format!(
+                "{about}\n\n{}\n\n{}",
+                cat.get("msg-agent-session-prompt-help"),
+                cat.service_help_example(example)
+            )
+        } else {
+            format!("{about}\n\n{}", cat.service_help_example(example))
+        };
         action.about(about).long_about(long).mut_args(|arg| {
             let key = match (arg.get_id().as_str(), name.as_str()) {
                 ("point", _) => "msg-agent-point-help",

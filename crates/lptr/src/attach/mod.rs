@@ -155,11 +155,63 @@ pub enum Target {
     },
 }
 
+/// The catalog keys of the lines that one attach prints.
+///
+/// A terminal session and an Agent session each have their own words.
+#[derive(Debug)]
+pub(crate) struct Lines {
+    /// The error of an attach without a terminal.
+    not_a_terminal: &'static str,
+    /// The hint of an attach with a detach key.
+    hint: &'static str,
+    /// The hint of an attach without a detach key.
+    hint_off: &'static str,
+    /// The line of a detach.
+    detached: &'static str,
+    /// The line of a process that ended with a code.
+    ended_code: &'static str,
+    /// The line of a process that ended with a signal.
+    ended_signal: &'static str,
+    /// The line of a session that a stop ended.
+    stopped: &'static str,
+}
+
+/// The lines of the attach of a terminal session.
+const TERMINAL_LINES: Lines = Lines {
+    not_a_terminal: "error-not-a-terminal",
+    hint: "msg-attach-hint",
+    hint_off: "msg-attach-hint-off",
+    detached: "msg-detached",
+    ended_code: "msg-session-ended-code",
+    ended_signal: "msg-session-ended-signal",
+    stopped: "msg-session-stopped",
+};
+
+/// The lines of the attach of an Agent session.
+const AGENT_LINES: Lines = Lines {
+    not_a_terminal: "error-agent-not-a-terminal",
+    hint: "msg-agent-attach-hint",
+    hint_off: "msg-agent-attach-hint-off",
+    detached: "msg-agent-session-detached",
+    ended_code: "msg-agent-session-ended-code",
+    ended_signal: "msg-agent-session-ended-signal",
+    stopped: "msg-agent-session-closed",
+};
+
 impl Target {
     /// Whether the first update of the attach is the `resumed` answer of
     /// an Agent session.
     fn reads_resumed(&self) -> bool {
         matches!(self, Target::AgentNew { .. } | Target::AgentExisting { .. })
+    }
+
+    /// The lines of the attach of this target.
+    fn lines(&self) -> &'static Lines {
+        if self.reads_resumed() {
+            &AGENT_LINES
+        } else {
+            &TERMINAL_LINES
+        }
     }
 
     /// The command and the params of the attach request.
@@ -266,11 +318,12 @@ pub async fn run(
     target: Target,
     detach_keys: Option<String>,
 ) -> i32 {
+    let lines = target.lines();
     if !raw::is_terminal(0) || !raw::is_terminal(1) {
         eprint_line(format_args!(
             "{}: {}",
             cat.error_prefix(),
-            cat.get("error-not-a-terminal")
+            cat.get(lines.not_a_terminal)
         ));
         return EXIT_CODE_ERROR;
     }
@@ -329,10 +382,8 @@ pub async fn run(
         eprint_line(cat.get1("msg-agent-session-resumed", "name", &shown_name));
     }
     let hint = match keys {
-        DetachKeys::Off => cat.get1("msg-attach-hint-off", "name", &shown_name),
-        DetachKeys::Sequence(_) => {
-            cat.get2("msg-attach-hint", "name", &shown_name, "keys", &keys_text)
-        }
+        DetachKeys::Off => cat.get1(lines.hint_off, "name", &shown_name),
+        DetachKeys::Sequence(_) => cat.get2(lines.hint, "name", &shown_name, "keys", &keys_text),
     };
     eprint_line(&hint);
     // The handlers exist before raw mode. A signal then always ends the
@@ -365,7 +416,7 @@ pub async fn run(
     .await;
     drop(writer_task);
     drop(raw_mode);
-    finish(cat, outcome, &shown_name)
+    finish(cat, lines, outcome, &shown_name)
 }
 
 /// Wait for the `resumed` answer of an Agent session attach.
@@ -442,30 +493,25 @@ async fn wait_attached(
 /// Print the last line of an attach and return its exit code.
 ///
 /// A detach and the end of the session print their catalog line and give
-/// the code 0. A failure prints its error line. A signal prints nothing
-/// and gives the code 1.
-fn finish(cat: &Catalog, outcome: Outcome, shown_name: &str) -> i32 {
+/// the code 0. `lines` names the lines of the kind of the session. A
+/// failure prints its error line. A signal prints nothing and gives the
+/// code 1.
+fn finish(cat: &Catalog, lines: &Lines, outcome: Outcome, shown_name: &str) -> i32 {
     match outcome {
         Outcome::Detached => {
-            eprint_line(cat.get1("msg-detached", "name", shown_name));
+            eprint_line(cat.get1(lines.detached, "name", shown_name));
             0
         }
         Outcome::ShellEnded { code, signal } => {
             let line = match (code, signal) {
-                (_, Some(signal)) => {
-                    cat.getn1("msg-session-ended-signal", "signal", i64::from(signal))
-                }
-                (code, None) => cat.getn1(
-                    "msg-session-ended-code",
-                    "code",
-                    i64::from(code.unwrap_or(0)),
-                ),
+                (_, Some(signal)) => cat.getn1(lines.ended_signal, "signal", i64::from(signal)),
+                (code, None) => cat.getn1(lines.ended_code, "code", i64::from(code.unwrap_or(0))),
             };
             eprint_line(line);
             0
         }
         Outcome::Stopped => {
-            eprint_line(cat.get1("msg-session-stopped", "name", shown_name));
+            eprint_line(cat.get1(lines.stopped, "name", shown_name));
             0
         }
         Outcome::Failed(error) => report(cat, &error),

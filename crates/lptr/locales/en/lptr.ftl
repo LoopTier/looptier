@@ -570,7 +570,7 @@ msg-agent-session-selector-help = The session: its name, or '$' and its ID in sh
 msg-agent-session-attach-selector-help = The session: its name, '$' and its ID, or '@' and a native session ID with --agent.
 msg-agent-session-all-help = Add the saved sessions of the agent stores on the Point.
 msg-agent-session-detach-keys-help = The detach key sequence in the docker format, or none.
-msg-agent-session-prompt-help = The prompt. A prompt with a line feed goes in the paste form.
+msg-agent-session-prompt-help = A prompt with a line feed goes in the paste form. Write a prompt that starts with '-' after '--', such as: lptr agent session send task-1 -- "-v is a flag".
 msg-agent-session-stdin-help = Read the whole prompt from the standard input, and send it in the paste form.
 msg-agent-session-list-agent-help = Keep the sessions of this Agent alone.
 msg-file-agent-help = Start an Agent session in one folder of a Point. A missing path or a file fails before any session exists.
@@ -585,13 +585,23 @@ label-duration = Duration
 label-holder-session = Holder session
 label-native-id = Native ID
 msg-agent-session-started = { $name }
-msg-agent-session-sent = sent { $bytes } bytes
+msg-agent-session-sent =
+    { $bytes ->
+        [one] sent { $bytes } byte
+       *[other] sent { $bytes } bytes
+    }
 msg-agent-session-interrupted = sent the interrupt key
 msg-agent-session-stopped-signal = the agent ended by signal { $signal }
 msg-agent-session-stopped-code = the agent ended by itself with code { $code }
 msg-agent-session-stopped-running = the session closed, and the agent still runs as process { $pid }
 msg-agent-session-stopped-ended = the record of the ended session is gone
 msg-agent-session-resumed = the session { $name } started again with the resume form of its type
+msg-agent-attach-hint = attached to the Agent session { $name }. Press { $keys } to detach.
+msg-agent-attach-hint-off = attached to the Agent session { $name }. The detach key is off.
+msg-agent-session-detached = detached from the Agent session { $name }
+msg-agent-session-ended-code = the Agent session ended: its agent exited with code { $code }
+msg-agent-session-ended-signal = the Agent session ended: its agent ended with signal { $signal }
+msg-agent-session-closed = the Agent session { $name } was stopped
 msg-agent-session-list-empty = no Agent session exists on the target point; start one with: lptr agent session new
 msg-agent-session-list-empty-here = no Agent session exists on this point; start one with: lptr agent session new
 msg-agent-store-warning = the saved sessions of the Agent { $agent } did not read: { $detail }
@@ -601,6 +611,8 @@ msg-agent-saved-left-out =
        *[other] the list leaves out { $count } older saved sessions of the Agent { $agent }; attach to one with: lptr agent session attach '@<native-id>' --agent { $agent }
     }
 error-agent-unavailable = the executable of the Agent does not run: { $detail }; check it with: lptr agent show
+error-agent-not-a-terminal = this command needs a terminal on its input and its output. Use `agent session new -d` to start a session without one.
+error-agent-holder-version = the session holder of the target point runs a version without Agent sessions. Restart the holder to start an Agent session.
 error-agent-input-stalled = the agent took no input for 5 seconds; the earlier input stays in the agent
 error-agent-session-ended = the agent of this session ended; start it again with: lptr agent session attach
 error-agent-no-resume-form = a custom Agent has no resume form, so its session cannot start again; start a new one with: lptr agent session new

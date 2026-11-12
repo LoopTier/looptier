@@ -169,7 +169,7 @@ async fn send_one_line_reaches_the_agent() {
 
     let (empty, _) = timed(&bench, &["agent", "session", "send", &prefix, "task-1", ""]).await;
     assert_eq!(empty.code, 0, "{}", empty.stderr);
-    assert_eq!(empty.stdout_text().trim(), "sent 1 bytes");
+    assert_eq!(empty.stdout_text().trim(), "sent 1 byte");
     want.push("0d".to_string());
     assert!(
         wait_until(WAIT_BOUND, || bench.fakes.keys("claude-1") == want),
@@ -184,7 +184,7 @@ async fn send_one_line_reaches_the_agent() {
     )
     .await;
     assert_eq!(empty.code, 0, "{}", empty.stderr);
-    assert_eq!(empty.stdout_text().trim(), "sent 1 bytes");
+    assert_eq!(empty.stdout_text().trim(), "sent 1 byte");
     want.push("0d".to_string());
     assert!(
         wait_until(WAIT_BOUND, || bench.fakes.keys("claude-1") == want),

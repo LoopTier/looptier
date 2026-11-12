@@ -477,6 +477,12 @@ async fn new_detached_starts_the_program_and_lists_it() {
 /// Target, an attach without a Point reaches the session of the own
 /// Point.
 ///
+/// Each line of the attach names the Agent session, not a terminal
+/// session. They are the hint with the detach key, the detach line, and
+/// the end line. The last attach types the stop key of the agent. The
+/// client then ends with code 0 and the line of an agent that exited
+/// with code 0.
+///
 /// Falsification: let the attach flow of `ipc_server.rs` skip the
 /// `resumed` update. The client then reads the update as the attach
 /// answer and fails, and the case goes RED.
@@ -512,6 +518,27 @@ async fn attach_shows_the_screen_and_detach_keeps_it() {
         detached_at.elapsed()
     );
     assert_eq!(status.code(), Some(0), "a detach exits 0");
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
+    let raw = client.raw_text();
+    let hint = english.get2(
+        "msg-agent-attach-hint",
+        "name",
+        "task-1",
+        "keys",
+        "ctrl-\\,d",
+    );
+    assert_eq!(
+        hint,
+        "attached to the Agent session task-1. Press ctrl-\\,d to detach."
+    );
+    assert!(raw.contains(&hint), "the hint of an Agent session: {raw}");
+    let detached = english.get1("msg-agent-session-detached", "name", "task-1");
+    assert_eq!(detached, "detached from the Agent session task-1");
+    assert!(raw.contains(&detached), "the detach line: {raw}");
+    assert!(
+        !raw.contains("terminal session"),
+        "no line names a terminal session: {raw}"
+    );
     assert!(
         eventually(WAIT_BOUND, || async {
             bench
@@ -568,6 +595,28 @@ async fn attach_shows_the_screen_and_detach_keeps_it() {
     own.type_bytes(DETACH);
     let code = own.wait_exit(PTY_BOUND).and_then(|status| status.code());
     assert_eq!(code, Some(0), "the own Point detach: {}", own.screen_text());
+
+    // The stop key of the type ends the agent under an attached client.
+    let mut last = bench.pty(&["agent", "session", "attach", &prefix, "task-1"]);
+    assert!(
+        last.wait_text("first line", START_BOUND),
+        "the last attach: {}",
+        last.screen_text()
+    );
+    last.type_bytes(b"/quit\r");
+    assert_eq!(
+        last.wait_exit(WAIT_BOUND).and_then(|status| status.code()),
+        Some(0),
+        "the end of the agent ends the client with code 0"
+    );
+    let ended = english.getn1("msg-agent-session-ended-code", "code", 0);
+    assert_eq!(
+        ended,
+        "the Agent session ended: its agent exited with code 0"
+    );
+    let raw = last.raw_text();
+    assert!(raw.contains(&ended), "the end line: {raw}");
+    assert!(!raw.contains("terminal session"), "{raw}");
 }
 
 /// `show` prints the fields of the record and of the process.
@@ -969,8 +1018,17 @@ async fn an_old_holder_refuses_the_start_form() {
         ])
         .await;
     assert_eq!(started.code, 1, "{}", started.stderr);
+    let line = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")])
+        .get("error-agent-holder-version");
+    assert!(line.contains("Restart the holder"), "{line}");
+    assert!(line.contains("Agent session"), "{line}");
     assert!(
-        started.stderr.contains("Restart the holder"),
+        started.stderr.contains(&line),
+        "the holder line of an Agent session: {}",
+        started.stderr
+    );
+    assert!(
+        !started.stderr.contains("terminal session"),
         "{}",
         started.stderr
     );

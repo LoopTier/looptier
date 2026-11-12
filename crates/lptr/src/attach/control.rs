@@ -827,6 +827,7 @@ pub async fn run(
     target: Target,
 ) -> i32 {
     let reads_resumed = target.reads_resumed();
+    let end_lines = target.lines();
     let (cmd, params) = target.request(point.map(|point| point.value.clone()), network, None, true);
     let params = match params {
         Ok(params) => params,
@@ -904,7 +905,7 @@ pub async fn run(
     if control.printer_open && !matches!(outcome, Outcome::Signaled) {
         control.flush().await;
     }
-    finish(cat, outcome, &shown_name)
+    finish(cat, end_lines, outcome, &shown_name)
 }
 
 /// What one turn of the loop of a control client gives.
