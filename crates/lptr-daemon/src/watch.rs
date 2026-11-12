@@ -1960,7 +1960,8 @@ fn agent_attached<'a>(entries: impl IntoIterator<Item = &'a HolderEntry>) -> Has
 /// the last start of a feed found. The display name of an Agent is the
 /// one at the last read of the names. The snapshot reads them. A record
 /// change that names an Agent without a name reads them again. That
-/// Agent was added after the last read.
+/// Agent was added after the last read, or it was removed. A removed
+/// Agent then gets an empty name, so the read runs once for it.
 struct AgentSessionListView {
     /// The params of the command, unchanged.
     params: Vec<u8>,
@@ -2086,6 +2087,12 @@ impl WatchView for AgentSessionListView {
                     .any(|record| !self.names.contains_key(&record.agent));
                 if missed && let Some(sessions) = &self.sessions {
                     self.names = sessions.agent_names_now();
+                    // A record can outlive its Agent. The registry then
+                    // holds no name for it, and each later change would
+                    // read the names again.
+                    for record in &self.records {
+                        self.names.entry(record.agent.clone()).or_default();
+                    }
                 }
             }
             Change::MirrorAdded(entry) => {
@@ -4069,6 +4076,97 @@ mod tests {
             panic!("one updated line: {updated:?}");
         };
         assert_eq!(row.agent_name, "Late Agent");
+    }
+
+    /// The view reads the names once for an Agent that the registry does
+    /// not hold.
+    ///
+    /// The record of `codex-work` outlives its Agent: the registry is
+    /// empty. The first record change reads the names and finds none, so
+    /// the row has an empty name. The registry then gets an Agent
+    /// `codex-work` with the name `Back`. A read after that add shows in
+    /// the row. Two more changes of the record keep the empty name: no
+    /// read ran. The registry then gets the Agent `late-2`, and a record
+    /// of it comes. The view reads the names once more. The row of
+    /// `late-2` shows its name, and the row of `codex-work` now shows
+    /// `Back`. So the four changes gave two reads: one for each Agent
+    /// without a name.
+    ///
+    /// Falsification: drop the empty names after the read in
+    /// `AgentSessionListView::apply`. The second change then reads the
+    /// names again and shows `Back`, and the test goes RED.
+    #[tokio::test]
+    async fn the_names_are_read_once_for_an_agent_without_an_entry() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let own = AgentSessionListParams {
+            point: None,
+            agent: None,
+            all: false,
+            network: None,
+        };
+        let (mut view, snapshot, _) = agent_view(&daemon, &own).await.expect("the snapshot");
+        assert!(snapshot.sessions.is_empty());
+        // The add runs no executable of the host.
+        daemon
+            .agent()
+            .set_search(lptr_cap_agent::probe::SearchEnv::default());
+        let add = |id: &str, name: &str| {
+            daemon.agent().add(lptr_cap_agent::NewAgent {
+                id: id.to_string(),
+                agent_type: "codex".to_string(),
+                name: name.to_string(),
+                ..lptr_cap_agent::NewAgent::default()
+            })
+        };
+        // The display name of each row of one change, by session ID.
+        let names_of = |lines: Vec<(ChangeKind, AgentSessionEntry)>| -> BTreeMap<String, String> {
+            lines
+                .into_iter()
+                .map(|(_, row)| (row.id, row.agent_name))
+                .collect()
+        };
+        let named = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(id, name)| (id.to_string(), name.to_string()))
+                .collect()
+        };
+
+        // The first read: the registry holds no Agent.
+        let mut record = agent_record("0a1b2c3d", "5e55a001");
+        let added = agent_lines(&mut view, &Change::AgentRecords(vec![record.clone()]));
+        assert_eq!(names_of(added), named(&[("0a1b2c3d", "")]));
+
+        // A read from here on finds the name `Back`.
+        add("codex-work", "Back").await.expect("the add");
+        record.native_id = Some("native-1".to_string());
+        let second = agent_lines(&mut view, &Change::AgentRecords(vec![record.clone()]));
+        assert_eq!(
+            names_of(second),
+            named(&[("0a1b2c3d", "")]),
+            "the second change reads no name"
+        );
+        record.end();
+        let third = agent_lines(&mut view, &Change::AgentRecords(vec![record.clone()]));
+        assert_eq!(
+            names_of(third),
+            named(&[("0a1b2c3d", "")]),
+            "the third change reads no name"
+        );
+
+        // The second read: a record of an Agent without a name comes.
+        add("late-2", "Late Two").await.expect("the add");
+        let late = SessionRecord {
+            agent: "late-2".to_string(),
+            ..agent_record("1b2c3d4e", "6f66b002")
+        };
+        let fourth = agent_lines(&mut view, &Change::AgentRecords(vec![record, late]));
+        assert_eq!(
+            names_of(fourth),
+            named(&[("0a1b2c3d", "Back"), ("1b2c3d4e", "Late Two")]),
+            "one read gives both names"
+        );
     }
 
     /// Each write of the session records gives one change of the record
