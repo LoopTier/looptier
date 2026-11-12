@@ -620,13 +620,17 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES=
             .collect()
     }
 
-    /// The real git of the search path of this process.
-    fn real_git() -> PathBuf {
-        let path_var = std::env::var_os("PATH").expect("the tests need a PATH");
+    /// The git of the search path of this process, when it holds one.
+    fn found_git() -> Option<PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
         std::env::split_paths(&path_var)
             .map(|folder| folder.join(GIT_PROGRAM))
             .find(|candidate| candidate.is_file())
-            .expect("the tests need git on the PATH")
+    }
+
+    /// The real git of the search path of this process.
+    fn real_git() -> PathBuf {
+        found_git().expect("the tests need git on the PATH")
     }
 
     /// Run the real git in `dir` with the test environment, and answer
@@ -1080,6 +1084,125 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES=
         assert!(gone, "a process of the call is left: {pids:?}");
         assert_eq!(signals, vec!["term".to_string()], "git got SIGTERM");
         assert!(!locked, "the lock file stays");
+    }
+
+    /// A smudge filter of the real git that waits. It writes its process
+    /// group to the file `group`, starts a child, and waits 300 s. It then
+    /// copies its input.
+    const SLOW_FILTER: &str = r#"#!/bin/sh
+# The search path of the step holds the wrapper folder alone.
+PATH=/usr/bin:/bin
+here='@HERE@'
+ps -o pgid= -p $$ | tr -d ' ' > "$here/group"
+sleep 300 &
+wait
+cat
+"#;
+
+    /// The processes of one process group, as `pgrep` lists them.
+    fn group_members(group: &str) -> Vec<String> {
+        let output = std::process::Command::new("pgrep")
+            .args(["-g", group])
+            .output()
+            .expect("pgrep runs");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A dropped checkout of the real git leaves no lock file, no
+    /// process, and a clean tree.
+    ///
+    /// The tree has a smudge filter for `b.txt`, a file of the branch
+    /// `work` alone. The filter waits 300 s with a child process. The
+    /// step to `work` runs as a task with the bounds of the product. The
+    /// checkout takes `index.lock` and starts the filter. The case then
+    /// stops the task, as a stop of the Service does. The process group
+    /// of the call then holds no process: git, the filter, and its child
+    /// are gone. Git removed `index.lock`. `git status` prints nothing,
+    /// and the tree still reads `main` with no `b.txt`.
+    ///
+    /// A host without `git` skips the case with one line.
+    ///
+    /// Falsification: let the git command kill its child at the drop.
+    /// Git then gets SIGKILL with the SIGTERM of its group, `index.lock`
+    /// stays, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_checkout_of_the_real_git_leaves_a_clean_tree() {
+        if found_git().is_none() {
+            eprintln!("skipped: the search path of this host holds no git");
+            return;
+        }
+        let (_dir, root) = root();
+        let dir = tree(&root, "tree");
+        let (git_step, calls) = recording_git(&root);
+        let here = root.join("filter");
+        std::fs::create_dir(&here).expect("the filter folder");
+        let filter = here.join("slow");
+        write_script(&filter, &SLOW_FILTER.replace("@HERE@", &quoted(&here)));
+        git(
+            &root,
+            &dir,
+            &["config", "filter.slow.smudge", &quoted(&filter)],
+        );
+        std::fs::write(dir.join(".git/info/attributes"), "b.txt filter=slow\n")
+            .expect("the attributes");
+        assert_eq!(git(&root, &dir, &["status", "--porcelain"]), "");
+
+        let step_dir = dir.clone();
+        let task = tokio::spawn(async move { git_step.check_out(&step_dir, "work").await });
+        let lock = dir.join(".git/index.lock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let group = loop {
+            let text = std::fs::read_to_string(here.join("group")).unwrap_or_default();
+            if let Some(group) = text.lines().next().filter(|group| !group.is_empty()) {
+                break group.to_string();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the filter starts: {:?}",
+                calls_of(&calls)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // The filter starts its child a moment after it wrote its group.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while group_members(&group).len() < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git, the filter, and its child run: {:?}",
+                group_members(&group)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(lock.exists(), "the checkout holds index.lock");
+
+        task.abort();
+        assert!(task.await.is_err(), "the task is stopped");
+        // The runtime reaps the dropped child, so the wait is an async one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut left = group_members(&group);
+        while !left.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            left = group_members(&group);
+        }
+        let locked = lock.exists();
+        // A process that is left gets SIGKILL here, so the case leaves none.
+        for pid in &left {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", pid])
+                .status();
+        }
+        assert!(left.is_empty(), "the group holds {left:?}");
+        assert!(!locked, "index.lock stays");
+        assert_eq!(
+            git(&root, &dir, &["status", "--porcelain"]),
+            "",
+            "the tree is clean"
+        );
+        assert_eq!(git(&root, &dir, &["branch", "--show-current"]), "main");
+        assert!(!dir.join("b.txt").exists(), "no file of the branch is out");
     }
 
     /// The branch step on a real tree checks the branch out, and an
