@@ -458,6 +458,7 @@ msg-agent-permission-mode-help = Claude Code izin kipi: default, acceptEdits, pl
 msg-agent-agent-dir-help = Pi ajan klasörü (tür pi).
 msg-agent-session-dir-help = Pi oturum klasörü (tür pi).
 msg-agent-provider-help = Pi sağlayıcısı (tür pi).
+msg-agent-pi-model-help = Pi model deseni, en fazla 256 bayt. Bir sağlayıcı için gereklidir (tür pi).
 msg-agent-thinking-help = Pi düşünme seviyesi: default, off, minimal, low, medium, high, xhigh veya max (tür pi).
 msg-agent-config-file-help = OpenCode yapılandırma dosyası (tür opencode).
 msg-agent-added = "{ $id }" eklendi ({ $type }, { $state })
@@ -477,6 +478,7 @@ label-agent-permission-mode = İzin kipi
 label-agent-agent-dir = Ajan klasörü
 label-agent-session-dir = Oturum klasörü
 label-agent-provider = Sağlayıcı
+label-agent-pi-model = Model
 label-agent-thinking = Düşünme
 label-agent-config-file = Yapılandırma dosyası
 label-arguments = Bağımsız değişkenler
@@ -497,7 +499,93 @@ usage-agent-select = "{ $value }", --{ $flag } için bir değer değil; şunlard
 usage-agent-env-form = "{ $value }" KEY=VALUE biçiminde değil; KEY bir harf veya "_" ile başlar ve yalnızca harf, rakam ve "_" içerir
 usage-agent-env-repeat = { $key } ortam anahtarı iki kez verildi
 usage-agent-set-no-field = agent set için değiştirilecek en az bir alan gerekir
+usage-agent-pi-model-needed = Bir Pi sağlayıcısı için model gereklidir; --pi-model <pattern> belirtin
 usage-agent-size = ajan girdisi, protokoldeki tek bir çerçevenin gövdesine sığmıyor; daha az veya daha kısa bağımsız değişken ve ortam değeri kullanın
+
+# -- Agent sessions --
+msg-agent-session-help = Bir noktanın ajan oturumlarını başlatın, bu oturumlara bağlanın, onları listeleyin ve durdurun.
+msg-agent-session-new-help = Bir noktanın dizininde bir ajan oturumu başlatın ve ona bağlanın.
+msg-agent-session-attach-help = Bir noktanın ajan oturumuna bağlanın. ended durumundaki bir oturum, türünün sürdürme biçimiyle yeniden başlar.
+msg-agent-session-list-help = Bir noktanın ajan oturumlarını listeleyin.
+msg-agent-session-show-help = Bir noktanın bir ajan oturumunu süreci ve istemcileriyle birlikte gösterin.
+msg-agent-session-send-help = Bir ajan oturumunun girdisine bir istem yazın, ardından Enter tuşunu gönderin.
+msg-agent-session-interrupt-help = Ajan türünün kesme tuşunu bir ajan oturumuna gönderin.
+msg-agent-session-stop-help = Bir noktanın ajan oturumunu durdurun ve kaydını kaldırın.
+msg-agent-session-agent-help = Ajan kimliği.
+msg-agent-session-cwd-help = Noktadaki mutlak oturum dizini.
+msg-agent-session-branch-help = Başlatmadan önce geçiş yapılacak mevcut dal.
+msg-agent-session-name-help = Oturum adı: 1 ile 64 karakter arasında; ':', '.', denetim karakteri içermez ve '-' ya da '$' ile başlamaz.
+msg-agent-session-detached-help = Oturumu başlatın ve bağlanmadan hemen dönün.
+msg-agent-session-selector-help = Oturum: adı veya kabuk tırnakları içinde '$' ve kimliği.
+msg-agent-session-attach-selector-help = Oturum: adı; '$' ve kimliği; ya da --agent ile '@' ve yerel oturum kimliği.
+msg-agent-session-all-help = Noktadaki ajan depolarının saved oturumlarını ekleyin.
+msg-agent-session-detach-keys-help = docker biçimindeki ayırma tuşu dizisi ya da none.
+msg-agent-session-prompt-help = Satır beslemesi içeren bir istem, yapıştırma biçiminde girer. '-' ile başlayan bir istemi '--' sonrasına yazın. Örnek: lptr agent session send task-1 -- "-v is a flag".
+msg-agent-session-stdin-help = İstemin tamamını standart girdiden okuyun ve yapıştırma biçiminde gönderin.
+msg-agent-session-list-agent-help = Yalnızca bu ajanın oturumlarını tutun.
+msg-file-agent-help = Bir noktanın bir klasöründe ajan oturumu başlatın. Eksik yol veya dosya, herhangi bir oturum oluşmadan önce hata verir.
+msg-file-agent-directory-help = Noktadaki klasör: [<point>:]<directory>. Bir klasöre bağlantı izlenir.
+header-branch = DAL
+header-native = YEREL
+state-ended = ended
+state-saved = saved
+label-agent = Ajan
+label-branch = Dal
+label-duration = Süre
+label-holder-session = Tutucu oturumu
+label-native-id = Yerel kimlik
+msg-agent-session-started = { $name }
+msg-agent-session-sent =
+    { $bytes ->
+        [one] { $bytes } bayt gönderildi
+       *[other] { $bytes } bayt gönderildi
+    }
+msg-agent-session-interrupted = kesme tuşu gönderildi
+msg-agent-session-stopped-signal = ajan { $signal } sinyaliyle sona erdi
+msg-agent-session-stopped-code = ajan kendiliğinden { $code } koduyla sona erdi
+msg-agent-session-stopped-running = oturum kapandı ve ajan { $pid } süreci olarak çalışmaya devam ediyor
+msg-agent-session-stopped-ended = ended durumundaki oturumun kaydı kaldırıldı
+msg-agent-session-resumed = { $name } oturumu, türünün sürdürme biçimiyle yeniden başladı
+msg-agent-attach-hint = { $name } ajan oturumuna bağlandı. Ayırmak için { $keys } tuşlarına basın.
+msg-agent-attach-hint-off = { $name } ajan oturumuna bağlandı. Ayırma tuşu kapalı.
+msg-agent-session-detached = { $name } ajan oturumundan ayrıldı
+msg-agent-session-ended-code = ajan oturumu sona erdi: ajan { $code } koduyla çıktı
+msg-agent-session-ended-signal = ajan oturumu sona erdi: ajan { $signal } sinyaliyle sona erdi
+msg-agent-session-closed = { $name } ajan oturumu durduruldu
+msg-agent-session-list-empty = hedef noktada ajan oturumu yok; şu komutla başlatın: lptr agent session new
+msg-agent-session-list-empty-here = bu noktada ajan oturumu yok; şu komutla başlatın: lptr agent session new
+msg-agent-holder-needs-restart = hedef noktanın oturum tutucusu farklı bir sürüm çalıştırıyor. Ajan oturumlarını kullanmak için tutucuyu yeniden başlatın.
+msg-agent-holder-needs-restart-here = bu noktanın oturum tutucusu farklı bir sürüm çalıştırıyor. Ajan oturumlarını kullanmak için tutucuyu yeniden başlatın.
+msg-agent-store-warning = { $agent } ajanının saved oturumları okunamadı: { $detail }
+msg-agent-saved-left-out =
+    { $count ->
+        [one] listede { $agent } ajanının daha eski { $count } saved oturumu yok; şu komutla bağlanın: lptr agent session attach '@<native-id>' --agent { $agent }
+       *[other] listede { $agent } ajanının daha eski { $count } saved oturumu yok; birine şu komutla bağlanın: lptr agent session attach '@<native-id>' --agent { $agent }
+    }
+error-agent-unavailable = ajanın yürütülebilir dosyası çalışmıyor: { $detail }; şu komutla kontrol edin: lptr agent show
+error-agent-not-a-terminal = bu komutun girdisi ve çıktısı için bir uçbirim gerekir. Oturumu uçbirim olmadan başlatmak için `agent session new -d` kullanın.
+error-agent-holder-version = hedef noktanın oturum tutucusu, ajan oturumları olmayan bir sürüm çalıştırıyor. Bir ajan oturumu başlatmak için tutucuyu yeniden başlatın.
+error-agent-holder-lost = hedef noktanın oturum tutucusu sona erdi ve ajan oturumları da onunla sona erdi; ended durumundaki bir oturumu şu komutla yeniden başlatın: lptr agent session attach
+error-agent-input-stalled = ajan 5 saniye boyunca girdi almadı; önceki girdi ajanda kalır
+error-agent-session-ended = bu oturumun ajanı sona erdi; şu komutla yeniden başlatın: lptr agent session attach
+error-agent-no-resume-form = custom ajanın sürdürme biçimi yok, bu nedenle oturumu yeniden başlayamaz; şu komutla yeni bir oturum başlatın: lptr agent session new
+error-agent-native-id-unknown = bu oturumun yerel oturum kimliği bilinmiyor, bu nedenle oturum yeniden başlayamaz; şu komutla yeni bir oturum başlatın: lptr agent session new
+error-agent-not-a-git-tree = oturum dizini bir git çalışma ağacı değil, bu nedenle --branch uygulanmaz
+error-agent-tree-dirty = oturum dizininde izlenen dosyalarda değişiklikler var; --branch öncesinde bunları commit veya stash edin
+error-agent-branch-not-found = dal yok; mevcut dallar: { $detail }
+error-agent-checkout-failed = git checkout başarısız oldu: { $detail }
+error-agent-checkout-timeout = git checkout, 60 saniyelik sınırını aştı ve hizmet işlemi durdurdu. Oturum dizini iki dal arasında olabilir; şu komutla kontrol edin: git status
+error-agent-branch-name = '-' ile başlayan bir dal adı kabul edilmez
+error-agent-git-unavailable = hedef noktadaki hizmetin arama yolunda git yok
+error-agent-session-not-found = hedef noktada bu adda veya kimlikte ajan oturumu yok. Kimlik için '$' ve kimliği kabuk tırnakları içinde yazın. Örnek: '$3fa9c01b'.
+error-agent-name-in-use = hedef noktada bu adda bir oturum zaten var; ajan oturumları ve uçbirim oturumları tek bir ad alanını paylaşır
+usage-agent-session-cwd-absolute = --cwd yolu "{ $path }" mutlak değil; noktadaki tam yolu belirtin
+usage-agent-session-native-agent = @<native-id> biçimindeki bir oturum için --agent <agent> gereklidir
+usage-agent-session-watch-point = agent session list --watch yalnızca bu noktanın oturumlarını izler. Komutu nokta olmadan ve --network olmadan çalıştırın.
+usage-agent-session-watch-all = agent session list --watch, ajan depolarındaki saved oturumları izlemez. Komutu --all olmadan çalıştırın.
+usage-agent-session-prompt-both = istemi bağımsız değişken olarak veya --stdin ile belirtin, ikisini birden kullanmayın
+usage-agent-session-prompt-none = istemi bağımsız değişken olarak veya --stdin ile belirtin
+usage-agent-session-prompt-too-large = istem { $bytes } bayt içeriyor; sınır 1000000 bayttır
 service-unit-written = birim dosyası yazıldı: { $path }
 service-unit-rewritten = birim dosyası yeniden yazıldı: { $path }; hizmet yeni yoldan yeniden başlatılır
 service-plist-rewritten = plist yeniden yazıldı: { $path }; hizmet yeni yoldan yeniden başlatılır

@@ -465,6 +465,7 @@ msg-agent-permission-mode-help = Tryb uprawnień Claude Code: default, acceptEdi
 msg-agent-agent-dir-help = Katalog agenta Pi (typ pi).
 msg-agent-session-dir-help = Katalog sesji Pi (typ pi).
 msg-agent-provider-help = Dostawca Pi (typ pi).
+msg-agent-pi-model-help = Wzorzec modelu Pi, najwyżej 256 bajtów. Wymaga go dostawca (typ pi).
 msg-agent-thinking-help = Poziom rozumowania Pi: default, off, minimal, low, medium, high, xhigh lub max (typ pi).
 msg-agent-config-file-help = Plik konfiguracji OpenCode (typ opencode).
 msg-agent-added = dodano „{ $id }” ({ $type }, { $state })
@@ -484,6 +485,7 @@ label-agent-permission-mode = Tryb uprawnień
 label-agent-agent-dir = Katalog agenta
 label-agent-session-dir = Katalog sesji
 label-agent-provider = Dostawca
+label-agent-pi-model = Model
 label-agent-thinking = Rozumowanie
 label-agent-config-file = Plik konfiguracji
 label-arguments = Argumenty
@@ -504,7 +506,97 @@ usage-agent-select = „{ $value }” nie jest wartością --{ $flag }; użyj je
 usage-agent-env-form = „{ $value }” nie ma postaci KEY=VALUE; KEY zaczyna się literą lub znakiem „_” i zawiera tylko litery, cyfry oraz znak „_”
 usage-agent-env-repeat = klucz środowiska { $key } podano dwa razy
 usage-agent-set-no-field = agent set wymaga co najmniej jednego pola do zmiany
+usage-agent-pi-model-needed = dostawca Pi wymaga modelu; podaj --pi-model <pattern>
 usage-agent-size = wpis agenta nie mieści się w treści jednej ramki protokołu; użyj mniejszej liczby argumentów i wartości środowiska lub skróć je
+
+# -- Agent sessions --
+msg-agent-session-help = Uruchamiaj, podłączaj, wyświetlaj i zatrzymuj sesje agentów punktu.
+msg-agent-session-new-help = Uruchom sesję agenta w katalogu punktu i połącz się z nią.
+msg-agent-session-attach-help = Połącz się z sesją agenta punktu. Sesja w stanie ended uruchomi się ponownie za pomocą formy wznowienia swojego typu.
+msg-agent-session-list-help = Wyświetl sesje agentów punktu.
+msg-agent-session-show-help = Pokaż jedną sesję agenta punktu z jej procesem i klientami.
+msg-agent-session-send-help = Zapisz monit na wejściu sesji agenta, a następnie wyślij Enter.
+msg-agent-session-interrupt-help = Wyślij klawisz przerwania typu agenta do sesji agenta.
+msg-agent-session-stop-help = Zatrzymaj sesję agenta punktu i usuń jej wpis.
+msg-agent-session-agent-help = ID agenta.
+msg-agent-session-cwd-help = Bezwzględna ścieżka katalogu sesji na punkcie.
+msg-agent-session-branch-help = Istniejąca gałąź, na którą należy przełączyć katalog przed uruchomieniem.
+msg-agent-session-name-help = Nazwa sesji: od 1 do 64 znaków, bez ':', '.', znaku sterującego oraz początkowego '-' lub '$'.
+msg-agent-session-detached-help = Uruchom sesję i od razu wróć bez połączenia z nią.
+msg-agent-session-selector-help = Sesja: jej nazwa albo '$' i jej ID w cudzysłowie powłoki.
+msg-agent-session-attach-selector-help = Sesja: jej nazwa, '$' i jej ID albo '@' i natywny ID sesji wraz z --agent.
+msg-agent-session-all-help = Dodaj sesje w stanie saved z magazynów agentów na punkcie.
+msg-agent-session-detach-keys-help = Sekwencja klawiszy odłączenia w formacie docker albo none.
+msg-agent-session-prompt-help = Monit ze znakiem nowego wiersza jest wysyłany w trybie wklejania. Monit zaczynający się znakiem '-' wpisz po '--', na przykład: lptr agent session send task-1 -- "-v is a flag".
+msg-agent-session-stdin-help = Odczytaj cały monit ze standardowego wejścia i wyślij go w trybie wklejania.
+msg-agent-session-list-agent-help = Pozostaw tylko sesje tego agenta.
+msg-file-agent-help = Uruchom sesję agenta w jednym katalogu punktu. Brak ścieżki lub plik powoduje błąd przed utworzeniem sesji.
+msg-file-agent-directory-help = Katalog na punkcie: [<point>:]<directory>. Program przechodzi przez dowiązanie do katalogu.
+header-branch = GAŁĄŹ
+header-native = NATYWNY
+state-ended = ended
+state-saved = saved
+label-agent = Agent
+label-branch = Gałąź
+label-duration = Czas trwania
+label-holder-session = Sesja procesu utrzymującego
+label-native-id = Natywny ID
+msg-agent-session-started = { $name }
+msg-agent-session-sent =
+    { $bytes ->
+        [one] wysłano { $bytes } bajt
+        [few] wysłano { $bytes } bajty
+        [many] wysłano { $bytes } bajtów
+       *[other] wysłano { $bytes } bajtów
+    }
+msg-agent-session-interrupted = wysłano klawisz przerwania
+msg-agent-session-stopped-signal = agent zakończył się sygnałem { $signal }
+msg-agent-session-stopped-code = agent zakończył się sam z kodem { $code }
+msg-agent-session-stopped-running = sesja została zamknięta, ale agent nadal działa jako proces { $pid }
+msg-agent-session-stopped-ended = wpis sesji w stanie ended został usunięty
+msg-agent-session-resumed = sesja { $name } uruchomiła się ponownie za pomocą formy wznowienia swojego typu
+msg-agent-attach-hint = połączono z sesją agenta { $name }. Naciśnij { $keys }, aby się odłączyć.
+msg-agent-attach-hint-off = połączono z sesją agenta { $name }. Klawisz odłączenia jest wyłączony.
+msg-agent-session-detached = odłączono od sesji agenta { $name }
+msg-agent-session-ended-code = sesja agenta zakończyła się: jej agent zakończył działanie z kodem { $code }
+msg-agent-session-ended-signal = sesja agenta zakończyła się: jej agent zakończył się sygnałem { $signal }
+msg-agent-session-closed = sesja agenta { $name } została zatrzymana
+msg-agent-session-list-empty = na punkcie docelowym nie ma sesji agenta; uruchom ją za pomocą: lptr agent session new
+msg-agent-session-list-empty-here = na tym punkcie nie ma sesji agenta; uruchom ją za pomocą: lptr agent session new
+msg-agent-holder-needs-restart = proces utrzymujący sesje na punkcie docelowym działa w innej wersji. Uruchom ten proces ponownie, aby używać sesji agentów.
+msg-agent-holder-needs-restart-here = proces utrzymujący sesje na tym punkcie działa w innej wersji. Uruchom ten proces ponownie, aby używać sesji agentów.
+msg-agent-store-warning = nie udało się odczytać sesji agenta { $agent } w stanie saved: { $detail }
+msg-agent-saved-left-out =
+    { $count ->
+        [one] lista pomija { $count } starszą sesję agenta { $agent } w stanie saved; połącz się z nią za pomocą: lptr agent session attach '@<native-id>' --agent { $agent }
+        [few] lista pomija { $count } starsze sesje agenta { $agent } w stanie saved; połącz się z jedną z nich za pomocą: lptr agent session attach '@<native-id>' --agent { $agent }
+        [many] lista pomija { $count } starszych sesji agenta { $agent } w stanie saved; połącz się z jedną z nich za pomocą: lptr agent session attach '@<native-id>' --agent { $agent }
+       *[other] lista pomija { $count } starszych sesji agenta { $agent } w stanie saved; połącz się z jedną z nich za pomocą: lptr agent session attach '@<native-id>' --agent { $agent }
+    }
+error-agent-unavailable = plik wykonywalny agenta nie działa: { $detail }; sprawdź go za pomocą: lptr agent show
+error-agent-not-a-terminal = wejście i wyjście tego polecenia muszą być terminalem. Aby uruchomić sesję bez terminala, użyj `agent session new -d`.
+error-agent-holder-version = proces utrzymujący sesje na punkcie docelowym działa w wersji bez sesji agentów. Uruchom ten proces ponownie, aby uruchomić sesję agenta.
+error-agent-holder-lost = proces utrzymujący sesje na punkcie docelowym zakończył się, a wraz z nim sesje agentów; ponownie uruchom sesję w stanie ended za pomocą: lptr agent session attach
+error-agent-input-stalled = agent nie pobrał danych wejściowych przez 5 sekund; wcześniejsze dane pozostają w agencie
+error-agent-session-ended = agent tej sesji zakończył się; uruchom go ponownie za pomocą: lptr agent session attach
+error-agent-no-resume-form = agent custom nie ma formy wznowienia, więc jego sesja nie może uruchomić się ponownie; uruchom nową za pomocą: lptr agent session new
+error-agent-native-id-unknown = natywny ID tej sesji jest nieznany, więc nie może ona uruchomić się ponownie; uruchom nową za pomocą: lptr agent session new
+error-agent-not-a-git-tree = katalog sesji nie jest drzewem roboczym git, więc --branch nie ma zastosowania
+error-agent-tree-dirty = katalog sesji zawiera zmiany śledzonych plików; wykonaj commit lub stash przed użyciem --branch
+error-agent-branch-not-found = gałąź nie istnieje; dostępne gałęzie: { $detail }
+error-agent-checkout-failed = git checkout zakończyło się niepowodzeniem: { $detail }
+error-agent-checkout-timeout = git checkout przekroczyło limit 60 sekund i usługa je zatrzymała. Katalog sesji może być między dwiema gałęziami; sprawdź go za pomocą: git status
+error-agent-branch-name = nazwa gałęzi zaczynająca się od '-' nie jest dozwolona
+error-agent-git-unavailable = git nie znajduje się na ścieżce wyszukiwania usługi na punkcie docelowym
+error-agent-session-not-found = na punkcie docelowym nie ma sesji agenta o tej nazwie lub tym ID. W przypadku ID ujmij znak '$' i ID w cudzysłów powłoki, na przykład '$3fa9c01b'.
+error-agent-name-in-use = na punkcie docelowym istnieje już sesja o tej nazwie; sesje agentów i sesje terminalowe używają jednej przestrzeni nazw
+usage-agent-session-cwd-absolute = ścieżka --cwd „{ $path }” nie jest bezwzględna; podaj pełną ścieżkę na punkcie
+usage-agent-session-native-agent = sesja w postaci @<native-id> wymaga --agent <agent>
+usage-agent-session-watch-point = agent session list --watch śledzi tylko sesje tego punktu. Uruchom je bez punktu i bez --network.
+usage-agent-session-watch-all = agent session list --watch nie śledzi sesji w stanie saved z magazynów agentów. Uruchom je bez --all.
+usage-agent-session-prompt-both = podaj monit jako argument albo za pomocą --stdin, nie na oba sposoby
+usage-agent-session-prompt-none = podaj monit jako argument albo za pomocą --stdin
+usage-agent-session-prompt-too-large = monit zawiera { $bytes } bajtów; limit wynosi 1000000 bajtów
 service-unit-written = zapisano plik jednostki: { $path }
 service-unit-rewritten = zapisano ponownie plik jednostki: { $path }; usługa uruchomi się ponownie z nowej ścieżki
 service-plist-rewritten = zapisano ponownie plist: { $path }; usługa uruchomi się ponownie z nowej ścieżki

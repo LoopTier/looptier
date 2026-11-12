@@ -467,6 +467,7 @@ msg-agent-permission-mode-help = Режим дозволів Claude Code: defaul
 msg-agent-agent-dir-help = Тека агента Pi (тип pi).
 msg-agent-session-dir-help = Тека сеансу Pi (тип pi).
 msg-agent-provider-help = Постачальник Pi (тип pi).
+msg-agent-pi-model-help = Шаблон моделі Pi, щонайбільше 256 байтів. Він потрібен постачальнику (тип pi).
 msg-agent-thinking-help = Рівень міркування Pi: default, off, minimal, low, medium, high, xhigh або max (тип pi).
 msg-agent-config-file-help = Файл конфігурації OpenCode (тип opencode).
 msg-agent-added = додано "{ $id }" ({ $type }, { $state })
@@ -486,6 +487,7 @@ label-agent-permission-mode = Режим дозволів
 label-agent-agent-dir = Тека агента
 label-agent-session-dir = Тека сеансу
 label-agent-provider = Постачальник
+label-agent-pi-model = Модель
 label-agent-thinking = Міркування
 label-agent-config-file = Файл конфігурації
 label-arguments = Аргументи
@@ -506,7 +508,97 @@ usage-agent-select = "{ $value }" не є значенням --{ $flag }; вик
 usage-agent-env-form = "{ $value }" не має форми KEY=VALUE; KEY починається з літери або "_" і містить лише літери, цифри та "_"
 usage-agent-env-repeat = ключ середовища { $key } указано двічі
 usage-agent-set-no-field = для agent set потрібно вказати щонайменше одне поле для зміни
+usage-agent-pi-model-needed = постачальнику Pi потрібна модель; укажіть --pi-model <pattern>
 usage-agent-size = запис агента не вміщується в тіло одного кадру протоколу; використайте менше або коротші аргументи та значення середовища
+
+# -- Agent sessions --
+msg-agent-session-help = Запускати сеанси агентів точки, підключатися до них, переглядати та зупиняти їх.
+msg-agent-session-new-help = Запустити сеанс агента в каталозі точки та підключитися до нього.
+msg-agent-session-attach-help = Підключитися до сеансу агента точки. Сеанс у стані ended запуститься знову за формою відновлення свого типу.
+msg-agent-session-list-help = Показати сеанси агентів точки.
+msg-agent-session-show-help = Показати один сеанс агента точки з його процесом і клієнтами.
+msg-agent-session-send-help = Записати запит у вхід сеансу агента, а потім надіслати Enter.
+msg-agent-session-interrupt-help = Надіслати сеансу агента клавішу переривання типу агента.
+msg-agent-session-stop-help = Зупинити сеанс агента точки та видалити його запис.
+msg-agent-session-agent-help = Ідентифікатор агента.
+msg-agent-session-cwd-help = Абсолютний каталог сеансу на точці.
+msg-agent-session-branch-help = Існуюча гілка, на яку треба перейти перед запуском.
+msg-agent-session-name-help = Ім'я сеансу: від 1 до 64 символів, без ':', '.', керуючих символів і початкового '-' чи '$'.
+msg-agent-session-detached-help = Запустити сеанс і відразу повернутися без підключення.
+msg-agent-session-selector-help = Сеанс: його ім'я або '$' та його ідентифікатор у лапках оболонки.
+msg-agent-session-attach-selector-help = Сеанс: його ім'я; '$' та його ідентифікатор; або '@' та власний ідентифікатор сеансу з --agent.
+msg-agent-session-all-help = Додати saved сеанси зі сховищ агентів на точці.
+msg-agent-session-detach-keys-help = Послідовність клавіш від'єднання у форматі docker або none.
+msg-agent-session-prompt-help = Запит із переведенням рядка вставляється. Запит, що починається з '-', пишіть після '--'. Наприклад: lptr agent session send task-1 -- "-v is a flag".
+msg-agent-session-stdin-help = Прочитати весь запит із стандартного вводу та вставити його.
+msg-agent-session-list-agent-help = Залишити лише сеанси цього агента.
+msg-file-agent-help = Запустити сеанс агента в одній теці точки. Відсутній шлях або файл спричиняє помилку до створення сеансу.
+msg-file-agent-directory-help = Тека на точці: [<point>:]<directory>. Посилання на теку розгортається.
+header-branch = ГІЛКА
+header-native = ВЛАСНИЙ
+state-ended = ended
+state-saved = saved
+label-agent = Агент
+label-branch = Гілка
+label-duration = Тривалість
+label-holder-session = Сеанс утримувача
+label-native-id = Власний ідентифікатор
+msg-agent-session-started = { $name }
+msg-agent-session-sent =
+    { $bytes ->
+        [one] надіслано { $bytes } байт
+        [few] надіслано { $bytes } байти
+        [many] надіслано { $bytes } байтів
+       *[other] надіслано { $bytes } байта
+    }
+msg-agent-session-interrupted = надіслано клавішу переривання
+msg-agent-session-stopped-signal = агент завершився через сигнал { $signal }
+msg-agent-session-stopped-code = агент самостійно завершився з кодом { $code }
+msg-agent-session-stopped-running = сеанс закрито, а агент досі працює як процес { $pid }
+msg-agent-session-stopped-ended = запис сеансу у стані ended видалено
+msg-agent-session-resumed = сеанс { $name } знову запустився за формою відновлення свого типу
+msg-agent-attach-hint = підключено до сеансу агента { $name }. Натисніть { $keys }, щоб від'єднатися.
+msg-agent-attach-hint-off = підключено до сеансу агента { $name }. Клавішу від'єднання вимкнено.
+msg-agent-session-detached = від'єднано від сеансу агента { $name }
+msg-agent-session-ended-code = сеанс агента завершився: агент завершив роботу з кодом { $code }
+msg-agent-session-ended-signal = сеанс агента завершився: агент завершився через сигнал { $signal }
+msg-agent-session-closed = сеанс агента { $name } зупинено
+msg-agent-session-list-empty = на цільовій точці немає сеансів агентів; запустіть сеанс за допомогою: lptr agent session new
+msg-agent-session-list-empty-here = на цій точці немає сеансів агентів; запустіть сеанс за допомогою: lptr agent session new
+msg-agent-holder-needs-restart = утримувач сеансів цільової точки має іншу версію. Перезапустіть утримувач, щоб користуватися сеансами агентів.
+msg-agent-holder-needs-restart-here = утримувач сеансів цієї точки має іншу версію. Перезапустіть утримувач, щоб користуватися сеансами агентів.
+msg-agent-store-warning = не вдалося прочитати saved сеанси агента { $agent }: { $detail }
+msg-agent-saved-left-out =
+    { $count ->
+        [one] у списку немає { $count } старішого saved сеансу агента { $agent }; підключіться до нього за допомогою: lptr agent session attach '@<native-id>' --agent { $agent }
+        [few] у списку немає { $count } старіших saved сеансів агента { $agent }; підключіться до одного за допомогою: lptr agent session attach '@<native-id>' --agent { $agent }
+        [many] у списку немає { $count } старіших saved сеансів агента { $agent }; підключіться до одного за допомогою: lptr agent session attach '@<native-id>' --agent { $agent }
+       *[other] у списку немає { $count } старішого saved сеансу агента { $agent }; підключіться до одного за допомогою: lptr agent session attach '@<native-id>' --agent { $agent }
+    }
+error-agent-unavailable = виконуваний файл агента не запускається: { $detail }; перевірте його за допомогою: lptr agent show
+error-agent-not-a-terminal = цій команді потрібен термінал на вводі та виводі. Використайте `agent session new -d`, щоб запустити сеанс без термінала.
+error-agent-holder-version = утримувач сеансів цільової точки має версію без сеансів агентів. Перезапустіть утримувач, щоб запустити сеанс агента.
+error-agent-holder-lost = утримувач сеансів цільової точки завершився, і його сеанси агентів також завершилися; запустіть сеанс у стані ended за допомогою: lptr agent session attach
+error-agent-input-stalled = агент не приймав вводу 5 секунд; попередній ввід лишається в агенті
+error-agent-session-ended = агент цього сеансу завершився; запустіть його знову за допомогою: lptr agent session attach
+error-agent-no-resume-form = агент custom не має форми відновлення, тому його сеанс не можна запустити знову; запустіть новий за допомогою: lptr agent session new
+error-agent-native-id-unknown = власний ідентифікатор цього сеансу невідомий, тому його не можна запустити знову; запустіть новий за допомогою: lptr agent session new
+error-agent-not-a-git-tree = каталог сеансу не є робочим деревом git, тому --branch не застосовується
+error-agent-tree-dirty = у каталозі сеансу є зміни відстежуваних файлів; виконайте commit або stash перед --branch
+error-agent-branch-not-found = гілка не існує; доступні гілки: { $detail }
+error-agent-checkout-failed = git checkout завершився помилкою: { $detail }
+error-agent-checkout-timeout = git checkout перевищив обмеження в 60 секунд, і служба зупинила його. Каталог сеансу може бути між двома гілками; перевірте це за допомогою: git status
+error-agent-branch-name = ім'я гілки, що починається з '-', не приймається
+error-agent-git-unavailable = у шляху пошуку служби на цільовій точці немає git
+error-agent-session-not-found = на цільовій точці немає сеансу агента з таким ім'ям або ідентифікатором. Для ідентифікатора напишіть '$' та ідентифікатор у лапках оболонки. Наприклад: '$3fa9c01b'.
+error-agent-name-in-use = сеанс із таким ім'ям уже існує на цільовій точці; сеанси агентів і термінальні сеанси мають спільний простір імен
+usage-agent-session-cwd-absolute = шлях --cwd "{ $path }" не є абсолютним; укажіть повний шлях на точці
+usage-agent-session-native-agent = сеанс у формі @<native-id> потребує --agent <agent>
+usage-agent-session-watch-point = agent session list --watch стежить лише за сеансами цієї точки. Запустіть команду без точки та без --network.
+usage-agent-session-watch-all = agent session list --watch не стежить за saved сеансами сховищ агентів. Запустіть команду без --all.
+usage-agent-session-prompt-both = передайте запит як аргумент або через --stdin, але не обома способами
+usage-agent-session-prompt-none = передайте запит як аргумент або через --stdin
+usage-agent-session-prompt-too-large = запит містить { $bytes } байтів; обмеження становить 1000000 байтів
 service-unit-written = файл юніта записано: { $path }
 service-unit-rewritten = файл юніта перезаписано: { $path }; служба перезапуститься з нового шляху
 service-plist-rewritten = файл plist перезаписано: { $path }; служба перезапуститься з нового шляху

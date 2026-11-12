@@ -465,6 +465,7 @@ msg-agent-permission-mode-help = Chế độ quyền của Claude Code: default,
 msg-agent-agent-dir-help = Thư mục tác nhân Pi (loại pi).
 msg-agent-session-dir-help = Thư mục phiên Pi (loại pi).
 msg-agent-provider-help = Nhà cung cấp Pi (loại pi).
+msg-agent-pi-model-help = Mẫu mô hình Pi, tối đa 256 byte. Nhà cung cấp cần mẫu này (loại pi).
 msg-agent-thinking-help = Mức suy nghĩ của Pi: default, off, minimal, low, medium, high, xhigh hoặc max (loại pi).
 msg-agent-config-file-help = Tệp cấu hình OpenCode (loại opencode).
 msg-agent-added = đã thêm "{ $id }" ({ $type }, { $state })
@@ -484,6 +485,7 @@ label-agent-permission-mode = Chế độ quyền
 label-agent-agent-dir = Thư mục tác nhân
 label-agent-session-dir = Thư mục phiên
 label-agent-provider = Nhà cung cấp
+label-agent-pi-model = Mô hình
 label-agent-thinking = Mức suy nghĩ
 label-agent-config-file = Tệp cấu hình
 label-arguments = Đối số
@@ -504,7 +506,93 @@ usage-agent-select = "{ $value }" không phải là giá trị của --{ $flag }
 usage-agent-env-form = "{ $value }" không có dạng KEY=VALUE; KEY bắt đầu bằng một chữ cái hoặc "_" và chỉ chứa chữ cái, chữ số cùng "_"
 usage-agent-env-repeat = khóa môi trường { $key } được cung cấp hai lần
 usage-agent-set-no-field = agent set cần ít nhất một trường để thay đổi
+usage-agent-pi-model-needed = nhà cung cấp Pi cần một mô hình; hãy chỉ định --pi-model <pattern>
 usage-agent-size = mục tác nhân không vừa với phần thân của một khung truyền; hãy dùng ít đối số và giá trị môi trường hơn hoặc rút ngắn chúng
+
+# -- Agent sessions --
+msg-agent-session-help = Khởi động, kết nối, liệt kê và dừng các phiên tác nhân của một điểm.
+msg-agent-session-new-help = Khởi động một phiên tác nhân trong thư mục của một điểm và kết nối với phiên đó.
+msg-agent-session-attach-help = Kết nối với một phiên tác nhân của một điểm. Phiên ở trạng thái ended sẽ khởi động lại bằng dạng tiếp tục của loại phiên đó.
+msg-agent-session-list-help = Liệt kê các phiên tác nhân của một điểm.
+msg-agent-session-show-help = Hiển thị một phiên tác nhân của một điểm cùng tiến trình và các máy khách của phiên.
+msg-agent-session-send-help = Ghi một lời nhắc vào đầu vào của phiên tác nhân, sau đó gửi Enter.
+msg-agent-session-interrupt-help = Gửi phím ngắt của loại tác nhân đến một phiên tác nhân.
+msg-agent-session-stop-help = Dừng một phiên tác nhân của một điểm và xóa bản ghi của phiên.
+msg-agent-session-agent-help = ID tác nhân.
+msg-agent-session-cwd-help = Thư mục phiên tuyệt đối trên điểm.
+msg-agent-session-branch-help = Nhánh hiện có để chuyển sang trước khi khởi động.
+msg-agent-session-name-help = Tên phiên: từ 1 đến 64 ký tự, không có ':', '.', ký tự điều khiển và không bắt đầu bằng '-' hoặc '$'.
+msg-agent-session-detached-help = Khởi động phiên và trả về ngay mà không kết nối.
+msg-agent-session-selector-help = Phiên: tên của phiên, hoặc '$' và ID của phiên trong dấu nháy của vỏ lệnh.
+msg-agent-session-attach-selector-help = Phiên: tên của phiên; '$' và ID của phiên; hoặc '@' và ID phiên gốc kèm --agent.
+msg-agent-session-all-help = Thêm các phiên saved từ kho tác nhân trên điểm.
+msg-agent-session-detach-keys-help = Chuỗi phím ngắt kết nối theo định dạng docker hoặc none.
+msg-agent-session-prompt-help = Lời nhắc có ký tự xuống dòng sẽ được đưa vào theo dạng dán. Hãy viết lời nhắc bắt đầu bằng '-' sau '--'. Ví dụ: lptr agent session send task-1 -- "-v is a flag".
+msg-agent-session-stdin-help = Đọc toàn bộ lời nhắc từ đầu vào chuẩn và gửi theo dạng dán.
+msg-agent-session-list-agent-help = Chỉ giữ các phiên của tác nhân này.
+msg-file-agent-help = Khởi động một phiên tác nhân trong một thư mục của điểm. Đường dẫn không tồn tại hoặc tệp sẽ gây lỗi trước khi có phiên.
+msg-file-agent-directory-help = Thư mục trên điểm: [<point>:]<directory>. Liên kết đến thư mục sẽ được đi theo.
+header-branch = NHÁNH
+header-native = GỐC
+state-ended = ended
+state-saved = saved
+label-agent = Tác nhân
+label-branch = Nhánh
+label-duration = Thời lượng
+label-holder-session = Phiên của tiến trình giữ
+label-native-id = ID gốc
+msg-agent-session-started = { $name }
+msg-agent-session-sent =
+    { $bytes ->
+        [one] đã gửi { $bytes } byte
+       *[other] đã gửi { $bytes } byte
+    }
+msg-agent-session-interrupted = đã gửi phím ngắt
+msg-agent-session-stopped-signal = tác nhân đã kết thúc bởi tín hiệu { $signal }
+msg-agent-session-stopped-code = tác nhân tự kết thúc với mã { $code }
+msg-agent-session-stopped-running = phiên đã đóng và tác nhân vẫn chạy dưới dạng tiến trình { $pid }
+msg-agent-session-stopped-ended = bản ghi của phiên ở trạng thái ended đã bị xóa
+msg-agent-session-resumed = phiên { $name } đã khởi động lại bằng dạng tiếp tục của loại phiên đó
+msg-agent-attach-hint = đã kết nối với phiên tác nhân { $name }. Nhấn { $keys } để ngắt kết nối.
+msg-agent-attach-hint-off = đã kết nối với phiên tác nhân { $name }. Phím ngắt kết nối đang tắt.
+msg-agent-session-detached = đã ngắt kết nối khỏi phiên tác nhân { $name }
+msg-agent-session-ended-code = phiên tác nhân đã kết thúc: tác nhân đã thoát với mã { $code }
+msg-agent-session-ended-signal = phiên tác nhân đã kết thúc: tác nhân đã kết thúc bởi tín hiệu { $signal }
+msg-agent-session-closed = phiên tác nhân { $name } đã bị dừng
+msg-agent-session-list-empty = không có phiên tác nhân nào trên điểm đích; hãy khởi động bằng: lptr agent session new
+msg-agent-session-list-empty-here = không có phiên tác nhân nào trên điểm này; hãy khởi động bằng: lptr agent session new
+msg-agent-holder-needs-restart = tiến trình giữ phiên của điểm đích đang chạy phiên bản khác. Hãy khởi động lại tiến trình giữ để dùng các phiên tác nhân.
+msg-agent-holder-needs-restart-here = tiến trình giữ phiên của điểm này đang chạy phiên bản khác. Hãy khởi động lại tiến trình giữ để dùng các phiên tác nhân.
+msg-agent-store-warning = không thể đọc các phiên saved của tác nhân { $agent }: { $detail }
+msg-agent-saved-left-out =
+    { $count ->
+        [one] danh sách bỏ qua { $count } phiên saved cũ hơn của tác nhân { $agent }; hãy kết nối với phiên đó bằng: lptr agent session attach '@<native-id>' --agent { $agent }
+       *[other] danh sách bỏ qua { $count } phiên saved cũ hơn của tác nhân { $agent }; hãy kết nối với một phiên bằng: lptr agent session attach '@<native-id>' --agent { $agent }
+    }
+error-agent-unavailable = tệp thực thi của tác nhân không chạy: { $detail }; hãy kiểm tra bằng: lptr agent show
+error-agent-not-a-terminal = lệnh này cần một đầu cuối ở đầu vào và đầu ra. Dùng `agent session new -d` để khởi động phiên mà không cần đầu cuối.
+error-agent-holder-version = tiến trình giữ phiên của điểm đích chạy phiên bản không có phiên tác nhân. Hãy khởi động lại tiến trình giữ để khởi động một phiên tác nhân.
+error-agent-holder-lost = tiến trình giữ phiên của điểm đích đã kết thúc và các phiên tác nhân cũng kết thúc theo; hãy khởi động lại phiên ở trạng thái ended bằng: lptr agent session attach
+error-agent-input-stalled = tác nhân không nhận đầu vào trong 5 giây; đầu vào trước đó vẫn ở trong tác nhân
+error-agent-session-ended = tác nhân của phiên này đã kết thúc; hãy khởi động lại bằng: lptr agent session attach
+error-agent-no-resume-form = tác nhân custom không có dạng tiếp tục nên không thể khởi động lại phiên; hãy khởi động phiên mới bằng: lptr agent session new
+error-agent-native-id-unknown = không xác định được ID phiên gốc của phiên này nên không thể khởi động lại; hãy khởi động phiên mới bằng: lptr agent session new
+error-agent-not-a-git-tree = thư mục phiên không phải là cây làm việc git nên --branch không áp dụng
+error-agent-tree-dirty = thư mục phiên có thay đổi trong các tệp được theo dõi; hãy commit hoặc stash chúng trước --branch
+error-agent-branch-not-found = nhánh không tồn tại; các nhánh hiện có: { $detail }
+error-agent-checkout-failed = git checkout thất bại: { $detail }
+error-agent-checkout-timeout = git checkout đã vượt quá giới hạn 60 giây và dịch vụ đã dừng thao tác. Thư mục phiên có thể nằm giữa hai nhánh; hãy kiểm tra bằng: git status
+error-agent-branch-name = không chấp nhận tên nhánh bắt đầu bằng '-'
+error-agent-git-unavailable = không có git trong đường dẫn tìm kiếm của dịch vụ trên điểm đích
+error-agent-session-not-found = không có phiên tác nhân nào mang tên hoặc ID đó trên điểm đích. Với ID, hãy viết '$' và ID trong dấu nháy của vỏ lệnh. Ví dụ: '$3fa9c01b'.
+error-agent-name-in-use = một phiên mang tên đó đã tồn tại trên điểm đích; phiên tác nhân và phiên đầu cuối dùng chung một không gian tên
+usage-agent-session-cwd-absolute = đường dẫn --cwd "{ $path }" không phải là đường dẫn tuyệt đối; hãy cung cấp đường dẫn đầy đủ trên điểm
+usage-agent-session-native-agent = phiên có dạng @<native-id> cần --agent <agent>
+usage-agent-session-watch-point = agent session list --watch chỉ theo dõi các phiên của điểm này. Hãy chạy mà không chỉ định điểm và không có --network.
+usage-agent-session-watch-all = agent session list --watch không theo dõi các phiên saved trong kho tác nhân. Hãy chạy mà không có --all.
+usage-agent-session-prompt-both = hãy cung cấp lời nhắc dưới dạng đối số hoặc bằng --stdin, không dùng cả hai
+usage-agent-session-prompt-none = hãy cung cấp lời nhắc dưới dạng đối số hoặc bằng --stdin
+usage-agent-session-prompt-too-large = lời nhắc chứa { $bytes } byte; giới hạn là 1000000 byte
 service-unit-written = đã ghi tệp đơn vị: { $path }
 service-unit-rewritten = đã ghi lại tệp đơn vị: { $path }; dịch vụ sẽ khởi động lại từ đường dẫn mới
 service-plist-rewritten = đã ghi lại plist: { $path }; dịch vụ sẽ khởi động lại từ đường dẫn mới

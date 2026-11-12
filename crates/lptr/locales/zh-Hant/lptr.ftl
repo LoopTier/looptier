@@ -457,6 +457,7 @@ msg-agent-permission-mode-help = Claude Code 權限模式：default、acceptEdit
 msg-agent-agent-dir-help = Pi 智慧體資料夾（類型 pi）。
 msg-agent-session-dir-help = Pi 工作階段資料夾（類型 pi）。
 msg-agent-provider-help = Pi 提供者（類型 pi）。
+msg-agent-pi-model-help = Pi 模型樣式，最多 256 位元組。提供者需要此項（類型 pi）。
 msg-agent-thinking-help = Pi 思考層級：default、off、minimal、low、medium、high、xhigh 或 max（類型 pi）。
 msg-agent-config-file-help = OpenCode 設定檔案（類型 opencode）。
 msg-agent-added = 已新增「{ $id }」（{ $type }，{ $state }）
@@ -476,6 +477,7 @@ label-agent-permission-mode = 權限模式
 label-agent-agent-dir = 智慧體資料夾
 label-agent-session-dir = 工作階段資料夾
 label-agent-provider = 提供者
+label-agent-pi-model = 模型
 label-agent-thinking = 思考層級
 label-agent-config-file = 設定檔案
 label-arguments = 引數
@@ -496,7 +498,93 @@ usage-agent-select = 「{ $value }」不是 --{ $flag } 的值；請使用下列
 usage-agent-env-form = 「{ $value }」的格式不是 KEY=VALUE；KEY 以字母或「_」開頭，並且只能包含字母、數字和「_」
 usage-agent-env-repeat = 環境變數鍵 { $key } 指定了兩次
 usage-agent-set-no-field = agent set 至少需要一個要變更的欄位
+usage-agent-pi-model-needed = Pi 提供者需要模型；請指定 --pi-model <pattern>
 usage-agent-size = 智慧體項目無法放入一個傳輸訊框內文；請減少引數和環境變數值，或縮短其長度
+
+# -- Agent sessions --
+msg-agent-session-help = 啟動、連線、列出和停止節點的智慧體工作階段。
+msg-agent-session-new-help = 在節點的目錄中啟動智慧體工作階段，並連線到該工作階段。
+msg-agent-session-attach-help = 連線到節點的智慧體工作階段。處於 ended 狀態的工作階段會使用其類型的恢復形式重新啟動。
+msg-agent-session-list-help = 列出節點的智慧體工作階段。
+msg-agent-session-show-help = 顯示節點的一個智慧體工作階段及其處理程序和用戶端。
+msg-agent-session-send-help = 將提示詞寫入智慧體工作階段的輸入，然後傳送 Enter。
+msg-agent-session-interrupt-help = 將智慧體類型的中斷鍵傳送到智慧體工作階段。
+msg-agent-session-stop-help = 停止節點的智慧體工作階段，並移除其記錄。
+msg-agent-session-agent-help = 智慧體 ID。
+msg-agent-session-cwd-help = 節點上的絕對工作階段目錄。
+msg-agent-session-branch-help = 啟動前要切換到的現有分支。
+msg-agent-session-name-help = 工作階段名稱：1 至 64 個字元，不得包含 ':'、'.' 或控制字元，也不得以 '-' 或 '$' 開頭。
+msg-agent-session-detached-help = 啟動工作階段並立即返回，不連線到工作階段。
+msg-agent-session-selector-help = 工作階段：其名稱，或使用 shell 引號括住的 '$' 及其 ID。
+msg-agent-session-attach-selector-help = 工作階段：其名稱；'$' 及其 ID；或與 --agent 一起使用的 '@' 及原生工作階段 ID。
+msg-agent-session-all-help = 新增節點上智慧體儲存中的 saved 工作階段。
+msg-agent-session-detach-keys-help = docker 格式的中斷連線按鍵序列，或 none。
+msg-agent-session-prompt-help = 含換行字元的提示詞會以貼上形式輸入。請在 '--' 之後寫以 '-' 開頭的提示詞。例如：lptr agent session send task-1 -- "-v is a flag"。
+msg-agent-session-stdin-help = 從標準輸入讀取完整提示詞，並以貼上形式傳送。
+msg-agent-session-list-agent-help = 僅保留此智慧體的工作階段。
+msg-file-agent-help = 在節點的一個資料夾中啟動智慧體工作階段。路徑不存在或路徑是檔案時，會在工作階段建立前失敗。
+msg-file-agent-directory-help = 節點上的資料夾：[<point>:]<directory>。指向資料夾的連結會被跟隨。
+header-branch = 分支
+header-native = 原生
+state-ended = ended
+state-saved = saved
+label-agent = 智慧體
+label-branch = 分支
+label-duration = 持續時間
+label-holder-session = 持有處理程序工作階段
+label-native-id = 原生 ID
+msg-agent-session-started = { $name }
+msg-agent-session-sent =
+    { $bytes ->
+        [one] 已傳送 { $bytes } 位元組
+       *[other] 已傳送 { $bytes } 位元組
+    }
+msg-agent-session-interrupted = 已傳送中斷鍵
+msg-agent-session-stopped-signal = 智慧體因訊號 { $signal } 而結束
+msg-agent-session-stopped-code = 智慧體自行結束，結束代碼為 { $code }
+msg-agent-session-stopped-running = 工作階段已關閉，智慧體仍以處理程序 { $pid } 執行
+msg-agent-session-stopped-ended = 處於 ended 狀態的工作階段記錄已移除
+msg-agent-session-resumed = 工作階段 { $name } 已使用其類型的恢復形式重新啟動
+msg-agent-attach-hint = 已連線到智慧體工作階段 { $name }。按 { $keys } 可中斷連線。
+msg-agent-attach-hint-off = 已連線到智慧體工作階段 { $name }。中斷連線按鍵已關閉。
+msg-agent-session-detached = 已與智慧體工作階段 { $name } 中斷連線
+msg-agent-session-ended-code = 智慧體工作階段已結束：智慧體結束，結束代碼為 { $code }
+msg-agent-session-ended-signal = 智慧體工作階段已結束：智慧體因訊號 { $signal } 而結束
+msg-agent-session-closed = 智慧體工作階段 { $name } 已停止
+msg-agent-session-list-empty = 目標節點上沒有智慧體工作階段；請使用以下命令啟動：lptr agent session new
+msg-agent-session-list-empty-here = 此節點上沒有智慧體工作階段；請使用以下命令啟動：lptr agent session new
+msg-agent-holder-needs-restart = 目標節點的工作階段持有處理程序正在執行其他版本。請重新啟動持有處理程序以使用智慧體工作階段。
+msg-agent-holder-needs-restart-here = 此節點的工作階段持有處理程序正在執行其他版本。請重新啟動持有處理程序以使用智慧體工作階段。
+msg-agent-store-warning = 無法讀取智慧體 { $agent } 的 saved 工作階段：{ $detail }
+msg-agent-saved-left-out =
+    { $count ->
+        [one] 清單省略了智慧體 { $agent } 的 { $count } 個較舊 saved 工作階段；請使用以下命令連線：lptr agent session attach '@<native-id>' --agent { $agent }
+       *[other] 清單省略了智慧體 { $agent } 的 { $count } 個較舊 saved 工作階段；請使用以下命令連線其中一個：lptr agent session attach '@<native-id>' --agent { $agent }
+    }
+error-agent-unavailable = 智慧體的可執行檔無法執行：{ $detail }；請使用以下命令檢查：lptr agent show
+error-agent-not-a-terminal = 此命令的輸入和輸出需要終端機。請使用 `agent session new -d` 啟動不帶終端機的工作階段。
+error-agent-holder-version = 目標節點的工作階段持有處理程序正在執行不支援智慧體工作階段的版本。請重新啟動持有處理程序以啟動智慧體工作階段。
+error-agent-holder-lost = 目標節點的工作階段持有處理程序已結束，其智慧體工作階段也隨之結束；請使用以下命令重新啟動處於 ended 狀態的工作階段：lptr agent session attach
+error-agent-input-stalled = 智慧體 5 秒內未接收輸入；之前的輸入會保留在智慧體中
+error-agent-session-ended = 此工作階段的智慧體已結束；請使用以下命令重新啟動：lptr agent session attach
+error-agent-no-resume-form = custom 智慧體沒有恢復形式，因此無法重新啟動其工作階段；請使用以下命令啟動新工作階段：lptr agent session new
+error-agent-native-id-unknown = 此工作階段的原生工作階段 ID 未知，因此無法重新啟動；請使用以下命令啟動新工作階段：lptr agent session new
+error-agent-not-a-git-tree = 工作階段目錄不是 git 工作樹，因此 --branch 不適用
+error-agent-tree-dirty = 工作階段目錄中的已追蹤檔案有變更；請在使用 --branch 前 commit 或 stash 這些變更
+error-agent-branch-not-found = 分支不存在；現有分支：{ $detail }
+error-agent-checkout-failed = git checkout 失敗：{ $detail }
+error-agent-checkout-timeout = git checkout 超過 60 秒的限制，服務已將其停止。工作階段目錄可能處於兩個分支之間；請使用以下命令檢查：git status
+error-agent-branch-name = 不接受以 '-' 開頭的分支名稱
+error-agent-git-unavailable = 目標節點上服務的搜尋路徑中沒有 git
+error-agent-session-not-found = 目標節點上沒有該名稱或 ID 的智慧體工作階段。對於 ID，請使用 shell 引號括住 '$' 及 ID。例如：'$3fa9c01b'。
+error-agent-name-in-use = 目標節點上已存在該名稱的工作階段；智慧體工作階段和終端機工作階段共用同一名稱空間
+usage-agent-session-cwd-absolute = --cwd 路徑「{ $path }」不是絕對路徑；請提供節點上的完整路徑
+usage-agent-session-native-agent = @<native-id> 形式的工作階段需要 --agent <agent>
+usage-agent-session-watch-point = agent session list --watch 僅追蹤此節點的工作階段。請在不指定節點且不使用 --network 的情況下執行。
+usage-agent-session-watch-all = agent session list --watch 不追蹤智慧體儲存中的 saved 工作階段。請在不使用 --all 的情況下執行。
+usage-agent-session-prompt-both = 請將提示詞作為引數提供，或透過 --stdin 提供，不得同時使用兩種方式
+usage-agent-session-prompt-none = 請將提示詞作為引數提供，或透過 --stdin 提供
+usage-agent-session-prompt-too-large = 提示詞包含 { $bytes } 位元組；限制為 1000000 位元組
 service-unit-written = 已寫入單元檔案：{ $path }
 service-unit-rewritten = 已重寫單元檔案：{ $path }；服務將從新路徑重新啟動
 service-plist-rewritten = 已重寫 plist：{ $path }；服務將從新路徑重新啟動

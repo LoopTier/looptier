@@ -458,6 +458,7 @@ msg-agent-permission-mode-help = Claude Code 权限模式：default、acceptEdit
 msg-agent-agent-dir-help = Pi 智能体文件夹（类型 pi）。
 msg-agent-session-dir-help = Pi 会话文件夹（类型 pi）。
 msg-agent-provider-help = Pi 提供商（类型 pi）。
+msg-agent-pi-model-help = Pi 模型模式，最多 256 字节。提供商需要此项（类型 pi）。
 msg-agent-thinking-help = Pi 思考级别：default、off、minimal、low、medium、high、xhigh 或 max（类型 pi）。
 msg-agent-config-file-help = OpenCode 配置文件（类型 opencode）。
 msg-agent-added = 已添加“{ $id }”（{ $type }，{ $state }）
@@ -477,6 +478,7 @@ label-agent-permission-mode = 权限模式
 label-agent-agent-dir = 智能体文件夹
 label-agent-session-dir = 会话文件夹
 label-agent-provider = 提供商
+label-agent-pi-model = 模型
 label-agent-thinking = 思考级别
 label-agent-config-file = 配置文件
 label-arguments = 参数
@@ -497,7 +499,93 @@ usage-agent-select = “{ $value }”不是 --{ $flag } 的值；请使用以下
 usage-agent-env-form = “{ $value }”的格式不是 KEY=VALUE；KEY 以字母或“_”开头，并且只能包含字母、数字和“_”
 usage-agent-env-repeat = 环境变量键 { $key } 指定了两次
 usage-agent-set-no-field = agent set 至少需要一个要更改的字段
+usage-agent-pi-model-needed = Pi 提供商需要模型；请指定 --pi-model <pattern>
 usage-agent-size = 智能体条目无法放入一个传输帧正文；请减少参数和环境变量值，或缩短其长度
+
+# -- Agent sessions --
+msg-agent-session-help = 启动、连接、列出和停止节点的智能体会话。
+msg-agent-session-new-help = 在节点的目录中启动智能体会话，并连接到该会话。
+msg-agent-session-attach-help = 连接到节点的智能体会话。处于 ended 状态的会话会用其类型的恢复形式重新启动。
+msg-agent-session-list-help = 列出节点的智能体会话。
+msg-agent-session-show-help = 显示节点的一个智能体会话及其进程和客户端。
+msg-agent-session-send-help = 将提示词写入智能体会话的输入，然后发送 Enter。
+msg-agent-session-interrupt-help = 将智能体类型的中断键发送到智能体会话。
+msg-agent-session-stop-help = 停止节点的智能体会话，并移除其记录。
+msg-agent-session-agent-help = 智能体 ID。
+msg-agent-session-cwd-help = 节点上的绝对会话目录。
+msg-agent-session-branch-help = 启动前要切换到的现有分支。
+msg-agent-session-name-help = 会话名称：1 至 64 个字符，不得包含 ':'、'.' 或控制字符，也不得以 '-' 或 '$' 开头。
+msg-agent-session-detached-help = 启动会话并立即返回，不连接到会话。
+msg-agent-session-selector-help = 会话：其名称，或用 shell 引号包住的 '$' 及其 ID。
+msg-agent-session-attach-selector-help = 会话：其名称；'$' 及其 ID；或者与 --agent 一起使用的 '@' 及原生会话 ID。
+msg-agent-session-all-help = 添加节点上智能体存储中的 saved 会话。
+msg-agent-session-detach-keys-help = docker 格式的断开连接按键序列，或 none。
+msg-agent-session-prompt-help = 带换行符的提示词会以粘贴形式输入。请在 '--' 之后写以 '-' 开头的提示词。例如：lptr agent session send task-1 -- "-v is a flag"。
+msg-agent-session-stdin-help = 从标准输入读取完整提示词，并以粘贴形式发送。
+msg-agent-session-list-agent-help = 仅保留此智能体的会话。
+msg-file-agent-help = 在节点的一个文件夹中启动智能体会话。路径缺失或路径为文件时，会在会话建立前失败。
+msg-file-agent-directory-help = 节点上的文件夹：[<point>:]<directory>。指向文件夹的链接会被跟随。
+header-branch = 分支
+header-native = 原生
+state-ended = ended
+state-saved = saved
+label-agent = 智能体
+label-branch = 分支
+label-duration = 持续时间
+label-holder-session = 持有进程会话
+label-native-id = 原生 ID
+msg-agent-session-started = { $name }
+msg-agent-session-sent =
+    { $bytes ->
+        [one] 已发送 { $bytes } 字节
+       *[other] 已发送 { $bytes } 字节
+    }
+msg-agent-session-interrupted = 已发送中断键
+msg-agent-session-stopped-signal = 智能体因信号 { $signal } 而结束
+msg-agent-session-stopped-code = 智能体自行结束，退出代码为 { $code }
+msg-agent-session-stopped-running = 会话已关闭，智能体仍作为进程 { $pid } 运行
+msg-agent-session-stopped-ended = 处于 ended 状态的会话记录已移除
+msg-agent-session-resumed = 会话 { $name } 已用其类型的恢复形式重新启动
+msg-agent-attach-hint = 已连接到智能体会话 { $name }。按 { $keys } 可断开连接。
+msg-agent-attach-hint-off = 已连接到智能体会话 { $name }。断开连接按键已关闭。
+msg-agent-session-detached = 已与智能体会话 { $name } 断开连接
+msg-agent-session-ended-code = 智能体会话已结束：智能体退出，退出代码为 { $code }
+msg-agent-session-ended-signal = 智能体会话已结束：智能体因信号 { $signal } 而结束
+msg-agent-session-closed = 智能体会话 { $name } 已停止
+msg-agent-session-list-empty = 目标节点上没有智能体会话；请使用以下命令启动：lptr agent session new
+msg-agent-session-list-empty-here = 此节点上没有智能体会话；请使用以下命令启动：lptr agent session new
+msg-agent-holder-needs-restart = 目标节点的会话持有进程正在运行其他版本。请重新启动持有进程以使用智能体会话。
+msg-agent-holder-needs-restart-here = 此节点的会话持有进程正在运行其他版本。请重新启动持有进程以使用智能体会话。
+msg-agent-store-warning = 无法读取智能体 { $agent } 的 saved 会话：{ $detail }
+msg-agent-saved-left-out =
+    { $count ->
+        [one] 列表省略了智能体 { $agent } 的 { $count } 个较旧 saved 会话；请使用以下命令连接：lptr agent session attach '@<native-id>' --agent { $agent }
+       *[other] 列表省略了智能体 { $agent } 的 { $count } 个较旧 saved 会话；请使用以下命令连接其中一个：lptr agent session attach '@<native-id>' --agent { $agent }
+    }
+error-agent-unavailable = 智能体的可执行文件无法运行：{ $detail }；请使用以下命令检查：lptr agent show
+error-agent-not-a-terminal = 此命令的输入和输出需要终端。请使用 `agent session new -d` 启动不带终端的会话。
+error-agent-holder-version = 目标节点的会话持有进程正在运行不支持智能体会话的版本。请重新启动持有进程以启动智能体会话。
+error-agent-holder-lost = 目标节点的会话持有进程已结束，其智能体会话也随之结束；请使用以下命令重新启动处于 ended 状态的会话：lptr agent session attach
+error-agent-input-stalled = 智能体 5 秒内未接收输入；之前的输入会保留在智能体中
+error-agent-session-ended = 此会话的智能体已结束；请使用以下命令重新启动：lptr agent session attach
+error-agent-no-resume-form = custom 智能体没有恢复形式，因此无法重新启动其会话；请使用以下命令启动新会话：lptr agent session new
+error-agent-native-id-unknown = 此会话的原生会话 ID 未知，因此无法重新启动；请使用以下命令启动新会话：lptr agent session new
+error-agent-not-a-git-tree = 会话目录不是 git 工作树，因此 --branch 不适用
+error-agent-tree-dirty = 会话目录中的已跟踪文件有更改；请在使用 --branch 前 commit 或 stash 这些更改
+error-agent-branch-not-found = 分支不存在；现有分支：{ $detail }
+error-agent-checkout-failed = git checkout 失败：{ $detail }
+error-agent-checkout-timeout = git checkout 超过 60 秒的限制，服务已将其停止。会话目录可能处于两个分支之间；请使用以下命令检查：git status
+error-agent-branch-name = 不接受以 '-' 开头的分支名称
+error-agent-git-unavailable = 目标节点上服务的搜索路径中没有 git
+error-agent-session-not-found = 目标节点上没有该名称或 ID 的智能体会话。对于 ID，请用 shell 引号包住 '$' 及 ID。例如：'$3fa9c01b'。
+error-agent-name-in-use = 目标节点上已存在该名称的会话；智能体会话和终端会话共用同一名称空间
+usage-agent-session-cwd-absolute = --cwd 路径“{ $path }”不是绝对路径；请提供节点上的完整路径
+usage-agent-session-native-agent = @<native-id> 形式的会话需要 --agent <agent>
+usage-agent-session-watch-point = agent session list --watch 仅跟踪此节点的会话。请在不指定节点且不使用 --network 的情况下运行。
+usage-agent-session-watch-all = agent session list --watch 不跟踪智能体存储中的 saved 会话。请在不使用 --all 的情况下运行。
+usage-agent-session-prompt-both = 请将提示词作为参数提供，或通过 --stdin 提供，不得同时使用两种方式
+usage-agent-session-prompt-none = 请将提示词作为参数提供，或通过 --stdin 提供
+usage-agent-session-prompt-too-large = 提示词包含 { $bytes } 字节；限制为 1000000 字节
 service-unit-written = 已写入单元文件：{ $path }
 service-unit-rewritten = 已重写单元文件：{ $path }；服务将从新路径重新启动
 service-plist-rewritten = 已重写 plist：{ $path }；服务将从新路径重新启动
