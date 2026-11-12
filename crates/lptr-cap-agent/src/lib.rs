@@ -254,6 +254,16 @@ impl std::fmt::Debug for AgentService {
     }
 }
 
+/// The entries of the stored forms, in the same order.
+fn plain_entries(stored: Vec<Stored>) -> Vec<AgentEntry> {
+    stored
+        .into_iter()
+        .map(|stored| match stored {
+            Stored::Known(entry) | Stored::Unknown(entry) => entry,
+        })
+        .collect()
+}
+
 impl AgentService {
     /// Build the capability over the registry file at `path`.
     pub fn new(path: PathBuf, busy: BusyCheck) -> Self {
@@ -421,12 +431,17 @@ impl AgentService {
     /// Read every entry of the registry, in file order, with no probe.
     pub async fn entries(&self) -> Result<Vec<AgentEntry>, AgentError> {
         let stored = self.blocking(AgentRegistry::load).await?;
-        Ok(stored
-            .into_iter()
-            .map(|stored| match stored {
-                Stored::Known(entry) | Stored::Unknown(entry) => entry,
-            })
-            .collect())
+        Ok(plain_entries(stored))
+    }
+
+    /// Read every entry of the registry on the thread of the caller, in
+    /// file order, with no probe.
+    ///
+    /// The read is one small file under the lock of the registry. A
+    /// caller that cannot wait uses it in place of
+    /// [`AgentService::entries`].
+    pub fn entries_now(&self) -> Result<Vec<AgentEntry>, AgentError> {
+        self.registry.load().map(plain_entries)
     }
 
     /// Probe the executable of one entry, as `agent show` does.

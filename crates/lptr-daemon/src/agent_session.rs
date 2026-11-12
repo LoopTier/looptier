@@ -1603,14 +1603,25 @@ impl AgentSessions {
     /// The display names of the Agents, by ID. A registry that does not
     /// read gives no name.
     pub(crate) async fn agent_names(&self) -> BTreeMap<String, String> {
-        self.agent
-            .entries()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| (entry.id, entry.name))
-            .collect()
+        names_of(self.agent.entries().await.unwrap_or_default())
     }
+
+    /// The display names of the Agents, read on the thread of the caller.
+    ///
+    /// The apply step of a watch cannot wait, so it reads the names this
+    /// way. The read is one small file. A registry that does not read
+    /// gives no name.
+    pub(crate) fn agent_names_now(&self) -> BTreeMap<String, String> {
+        names_of(self.agent.entries_now().unwrap_or_default())
+    }
+}
+
+/// The display names of the entries, by ID.
+fn names_of(entries: Vec<AgentEntry>) -> BTreeMap<String, String> {
+    entries
+        .into_iter()
+        .map(|entry| (entry.id, entry.name))
+        .collect()
 }
 
 /// Follow the mirror of the holder for the Agent sessions.

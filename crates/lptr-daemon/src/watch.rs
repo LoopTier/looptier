@@ -1958,13 +1958,17 @@ fn agent_attached<'a>(entries: impl IntoIterator<Item = &'a HolderEntry>) -> Has
 /// Params that name a Point, a network, or the saved sessions thus get
 /// the error of bad params. The `holder` field follows the state that
 /// the last start of a feed found. The display name of an Agent is the
-/// one at the snapshot.
+/// one at the last read of the names. The snapshot reads them. A record
+/// change that names an Agent without a name reads them again. That
+/// Agent was added after the last read.
 struct AgentSessionListView {
     /// The params of the command, unchanged.
     params: Vec<u8>,
     /// The Agent whose rows the view keeps, when the params name one.
     agent: Option<String>,
-    /// The display names of the Agents at the snapshot, by ID.
+    /// The Agent sessions of the Service, after the snapshot.
+    sessions: Option<Arc<crate::agent_session::AgentSessions>>,
+    /// The display names of the Agents at their last read, by ID.
     names: BTreeMap<String, String>,
     /// The records of the last state, in the order of creation.
     records: Vec<SessionRecord>,
@@ -1983,6 +1987,7 @@ impl AgentSessionListView {
         Self {
             params,
             agent: None,
+            sessions: None,
             names: BTreeMap::new(),
             records: Vec::new(),
             attached: HashMap::new(),
@@ -2050,6 +2055,7 @@ impl WatchView for AgentSessionListView {
             marks.record_sequence(Source::AgentSessions, sequence);
             self.records = records;
             self.names = sessions.agent_names().await;
+            self.sessions = Some(Arc::clone(sessions));
             let registry = daemon.processes();
             let entries = registry.rows_then(None, || marks.record(hub, Source::Mirror));
             self.attached = agent_attached(entries.iter().map(|row| match row {
@@ -2070,7 +2076,18 @@ impl WatchView for AgentSessionListView {
 
     fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
         match change {
-            Change::AgentRecords(records) => self.records.clone_from(records),
+            Change::AgentRecords(records) => {
+                self.records.clone_from(records);
+                // An Agent that was added after the last read of the
+                // names has no name here yet.
+                let missed = self
+                    .records
+                    .iter()
+                    .any(|record| !self.names.contains_key(&record.agent));
+                if missed && let Some(sessions) = &self.sessions {
+                    self.names = sessions.agent_names_now();
+                }
+            }
             Change::MirrorAdded(entry) => {
                 if entry.kind == crate::process::registry::ProcessKind::Agent {
                     self.attached.insert(entry.id.clone(), attached_of(entry));
@@ -3996,6 +4013,62 @@ mod tests {
                 "{refused:?} gets no watch"
             );
         }
+    }
+
+    /// A row of an Agent that was added after the snapshot shows the
+    /// display name of the Agent.
+    ///
+    /// The snapshot of a new Service reads no Agent. The Agent
+    /// `codex-work` then enters the registry with the name `Late Agent`.
+    /// A record of that Agent gives one `added` line. Its row names the
+    /// Agent ID and the display name. A change of the same record keeps
+    /// the name in its `updated` line.
+    ///
+    /// Falsification: drop the second read of the names in
+    /// `AgentSessionListView::apply`. The row then holds an empty name,
+    /// and the test goes RED.
+    #[tokio::test]
+    async fn a_row_of_an_agent_added_after_the_snapshot_shows_its_name() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let own = AgentSessionListParams {
+            point: None,
+            agent: None,
+            all: false,
+            network: None,
+        };
+        let (mut view, snapshot, _) = agent_view(&daemon, &own).await.expect("the snapshot");
+        assert!(snapshot.sessions.is_empty());
+
+        // The add runs no executable of the host.
+        daemon
+            .agent()
+            .set_search(lptr_cap_agent::probe::SearchEnv::default());
+        daemon
+            .agent()
+            .add(lptr_cap_agent::NewAgent {
+                id: "codex-work".to_string(),
+                agent_type: "codex".to_string(),
+                name: "Late Agent".to_string(),
+                ..lptr_cap_agent::NewAgent::default()
+            })
+            .await
+            .expect("the add");
+
+        let mut record = agent_record("0a1b2c3d", "5e55a001");
+        let added = agent_lines(&mut view, &Change::AgentRecords(vec![record.clone()]));
+        let [(ChangeKind::Added, row)] = added.as_slice() else {
+            panic!("one added line: {added:?}");
+        };
+        assert_eq!(row.agent, "codex-work");
+        assert_eq!(row.agent_name, "Late Agent");
+
+        record.native_id = Some("native-1".to_string());
+        let updated = agent_lines(&mut view, &Change::AgentRecords(vec![record]));
+        let [(ChangeKind::Updated, row)] = updated.as_slice() else {
+            panic!("one updated line: {updated:?}");
+        };
+        assert_eq!(row.agent_name, "Late Agent");
     }
 
     /// Each write of the session records gives one change of the record
