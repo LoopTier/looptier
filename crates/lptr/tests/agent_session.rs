@@ -1587,6 +1587,64 @@ async fn a_false_absent_ends_no_record() {
     assert!(common::holders::alive(pid), "the agent runs");
 }
 
+/// A connect that meets the listener of a dying holder decides nothing,
+/// and the record still reads `ended`.
+///
+/// One session runs. A listener of the test takes the path of the holder
+/// socket. It stands for the listener that a dying holder has not closed
+/// yet. SIGKILL then ends the holder. The Service reads the close of its
+/// feed and connects once more. That connect waits in the queue of the
+/// stand-in. The test closes the stand-in, and the kernel resets the
+/// connection. No listener is left on the path. The record file then
+/// reads `ended` with no process, and no command ran.
+///
+/// Falsification: let `holder_is_absent` of `agent_session.rs` answer
+/// after its first connect. The record then keeps `running`, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connect_to_a_dying_holder_still_ends_the_record() {
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let before = bench.records()["sessions"][0].clone();
+    assert_eq!(before["state"], "running", "{before}");
+
+    let data_dir = bench.fixture.target.dir().to_path_buf();
+    let socket = lptr_cap_terminal::holder::socket::socket_path(&data_dir);
+    let side = data_dir.join("stand-in.sock");
+    let stand_in = std::os::unix::net::UnixListener::bind(&side).expect("the stand-in binds");
+    stand_in
+        .set_nonblocking(true)
+        .expect("the stand-in takes the mode");
+    let stand_in = tokio::io::unix::AsyncFd::new(stand_in).expect("the stand-in registers");
+    std::fs::rename(&side, &socket).expect("the stand-in takes the socket path");
+
+    let holders = common::holders::holder_pids(&data_dir);
+    assert_eq!(holders.len(), 1, "one holder: {holders:?}");
+    send_signal(holders[0], libc::SIGKILL);
+
+    // The connect of the absent check waits in the queue of the stand-in.
+    // The stand-in accepts nothing.
+    let connected = tokio::time::timeout(Duration::from_secs(10), stand_in.readable())
+        .await
+        .is_ok_and(|ready| ready.is_ok());
+    assert!(connected, "the absent check connects");
+    // The close of a listener resets each connection in its queue.
+    drop(stand_in);
+
+    let ended = common::holders::wait_until(WAIT_BOUND, || {
+        let record = &bench.records()["sessions"][0];
+        record["state"] == "ended" && record.get("process").is_none()
+    });
+    assert!(
+        ended,
+        "the record reads ended after the holder died: {}",
+        bench.records()
+    );
+}
+
 /// The exit codes of the session commands.
 ///
 /// Four usage errors exit 2 with their line, and none starts a session.

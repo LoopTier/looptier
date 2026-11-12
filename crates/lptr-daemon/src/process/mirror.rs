@@ -547,7 +547,7 @@ async fn confirm(
 /// reset to the next read. The kernel fails a write to a closed connection
 /// with a broken pipe or a reset. Each of these tells that the holder
 /// closed the connection. Every other error is a failure of the feed alone.
-fn closed_by_holder(error: &HolderError) -> bool {
+pub(crate) fn closed_by_holder(error: &HolderError) -> bool {
     let source = match error {
         HolderError::Closed => return true,
         HolderError::Frame(lptr_ipc::CodecError::Io(source)) => source,

@@ -69,6 +69,7 @@ use lptr_ipc::{
     StoreWarning, TerminalClientEntry,
 };
 
+use crate::process::mirror::closed_by_holder;
 use crate::process::registry::{ProcessRegistry, ProcessStopError};
 use crate::process::terminal::{FlowEntry, RelayScope, TerminalService};
 use crate::{StreamEvent, StreamHandle, StreamReceiver, StreamSender};
@@ -95,6 +96,12 @@ const DETAIL_AGENT: &str = "agent";
 /// The shortest time between two reads of the store of one Agent for a
 /// native session ID.
 const NATIVE_READ_GAP: Duration = Duration::from_secs(1);
+
+/// The pause between two connects of one absent check.
+const ABSENT_CHECK_STEP: Duration = Duration::from_millis(100);
+
+/// The most connects of one absent check.
+const ABSENT_CHECK_CONNECTS: usize = 50;
 
 /// The longest detail of one store warning, in bytes. The warnings of a
 /// list share the first frame of its answer.
@@ -322,14 +329,14 @@ impl AgentSessions {
     /// The call starts no feed. It trusts the mirror only after a feed
     /// gave its list, or found no holder. Before that the mirror of a new
     /// Service is empty, and every record keeps its state. An absent
-    /// holder counts only after one connect found none. The caller is the
+    /// holder counts only after a connect found none. The caller is the
     /// follower task, which calls after a change of the mirror only (see
     /// [`follow`]).
     async fn end_gone(&self) {
         let known = match self.processes().holder_known() {
             Some(HolderState::Running) => true,
             // A feed that met a close names the holder absent. A Service
-            // that stalled can read such a close from a live holder. One
+            // that stalled can read such a close from a live holder. A
             // connect confirms the state before the records end.
             Some(HolderState::Absent) => self.holder_is_absent().await,
             _ => false,
@@ -339,20 +346,30 @@ impl AgentSessions {
         }
     }
 
-    /// Whether one connect finds no session holder.
+    /// Whether a connect finds no session holder.
     ///
-    /// The call starts no holder. A holder that answers gives false. So
-    /// does a connect that fails for another cause: the state is then not
-    /// known.
+    /// The call starts no holder. A connect that finds no listener gives
+    /// true, and a holder that answers gives false. A holder that ends
+    /// closes its connections before its listener. A connect in that
+    /// moment passes, and it then meets the close. Such a connect decides
+    /// nothing: the call connects again after [`ABSENT_CHECK_STEP`]. A
+    /// connect that fails for another cause gives false. So does the last
+    /// of [`ABSENT_CHECK_CONNECTS`] connects: the state is then not known.
     async fn holder_is_absent(&self) -> bool {
         let probe = SessionMsg::SessionInput {
             session: String::new(),
             data: Vec::new(),
         };
-        matches!(
-            self.terminal.connect_holder(&probe).await,
-            Err(HolderError::NotRunning { .. })
-        )
+        for _ in 0..ABSENT_CHECK_CONNECTS {
+            match self.terminal.connect_holder(&probe).await {
+                Err(HolderError::NotRunning { .. }) => return true,
+                Err(error) if closed_by_holder(&error) => {
+                    tokio::time::sleep(ABSENT_CHECK_STEP).await;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Read the records. With `current`, mark each record whose process
