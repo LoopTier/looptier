@@ -477,7 +477,9 @@ impl AgentSessions {
     ///
     /// The ID of a record is the newest entry of its directory whose time
     /// is at or after its creation. An ID that another record holds is
-    /// not taken. A found ID stays in the record.
+    /// not taken. The records take their entries newest record first. An
+    /// older record thus never takes the entry of a newer session of its
+    /// directory. A found ID stays in the record.
     async fn learn_native_ids(
         &self,
         records: Vec<SessionRecord>,
@@ -502,7 +504,15 @@ impl AgentSessions {
                 .filter_map(|record| Some((record.agent.clone(), record.native_id.clone()?)))
                 .collect();
             let mut changed = false;
-            for record in records.iter_mut().filter(|record| wants_native_id(record)) {
+            // The newest record takes its entry first. An older record
+            // then takes the newest entry that is left.
+            let mut order: Vec<usize> = (0..records.len()).collect();
+            order.sort_by_key(|&index| std::cmp::Reverse(records[index].created));
+            for index in order {
+                let record = &mut records[index];
+                if !wants_native_id(record) {
+                    continue;
+                }
                 let Some(sessions) = saved.get(&record.agent) else {
                     continue;
                 };
@@ -1343,7 +1353,7 @@ impl AgentSessions {
     /// UTF-8 character edge, in order. The answer counts every byte that
     /// reached the pane. An `ended` record gives `session_ended`.
     async fn send(
-        &self,
+        self: &Arc<Self>,
         selector: &str,
         prompt: &[u8],
         paste: bool,
@@ -1372,7 +1382,11 @@ impl AgentSessions {
     /// A key of two writes waits the pause of its type between them. The
     /// key goes also when the agent runs no response. An `ended` record
     /// gives `session_ended`.
-    async fn interrupt(&self, selector: &str, flow: &FlowEntry) -> Result<AgentMsg, Refusal> {
+    async fn interrupt(
+        self: &Arc<Self>,
+        selector: &str,
+        flow: &FlowEntry,
+    ) -> Result<AgentMsg, Refusal> {
         let (record, session, keys) = self.running(selector).await?;
         let interrupt = keys.interrupt;
         self.write_keys(&session, interrupt.writes, interrupt.pause, flow)
@@ -1391,11 +1405,24 @@ impl AgentSessions {
     ///
     /// A record without a process reads `ended` and gives
     /// `session_ended`. No resume runs, so no key reaches a start dialog.
+    ///
+    /// The keys need no native session ID. A record can still miss its
+    /// ID. The call then starts the read of the stores, and it does not
+    /// wait for that read. A slow store thus holds no send and no
+    /// interrupt.
     async fn running(
-        &self,
+        self: &Arc<Self>,
         selector: &str,
     ) -> Result<(SessionRecord, String, launch::KeyTable), Refusal> {
-        let records = self.current().await?;
+        let records = self.reconcile().await?;
+        if records.iter().any(wants_native_id) {
+            let sessions = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(refusal) = sessions.current().await {
+                    tracing::debug!(code = %refusal.code, "agent session records did not update");
+                }
+            });
+        }
         let record = find(&records, selector)?.clone();
         let Some(session) = record
             .process

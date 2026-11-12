@@ -22,7 +22,8 @@
 //! `session list --format json` from `opencode-sessions.jsonl` of its
 //! state folder: one entry per line. It records the working folder and
 //! the arguments of each list call in `opencode-list-calls.txt`. A file
-//! `opencode-list.exit` holds another exit code of the list.
+//! `opencode-list.exit` holds another exit code of the list. A file
+//! `opencode-list.sleep` holds a wait in seconds before the answer.
 //!
 //! The store entry of a start carries the start time in milliseconds.
 //! The Codex rollout sits in a date folder below `sessions` of its home.
@@ -759,6 +760,10 @@ if [ "$1" = "--version" ]; then
 fi
 if [ "$type" = opencode ] && [ "$1" = session ] && [ "$2" = list ]; then
   printf '%s|%s\n' "$PWD" "$*" >> "$state/opencode-list-calls.txt"
+  if [ -f "$state/opencode-list.sleep" ]; then
+    read -r wait < "$state/opencode-list.sleep"
+    sleep "$wait"
+  fi
   if [ -f "$state/opencode-list.exit" ]; then
     read -r code < "$state/opencode-list.exit"
     exit "$code"

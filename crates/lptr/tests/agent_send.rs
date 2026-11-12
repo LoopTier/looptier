@@ -911,3 +911,68 @@ async fn no_log_line_holds_the_prompt_or_the_arguments() {
     }
     assert!(scanned >= 2, "the scan read the files of the data folders");
 }
+
+/// `send` and `interrupt` do not wait for the read of the native ID.
+///
+/// The list call of the OpenCode fake agent waits 8 s. The record of
+/// the session has no native ID yet. `send` exits 0 within 5 s, and so
+/// does `interrupt`. The keys of both reach the agent. Each command
+/// started a read of the store: the fake agent got a list call. After
+/// the wait is gone, `show` reads the native ID.
+///
+/// Falsification: let `running` of `agent_session.rs` wait for the read.
+/// `send` then takes 8 s, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_and_interrupt_do_not_wait_for_the_native_id_read() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let agent = "opencode-1";
+    start(&bench, agent, FakeType::Opencode, "task-1").await;
+    let state = bench.fakes.state_of(agent);
+    std::fs::write(state.join("opencode-list.sleep"), "8").expect("the wait of the list");
+
+    let (sent, took) = timed(
+        &bench,
+        &["agent", "session", "send", &prefix, "task-1", "slow store"],
+    )
+    .await;
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+    assert!(took < COMMAND_BOUND, "the send took {took:?}");
+    let (interrupted, took) = timed(
+        &bench,
+        &["agent", "session", "interrupt", &prefix, "task-1"],
+    )
+    .await;
+    assert_eq!(interrupted.code, 0, "{}", interrupted.stderr);
+    assert!(took < COMMAND_BOUND, "the interrupt took {took:?}");
+    let mut want = hex(b"slow store\r");
+    want.extend(hex(FakeType::Opencode.interrupt_key()));
+    assert!(
+        wait_until(WAIT_BOUND, || bench.fakes.keys(agent).len() >= want.len()),
+        "the keys arrive: {:?}",
+        bench.fakes.keys(agent)
+    );
+    let calls = std::fs::read_to_string(state.join("opencode-list-calls.txt")).unwrap_or_default();
+    assert!(
+        calls.lines().count() >= 1,
+        "the send started a read of the store"
+    );
+
+    std::fs::remove_file(state.join("opencode-list.sleep")).expect("the wait goes");
+    let deadline = Instant::now() + WAIT_BOUND;
+    loop {
+        let shown = bench
+            .on_controller(&["agent", "session", "show", &prefix, "task-1", "--json"])
+            .await;
+        assert_eq!(shown.code, 0, "{}", shown.stderr);
+        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+        if shown["native_id"].is_string() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "show reads the native ID: {shown}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
