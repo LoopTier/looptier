@@ -1642,19 +1642,22 @@ mod tests {
     /// A write to a pane whose shell ended gives an error and never hangs.
     ///
     /// The shell of the pane exits at once, so the slave end of the pty
-    /// closes. The case then writes 100 000 bytes to the pane. The pty
-    /// takes the bytes that fit its buffer. The next write gives a broken
-    /// pipe error within the bound.
+    /// closes. The case then writes up to 16 MiB to the pane. The pty
+    /// takes some bytes first. Their count is not fixed: it depends on
+    /// the timing of the kernel. Before the 16 MiB are out, a write gives
+    /// a broken pipe error, within the bound.
     ///
     /// The pane runs on a thread and a runtime of its own. A write loop
     /// that never yields would hold the runtime of the test too. The
     /// test thread waits for the answer of that thread with a bound.
     ///
-    /// Falsification: drop the `slave_closed` arm of `write_some`. The
-    /// write then loops for ever on a pty that takes no byte. No answer
-    /// comes within the bound, and the test goes RED.
+    /// Falsification: drop the closed check of `write_some`. No write
+    /// then gives a broken pipe error: the pty takes every byte, or the
+    /// write waits past the bound. The test goes RED.
     #[test]
     fn a_write_after_the_shell_exit_gives_an_error() {
+        /// The most bytes that the case writes: far more than a pty holds.
+        const WRITE_BYTES: usize = 16 * 1_048_576;
         let (answer, answered) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1666,7 +1669,7 @@ mod tests {
                 let mut pane = Pane::start(Path::new("/usr/bin/true"), dir.path(), 80, 24)
                     .expect("the pane must start");
                 pane.wait().await.expect("the shell must end");
-                let data = vec![b'z'; 100_000];
+                let data = vec![b'z'; WRITE_BYTES];
                 let mut written = 0;
                 while written < data.len() {
                     match pane.write_some(&data[written..]).await {
@@ -1681,8 +1684,12 @@ mod tests {
         let (written, error) = answered
             .recv_timeout(Duration::from_secs(10))
             .expect("the write to an ended pane must answer within the bound");
-        assert!(written < 100_000, "a closed pty takes {written} bytes");
-        assert_eq!(error, Some(io::ErrorKind::BrokenPipe));
+        assert_eq!(
+            error,
+            Some(io::ErrorKind::BrokenPipe),
+            "after {written} bytes"
+        );
+        assert!(written < WRITE_BYTES, "a closed pty takes {written} bytes");
     }
 
     /// A client whose attach waits when the shell ends gets the end of the
