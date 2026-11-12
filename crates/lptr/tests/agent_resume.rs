@@ -979,8 +979,16 @@ async fn list_all_adds_the_saved_sessions_of_each_layout() {
 /// shows one `running` session with a generated name and that native ID.
 /// `--all` shows no saved row for it. A second attach of the same
 /// form enters that session and starts no further process. An ID that
-/// the store does not hold exits 1 and starts nothing. The form without
-/// `--agent` exits 2 before any start.
+/// the store does not hold exits 1 with the `session_not_found` line and
+/// starts nothing. The form without `--agent` exits 2 before any start.
+/// The attach of the saved session prints no resume line: no record that
+/// read `ended` started again.
+///
+/// The store also holds a rollout whose name gives an ID with a leading
+/// `-`. It is no saved row, and an attach with that ID exits 1 with the
+/// `session_not_found` line. A second Agent has no store folder. An
+/// attach of the `@` form for it exits 1 with the `store_unreadable`
+/// line. That line names the Agent and the path.
 ///
 /// Falsification: let `start_saved` of `agent_session.rs` take the
 /// home in place of the directory of the saved entry. The script then starts in another folder, and the case
@@ -1002,6 +1010,72 @@ async fn attach_at_native_id_starts_a_new_session() {
         PLANTED_MILLIS,
     );
     let selector = format!("@{native}");
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
+    let not_found = english.get("error-agent-session-not-found");
+
+    // An ID that reads as an option is no entry of the store.
+    let option_id = "--dangerously-bypass-approvals-and-sandbox";
+    plant(
+        &bench,
+        FakeType::Codex,
+        option_id,
+        &saved_work.display().to_string(),
+        PLANTED_TIME,
+        PLANTED_MILLIS,
+    );
+    let listed = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all", "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    let saved_ids: Vec<&str> = listed["saved"]
+        .as_array()
+        .expect("the saved rows")
+        .iter()
+        .filter_map(|row| row["native_id"].as_str())
+        .collect();
+    assert_eq!(saved_ids, [native], "the option-like ID is no row");
+    let option = bench
+        .on_controller(&[
+            "agent",
+            "session",
+            "attach",
+            "--control",
+            &prefix,
+            &format!("@{option_id}"),
+            "--agent",
+            &agent,
+        ])
+        .await;
+    assert_eq!(option.code, 1, "{}", option.stderr);
+    assert!(option.stderr.contains(&not_found), "{}", option.stderr);
+
+    // An Agent whose store does not read.
+    let other = "codex-2";
+    bench.add(other, FakeType::Codex, Hup::Default).await;
+    let unreadable = bench
+        .on_controller(&[
+            "agent",
+            "session",
+            "attach",
+            "--control",
+            &prefix,
+            &selector,
+            "--agent",
+            other,
+        ])
+        .await;
+    assert_eq!(unreadable.code, 1, "{}", unreadable.stderr);
+    let store = field_folder(&bench, other, "codex-home").join("sessions");
+    let line = english.get2(
+        "msg-agent-store-warning",
+        "agent",
+        other,
+        "detail",
+        &store.display().to_string(),
+    );
+    assert!(unreadable.stderr.contains(&line), "{}", unreadable.stderr);
+    assert!(bench.fakes.starts(other).is_empty(), "nothing started");
 
     let without = bench
         .on_controller(&["agent", "session", "attach", &prefix, &selector])
@@ -1025,6 +1099,7 @@ async fn attach_at_native_id_starts_a_new_session() {
         ])
         .await;
     assert_eq!(unknown.code, 1, "{}", unknown.stderr);
+    assert!(unknown.stderr.contains(&not_found), "{}", unknown.stderr);
     assert!(bench.fakes.starts(&agent).is_empty(), "nothing started yet");
     assert!(
         bench.records()["sessions"]
@@ -1044,6 +1119,11 @@ async fn attach_at_native_id_starts_a_new_session() {
     assert_eq!(
         client.wait_exit(PTY_BOUND).and_then(|status| status.code()),
         Some(0)
+    );
+    assert!(
+        !client.raw_text().contains(RESUME_LINE),
+        "a saved session is a new session, with no resume line: {}",
+        client.raw_text()
     );
     assert_eq!(
         bench.fakes.last_args(&agent),
@@ -1247,6 +1327,243 @@ async fn list_all_keeps_the_newest_saved_sessions_of_an_agent() {
     let row = bench.row("0").await.expect("the new session");
     assert_eq!(row["state"], "running", "{row}");
     assert_eq!(row["native_id"], oldest, "{row}");
+}
+
+/// The rollouts of a Codex home, oldest first: the native ID and the
+/// path of each.
+///
+/// The fake agent wrote each rollout with its start time in the first
+/// line. The ID is the part of the file name after the time.
+fn rollouts_by_time(home: &Path) -> Vec<(String, PathBuf)> {
+    let mut found: Vec<(String, String, PathBuf)> = store_files(home)
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("the rollout");
+            let meta: serde_json::Value =
+                serde_json::from_str(text.lines().next().unwrap_or("")).expect("the first line");
+            let time = meta["payload"]["timestamp"]
+                .as_str()
+                .expect("the time of the rollout")
+                .to_string();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("the rollout name")
+                .to_string();
+            let id = name["rollout-".len() + 20..name.len() - ".jsonl".len()].to_string();
+            (time, id, path)
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, id, path)| (id, path)).collect()
+}
+
+/// Two sessions of one Agent in one directory each get their own native
+/// ID.
+///
+/// The session `first` starts, and then the session `second`, in the
+/// same directory. No command runs between the two starts. The store
+/// then holds one entry of each. The first list reads the store once.
+/// `first` holds the ID of the older entry, and `second` holds the ID of
+/// the newer one.
+///
+/// Falsification: let `learn_native_ids` walk the records oldest first.
+/// `first` then takes the newer entry, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_sessions_of_one_directory_get_their_own_ids() {
+    let bench = Bench::start().await;
+    let agent = agent_of(FakeType::Codex);
+    bench.add(&agent, FakeType::Codex, Hup::Default).await;
+    let work = bench.folder("shared-work");
+    bench.new_detached(&agent, "first", &work).await;
+    assert!(bench.fakes.wait_ready(&agent, 1, WAIT_BOUND));
+    bench.new_detached(&agent, "second", &work).await;
+    assert!(bench.fakes.wait_ready(&agent, 2, WAIT_BOUND));
+    let rollouts = rollouts_by_time(&field_folder(&bench, &agent, "codex-home"));
+    assert_eq!(rollouts.len(), 2, "one entry per session: {rollouts:?}");
+
+    let first = bench.row("first").await.expect("the first row");
+    let second = bench.row("second").await.expect("the second row");
+    assert_eq!(first["native_id"], rollouts[0].0.as_str(), "{first}");
+    assert_eq!(second["native_id"], rollouts[1].0.as_str(), "{second}");
+    assert_eq!(
+        record_of(&bench, "first").expect("the record")["native_id"],
+        rollouts[0].0.as_str()
+    );
+}
+
+/// A native ID that one record holds is left to that record.
+///
+/// The session `keeper` holds the ID of its store entry. The case then
+/// sets the time of that entry far ahead. The session `later` starts in
+/// the same directory, and its fake agent writes no store entry. The
+/// entry of `keeper` is now the newest one of the directory. Its time is
+/// after the start of `later`. `later` still gets no native ID, and
+/// `keeper` keeps its own.
+///
+/// Falsification: let `learn_native_ids` take an ID that another record
+/// holds. `later` then shows the ID of `keeper`, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_native_id_is_left_to_its_record() {
+    let bench = Bench::start().await;
+    let agent = agent_of(FakeType::Codex);
+    bench.add(&agent, FakeType::Codex, Hup::Default).await;
+    let work = bench.folder("shared-work");
+    bench.new_detached(&agent, "keeper", &work).await;
+    assert!(bench.fakes.wait_ready(&agent, 1, WAIT_BOUND));
+    let held = shown(&bench, "keeper").await["native_id"]
+        .as_str()
+        .expect("keeper holds its native ID")
+        .to_string();
+    let rollouts = rollouts_by_time(&field_folder(&bench, &agent, "codex-home"));
+    assert_eq!(rollouts.len(), 1);
+    assert_eq!(rollouts[0].0, held);
+    let directory = bench
+        .fakes
+        .last(&agent, "PWD")
+        .expect("the session directory");
+    std::fs::write(
+        &rollouts[0].1,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{directory}\",\"timestamp\":\"2099-01-01T00:00:00.000Z\"}}}}\n"
+        ),
+    )
+    .expect("the entry gets its new time");
+
+    std::fs::write(bench.fakes.state_of(&agent).join("no-store"), "").expect("the mark");
+    bench.new_detached(&agent, "later", &work).await;
+    assert!(bench.fakes.wait_ready(&agent, 2, WAIT_BOUND));
+    // The Agent gets one read per second, and its last read is recent.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let later = shown(&bench, "later").await;
+    assert!(later.get("native_id").is_none(), "{later}");
+    assert_eq!(shown(&bench, "keeper").await["native_id"], held.as_str());
+    let record = record_of(&bench, "later").expect("the record");
+    assert!(record.get("native_id").is_none(), "{record}");
+}
+
+/// The bound of a reader reaches `list --all` as a warning.
+///
+/// The Pi session folder holds 10 001 session files. The reader stops at
+/// 10 000 entries. `list --all --json` exits 0 with two warnings of the
+/// Agent. The first has the code `store_unreadable`, and its detail is
+/// the folder and `entry_bound`. The second names the 9 800 saved rows
+/// that the list leaves out. The list holds 200 saved rows. The table
+/// form prints the bound line on its error output.
+///
+/// Falsification: drop the bound warning of `records_and_saved` in
+/// `agent_session.rs`. The first warning then stays out, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_all_names_the_reader_bound() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let agent = agent_of(FakeType::Pi);
+    bench.add(&agent, FakeType::Pi, Hup::Default).await;
+    let folder = field_folder(&bench, &agent, "pi-sessions");
+    std::fs::create_dir_all(&folder).expect("the session folder");
+    for index in 0..10_001 {
+        std::fs::write(
+            folder.join(format!("{index:05}_s{index}.jsonl")),
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"s{index}\",\"timestamp\":\"{PLANTED_TIME}\",\"cwd\":\"/w\"}}\n"
+            ),
+        )
+        .expect("the session file writes");
+    }
+
+    let listed = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all", "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    let bound = format!("{} (entry_bound)", folder.display());
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([
+            { "agent": agent, "code": "store_unreadable", "detail": bound },
+            { "agent": agent, "code": "saved_left_out", "detail": "9800" },
+        ])
+    );
+    assert_eq!(saved_rows(&json).len(), 200);
+
+    let table = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all"])
+        .await;
+    assert_eq!(table.code, 0, "{}", table.stderr);
+    let line = lptr::i18n::Catalog::english().get2(
+        "msg-agent-store-warning",
+        "agent",
+        &agent,
+        "detail",
+        &bound,
+    );
+    assert!(table.stderr.contains(&line), "{}", table.stderr);
+}
+
+/// The saved rows of one `list --all` answer stop at 512 KiB.
+///
+/// The Codex store holds 150 saved sessions, and the directory of each
+/// has 4 000 bytes. All of them together pass 512 KiB. The list exits 0.
+/// Its saved rows are the newest ones, newest first, and their IPC form
+/// holds at most 512 KiB. One warning of the Agent names the count of
+/// the other rows.
+///
+/// Falsification: give `fit_saved` of `agent_session.rs` no bound. The
+/// list then holds 150 rows, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_all_stops_at_the_byte_bound() {
+    const PLANTED: usize = 150;
+    const BOUND: usize = 512 * 1024;
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let agent = agent_of(FakeType::Codex);
+    bench.add(&agent, FakeType::Codex, Hup::Default).await;
+    let directory = format!("/{}", "d".repeat(3_999));
+    for index in 0..PLANTED {
+        let offset = u64::try_from(index).expect("a small index");
+        plant(
+            &bench,
+            FakeType::Codex,
+            &format!("planted-{index:03}"),
+            &directory,
+            &format!("2026-11-01T10:{:02}:{:02}.000Z", offset / 60, offset % 60),
+            PLANTED_MILLIS + offset * 1_000,
+        );
+    }
+
+    let listed = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--all", "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    let rows: Vec<lptr_ipc::SavedSessionEntry> =
+        serde_json::from_value(json["saved"].clone()).expect("the saved rows");
+    let sizes: Vec<usize> = rows
+        .iter()
+        .map(|row| lptr_ipc::encode_body(row).expect("a row encodes").len())
+        .collect();
+    let total: usize = sizes.iter().sum();
+    assert!(total <= BOUND, "{total} bytes of saved rows");
+    assert!(
+        total + sizes[0] > BOUND,
+        "the next row does not fit: {total} bytes"
+    );
+    assert!(rows.len() < PLANTED, "{} rows", rows.len());
+    let ids: Vec<&str> = rows.iter().map(|row| row.native_id.as_str()).collect();
+    let newest: Vec<String> = (PLANTED - rows.len()..PLANTED)
+        .rev()
+        .map(|index| format!("planted-{index:03}"))
+        .collect();
+    assert_eq!(ids, newest, "the newest rows, newest first");
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([{
+            "agent": agent,
+            "code": "saved_left_out",
+            "detail": (PLANTED - rows.len()).to_string(),
+        }])
+    );
 }
 
 /// The restore of the mode of a folder at the end of a case.
