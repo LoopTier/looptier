@@ -4001,18 +4001,29 @@ mod tests {
     /// Each write of the session records gives one change of the record
     /// source. A snapshot covers the writes before it.
     ///
-    /// The record file of the Service gets one record. A subscription to
-    /// the record source reads one change with that record. A snapshot
-    /// after the write holds the row, and its marks cover that change.
-    /// The change of a second write is not covered: the view applies it.
+    /// The marks of a watch start first, so their floor is before the
+    /// write. The record file of the Service then gets one record. A
+    /// subscription to the record source reads one change with that
+    /// record. The floor does not cover it. The snapshot then reads the
+    /// row and takes the mark of the record source. Its marks now cover
+    /// that change. The change of a second write is not covered: the view
+    /// applies it.
     ///
-    /// Falsification: drop the hook of the record file in `Daemon::start`.
-    /// The subscription then reads no change, and the test goes RED.
+    /// Falsification: drop the mark of the record source in the snapshot.
+    /// The marks then do not cover the first write, and the test goes RED.
     #[tokio::test]
     async fn a_record_write_gives_one_change() {
         let tmp = tempfile::TempDir::new().expect("a data directory");
         let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
         let mut subscription = daemon.changes().subscribe(&[Source::AgentSessions]);
+        let own = AgentSessionListParams {
+            point: None,
+            agent: None,
+            all: false,
+            network: None,
+        };
+        let mut view = AgentSessionListView::new(encode_body(&own).expect("the params"));
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
         let store = daemon.agent_sessions().records();
         // The record has no process, so the snapshot marks nothing ended.
         let mut first = agent_record("0a1b2c3d", "5e55a001");
@@ -4033,14 +4044,16 @@ mod tests {
         };
         assert_eq!(records.as_slice(), std::slice::from_ref(&first));
         assert_eq!(event.change.source(), Source::AgentSessions);
+        assert!(
+            !marks.covers(&event),
+            "the floor of the marks is before the write"
+        );
 
-        let own = AgentSessionListParams {
-            point: None,
-            agent: None,
-            all: false,
-            network: None,
-        };
-        let (_, snapshot, marks) = agent_view(&daemon, &own).await.expect("the snapshot");
+        let body = view
+            .snapshot(&daemon, &mut marks)
+            .await
+            .expect("the snapshot");
+        let snapshot: AgentSessionListResult = decode_body(&body).expect("the session list");
         assert_eq!(snapshot.sessions.len(), 1, "{snapshot:?}");
         assert_eq!(snapshot.sessions[0].id, "0a1b2c3d");
         assert!(marks.covers(&event), "the snapshot shows the first write");
