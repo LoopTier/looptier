@@ -506,6 +506,11 @@ async fn interrupt_while_idle_exits_zero() {
     .await;
     assert_eq!(done.code, 0, "{}", done.stderr);
     assert!(took < COMMAND_BOUND, "{took:?}");
+    // The fake agent records the key a moment after the command.
+    assert!(
+        wait_until(WAIT_BOUND, || !bench.fakes.keys("pi-1").is_empty()),
+        "the key reaches the agent"
+    );
     assert_eq!(bench.fakes.keys("pi-1"), ["1b"]);
     std::thread::sleep(Duration::from_millis(300));
     let shown = bench
