@@ -1334,6 +1334,224 @@ impl Drop for ProcessBench {
     }
 }
 
+/// A revoke closes the attachment of its Controller and keeps the
+/// session.
+///
+/// Controller 0 starts `rv-1` and attaches one client. A second
+/// Controller holds a grant too. The Target revokes the grant of
+/// Controller 0. The client of Controller 0 ends within 5 s with exit 1
+/// and the line of the lost connection. The agent process runs on. The
+/// list of the second Controller reads `rv-1` as `running` with no
+/// attached client and the same process. The second Controller can
+/// attach to it. Controller 0 gets no list any more.
+///
+/// Falsification: drop the `close_flows_of` call of the revoke in
+/// `session_lifecycle.rs`. The client then stays attached, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_closes_the_attachment_and_keeps_the_session() {
+    let bench = Bench::start_with_controllers(2).await;
+    let prefix = bench.prefix();
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "rv-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let pid = bench.fakes.pid("codex-work").expect("the PID of the agent");
+    let errors = bench.folder("errors").join("rv-1.txt");
+    let control = ControlClient::spawn_logged(&bench, "rv-1", &errors);
+    assert_eq!(control.next_type().as_deref(), Some("attached"));
+    let attached = bench.row("rv-1").await.expect("the row");
+    assert_eq!(attached["attached"], 1, "{attached}");
+
+    let revoked_id = bench.fixture.controllers[0].device_id().full()[..12].to_string();
+    let asked = Instant::now();
+    let revoked = bench.on_target(&["grant", "revoke", &revoked_id]).await;
+    assert_eq!(revoked.code, 0, "{}", revoked.stderr);
+    let code = control.wait_exit(STOP_BOUND);
+    let took = asked.elapsed();
+    assert_eq!(code, Some(1), "the client ends with exit 1");
+    assert!(took < STOP_BOUND, "the client ends within 5 s: {took:?}");
+    let text = std::fs::read_to_string(&errors).expect("the error output");
+    let lost = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]).get("error-session-lost");
+    assert!(text.contains(&lost), "{text}");
+
+    assert!(common::holders::alive(pid), "the agent runs on");
+    let listed = bench
+        .on_controller_at(1, &["agent", "session", "list", &prefix, "--json"])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    let rows = listed["sessions"].as_array().expect("the rows");
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["name"], "rv-1");
+    assert_eq!(rows[0]["state"], "running", "{listed}");
+    assert_eq!(rows[0]["attached"], 0, "the attachment is closed: {listed}");
+    assert_eq!(rows[0]["pid"].as_i64(), Some(i64::from(pid)));
+    assert_eq!(rows[0]["id"], attached["id"]);
+    assert_eq!(bench.records()["sessions"][0]["state"], "running");
+    assert_eq!(bench.fakes.starts("codex-work").len(), 1, "one start");
+
+    let config = bench.config().display().to_string();
+    let mut second = PtyClient::spawn(
+        bench.fixture.controllers[1].dir(),
+        &["agent", "session", "attach", &prefix, "rv-1"],
+        &[(CONFIG_DIR_VAR, &config)],
+        80,
+        24,
+    );
+    assert!(
+        second.wait_text("ready", START_BOUND),
+        "the second Controller sees the screen: {}",
+        second.screen_text()
+    );
+    second.type_bytes(DETACH);
+    assert_eq!(
+        second.wait_exit(PTY_BOUND).and_then(|status| status.code()),
+        Some(0)
+    );
+
+    let refused = bench
+        .on_controller(&["agent", "session", "list", &prefix, "--json"])
+        .await;
+    assert_eq!(
+        refused.code, 1,
+        "the revoked Controller: {}",
+        refused.stderr
+    );
+}
+
+/// `agent remove` is refused while a session of the Agent runs.
+///
+/// The session `busy-1` of the Agent runs. The removal on the Target
+/// exits 1 with the `agent_busy` line, and the line names `busy-1`. The
+/// Agent stays in the registry, and the session runs on. After `agent
+/// session stop` the removal exits 0, and the registry holds no Agent.
+///
+/// A record that reads `ended` does not block a removal. The session of
+/// a second Agent ends on its stop key. Its record reads `ended`, and
+/// the removal of that Agent exits 0.
+///
+/// Falsification: give the removal a busy check that names no session.
+/// The first removal then exits 0, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_remove_is_refused_while_a_session_runs() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "busy-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let pid = bench.fakes.pid("codex-work").expect("the PID of the agent");
+
+    let refused = bench.on_target(&["agent", "remove", "codex-work"]).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    let line = english.get2("error-agent-busy", "id", "codex-work", "sessions", "busy-1");
+    assert!(refused.stderr.contains(&line), "{}", refused.stderr);
+    let remote = bench
+        .on_controller(&["agent", "remove", &prefix, "codex-work"])
+        .await;
+    assert_eq!(remote.code, 1, "{}", remote.stderr);
+    assert!(remote.stderr.contains(&line), "{}", remote.stderr);
+    let shown = bench.on_target(&["agent", "show", "codex-work"]).await;
+    assert_eq!(shown.code, 0, "the Agent stays: {}", shown.stderr);
+    assert!(common::holders::alive(pid), "the session runs on");
+    let row = bench.row("busy-1").await.expect("the row");
+    assert_eq!(row["state"], "running", "{row}");
+
+    let stopped = bench
+        .on_controller(&["agent", "session", "stop", &prefix, "busy-1"])
+        .await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    let removed = bench.on_target(&["agent", "remove", "codex-work"]).await;
+    assert_eq!(removed.code, 0, "{}", removed.stderr);
+    let gone = bench.on_target(&["agent", "show", "codex-work"]).await;
+    assert_eq!(gone.code, 1, "the Agent is gone: {}", gone.stdout_text());
+
+    // An ended record holds no process, so it blocks no removal.
+    bench.add("codex-two", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-two", "ended-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-two", 1, WAIT_BOUND));
+    let sent = bench
+        .on_controller(&["agent", "session", "send", &prefix, "ended-1", "/quit"])
+        .await;
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+    let ended = common::holders::wait_until(WAIT_BOUND, || {
+        bench.records()["sessions"]
+            .as_array()
+            .is_some_and(|records| {
+                records
+                    .iter()
+                    .any(|record| record["name"] == "ended-1" && record["state"] == "ended")
+            })
+    });
+    assert!(ended, "the record reads ended: {}", bench.records());
+    let removed = bench.on_target(&["agent", "remove", "codex-two"]).await;
+    assert_eq!(removed.code, 0, "{}", removed.stderr);
+}
+
+/// A removal right after a Service restart still finds the running
+/// session.
+///
+/// The Target runs as its own process, and `task-1` runs in the holder.
+/// After each restart the removal is the first command of the Target. No
+/// earlier command filled the mirror of the holder. The removal from the
+/// Controller exits 1 with the `agent_busy` line that names `task-1`. So
+/// does the removal on the Target itself, after a second restart. The
+/// Agent stays, and the session runs on. The Service tries the default
+/// port first, so the case carries the `lan_` prefix.
+///
+/// Falsification: drop the mirror refresh of a removal in `agent.rs`.
+/// The first removal then reads an empty mirror and exits 0, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_agent_remove_after_a_restart_is_refused() {
+    let mut bench = ProcessBench::start().await;
+    let pid = bench.fakes.pid("codex-work").expect("the PID");
+    let line = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]).get2(
+        "error-agent-busy",
+        "id",
+        "codex-work",
+        "sessions",
+        "task-1",
+    );
+
+    bench.restart();
+    let remote = bench
+        .run(&["agent", "remove", &bench.prefix, "codex-work"])
+        .await;
+    assert_eq!(
+        remote.code,
+        1,
+        "the first command after the restart: {}{}",
+        remote.stdout_text(),
+        remote.stderr
+    );
+    assert!(remote.stderr.contains(&line), "{}", remote.stderr);
+
+    bench.restart();
+    let local = run_in(
+        bench.target_dir.path(),
+        &bench.config,
+        &[],
+        &["agent", "remove", "codex-work"],
+    )
+    .await;
+    assert_eq!(
+        local.code,
+        1,
+        "the first command after the second restart: {}{}",
+        local.stdout_text(),
+        local.stderr
+    );
+    assert!(local.stderr.contains(&line), "{}", local.stderr);
+
+    assert!(common::holders::alive(pid), "the session runs on");
+    let row = bench.first_row().await.expect("the row");
+    assert_eq!(row["state"], "running", "{row}");
+    assert_eq!(row["agent"], "codex-work");
+}
+
 /// A Service restart keeps the Agent session listed and attachable.
 ///
 /// The Target runs as its own `lptr service run` process, with the

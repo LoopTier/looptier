@@ -238,7 +238,20 @@ pub(crate) async fn handle_command(daemon: &Arc<Daemon>, cmd: &str, params: &[u8
     if command.network.is_some() {
         return invalid(DETAIL_NETWORK);
     }
+    if matches!(command.request, AgentMsg::AgentRemove { .. }) {
+        refresh_for_removal(daemon.terminal()).await;
+    }
     serve_local(daemon.agent(), command.request).await
+}
+
+/// Bring the mirror of the holder up to date before a removal.
+///
+/// A removal reads the running sessions of its Agent in the mirror. The
+/// mirror of a new Service is empty until a read fills it. Without this
+/// call, a removal right after a Service start would pass while a
+/// session of the Agent runs.
+pub(crate) async fn refresh_for_removal(terminal: &crate::process::terminal::TerminalService) {
+    terminal.refresh_mirror().await;
 }
 
 /// Serve one request from the own registry.

@@ -433,7 +433,18 @@ impl AgentBench {
 
     /// Start the bench with a holder of one protocol range.
     pub async fn start_with_range(range: Option<&str>) -> Self {
-        let fixture = Fixture::start(1).await;
+        Self::start_with(1, range).await
+    }
+
+    /// Start the bench with a number of Controllers. Each one holds a
+    /// grant of the Target.
+    pub async fn start_with_controllers(controllers: usize) -> Self {
+        Self::start_with(controllers, None).await
+    }
+
+    /// Start the Services, the home, and the holder.
+    async fn start_with(controllers: usize, range: Option<&str>) -> Self {
+        let fixture = Fixture::start(controllers).await;
         let guard = HolderGuard {
             data_dir: fixture.target.dir().to_path_buf(),
         };
@@ -475,7 +486,18 @@ impl AgentBench {
 
     /// Run one command on the Controller.
     pub async fn on_controller(&self, args: &[&str]) -> Output {
-        run_in(self.fixture.controllers[0].dir(), &self.config(), &[], args).await
+        self.on_controller_at(0, args).await
+    }
+
+    /// Run one command on the Controller of an index.
+    pub async fn on_controller_at(&self, index: usize, args: &[&str]) -> Output {
+        run_in(
+            self.fixture.controllers[index].dir(),
+            &self.config(),
+            &[],
+            args,
+        )
+        .await
     }
 
     /// Register one Agent of the fixture on the Target, and answer the
@@ -680,6 +702,23 @@ impl ControlClient {
             }
         }
         false
+    }
+
+    /// Wait for the end of the client with no detach, within a bound.
+    ///
+    /// The answer is the exit code. A client that still runs at the
+    /// bound is killed, and the answer is nothing.
+    pub fn wait_exit(mut self, bound: Duration) -> Option<i32> {
+        let deadline = Instant::now() + bound;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        None
     }
 
     /// Close the input, which detaches, and wait for the exit code.

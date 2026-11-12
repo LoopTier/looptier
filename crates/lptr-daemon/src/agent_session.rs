@@ -1826,7 +1826,10 @@ pub(crate) fn serve_stream(
             }
             // The registry part reads the body again. It also answers a
             // body that breaks a bound, and it reports a violation.
-            _ => {
+            decoded => {
+                if matches!(decoded, Ok(AgentMsg::AgentRemove { .. })) {
+                    crate::agent::refresh_for_removal(&sessions.terminal).await;
+                }
                 drop(flow);
                 let short_id = controller.short_id.clone();
                 let files_controller = lptr_cap_files::files_msg::ControllerInfo {
