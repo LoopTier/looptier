@@ -21,6 +21,10 @@ use common::services::Output;
 /// The bound of one wait of a case.
 const WAIT_BOUND: Duration = Duration::from_secs(20);
 
+/// The bound of the end of a git call that passed its bound. The child
+/// of the fake git sleeps much longer.
+const STOP_BOUND: Duration = Duration::from_secs(5);
+
 /// The Agent of every case.
 const AGENT: &str = "codex-work";
 
@@ -46,7 +50,7 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES=
 /// A fake git with one call that hangs. It runs no real git.
 ///
 /// The file `hang` names one git command. That call starts a child and
-/// waits 20 s. It writes both process IDs to the file `pids`. The other
+/// waits 300 s. It writes both process IDs to the file `pids`. The other
 /// calls answer a clean tree on `main` with the branches `main` and
 /// `work`.
 const HANGING_GIT: &str = r#"#!/bin/sh
@@ -54,7 +58,7 @@ PATH=/usr/bin:/bin
 here='@HERE@'
 shift 2
 if [ "$1" = "$(cat "$here/hang")" ]; then
-  sleep 20 &
+  sleep 300 &
   echo $! >> "$here/pids"
   echo $$ >> "$here/pids"
   wait
@@ -264,6 +268,20 @@ fn take_pids(bin: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(bin.join("pids")).unwrap_or_default();
     let _ = std::fs::remove_file(bin.join("pids"));
     text.lines().map(str::to_string).collect()
+}
+
+/// Whether every process of a hung call ends within [`STOP_BOUND`].
+///
+/// A process that is left gets SIGKILL here, so no case leaves one on
+/// the host. The answer is then false.
+fn hung_call_ended(pids: &[String]) -> bool {
+    let gone = common::holders::wait_until(STOP_BOUND, || pids.iter().all(|pid| !alive(pid)));
+    for pid in pids.iter().filter(|pid| alive(pid)) {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", pid])
+            .status();
+    }
+    gone
 }
 
 /// A start with `--branch work` checks the branch out, and a start
@@ -536,7 +554,7 @@ async fn an_absent_git_names_itself() {
     let pids = take_pids(&hanging);
     assert_eq!(pids.len(), 2, "the fake git and its child: {pids:?}");
     assert!(
-        common::holders::wait_until(WAIT_BOUND, || pids.iter().all(|pid| !alive(pid))),
+        hung_call_ended(&pids),
         "the hung status call left a process: {pids:?}"
     );
 
@@ -554,7 +572,7 @@ async fn an_absent_git_names_itself() {
     let pids = take_pids(&hanging);
     assert_eq!(pids.len(), 2, "the fake git and its child: {pids:?}");
     assert!(
-        common::holders::wait_until(WAIT_BOUND, || pids.iter().all(|pid| !alive(pid))),
+        hung_call_ended(&pids),
         "the hung checkout left a process: {pids:?}"
     );
 
