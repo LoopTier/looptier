@@ -1090,3 +1090,94 @@ async fn send_and_interrupt_do_not_wait_for_the_native_id_read() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
+
+/// One native ID read of an Agent runs at a time.
+///
+/// The list call of the OpenCode fake agent waits 8 s and then exits 1.
+/// The record of the session has no native ID. Four commands follow,
+/// `send` and `interrupt` in turn, 1.2 s apart. Each one comes more than
+/// one second after the one before, and each exits 0 within 5 s. The fake
+/// agent got one list call in that time: the read of the first command
+/// still runs. That read then ends with its debug line. The wait and the
+/// exit code go. `show` starts a second list call and reads the native
+/// ID. The end of a read thus frees its Agent for the next one.
+///
+/// Falsification: let `current` of `agent_session.rs` start a read while
+/// one runs. The fake agent then gets four list calls, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_native_id_read_of_an_agent_runs_at_a_time() {
+    const READ_FAILED: &str = "agent store read failed";
+    let sink = LogSink::install_with("info,lptr_daemon=debug");
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let agent = "opencode-1";
+    let state = bench.fakes.state_of(agent);
+    std::fs::create_dir_all(&state).expect("the state folder");
+    // The wait is there before the first read, so no read finds the ID.
+    std::fs::write(state.join("opencode-list.sleep"), "8").expect("the wait of the list");
+    std::fs::write(state.join("opencode-list.exit"), "1").expect("the exit code of the list");
+    start(&bench, agent, FakeType::Opencode, "task-1").await;
+    let list_calls = || {
+        std::fs::read_to_string(state.join("opencode-list-calls.txt"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert!(
+        bench.records()["sessions"][0].get("native_id").is_none(),
+        "the record has no native ID: {}",
+        bench.records()
+    );
+    // A read of the start can still run. The first command comes after
+    // its gap.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let before = list_calls();
+    let running_before = before - sink.lines_with(READ_FAILED).len();
+    assert!(
+        running_before <= 1,
+        "{before} list calls before the commands"
+    );
+
+    for index in 0..4 {
+        if index > 0 {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+        }
+        let args: Vec<&str> = if index % 2 == 0 {
+            vec!["agent", "session", "send", &prefix, "task-1", "x"]
+        } else {
+            vec!["agent", "session", "interrupt", &prefix, "task-1"]
+        };
+        let (done, took) = timed(&bench, &args).await;
+        assert_eq!(done.code, 0, "command {index}: {}", done.stderr);
+        assert!(took < COMMAND_BOUND, "command {index} took {took:?}");
+    }
+    // The commands add one list call, unless a read of the start still
+    // runs.
+    let during = list_calls();
+    assert_eq!(
+        during,
+        before + 1 - running_before,
+        "one read runs at a time: {before} list calls before, {during} after"
+    );
+
+    // The running read ends at its exit code, with one debug line.
+    assert!(
+        wait_until(WAIT_BOUND, || sink.lines_with(READ_FAILED).len() == during),
+        "each read ended: {:?}",
+        sink.lines_with(READ_FAILED)
+    );
+    std::fs::remove_file(state.join("opencode-list.sleep")).expect("the wait goes");
+    std::fs::remove_file(state.join("opencode-list.exit")).expect("the exit code goes");
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let shown = bench
+        .on_controller(&["agent", "session", "show", &prefix, "task-1", "--json"])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+    assert!(
+        shown["native_id"].is_string(),
+        "a new read gives the native ID: {shown}"
+    );
+    assert_eq!(list_calls(), during + 1, "the show ran one more list call");
+}

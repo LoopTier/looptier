@@ -115,6 +115,37 @@ pub const MAX_SAVED_ROWS: usize = 200;
 /// the IPC reply. The reply of a list has a cap of 1 MiB.
 pub const MAX_SAVED_BYTES: usize = 512 * 1024;
 
+/// The native ID reads of the stores of the Agents.
+#[derive(Debug, Default)]
+struct NativeReads {
+    /// The start time of the last read of the store of each Agent.
+    started: HashMap<String, Instant>,
+    /// The Agents whose native ID read still runs.
+    running: HashSet<String>,
+}
+
+/// The mark of one native ID read that runs. The drop removes the mark.
+///
+/// The task of the read holds the mark. The mark thus goes at the end of
+/// that task, also when the caller of the read went away before.
+#[derive(Debug)]
+struct RunningRead {
+    /// The reads of the Service.
+    reads: Arc<Mutex<NativeReads>>,
+    /// The Agent ID.
+    agent: String,
+}
+
+impl Drop for RunningRead {
+    fn drop(&mut self) {
+        self.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .running
+            .remove(&self.agent);
+    }
+}
+
 /// What a read of the stores serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoreUse {
@@ -245,8 +276,9 @@ pub struct AgentSessions {
     terminal: Arc<TerminalService>,
     /// The data folder of the Service.
     data_dir: PathBuf,
-    /// The time of the last native ID read of the store of each Agent.
-    native_reads: Mutex<HashMap<String, Instant>>,
+    /// The native ID reads of the stores: the last start per Agent, and
+    /// the reads that run.
+    native_reads: Arc<Mutex<NativeReads>>,
     /// The task that follows the mirror of the holder, once it runs.
     follower: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -271,7 +303,7 @@ impl AgentSessions {
             agent,
             terminal,
             data_dir: data_dir.to_path_buf(),
-            native_reads: Mutex::new(HashMap::new()),
+            native_reads: Arc::new(Mutex::new(NativeReads::default())),
             follower: Mutex::new(None),
         }
     }
@@ -424,8 +456,9 @@ impl AgentSessions {
     ///
     /// The call marks the ended records first. It then reads the store
     /// of each Agent that has a record without a native session ID. One
-    /// Agent gets at most one such read per [`NATIVE_READ_GAP`]. The read
-    /// of an OpenCode store lists the directories of those records alone.
+    /// Agent gets at most one such read per [`NATIVE_READ_GAP`]. It gets
+    /// no new read while one of its native ID reads runs. The read of an
+    /// OpenCode store lists the directories of those records alone.
     async fn current(&self) -> Result<Vec<SessionRecord>, Refusal> {
         let records = self.reconcile().await?;
         let agents: Vec<String> = {
@@ -436,10 +469,14 @@ impl AgentSessions {
             let mut agents: Vec<String> = Vec::new();
             for record in records.iter().filter(|record| wants_native_id(record)) {
                 let recent = reads
+                    .started
                     .get(&record.agent)
                     .is_some_and(|last| last.elapsed() < NATIVE_READ_GAP);
-                if !recent && !agents.contains(&record.agent) {
-                    reads.insert(record.agent.clone(), Instant::now());
+                // The mark of this call also keeps an Agent from a second
+                // place in the list.
+                if !recent && !reads.running.contains(&record.agent) {
+                    reads.started.insert(record.agent.clone(), Instant::now());
+                    reads.running.insert(record.agent.clone());
                     agents.push(record.agent.clone());
                 }
             }
@@ -448,16 +485,27 @@ impl AgentSessions {
         if agents.is_empty() {
             return Ok(records);
         }
+        // The lock is free here: the drop of a mark takes it.
+        let marks: HashMap<String, RunningRead> = agents
+            .into_iter()
+            .map(|agent| {
+                let mark = RunningRead {
+                    reads: Arc::clone(&self.native_reads),
+                    agent: agent.clone(),
+                };
+                (agent, mark)
+            })
+            .collect();
         let entries: Vec<AgentEntry> = self
             .agent
             .entries()
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|entry| agents.contains(&entry.id))
+            .filter(|entry| marks.contains_key(&entry.id))
             .collect();
         let reads = self
-            .read_stores(entries, &records, StoreUse::NativeIds)
+            .read_stores(entries, &records, StoreUse::NativeIds, marks)
             .await;
         self.learn_native_ids(records, &reads).await
     }
@@ -469,15 +517,22 @@ impl AgentSessions {
     /// the native IDs names the directories of the records that miss
     /// their ID. A read for the saved sessions names every directory of
     /// the records of the Agent.
+    ///
+    /// `marks` holds the mark of each native ID read of the call. The
+    /// task of a read takes the mark of its Agent and holds it to its
+    /// end. A mark without an entry goes at once: its Agent gets no read.
+    /// A read for the saved sessions has no mark.
     async fn read_stores(
         &self,
         entries: Vec<AgentEntry>,
         records: &[SessionRecord],
         store_use: StoreUse,
+        mut marks: HashMap<String, RunningRead>,
     ) -> Vec<(AgentEntry, Result<StoreRead, StoreError>)> {
         let tasks: Vec<_> = entries
             .into_iter()
             .map(|entry| {
+                let mark = marks.remove(&entry.id);
                 let wanted = |record: &SessionRecord| match store_use {
                     StoreUse::NativeIds => wants_native_id(record),
                     StoreUse::Saved => true,
@@ -488,6 +543,7 @@ impl AgentSessions {
                     record_directories(records, &entry.id, wanted),
                 );
                 tokio::spawn(async move {
+                    let _mark = mark;
                     let read = match store_use {
                         StoreUse::NativeIds => stores::read_for_native_ids(&entry, &env).await,
                         StoreUse::Saved => stores::read(&entry, &env).await,
@@ -496,6 +552,7 @@ impl AgentSessions {
                 })
             })
             .collect();
+        drop(marks);
         let mut reads = Vec::with_capacity(tasks.len());
         for task in tasks {
             // A read task that ended without its answer gives no store.
@@ -1057,7 +1114,12 @@ impl AgentSessions {
             return Err(Refusal::code(ERR_NO_RESUME_FORM));
         }
         let mut reads = self
-            .read_stores(vec![entry.clone()], records, StoreUse::Saved)
+            .read_stores(
+                vec![entry.clone()],
+                records,
+                StoreUse::Saved,
+                HashMap::new(),
+            )
             .await;
         let read = match reads.pop() {
             Some((_, read)) => read?,
@@ -1230,10 +1292,12 @@ impl AgentSessions {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             for entry in &entries {
-                reads.insert(entry.id.clone(), Instant::now());
+                reads.started.insert(entry.id.clone(), Instant::now());
             }
         }
-        let reads = self.read_stores(entries, &records, StoreUse::Saved).await;
+        let reads = self
+            .read_stores(entries, &records, StoreUse::Saved, HashMap::new())
+            .await;
         let records = self.learn_native_ids(records, &reads).await?;
         let mut saved = Vec::new();
         let mut warnings = Vec::new();
@@ -1460,7 +1524,8 @@ impl AgentSessions {
     /// The keys need no native session ID. A record can still miss its
     /// ID. The call then starts the read of the stores, and it does not
     /// wait for that read. A slow store thus holds no send and no
-    /// interrupt.
+    /// interrupt. While a native ID read of an Agent runs, the call
+    /// starts no new read of its store (see [`AgentSessions::current`]).
     async fn running(
         self: &Arc<Self>,
         selector: &str,
