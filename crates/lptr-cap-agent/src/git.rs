@@ -12,7 +12,8 @@
 //!
 //! 1. `git -C <dir> rev-parse --is-inside-work-tree`: the answer `false`,
 //!    or the git text "not a git repository", gives
-//!    [`GitError::NotAGitTree`].
+//!    [`GitError::NotAGitTree`]. The match of the text ignores the case:
+//!    an old git starts it with a capital letter.
 //! 2. `git -C <dir> status --porcelain --untracked-files=no`: any output
 //!    gives [`GitError::TreeDirty`]. An untracked file does not count.
 //! 3. `git -C <dir> for-each-ref --format=%(refname:lstrip=2)
@@ -80,7 +81,7 @@ const BRANCH_SEPARATOR: &str = ", ";
 const OPTION_PREFIX: char = '-';
 
 /// The text of git for a directory outside every repository, in the C
-/// locale.
+/// locale, in lower case. The match ignores the case of the git text.
 const TEXT_NOT_A_REPOSITORY: &str = "not a git repository";
 
 /// The variables of the Service that no call gets. Each one points git
@@ -303,7 +304,7 @@ impl Git {
             .map_err(|error| error.refusal(Call::RevParse))?;
         if !inside.status.success() {
             let text = failure_text(&inside);
-            if text.contains(TEXT_NOT_A_REPOSITORY) {
+            if text.to_ascii_lowercase().contains(TEXT_NOT_A_REPOSITORY) {
                 return Err(GitError::NotAGitTree);
             }
             return Err(Call::RevParse.failed(&text));
@@ -512,11 +513,12 @@ mod tests {
     ///
     /// `rev-parse` answers `true`. With the file `plain` it fails with the
     /// text of git for a folder outside a repository. With the file
-    /// `owner` it fails with another text, and with the file `bare` it
-    /// answers `false`. `status` prints the file `status`, and it fails
-    /// with the file `broken`. `for-each-ref` prints `main` and `work`,
-    /// and `branch` prints `main`. `checkout` fails with one line when the
-    /// file `refuse` exists.
+    /// `plain-old` it fails with that text as an old git writes it. With
+    /// the file `owner` it fails with another text, and with the file
+    /// `bare` it answers `false`. `status` prints the file `status`, and
+    /// it fails with the file `broken`. `for-each-ref` prints `main` and
+    /// `work`, and `branch` prints `main`. `checkout` fails with one line
+    /// when the file `refuse` exists.
     ///
     /// Each call adds its command and its `LC_ALL` to the file `locales`.
     ///
@@ -559,6 +561,7 @@ fi
 case "$1" in
   rev-parse)
     if [ -f "$here/plain" ]; then echo 'fatal: not a git repository (or any of the parent directories): .git' >&2; exit 128; fi
+    if [ -f "$here/plain-old" ]; then echo 'fatal: Not a git repository (or any of the parent directories): .git' >&2; exit 128; fi
     if [ -f "$here/owner" ]; then echo 'fatal: detected dubious ownership in repository' >&2; exit 128; fi
     if [ -f "$here/bare" ]; then echo false; exit 0; fi
     echo true ;;
@@ -901,6 +904,32 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES=
         assert_eq!(GitError::Unavailable.code(), "git_unavailable");
         assert_eq!(GitError::Unavailable.detail(), None);
         assert_eq!(absent.current_branch(&dir).await, None);
+    }
+
+    /// The text of an old git for a folder outside a repository gives
+    /// `not_a_git_tree` too.
+    ///
+    /// A git before 2.17 starts the text with a capital letter: "Not a
+    /// git repository". The first call of the fake git fails with that
+    /// text. The step gives `not_a_git_tree` and runs no later call.
+    ///
+    /// Falsification: match the text with its case. The step then gives
+    /// `checkout_failed` with the git text, and the test goes RED.
+    #[tokio::test]
+    async fn the_text_of_an_old_git_is_no_git_tree() {
+        let (_dir, root) = root();
+        let (bin, calls) = fake_git(&root);
+        let git = Git::new(Some(bin.clone().into_os_string()));
+        std::fs::write(bin.join("plain-old"), "").expect("the mark of the old text");
+        assert_eq!(
+            git.check_out(&root.join("tree"), "work").await,
+            Err(GitError::NotAGitTree)
+        );
+        assert_eq!(
+            calls_of(&calls).len(),
+            1,
+            "the step stops at the first call"
+        );
     }
 
     /// A branch name that starts with `-` is refused before any call.
