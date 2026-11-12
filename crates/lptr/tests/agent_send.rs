@@ -725,3 +725,189 @@ async fn a_send_to_an_agent_that_reads_nothing_reads_input_stalled() {
         .await;
     assert_eq!(stopped.code, 0, "{}", stopped.stderr);
 }
+
+/// Every file below a folder, with its bytes. A file that does not read
+/// gives no bytes.
+fn files_below(folder: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(next) = folders.pop() {
+        for item in std::fs::read_dir(&next).into_iter().flatten().flatten() {
+            let path = item.path();
+            let Ok(kind) = item.file_type() else { continue };
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                files.push((path, bytes));
+            }
+        }
+    }
+    files
+}
+
+/// Whether a run of bytes holds a text.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    bytes
+        .windows(text.len())
+        .any(|window| window == text.as_bytes())
+}
+
+/// No log line holds the prompt, an argument, a variable value, or the
+/// native ID. The record file holds none of the first three.
+///
+/// The Agent has the Advanced argument `secret-arg`. Its Advanced
+/// variable is the marker variable of the fake agent, with the value
+/// `secret-value`. The log of both Services is captured
+/// at the trace level. The case runs `new -d`, `send "secret-prompt"`,
+/// `interrupt`, a control attach of two seconds, and `stop`.
+///
+/// The fake agent got the argument and the variable, so both were in
+/// use. No log line holds the prompt, the argument, the value, or the
+/// native ID of the session. The debug log holds one line each for the
+/// start, the send, the interrupt, and the end. The send line names 14
+/// bytes: the prompt and the Enter key.
+///
+/// `agent-sessions.json` has mode 0600 while the session runs. It holds
+/// the native ID, and it holds no prompt, no argument, and no value. No
+/// file of the two data folders holds the prompt. The registry file
+/// `agents.json` alone holds the argument and the value: it is the entry
+/// of the Agent.
+///
+/// Falsification: add the prompt bytes to the debug line of a send in
+/// `agent_session.rs`. A log line then holds `secret-prompt`, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_log_line_holds_the_prompt_or_the_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    const PROMPT: &str = "secret-prompt";
+    const ARGUMENT: &str = "secret-arg";
+    const VALUE: &str = "secret-value";
+    let sink = LogSink::install_with("trace");
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let agent = "codex-secret";
+    let script = bench.fakes.write(agent, FakeType::Codex, Hup::Default);
+    let home = bench.folder("codex-secret-home");
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            agent,
+            "--type",
+            "codex",
+            "--name",
+            "Secret",
+            "--exec",
+            &script.display().to_string(),
+            "--codex-home",
+            &home.display().to_string(),
+            "--arg",
+            ARGUMENT,
+            "--env",
+            &format!("LPTR_FAKE_MARK={VALUE}"),
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    let work = bench.folder("secret-work");
+    bench.new_detached(agent, "task-1", &work).await;
+    assert!(bench.fakes.wait_ready(agent, 1, WAIT_BOUND), "it starts");
+    assert!(
+        bench.fakes.last_args(agent).contains(&ARGUMENT.to_string()),
+        "the agent got the argument: {:?}",
+        bench.fakes.last_args(agent)
+    );
+    assert_eq!(
+        bench.fakes.last(agent, "LPTR_FAKE_MARK").as_deref(),
+        Some(VALUE),
+        "the agent got the variable"
+    );
+
+    let sent = bench
+        .on_controller(&["agent", "session", "send", &prefix, "task-1", PROMPT])
+        .await;
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+    assert_eq!(sent.stdout_text().trim(), "sent 14 bytes");
+    let interrupted = bench
+        .on_controller(&["agent", "session", "interrupt", &prefix, "task-1"])
+        .await;
+    assert_eq!(interrupted.code, 0, "{}", interrupted.stderr);
+    let control = ControlClient::spawn(&bench, "task-1");
+    assert_eq!(control.next_type().as_deref(), Some("attached"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(control.detach(), Some(0));
+    let shown = bench
+        .on_controller(&["agent", "session", "show", &prefix, "task-1", "--json"])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+    let native = shown["native_id"]
+        .as_str()
+        .expect("the session holds its native ID")
+        .to_string();
+
+    // The record file, while the session runs.
+    let records = bench.fixture.target.dir().join("agent-sessions.json");
+    let mode = std::fs::metadata(&records)
+        .expect("the record file")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "the mode of the record file");
+    let text = std::fs::read_to_string(&records).expect("the record file reads");
+    assert!(text.contains(&native), "the record holds the native ID");
+    for secret in [PROMPT, ARGUMENT, VALUE] {
+        assert!(!text.contains(secret), "the record file holds {secret}");
+    }
+
+    let stopped = bench
+        .on_controller(&["agent", "session", "stop", &prefix, "task-1"])
+        .await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+
+    // The logs of both Services.
+    for secret in [PROMPT, ARGUMENT, VALUE, native.as_str()] {
+        let lines = sink.lines_with(secret);
+        assert!(lines.is_empty(), "a log line holds {secret}: {lines:?}");
+    }
+    assert!(
+        !sink.lines_with("lptr_daemon").is_empty(),
+        "the capture holds the lines of the Service"
+    );
+    for (what, count) in [
+        ("agent session start", 1),
+        ("agent session send", 1),
+        ("agent session interrupt", 1),
+        ("agent session end", 1),
+    ] {
+        let lines = sink.lines_with(what);
+        assert_eq!(lines.len(), count, "{what}: {lines:?}");
+    }
+    let send_line = &sink.lines_with("agent session send")[0];
+    assert!(send_line.contains("bytes=14"), "{send_line}");
+    assert!(sink.lines_with("agent session resume").is_empty());
+
+    // The files of the two data folders.
+    let registry = bench.fixture.target.dir().join("agents.json");
+    let mut scanned = 0;
+    for folder in [
+        bench.fixture.target.dir(),
+        bench.fixture.controllers[0].dir(),
+    ] {
+        for (path, bytes) in files_below(folder) {
+            scanned += 1;
+            assert!(
+                !holds(&bytes, PROMPT),
+                "{} holds the prompt",
+                path.display()
+            );
+            if path == registry {
+                assert!(holds(&bytes, ARGUMENT) && holds(&bytes, VALUE));
+                continue;
+            }
+            for secret in [ARGUMENT, VALUE] {
+                assert!(!holds(&bytes, secret), "{} holds {secret}", path.display());
+            }
+        }
+    }
+    assert!(scanned >= 2, "the scan read the files of the data folders");
+}

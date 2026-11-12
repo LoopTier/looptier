@@ -407,7 +407,8 @@ fn a_planted_stopped_tailscale_profile_reads_stopped() {
 /// A Service of this build has the fake `codex` alone on its `PATH`.
 /// `agent add`, `agent list`, and `agent remove` each exit 0. The list
 /// reads `available`. The file holds the entry after the add and no
-/// entry after the removal.
+/// entry after the removal. `agent session list` answers the empty list
+/// with exit 0, as a line and as JSON.
 ///
 /// Falsification: let the agent provider depend on an overlay feature.
 /// The commands then meet no flow on this build, and the test goes RED.
@@ -444,6 +445,19 @@ fn agent_commands_on_a_local_only_build() {
         row.starts_with("a-1") && row.contains(" available "),
         "the list reads available: {out}"
     );
+    let sessions = agent(&["session", "list"]);
+    assert_eq!(sessions.status.code(), Some(0), "{sessions:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&sessions.stdout).trim_end(),
+        lptr::i18n::Catalog::english().get("msg-agent-session-list-empty"),
+        "the empty list line"
+    );
+    let sessions = agent(&["session", "list", "--json"]);
+    assert_eq!(sessions.status.code(), Some(0), "{sessions:?}");
+    let document: serde_json::Value =
+        serde_json::from_slice(&sessions.stdout).expect("the list is one JSON document");
+    assert_eq!(document["sessions"], serde_json::json!([]));
+    assert_eq!(document["saved"], serde_json::json!([]));
     let removed = agent(&["remove", "a-1"]);
     assert_eq!(removed.status.code(), Some(0), "{removed:?}");
     assert!(

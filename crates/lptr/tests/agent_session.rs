@@ -1334,6 +1334,86 @@ impl Drop for ProcessBench {
     }
 }
 
+/// The exit codes of the session commands.
+///
+/// Four usage errors exit 2 with their line, and none starts a session.
+/// They are `new` with a bad name, `send` with a prompt and `--stdin`,
+/// `attach @x` without `--agent`, and `list --watch --all`. `send` to a
+/// session that does not exist exits 1 with the `session_not_found` line
+/// of an Agent session.
+///
+/// Falsification: let `send` take a prompt with `--stdin`. The second
+/// command then reaches the Target and exits 1, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exit_codes_of_the_session_commands() {
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
+    let work = bench.folder("work").display().to_string();
+
+    let bad_name = bench
+        .on_controller(&[
+            "agent",
+            "session",
+            "new",
+            &prefix,
+            "--agent",
+            "codex-work",
+            "--cwd",
+            &work,
+            "--name",
+            "a:b",
+            "-d",
+        ])
+        .await;
+    assert_eq!(bad_name.code, 2, "{}", bad_name.stderr);
+    assert!(bad_name.stderr.contains("--name"), "{}", bad_name.stderr);
+
+    let both = bench
+        .on_controller(&[
+            "agent", "session", "send", &prefix, "task-1", "x", "--stdin",
+        ])
+        .await;
+    assert_eq!(both.code, 2, "{}", both.stderr);
+    let line = english.get("usage-agent-session-prompt-both");
+    assert!(both.stderr.contains(&line), "{}", both.stderr);
+
+    let native = bench
+        .on_controller(&["agent", "session", "attach", &prefix, "@x"])
+        .await;
+    assert_eq!(native.code, 2, "{}", native.stderr);
+    let line = english.get("usage-agent-session-native-agent");
+    assert!(native.stderr.contains(&line), "{}", native.stderr);
+
+    let watch_all = bench
+        .on_target(&["agent", "session", "list", "--watch", "--all"])
+        .await;
+    assert_eq!(watch_all.code, 2, "{}", watch_all.stderr);
+    let line = english.get("usage-agent-session-watch-all");
+    assert!(watch_all.stderr.contains(&line), "{}", watch_all.stderr);
+
+    let unknown = bench
+        .on_controller(&["agent", "session", "send", &prefix, "no-such", "x"])
+        .await;
+    assert_eq!(unknown.code, 1, "{}", unknown.stderr);
+    let line = english.get("error-agent-session-not-found");
+    assert!(unknown.stderr.contains(&line), "{}", unknown.stderr);
+
+    for output in [&bad_name, &both, &native, &watch_all, &unknown] {
+        assert!(output.stdout.is_empty(), "no output: {:?}", output.stdout);
+    }
+    assert_eq!(bench.list_json().await["sessions"], serde_json::json!([]));
+    assert!(
+        !bench
+            .fixture
+            .target
+            .dir()
+            .join("agent-sessions.json")
+            .exists(),
+        "no command wrote a record"
+    );
+}
+
 /// A revoke closes the attachment of its Controller and keeps the
 /// session.
 ///

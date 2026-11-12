@@ -403,3 +403,114 @@ fn agent_help_comes_from_the_catalog() {
         assert!(set.contains(&help), "{key}: {help}: {set}");
     }
 }
+
+/// The help of the Agent session rows and of `file agent` comes from the
+/// catalog.
+///
+/// The help of the `agent` group lists the summary of the `session`
+/// group. The help of that group lists the summary of each of the seven
+/// commands. The help of each command holds the help of its own flags and
+/// its example line. The help of `list` holds `--all` and `--watch`. The
+/// help of `file agent` holds its summary and its directory line. An
+/// unsupported locale gives the same English text.
+///
+/// Falsification: let `localize_help` of `agent_session.rs` match the
+/// action name `create`. The help of `new` then comes from the doc
+/// comment, and the assertion goes RED.
+#[test]
+fn agent_session_help_comes_from_the_catalog() {
+    let tmp = TempDir::new().expect("a data directory");
+    let cat = lptr::i18n::Catalog::english();
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let run_in = |locale: &str, args: &[&str]| {
+        let output = lptr_cmd(tmp.path())
+            .env("LANG", locale)
+            .env("LC_ALL", locale)
+            .args(args)
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("the command must run");
+        assert_eq!(output.status.code(), Some(0), "{args:?}: the help exits 0");
+        flat(&String::from_utf8_lossy(&output.stdout))
+    };
+    let run = |args: &[&str]| run_in("C", args);
+    let group = run(&["agent", "--help"]);
+    let about = flat(&cat.get("msg-agent-session-help"));
+    assert!(group.contains(&about), "{about}: {group}");
+    let sessions = run(&["agent", "session", "--help"]);
+    // (the action, its summary key, the keys of its own flags)
+    let actions: [(&str, &str, &[&str]); 7] = [
+        (
+            "new",
+            "msg-agent-session-new-help",
+            &[
+                "msg-agent-session-agent-help",
+                "msg-agent-session-cwd-help",
+                "msg-agent-session-branch-help",
+                "msg-agent-session-name-help",
+                "msg-agent-session-detached-help",
+            ],
+        ),
+        (
+            "attach",
+            "msg-agent-session-attach-help",
+            &[
+                "msg-agent-session-agent-help",
+                "msg-agent-session-detach-keys-help",
+            ],
+        ),
+        (
+            "list",
+            "msg-agent-session-list-help",
+            &[
+                "msg-agent-session-list-agent-help",
+                "msg-agent-session-all-help",
+                "msg-terminal-list-watch-help",
+                "msg-agent-json-help",
+            ],
+        ),
+        (
+            "show",
+            "msg-agent-session-show-help",
+            &["msg-agent-json-help"],
+        ),
+        (
+            "send",
+            "msg-agent-session-send-help",
+            &["msg-agent-session-stdin-help"],
+        ),
+        ("interrupt", "msg-agent-session-interrupt-help", &[]),
+        ("stop", "msg-agent-session-stop-help", &[]),
+    ];
+    for (action, summary, flags) in actions {
+        let about = flat(&cat.get(summary));
+        assert!(sessions.contains(&about), "{summary}: {about}: {sessions}");
+        let help = run(&["agent", "session", action, "--help"]);
+        assert!(help.contains(&about), "{action}: {about}: {help}");
+        assert!(
+            help.contains(&format!("Example: `lptr agent session {action} ")),
+            "{action}: the example line: {help}"
+        );
+        for key in flags.iter().chain(&["msg-agent-network-help"]) {
+            let line = flat(&cat.get(key));
+            assert!(help.contains(&line), "{action}: {key}: {line}: {help}");
+        }
+        assert_eq!(
+            run_in("fi_FI.UTF-8", &["agent", "session", action, "--help"]),
+            help,
+            "{action}: an unsupported locale shows the English help"
+        );
+    }
+    let file_agent = run(&["file", "agent", "--help"]);
+    for key in [
+        "msg-file-agent-help",
+        "msg-file-agent-directory-help",
+        "msg-agent-session-agent-help",
+        "msg-agent-session-branch-help",
+        "msg-agent-session-name-help",
+        "msg-agent-session-detached-help",
+    ] {
+        let line = flat(&cat.get(key));
+        assert!(file_agent.contains(&line), "{key}: {line}: {file_agent}");
+    }
+}
