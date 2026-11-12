@@ -190,9 +190,11 @@ fn session_cells(cat: &Catalog, session: &TerminalSessionEntry) -> [String; SESS
 ///
 /// The table holds a line for a holder of another protocol range alone.
 /// A watch on a pipe also names the start and the end of a holder.
-pub(crate) fn holder_line(cat: &Catalog, holder: &str) -> String {
+/// `restart` is the catalog key of the line of that other range. It
+/// names the kind of the sessions of the list.
+pub(crate) fn holder_line(cat: &Catalog, holder: &str, restart: &str) -> String {
     match holder {
-        "needs_restart" => cat.get("msg-terminal-holder-needs-restart-here"),
+        "needs_restart" => cat.get(restart),
         "running" => cat.get("msg-terminal-holder-running"),
         _ => cat.get("msg-terminal-holder-absent"),
     }
@@ -211,7 +213,11 @@ fn session_list_field(
         return Ok(None);
     }
     result.holder = lptr::watch::decode(value)?;
-    Ok(Some(holder_line(cat, &result.holder)))
+    Ok(Some(holder_line(
+        cat,
+        &result.holder,
+        "msg-terminal-holder-needs-restart-here",
+    )))
 }
 
 /// The parts of `terminal list` that its watch needs.

@@ -1230,6 +1230,166 @@ async fn a_holder_end_sets_the_record_ended() {
     );
 }
 
+/// A lost holder ends the attach of an Agent session with the line of
+/// an Agent session.
+///
+/// The Controller attaches to `task-1` under a pty. SIGKILL then ends
+/// the holder of the Target. The client exits with code 1. Its line says
+/// that the Agent sessions of the holder ended with it. The line names
+/// the attach that starts an ended session again. No line names a
+/// terminal session.
+///
+/// Falsification: let the attach of an Agent session in `ipc_server.rs`
+/// map its errors with `terminal_error`. The client then prints the line
+/// of the terminal sessions, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_holder_ends_the_attach_with_the_agent_line() {
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let prefix = bench.prefix();
+    let mut client = bench.pty(&["agent", "session", "attach", &prefix, "task-1"]);
+    assert!(
+        client.wait_text("ready", START_BOUND),
+        "the screen shows ready: {}",
+        client.screen_text()
+    );
+
+    let holders = common::holders::holder_pids(bench.fixture.target.dir());
+    assert_eq!(holders.len(), 1, "one holder: {holders:?}");
+    send_signal(holders[0], libc::SIGKILL);
+    let status = client.wait_exit(WAIT_BOUND).expect("the client ends");
+    assert_eq!(status.code(), Some(1), "a lost holder exits 1");
+    let line =
+        lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]).get("error-agent-holder-lost");
+    assert_eq!(
+        line,
+        "the session holder of the target point ended, and its Agent sessions ended with it; \
+         start an ended session again with: lptr agent session attach"
+    );
+    let raw = client.raw_text();
+    assert!(raw.contains(&line), "the line of a lost holder: {raw}");
+    assert!(
+        !raw.contains("terminal session"),
+        "no line names a terminal session: {raw}"
+    );
+}
+
+/// A holder that does not start gives a line that is true for an Agent
+/// session.
+///
+/// The holder of the bench ends. The Target then starts `/usr/bin/false`
+/// in place of the holder binary, so no holder answers. `agent session
+/// new -d` exits 1 with the `holder_unavailable` line. The line names the
+/// session holder and the log of the Service. It names no terminal
+/// session. No record is written, and the fixture never ran.
+///
+/// Falsification: let `holder_refusal` of `agent_session.rs` answer
+/// `holder_lost` for a holder that did not start. The command then
+/// prints another line, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_that_does_not_start_names_no_terminal_session() {
+    let mut bench = Bench::start().await;
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    drop(bench.holder.take());
+    bench
+        .fixture
+        .target
+        .daemon()
+        .terminal()
+        .set_holder_exe(PathBuf::from("/usr/bin/false"));
+    let prefix = bench.prefix();
+    let cwd = bench.folder("work").display().to_string();
+    let started = bench
+        .on_controller(&[
+            "agent",
+            "session",
+            "new",
+            &prefix,
+            "--agent",
+            "codex-work",
+            "--cwd",
+            &cwd,
+            "-d",
+        ])
+        .await;
+    assert_eq!(started.code, 1, "{}", started.stderr);
+    assert!(started.stdout.is_empty(), "the command prints no name");
+    let line =
+        lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]).get("error-holder-unavailable");
+    assert_eq!(
+        line,
+        "the session holder of the target point did not start. \
+         The log of the Service on the target point names the cause."
+    );
+    assert!(
+        started.stderr.contains(&line),
+        "the line of a holder that did not start: {}",
+        started.stderr
+    );
+    assert!(
+        !started.stderr.contains("terminal session"),
+        "{}",
+        started.stderr
+    );
+    assert!(
+        !bench
+            .fixture
+            .target
+            .dir()
+            .join("agent-sessions.json")
+            .exists()
+    );
+    assert!(bench.fakes.starts("codex-work").is_empty());
+}
+
+/// A holder of another protocol range gives the restart line of the
+/// Agent sessions.
+///
+/// The holder of the Target offers the range 4 to 4, so the ranges do
+/// not meet. `agent session list` of the Controller exits 0 and prints
+/// one line. The line says that the session holder of the target point
+/// runs another version. It names the restart of the holder and Agent
+/// sessions. The watch form on the Target prints the same line for this
+/// Point. No line names a terminal session.
+///
+/// Falsification: let `list_table` of `agent_session.rs` take the key of
+/// the terminal list. The line then names terminal sessions, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_of_another_range_gives_the_agent_restart_line() {
+    let bench = Bench::start_with_range(Some("4-4")).await;
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
+    let prefix = bench.prefix();
+    let listed = bench
+        .on_controller(&["agent", "session", "list", &prefix])
+        .await;
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let line = english.get("msg-agent-holder-needs-restart");
+    assert_eq!(
+        line,
+        "the session holder of the target point runs another version. \
+         Restart the holder to use Agent sessions."
+    );
+    assert_eq!(listed.stdout_text().trim(), line);
+
+    let mut watch = common::watch::WatchChild::spawn(
+        bench.fixture.target.dir(),
+        &["agent", "session", "list", "--watch"],
+        "C",
+    );
+    let (_, first) = watch.next(WAIT_BOUND);
+    let here = english.get("msg-agent-holder-needs-restart-here");
+    assert_eq!(
+        here,
+        "the session holder of this point runs another version. \
+         Restart the holder to use Agent sessions."
+    );
+    assert_eq!(first.trim(), here);
+}
+
 /// One Controller in the test process and one Target as its own
 /// `lptr service run` process, with the holder of the case.
 ///

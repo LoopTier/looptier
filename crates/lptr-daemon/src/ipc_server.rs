@@ -1693,9 +1693,10 @@ fn agent_session_invalid(detail: &str) -> ServerMsg {
 ///
 /// A code of the Agent sessions gets its message key with the detail.
 /// It also gets the Agent ID of the request, when the request names one.
-/// `session_not_found` and `name_in_use` get the lines of an Agent
-/// session. Every other code of the session protocol takes the terminal
-/// line. Every code of the registry takes the line of the registry.
+/// `session_not_found`, `name_in_use`, `holder_version`, and
+/// `holder_lost` get the lines of an Agent session. Every other code of
+/// the session protocol takes the terminal line. Every code of the
+/// registry takes the line of the registry.
 pub(crate) fn agent_session_error(
     code: &str,
     detail: Option<&str>,
@@ -1724,16 +1725,31 @@ pub(crate) fn agent_session_error(
         // The holder runs a version without the start form of an Agent
         // session. Its terminal sessions still work.
         msg::ERR_HOLDER_VERSION => IpcError::simple(code, "error-agent-holder-version"),
+        // The records of the Agent sessions stay after the end of the
+        // holder. An attach starts an ended session again.
+        msg::ERR_HOLDER_LOST => IpcError::simple(code, "error-agent-holder-lost"),
         msg::ERR_CWD_MISSING
         | msg::ERR_CWD_UNREADABLE
         | msg::ERR_SHELL_INVALID
         | msg::ERR_PTY_UNAVAILABLE
         | msg::ERR_RESOURCE_EXHAUSTED
         | msg::ERR_SIZE_TOO_LARGE
-        | msg::ERR_HOLDER_LOST
         | msg::ERR_HOLDER_UNAVAILABLE
         | msg::ERR_CONTROL_CLIENT => terminal_error(code),
         _ => lptr_cap_agent::error::ipc_error(code, detail, agent),
+    }
+}
+
+/// Map an error of the session protocol in an Agent session attach to
+/// the error of the client.
+///
+/// A lost holder gets the line of an Agent session. Every other code
+/// takes the terminal line, as before the attach of the holder session.
+fn agent_attach_error(code: &str) -> IpcError {
+    if code == lptr_cap_terminal::session_msg::ERR_HOLDER_LOST {
+        agent_session_error(code, None, None)
+    } else {
+        terminal_error(code)
     }
 }
 
@@ -2081,7 +2097,15 @@ async fn attach_agent_session(
     let client_closed = CloseWatch::new(reader.as_ref());
     let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
     let client = tokio::spawn(read_session_client(reader, actions_tx));
-    let result = relay_attach(handle, &mut actions_rx, writer, &request, &client_closed).await;
+    let result = relay_attach(
+        handle,
+        &mut actions_rx,
+        writer,
+        &request,
+        &client_closed,
+        agent_attach_error,
+    )
+    .await;
     client.abort();
     result
 }
@@ -3306,6 +3330,7 @@ async fn handle_terminal_session_flow(
                 writer,
                 &request,
                 &client_closed,
+                terminal_error,
             )
             .await;
             client.abort();
@@ -3705,7 +3730,8 @@ async fn read_session_client(
 /// reaches the client. A client that reads slowly therefore holds the
 /// Target.
 /// An error before the attach, and a lost holder, end the flow with that
-/// error. A detach and the end of the session end it with a success.
+/// error. `error` maps its code to the line of the kind of the session.
+/// A detach and the end of the session end it with a success.
 ///
 /// A message of the client waits for the credit of the Target. A paste
 /// into a pane that reads no keys holds it without a time bound. The
@@ -3723,6 +3749,7 @@ async fn relay_attach(
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
     request: &lptr_cap_terminal::session_msg::SessionMsg,
     client_closed: &CloseWatch,
+    error: fn(&str) -> IpcError,
 ) -> Result<(), CodecError> {
     use lptr_cap_terminal::session_msg::SessionMsg;
     let mut flow = crate::process::terminal::Flow::new(request);
@@ -3779,7 +3806,7 @@ async fn relay_attach(
             && let SessionMsg::Error { code, .. } = &message
         {
             handle.close().await;
-            return timed_write_msg(writer, &ServerMsg::err(terminal_error(code))).await;
+            return timed_write_msg(writer, &ServerMsg::err(error(code))).await;
         }
         // The write carries no deadline. A client that reads slowly holds
         // this update, and the credit below waits with it.
@@ -5772,6 +5799,44 @@ fn grant_add_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lost holder of an Agent session gets the line of an Agent
+    /// session. A command and an attach both get it.
+    ///
+    /// The code crosses unchanged. A terminal command keeps the line of
+    /// the terminal sessions. A holder that did not start keeps the one
+    /// line of both kinds. Another code of an attach of an Agent session
+    /// keeps the terminal line.
+    ///
+    /// Falsification: let `agent_session_error` pass `holder_lost` to
+    /// `terminal_error`. The key of the terminal sessions then comes
+    /// back, and the test goes RED.
+    #[test]
+    fn a_lost_holder_of_an_agent_session_has_its_own_line() {
+        use lptr_cap_terminal::session_msg::{
+            ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_SESSION_NOT_FOUND,
+        };
+        let command = agent_session_error(ERR_HOLDER_LOST, None, None);
+        assert_eq!(command.code, "holder_lost");
+        assert_eq!(command.key, "error-agent-holder-lost");
+        let attach = agent_attach_error(ERR_HOLDER_LOST);
+        assert_eq!(attach.code, "holder_lost");
+        assert_eq!(attach.key, "error-agent-holder-lost");
+        assert_eq!(terminal_error(ERR_HOLDER_LOST).key, "error-holder-lost");
+
+        for error in [
+            agent_session_error(ERR_HOLDER_UNAVAILABLE, None, None),
+            agent_attach_error(ERR_HOLDER_UNAVAILABLE),
+            terminal_error(ERR_HOLDER_UNAVAILABLE),
+        ] {
+            assert_eq!(error.code, "holder_unavailable");
+            assert_eq!(error.key, "error-holder-unavailable");
+        }
+        assert_eq!(
+            agent_attach_error(ERR_SESSION_NOT_FOUND).key,
+            "error-session-not-found"
+        );
+    }
 
     /// The key of the login requests of the wipe tests.
     const WIPE_KEY: &str = "odd-key-0123";

@@ -44,6 +44,10 @@ const NATIVE_PREFIX: char = '@';
 /// The number of columns of the session table.
 const SESSION_COLUMNS: usize = 9;
 
+/// The catalog key of the line of a holder of another protocol range on
+/// this Point. The table and the holder line of a watch print it.
+const OWN_HOLDER_RESTART: &str = "msg-agent-holder-needs-restart-here";
+
 /// The `agent session` actions.
 #[derive(Subcommand)]
 pub enum AgentSessionAction {
@@ -738,12 +742,13 @@ fn state_word(cat: &Catalog, state: &str) -> String {
 ///
 /// The columns are NAME, ID, AGENT, DIRECTORY, BRANCH, CREATED, ATTACHED,
 /// STATE, and NATIVE. A holder of another protocol range gives its
-/// catalog line. Without a row the table holds the catalog line alone.
+/// catalog line, which names Agent sessions. Without a row the table
+/// holds the catalog line alone.
 pub fn list_table(cat: &Catalog, result: &AgentSessionListResult) -> String {
     table_with(
         cat,
         result,
-        "msg-terminal-holder-needs-restart",
+        "msg-agent-holder-needs-restart",
         "msg-agent-session-list-empty",
     )
 }
@@ -756,7 +761,7 @@ fn own_list_table(cat: &Catalog, result: &AgentSessionListResult) -> String {
     table_with(
         cat,
         result,
-        "msg-terminal-holder-needs-restart-here",
+        OWN_HOLDER_RESTART,
         "msg-agent-session-list-empty-here",
     )
 }
@@ -913,6 +918,7 @@ fn session_list_field(
     Ok(Some(crate::commands::terminal::holder_line(
         cat,
         &result.holder,
+        OWN_HOLDER_RESTART,
     )))
 }
 
@@ -1105,22 +1111,27 @@ pub fn localize_help(group: clap::Command, cat: &Catalog) -> clap::Command {
         };
         let name = action.get_name().to_string();
         let about = cat.get(about);
-        // The values of `send` are hidden, so its long help names the
-        // rules of the prompt.
-        let long = if name == "send" {
-            format!(
-                "{about}\n\n{}\n\n{}",
-                cat.get("msg-agent-session-prompt-help"),
-                cat.service_help_example(example)
-            )
-        } else {
-            format!("{about}\n\n{}", cat.service_help_example(example))
+        // The session and the prompt are hidden values, so no option
+        // line shows their help. The long help names their rules.
+        let mut long = about.clone();
+        let rules: &[&str] = match name.as_str() {
+            "attach" => &["msg-agent-session-attach-selector-help"],
+            "send" => &[
+                "msg-agent-session-selector-help",
+                "msg-agent-session-prompt-help",
+            ],
+            "show" | "interrupt" | "stop" => &["msg-agent-session-selector-help"],
+            _ => &[],
         };
+        for key in rules {
+            long.push_str("\n\n");
+            long.push_str(&cat.get(key));
+        }
+        long.push_str("\n\n");
+        long.push_str(&cat.service_help_example(example));
         action.about(about).long_about(long).mut_args(|arg| {
             let key = match (arg.get_id().as_str(), name.as_str()) {
                 ("point", _) => "msg-agent-point-help",
-                ("args", "attach") => "msg-agent-session-attach-selector-help",
-                ("args", _) => "msg-agent-session-selector-help",
                 ("agent", "list") => "msg-agent-session-list-agent-help",
                 ("agent", _) => "msg-agent-session-agent-help",
                 ("cwd", _) => "msg-agent-session-cwd-help",
@@ -1201,6 +1212,52 @@ mod tests {
         assert_eq!(
             lines[2],
             "the saved sessions of the Agent codex-work did not read: /home/u/.codex/sessions"
+        );
+    }
+
+    /// The holder lines of a list of Agent sessions name Agent sessions.
+    ///
+    /// A holder of another protocol range gives one line. The list of a
+    /// target Point names the target point. The table of a watch and the
+    /// holder line of a watch name this Point. Each line names the
+    /// restart of the holder and Agent sessions, and no terminal session.
+    /// A holder that runs and an absent holder keep their own lines.
+    ///
+    /// Falsification: let `session_list_field` pass the key of the
+    /// terminal list to `holder_line`. The holder line of a watch then
+    /// names terminal sessions, and the test goes RED.
+    #[test]
+    fn the_holder_lines_name_agent_sessions() {
+        let cat = Catalog::english();
+        let mut result = AgentSessionListResult {
+            holder: "needs_restart".to_string(),
+            sessions: Vec::new(),
+            saved: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let target = "the session holder of the target point runs another version. \
+                      Restart the holder to use Agent sessions.";
+        let here = "the session holder of this point runs another version. \
+                    Restart the holder to use Agent sessions.";
+        assert_eq!(list_table(&cat, &result), format!("{target}\n"));
+        assert_eq!(own_list_table(&cat, &result), format!("{here}\n"));
+
+        let field = |result: &mut AgentSessionListResult, holder: &str| {
+            let value = lptr_ipc::encode_body(&holder).expect("the value encodes");
+            session_list_field(&cat, result, "holder", &value)
+                .expect("the value decodes")
+                .expect("the holder field has a line")
+        };
+        result.holder = "running".to_string();
+        assert_eq!(field(&mut result, "needs_restart"), here);
+        assert_eq!(result.holder, "needs_restart");
+        assert_eq!(
+            field(&mut result, "running"),
+            "the session holder of this point runs"
+        );
+        assert_eq!(
+            field(&mut result, "absent"),
+            "no session holder runs on this point"
         );
     }
 

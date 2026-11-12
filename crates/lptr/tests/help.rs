@@ -412,8 +412,12 @@ fn agent_help_comes_from_the_catalog() {
 /// commands. The help of each command holds the help of its own flags and
 /// its example line. The help of `list` holds `--all` and `--watch`. The
 /// help of `send` says that a prompt with a leading hyphen goes after
-/// `--`. The help of `file agent` holds its summary and its directory
-/// line. An unsupported locale gives the same English text.
+/// `--`. The session is a hidden value, so no option line names it. The
+/// help of each command with a session holds the rule of its selector.
+/// The rule of `attach` adds the native session ID. The help of `new`
+/// and of `list` holds no selector rule. The help of `file agent` holds
+/// its summary and its directory line. An unsupported locale gives the
+/// same English text.
 ///
 /// Falsification: let `localize_help` of `agent_session.rs` match the
 /// action name `create`. The help of `new` then comes from the doc
@@ -508,6 +512,28 @@ fn agent_session_help_comes_from_the_catalog() {
     let prompt = flat(&cat.get("msg-agent-session-prompt-help"));
     assert!(prompt.contains("after '--'"), "{prompt}");
     assert!(send.contains(&prompt), "{prompt}: {send}");
+    // The session is a hidden value too. The help of each command with
+    // a session names the rule of its selector.
+    let selector = flat(&cat.get("msg-agent-session-selector-help"));
+    let attach_selector = flat(&cat.get("msg-agent-session-attach-selector-help"));
+    assert!(selector.contains("'$' and its ID"), "{selector}");
+    assert!(attach_selector.contains("'@' and a native session ID"));
+    for (action, own, other) in [
+        ("attach", &attach_selector, &selector),
+        ("show", &selector, &attach_selector),
+        ("send", &selector, &attach_selector),
+        ("interrupt", &selector, &attach_selector),
+        ("stop", &selector, &attach_selector),
+    ] {
+        let help = run(&["agent", "session", action, "--help"]);
+        assert!(help.contains(own.as_str()), "{action}: {own}: {help}");
+        assert!(!help.contains(other.as_str()), "{action}: {other}: {help}");
+    }
+    for action in ["new", "list"] {
+        let help = run(&["agent", "session", action, "--help"]);
+        assert!(!help.contains(&selector), "{action}: {help}");
+        assert!(!help.contains(&attach_selector), "{action}: {help}");
+    }
     let file_agent = run(&["file", "agent", "--help"]);
     for key in [
         "msg-file-agent-help",

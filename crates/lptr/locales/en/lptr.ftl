@@ -604,6 +604,8 @@ msg-agent-session-ended-signal = the Agent session ended: its agent ended with s
 msg-agent-session-closed = the Agent session { $name } was stopped
 msg-agent-session-list-empty = no Agent session exists on the target point; start one with: lptr agent session new
 msg-agent-session-list-empty-here = no Agent session exists on this point; start one with: lptr agent session new
+msg-agent-holder-needs-restart = the session holder of the target point runs another version. Restart the holder to use Agent sessions.
+msg-agent-holder-needs-restart-here = the session holder of this point runs another version. Restart the holder to use Agent sessions.
 msg-agent-store-warning = the saved sessions of the Agent { $agent } did not read: { $detail }
 msg-agent-saved-left-out =
     { $count ->
@@ -613,6 +615,7 @@ msg-agent-saved-left-out =
 error-agent-unavailable = the executable of the Agent does not run: { $detail }; check it with: lptr agent show
 error-agent-not-a-terminal = this command needs a terminal on its input and its output. Use `agent session new -d` to start a session without one.
 error-agent-holder-version = the session holder of the target point runs a version without Agent sessions. Restart the holder to start an Agent session.
+error-agent-holder-lost = the session holder of the target point ended, and its Agent sessions ended with it; start an ended session again with: lptr agent session attach
 error-agent-input-stalled = the agent took no input for 5 seconds; the earlier input stays in the agent
 error-agent-session-ended = the agent of this session ended; start it again with: lptr agent session attach
 error-agent-no-resume-form = a custom Agent has no resume form, so its session cannot start again; start a new one with: lptr agent session new
