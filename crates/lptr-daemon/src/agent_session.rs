@@ -104,6 +104,10 @@ const MAX_WARNING_DETAIL_BYTES: usize = 512;
 /// ones. One warning of the Agent names the count that is left out.
 pub const MAX_SAVED_ROWS: usize = 200;
 
+/// The most bytes of the saved rows of one list answer, in the form of
+/// the IPC reply. The reply of a list has a cap of 1 MiB.
+pub const MAX_SAVED_BYTES: usize = 512 * 1024;
+
 /// What a read of the stores serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoreUse {
@@ -1157,8 +1161,10 @@ impl AgentSessions {
     /// One read of each store serves two uses. It gives the native
     /// session IDs that the records still miss, and it gives the saved
     /// rows. A failed store thus gives one debug line per list. One Agent
-    /// gives at most its [`MAX_SAVED_ROWS`] newest saved sessions. One
-    /// warning of the Agent then names the count that is left out.
+    /// gives at most its [`MAX_SAVED_ROWS`] newest saved sessions. The
+    /// saved rows of all Agents together hold at most [`MAX_SAVED_BYTES`].
+    /// One warning of an Agent names the count of its rows that are left
+    /// out.
     async fn records_and_saved(
         &self,
         agent: Option<&str>,
@@ -1193,6 +1199,7 @@ impl AgentSessions {
         let records = self.learn_native_ids(records, &reads).await?;
         let mut saved = Vec::new();
         let mut warnings = Vec::new();
+        let mut room = MAX_SAVED_BYTES;
         for (entry, read) in reads {
             let warn = |detail: &str| StoreWarning {
                 agent: entry.id.clone(),
@@ -1220,8 +1227,20 @@ impl AgentSessions {
                 .into_iter()
                 .filter(|session| !held.contains(session.native_id.as_str()))
                 .collect();
-            let left_out = rows.len().saturating_sub(MAX_SAVED_ROWS);
+            let over_rows = rows.len().saturating_sub(MAX_SAVED_ROWS);
             rows.truncate(MAX_SAVED_ROWS);
+            let rows: Vec<SavedSessionEntry> = rows
+                .into_iter()
+                .map(|session| SavedSessionEntry {
+                    agent: entry.id.clone(),
+                    agent_type: entry.agent_type.as_word().to_string(),
+                    native_id: session.native_id,
+                    directory: session.directory,
+                    created: session.created,
+                })
+                .collect();
+            let (rows, over_bytes) = fit_saved(rows, &mut room);
+            let left_out = over_rows + over_bytes;
             if left_out > 0 {
                 warnings.push(StoreWarning {
                     agent: entry.id.clone(),
@@ -1229,13 +1248,7 @@ impl AgentSessions {
                     detail: left_out.to_string(),
                 });
             }
-            saved.extend(rows.into_iter().map(|session| SavedSessionEntry {
-                agent: entry.id.clone(),
-                agent_type: entry.agent_type.as_word().to_string(),
-                native_id: session.native_id,
-                directory: session.directory,
-                created: session.created,
-            }));
+            saved.extend(rows);
         }
         Ok((records, saved, warnings))
     }
@@ -1522,6 +1535,31 @@ async fn follow(sessions: Weak<AgentSessions>, processes: Arc<ProcessRegistry>) 
         };
         sessions.end_gone().await;
     }
+}
+
+/// Keep the first saved rows of one Agent that fit the room of a list
+/// answer.
+///
+/// The rows come newest first. `room` is the number of bytes that the
+/// answer still takes. Each kept row takes its IPC size from it. The
+/// first row that does not fit ends the saved rows of the answer: the
+/// room is then zero. The answer is the kept rows and the count of the
+/// rows that are left out.
+fn fit_saved(rows: Vec<SavedSessionEntry>, room: &mut usize) -> (Vec<SavedSessionEntry>, usize) {
+    let total = rows.len();
+    let mut kept = Vec::with_capacity(total);
+    for row in rows {
+        // A row that does not encode fits no answer.
+        let size = lptr_ipc::encode_body(&row).map_or(usize::MAX, |body| body.len());
+        if size > *room {
+            *room = 0;
+            break;
+        }
+        *room -= size;
+        kept.push(row);
+    }
+    let left_out = total - kept.len();
+    (kept, left_out)
 }
 
 /// Whether a record still misses the native session ID that a store of
@@ -1986,6 +2024,50 @@ mod tests {
             ["/one"],
             "the record of /two holds its ID"
         );
+    }
+
+    /// The saved rows of an answer stop at the byte bound.
+    ///
+    /// Each row holds a directory of 4 000 bytes. The room takes the
+    /// first rows, newest first, and the count of the others is the
+    /// answer. The kept rows fit the room. After the first row that does
+    /// not fit, the room is zero. A small row of the next Agent is thus
+    /// left out too. A room for every row keeps every row.
+    ///
+    /// Falsification: let `fit_saved` keep every row. The kept rows then
+    /// pass the room, and the test goes RED.
+    #[test]
+    fn the_saved_rows_stop_at_the_byte_bound() {
+        let row = |index: usize, directory: String| SavedSessionEntry {
+            agent: "codex-1".to_string(),
+            agent_type: "codex".to_string(),
+            native_id: format!("native-{index:03}"),
+            directory: Some(directory),
+            created: Some(1_794_000_000_000),
+        };
+        let rows: Vec<SavedSessionEntry> = (0..150)
+            .map(|index| row(index, format!("/{}", "d".repeat(3_999))))
+            .collect();
+        let size = lptr_ipc::encode_body(&rows[0])
+            .expect("a row encodes")
+            .len();
+        assert!(size > 4_000 && size < 4_200, "{size}");
+
+        let mut room = MAX_SAVED_BYTES;
+        let (kept, left_out) = fit_saved(rows.clone(), &mut room);
+        assert_eq!(kept.len(), MAX_SAVED_BYTES / size);
+        assert_eq!(kept.len() + left_out, 150);
+        assert!(left_out > 0);
+        assert_eq!(kept, rows[..kept.len()], "the first rows stay");
+        assert_eq!(room, 0, "the answer takes no further saved row");
+        let (next, next_out) = fit_saved(vec![row(900, "/w".to_string())], &mut room);
+        assert!(next.is_empty());
+        assert_eq!(next_out, 1);
+
+        let mut wide = 150 * size;
+        let (all, none) = fit_saved(rows.clone(), &mut wide);
+        assert_eq!((all.len(), none, wide), (150, 0, 0));
+        assert_eq!(MAX_SAVED_BYTES, 524_288);
     }
 
     /// A long warning detail is cut at a character boundary.
