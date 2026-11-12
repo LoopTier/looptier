@@ -1328,6 +1328,8 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-agent-tree-dirty",
     "error-agent-branch-not-found",
     "error-agent-checkout-failed",
+    "error-agent-checkout-timeout",
+    "error-agent-branch-name",
     "error-agent-git-unavailable",
     "error-agent-session-not-found",
     "error-agent-name-in-use",

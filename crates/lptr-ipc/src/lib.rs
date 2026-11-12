@@ -564,9 +564,13 @@ pub const ERR_TREE_DIRTY: &str = "tree_dirty";
 /// Error code of the branch step: no branch of that name exists. The
 /// `detail` argument lists the branches.
 pub const ERR_BRANCH_NOT_FOUND: &str = "branch_not_found";
-/// Error code of the branch step: `git checkout` failed. The `detail`
-/// argument holds the text of git.
+/// Error code of the branch step: a git call failed, or it passed its
+/// bound. The `detail` argument holds the text of git, or the call name
+/// and the word `timeout`.
 pub const ERR_CHECKOUT_FAILED: &str = "checkout_failed";
+/// The detail of [`ERR_CHECKOUT_FAILED`] for a checkout that passed its
+/// bound. The tree can then be between two branches.
+pub const DETAIL_CHECKOUT_TIMEOUT: &str = "checkout: timeout";
 /// Error code of the branch step: no `git` is on the search path of the
 /// Service.
 pub const ERR_GIT_UNAVAILABLE: &str = "git_unavailable";
@@ -589,6 +593,11 @@ pub const AGENT_SESSION_ERROR_CODES: &[(&str, &str)] = &[
     (ERR_STORE_UNREADABLE, "msg-agent-store-warning"),
 ];
 
+/// The message key of a checkout that passed its bound.
+pub const KEY_CHECKOUT_TIMEOUT: &str = "error-agent-checkout-timeout";
+/// The message key of a branch name that starts with `-`.
+pub const KEY_BRANCH_NAME: &str = "error-agent-branch-name";
+
 /// The message key of one error code of the Agent sessions.
 ///
 /// A code outside [`AGENT_SESSION_ERROR_CODES`] gives nothing.
@@ -597,6 +606,21 @@ pub fn agent_session_error_key(code: &str) -> Option<&'static str> {
         .iter()
         .find(|(known, _)| *known == code)
         .map(|(_, key)| *key)
+}
+
+/// The message key of one error of the Agent sessions, by its code and
+/// its detail.
+///
+/// Two errors have a line of their own. A checkout that passed its bound
+/// names the tree between two branches. A `branch_not_found` without a
+/// branch list names the refused branch name. Every other error takes
+/// the key of its code.
+pub fn agent_session_error_key_for(code: &str, detail: Option<&str>) -> Option<&'static str> {
+    match (code, detail) {
+        (ERR_CHECKOUT_FAILED, Some(DETAIL_CHECKOUT_TIMEOUT)) => Some(KEY_CHECKOUT_TIMEOUT),
+        (ERR_BRANCH_NOT_FOUND, None) => Some(KEY_BRANCH_NAME),
+        _ => agent_session_error_key(code),
+    }
 }
 
 /// Error code of the files capability: the path does not exist.
@@ -3927,6 +3951,24 @@ mod tests {
             );
         }
         assert_eq!(agent_session_error_key("no_link"), None);
+        // Two errors take the key of their detail.
+        assert_eq!(
+            agent_session_error_key_for("checkout_failed", Some("checkout: timeout")),
+            Some("error-agent-checkout-timeout")
+        );
+        assert_eq!(
+            agent_session_error_key_for("checkout_failed", Some("status: timeout")),
+            Some("error-agent-checkout-failed")
+        );
+        assert_eq!(
+            agent_session_error_key_for("branch_not_found", None),
+            Some("error-agent-branch-name")
+        );
+        assert_eq!(
+            agent_session_error_key_for("branch_not_found", Some("")),
+            Some("error-agent-branch-not-found")
+        );
+        assert_eq!(agent_session_error_key_for("no_link", None), None);
         let params = AgentSessionSendParams {
             point: None,
             session: "task-1".to_string(),

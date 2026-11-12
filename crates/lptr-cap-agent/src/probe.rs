@@ -331,16 +331,25 @@ fn version_line(output: &[u8]) -> Option<String> {
 
 /// Send SIGKILL to one process group of a probe.
 pub(crate) fn kill_group(group: i32) {
-    if group <= 0 {
+    signal_group(group, libc::SIGKILL);
+}
+
+/// Send one signal to the process group of a child of this process.
+///
+/// `group` is the process ID of a child that started with
+/// `process_group(0)`. The caller has not reaped that child yet.
+pub(crate) fn signal_group(group: i32, signal: libc::c_int) {
+    // The value 1 would name every process of the user.
+    if group <= 1 {
         return;
     }
     // SAFETY: `kill` takes two integers and touches no memory of this
     // process. The negative value names the group that the spawn made
-    // with `process_group(0)`. Its ID is the process ID of the probe.
-    // The caller has not reaped the probe yet, so no other process holds
+    // with `process_group(0)`. Its ID is the process ID of the child.
+    // The caller has not reaped the child yet, so no other process holds
     // that ID. A group that ended gives `ESRCH`, and nothing changes.
     unsafe {
-        libc::kill(-group, libc::SIGKILL);
+        libc::kill(-group, signal);
     }
 }
 

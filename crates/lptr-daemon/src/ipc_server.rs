@@ -1709,7 +1709,7 @@ pub(crate) fn agent_session_error(
         }
         args
     };
-    if let Some(key) = agent_session_error_key(code) {
+    if let Some(key) = agent_session_error_key_for(code, detail) {
         let mut args = args(detail);
         if let Some(agent) = agent {
             args.insert("agent".to_string(), agent.to_string());

@@ -14,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::fake_agent::{AgentBench as Bench, FakeType, Hup};
+use common::fake_agent::{AgentBench as Bench, ControlClient, FakeType, Hup};
 use common::log_sink::LogSink;
 use common::services::Output;
 
@@ -41,6 +41,31 @@ const LOG_FILTER: &str = "info,lptr_daemon=debug";
 const RECORDING_GIT: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> '@CALLS@'
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES='@ROOT@' exec '@GIT@' "$@"
+"#;
+
+/// A fake git with one call that hangs. It runs no real git.
+///
+/// The file `hang` names one git command. That call starts a child and
+/// waits 20 s. It writes both process IDs to the file `pids`. The other
+/// calls answer a clean tree on `main` with the branches `main` and
+/// `work`.
+const HANGING_GIT: &str = r#"#!/bin/sh
+PATH=/usr/bin:/bin
+here='@HERE@'
+shift 2
+if [ "$1" = "$(cat "$here/hang")" ]; then
+  sleep 20 &
+  echo $! >> "$here/pids"
+  echo $$ >> "$here/pids"
+  wait
+  exit 0
+fi
+case "$1" in
+  rev-parse) echo true ;;
+  for-each-ref) printf 'main\nwork\n' ;;
+  branch) echo main ;;
+esac
+exit 0
 "#;
 
 /// The English catalog of the expected lines.
@@ -223,6 +248,24 @@ async fn assert_nothing_started(bench: &Bench) {
     );
 }
 
+/// Whether a process of this ID exists.
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("kill runs")
+        .success()
+}
+
+/// The process IDs of the hung call of a fake git folder, and a fresh
+/// file after the read.
+fn take_pids(bin: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(bin.join("pids")).unwrap_or_default();
+    let _ = std::fs::remove_file(bin.join("pids"));
+    text.lines().map(str::to_string).collect()
+}
+
 /// A start with `--branch work` checks the branch out, and a start
 /// without `--branch` reads the current branch with no checkout.
 ///
@@ -253,7 +296,7 @@ async fn new_with_a_branch_checks_it_out() {
         vec![
             format!("{prefix} rev-parse --is-inside-work-tree"),
             format!("{prefix} status --porcelain --untracked-files=no"),
-            format!("{prefix} branch --list --format=%(refname:short)"),
+            format!("{prefix} for-each-ref --format=%(refname:lstrip=2) refs/heads/"),
             format!("{prefix} branch --show-current"),
             format!("{prefix} checkout work"),
         ]
@@ -368,11 +411,14 @@ async fn an_untracked_file_does_not_block_the_checkout() {
     assert_eq!(shown_field(&bench, "u1", "Branch").await, "work");
 }
 
-/// A folder that is no git tree refuses a branch.
+/// A folder that is no git tree refuses a branch. A branch name that
+/// starts with `-` runs no git call.
 ///
 /// The plain folder has no `.git`, and the ceiling of the git calls is
 /// its parent. The start exits 1 with the `not_a_git_tree` line, and
-/// nothing starts.
+/// nothing starts. The second start names the branch `--orphan=evil` in
+/// a real tree. It exits 1 with the `branch_not_found` line of such a
+/// name. The Target ran no git call for it, and the tree is unchanged.
 ///
 /// Falsification: let a failed `rev-parse` pass. The step then reads the
 /// folder as a tree, the later calls fail, and the test goes RED.
@@ -390,6 +436,28 @@ async fn a_plain_folder_refuses_a_branch() {
     let line = english().get("error-agent-not-a-git-tree");
     assert!(started.stderr.contains(&line), "{}", started.stderr);
     assert_nothing_started(&bench).await;
+
+    let repo = trees.tree("repo");
+    let head = git(&trees.root, &repo, &["rev-parse", "HEAD"]);
+    trees.take_calls();
+    let option = new_in(&bench, &repo, &["--branch=--orphan=evil"]).await;
+    assert_eq!(option.code, 1, "{}", option.stderr);
+    let line = english().get("error-agent-branch-name");
+    assert!(option.stderr.contains(&line), "{}", option.stderr);
+    assert_eq!(
+        lptr_ipc::agent_session_error_key_for(lptr_ipc::ERR_BRANCH_NOT_FOUND, None),
+        Some("error-agent-branch-name"),
+        "the line is the one of the code branch_not_found"
+    );
+    assert_eq!(
+        trees.take_calls(),
+        Vec::<String>::new(),
+        "no git call ran for the name"
+    );
+    assert_eq!(branch_of(&trees.root, &repo), "main");
+    assert_eq!(git(&trees.root, &repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&trees.root, &repo, &["status", "--porcelain"]), "");
+    assert_nothing_started(&bench).await;
 }
 
 /// A Target without git names the absent git for a branch, and a start
@@ -399,6 +467,14 @@ async fn a_plain_folder_refuses_a_branch() {
 /// `--branch work` exits 1 with the `git_unavailable` line, and the tree
 /// stays on `main`. The start without `--branch` exits 0, and `show`
 /// prints the branch `-`.
+///
+///
+/// A fake git whose `status` call sleeps past its bound comes next. The
+/// start exits 1 with the `checkout_failed` line, and the line names
+/// `status` and `timeout`. Then the checkout of the fake git sleeps past
+/// its bound. That start gives the line of a tree between two branches,
+/// and the line names `git status`. After each start the fake git and
+/// its child are gone. Nothing starts.
 ///
 /// Falsification: give `not_a_git_tree` for a git that does not start.
 /// The first start then prints the wrong line, and the test goes RED.
@@ -425,6 +501,68 @@ async fn an_absent_git_names_itself() {
     assert_eq!(
         shown_json(&bench, "n1").await["branch"],
         serde_json::Value::Null
+    );
+    let stopped = bench
+        .on_controller(&["agent", "session", "stop", &bench.prefix(), "n1"])
+        .await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+
+    // A git that sleeps past its bound. The bounds of the case are short.
+    let hanging = trees.root.join("hanging-bin");
+    std::fs::create_dir(&hanging).expect("the fake folder");
+    let fake = hanging.join("git");
+    std::fs::write(&fake, HANGING_GIT.replace("@HERE@", &quoted(&hanging)))
+        .expect("the fake git writes");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+        .expect("the fake git mode");
+    set_path(&bench, &hanging);
+    bench
+        .fixture
+        .target
+        .daemon()
+        .agent()
+        .set_git_bounds(lptr_cap_agent::git::Bounds {
+            read: Duration::from_millis(400),
+            checkout: Duration::from_millis(800),
+            grace: Duration::from_millis(300),
+        });
+    let starts_before = bench.fakes.starts(AGENT).len();
+
+    std::fs::write(hanging.join("hang"), "status").expect("the hang mark");
+    let slow_status = new_in(&bench, &repo, &["--branch", "work"]).await;
+    assert_eq!(slow_status.code, 1, "{}", slow_status.stderr);
+    let line = english().get1("error-agent-checkout-failed", "detail", "status: timeout");
+    assert!(slow_status.stderr.contains(&line), "{}", slow_status.stderr);
+    let pids = take_pids(&hanging);
+    assert_eq!(pids.len(), 2, "the fake git and its child: {pids:?}");
+    assert!(
+        common::holders::wait_until(WAIT_BOUND, || pids.iter().all(|pid| !alive(pid))),
+        "the hung status call left a process: {pids:?}"
+    );
+
+    std::fs::write(hanging.join("hang"), "checkout").expect("the hang mark");
+    let slow_checkout = new_in(&bench, &repo, &["--branch", "work"]).await;
+    assert_eq!(slow_checkout.code, 1, "{}", slow_checkout.stderr);
+    let line = english().get("error-agent-checkout-timeout");
+    assert!(line.contains("between two branches"), "{line}");
+    assert!(line.contains("git status"), "{line}");
+    assert!(
+        slow_checkout.stderr.contains(&line),
+        "{}",
+        slow_checkout.stderr
+    );
+    let pids = take_pids(&hanging);
+    assert_eq!(pids.len(), 2, "the fake git and its child: {pids:?}");
+    assert!(
+        common::holders::wait_until(WAIT_BOUND, || pids.iter().all(|pid| !alive(pid))),
+        "the hung checkout left a process: {pids:?}"
+    );
+
+    assert_eq!(bench.list_json().await["sessions"], serde_json::json!([]));
+    assert_eq!(
+        bench.fakes.starts(AGENT).len(),
+        starts_before,
+        "no agent started after a timeout"
     );
 }
 
@@ -561,4 +699,112 @@ async fn file_agent_fails_before_any_session_on_a_file() {
         log.lines_with("session start")
     );
     assert!(log.lines_with("terminal session start").is_empty());
+}
+
+/// `file agent` with `--branch` checks the branch out before the start.
+///
+/// The folder is a git tree on a clean `main`. The start with `--branch
+/// work` prints its name. The tree then reads `work` in git, and `show`
+/// prints the branch `work`. The Target ran the checkout call.
+///
+/// Falsification: drop the branch of the start in `file agent`. The tree
+/// then stays on `main`, and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_agent_with_a_branch_checks_it_out() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let trees = Trees::install(&bench);
+    let repo = trees.tree("repo");
+
+    let started = file_agent(&bench, &repo, &["--branch", "work", "--name", "fb"]).await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    assert_eq!(started.stdout_text(), "fb\n");
+    assert_eq!(branch_of(&trees.root, &repo), "work");
+    assert!(repo.join("b.txt").exists(), "the work commit is out");
+    assert_eq!(shown_field(&bench, "fb", "Branch").await, "work");
+    assert_eq!(shown_json(&bench, "fb").await["branch"], "work");
+    let calls = trees.take_calls();
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some(format!("-C {} checkout work", repo.display()).as_str()),
+        "{calls:?}"
+    );
+}
+
+/// A resume reads the current branch of the directory and stores it.
+///
+/// The session starts in a tree on `main` with no `--branch`, and its
+/// record holds `main`. The agent ends on its stop key. The tree then
+/// goes to `work` by hand. The attach starts the agent again. `show`
+/// reads the branch `work`, and so does the record file. The resume ran
+/// one git call, the current branch read, and no checkout.
+///
+/// Falsification: store no branch in a resume. `show` then prints `-`,
+/// and the test goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_stores_the_current_branch() {
+    let bench = Bench::start().await;
+    bench.add(AGENT, FakeType::Codex, Hup::Default).await;
+    let trees = Trees::install(&bench);
+    let repo = trees.tree("repo");
+    let prefix = bench.prefix();
+
+    let started = new_in(&bench, &repo, &["--name", "r1"]).await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    assert!(
+        bench.fakes.wait_ready(AGENT, 1, WAIT_BOUND),
+        "the agent runs"
+    );
+    assert_eq!(shown_field(&bench, "r1", "Branch").await, "main");
+    assert!(
+        shown_json(&bench, "r1").await["native_id"].is_string(),
+        "the record holds the native ID of the resume"
+    );
+
+    // The stop key of the type is `/quit` and Enter.
+    let sent = bench
+        .on_controller(&["agent", "session", "send", &prefix, "r1", "/quit"])
+        .await;
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+    let record = || {
+        bench.records()["sessions"]
+            .as_array()
+            .and_then(|records| {
+                records
+                    .iter()
+                    .find(|record| record["name"] == "r1")
+                    .cloned()
+            })
+            .expect("the record of r1")
+    };
+    assert!(
+        common::holders::wait_until(WAIT_BOUND, || record()["state"] == "ended"),
+        "the record reads ended: {}",
+        record()
+    );
+    assert_eq!(record()["branch"], "main");
+
+    git(&trees.root, &repo, &["checkout", "-q", "work"]);
+    trees.take_calls();
+    let control = ControlClient::spawn(&bench, "r1");
+    assert_eq!(control.next_type().as_deref(), Some("attached"));
+    assert_eq!(control.detach(), Some(0));
+    assert!(
+        bench.fakes.wait_ready(AGENT, 2, WAIT_BOUND),
+        "the agent runs again"
+    );
+
+    assert_eq!(shown_field(&bench, "r1", "Branch").await, "work");
+    assert_eq!(record()["branch"], "work");
+    assert_eq!(record()["state"], "running");
+    let calls = trees.take_calls();
+    assert!(
+        calls.contains(&format!("-C {} branch --show-current", repo.display())),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.contains(" checkout ")),
+        "a resume runs no checkout: {calls:?}"
+    );
+    assert_eq!(branch_of(&trees.root, &repo), "work");
 }

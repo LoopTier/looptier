@@ -241,6 +241,9 @@ pub struct AgentService {
     /// Every answer body that the stream task sent. Test use only.
     #[cfg(any(test, feature = "test-hooks"))]
     sent_bodies: Mutex<Vec<Vec<u8>>>,
+    /// The bounds of the git calls, when a test set them.
+    #[cfg(any(test, feature = "test-hooks"))]
+    git_bounds: Mutex<Option<git::Bounds>>,
 }
 
 impl std::fmt::Debug for AgentService {
@@ -260,7 +263,19 @@ impl AgentService {
             search: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             sent_bodies: Mutex::new(Vec::new()),
+            #[cfg(any(test, feature = "test-hooks"))]
+            git_bounds: Mutex::new(None),
         }
+    }
+
+    /// Set the bounds of the git calls. A test sets short bounds, so a
+    /// call that hangs ends soon.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_git_bounds(&self, bounds: git::Bounds) {
+        *self
+            .git_bounds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(bounds);
     }
 
     /// Every answer body that the stream task of this service sent, in
@@ -292,7 +307,17 @@ impl AgentService {
     /// The Service runs the `git` of its own search path. A host that set
     /// another search with [`AgentService::set_search`] gets its `PATH`.
     pub fn git(&self) -> git::Git {
-        git::Git::new(self.search().path_var)
+        let git = git::Git::new(self.search().path_var);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let git = match *self
+            .git_bounds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            Some(bounds) => git.with_bounds(bounds),
+            None => git,
+        };
+        git
     }
 
     /// What a read of the store of one entry needs from this Service.
