@@ -1039,7 +1039,8 @@ mod tests {
 
     /// A reader parses at most 1 MiB of the first line of a file.
     ///
-    /// A Pi session file holds a valid header line of more than 1 MiB.
+    /// The bound is 1 048 576 bytes. A Pi session file holds a valid
+    /// header line of more than 1 MiB.
     /// The reader cuts the line at the bound, so it is no JSON and no
     /// session. A header line just under the bound still reads. So does
     /// the small file beside them.
@@ -1056,6 +1057,7 @@ mod tests {
                 "a".repeat(pad)
             )
         };
+        assert_eq!(MAX_LINE_BYTES, 1_048_576);
         let bound = usize::try_from(MAX_LINE_BYTES).expect("the bound fits");
         write(&root.join("2026_small.jsonl"), &header("small", 0));
         write(&root.join("2027_long.jsonl"), &header("long", bound));

@@ -1391,7 +1391,8 @@ cat
     /// process holds `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` of
     /// the tree `other`. Its branch step names the tree `repo`. After it
     /// `repo` reads `work`, and `other` still reads `main` with no file of
-    /// `work`.
+    /// `work`. The status of `other` is empty: the step did not write its
+    /// index.
     ///
     /// Falsification: keep the variables in `command`. The step then
     /// switches `other`, and the test goes RED.
@@ -1420,6 +1421,11 @@ cat
             assert!(repo.join("b.txt").exists(), "the work commit is out");
             assert_eq!(git(&root, &other, &["branch", "--show-current"]), "main");
             assert!(!other.join("b.txt").exists(), "the other tree is unchanged");
+            assert_eq!(
+                git(&root, &other, &["status", "--porcelain"]),
+                "",
+                "the index of the other tree is unchanged"
+            );
             return;
         };
         // The inner run: this process holds the three variables.

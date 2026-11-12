@@ -697,6 +697,41 @@ if [ -f "$here/answers/$name.json" ]; then cat "$here/answers/$name.json"; else 
             .collect()
     }
 
+    /// A list call past its bound leaves no process.
+    ///
+    /// The fake waits 300 s in a child process. The bound of the call is
+    /// 2 s. The read gives the command as the unreadable store. The
+    /// process group of the call then holds no process: the fake and its
+    /// child are gone.
+    ///
+    /// Falsification: let `list_in` end no process group at its bound.
+    /// The child of the fake then runs on, and the test goes RED.
+    #[tokio::test]
+    async fn a_list_call_past_its_bound_ends_its_process_group() {
+        let case = Case::new();
+        case.answer("global", "[]");
+        case.control("sleep", "300");
+        assert_eq!(
+            case.read(&[], Duration::from_secs(2)).await,
+            Err(StoreError::Unreadable(case.command()))
+        );
+        let pids = std::fs::read_to_string(case.root.join("fake/pids")).unwrap_or_default();
+        let group = pids.lines().next().expect("the call started").to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut left = group_members(&group);
+        while !left.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            left = group_members(&group);
+        }
+        // A process that is left gets SIGKILL here, so the case leaves none.
+        for pid in &left {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", pid])
+                .status();
+        }
+        assert!(left.is_empty(), "the group holds {left:?}");
+    }
+
     /// A list call that is dropped before its end leaves no process.
     ///
     /// The fake waits 300 s in a child process. The read runs as a task.

@@ -1513,14 +1513,44 @@ async fn list_all_names_the_reader_bound() {
 /// list then holds 150 rows, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn list_all_stops_at_the_byte_bound() {
-    const PLANTED: usize = 150;
+    let shown = saved_rows_at_the_byte_bound(150).await;
+    assert!(shown < 150, "{shown} rows");
+}
+
+/// The warning counts the rows that both bounds leave out.
+///
+/// The Codex store holds 250 saved sessions, and the directory of each
+/// has 4 000 bytes. The row bound leaves out 50 of them. The byte bound
+/// then leaves out more of the 200 newest. One warning of the Agent
+/// names the sum: 250 less the rows of the answer.
+///
+/// Falsification: let `records_and_saved` of `agent_session.rs` name
+/// the larger of the two counts. The warning then names fewer rows, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_warning_counts_the_rows_of_both_bounds() {
+    let shown = saved_rows_at_the_byte_bound(250).await;
+    assert!(
+        shown < 200,
+        "the byte bound cuts below the row bound: {shown}"
+    );
+}
+
+/// Plant saved sessions with a long directory in the Codex store. Then
+/// check the saved rows and the warning of `list --all`.
+///
+/// The saved rows hold at most 512 KiB, and the next row does not fit.
+/// They are the newest ones, newest first. One warning of the Agent
+/// names the count of every other planted session. The answer is the
+/// number of the saved rows.
+async fn saved_rows_at_the_byte_bound(planted: usize) -> usize {
     const BOUND: usize = 512 * 1024;
     let bench = Bench::start().await;
     let prefix = bench.prefix();
     let agent = agent_of(FakeType::Codex);
     bench.add(&agent, FakeType::Codex, Hup::Default).await;
     let directory = format!("/{}", "d".repeat(3_999));
-    for index in 0..PLANTED {
+    for index in 0..planted {
         let offset = u64::try_from(index).expect("a small index");
         plant(
             &bench,
@@ -1549,9 +1579,8 @@ async fn list_all_stops_at_the_byte_bound() {
         total + sizes[0] > BOUND,
         "the next row does not fit: {total} bytes"
     );
-    assert!(rows.len() < PLANTED, "{} rows", rows.len());
     let ids: Vec<&str> = rows.iter().map(|row| row.native_id.as_str()).collect();
-    let newest: Vec<String> = (PLANTED - rows.len()..PLANTED)
+    let newest: Vec<String> = (planted - rows.len()..planted)
         .rev()
         .map(|index| format!("planted-{index:03}"))
         .collect();
@@ -1561,9 +1590,10 @@ async fn list_all_stops_at_the_byte_bound() {
         serde_json::json!([{
             "agent": agent,
             "code": "saved_left_out",
-            "detail": (PLANTED - rows.len()).to_string(),
+            "detail": (planted - rows.len()).to_string(),
         }])
     );
+    rows.len()
 }
 
 /// The restore of the mode of a folder at the end of a case.

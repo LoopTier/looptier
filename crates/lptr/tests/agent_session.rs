@@ -1645,6 +1645,69 @@ async fn a_connect_to_a_dying_holder_still_ends_the_record() {
     );
 }
 
+/// A connect that meets a close each time ends no record.
+///
+/// One session runs. A listener of the test takes the path of the holder
+/// socket. It accepts each connection and closes it at once. The holder
+/// still runs. The registry of the Target then reads the holder as
+/// absent, with an empty mirror. Each connect of the absent check meets
+/// the close, so none finds "no holder". The check connects 50 times and
+/// then stops. The record still reads `running` with its process, and
+/// the agent runs.
+///
+/// Falsification: let `holder_is_absent` of `agent_session.rs` take
+/// every failed connect as an absent holder. The record then reads
+/// `ended` after the first connect, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connect_that_meets_a_close_each_time_ends_no_record() {
+    use lptr_cap_terminal::session_msg::HolderState;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const CONNECTS: usize = 50;
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let pid = bench.fakes.pid("codex-work").expect("the PID of the agent");
+    let before = bench.records()["sessions"][0].clone();
+    assert_eq!(before["state"], "running", "{before}");
+
+    let data_dir = bench.fixture.target.dir().to_path_buf();
+    let socket = lptr_cap_terminal::holder::socket::socket_path(&data_dir);
+    let side = data_dir.join("stand-in.sock");
+    let stand_in = tokio::net::UnixListener::bind(&side).expect("the stand-in binds");
+    std::fs::rename(&side, &socket).expect("the stand-in takes the socket path");
+    let connects = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connects);
+    let closer = tokio::spawn(async move {
+        while let Ok((connection, _)) = stand_in.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(connection);
+        }
+    });
+
+    let processes = bench.fixture.target.daemon().processes();
+    processes.set_holder_state(HolderState::Absent);
+    processes.mirror_clear();
+    assert!(
+        common::holders::wait_until(WAIT_BOUND, || connects.load(Ordering::SeqCst) >= CONNECTS),
+        "the absent check connects again: {} connects",
+        connects.load(Ordering::SeqCst)
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        connects.load(Ordering::SeqCst),
+        CONNECTS,
+        "the absent check stops after its last connect"
+    );
+    closer.abort();
+
+    let after = bench.records()["sessions"][0].clone();
+    assert_eq!(after, before, "the record keeps its state and its process");
+    assert!(common::holders::alive(pid), "the agent runs");
+}
+
 /// The exit codes of the session commands.
 ///
 /// Four usage errors exit 2 with their line, and none starts a session.
