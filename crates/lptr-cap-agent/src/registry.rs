@@ -14,7 +14,9 @@
 //! and holds a [`StartMark`] until its session runs. A removal is refused
 //! while a mark of its Agent exists. The read with its mark and the check
 //! of a removal come under the lock. A removal thus sees the start, or
-//! the start sees the removal.
+//! the start sees the removal. A removal reads the marks before it reads
+//! the running sessions, so a start that ends between the two reads
+//! still shows.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -268,6 +270,12 @@ impl AgentRegistry {
     /// the entry stays. So does a session start that runs (see
     /// [`AgentRegistry::entry_for_start`]). Its session has no name yet,
     /// so the error can name no session.
+    ///
+    /// The removal reads the start marks first, and `busy` second. A
+    /// start makes its session visible to `busy` before it drops its
+    /// mark. A start that ends between the two reads thus still shows:
+    /// the first read saw its mark. The other order can miss it in both
+    /// reads.
     pub fn remove(
         &self,
         id: &str,
@@ -277,8 +285,10 @@ impl AgentRegistry {
             let mut file = self.read()?;
             let stored = stored_entries(&self.path, &file)?;
             let index = position(&stored, id)?;
+            // The order of these two reads matters; see the text above.
+            let start_runs = self.start_runs(id);
             let sessions = busy(id);
-            if !sessions.is_empty() || self.start_runs(id) {
+            if start_runs || !sessions.is_empty() {
                 return Err(AgentError::Busy {
                     id: id.to_string(),
                     sessions,
@@ -782,5 +792,61 @@ mod tests {
         registry
             .remove("codex-work", |_| Vec::new())
             .expect("a failed start leaves no mark");
+    }
+
+    /// A start that ends inside the session read of a removal refuses
+    /// that removal.
+    ///
+    /// A start holds the mark of `codex-work`. The session source of the
+    /// removal drops that mark inside its call, and it answers no
+    /// session. This is a start that ended after the source read its
+    /// sessions. The removal gives the busy error with no session name,
+    /// and the entry stays. The source ran one time. The next removal
+    /// finds no mark and no session, and it passes.
+    ///
+    /// Falsification: read the session source before the start marks in
+    /// `remove`. The first removal then sees no session and no mark. It
+    /// passes, and the test goes RED.
+    #[test]
+    fn a_start_that_ends_inside_the_session_read_refuses_the_removal() {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let registry = AgentRegistry::new(dir.path().join(FILE_NAME));
+        registry.add(&entry("codex-work")).expect("the add");
+        let (_, mark) = registry.entry_for_start("codex-work").expect("the start");
+        let mut mark = Some(mark);
+        let mut reads = 0;
+
+        let refused = registry.remove("codex-work", |id| {
+            assert_eq!(id, "codex-work", "the source gets the Agent ID");
+            reads += 1;
+            drop(mark.take());
+            Vec::new()
+        });
+        assert_eq!(
+            refused,
+            Err(AgentError::Busy {
+                id: "codex-work".to_string(),
+                sessions: Vec::new()
+            }),
+            "the removal saw the mark before the source ran"
+        );
+        assert_eq!(reads, 1, "the source ran one time");
+        assert!(mark.is_none(), "the source dropped the mark");
+        assert!(
+            !registry.start_runs("codex-work"),
+            "no mark stays after the drop"
+        );
+        let ids: Vec<String> = registry
+            .load()
+            .expect("the load")
+            .iter()
+            .map(|stored| stored.entry().id.clone())
+            .collect();
+        assert_eq!(ids, ["codex-work"], "the entry stays");
+
+        registry
+            .remove("codex-work", |_| Vec::new())
+            .expect("the removal after the start");
+        assert!(registry.load().expect("the load").is_empty());
     }
 }
