@@ -610,4 +610,70 @@ if [ -f "$here/answers/$name.json" ]; then cat "$here/answers/$name.json"; else 
             ))
         );
     }
+
+    /// An answer of the list command over 16 MiB is refused.
+    ///
+    /// The answer is a valid JSON list with one entry, and line feeds
+    /// after it. Its length is a few bytes over the bound. The read keeps
+    /// the bound and one byte, and that part alone is valid JSON. The
+    /// reader still gives the command as the unreadable store. The same
+    /// answer with fewer line feeds, just under the bound, reads its
+    /// entry.
+    ///
+    /// Falsification: drop the length check of `list_in`. The long answer
+    /// then reads as one entry, and the test goes RED.
+    #[tokio::test]
+    async fn an_answer_over_the_bound_is_unreadable() {
+        let case = Case::new();
+        let bound = usize::try_from(MAX_ANSWER_BYTES).expect("the bound fits");
+        let list = format!("[{}]", entry("ses_a", "/work/a", 5));
+        let answer = |length: usize| {
+            let mut bytes = list.clone().into_bytes();
+            bytes.resize(length, b'\n');
+            bytes
+        };
+        let path = case.root.join("fake/answers/global.json");
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the folders");
+
+        std::fs::write(&path, answer(bound + 16)).expect("the long answer");
+        assert_eq!(
+            case.read(&[], LIST_BOUND).await,
+            Err(StoreError::Unreadable(case.command()))
+        );
+
+        std::fs::write(&path, answer(bound - 16)).expect("the answer under the bound");
+        let read = case.read(&[], LIST_BOUND).await.expect("the read");
+        assert_eq!(read.sessions.len(), 1);
+        assert_eq!(read.sessions[0].native_id, "ses_a");
+    }
+
+    /// The list call of the product ends at its bound of 10 s.
+    ///
+    /// The fake waits 30 s before its answer. The read of the product
+    /// gives the command as the unreadable store after 10 s, and well
+    /// before 30 s. So does the read of the session directories.
+    ///
+    /// Falsification: give `read` a bound of one hour. The read then ends
+    /// with the fake after 30 s, and the test goes RED.
+    #[tokio::test]
+    async fn the_list_call_of_the_product_ends_at_ten_seconds() {
+        let case = Case::new();
+        case.answer("global", "[]");
+        case.control("sleep", "30");
+        assert_eq!(LIST_BOUND, Duration::from_secs(10));
+        let variables: Vec<(String, String)> = Vec::new();
+        let data_dir = case.root.join("data");
+        let dirs = vec![case.work("s1")];
+
+        let started = std::time::Instant::now();
+        let (whole, session_dirs) = tokio::join!(
+            read(Some(&case.exec), &variables, &data_dir, &[]),
+            read_session_dirs(Some(&case.exec), &variables, &dirs),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(whole, Err(StoreError::Unreadable(case.command())));
+        assert_eq!(session_dirs, Err(StoreError::Unreadable(case.command())));
+        assert!(elapsed >= Duration::from_secs(10), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+    }
 }

@@ -160,4 +160,37 @@ mod tests {
         assert_eq!(read.bound, None);
         assert_eq!(tree(&root), before, "the read writes no file");
     }
+
+    /// The reader scans at most 1 MiB of a transcript for a `cwd`.
+    ///
+    /// The first line of one transcript holds more than 1 MiB and no
+    /// `cwd`. Its second line carries `cwd`. The scan ends at the bound,
+    /// so the directory is the name of the project folder. A transcript
+    /// whose `cwd` line starts inside the bound gives that `cwd`.
+    ///
+    /// Falsification: scan with no bound in `first_cwd`. The first
+    /// directory then reads `/late`, and the test goes RED.
+    #[test]
+    fn the_cwd_scan_stops_at_its_bound() {
+        let (_dir, root) = root();
+        let projects = root.join("config/projects");
+        let bound = usize::try_from(CWD_SCAN_BYTES).expect("the bound fits");
+        let filler = |bytes: usize| format!("{{\"pad\":\"{}\"}}\n", "a".repeat(bytes));
+        write(
+            &projects.join("-far/late.jsonl"),
+            &format!("{}{{\"cwd\":\"/late\"}}\n", filler(bound)),
+        );
+        write(
+            &projects.join("-near/early.jsonl"),
+            &format!("{}{{\"cwd\":\"/early\"}}\n", filler(bound / 2)),
+        );
+        let mut read = read(&projects).expect("the read");
+        read.sessions.sort_by(|a, b| a.native_id.cmp(&b.native_id));
+        let found: Vec<(&str, Option<&str>)> = read
+            .sessions
+            .iter()
+            .map(|session| (session.native_id.as_str(), session.directory.as_deref()))
+            .collect();
+        assert_eq!(found, [("early", Some("/early")), ("late", Some("-far"))]);
+    }
 }

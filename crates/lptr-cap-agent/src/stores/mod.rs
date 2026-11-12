@@ -51,6 +51,13 @@ pub const CAUSE_DIRECTORY_BOUND: &str = "directory_bound";
 /// The longest native session ID, in bytes: the bound of the stream.
 const MAX_ID_BYTES: usize = crate::agent_msg::MAX_TEXT_BYTES;
 
+/// The first character of an option on a command line. No native
+/// session ID starts with it.
+const ID_OPTION_PREFIX: char = '-';
+
+/// The separator of a path. No native session ID holds it.
+const ID_PATH_SEPARATOR: char = '/';
+
 /// The most bytes of one line that a reader parses.
 const MAX_LINE_BYTES: u64 = 1_048_576;
 
@@ -79,12 +86,18 @@ pub struct SavedSession {
 impl SavedSession {
     /// One saved session, when its ID fits the bounds of the stream.
     ///
-    /// An ID is 1 to 256 bytes with no control character. A directory
-    /// that is empty or over the path bound reads as no directory.
+    /// An ID is 1 to 256 bytes with no control character. It does not
+    /// start with `-`, and it holds no `/`. The resume form puts the ID
+    /// on the command line of the agent. An ID with a leading `-` would
+    /// read there as an option. An ID with a `/` would read as a path. A
+    /// directory that is empty or over the path bound reads as no
+    /// directory.
     fn checked(native_id: &str, directory: Option<&str>, created: Option<u64>) -> Option<Self> {
         if native_id.is_empty()
             || native_id.len() > MAX_ID_BYTES
             || native_id.chars().any(char::is_control)
+            || native_id.starts_with(ID_OPTION_PREFIX)
+            || native_id.contains(ID_PATH_SEPARATOR)
         {
             return None;
         }
@@ -1024,6 +1037,41 @@ mod tests {
         assert_eq!(read.bound, None);
     }
 
+    /// A reader parses at most 1 MiB of the first line of a file.
+    ///
+    /// A Pi session file holds a valid header line of more than 1 MiB.
+    /// The reader cuts the line at the bound, so it is no JSON and no
+    /// session. A header line just under the bound still reads. So does
+    /// the small file beside them.
+    ///
+    /// Falsification: read the first line with no bound in
+    /// `first_json_line`. The long header then reads as a session, and
+    /// the test goes RED.
+    #[test]
+    fn a_first_line_over_the_bound_is_no_session() {
+        let (_dir, root) = root();
+        let header = |id: &str, pad: usize| {
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-11-10T03:10:48.116Z\",\"cwd\":\"/w\",\"pad\":\"{}\"}}\n",
+                "a".repeat(pad)
+            )
+        };
+        let bound = usize::try_from(MAX_LINE_BYTES).expect("the bound fits");
+        write(&root.join("2026_small.jsonl"), &header("small", 0));
+        write(&root.join("2027_long.jsonl"), &header("long", bound));
+        write(
+            &root.join("2028_near.jsonl"),
+            &header("near", bound - 1_024),
+        );
+        let read = pi::read_session_dir(&root).expect("the read");
+        let ids: Vec<&str> = read
+            .sessions
+            .iter()
+            .map(|session| session.native_id.as_str())
+            .collect();
+        assert_eq!(ids, ["near", "small"], "the long header is no session");
+    }
+
     /// A FIFO, a link to it, and a socket in a store block no reader. The
     /// good entries still show.
     ///
@@ -1114,11 +1162,58 @@ mod tests {
     }
 
     /// A saved session keeps only an ID inside the bounds of the stream.
+    /// An ID that reads as an option or as a path is refused too.
+    ///
+    /// A rollout whose name gives an ID with a leading `-` is no saved
+    /// session. Neither is a Pi header whose `id` is a path. The good
+    /// session of each store still shows. An ID with a `-` inside it
+    /// stays.
+    ///
+    /// Falsification: drop the two checks of `SavedSession::checked`. The
+    /// two readers then give the option and the path as IDs, and the test
+    /// goes RED.
     #[test]
     fn a_saved_session_checks_its_id() {
         assert!(SavedSession::checked("", None, None).is_none());
         assert!(SavedSession::checked("a\u{7}b", None, None).is_none());
         assert!(SavedSession::checked(&"a".repeat(257), None, None).is_none());
+        assert!(SavedSession::checked("-x", None, None).is_none());
+        assert!(SavedSession::checked("a/b", None, None).is_none());
+        assert!(SavedSession::checked("/etc/hostname", None, None).is_none());
+        assert!(SavedSession::checked("0a1b-2c3d", None, None).is_some());
+
+        let (_dir, root) = root();
+        let codex_root = root.join("codex/sessions");
+        let day = codex_root.join("2026/11/01");
+        write(
+            &day.join("rollout-2026-11-01T02-00-00-good.jsonl"),
+            &codex_meta("good", "/w"),
+        );
+        write(
+            &day.join(
+                "rollout-2026-11-01T02-00-00---dangerously-bypass-approvals-and-sandbox.jsonl",
+            ),
+            &codex_meta("option", "/w"),
+        );
+        let ids = |read: StoreRead| -> Vec<String> {
+            read.sessions
+                .into_iter()
+                .map(|session| session.native_id)
+                .collect()
+        };
+        assert_eq!(ids(codex::read(&codex_root).expect("the read")), ["good"]);
+
+        let pi_root = root.join("pi");
+        write(&pi_root.join("2026_good.jsonl"), &pi_header("good", "/w"));
+        write(
+            &pi_root.join("2027_path.jsonl"),
+            &pi_header("/etc/hostname", "/w"),
+        );
+        assert_eq!(
+            ids(pi::read_session_dir(&pi_root).expect("the read")),
+            ["good"]
+        );
+
         let long = "/".repeat(MAX_PATH_BYTES + 1);
         let kept = SavedSession::checked("id", Some(&long), Some(5)).expect("the session");
         assert_eq!(kept.directory, None);

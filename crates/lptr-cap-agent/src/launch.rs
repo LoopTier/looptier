@@ -864,6 +864,14 @@ mod tests {
             prompt_keys(&keys, b"one line", true),
             b"\x1b[200~one line\x1b[201~\r"
         );
+        // One byte is the shortest prompt that takes the paste form.
+        assert_eq!(
+            prompt_keys(&keys, b"x", true),
+            b"\x1b[200~x\x1b[201~\r",
+            "a prompt of one byte with the paste flag"
+        );
+        assert_eq!(prompt_keys(&keys, b"\n", false), b"\x1b[200~\n\x1b[201~\r");
+        assert_eq!(prompt_keys(&keys, b"x", false), b"x\r");
         assert_eq!(prompt_keys(&keys, b"", false), b"\r");
         assert_eq!(
             prompt_keys(&keys, b"", true),
