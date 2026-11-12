@@ -1790,18 +1790,21 @@ async fn a_connect_to_a_dying_holder_still_ends_the_record() {
 /// still runs. The registry of the Target then reads the holder as
 /// absent, with an empty mirror. Each connect of the absent check meets
 /// the close, so none finds "no holder". The check connects 50 times and
-/// then stops. The record still reads `running` with its process, and
-/// the agent runs.
+/// then stops. It waits 100 ms after each close. So at least 4.9 s pass
+/// from the first connect to the last one. The record still reads
+/// `running` with its process, and the agent runs.
 ///
 /// Falsification: let `holder_is_absent` of `agent_session.rs` take
 /// every failed connect as an absent holder. The record then reads
-/// `ended` after the first connect, and the case goes RED.
+/// `ended` after the first connect, and the case goes RED. So does a
+/// check without its pause: the 50 connects then take less than 4.9 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connect_that_meets_a_close_each_time_ends_no_record() {
     use lptr_cap_terminal::session_msg::HolderState;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
     const CONNECTS: usize = 50;
+    // The 49 pauses between the 50 connects, of 100 ms each.
+    const PAUSES: Duration = Duration::from_millis(4_900);
     let bench = Bench::start().await;
     let work = bench.folder("work");
     bench.add("codex-work", FakeType::Codex, Hup::Default).await;
@@ -1816,28 +1819,45 @@ async fn a_connect_that_meets_a_close_each_time_ends_no_record() {
     let side = data_dir.join("stand-in.sock");
     let stand_in = tokio::net::UnixListener::bind(&side).expect("the stand-in binds");
     std::fs::rename(&side, &socket).expect("the stand-in takes the socket path");
-    let connects = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&connects);
+    // The time of each accept. The stand-in closes a connection after
+    // its accept, so two accepts are at least one pause apart.
+    let accepts: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let counted = Arc::clone(&accepts);
     let closer = tokio::spawn(async move {
         while let Ok((connection, _)) = stand_in.accept().await {
-            counted.fetch_add(1, Ordering::SeqCst);
+            counted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Instant::now());
             drop(connection);
         }
     });
+    let times = || {
+        accepts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    };
 
     let processes = bench.fixture.target.daemon().processes();
     processes.set_holder_state(HolderState::Absent);
     processes.mirror_clear();
     assert!(
-        common::holders::wait_until(WAIT_BOUND, || connects.load(Ordering::SeqCst) >= CONNECTS),
+        common::holders::wait_until(WAIT_BOUND, || times().len() >= CONNECTS),
         "the absent check connects again: {} connects",
-        connects.load(Ordering::SeqCst)
+        times().len()
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
+    let connects = times();
     assert_eq!(
-        connects.load(Ordering::SeqCst),
+        connects.len(),
         CONNECTS,
         "the absent check stops after its last connect"
+    );
+    let taken = connects[CONNECTS - 1].duration_since(connects[0]);
+    assert!(
+        taken >= PAUSES,
+        "the check waits after each close: the connects took {taken:?}"
     );
     closer.abort();
 

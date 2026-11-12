@@ -282,6 +282,7 @@ here='@HERE@'
 count=$(ls -A | wc -l)
 printf '%s|%s|%s|%s\n' "$PWD" "$((count))" "$*" "${OPENCODE_CONFIG-}" >> "$here/calls"
 echo $$ >> "$here/pids"
+if [ -f "$here/keep-term" ]; then trap '' TERM; fi
 if [ -f "$here/sleep" ]; then sleep "$(cat "$here/sleep")"; fi
 if [ -f "$here/exit" ]; then exit "$(cat "$here/exit")"; fi
 name=$(basename "$PWD")
@@ -699,18 +700,20 @@ if [ -f "$here/answers/$name.json" ]; then cat "$here/answers/$name.json"; else 
 
     /// A list call past its bound leaves no process.
     ///
-    /// The fake waits 300 s in a child process. The bound of the call is
-    /// 2 s. The read gives the command as the unreadable store. The
-    /// process group of the call then holds no process: the fake and its
-    /// child are gone.
+    /// The fake waits 300 s in a child process. The fake and its child
+    /// ignore SIGTERM. The bound of the call is 2 s. The read gives the
+    /// command as the unreadable store. The process group of the call
+    /// then holds no process: SIGKILL ended the fake and its child.
     ///
     /// Falsification: let `list_in` end no process group at its bound.
-    /// The child of the fake then runs on, and the test goes RED.
+    /// The child of the fake then runs on, and the test goes RED. So
+    /// does a guard that sends SIGTERM.
     #[tokio::test]
     async fn a_list_call_past_its_bound_ends_its_process_group() {
         let case = Case::new();
         case.answer("global", "[]");
         case.control("sleep", "300");
+        case.control("keep-term", "");
         assert_eq!(
             case.read(&[], Duration::from_secs(2)).await,
             Err(StoreError::Unreadable(case.command()))

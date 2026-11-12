@@ -2193,4 +2193,101 @@ mod tests {
         assert!(cut.len() <= MAX_WARNING_DETAIL_BYTES, "{}", cut.len());
         assert!(cut.ends_with('…'));
     }
+
+    /// The mark of a native ID read stays until its task ends, also
+    /// after its caller went away.
+    ///
+    /// The Agent `oc-1` has one record without a native session ID. The
+    /// list command of the Agent is a script. It writes one line per
+    /// list call and then waits 8 s. A task reads the records, and the
+    /// list call starts. The test stops that task. The task of the store
+    /// read runs on and holds the mark of the Agent. After the gap
+    /// between two reads, a second read of the records answers at once.
+    /// It starts no list call: the script wrote one line.
+    ///
+    /// Falsification: let the caller of `read_stores` hold the marks to
+    /// its end. The stop of the first task then drops the mark. The
+    /// second read starts a second list call, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_native_id_read_keeps_its_mark_after_its_caller() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().expect("a folder");
+        let root = tmp.path().canonicalize().expect("the root");
+        let work = root.join("work");
+        let data = root.join("data");
+        for folder in [&work, &data] {
+            std::fs::create_dir(folder).expect("the folder");
+        }
+        let calls = root.join("calls");
+        let script = root.join("list-agent");
+        let text = calls.display().to_string();
+        assert!(!text.contains('\''), "the test path holds no quote: {text}");
+        // Another call than the list, such as the version probe of the
+        // add, answers at once.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = session ]; then\n  echo call >> '{text}'\n  \
+                 sleep 8\n  echo '[]'\nelse\n  echo 1.0.0\nfi\n"
+            ),
+        )
+        .expect("the script writes");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("the mode applies");
+
+        let daemon = Arc::new(crate::Daemon::start(data).expect("the daemon starts"));
+        daemon
+            .agent()
+            .set_search(lptr_cap_agent::probe::SearchEnv::default());
+        daemon
+            .agent()
+            .add(lptr_cap_agent::NewAgent {
+                id: "oc-1".to_string(),
+                agent_type: "opencode".to_string(),
+                name: "List Agent".to_string(),
+                exec: Some(script.display().to_string()),
+                ..lptr_cap_agent::NewAgent::default()
+            })
+            .await
+            .expect("the add");
+        let sessions = Arc::clone(daemon.agent_sessions());
+        let pushed = SessionRecord {
+            agent_type: "opencode".to_string(),
+            ..record("oc-1", &work.display().to_string(), 1)
+        };
+        sessions
+            .records()
+            .update(move |records| {
+                records.push(pushed);
+                Ok::<_, RecordError>(((), true))
+            })
+            .expect("the write");
+        let count = || {
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        let reader = Arc::clone(&sessions);
+        let first = tokio::spawn(async move { reader.current().await.map(|_| ()) });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count() < 1 {
+            assert!(Instant::now() < deadline, "the list call starts");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        first.abort();
+        assert!(first.await.is_err(), "the first caller is stopped");
+
+        tokio::time::sleep(NATIVE_READ_GAP + Duration::from_millis(200)).await;
+        let asked = Instant::now();
+        let second = tokio::time::timeout(Duration::from_secs(10), sessions.current()).await;
+        assert!(matches!(second, Ok(Ok(_))), "the second read answers");
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "the second read waits for no list call: {:?}",
+            asked.elapsed()
+        );
+        assert_eq!(count(), 1, "the second read starts no list call");
+    }
 }

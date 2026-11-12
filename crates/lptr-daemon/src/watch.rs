@@ -4025,15 +4025,17 @@ mod tests {
     /// A row of an Agent that was added after the snapshot shows the
     /// display name of the Agent.
     ///
-    /// The snapshot of a new Service reads no Agent. The Agent
+    /// The registry holds the Agent `first-1` with the name `First
+    /// Agent`, and the snapshot of a new Service reads it. The Agent
     /// `codex-work` then enters the registry with the name `Late Agent`.
-    /// A record of that Agent gives one `added` line. Its row names the
-    /// Agent ID and the display name. A change of the same record keeps
-    /// the name in its `updated` line.
+    /// One change brings a record of each Agent, the one of `first-1`
+    /// first. It gives two `added` lines. Each row names its Agent ID and
+    /// its display name: one known name does not hide the missing one. A
+    /// change of the late record keeps the name in its `updated` line.
     ///
     /// Falsification: drop the second read of the names in
-    /// `AgentSessionListView::apply`. The row then holds an empty name,
-    /// and the test goes RED.
+    /// `AgentSessionListView::apply`. The late row then holds an empty
+    /// name, and the test goes RED.
     #[tokio::test]
     async fn a_row_of_an_agent_added_after_the_snapshot_shows_its_name() {
         let tmp = tempfile::TempDir::new().expect("a data directory");
@@ -4044,34 +4046,40 @@ mod tests {
             all: false,
             network: None,
         };
-        let (mut view, snapshot, _) = agent_view(&daemon, &own).await.expect("the snapshot");
-        assert!(snapshot.sessions.is_empty());
-
         // The add runs no executable of the host.
         daemon
             .agent()
             .set_search(lptr_cap_agent::probe::SearchEnv::default());
-        daemon
-            .agent()
-            .add(lptr_cap_agent::NewAgent {
-                id: "codex-work".to_string(),
+        let add = |id: &str, name: &str| {
+            daemon.agent().add(lptr_cap_agent::NewAgent {
+                id: id.to_string(),
                 agent_type: "codex".to_string(),
-                name: "Late Agent".to_string(),
+                name: name.to_string(),
                 ..lptr_cap_agent::NewAgent::default()
             })
-            .await
-            .expect("the add");
-
-        let mut record = agent_record("0a1b2c3d", "5e55a001");
-        let added = agent_lines(&mut view, &Change::AgentRecords(vec![record.clone()]));
-        let [(ChangeKind::Added, row)] = added.as_slice() else {
-            panic!("one added line: {added:?}");
         };
+        add("first-1", "First Agent").await.expect("the add");
+        let (mut view, snapshot, _) = agent_view(&daemon, &own).await.expect("the snapshot");
+        assert!(snapshot.sessions.is_empty());
+
+        add("codex-work", "Late Agent").await.expect("the add");
+        let first = SessionRecord {
+            agent: "first-1".to_string(),
+            ..agent_record("1b2c3d4e", "6f66b002")
+        };
+        let mut record = agent_record("0a1b2c3d", "5e55a001");
+        let both = vec![first.clone(), record.clone()];
+        let added = agent_lines(&mut view, &Change::AgentRecords(both));
+        let [(ChangeKind::Added, known), (ChangeKind::Added, row)] = added.as_slice() else {
+            panic!("two added lines: {added:?}");
+        };
+        assert_eq!(known.agent, "first-1");
+        assert_eq!(known.agent_name, "First Agent");
         assert_eq!(row.agent, "codex-work");
         assert_eq!(row.agent_name, "Late Agent");
 
         record.native_id = Some("native-1".to_string());
-        let updated = agent_lines(&mut view, &Change::AgentRecords(vec![record]));
+        let updated = agent_lines(&mut view, &Change::AgentRecords(vec![first, record]));
         let [(ChangeKind::Updated, row)] = updated.as_slice() else {
             panic!("one updated line: {updated:?}");
         };

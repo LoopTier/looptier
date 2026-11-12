@@ -1152,17 +1152,16 @@ cat
     /// are gone. Git removed `index.lock`. `git status` prints nothing,
     /// and the tree still reads `main` with no `b.txt`.
     ///
-    /// A host without `git` skips the case with one line.
+    /// A host without `git` fails the case, as it fails its sibling
+    /// cases.
     ///
     /// Falsification: let the git command kill its child at the drop.
     /// Git then gets SIGKILL with the SIGTERM of its group, `index.lock`
     /// stays, and the test goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_checkout_of_the_real_git_leaves_a_clean_tree() {
-        if found_git().is_none() {
-            eprintln!("skipped: the search path of this host holds no git");
-            return;
-        }
+        // A host without git stops here. A return would read as a pass.
+        real_git();
         let (_dir, root) = root();
         let dir = tree(&root, "tree");
         let (git_step, calls) = recording_git(&root);
