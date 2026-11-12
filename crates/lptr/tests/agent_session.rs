@@ -2066,6 +2066,57 @@ async fn a_revoke_closes_the_attachment_and_keeps_the_session() {
     );
 }
 
+/// A record file with one record that reads `running` and holds no
+/// process. No start writes such a record.
+const RUNNING_RECORD_WITHOUT_A_PROCESS: &str = r#"{
+  "v": 1,
+  "sessions": [
+    {
+      "id": "0a1b2c3d",
+      "name": "task-1",
+      "agent": "a-1",
+      "type": "codex",
+      "directory": "/work",
+      "created": 1794000000000,
+      "creator": { "id": "c", "short_id": "cccccccc", "name": "desk" },
+      "state": "running"
+    }
+  ]
+}
+"#;
+
+/// A record that reads `running` with no process is shown as `ended`.
+///
+/// The record file of the Target gets such a record by hand. The list
+/// shows the session with the state `ended`, with no holder session and
+/// no process ID. The record file then holds the state `ended`, and it
+/// keeps the other values of the record.
+///
+/// Falsification: let the reconcile step keep a `running` record that
+/// holds no process. The list then shows `running`, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_record_without_a_process_reads_ended() {
+    let bench = Bench::start().await;
+    let records_path = bench.fixture.target.dir().join("agent-sessions.json");
+    std::fs::write(&records_path, RUNNING_RECORD_WITHOUT_A_PROCESS)
+        .expect("the record file writes");
+    assert_eq!(bench.records()["sessions"][0]["state"], "running");
+
+    let row = bench.row("task-1").await.expect("the row of task-1");
+    assert_eq!(row["state"], "ended", "{row}");
+    assert_eq!(row["session"], serde_json::Value::Null, "{row}");
+    assert_eq!(row["pid"], serde_json::Value::Null, "{row}");
+    assert_eq!(row["attached"], 0, "{row}");
+
+    let records = bench.records();
+    let record = &records["sessions"][0];
+    assert_eq!(record["state"], "ended", "{record}");
+    assert_eq!(record["id"], "0a1b2c3d", "{record}");
+    assert_eq!(record["name"], "task-1", "{record}");
+    assert_eq!(record["process"], serde_json::Value::Null, "{record}");
+}
+
 /// `agent remove` is refused while a session of the Agent runs.
 ///
 /// The session `busy-1` of the Agent runs. The removal on the Target

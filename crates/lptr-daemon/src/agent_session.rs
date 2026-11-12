@@ -413,21 +413,33 @@ impl AgentSessions {
     ///
     /// The mark and its debug line come under the lock of the records, so
     /// each end gives one line.
+    ///
+    /// A record that holds no process reads `ended`. A start writes the
+    /// state `running` with a process only, but a file can hold another
+    /// form. The call sets such a record to `ended` with one debug line.
+    /// That mark needs no mirror: the record names no process to find.
     async fn mark_gone(&self, current: bool) -> Result<Vec<SessionRecord>, Refusal> {
         let processes = Arc::clone(self.processes());
         self.update(move |records| {
             let mut changed = false;
-            if current {
-                for record in records.iter_mut() {
-                    let gone = record
-                        .process
-                        .as_ref()
-                        .is_some_and(|process| processes.mirror_get(&process.session).is_none());
-                    if gone {
-                        log_end(record);
+            for record in records.iter_mut() {
+                match &record.process {
+                    Some(process) => {
+                        if current && processes.mirror_get(&process.session).is_none() {
+                            log_end(record);
+                            record.end();
+                            changed = true;
+                        }
+                    }
+                    None if !record.is_ended() => {
+                        tracing::debug!(
+                            id = %record.id,
+                            "agent session record without a process reads ended"
+                        );
                         record.end();
                         changed = true;
                     }
+                    None => {}
                 }
             }
             Ok((records.clone(), changed))
@@ -2301,6 +2313,73 @@ mod tests {
             asked.elapsed()
         );
         assert_eq!(count(), 1, "the second read starts no list call");
+    }
+
+    /// A record that reads `running` and holds no process is set to
+    /// `ended`, with or without a current mirror.
+    ///
+    /// The file holds three records. `task-1` reads `running` with no
+    /// process. `task-2` reads `ended`. `task-3` reads `running` with a
+    /// process that the mirror does not hold. A reconcile step without a
+    /// current mirror sets `task-1` to `ended` and writes the file. It
+    /// keeps `task-3`: only a current mirror tells that its process is
+    /// gone. A step with a current mirror then ends `task-3` too.
+    ///
+    /// Falsification: let `mark_gone` skip a record that holds no
+    /// process. `task-1` then stays `running`, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_record_without_a_process_is_set_to_ended() {
+        let tmp = tempfile::TempDir::new().expect("a folder");
+        let data = tmp.path().canonicalize().expect("the root").join("data");
+        std::fs::create_dir(&data).expect("the folder");
+        let daemon = Arc::new(crate::Daemon::start(data).expect("the daemon starts"));
+        let sessions = Arc::clone(daemon.agent_sessions());
+        let ended = SessionRecord {
+            state: records::STATE_ENDED.to_string(),
+            ..record("a-1", "/work", 2)
+        };
+        let with_process = SessionRecord {
+            process: Some(ProcessRef {
+                session: "5e551010".to_string(),
+                pid: 4242,
+                started: 3,
+                pane: 1,
+            }),
+            ..record("a-1", "/work", 3)
+        };
+        let pushed = vec![record("a-1", "/work", 1), ended, with_process];
+        sessions
+            .records()
+            .update(move |records| {
+                records.extend(pushed);
+                Ok::<_, RecordError>(((), true))
+            })
+            .expect("the write");
+        let states = |records: &[SessionRecord]| -> Vec<(String, bool)> {
+            records
+                .iter()
+                .map(|record| (record.state.clone(), record.process.is_some()))
+                .collect()
+        };
+        let running = STATE_RUNNING.to_string();
+        let ended = records::STATE_ENDED.to_string();
+
+        let first = sessions.mark_gone(false).await.expect("the first step");
+        let expected = vec![
+            (ended.clone(), false),
+            (ended.clone(), false),
+            (running, true),
+        ];
+        assert_eq!(states(&first), expected, "the answer of the step");
+        let stored = sessions.records().load().expect("the read");
+        assert_eq!(states(&stored), expected, "the file after the step");
+
+        let second = sessions.mark_gone(true).await.expect("the second step");
+        assert_eq!(
+            states(&second),
+            vec![(ended.clone(), false); 3],
+            "a current mirror ends the record of a process that is gone"
+        );
     }
 
     /// A removal is refused while a start of a saved session or a resume
