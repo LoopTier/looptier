@@ -586,9 +586,11 @@ enum FeedEnd {
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
 /// mirror gives its session end line. Only a removal of a mirrored entry
-/// writes one, so each line comes at most once. The end of an exec child
-/// gives its end line with the end of the event. The confirmation of that
-/// line follows.
+/// writes one, so each line comes at most once. An Agent session gets no
+/// such line: the command text of its entry holds the arguments of its
+/// program. The Agent session records write its end line. The end of an
+/// exec child gives its end line with the end of the event. The
+/// confirmation of that line follows.
 ///
 /// The end line comes before the removal of the row. A relay that waits
 /// for the removal thus finds the line written.
@@ -605,9 +607,13 @@ async fn run_feed(
                 processes.mirror_add(session_entry(&session));
             }
             Ok(SessionMsg::SessionRemoved { session }) => {
-                let shell = processes.mirror_get(&session).map(|entry| entry.command);
-                if processes.mirror_remove(&session) {
-                    log_session_end(&session, shell.as_deref());
+                let entry = processes.mirror_get(&session);
+                let removed = processes.mirror_remove(&session);
+                if let Some(entry) = entry
+                    && removed
+                    && entry.kind == ProcessKind::Terminal
+                {
+                    log_session_end(&session, Some(&entry.command));
                 }
             }
             Ok(SessionMsg::ChildAdded { child }) => {

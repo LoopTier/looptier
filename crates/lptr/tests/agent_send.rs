@@ -912,6 +912,115 @@ async fn no_log_line_holds_the_prompt_or_the_arguments() {
     assert!(scanned >= 2, "the scan read the files of the data folders");
 }
 
+/// The end of an Agent session writes no terminal session line.
+///
+/// The custom Agent `my` has the Advanced argument `zz-arg`. The Claude
+/// Code Agent `cl` has no Advanced argument. The Service chooses the
+/// native ID of its session and gives it to the program as an argument.
+/// So the command text of each session holds a secret near its start.
+/// The log of both Services is captured at the trace level. Each session
+/// starts with `-d` and stops.
+///
+/// The fake agents got the argument and the native ID. The log holds one
+/// start line and one end line per Agent session. It holds no `terminal
+/// session` line. No log line holds the argument, the flag of the native
+/// ID, the native ID, or its first group.
+///
+/// Falsification: let `run_feed` of `mirror.rs` write the session end
+/// line for an entry of every kind. The log then holds `terminal session
+/// end` with `my zz-arg`, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_an_agent_session_writes_no_terminal_line() {
+    const ARGUMENT: &str = "zz-arg";
+    const ID_FLAG: &str = "--session-id";
+    let sink = LogSink::install_with("trace");
+    let bench = Bench::start().await;
+    let prefix = bench.prefix();
+
+    let custom = bench.fakes.write("my", FakeType::Custom, Hup::Default);
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            "my",
+            "--type",
+            "custom",
+            "--name",
+            "Mine",
+            "--exec",
+            &custom.display().to_string(),
+            "--arg",
+            ARGUMENT,
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    let claude = bench.fakes.write("cl", FakeType::Claude, Hup::Default);
+    let config = bench.folder("cl-config");
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            "cl",
+            "--type",
+            "claude",
+            "--name",
+            "Second",
+            "--exec",
+            &claude.display().to_string(),
+            "--config-dir",
+            &config.display().to_string(),
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+
+    let work = bench.folder("end-work");
+    bench.new_detached("my", "task-my", &work).await;
+    assert!(bench.fakes.wait_ready("my", 1, WAIT_BOUND), "my starts");
+    assert_eq!(bench.fakes.last_args("my"), [ARGUMENT]);
+    bench.new_detached("cl", "task-cl", &work).await;
+    assert!(bench.fakes.wait_ready("cl", 1, WAIT_BOUND), "cl starts");
+    let shown = bench
+        .on_controller(&["agent", "session", "show", &prefix, "task-cl", "--json"])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+    let native = shown["native_id"]
+        .as_str()
+        .expect("the session holds its native ID")
+        .to_string();
+    assert_eq!(
+        bench.fakes.last_args("cl"),
+        [ID_FLAG, native.as_str()],
+        "the native ID is the one extra argument"
+    );
+    let first_group = native.split('-').next().expect("the first group");
+    assert_eq!(first_group.len(), 8, "{native}");
+
+    for name in ["task-my", "task-cl"] {
+        let stopped = bench
+            .on_controller(&["agent", "session", "stop", &prefix, name])
+            .await;
+        assert_eq!(stopped.code, 0, "{name}: {}", stopped.stderr);
+    }
+
+    // The end line of the Agent session follows the removal from the
+    // mirror. A line of the feed is thus in the capture by then.
+    assert!(
+        wait_until(WAIT_BOUND, || sink.lines_with("agent session end").len()
+            == 2),
+        "one end line per session: {:?}",
+        sink.lines_with("agent session end")
+    );
+    let starts = sink.lines_with("agent session start");
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    let terminal = sink.lines_with("terminal session");
+    assert!(terminal.is_empty(), "a terminal session line: {terminal:?}");
+    for secret in [ARGUMENT, ID_FLAG, native.as_str(), first_group] {
+        let lines = sink.lines_with(secret);
+        assert!(lines.is_empty(), "a log line holds {secret}: {lines:?}");
+    }
+}
+
 /// `send` and `interrupt` do not wait for the read of the native ID.
 ///
 /// The list call of the OpenCode fake agent waits 8 s. The record of

@@ -1202,8 +1202,8 @@ fn log_session_start(session: &str, shell: Option<&str>) {
 
 /// Write the log line of the end of one terminal session.
 ///
-/// The mirror feed writes it when the session leaves the mirror. The
-/// line holds the same fields as the start line.
+/// The mirror feed writes it when a session of the terminal kind leaves
+/// the mirror. The line holds the same fields as the start line.
 pub(crate) fn log_session_end(session: &str, shell: Option<&str>) {
     tracing::debug!(session = %session, shell = %shell_name(shell), "terminal session end");
 }
