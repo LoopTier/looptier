@@ -136,6 +136,13 @@ pub enum AgentAction {
         #[arg(long, value_name = "name")]
         network: Option<String>,
     },
+    /// The Agent sessions of a Point.
+    ///
+    /// Example: `lptr agent session new <point> --agent codex-work --cwd /src -d`.
+    Session {
+        #[command(subcommand)]
+        action: crate::commands::agent_session::AgentSessionAction,
+    },
     /// Remove an Agent from a Point.
     ///
     /// Example: `lptr agent remove codex-work`.
@@ -182,6 +189,9 @@ pub struct AgentFields {
     /// The Pi provider.
     #[arg(long, value_name = "name")]
     provider: Option<String>,
+    /// The Pi model pattern.
+    #[arg(long = "pi-model", value_name = "pattern")]
+    pi_model: Option<String>,
     /// The Pi thinking level.
     #[arg(long, value_name = "level")]
     thinking: Option<String>,
@@ -202,6 +212,7 @@ impl AgentFields {
             ("agent-dir", &self.agent_dir),
             ("session-dir", &self.session_dir),
             ("provider", &self.provider),
+            ("pi-model", &self.pi_model),
             ("thinking", &self.thinking),
             ("config-file", &self.config_file),
         ]
@@ -231,6 +242,9 @@ pub type Usage = fn(&str, String) -> !;
 /// Run one `agent` action and return the exit code.
 pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) -> i32 {
     match action {
+        AgentAction::Session { action } => {
+            crate::commands::agent_session::run(cat, data_dir, action, usage)
+        }
         AgentAction::List {
             point,
             network,
@@ -303,6 +317,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
             let (point, id) = point_and_id(args, "add", cat, usage);
             let agent_type = AgentType::from_word(&agent_type);
             let typed = check_fields(cat, &agent_type, &fields, "add", usage);
+            check_dependent_fields(cat, &agent_type, &typed, "add", usage);
             let exec = check_exec(cat, &agent_type, launch.exec, "add", usage);
             if agent_type == AgentType::Custom && exec.is_none() {
                 usage("add", cat.get("usage-agent-custom-exec"));
@@ -435,7 +450,9 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
                 id: None,
             };
             if agent_type.is_known() {
-                check_entry_size(cat, &changed_entry(&shown, &params), "set", usage);
+                let changed = changed_entry(&shown, &params);
+                check_dependent_fields(cat, &agent_type, &changed.fields, "set", usage);
+                check_entry_size(cat, &changed, "set", usage);
             }
             call(
                 cat,
@@ -474,7 +491,7 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentAction, usage: Usage) ->
 }
 
 /// The Point of one command.
-enum Target {
+pub(crate) enum Target {
     /// No source names a Point: the command runs on this Point.
     Own,
     /// A source names a Point.
@@ -483,7 +500,7 @@ enum Target {
 
 impl Target {
     /// The Point value of the IPC params; none for this Point.
-    fn value(&self) -> Option<String> {
+    pub(crate) fn value(&self) -> Option<String> {
         match self {
             Target::Own => None,
             Target::Point(point) => Some(point.value.clone()),
@@ -496,7 +513,7 @@ impl Target {
 /// The positional value wins, then `LPTR_POINT`, then the default Point
 /// of the config. Without any of them the command runs on this Point.
 /// Another failure prints its line and gives code 1.
-fn target(cat: &Catalog, positional: Option<String>) -> Result<Target, i32> {
+pub(crate) fn target(cat: &Catalog, positional: Option<String>) -> Result<Target, i32> {
     match defaults::resolve_point_here(positional) {
         Ok(point) => {
             point.announce(cat);
@@ -572,6 +589,21 @@ fn check_fields(
         typed.insert(spec.json.to_string(), value.to_string());
     }
     typed
+}
+
+/// Check the rules between the typed fields of an entry after a command.
+///
+/// A Pi provider needs a model.
+fn check_dependent_fields(
+    cat: &Catalog,
+    agent_type: &AgentType,
+    fields: &BTreeMap<String, String>,
+    action: &str,
+    usage: Usage,
+) {
+    if model::check_dependent_fields(agent_type, fields) == Err(model::ModelError::ModelMissing) {
+        usage(action, cat.get("usage-agent-pi-model-needed"));
+    }
 }
 
 /// Check the executable path of one command: it must be absolute.
@@ -692,7 +724,7 @@ fn parse_env(
 ///
 /// A failure prints its error line with the line of the Point source,
 /// and gives code 1.
-fn fetch<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+pub(crate) fn fetch<P: serde::Serialize, R: serde::de::DeserializeOwned>(
     cat: &Catalog,
     data_dir: &Path,
     target: &Target,
@@ -721,7 +753,7 @@ fn fetch<P: serde::Serialize, R: serde::de::DeserializeOwned>(
 }
 
 /// Send one request, print its result with `print`, and give the code.
-fn call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+pub(crate) fn call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
     cat: &Catalog,
     data_dir: &Path,
     target: &Target,
@@ -809,6 +841,7 @@ fn field_label(cat: &Catalog, flag: &str) -> String {
         "agent-dir" => "label-agent-agent-dir",
         "session-dir" => "label-agent-session-dir",
         "provider" => "label-agent-provider",
+        "pi-model" => "label-agent-pi-model",
         "thinking" => "label-agent-thinking",
         "config-file" => "label-agent-config-file",
         other => return other.to_string(),
@@ -980,6 +1013,7 @@ pub fn localize_help(group: clap::Command, cat: &Catalog) -> clap::Command {
                 "`lptr agent set codex-work --profile home`",
             ),
             "remove" => ("msg-agent-remove-help", "`lptr agent remove codex-work`"),
+            "session" => return crate::commands::agent_session::localize_help(action, cat),
             _ => return action,
         };
         let about = cat.get(about);
@@ -1004,6 +1038,7 @@ pub fn localize_help(group: clap::Command, cat: &Catalog) -> clap::Command {
                 "agent_dir" => "msg-agent-agent-dir-help",
                 "session_dir" => "msg-agent-session-dir-help",
                 "provider" => "msg-agent-provider-help",
+                "pi_model" => "msg-agent-pi-model-help",
                 "thinking" => "msg-agent-thinking-help",
                 "config_file" => "msg-agent-config-file-help",
                 _ => return arg,

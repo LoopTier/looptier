@@ -118,6 +118,28 @@ impl PtyClient {
         Self::spawn_inner(data_dir, args, env, (cols, rows), Layout::Controlling)
     }
 
+    /// Start another program with arguments on a new pty of a size.
+    ///
+    /// The program gets the pty as its controlling terminal and its three
+    /// streams, as [`PtyClient::spawn`] gives it to `lptr`. The fake agent
+    /// fixture runs its scripts this way.
+    pub fn spawn_program(
+        program: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        Self::spawn_with(
+            program,
+            program,
+            args,
+            env,
+            (cols, rows),
+            Layout::Controlling,
+        )
+    }
+
     /// Start `lptr` as [`PtyClient::spawn`] does, with the keys on a pty
     /// of their own.
     ///
@@ -182,6 +204,19 @@ impl PtyClient {
         data_dir: &Path,
         args: &[&str],
         env: &[(&str, &str)],
+        size: (u16, u16),
+        layout: Layout,
+    ) -> Self {
+        let lptr = assert_cmd::cargo::cargo_bin("lptr");
+        Self::spawn_with(&lptr, data_dir, args, env, size, layout)
+    }
+
+    /// Start one program on a new pty in one layout.
+    fn spawn_with(
+        program: &Path,
+        data_dir: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
         (cols, rows): (u16, u16),
         layout: Layout,
     ) -> Self {
@@ -203,7 +238,7 @@ impl PtyClient {
         // The descriptor of the pty that becomes the controlling
         // terminal.
         let terminal_fd: libc::c_int = if error_only { 2 } else { 1 };
-        let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        let mut command = Command::new(program);
         command
             .args(args)
             .env("LPTR_DATA_DIR", data_dir)

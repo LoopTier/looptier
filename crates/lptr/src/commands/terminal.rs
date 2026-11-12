@@ -190,9 +190,11 @@ fn session_cells(cat: &Catalog, session: &TerminalSessionEntry) -> [String; SESS
 ///
 /// The table holds a line for a holder of another protocol range alone.
 /// A watch on a pipe also names the start and the end of a holder.
-fn holder_line(cat: &Catalog, holder: &str) -> String {
+/// `restart` is the catalog key of the line of that other range. It
+/// names the kind of the sessions of the list.
+pub(crate) fn holder_line(cat: &Catalog, holder: &str, restart: &str) -> String {
     match holder {
-        "needs_restart" => cat.get("msg-terminal-holder-needs-restart-here"),
+        "needs_restart" => cat.get(restart),
         "running" => cat.get("msg-terminal-holder-running"),
         _ => cat.get("msg-terminal-holder-absent"),
     }
@@ -211,7 +213,11 @@ fn session_list_field(
         return Ok(None);
     }
     result.holder = lptr::watch::decode(value)?;
-    Ok(Some(holder_line(cat, &result.holder)))
+    Ok(Some(holder_line(
+        cat,
+        &result.holder,
+        "msg-terminal-holder-needs-restart-here",
+    )))
 }
 
 /// The parts of `terminal list` that its watch needs.
@@ -681,6 +687,51 @@ mod tests {
     /// Load one message catalog for a case.
     fn catalog(language: &str) -> Catalog {
         Catalog::load(&[language.parse().expect("a valid language tag")])
+    }
+
+    /// The holder line of a terminal watch names the terminal sessions.
+    ///
+    /// A holder of another protocol range gives the line of this Point.
+    /// The line names the restart of the holder and its terminal
+    /// sessions, and no Agent session. The result takes the new holder
+    /// word. A holder that runs and an absent holder keep their own
+    /// lines. A field of another name gives no line.
+    ///
+    /// Falsification: let `session_list_field` pass the key of the Agent
+    /// session list to `holder_line`. The line then names Agent sessions,
+    /// and the test goes RED.
+    #[test]
+    fn the_holder_line_of_a_watch_names_terminal_sessions() {
+        let cat = catalog("en");
+        let mut result = TerminalListResult {
+            holder: "running".to_string(),
+            sessions: Vec::new(),
+        };
+        let field = |result: &mut TerminalListResult, holder: &str| {
+            let value = lptr_ipc::encode_body(&holder).expect("the value encodes");
+            session_list_field(&cat, result, "holder", &value)
+                .expect("the value decodes")
+                .expect("the holder field has a line")
+        };
+        let line = field(&mut result, "needs_restart");
+        assert_eq!(
+            line,
+            "the session holder of this point runs another version. \
+             Restart the holder to use its terminal sessions."
+        );
+        assert!(!line.contains("Agent session"), "{line}");
+        assert_eq!(result.holder, "needs_restart");
+        assert_eq!(
+            field(&mut result, "running"),
+            "the session holder of this point runs"
+        );
+        assert_eq!(
+            field(&mut result, "absent"),
+            "no session holder runs on this point"
+        );
+        let value = lptr_ipc::encode_body(&"x").expect("the value encodes");
+        let other = session_list_field(&cat, &mut result, "sessions", &value);
+        assert!(matches!(other, Ok(None)), "another field has no line");
     }
 
     /// The stop line names each of the three ends in its own form.

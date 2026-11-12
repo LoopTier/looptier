@@ -38,6 +38,9 @@ pub const MAX_PATH_BYTES: usize = 4_096;
 /// The longest text field, in characters.
 pub const MAX_TEXT_CHARS: usize = 64;
 
+/// The longest model pattern, in bytes.
+pub const MAX_PATTERN_BYTES: usize = 256;
+
 /// The values of the Claude Code permission mode.
 ///
 /// The spelling is the one of Claude Code: the "Available modes" table
@@ -62,6 +65,9 @@ pub enum FieldKind {
     Path,
     /// A short text, such as a profile name.
     Text,
+    /// A model pattern: 1 to [`MAX_PATTERN_BYTES`] bytes, no control
+    /// character.
+    Pattern,
     /// One value of a fixed list.
     Select(&'static [&'static str]),
 }
@@ -122,6 +128,11 @@ const PI_FIELDS: &[FieldSpec] = &[
         flag: "provider",
         json: "provider",
         kind: FieldKind::Text,
+    },
+    FieldSpec {
+        flag: "pi-model",
+        json: "model",
+        kind: FieldKind::Pattern,
     },
     FieldSpec {
         flag: "thinking",
@@ -323,6 +334,10 @@ pub enum ModelError {
         /// The flags of the fields that the type takes.
         flags: String,
     },
+    /// A Pi entry with a provider and no model. Pi refuses to start
+    /// with a provider alone.
+    #[error("a Pi provider needs a model")]
+    ModelMissing,
     /// A custom entry without an executable path.
     #[error("a custom Agent needs an executable path")]
     ExecMissing,
@@ -348,6 +363,7 @@ impl ModelError {
                 field,
                 flags,
             } => format!("{field} ({agent_type}: {flags})"),
+            ModelError::ModelMissing => PI_MODEL_FIELD.to_string(),
             ModelError::ExecMissing | ModelError::ExecRelative => "exec".to_string(),
             ModelError::Size => "size".to_string(),
         }
@@ -378,11 +394,35 @@ pub fn check_name(name: &str) -> Result<(), ModelError> {
     Ok(())
 }
 
+/// The JSON name of the Pi provider field.
+const PI_PROVIDER_FIELD: &str = "provider";
+
+/// The JSON name of the Pi model field.
+const PI_MODEL_FIELD: &str = "model";
+
+/// Check the rules between the typed fields of one type.
+///
+/// A Pi entry with a provider needs a model: Pi takes `--provider` only
+/// with `--model`. A model alone passes.
+pub fn check_dependent_fields(
+    agent_type: &AgentType,
+    fields: &BTreeMap<String, String>,
+) -> Result<(), ModelError> {
+    if *agent_type == AgentType::Pi
+        && fields.contains_key(PI_PROVIDER_FIELD)
+        && !fields.contains_key(PI_MODEL_FIELD)
+    {
+        return Err(ModelError::ModelMissing);
+    }
+    Ok(())
+}
+
 /// Check the typed fields of one type.
 ///
 /// Each name must be a field of the type, and each value must follow
 /// the kind of its field. An empty value breaks the rule: an entry
-/// never holds one.
+/// never holds one. The rules between the fields apply too (see
+/// [`check_dependent_fields`]).
 pub fn check_fields(
     agent_type: &AgentType,
     fields: &BTreeMap<String, String>,
@@ -397,7 +437,7 @@ pub fn check_fields(
         };
         check_field_value(spec, value)?;
     }
-    Ok(())
+    check_dependent_fields(agent_type, fields)
 }
 
 /// Check one value of a typed field against its kind.
@@ -409,6 +449,11 @@ pub fn check_field_value(spec: &FieldSpec, value: &str) -> Result<(), ModelError
         FieldKind::Text => {
             let count = value.chars().count();
             count > 0 && count <= MAX_TEXT_CHARS && !value.chars().any(char::is_control)
+        }
+        FieldKind::Pattern => {
+            !value.is_empty()
+                && value.len() <= MAX_PATTERN_BYTES
+                && !value.chars().any(char::is_control)
         }
         FieldKind::Select(values) => values.contains(&value),
     };
@@ -645,6 +690,7 @@ mod tests {
                 ("agent-dir", "agent_dir"),
                 ("session-dir", "session_dir"),
                 ("provider", "provider"),
+                ("pi-model", "model"),
                 ("thinking", "thinking")
             ]
         );
@@ -839,5 +885,48 @@ mod tests {
         assert_eq!(check_exec(&AgentType::Codex, None), Ok(()));
         assert_eq!(ModelError::ExecRelative.detail(), "exec");
         assert!(same_name("Codex (work)", "codex (WORK)"));
+    }
+
+    /// A Pi provider needs a model, and the model takes 1 to 256 bytes.
+    ///
+    /// A Pi entry with `provider` and no `model` gives the detail `model`.
+    /// A model alone passes, and so do both. The other types know no
+    /// such rule. A model of 256 bytes passes, and one of 257 bytes fails.
+    ///
+    /// Falsification: let `check_dependent_fields` pass every entry. The
+    /// provider alone then passes, and the test goes RED.
+    #[test]
+    fn a_pi_provider_needs_a_model() {
+        let fields = |list: &[(&str, &str)]| -> BTreeMap<String, String> {
+            list.iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let alone = fields(&[("provider", "anthropic")]);
+        assert_eq!(
+            check_fields(&AgentType::Pi, &alone),
+            Err(ModelError::ModelMissing)
+        );
+        assert_eq!(ModelError::ModelMissing.detail(), "model");
+        let both = fields(&[("provider", "anthropic"), ("model", "claude-sonnet")]);
+        assert_eq!(check_fields(&AgentType::Pi, &both), Ok(()));
+        let model = fields(&[("model", "claude-sonnet")]);
+        assert_eq!(check_fields(&AgentType::Pi, &model), Ok(()));
+        assert_eq!(check_dependent_fields(&AgentType::Codex, &alone), Ok(()));
+
+        let spec = AgentType::Pi.field("model").expect("the model field");
+        assert_eq!(spec.flag, "pi-model");
+        assert_eq!(
+            check_field_value(spec, &"m".repeat(MAX_PATTERN_BYTES)),
+            Ok(())
+        );
+        assert_eq!(
+            check_field_value(spec, &"m".repeat(MAX_PATTERN_BYTES + 1)),
+            Err(ModelError::Field("model".into()))
+        );
+        assert_eq!(
+            check_field_value(spec, "a\nb"),
+            Err(ModelError::Field("model".into()))
+        );
     }
 }

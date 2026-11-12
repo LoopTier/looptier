@@ -6,12 +6,18 @@
 //!
 //! The first message of a Controller on a stream is one request. The
 //! Target answers it, and during an attach it sends events. The holder
-//! socket adds five parts: [`SessionMsg::Hello`] opens every connection
+//! socket adds six parts: [`SessionMsg::Hello`] opens every connection
 //! in both directions, the Service fills the `controller` field of the
 //! first request, [`SessionMsg::Watch`] starts the feed of the registry
 //! mirror, [`SessionMsg::ChildEndSeen`] confirms the end line of one exec
-//! child on that feed, and [`SessionMsg::ChildStop`] ends one exec child
-//! by its ID.
+//! child on that feed, [`SessionMsg::ChildStop`] ends one exec child by
+//! its ID, and [`SessionMsg::SessionInput`] writes keys to a pane with no
+//! client.
+//!
+//! Holder protocol version 3 adds the start form: a `session_new` with a
+//! `program` runs that program in the pane in place of the login shell.
+//! A message of version 3 never goes to a holder of an earlier version
+//! (see [`SessionMsg::needs_version`]).
 //!
 //! Every field of a message comes from the peer. The decode checks the
 //! size of the body first, and it checks every field bound after it
@@ -77,6 +83,27 @@ pub const MAX_SELECTOR_BYTES: usize = MAX_NAME_BYTES;
 /// The largest identifier, code, reason, or build text, in bytes.
 pub const MAX_LABEL_BYTES: usize = 64;
 
+/// The largest name of one variable of a pane program, in bytes.
+///
+/// The bound is the bound of a variable name of an Agent entry.
+pub const MAX_ENV_NAME_BYTES: usize = 128;
+
+/// The most variables of one pane program.
+///
+/// An Agent entry holds at most 64 variables, and the launch mapping adds
+/// a few. The bound leaves room for both.
+pub const MAX_PROGRAM_VARS: usize = 128;
+
+/// The kind word of a terminal session of the `terminal` commands.
+///
+/// A summary without a kind reads as this kind: a holder before
+/// protocol version 3 knows no other.
+pub const KIND_TERMINAL: &str = "terminal";
+
+/// The kind word of an Agent session: its pane runs the program of an
+/// Agent.
+pub const KIND_AGENT: &str = "agent";
+
 /// The CBOR recursion limit of one message.
 ///
 /// The deepest message holds a map in a map in a list in a map. The
@@ -118,6 +145,12 @@ pub const ERR_PROCESS_NOT_FOUND: &str = "process_not_found";
 /// The holder sends it as the last message of the feed, and it then closes
 /// the feed. Only a feed of holder protocol version 2 or later gets it.
 pub const ERR_WATCH_LAGGED: &str = "watch_lagged";
+/// The error code of a key-sequence input that the pty did not take in
+/// time.
+///
+/// The holder waits [`crate::holder::INPUT_BOUND`] for room. The bytes
+/// of earlier messages stay in the pty.
+pub const ERR_INPUT_STALLED: &str = "input_stalled";
 /// The error code of a watch feed that the holder could not set up.
 ///
 /// The holder sends it in place of the list, and it then closes the feed.
@@ -279,6 +312,111 @@ pub enum ClientKind {
     Control,
 }
 
+/// The kind word of a summary that carries none.
+fn default_kind() -> String {
+    KIND_TERMINAL.to_string()
+}
+
+/// The program of a pane in the start form of holder protocol version 3.
+///
+/// The pane runs `<shell> -l -c <joined>`. `<joined>` is `exec`, the path,
+/// and each argument, each word in single quotes. The variables apply
+/// after the environment of the holder, in order.
+///
+/// The `Debug` form names the path and the counts. It never shows an
+/// argument or a variable value: either can carry a secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneProgram {
+    /// The absolute path of the executable.
+    pub path: String,
+    /// The arguments, in order.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The variables of the program, as name and value, in order.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for PaneProgram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaneProgram")
+            .field("path", &self.path)
+            .field("args", &self.args.len())
+            .field(
+                "env",
+                &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl PaneProgram {
+    /// Check every bound of this program.
+    ///
+    /// The path holds at most [`MAX_PATH_BYTES`]. The arguments count at
+    /// most [`MAX_WORDS`] with the path, and each one holds at most
+    /// [`MAX_PATH_BYTES`]. A variable name holds 1 to
+    /// [`MAX_ENV_NAME_BYTES`] bytes and no `=`. A value holds at most
+    /// [`MAX_PATH_BYTES`]. No word holds a zero byte.
+    fn check(&self) -> Result<(), SessionMsgError> {
+        if self.path.is_empty() {
+            return Err(SessionMsgError::NoWords);
+        }
+        bound("program.path", self.path.len(), MAX_PATH_BYTES)?;
+        let words = self.args.len().saturating_add(1);
+        if words > MAX_WORDS {
+            return Err(SessionMsgError::TooManyWords { count: words });
+        }
+        for arg in &self.args {
+            bound("program.args", arg.len(), MAX_PATH_BYTES)?;
+        }
+        if self.env.len() > MAX_PROGRAM_VARS {
+            return Err(SessionMsgError::FieldTooLong {
+                field: "program.env",
+                len: self.env.len(),
+                limit: MAX_PROGRAM_VARS,
+            });
+        }
+        for (name, value) in &self.env {
+            if name.is_empty() || name.contains('=') {
+                return Err(SessionMsgError::VariableName);
+            }
+            bound("program.env", name.len(), MAX_ENV_NAME_BYTES)?;
+            bound("program.env", value.len(), MAX_PATH_BYTES)?;
+        }
+        let words = std::iter::once(&self.path)
+            .chain(&self.args)
+            .chain(self.env.iter().flat_map(|(name, value)| [name, value]));
+        for word in words {
+            if word.contains('\0') {
+                return Err(SessionMsgError::ZeroByte);
+            }
+        }
+        Ok(())
+    }
+
+    /// The command text of the program: the path and the arguments,
+    /// joined by one space, as the registry shows it.
+    ///
+    /// The text keeps at most [`MAX_COMMAND_BYTES`] bytes, cut at a
+    /// character edge.
+    pub fn command_text(&self) -> String {
+        let mut text = self.path.clone();
+        for arg in &self.args {
+            text.push(' ');
+            text.push_str(arg);
+        }
+        if text.len() > MAX_COMMAND_BYTES {
+            let mut cut = MAX_COMMAND_BYTES;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+        }
+        text
+    }
+}
+
 /// One terminal session in a list, a show answer, or the watch feed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
@@ -286,7 +424,8 @@ pub struct SessionSummary {
     pub id: String,
     /// The session name.
     pub name: String,
-    /// The shell path.
+    /// The shell path. The pane of an Agent session runs its program
+    /// through this shell.
     pub shell: String,
     /// The start directory.
     pub start_dir: String,
@@ -300,6 +439,18 @@ pub struct SessionSummary {
     pub attached: u32,
     /// The state word of the session.
     pub state: String,
+    /// The kind word: [`KIND_TERMINAL`] or [`KIND_AGENT`]. A summary of
+    /// a holder before protocol version 3 carries none and reads as
+    /// [`KIND_TERMINAL`].
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// The Agent ID of an Agent session, as opaque text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The command text of the pane program of an Agent session: the
+    /// path and the arguments (see [`PaneProgram::command_text`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 impl SessionSummary {
@@ -310,7 +461,20 @@ impl SessionSummary {
         bound("shell", self.shell.len(), MAX_PATH_BYTES)?;
         bound("start_dir", self.start_dir.len(), MAX_PATH_BYTES)?;
         self.creator.check()?;
-        label("state", &self.state)
+        label("state", &self.state)?;
+        label("kind", &self.kind)?;
+        if let Some(agent) = &self.agent {
+            label("agent", agent)?;
+        }
+        if let Some(command) = &self.command {
+            bound("command", command.len(), MAX_COMMAND_BYTES)?;
+        }
+        Ok(())
+    }
+
+    /// Report whether the session is an Agent session.
+    pub fn is_agent(&self) -> bool {
+        self.kind == KIND_AGENT
     }
 }
 
@@ -405,6 +569,18 @@ pub enum SessionMsg {
         /// The Controller. The Service sets it on the holder socket.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         controller: Option<ControllerInfo>,
+        /// The kind word of the session; [`KIND_TERMINAL`] when absent.
+        /// Holder protocol version 3.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        /// The Agent ID of an Agent session, as opaque text. Holder
+        /// protocol version 3.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        /// The program of the pane in place of the login shell. Holder
+        /// protocol version 3.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program: Option<PaneProgram>,
     },
     /// Attach to a terminal session.
     SessionAttach {
@@ -509,6 +685,25 @@ pub enum SessionMsg {
         id: String,
         /// How the child ended: its own code, or the signal of its end.
         end: ChildEnd,
+    },
+    /// Write keys to the pty of one session with no client. The Service
+    /// alone sends it. Holder protocol version 3.
+    ///
+    /// The holder writes the bytes unchanged. It answers
+    /// [`SessionMsg::SessionInputDone`], or an `error` with
+    /// [`ERR_INPUT_STALLED`] or [`ERR_SESSION_NOT_FOUND`]. More messages of
+    /// this type may follow on the same connection, in order.
+    SessionInput {
+        /// The selector: a session name, or `$` and a session ID.
+        session: String,
+        /// The key bytes, at most [`MAX_DATA_BYTES`].
+        #[serde(with = "strict_bytes")]
+        data: Vec<u8>,
+    },
+    /// The bytes of one `session_input` reached the pane.
+    SessionInputDone {
+        /// The session ID.
+        session: String,
     },
 
     // -- A Controller during an attach or an exec --
@@ -818,6 +1013,8 @@ impl SessionMsg {
             Self::ChildEndSeen { .. } => "child_end_seen",
             Self::ChildStop { .. } => "child_stop",
             Self::ChildStopped { .. } => "child_stopped",
+            Self::SessionInput { .. } => "session_input",
+            Self::SessionInputDone { .. } => "session_input_done",
             Self::Input { .. } => "input",
             Self::Resize { .. } => "resize",
             Self::Scrollback { .. } => "scrollback",
@@ -870,6 +1067,44 @@ impl SessionMsg {
         )
     }
 
+    /// The lowest holder protocol version that serves this message.
+    ///
+    /// The start form and the key-sequence input need
+    /// [`PROGRAM_VERSION`](crate::holder::socket::PROGRAM_VERSION). Every
+    /// other message serves every version.
+    pub fn needs_version(&self) -> u32 {
+        use crate::holder::socket::PROGRAM_VERSION;
+        match self {
+            Self::SessionNew {
+                kind,
+                agent,
+                program,
+                ..
+            } if kind.is_some() || agent.is_some() || program.is_some() => PROGRAM_VERSION,
+            Self::SessionInput { .. } | Self::SessionInputDone { .. } => PROGRAM_VERSION,
+            _ => 1,
+        }
+    }
+
+    /// Drop the fields of the start form from a `session_new`.
+    ///
+    /// A `terminal` stream never carries the start form. The relay of the
+    /// Service thus calls this on each request of the stream. The session
+    /// then runs the login shell or the named shell, as before.
+    pub fn strip_start_form(&mut self) {
+        if let Self::SessionNew {
+            kind,
+            agent,
+            program,
+            ..
+        } = self
+        {
+            *kind = None;
+            *agent = None;
+            *program = None;
+        }
+    }
+
     /// Set the Controller of a request.
     ///
     /// The Service calls this with the authenticated peer of the
@@ -903,6 +1138,9 @@ impl SessionMsg {
                 cwd,
                 shell,
                 controller,
+                kind,
+                agent,
+                program,
                 ..
             } => {
                 if let Some(name) = name {
@@ -910,8 +1148,22 @@ impl SessionMsg {
                 }
                 optional_path("cwd", cwd.as_deref())?;
                 optional_path("shell", shell.as_deref())?;
+                if let Some(kind) = kind {
+                    label("kind", kind)?;
+                }
+                if let Some(agent) = agent {
+                    label("agent", agent)?;
+                }
+                if let Some(program) = program {
+                    program.check()?;
+                }
                 optional_controller(controller.as_ref())
             }
+            Self::SessionInput { session, data } => {
+                check_session_selector(session)?;
+                bound("data", data.len(), MAX_DATA_BYTES)
+            }
+            Self::SessionInputDone { session } => label("session", session),
             Self::SessionAttach {
                 session,
                 controller,
@@ -1965,6 +2217,14 @@ pub enum SessionMsgError {
         /// The highest version.
         max: u32,
     },
+
+    /// A variable of a pane program has an empty name or a name with `=`.
+    #[error("a variable of the program has an empty name or a name with '='")]
+    VariableName,
+
+    /// A word of a pane program holds a zero byte.
+    #[error("a word of the program holds a zero byte")]
+    ZeroByte,
 
     /// The message did not encode.
     #[error("the message did not encode: {detail}")]

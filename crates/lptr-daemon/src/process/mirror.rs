@@ -547,7 +547,7 @@ async fn confirm(
 /// reset to the next read. The kernel fails a write to a closed connection
 /// with a broken pipe or a reset. Each of these tells that the holder
 /// closed the connection. Every other error is a failure of the feed alone.
-fn closed_by_holder(error: &HolderError) -> bool {
+pub(crate) fn closed_by_holder(error: &HolderError) -> bool {
     let source = match error {
         HolderError::Closed => return true,
         HolderError::Frame(lptr_ipc::CodecError::Io(source)) => source,
@@ -586,9 +586,11 @@ enum FeedEnd {
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
 /// mirror gives its session end line. Only a removal of a mirrored entry
-/// writes one, so each line comes at most once. The end of an exec child
-/// gives its end line with the end of the event. The confirmation of that
-/// line follows.
+/// writes one, so each line comes at most once. An Agent session gets no
+/// such line: the command text of its entry holds the arguments of its
+/// program. The Agent session records write its end line. The end of an
+/// exec child gives its end line with the end of the event. The
+/// confirmation of that line follows.
 ///
 /// The end line comes before the removal of the row. A relay that waits
 /// for the removal thus finds the line written.
@@ -605,9 +607,13 @@ async fn run_feed(
                 processes.mirror_add(session_entry(&session));
             }
             Ok(SessionMsg::SessionRemoved { session }) => {
-                let shell = processes.mirror_get(&session).map(|entry| entry.command);
-                if processes.mirror_remove(&session) {
-                    log_session_end(&session, shell.as_deref());
+                let entry = processes.mirror_get(&session);
+                let removed = processes.mirror_remove(&session);
+                if let Some(entry) = entry
+                    && removed
+                    && entry.kind == ProcessKind::Terminal
+                {
+                    log_session_end(&session, Some(&entry.command));
                 }
             }
             Ok(SessionMsg::ChildAdded { child }) => {
@@ -674,7 +680,23 @@ pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
 /// The entry names the session by its ID. It also names the creator, the
 /// creation time, and the start directory. The shell is the command text, and
 /// the process ID is the one of the shell.
+///
+/// An Agent session of the holder gives an entry of the kind
+/// [`ProcessKind::Agent`] with its Agent ID. Its command text is the path
+/// and the arguments of its program.
 pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
+    let (kind, agent, command) = if summary.is_agent() {
+        (
+            ProcessKind::Agent,
+            summary.agent.clone(),
+            summary
+                .command
+                .clone()
+                .unwrap_or_else(|| summary.shell.clone()),
+        )
+    } else {
+        (ProcessKind::Terminal, None, summary.shell.clone())
+    };
     HolderEntry {
         id: summary.id.clone(),
         controller_id: summary.creator.id.clone(),
@@ -682,14 +704,14 @@ pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
         controller_name: summary.creator.name.clone(),
         started_at: summary.created / 1000,
         cwd: summary.start_dir.clone(),
-        command: summary.shell.clone(),
+        command,
         pid: summary.shell_pid,
         session: None,
         child: false,
         handle: None,
         summary: Some(Box::new(summary.clone())),
-        kind: ProcessKind::Terminal,
-        agent: None,
+        kind,
+        agent,
     }
 }
 
@@ -759,6 +781,9 @@ mod tests {
             shell_pid: 42,
             attached: 0,
             state: "running".to_string(),
+            kind: "terminal".to_string(),
+            agent: None,
+            command: None,
         }
     }
 
@@ -2059,7 +2084,7 @@ mod tests {
     /// A holder of a range that does not meet needs a restart.
     ///
     /// The mirror holds session A, and the holder state reads `running`. The
-    /// holder answers the `hello` with the range 3..=3 and keeps the
+    /// holder answers the `hello` with the range 4..=4 and keeps the
     /// connection open. The connect of the mirror fails on the version. The
     /// call answers that no feed runs. The holder state reads
     /// `needs_restart`, and the mirror keeps its row.
@@ -2075,7 +2100,7 @@ mod tests {
         let mirror = HolderMirror::new(Arc::clone(&processes), data_dir.clone());
         earlier_feed(&processes);
         bare_holder(&data_dir, |mut connection| async move {
-            let range = socket::VersionRange { min: 3, max: 3 };
+            let range = socket::VersionRange { min: 4, max: 4 };
             let _ = socket::exchange_hello(&mut connection, range).await;
             std::future::pending::<()>().await;
         });

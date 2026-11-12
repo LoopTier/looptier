@@ -5,7 +5,11 @@
 //! types, the entry, the ID rule, the typed fields, and the bounds.
 //! [`registry`] holds the file and its lock. [`probe`] finds the
 //! executable of an entry and runs its version flag under a bound.
-//! [`agent_msg`] holds the messages of the `agent` stream.
+//! [`agent_msg`] holds the messages of the `agent` stream. [`launch`]
+//! builds the program of an Agent session from an entry, and [`records`]
+//! keeps the Agent session records of the Point. [`git`] runs the branch
+//! step of a start. [`stores`] reads the saved sessions that each agent
+//! keeps in its own store.
 //!
 //! [`AgentService`] runs the five operations on the own registry. The
 //! Service of the Point calls it for a local request. It also gives each
@@ -14,9 +18,13 @@
 
 pub mod agent_msg;
 pub mod error;
+pub mod git;
+pub mod launch;
 pub mod model;
 pub mod probe;
+pub mod records;
 pub mod registry;
+pub mod stores;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -29,7 +37,7 @@ use crate::agent_msg::AgentMsg;
 pub use crate::error::AgentError;
 use crate::model::{AgentEntry, AgentType};
 use crate::probe::SearchEnv;
-use crate::registry::{AgentRegistry, Stored};
+use crate::registry::{AgentRegistry, StartMark, Stored};
 
 /// The names of the running sessions of one Agent.
 ///
@@ -200,6 +208,7 @@ impl AgentChange {
                 changed.push(name);
             }
         }
+        model::check_dependent_fields(&entry.agent_type, &entry.fields)?;
         if let Some(args) = self.args {
             model::check_args(&args)?;
             entry.args = args;
@@ -232,6 +241,9 @@ pub struct AgentService {
     /// Every answer body that the stream task sent. Test use only.
     #[cfg(any(test, feature = "test-hooks"))]
     sent_bodies: Mutex<Vec<Vec<u8>>>,
+    /// The bounds of the git calls, when a test set them.
+    #[cfg(any(test, feature = "test-hooks"))]
+    git_bounds: Mutex<Option<git::Bounds>>,
 }
 
 impl std::fmt::Debug for AgentService {
@@ -240,6 +252,16 @@ impl std::fmt::Debug for AgentService {
             .field("path", &self.registry.path())
             .finish_non_exhaustive()
     }
+}
+
+/// The entries of the stored forms, in the same order.
+fn plain_entries(stored: Vec<Stored>) -> Vec<AgentEntry> {
+    stored
+        .into_iter()
+        .map(|stored| match stored {
+            Stored::Known(entry) | Stored::Unknown(entry) => entry,
+        })
+        .collect()
 }
 
 impl AgentService {
@@ -251,7 +273,19 @@ impl AgentService {
             search: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             sent_bodies: Mutex::new(Vec::new()),
+            #[cfg(any(test, feature = "test-hooks"))]
+            git_bounds: Mutex::new(None),
         }
+    }
+
+    /// Set the bounds of the git calls. A test sets short bounds, so a
+    /// call that hangs ends soon.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_git_bounds(&self, bounds: git::Bounds) {
+        *self
+            .git_bounds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(bounds);
     }
 
     /// Every answer body that the stream task of this service sent, in
@@ -276,6 +310,45 @@ impl AgentService {
     /// a test, sets another one.
     pub fn set_search(&self, env: SearchEnv) {
         *self.search.lock().unwrap_or_else(PoisonError::into_inner) = Some(env);
+    }
+
+    /// The git of the branch step: the `PATH` of the next search.
+    ///
+    /// The Service runs the `git` of its own search path. A host that set
+    /// another search with [`AgentService::set_search`] gets its `PATH`.
+    pub fn git(&self) -> git::Git {
+        let git = git::Git::new(self.search().path_var);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let git = match *self
+            .git_bounds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            Some(bounds) => git.with_bounds(bounds),
+            None => git,
+        };
+        git
+    }
+
+    /// What a read of the store of one entry needs from this Service.
+    ///
+    /// The home is the one of the executable search, and so is the path
+    /// of the executable. `data_dir` is the data folder of the Service.
+    /// `record_dirs` holds the directories of the session records of the
+    /// Agent, newest record first.
+    pub fn store_env(
+        &self,
+        entry: &AgentEntry,
+        data_dir: &Path,
+        record_dirs: Vec<String>,
+    ) -> stores::StoreEnv {
+        let search = self.search();
+        stores::StoreEnv {
+            exec: probe::locate(&entry.agent_type, entry.exec.as_deref(), &search),
+            home: search.home,
+            data_dir: data_dir.to_path_buf(),
+            record_dirs,
+        }
     }
 
     /// The environment of the next search.
@@ -332,27 +405,68 @@ impl AgentService {
             .collect())
     }
 
+    /// Read one entry of the registry.
+    ///
+    /// An ID that no entry holds gives [`AgentError::UnknownAgent`] with
+    /// the known IDs. The call runs no probe.
+    pub async fn entry(&self, id: &str) -> Result<AgentEntry, AgentError> {
+        let wanted = id.to_string();
+        self.blocking(move |registry| {
+            let stored = registry.load()?;
+            let known: Vec<String> = stored
+                .iter()
+                .map(|stored| stored.entry().id.clone())
+                .collect();
+            stored
+                .into_iter()
+                .find(|stored| stored.entry().id == wanted)
+                .map(|stored| match stored {
+                    Stored::Known(entry) | Stored::Unknown(entry) => entry,
+                })
+                .ok_or(AgentError::UnknownAgent { id: wanted, known })
+        })
+        .await
+    }
+
+    /// Read one entry of the registry for a session start.
+    ///
+    /// The answer holds the entry and the mark of the start. A removal of
+    /// the Agent is refused while the mark exists (see
+    /// [`AgentRegistry::entry_for_start`]). The caller holds the mark
+    /// until its session runs in the holder, or until its start failed.
+    /// An ID that no entry holds gives [`AgentError::UnknownAgent`] with
+    /// the known IDs. The call runs no probe.
+    pub async fn entry_for_start(&self, id: &str) -> Result<(AgentEntry, StartMark), AgentError> {
+        let wanted = id.to_string();
+        self.blocking(move |registry| registry.entry_for_start(&wanted))
+            .await
+    }
+
+    /// Read every entry of the registry, in file order, with no probe.
+    pub async fn entries(&self) -> Result<Vec<AgentEntry>, AgentError> {
+        let stored = self.blocking(AgentRegistry::load).await?;
+        Ok(plain_entries(stored))
+    }
+
+    /// Read every entry of the registry on the thread of the caller, in
+    /// file order, with no probe.
+    ///
+    /// The read is one small file under the lock of the registry. A
+    /// caller that cannot wait uses it in place of
+    /// [`AgentService::entries`].
+    pub fn entries_now(&self) -> Result<Vec<AgentEntry>, AgentError> {
+        self.registry.load().map(plain_entries)
+    }
+
+    /// Probe the executable of one entry, as `agent show` does.
+    pub async fn probe_entry(&self, entry: &AgentEntry) -> lptr_ipc::Availability {
+        probe::probe(&entry.agent_type, entry.exec.as_deref(), &self.search()).await
+    }
+
     /// Show one entry with its availability and its environment values.
     pub async fn show(&self, id: &str) -> Result<AgentShowResult, AgentError> {
-        let wanted = id.to_string();
-        let entry = self
-            .blocking(move |registry| {
-                let stored = registry.load()?;
-                let known: Vec<String> = stored
-                    .iter()
-                    .map(|stored| stored.entry().id.clone())
-                    .collect();
-                stored
-                    .into_iter()
-                    .find(|stored| stored.entry().id == wanted)
-                    .map(|stored| match stored {
-                        Stored::Known(entry) | Stored::Unknown(entry) => entry,
-                    })
-                    .ok_or(AgentError::UnknownAgent { id: wanted, known })
-            })
-            .await?;
-        let availability =
-            probe::probe(&entry.agent_type, entry.exec.as_deref(), &self.search()).await;
+        let entry = self.entry(id).await?;
+        let availability = self.probe_entry(&entry).await;
         Ok(AgentShowResult {
             id: entry.id,
             agent_type: entry.agent_type.as_word().to_string(),
@@ -416,7 +530,7 @@ impl AgentService {
     }
 
     /// Remove one entry. A running session of the Agent refuses the
-    /// removal, and the entry stays.
+    /// removal, and the entry stays. So does a session start that runs.
     pub async fn remove(&self, id: &str) -> Result<(), AgentError> {
         let id = id.to_string();
         let busy = Arc::clone(&self.busy);
@@ -557,6 +671,17 @@ impl AgentService {
                 );
                 AgentMsg::AgentRemoved { id }
             }),
+            // A session request needs the session host of the Service.
+            // A service without one has no provider for it.
+            request if request.is_session_request() => {
+                let message = AgentMsg::Error {
+                    code: lptr_ipc::ERR_NO_PROVIDER.to_string(),
+                    detail: None,
+                };
+                return agent_msg::encode(&message)
+                    .map(|body| vec![body])
+                    .unwrap_or_default();
+            }
             // The caller passes requests alone.
             _ => return Vec::new(),
         };
@@ -1051,5 +1176,114 @@ mod tests {
         let detail = error.detail();
         assert!(detail.contains("codex"), "{detail}");
         assert!(detail.contains("--codex-home, --profile"), "{detail}");
+    }
+
+    /// A Pi body with a provider and no model is refused on add and set.
+    ///
+    /// The add of such a body gives `invalid_params` with the detail
+    /// `model`, and no file exists. A Pi entry with neither field adds.
+    /// A set of the provider alone on it gives the same refusal, and the
+    /// file stays byte for byte. A set of both passes.
+    ///
+    /// Falsification: drop the dependent-field check of `AgentChange::apply`. The set
+    /// of the provider alone then passes, and the test goes RED.
+    #[tokio::test]
+    async fn a_pi_provider_without_a_model_is_refused() {
+        let (dir, service) = service();
+        let pi = |id: &str, fields: &[(&str, &str)]| NewAgent {
+            id: id.to_string(),
+            agent_type: "pi".to_string(),
+            name: format!("Pi {id}"),
+            fields: fields
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            ..NewAgent::default()
+        };
+        let error = service
+            .add(pi("pi-3", &[("provider", "anthropic")]))
+            .await
+            .expect_err("a refusal");
+        assert_eq!(error.code(), "invalid_params", "{error}");
+        assert_eq!(error.detail(), "model", "{error}");
+        assert!(
+            !dir.path().join(registry::FILE_NAME).exists(),
+            "no file exists"
+        );
+
+        service.add(pi("pi-2", &[])).await.expect("the add");
+        let before = std::fs::read(service.registry_path()).expect("the file");
+        let change = |fields: &[(&str, &str)]| AgentChange {
+            fields: Some(
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            ),
+            ..AgentChange::default()
+        };
+        let error = service
+            .set("pi-2", change(&[("provider", "anthropic")]))
+            .await
+            .expect_err("a refusal");
+        assert_eq!(error.code(), "invalid_params", "{error}");
+        assert_eq!(error.detail(), "model", "{error}");
+        assert_eq!(
+            std::fs::read(service.registry_path()).expect("the file"),
+            before,
+            "the refusal writes nothing"
+        );
+        let changed = service
+            .set(
+                "pi-2",
+                change(&[("provider", "anthropic"), ("model", "claude-sonnet")]),
+            )
+            .await
+            .expect("both fields pass");
+        assert_eq!(changed, ["model", "provider"]);
+    }
+
+    /// A session body on a gate without the session provider gets
+    /// `no_provider`.
+    ///
+    /// The registry part of the capability serves the stream alone: a
+    /// gate built without the session provider. Each session body then
+    /// gets `error { no_provider }`, and the stream closes with no
+    /// protocol violation.
+    ///
+    /// Falsification: let the session arm of `answer` give
+    /// `unknown_command`. The code then differs, and the test goes RED.
+    #[tokio::test]
+    async fn a_session_body_without_the_session_provider_gets_no_provider() {
+        let (_dir, service) = service();
+        let service = Arc::new(service);
+        let bodies = [
+            AgentMsg::AgentSessionList {
+                agent: None,
+                all: false,
+            },
+            AgentMsg::AgentSessionInterrupt {
+                session: "task-1".to_string(),
+            },
+        ];
+        for body in bodies {
+            let kind = body.kind();
+            let answered = serve_body(
+                &service,
+                agent_msg::encode(&body).expect("the body encodes"),
+            )
+            .await;
+            assert_eq!(answered.answers.len(), 1, "{kind}");
+            assert!(
+                matches!(
+                    &answered.answers[0],
+                    AgentMsg::Error { code, .. } if code == lptr_ipc::ERR_NO_PROVIDER
+                ),
+                "{kind}: {}",
+                answered.answers[0].kind()
+            );
+            assert!(answered.closed, "{kind}: the stream closes");
+            assert!(!answered.violated, "{kind}: no protocol violation");
+        }
     }
 }

@@ -341,6 +341,15 @@ async fn serve_request(
                 || cmd == CMD_AGENT_REMOVE
             {
                 handle_agent_flow(daemon, &cmd, &params, &mut writer).await?;
+            } else if cmd == CMD_AGENT_SESSION_NEW
+                || cmd == CMD_AGENT_SESSION_ATTACH
+                || cmd == CMD_AGENT_SESSION_LIST
+                || cmd == CMD_AGENT_SESSION_SHOW
+                || cmd == CMD_AGENT_SESSION_SEND
+                || cmd == CMD_AGENT_SESSION_INTERRUPT
+                || cmd == CMD_AGENT_SESSION_STOP
+            {
+                handle_agent_session_flow(daemon, &cmd, &params, reader, &mut writer).await?;
             } else {
                 let reply = router::route(daemon, &cmd, &params).await;
                 timed_write_msg(&mut writer, &reply).await?;
@@ -1523,6 +1532,586 @@ async fn handle_agent_flow(
 ) -> Result<(), CodecError> {
     let reply = crate::agent::handle_command(daemon, cmd, params).await;
     timed_write_msg(writer, &reply).await
+}
+
+// ---------------------------------------------------------------------------
+// The Agent session flows
+// ---------------------------------------------------------------------------
+
+/// What one Agent session command waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentSessionFlow {
+    /// A list: the rows and their parts, then one final.
+    List,
+    /// A show: the record, its clients in parts, then one final.
+    Show,
+    /// A stop: the end of the process, then one final.
+    Stop,
+    /// A start without an attach: the start, then one final.
+    Start,
+    /// A send: the byte count, then one final.
+    Send,
+    /// An interrupt: one answer, then one final.
+    Interrupt,
+    /// An attach, also after a start: one `resumed` update, then every
+    /// event of the session as one update.
+    Attach,
+}
+
+/// One Agent session command of the IPC surface.
+struct AgentSessionCommand {
+    /// The Point of the command; absent for the own Point.
+    point: Option<String>,
+    /// The network of the Session.
+    network: Option<String>,
+    /// The request in its wire form.
+    request: lptr_cap_agent::agent_msg::AgentMsg,
+    /// What the command waits for.
+    flow: AgentSessionFlow,
+    /// The size and the kind of the client of an attach.
+    attach: Option<(Option<u16>, Option<u16>, bool)>,
+}
+
+/// Read the params of one Agent session command.
+///
+/// A body that does not decode gives nothing. The rules of the session
+/// are the work of the Target.
+fn agent_session_command(cmd: &str, params: &[u8]) -> Option<AgentSessionCommand> {
+    use lptr_cap_agent::agent_msg::AgentMsg;
+    let command = |point, network, request, flow| AgentSessionCommand {
+        point,
+        network,
+        request,
+        flow,
+        attach: None,
+    };
+    match cmd {
+        CMD_AGENT_SESSION_NEW => {
+            let p: AgentSessionNewParams = decode_body(params).ok()?;
+            let flow = if p.attach {
+                AgentSessionFlow::Attach
+            } else {
+                AgentSessionFlow::Start
+            };
+            let mut command = command(
+                p.point,
+                p.network,
+                AgentMsg::AgentSessionNew {
+                    agent: p.agent,
+                    cwd: p.cwd,
+                    branch: p.branch,
+                    name: p.name,
+                    cols: p.cols,
+                    rows: p.rows,
+                    attach: p.attach,
+                },
+                flow,
+            );
+            command.attach = p.attach.then_some((Some(p.cols), Some(p.rows), false));
+            Some(command)
+        }
+        CMD_AGENT_SESSION_ATTACH => {
+            let p: AgentSessionAttachParams = decode_body(params).ok()?;
+            let mut command = command(
+                p.point,
+                p.network,
+                AgentMsg::AgentSessionAttach {
+                    session: p.session,
+                    agent: p.agent,
+                    cols: p.cols,
+                    rows: p.rows,
+                    control: p.control,
+                },
+                AgentSessionFlow::Attach,
+            );
+            command.attach = Some((p.cols, p.rows, p.control));
+            Some(command)
+        }
+        CMD_AGENT_SESSION_LIST => {
+            let p: AgentSessionListParams = if params.is_empty() {
+                AgentSessionListParams::default()
+            } else {
+                decode_body(params).ok()?
+            };
+            Some(command(
+                p.point,
+                p.network,
+                AgentMsg::AgentSessionList {
+                    agent: p.agent,
+                    all: p.all,
+                },
+                AgentSessionFlow::List,
+            ))
+        }
+        CMD_AGENT_SESSION_SHOW | CMD_AGENT_SESSION_INTERRUPT | CMD_AGENT_SESSION_STOP => {
+            let p: AgentSessionParams = decode_body(params).ok()?;
+            let (request, flow) = match cmd {
+                CMD_AGENT_SESSION_SHOW => (
+                    AgentMsg::AgentSessionShow { session: p.session },
+                    AgentSessionFlow::Show,
+                ),
+                CMD_AGENT_SESSION_INTERRUPT => (
+                    AgentMsg::AgentSessionInterrupt { session: p.session },
+                    AgentSessionFlow::Interrupt,
+                ),
+                _ => (
+                    AgentMsg::AgentSessionStop { session: p.session },
+                    AgentSessionFlow::Stop,
+                ),
+            };
+            Some(command(p.point, p.network, request, flow))
+        }
+        CMD_AGENT_SESSION_SEND => {
+            let p: AgentSessionSendParams = decode_body(params).ok()?;
+            Some(command(
+                p.point,
+                p.network,
+                AgentMsg::AgentSessionSend {
+                    session: p.session,
+                    data: p.data,
+                    more: false,
+                    paste: p.paste,
+                },
+                AgentSessionFlow::Send,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The `invalid_params` reply of an Agent session command, with a detail.
+fn agent_session_invalid(detail: &str) -> ServerMsg {
+    ServerMsg::err(lptr_cap_agent::error::ipc_error(
+        ERR_INVALID_PARAMS,
+        Some(detail),
+        None,
+    ))
+}
+
+/// Map the error of one Agent session request to the error of the
+/// client.
+///
+/// A code of the Agent sessions gets its message key with the detail.
+/// It also gets the Agent ID of the request, when the request names one.
+/// `session_not_found`, `name_in_use`, `holder_version`, and
+/// `holder_lost` get the lines of an Agent session. Every other code of
+/// the session protocol takes the terminal line. Every code of the
+/// registry takes the line of the registry.
+pub(crate) fn agent_session_error(
+    code: &str,
+    detail: Option<&str>,
+    agent: Option<&str>,
+) -> IpcError {
+    use lptr_cap_terminal::session_msg as msg;
+    let args = |detail: Option<&str>| {
+        let mut args = BTreeMap::new();
+        if let Some(detail) = detail {
+            args.insert("detail".to_string(), detail.to_string());
+        }
+        args
+    };
+    if let Some(key) = agent_session_error_key_for(code, detail) {
+        let mut args = args(detail);
+        if let Some(agent) = agent {
+            args.insert("agent".to_string(), agent.to_string());
+        }
+        return IpcError::with_args(code, key, args);
+    }
+    match code {
+        msg::ERR_SESSION_NOT_FOUND => {
+            IpcError::with_args(code, "error-agent-session-not-found", args(detail))
+        }
+        msg::ERR_NAME_IN_USE => IpcError::with_args(code, "error-agent-name-in-use", args(detail)),
+        // The holder runs a version without the start form of an Agent
+        // session. Its terminal sessions still work.
+        msg::ERR_HOLDER_VERSION => IpcError::simple(code, "error-agent-holder-version"),
+        // The records of the Agent sessions stay after the end of the
+        // holder. An attach starts an ended session again.
+        msg::ERR_HOLDER_LOST => IpcError::simple(code, "error-agent-holder-lost"),
+        msg::ERR_CWD_MISSING
+        | msg::ERR_CWD_UNREADABLE
+        | msg::ERR_SHELL_INVALID
+        | msg::ERR_PTY_UNAVAILABLE
+        | msg::ERR_RESOURCE_EXHAUSTED
+        | msg::ERR_SIZE_TOO_LARGE
+        | msg::ERR_HOLDER_UNAVAILABLE
+        | msg::ERR_CONTROL_CLIENT => terminal_error(code),
+        _ => lptr_cap_agent::error::ipc_error(code, detail, agent),
+    }
+}
+
+/// Map an error of the session protocol in an Agent session attach to
+/// the error of the client.
+///
+/// A lost holder and a holder of another version get the lines of an
+/// Agent session. The attach names the holder session of a record that
+/// the Target just read. A holder that does not hold that session gives
+/// `session_ended` with its line: the agent ended in between. Every
+/// other code takes the terminal line.
+fn agent_attach_error(code: &str) -> IpcError {
+    use lptr_cap_terminal::session_msg as msg;
+    match code {
+        msg::ERR_HOLDER_LOST | msg::ERR_HOLDER_VERSION => agent_session_error(code, None, None),
+        msg::ERR_SESSION_NOT_FOUND => agent_session_error(ERR_SESSION_ENDED, None, None),
+        _ => terminal_error(code),
+    }
+}
+
+/// Open the agent stream of one Agent session command.
+///
+/// A command without a Point runs on this Point through two local
+/// stream ends. So does a command with a prefix of the own Device ID.
+/// `--network` is then an error: the own Point takes no network. Every
+/// other Point gets one `agent` stream on its linked Session.
+async fn open_agent_session_stream(
+    daemon: &Arc<Daemon>,
+    point: Option<&str>,
+    network: Option<&str>,
+) -> Result<StreamHandle, ServerMsg> {
+    let own = point.is_none_or(|point| {
+        lptr_identity::DeviceId::resolve_prefix(
+            point,
+            std::slice::from_ref(daemon.identity().device_id()),
+        )
+        .is_ok()
+    });
+    if own {
+        if network.is_some() {
+            return Err(agent_session_invalid(lptr_cap_agent::DETAIL_NETWORK));
+        }
+        return Ok(daemon.open_local_agent_stream());
+    }
+    open_capability_stream(
+        daemon,
+        point.unwrap_or_default(),
+        network,
+        crate::Capability::Agent,
+    )
+    .await
+    .map(|(handle, _peer)| handle)
+}
+
+/// Read the next message of the Target on an agent stream.
+///
+/// The call gives the credit of the message back at once. A body that
+/// does not decode breaks the protocol, and the Session closes. So does
+/// a request in the place of an answer. A wait passes no bound. A start
+/// waits for the holder and the probe, within the first-reply deadline
+/// of the client.
+async fn next_agent_answer(
+    handle: &mut StreamHandle,
+) -> Result<lptr_cap_agent::agent_msg::AgentMsg, ServerMsg> {
+    loop {
+        let body = match handle.recv().await {
+            Some(StreamEvent::Data(body)) => body,
+            Some(StreamEvent::Credit(_)) => continue,
+            Some(StreamEvent::Closed) | None => return Err(exec_session_lost()),
+        };
+        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        let _ = handle.grant_credit(taken).await;
+        return match lptr_cap_agent::agent_msg::decode(&body) {
+            Ok(message) if !message.is_request() => Ok(message),
+            _ => {
+                handle.report_violation().await;
+                Err(exec_session_lost())
+            }
+        };
+    }
+}
+
+/// The reply of one result body.
+fn agent_session_reply<T: serde::Serialize>(result: &T) -> ServerMsg {
+    match encode_body(result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(_) => exec_session_lost(),
+    }
+}
+
+/// Handle the seven Agent session commands.
+///
+/// The flow opens one agent stream to the Point and sends the request. A
+/// list, a show, a stop, a start, a send, and an interrupt end with one
+/// final. An attach first writes one update with the `resumed` answer.
+/// It then carries every message of the session to the client, as the
+/// terminal attach does.
+async fn handle_agent_session_flow(
+    daemon: &Arc<Daemon>,
+    cmd: &str,
+    params: &[u8],
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    use lptr_cap_agent::agent_msg::{self, AgentMsg};
+    let Some(command) = agent_session_command(cmd, params) else {
+        return timed_write_msg(writer, &agent_session_invalid("params")).await;
+    };
+    // The codec checks every bound of the request before the dial. A
+    // prompt crosses the stream as one send and its parts.
+    let bodies = match &command.request {
+        AgentMsg::AgentSessionSend {
+            session,
+            data,
+            paste,
+            ..
+        } => agent_msg::split_send(session, data, *paste),
+        request => agent_msg::encode(request).map(|body| vec![body]),
+    };
+    let bodies = match bodies {
+        Ok(bodies) => bodies,
+        Err(error) => {
+            let reply = agent_session_invalid(error.field().unwrap_or("params"));
+            return timed_write_msg(writer, &reply).await;
+        }
+    };
+    let agent = match &command.request {
+        AgentMsg::AgentSessionNew { agent, .. } => Some(agent.clone()),
+        AgentMsg::AgentSessionAttach { agent, .. } | AgentMsg::AgentSessionList { agent, .. } => {
+            agent.clone()
+        }
+        _ => None,
+    };
+    let opened =
+        open_agent_session_stream(daemon, command.point.as_deref(), command.network.as_deref())
+            .await;
+    let mut handle = match opened {
+        Ok(handle) => handle,
+        Err(reply) => return timed_write_msg(writer, &reply).await,
+    };
+    for (index, body) in bodies.into_iter().enumerate() {
+        if handle.send(body).await.is_err() {
+            if index == 0 {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+            // The Target ended the stream after a part. Its answer, if it
+            // sent one, waits in the stream.
+            break;
+        }
+    }
+    let failed = |code: String, detail: Option<String>| {
+        ServerMsg::err(agent_session_error(
+            &code,
+            detail.as_deref(),
+            agent.as_deref(),
+        ))
+    };
+    let reply = match command.flow {
+        AgentSessionFlow::Attach => {
+            return attach_agent_session(&mut handle, &command, reader, writer, failed).await;
+        }
+        AgentSessionFlow::List => collect_agent_sessions(&mut handle).await,
+        AgentSessionFlow::Show => collect_agent_session_info(&mut handle).await,
+        flow => match (flow, next_agent_answer(&mut handle).await) {
+            (_, Err(reply)) => reply,
+            (_, Ok(AgentMsg::Error { code, detail })) => failed(code, detail),
+            (
+                AgentSessionFlow::Start,
+                Ok(AgentMsg::AgentSessionStarted {
+                    id,
+                    name,
+                    session,
+                    pane,
+                    native_id,
+                }),
+            ) => agent_session_reply(&AgentSessionNewResult {
+                id,
+                name,
+                session,
+                pane,
+                native_id,
+            }),
+            (AgentSessionFlow::Stop, Ok(AgentMsg::AgentSessionStopped { id, session, end })) => {
+                agent_session_reply(&AgentSessionStopResult {
+                    id,
+                    session,
+                    end: end.map(crate::agent_session::process_end),
+                })
+            }
+            (AgentSessionFlow::Send, Ok(AgentMsg::AgentSessionSent { id, bytes })) => {
+                agent_session_reply(&AgentSessionSendResult { id, bytes })
+            }
+            (AgentSessionFlow::Interrupt, Ok(AgentMsg::AgentSessionInterrupted { id })) => {
+                agent_session_reply(&AgentSessionActionResult { id })
+            }
+            _ => {
+                handle.report_violation().await;
+                exec_session_lost()
+            }
+        },
+    };
+    handle.close().await;
+    timed_write_msg(writer, &reply).await
+}
+
+/// Collect a session list and its parts into one final.
+async fn collect_agent_sessions(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_agent::agent_msg::AgentMsg;
+    let mut result: Option<AgentSessionListResult> = None;
+    loop {
+        let message = match next_agent_answer(handle).await {
+            Ok(message) => message,
+            Err(reply) => return reply,
+        };
+        let more = match (message, result.as_mut()) {
+            (
+                AgentMsg::AgentSessions {
+                    holder,
+                    list,
+                    saved,
+                    warnings,
+                    more,
+                },
+                None,
+            ) => {
+                result = Some(AgentSessionListResult {
+                    holder,
+                    sessions: list,
+                    saved,
+                    warnings,
+                });
+                more
+            }
+            (AgentMsg::AgentSessionsMore { list, saved, more }, Some(result)) => {
+                result.sessions.extend(list);
+                result.saved.extend(saved);
+                more
+            }
+            (AgentMsg::Error { code, detail }, None) => {
+                return ServerMsg::err(agent_session_error(&code, detail.as_deref(), None));
+            }
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        if !more {
+            break;
+        }
+    }
+    match result {
+        Some(result) => agent_session_reply(&result),
+        None => exec_session_lost(),
+    }
+}
+
+/// Collect a show answer and its parts into one final.
+async fn collect_agent_session_info(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_agent::agent_msg::AgentMsg;
+    let mut result: Option<AgentSessionShowResult> = None;
+    loop {
+        let message = match next_agent_answer(handle).await {
+            Ok(message) => message,
+            Err(reply) => return reply,
+        };
+        let more = match (message, result.as_mut()) {
+            (
+                AgentMsg::AgentSessionInfo {
+                    record,
+                    clients,
+                    more,
+                },
+                None,
+            ) => {
+                result = Some(AgentSessionShowResult {
+                    session: record,
+                    clients,
+                });
+                more
+            }
+            (AgentMsg::AgentSessionInfoMore { clients, more }, Some(result)) => {
+                result.clients.extend(clients);
+                more
+            }
+            (AgentMsg::Error { code, detail }, None) => {
+                return ServerMsg::err(agent_session_error(&code, detail.as_deref(), None));
+            }
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        if !more {
+            break;
+        }
+    }
+    match result {
+        Some(result) => agent_session_reply(&result),
+        None => exec_session_lost(),
+    }
+}
+
+/// Carry one Agent session attach between the Target and the client.
+///
+/// The first answer of the Target is the start of a new session or the
+/// `resumed` answer of an attach. It reaches the client as one update of
+/// [`AgentSessionResumed`]. The messages of the session protocol then
+/// follow as the terminal attach carries them.
+async fn attach_agent_session(
+    handle: &mut StreamHandle,
+    command: &AgentSessionCommand,
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    failed: impl Fn(String, Option<String>) -> ServerMsg,
+) -> Result<(), CodecError> {
+    use lptr_cap_agent::agent_msg::AgentMsg;
+    let resumed = match next_agent_answer(handle).await {
+        Ok(AgentMsg::AgentSessionStarted {
+            id, session, pane, ..
+        }) => AgentSessionResumed {
+            id,
+            session,
+            pane,
+            resumed: false,
+        },
+        Ok(AgentMsg::AgentSessionResumed {
+            id,
+            session,
+            pane,
+            resumed,
+        }) => AgentSessionResumed {
+            id,
+            session,
+            pane,
+            resumed,
+        },
+        Ok(AgentMsg::Error { code, detail }) => {
+            handle.close().await;
+            return timed_write_msg(writer, &failed(code, detail)).await;
+        }
+        Ok(_) => {
+            handle.report_violation().await;
+            return timed_write_msg(writer, &exec_session_lost()).await;
+        }
+        Err(reply) => return timed_write_msg(writer, &reply).await,
+    };
+    let Ok(body) = encode_body(&resumed) else {
+        handle.close().await;
+        return timed_write_msg(writer, &exec_session_lost()).await;
+    };
+    write_msg(writer, &ServerMsg::Update { body }).await?;
+    let (cols, rows, control) = command.attach.unwrap_or((None, None, false));
+    let request = lptr_cap_terminal::session_msg::SessionMsg::SessionAttach {
+        session: lptr_cap_terminal::session_msg::id_selector(&resumed.session),
+        cols,
+        rows,
+        control,
+        controller: None,
+    };
+    // The watch reads no byte of the client. The task below reads every
+    // message of it.
+    let client_closed = CloseWatch::new(reader.as_ref());
+    let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(read_session_client(reader, actions_tx));
+    let result = relay_attach(
+        handle,
+        &mut actions_rx,
+        writer,
+        &request,
+        &client_closed,
+        agent_attach_error,
+    )
+    .await;
+    client.abort();
+    result
 }
 
 /// Build the request of one files command.
@@ -2745,6 +3334,7 @@ async fn handle_terminal_session_flow(
                 writer,
                 &request,
                 &client_closed,
+                terminal_error,
             )
             .await;
             client.abort();
@@ -2780,6 +3370,9 @@ fn session_request(
                 rows: p.rows,
                 attach: p.attach,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             };
             Some((p.point, p.network, request, flow))
         }
@@ -3141,7 +3734,8 @@ async fn read_session_client(
 /// reaches the client. A client that reads slowly therefore holds the
 /// Target.
 /// An error before the attach, and a lost holder, end the flow with that
-/// error. A detach and the end of the session end it with a success.
+/// error. `error` maps its code to the line of the kind of the session.
+/// A detach and the end of the session end it with a success.
 ///
 /// A message of the client waits for the credit of the Target. A paste
 /// into a pane that reads no keys holds it without a time bound. The
@@ -3159,6 +3753,7 @@ async fn relay_attach(
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
     request: &lptr_cap_terminal::session_msg::SessionMsg,
     client_closed: &CloseWatch,
+    error: fn(&str) -> IpcError,
 ) -> Result<(), CodecError> {
     use lptr_cap_terminal::session_msg::SessionMsg;
     let mut flow = crate::process::terminal::Flow::new(request);
@@ -3215,7 +3810,7 @@ async fn relay_attach(
             && let SessionMsg::Error { code, .. } = &message
         {
             handle.close().await;
-            return timed_write_msg(writer, &ServerMsg::err(terminal_error(code))).await;
+            return timed_write_msg(writer, &ServerMsg::err(error(code))).await;
         }
         // The write carries no deadline. A client that reads slowly holds
         // this update, and the credit below waits with it.
@@ -5209,6 +5804,68 @@ fn grant_add_outcome(
 mod tests {
     use super::*;
 
+    /// A lost holder of an Agent session gets the line of an Agent
+    /// session. A command and an attach both get it.
+    ///
+    /// The code crosses unchanged. A terminal command keeps the line of
+    /// the terminal sessions. A holder that did not start keeps the one
+    /// line of both kinds. A holder of another version gives an attach
+    /// the line of the Agent sessions too. A holder that lost the session
+    /// gives an attach the code and the line of an ended session. Another
+    /// code of an attach of an Agent session keeps the terminal line.
+    ///
+    /// Falsification: let `agent_session_error` pass `holder_lost` to
+    /// `terminal_error`. The key of the terminal sessions then comes
+    /// back, and the test goes RED.
+    #[test]
+    fn a_lost_holder_of_an_agent_session_has_its_own_line() {
+        use lptr_cap_terminal::session_msg::{
+            ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION, ERR_SESSION_NOT_FOUND,
+            ERR_SIZE_TOO_LARGE,
+        };
+        let command = agent_session_error(ERR_HOLDER_LOST, None, None);
+        assert_eq!(command.code, "holder_lost");
+        assert_eq!(command.key, "error-agent-holder-lost");
+        let attach = agent_attach_error(ERR_HOLDER_LOST);
+        assert_eq!(attach.code, "holder_lost");
+        assert_eq!(attach.key, "error-agent-holder-lost");
+        assert_eq!(terminal_error(ERR_HOLDER_LOST).key, "error-holder-lost");
+
+        for error in [
+            agent_session_error(ERR_HOLDER_UNAVAILABLE, None, None),
+            agent_attach_error(ERR_HOLDER_UNAVAILABLE),
+            terminal_error(ERR_HOLDER_UNAVAILABLE),
+        ] {
+            assert_eq!(error.code, "holder_unavailable");
+            assert_eq!(error.key, "error-holder-unavailable");
+        }
+        let version = agent_attach_error(ERR_HOLDER_VERSION);
+        assert_eq!(version.code, "holder_version");
+        assert_eq!(version.key, "error-agent-holder-version");
+        assert_eq!(
+            version.key,
+            agent_session_error(ERR_HOLDER_VERSION, None, None).key,
+            "an attach and a command give one line"
+        );
+        assert_eq!(
+            terminal_error(ERR_HOLDER_VERSION).key,
+            "error-holder-version"
+        );
+
+        let ended = agent_attach_error(ERR_SESSION_NOT_FOUND);
+        assert_eq!(ended.code, "session_ended");
+        assert_eq!(ended.key, "error-agent-session-ended");
+        assert_eq!(
+            terminal_error(ERR_SESSION_NOT_FOUND).key,
+            "error-session-not-found"
+        );
+
+        assert_eq!(
+            agent_attach_error(ERR_SIZE_TOO_LARGE).key,
+            "error-size-too-large"
+        );
+    }
+
     /// The key of the login requests of the wipe tests.
     const WIPE_KEY: &str = "odd-key-0123";
 
@@ -5483,6 +6140,102 @@ mod tests {
             .expect("the server task ends")
             .expect("the exchange ends");
         reply
+    }
+
+    /// The seven Agent session commands reach the Agent session flow,
+    /// not the unknown command.
+    ///
+    /// Each command names a Point that no record of this Service holds.
+    /// Each answers the error of an unknown Point, the answer of
+    /// `terminal_list` for the same Point.
+    ///
+    /// Falsification: drop `CMD_AGENT_SESSION_STOP` from the dispatch rows.
+    /// The router then answers `unknown_command`, and the test goes RED.
+    #[tokio::test]
+    async fn the_agent_session_commands_dispatch() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let code = |reply: &ServerMsg| match reply {
+            ServerMsg::Final {
+                error: Some(error), ..
+            } => Some(error.code.clone()),
+            _ => None,
+        };
+        let unknown = "zzzzzzzzzzzz".to_string();
+        let terminal = dispatch_one(
+            &daemon,
+            CMD_TERMINAL_LIST,
+            encode_body(&PointParams {
+                point: unknown.clone(),
+                network: None,
+            })
+            .expect("encodes"),
+        )
+        .await;
+        let expected = code(&terminal).expect("an unknown Point is an error");
+        assert_ne!(expected, ERR_UNKNOWN_COMMAND);
+        let point = Some(unknown);
+        let one = || AgentSessionParams {
+            point: point.clone(),
+            session: "task-1".to_string(),
+            network: None,
+        };
+        let commands = [
+            (
+                CMD_AGENT_SESSION_NEW,
+                encode_body(&AgentSessionNewParams {
+                    point: point.clone(),
+                    agent: "codex-work".to_string(),
+                    cwd: "/".to_string(),
+                    branch: None,
+                    name: None,
+                    cols: 80,
+                    rows: 24,
+                    attach: false,
+                    network: None,
+                }),
+            ),
+            (
+                CMD_AGENT_SESSION_ATTACH,
+                encode_body(&AgentSessionAttachParams {
+                    point: point.clone(),
+                    session: "task-1".to_string(),
+                    agent: None,
+                    cols: None,
+                    rows: None,
+                    control: true,
+                    network: None,
+                }),
+            ),
+            (
+                CMD_AGENT_SESSION_LIST,
+                encode_body(&AgentSessionListParams {
+                    point: point.clone(),
+                    ..AgentSessionListParams::default()
+                }),
+            ),
+            (CMD_AGENT_SESSION_SHOW, encode_body(&one())),
+            (
+                CMD_AGENT_SESSION_SEND,
+                encode_body(&AgentSessionSendParams {
+                    point: point.clone(),
+                    session: "task-1".to_string(),
+                    data: b"x".to_vec(),
+                    paste: false,
+                    network: None,
+                }),
+            ),
+            (CMD_AGENT_SESSION_INTERRUPT, encode_body(&one())),
+            (CMD_AGENT_SESSION_STOP, encode_body(&one())),
+        ];
+        for (cmd, params) in commands {
+            let reply = dispatch_one(&daemon, cmd, params.expect("encodes")).await;
+            assert_eq!(
+                code(&reply).as_deref(),
+                Some(expected.as_str()),
+                "{cmd}: {reply:?}"
+            );
+        }
     }
 
     /// The five agent commands reach the agent flow, not the unknown
@@ -6496,6 +7249,9 @@ mod tests {
             shell_pid: 42,
             attached: 2,
             state: "running".to_string(),
+            kind: "terminal".to_string(),
+            agent: None,
+            command: None,
         };
         let client = |client: u32, kind: ClientKind| ClientInfo {
             client,

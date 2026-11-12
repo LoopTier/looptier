@@ -465,6 +465,7 @@ msg-agent-permission-mode-help = o modo de permissão do Claude Code: default, a
 msg-agent-agent-dir-help = a pasta do agente Pi (tipo pi).
 msg-agent-session-dir-help = a pasta de sessões do Pi (tipo pi).
 msg-agent-provider-help = o provedor do Pi (tipo pi).
+msg-agent-pi-model-help = o padrão do modelo do Pi, com no máximo 256 bytes. Um provedor precisa dele (tipo pi).
 msg-agent-thinking-help = o nível de raciocínio do Pi: default, off, minimal, low, medium, high, xhigh ou max (tipo pi).
 msg-agent-config-file-help = o arquivo de configuração do OpenCode (tipo opencode).
 msg-agent-added = adicionado "{ $id }" ({ $type }, { $state })
@@ -484,6 +485,7 @@ label-agent-permission-mode = Modo de permissão
 label-agent-agent-dir = Pasta do agente
 label-agent-session-dir = Pasta de sessões
 label-agent-provider = Provedor
+label-agent-pi-model = Modelo
 label-agent-thinking = Raciocínio
 label-agent-config-file = Arquivo de configuração
 label-arguments = Argumentos
@@ -504,7 +506,95 @@ usage-agent-select = "{ $value }" não é um valor de --{ $flag }; use um destes
 usage-agent-env-form = "{ $value }" não está no formato KEY=VALUE; KEY começa com uma letra ou "_" e contém apenas letras, dígitos e "_"
 usage-agent-env-repeat = a chave de ambiente { $key } foi informada duas vezes
 usage-agent-set-no-field = agent set precisa de pelo menos um campo para alterar
+usage-agent-pi-model-needed = um provedor do Pi precisa de um modelo; informe --pi-model <pattern>
 usage-agent-size = a entrada do agente não cabe no corpo de um quadro transmitido; use menos argumentos e valores de ambiente ou use valores mais curtos
+
+# -- Agent sessions --
+msg-agent-session-help = inicie, conecte, liste e pare as sessões de agente de um ponto.
+msg-agent-session-new-help = inicie uma sessão de agente em um diretório de um ponto e conecte-se a ela.
+msg-agent-session-attach-help = conecte-se a uma sessão de agente de um ponto. Uma sessão no estado ended reinicia com a forma de retomada do seu tipo.
+msg-agent-session-list-help = liste as sessões de agente de um ponto.
+msg-agent-session-show-help = mostre uma sessão de agente de um ponto com seu processo e seus clientes.
+msg-agent-session-send-help = grave um prompt na entrada de uma sessão de agente e envie Enter.
+msg-agent-session-interrupt-help = envie a tecla de interrupção do tipo de agente para uma sessão de agente.
+msg-agent-session-stop-help = pare uma sessão de agente de um ponto e remova seu registro.
+msg-agent-session-agent-help = o ID do agente.
+msg-agent-session-cwd-help = o diretório absoluto da sessão no ponto.
+msg-agent-session-branch-help = a ramificação existente na qual executar checkout antes da inicialização.
+msg-agent-session-name-help = o nome da sessão: de 1 a 64 caracteres, sem ':', '.', caractere de controle ou '-' ou '$' no início.
+msg-agent-session-detached-help = inicie a sessão e retorne imediatamente, sem se conectar.
+msg-agent-session-selector-help = a sessão: seu nome, ou '$' e seu ID entre aspas do interpretador de comandos.
+msg-agent-session-attach-selector-help = a sessão: seu nome, '$' e seu ID, ou '@' e um ID de sessão nativo com --agent.
+msg-agent-session-all-help = adicione as sessões no estado saved dos armazenamentos de agentes no ponto.
+msg-agent-session-detach-keys-help = a sequência de teclas de desconexão no formato docker ou none.
+msg-agent-session-prompt-help = um prompt com quebra de linha é enviado no modo de colagem. Escreva um prompt que começa com '-' depois de '--', como em: lptr agent session send task-1 -- "-v is a flag".
+msg-agent-session-stdin-help = leia o prompt completo da entrada padrão e envie-o no modo de colagem.
+msg-agent-session-list-agent-help = mantenha apenas as sessões deste agente.
+msg-file-agent-help = inicie uma sessão de agente em uma pasta de um ponto. Um caminho ausente ou um arquivo causa uma falha antes que uma sessão exista.
+msg-file-agent-directory-help = a pasta no ponto: [<point>:]<directory>. Um link para uma pasta é seguido.
+header-branch = RAMIFICAÇÃO
+header-native = NATIVO
+state-ended = ended
+state-saved = saved
+label-agent = Agente
+label-branch = Ramificação
+label-duration = Duração
+label-holder-session = Sessão do processo que mantém as sessões
+label-native-id = ID nativo
+msg-agent-session-started = { $name }
+msg-agent-session-sent =
+    { $bytes ->
+        [one] enviado { $bytes } byte
+        [many] enviados { $bytes } bytes
+       *[other] enviados { $bytes } bytes
+    }
+msg-agent-session-interrupted = tecla de interrupção enviada
+msg-agent-session-stopped-signal = o agente terminou com o sinal { $signal }
+msg-agent-session-stopped-code = o agente terminou por conta própria com o código { $code }
+msg-agent-session-stopped-running = a sessão foi fechada, e o agente ainda está em execução como o processo { $pid }
+msg-agent-session-stopped-ended = o registro da sessão no estado ended foi removido
+msg-agent-session-resumed = a sessão { $name } reiniciou com a forma de retomada do seu tipo
+msg-agent-attach-hint = conectado à sessão de agente { $name }. Pressione { $keys } para desconectar.
+msg-agent-attach-hint-off = conectado à sessão de agente { $name }. A tecla de desconexão está desativada.
+msg-agent-session-detached = desconectado da sessão de agente { $name }
+msg-agent-session-ended-code = a sessão de agente terminou: seu agente saiu com o código { $code }
+msg-agent-session-ended-signal = a sessão de agente terminou: seu agente terminou com o sinal { $signal }
+msg-agent-session-closed = a sessão de agente { $name } foi parada
+msg-agent-session-list-empty = não existe uma sessão de agente no ponto de destino; inicie uma com: lptr agent session new
+msg-agent-session-list-empty-here = não existe uma sessão de agente neste ponto; inicie uma com: lptr agent session new
+msg-agent-holder-needs-restart = o processo que mantém as sessões no ponto de destino está em execução com outra versão. Reinicie esse processo para usar as sessões de agente.
+msg-agent-holder-needs-restart-here = o processo que mantém as sessões deste ponto está em execução com outra versão. Reinicie esse processo para usar as sessões de agente.
+msg-agent-store-warning = não foi possível ler as sessões do agente { $agent } no estado saved: { $detail }
+msg-agent-saved-left-out =
+    { $count ->
+        [one] a lista deixa de fora { $count } sessão antiga no estado saved do agente { $agent }; conecte-se a ela com: lptr agent session attach '@<native-id>' --agent { $agent }
+        [many] a lista deixa de fora { $count } sessões antigas no estado saved do agente { $agent }; conecte-se a uma delas com: lptr agent session attach '@<native-id>' --agent { $agent }
+       *[other] a lista deixa de fora { $count } sessões antigas no estado saved do agente { $agent }; conecte-se a uma delas com: lptr agent session attach '@<native-id>' --agent { $agent }
+    }
+error-agent-unavailable = o executável do agente não funciona: { $detail }; verifique-o com: lptr agent show
+error-agent-not-a-terminal = este comando requer um terminal na entrada e na saída. Use `agent session new -d` para iniciar uma sessão sem terminal.
+error-agent-holder-version = o processo que mantém as sessões no ponto de destino está em execução com uma versão sem sessões de agente. Reinicie esse processo para iniciar uma sessão de agente.
+error-agent-holder-lost = o processo que mantém as sessões no ponto de destino terminou, e suas sessões de agente terminaram com ele; reinicie uma sessão no estado ended com: lptr agent session attach
+error-agent-input-stalled = o agente não recebeu entradas por 5 segundos; a entrada anterior permanece no agente
+error-agent-session-ended = o agente desta sessão terminou; reinicie-o com: lptr agent session attach
+error-agent-no-resume-form = um agente do tipo custom não tem uma forma de retomada, então sua sessão não pode reiniciar; inicie uma nova com: lptr agent session new
+error-agent-native-id-unknown = o ID de sessão nativo desta sessão é desconhecido, então ela não pode reiniciar; inicie uma nova com: lptr agent session new
+error-agent-not-a-git-tree = o diretório da sessão não é uma árvore de trabalho do git, então --branch não se aplica
+error-agent-tree-dirty = o diretório da sessão tem alterações em arquivos rastreados; execute commit ou stash antes de --branch
+error-agent-branch-not-found = a ramificação não existe; as ramificações são: { $detail }
+error-agent-checkout-failed = git checkout falhou: { $detail }
+error-agent-checkout-timeout = git checkout ultrapassou seu limite de 60 segundos, e o serviço o interrompeu. O diretório da sessão pode estar entre duas ramificações; verifique-o com: git status
+error-agent-branch-name = um nome de ramificação que começa com '-' não é aceito
+error-agent-git-unavailable = git não está no caminho de busca do serviço no ponto de destino
+error-agent-session-not-found = não existe uma sessão de agente com esse nome ou ID no ponto de destino. Para um ID, coloque '$' e o ID entre aspas do interpretador de comandos, como em '$3fa9c01b'.
+error-agent-name-in-use = uma sessão com esse nome já existe no ponto de destino; as sessões de agente e de terminal compartilham um espaço de nomes
+usage-agent-session-cwd-absolute = o caminho "{ $path }" de --cwd não é absoluto; informe o caminho completo no ponto
+usage-agent-session-native-agent = uma sessão no formato @<native-id> precisa de --agent <agent>
+usage-agent-session-watch-point = agent session list --watch acompanha apenas as sessões deste ponto. Execute-o sem um ponto e sem --network.
+usage-agent-session-watch-all = agent session list --watch não acompanha as sessões no estado saved dos armazenamentos de agentes. Execute-o sem --all.
+usage-agent-session-prompt-both = informe o prompt como argumento ou com --stdin, não das duas formas
+usage-agent-session-prompt-none = informe o prompt como argumento ou com --stdin
+usage-agent-session-prompt-too-large = o prompt contém { $bytes } bytes; o limite é 1000000 bytes
 service-unit-written = arquivo de unidade gravado: { $path }
 service-unit-rewritten = arquivo de unidade regravado: { $path }; o serviço reinicia no novo caminho
 service-plist-rewritten = plist regravado: { $path }; o serviço reinicia no novo caminho

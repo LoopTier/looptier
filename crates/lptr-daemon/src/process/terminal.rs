@@ -154,7 +154,7 @@ struct FlowSignal {
 /// The drop removes the entry. Every end of a flow therefore leaves the
 /// table. A panic and an abort of the task of the flow do so too.
 #[derive(Debug)]
-struct FlowEntry {
+pub(crate) struct FlowEntry {
     /// The table that holds the entry.
     table: Arc<Mutex<FlowTable>>,
     /// The peer of the flow.
@@ -169,7 +169,7 @@ struct FlowEntry {
 
 impl FlowEntry {
     /// Wait until a revoke or a removal closes the flow.
-    async fn closed(&self) {
+    pub(crate) async fn closed(&self) {
         crate::session_lifecycle::wait_for_cancel(self.closed.clone()).await;
     }
 
@@ -184,7 +184,7 @@ impl FlowEntry {
     /// close can come first: then no process starts. Else the close finds
     /// the flow in flight and waits for the answer of the start. No start
     /// of the peer thus passes a revoke or a removal unseen.
-    fn admit(&self, starts: bool) -> bool {
+    pub(crate) fn admit(&self, starts: bool) -> bool {
         let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         let open = table
             .open
@@ -206,7 +206,7 @@ impl FlowEntry {
     /// that goes on. A flow that ends keeps its mark until the drop of
     /// its entry. A close thus also waits for its last body and for the
     /// close of its stream.
-    fn set_in_flight(&self, in_flight: bool) {
+    pub(crate) fn set_in_flight(&self, in_flight: bool) {
         self.in_flight.store(in_flight, Ordering::SeqCst);
     }
 }
@@ -407,7 +407,11 @@ impl TerminalService {
     }
 
     /// Enter one flow of a peer in the flow table.
-    fn open_flow(&self, peer: &DeviceId) -> FlowEntry {
+    ///
+    /// The agent capability enters each of its streams here too. A revoke
+    /// then closes the attach of an Agent session as it closes a terminal
+    /// attach.
+    pub(crate) fn open_flow(&self, peer: &DeviceId) -> FlowEntry {
         let (close, closed) = watch::channel(false);
         let in_flight = Arc::new(AtomicBool::new(false));
         let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
@@ -524,7 +528,15 @@ impl TerminalService {
                     // the holder connection closes. The holder lets the
                     // client go, and the session stays.
                     service
-                        .relay(sender.clone(), receiver, request, controller, credit, &flow)
+                        .relay(
+                            RelayScope::Terminal,
+                            sender.clone(),
+                            receiver,
+                            request,
+                            controller,
+                            credit,
+                            &flow,
+                        )
                         .await;
                 }
                 // Every other first message is a protocol violation. The
@@ -571,8 +583,14 @@ impl TerminalService {
     /// holder connection, or a write to the holder fails. A write that
     /// waits fails too when the holder connection ends. The relay thus
     /// sees the end also while the stream holds no credit for the reader.
-    async fn relay(
+    ///
+    /// A `terminal` stream keeps to the sessions of the kind `terminal`
+    /// (see [`RelayScope`]). The agent capability relays the attach of an
+    /// Agent session with the scope [`RelayScope::Agent`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn relay(
         &self,
+        scope: RelayScope,
         sender: StreamSender,
         mut receiver: StreamReceiver,
         mut request: SessionMsg,
@@ -580,6 +598,20 @@ impl TerminalService {
         early_credit: u32,
         entry: &FlowEntry,
     ) {
+        if scope == RelayScope::Terminal {
+            request.strip_start_form();
+            // After a Service restart the mirror holds no row until its
+            // first feed. A request that names a session thus waits for
+            // the feed, so an Agent session never reads as unknown.
+            if session_selector(&request).is_some() {
+                self.mirror.ensure().await;
+            }
+            if self.names_agent_session(&request) {
+                send_error(&sender, ERR_SESSION_NOT_FOUND).await;
+                sender.close().await;
+                return;
+            }
+        }
         // The log lines of an exec name the peer, never a word of the
         // command. The start line holds the byte length of the text alone.
         let peer = controller.short_id.clone();
@@ -730,6 +762,11 @@ impl TerminalService {
                         break;
                     };
                     flow.observe(&message);
+                    // A list of a terminal stream names no Agent session.
+                    let body = match scope {
+                        RelayScope::Terminal => without_agent_rows(&message).unwrap_or(body),
+                        RelayScope::Agent => body,
+                    };
                     // The registry shows a start or an end before the
                     // Controller reads it.
                     match &message {
@@ -873,11 +910,48 @@ impl TerminalService {
         }
     }
 
+    /// Report whether the selector of a request names an Agent session.
+    ///
+    /// The mirror of the holder knows the kind of each session. The check
+    /// reads the mirror as it stands and opens no holder connection. The
+    /// relay brings the mirror up to date first. A request without a
+    /// selector names none, and neither does a selector of no known
+    /// session. The holder then answers as before.
+    fn names_agent_session(&self, request: &SessionMsg) -> bool {
+        let Some(selector) = session_selector(request) else {
+            return false;
+        };
+        self.processes
+            .session_by_selector(selector)
+            .is_some_and(|entry| entry.kind == crate::process::registry::ProcessKind::Agent)
+    }
+
+    /// The mirror of the holder in the process registry.
+    pub(crate) fn mirror(&self) -> &Arc<HolderMirror> {
+        &self.mirror
+    }
+
+    /// Bring the mirror up to date, and report whether it shows the
+    /// holder as it is.
+    ///
+    /// The answer is true when a feed runs, and when the last feed found
+    /// no holder. A holder of another protocol range, and a feed that
+    /// failed, give false: the mirror then keeps its last rows.
+    pub(crate) async fn mirror_is_current(&self) -> bool {
+        if self.mirror.ensure().await {
+            return true;
+        }
+        self.processes.holder_known() == Some(HolderState::Absent)
+    }
+
     /// Connect to the session holder for one request.
     ///
     /// A request that creates a session starts the holder when none
     /// answers. Every other request only connects.
-    async fn connect_holder(&self, request: &SessionMsg) -> Result<HolderConnection, HolderError> {
+    pub(crate) async fn connect_holder(
+        &self,
+        request: &SessionMsg,
+    ) -> Result<HolderConnection, HolderError> {
         if !starts_holder(request) {
             return connect(&self.data_dir).await;
         }
@@ -887,6 +961,22 @@ impl TerminalService {
             });
         };
         connect_or_start(&self.data_dir, &exe).await
+    }
+}
+
+/// The session selector of a request that names one session.
+///
+/// Such a request is an attach, a show, a stop, or an exec in a session.
+fn session_selector(request: &SessionMsg) -> Option<&str> {
+    match request {
+        SessionMsg::SessionAttach { session, .. }
+        | SessionMsg::SessionShow { session, .. }
+        | SessionMsg::SessionStop { session, .. } => Some(session),
+        SessionMsg::ExecStart {
+            session: Some(session),
+            ..
+        } => Some(session),
+        _ => None,
     }
 }
 
@@ -948,6 +1038,59 @@ async fn write_holder(
 async fn write_body(writer: &mut tokio::net::unix::OwnedWriteHalf, body: &[u8]) -> bool {
     use tokio::io::AsyncWriteExt;
     lptr_ipc::write_frame(writer, body).await.is_ok() && writer.flush().await.is_ok()
+}
+
+/// The sessions that one relay serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayScope {
+    /// A `terminal` stream. The start form of a request goes away. A
+    /// selector of an Agent session gives `session_not_found`. A list
+    /// answer names no Agent session.
+    Terminal,
+    /// The attach of an Agent session for the agent capability. The
+    /// relay copies every body unchanged.
+    Agent,
+}
+
+/// The body of a list answer without its Agent sessions.
+///
+/// The answer is nothing when the message is no list part. It is
+/// nothing when no row of it is an Agent session. The relay then keeps
+/// the body as it is.
+/// A part keeps its `more` flag, so the order of the parts stays.
+fn without_agent_rows(message: &SessionMsg) -> Option<Vec<u8>> {
+    let filtered = match message {
+        SessionMsg::Sessions {
+            holder,
+            list,
+            children,
+            more,
+        } if list.iter().any(|summary| summary.is_agent()) => SessionMsg::Sessions {
+            holder: *holder,
+            list: list
+                .iter()
+                .filter(|summary| !summary.is_agent())
+                .cloned()
+                .collect(),
+            children: children.clone(),
+            more: *more,
+        },
+        SessionMsg::SessionsMore {
+            list,
+            children,
+            more,
+        } if list.iter().any(|summary| summary.is_agent()) => SessionMsg::SessionsMore {
+            list: list
+                .iter()
+                .filter(|summary| !summary.is_agent())
+                .cloned()
+                .collect(),
+            children: children.clone(),
+            more: *more,
+        },
+        _ => return None,
+    };
+    session_msg::encode(&filtered).ok()
 }
 
 /// Report whether a request starts the holder when none answers.
@@ -1059,8 +1202,8 @@ fn log_session_start(session: &str, shell: Option<&str>) {
 
 /// Write the log line of the end of one terminal session.
 ///
-/// The mirror feed writes it when the session leaves the mirror. The
-/// line holds the same fields as the start line.
+/// The mirror feed writes it when a session of the terminal kind leaves
+/// the mirror. The line holds the same fields as the start line.
 pub(crate) fn log_session_end(session: &str, shell: Option<&str>) {
     tracing::debug!(session = %session, shell = %shell_name(shell), "terminal session end");
 }
@@ -1551,6 +1694,9 @@ mod tests {
                 rows: 24,
                 attach: false,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             })
             .await
             .expect("the request must go out");
@@ -1763,6 +1909,9 @@ mod tests {
             rows: 24,
             attach: true,
             controller: None,
+            kind: None,
+            agent: None,
+            program: None,
         });
         created.observe(&SessionMsg::SessionStarted {
             session: "abcd1234".to_string(),
@@ -1781,6 +1930,9 @@ mod tests {
             rows: 24,
             attach: false,
             controller: None,
+            kind: None,
+            agent: None,
+            program: None,
         });
         detached_new.observe(&attached);
         assert!(!detached_new.admits(&keys), "a start without an attach");
@@ -1852,6 +2004,9 @@ mod tests {
                 rows: 24,
                 attach: false,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             })
             .await
             .expect("the request must go out");
@@ -1987,6 +2142,9 @@ mod tests {
                 rows: 24,
                 attach: false,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             })
             .await
             .expect("the request must go out");
@@ -3040,6 +3198,9 @@ mod tests {
                 rows: 24,
                 attach: false,
                 controller: None,
+                kind: None,
+                agent: None,
+                program: None,
             })
             .await
             .expect("the request must go out");
@@ -3216,8 +3377,9 @@ mod tests {
     /// nothing.
     ///
     /// The task binds the holder socket of the data directory and takes
-    /// one connection. It runs the `hello` exchange, reads the request,
-    /// and answers `attached`. It then sends `outputs` output messages of
+    /// one connection. A `watch` of the mirror closes at once, and the
+    /// next connection counts. It runs the `hello` exchange, reads the
+    /// request, and answers `attached`. It then sends `outputs` output messages of
     /// [`MAX_DATA_BYTES`] bytes and reads no byte. The receiver fires when
     /// the relay closes the connection. An abort of the task closes the
     /// connection, as the death of the holder process does.
@@ -3231,13 +3393,21 @@ mod tests {
             .expect("the socket must bind");
         let (closed_tx, closed_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let (mut connection, _) = listener.accept().await.expect("the relay must connect");
-            socket::exchange_hello(&mut connection, socket::HOLDER_PROTOCOL)
-                .await
-                .expect("the hello must pass");
-            socket::read_msg(&mut connection)
-                .await
-                .expect("the request must come");
+            // The relay brings the mirror up to date before an attach. The
+            // holder of the test closes that feed at once. The mirror then
+            // reads no holder, and the relay connection follows.
+            let mut connection = loop {
+                let (mut connection, _) = listener.accept().await.expect("the relay must connect");
+                socket::exchange_hello(&mut connection, socket::HOLDER_PROTOCOL)
+                    .await
+                    .expect("the hello must pass");
+                let request = socket::read_msg(&mut connection)
+                    .await
+                    .expect("the request must come");
+                if !matches!(request, SessionMsg::Watch {}) {
+                    break connection;
+                }
+            };
             let attached = SessionMsg::Attached {
                 session: "abcd1234".to_string(),
                 name: "load".to_string(),
@@ -3664,6 +3834,9 @@ mod tests {
             rows: 24,
             attach: false,
             controller: None,
+            kind: None,
+            agent: None,
+            program: None,
         };
         session
             .events

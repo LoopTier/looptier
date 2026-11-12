@@ -37,7 +37,7 @@ use tokio::time::Instant;
 
 use crate::holder::pty::{self, StartError};
 use crate::session_msg::{
-    self, Cursor, MAX_DATA_BYTES, SessionMsg, ShellEnd, SizeTooLarge, SnapshotHead,
+    self, Cursor, MAX_DATA_BYTES, PaneProgram, SessionMsg, ShellEnd, SizeTooLarge, SnapshotHead,
     check_pane_size, split_scrollback, split_snapshot,
 };
 
@@ -136,13 +136,41 @@ impl Pane {
     /// registration with the reactor follow, and the shell comes last. A failure starts
     /// no process and leaves no descriptor open.
     pub fn start(shell: &Path, cwd: &Path, cols: u16, rows: u16) -> Result<Self, StartError> {
+        Self::start_with(shell, None, cwd, cols, rows)
+    }
+
+    /// Start a program in a new pty, through the login shell.
+    ///
+    /// The checks and the pty are those of [`Pane::start`]. The shell runs
+    /// `-l -c` with the joined program (see [`pty::spawn_program`]).
+    pub fn start_program(
+        shell: &Path,
+        program: &PaneProgram,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, StartError> {
+        Self::start_with(shell, Some(program), cwd, cols, rows)
+    }
+
+    /// Start the shell, or a program through the shell, in a new pty.
+    fn start_with(
+        shell: &Path,
+        program: Option<&PaneProgram>,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, StartError> {
         check_pane_size(cols, rows)?;
         pty::check_shell(shell)?;
         let opened = pty::open_pty(cols, rows)?;
         // The registration comes before the shell. A failed registration
         // then leaves no process behind.
         let master = register(opened.master)?;
-        let child = pty::spawn_shell(shell, cwd, opened.slave)?;
+        let child = match program {
+            Some(program) => pty::spawn_program(shell, program, cwd, opened.slave)?,
+            None => pty::spawn_shell(shell, cwd, opened.slave)?,
+        };
         let shell_pid = child
             .id()
             .ok_or_else(|| StartError::ResourceExhausted(io::Error::other("no shell pid")))?;
@@ -251,9 +279,15 @@ impl PaneIo {
     ///
     /// The call waits until the pty takes at least one byte. It is cancel
     /// safe.
+    ///
+    /// After the shell and every other process closed the slave end, a
+    /// full pty takes no further byte. The call then answers a broken
+    /// pipe error. The reactor keeps the closed state of the descriptor
+    /// ready for good. A wait for the next readiness would thus never end.
     pub async fn write_some(&self, data: &[u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.master.writable().await?;
+            let slave_closed = guard.ready().is_write_closed();
             let answer = guard.try_io(|master| {
                 // SAFETY: `data` is a live buffer of `data.len()` bytes, and
                 // `write` reads at most that many.
@@ -268,6 +302,9 @@ impl PaneIo {
                 Ok(Ok(written)) => return Ok(written),
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(error)) => return Err(error),
+                // The slave end is closed and the pty is full. Nobody
+                // reads the keys, and the closed state never clears.
+                Err(_) if slave_closed => return Err(io::ErrorKind::BrokenPipe.into()),
                 Err(_) => continue,
             }
         }
@@ -1600,6 +1637,59 @@ mod tests {
             }),
             ack: oneshot::channel().0,
         }
+    }
+
+    /// A write to a pane whose shell ended gives an error and never hangs.
+    ///
+    /// The shell of the pane exits at once, so the slave end of the pty
+    /// closes. The case then writes up to 16 MiB to the pane. The pty
+    /// takes some bytes first. Their count is not fixed: it depends on
+    /// the timing of the kernel. Before the 16 MiB are out, a write gives
+    /// a broken pipe error, within the bound.
+    ///
+    /// The pane runs on a thread and a runtime of its own. A write loop
+    /// that never yields would hold the runtime of the test too. The
+    /// test thread waits for the answer of that thread with a bound.
+    ///
+    /// Falsification: drop the closed check of `write_some`. No write
+    /// then gives a broken pipe error: the pty takes every byte, or the
+    /// write waits past the bound. The test goes RED.
+    #[test]
+    fn a_write_after_the_shell_exit_gives_an_error() {
+        /// The most bytes that the case writes: far more than a pty holds.
+        const WRITE_BYTES: usize = 16 * 1_048_576;
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the runtime must build");
+            let outcome = runtime.block_on(async {
+                let dir = tempfile::tempdir().expect("the directory must open");
+                let mut pane = Pane::start(Path::new("/usr/bin/true"), dir.path(), 80, 24)
+                    .expect("the pane must start");
+                pane.wait().await.expect("the shell must end");
+                let data = vec![b'z'; WRITE_BYTES];
+                let mut written = 0;
+                while written < data.len() {
+                    match pane.write_some(&data[written..]).await {
+                        Ok(count) => written += count,
+                        Err(error) => return (written, Some(error.kind())),
+                    }
+                }
+                (written, None)
+            });
+            let _ = answer.send(outcome);
+        });
+        let (written, error) = answered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the write to an ended pane must answer within the bound");
+        assert_eq!(
+            error,
+            Some(io::ErrorKind::BrokenPipe),
+            "after {written} bytes"
+        );
+        assert!(written < WRITE_BYTES, "a closed pty takes {written} bytes");
     }
 
     /// A client whose attach waits when the shell ends gets the end of the

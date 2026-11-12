@@ -9,10 +9,19 @@
 //! goes to a temporary file of mode 0600 in the same folder, flushes to
 //! the disk, and renames over the file. A reader thus sees the old file
 //! or the new file, never a part of one.
+//!
+//! A session start reads its entry with [`AgentRegistry::entry_for_start`]
+//! and holds a [`StartMark`] until its session runs. A removal is refused
+//! while a mark of its Agent exists. The read with its mark and the check
+//! of a removal come under the lock. A removal thus sees the start, or
+//! the start sees the removal. A removal reads the marks before it reads
+//! the running sessions, so a start that ends between the two reads
+//! still shows.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -84,6 +93,35 @@ impl Stored {
     }
 }
 
+/// The session starts that run, as a count per Agent ID.
+type Starts = Arc<Mutex<HashMap<String, usize>>>;
+
+/// The mark of one session start that runs for an Agent.
+///
+/// [`AgentRegistry::entry_for_start`] gives the mark with the entry. The
+/// start holds it until its session runs in the holder, or until the
+/// start failed. A removal of the Agent is refused while a mark exists.
+/// The drop removes the mark, also when the task of the start stops.
+#[derive(Debug)]
+pub struct StartMark {
+    /// The starts of the registry.
+    starts: Starts,
+    /// The Agent ID.
+    id: String,
+}
+
+impl Drop for StartMark {
+    fn drop(&mut self) {
+        let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = starts.get_mut(&self.id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                starts.remove(&self.id);
+            }
+        }
+    }
+}
+
 /// The registry file of one Service with its lock.
 #[derive(Debug)]
 pub struct AgentRegistry {
@@ -91,6 +129,9 @@ pub struct AgentRegistry {
     path: PathBuf,
     /// The lock of every read and write of the file.
     lock: Mutex<()>,
+    /// The session starts that run. A change of the count for a new
+    /// mark, and the read of a removal, come under `lock`.
+    starts: Starts,
 }
 
 impl AgentRegistry {
@@ -99,6 +140,7 @@ impl AgentRegistry {
         Self {
             path,
             lock: Mutex::new(()),
+            starts: Starts::default(),
         }
     }
 
@@ -185,11 +227,55 @@ impl AgentRegistry {
         })
     }
 
+    /// Read one entry for a session start, and mark the start.
+    ///
+    /// The read and the new mark come under the lock, as the check of a
+    /// removal does. A removal that came first gives
+    /// [`AgentError::UnknownAgent`] here, and no mark stays. A removal
+    /// that comes later finds the mark and gives [`AgentError::Busy`].
+    /// The caller holds the mark until its session runs in the holder, or
+    /// until its start failed.
+    pub fn entry_for_start(&self, id: &str) -> Result<(AgentEntry, StartMark), AgentError> {
+        self.locked(|| {
+            let file = self.read()?;
+            let mut stored = stored_entries(&self.path, &file)?;
+            let index = position(&stored, id)?;
+            let (Stored::Known(entry) | Stored::Unknown(entry)) = stored.swap_remove(index);
+            *self
+                .starts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(id.to_string())
+                .or_default() += 1;
+            let mark = StartMark {
+                starts: Arc::clone(&self.starts),
+                id: id.to_string(),
+            };
+            Ok((entry, mark))
+        })
+    }
+
+    /// Whether a session start of the Agent runs.
+    fn start_runs(&self, id: &str) -> bool {
+        self.starts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(id)
+    }
+
     /// Remove one entry.
     ///
     /// `busy` names the running sessions of the Agent. It runs under the
     /// lock, before the write. A session gives [`AgentError::Busy`], and
-    /// the entry stays.
+    /// the entry stays. So does a session start that runs (see
+    /// [`AgentRegistry::entry_for_start`]). Its session has no name yet,
+    /// so the error can name no session.
+    ///
+    /// The removal reads the start marks first, and `busy` second. A
+    /// start makes its session visible to `busy` before it drops its
+    /// mark. A start that ends between the two reads thus still shows:
+    /// the first read saw its mark. The other order can miss it in both
+    /// reads.
     pub fn remove(
         &self,
         id: &str,
@@ -199,8 +285,10 @@ impl AgentRegistry {
             let mut file = self.read()?;
             let stored = stored_entries(&self.path, &file)?;
             let index = position(&stored, id)?;
+            // The order of these two reads matters; see the text above.
+            let start_runs = self.start_runs(id);
             let sessions = busy(id);
-            if !sessions.is_empty() {
+            if start_runs || !sessions.is_empty() {
                 return Err(AgentError::Busy {
                     id: id.to_string(),
                     sessions,
@@ -344,7 +432,7 @@ fn raw_entry(
 /// the file over `path`. A failed write leaves the old file and no
 /// temporary file. The rename needs the same folder, because a rename
 /// works inside one file system alone.
-fn replace_file(path: &Path, content: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn replace_file(path: &Path, content: &[u8]) -> Result<(), std::io::Error> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
@@ -637,6 +725,128 @@ mod tests {
         registry
             .remove("codex-work", |_| Vec::new())
             .expect("the removal");
+        assert!(registry.load().expect("the load").is_empty());
+    }
+
+    /// A removal is refused while a start mark of its Agent exists.
+    ///
+    /// Two starts read the entry of `codex-work`, and each holds a mark.
+    /// The removal gives the busy error with no session name: no session
+    /// runs yet. The entry stays. A mark of another Agent blocks nothing.
+    /// After the drop of one mark the removal is still refused. After the
+    /// drop of the second mark it passes. A start then gets the unknown
+    /// Agent error, and it leaves no mark. An Agent of the same ID thus
+    /// comes back and goes again.
+    ///
+    /// Falsification: drop the mark check of `remove`. The first removal
+    /// then passes, and the test goes RED.
+    #[test]
+    fn a_start_mark_refuses_a_removal() {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let registry = AgentRegistry::new(dir.path().join(FILE_NAME));
+        registry.add(&entry("codex-work")).expect("the add");
+        registry.add(&entry("other-1")).expect("the second add");
+        let busy = Err(AgentError::Busy {
+            id: "codex-work".to_string(),
+            sessions: Vec::new(),
+        });
+
+        let (read, first) = registry
+            .entry_for_start("codex-work")
+            .expect("the first start");
+        assert_eq!(read, entry("codex-work"), "the start gets the entry");
+        let (_, second) = registry
+            .entry_for_start("codex-work")
+            .expect("the second start");
+        assert_eq!(registry.remove("codex-work", |_| Vec::new()), busy);
+        assert_eq!(
+            registry.load().expect("the load").len(),
+            2,
+            "the entry stays"
+        );
+        registry
+            .remove("other-1", |_| Vec::new())
+            .expect("the removal of another Agent");
+
+        drop(first);
+        assert_eq!(
+            registry.remove("codex-work", |_| Vec::new()),
+            busy,
+            "one start still runs"
+        );
+        drop(second);
+        registry
+            .remove("codex-work", |_| Vec::new())
+            .expect("the removal after both starts");
+
+        let late = registry.entry_for_start("codex-work").map(|_| ());
+        assert_eq!(
+            late,
+            Err(AgentError::UnknownAgent {
+                id: "codex-work".to_string(),
+                known: Vec::new()
+            }),
+            "the start sees the removal"
+        );
+        registry.add(&entry("codex-work")).expect("the add again");
+        registry
+            .remove("codex-work", |_| Vec::new())
+            .expect("a failed start leaves no mark");
+    }
+
+    /// A start that ends inside the session read of a removal refuses
+    /// that removal.
+    ///
+    /// A start holds the mark of `codex-work`. The session source of the
+    /// removal drops that mark inside its call, and it answers no
+    /// session. This is a start that ended after the source read its
+    /// sessions. The removal gives the busy error with no session name,
+    /// and the entry stays. The source ran one time. The next removal
+    /// finds no mark and no session, and it passes.
+    ///
+    /// Falsification: read the session source before the start marks in
+    /// `remove`. The first removal then sees no session and no mark. It
+    /// passes, and the test goes RED.
+    #[test]
+    fn a_start_that_ends_inside_the_session_read_refuses_the_removal() {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let registry = AgentRegistry::new(dir.path().join(FILE_NAME));
+        registry.add(&entry("codex-work")).expect("the add");
+        let (_, mark) = registry.entry_for_start("codex-work").expect("the start");
+        let mut mark = Some(mark);
+        let mut reads = 0;
+
+        let refused = registry.remove("codex-work", |id| {
+            assert_eq!(id, "codex-work", "the source gets the Agent ID");
+            reads += 1;
+            drop(mark.take());
+            Vec::new()
+        });
+        assert_eq!(
+            refused,
+            Err(AgentError::Busy {
+                id: "codex-work".to_string(),
+                sessions: Vec::new()
+            }),
+            "the removal saw the mark before the source ran"
+        );
+        assert_eq!(reads, 1, "the source ran one time");
+        assert!(mark.is_none(), "the source dropped the mark");
+        assert!(
+            !registry.start_runs("codex-work"),
+            "no mark stays after the drop"
+        );
+        let ids: Vec<String> = registry
+            .load()
+            .expect("the load")
+            .iter()
+            .map(|stored| stored.entry().id.clone())
+            .collect();
+        assert_eq!(ids, ["codex-work"], "the entry stays");
+
+        registry
+            .remove("codex-work", |_| Vec::new())
+            .expect("the removal after the start");
         assert!(registry.load().expect("the load").is_empty());
     }
 }

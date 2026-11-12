@@ -2030,6 +2030,7 @@ const AGENT_KEYS: &[&str] = &[
     "msg-agent-agent-dir-help",
     "msg-agent-session-dir-help",
     "msg-agent-provider-help",
+    "msg-agent-pi-model-help",
     "msg-agent-thinking-help",
     "msg-agent-config-file-help",
     "msg-agent-added",
@@ -2049,6 +2050,7 @@ const AGENT_KEYS: &[&str] = &[
     "label-agent-agent-dir",
     "label-agent-session-dir",
     "label-agent-provider",
+    "label-agent-pi-model",
     "label-agent-thinking",
     "label-agent-config-file",
     "label-arguments",
@@ -2069,6 +2071,7 @@ const AGENT_KEYS: &[&str] = &[
     "usage-agent-env-form",
     "usage-agent-env-repeat",
     "usage-agent-set-no-field",
+    "usage-agent-pi-model-needed",
     "usage-agent-size",
 ];
 
@@ -2090,6 +2093,305 @@ fn agent_in_locale(
         .timeout(std::time::Duration::from_secs(60))
         .output()
         .expect("the command runs")
+}
+
+/// The header of the block of the Agent sessions in a catalog.
+const AGENT_SESSION_KEYS_HEADER: &str = "# -- Agent sessions --";
+
+/// The keys of the Agent session commands and of `file agent`.
+const AGENT_SESSION_KEYS: &[&str] = &[
+    "msg-agent-session-help",
+    "msg-agent-session-new-help",
+    "msg-agent-session-attach-help",
+    "msg-agent-session-list-help",
+    "msg-agent-session-show-help",
+    "msg-agent-session-send-help",
+    "msg-agent-session-interrupt-help",
+    "msg-agent-session-stop-help",
+    "msg-agent-session-agent-help",
+    "msg-agent-session-cwd-help",
+    "msg-agent-session-branch-help",
+    "msg-agent-session-name-help",
+    "msg-agent-session-detached-help",
+    "msg-agent-session-selector-help",
+    "msg-agent-session-attach-selector-help",
+    "msg-agent-session-all-help",
+    "msg-agent-session-detach-keys-help",
+    "msg-agent-session-prompt-help",
+    "msg-agent-session-stdin-help",
+    "msg-agent-session-list-agent-help",
+    "msg-file-agent-help",
+    "msg-file-agent-directory-help",
+    "header-branch",
+    "header-native",
+    "state-ended",
+    "state-saved",
+    "label-agent",
+    "label-branch",
+    "label-duration",
+    "label-holder-session",
+    "label-native-id",
+    "msg-agent-session-started",
+    "msg-agent-session-sent",
+    "msg-agent-session-interrupted",
+    "msg-agent-session-stopped-signal",
+    "msg-agent-session-stopped-code",
+    "msg-agent-session-stopped-running",
+    "msg-agent-session-stopped-ended",
+    "msg-agent-session-resumed",
+    "msg-agent-attach-hint",
+    "msg-agent-attach-hint-off",
+    "msg-agent-session-detached",
+    "msg-agent-session-ended-code",
+    "msg-agent-session-ended-signal",
+    "msg-agent-session-closed",
+    "msg-agent-session-list-empty",
+    "msg-agent-session-list-empty-here",
+    "msg-agent-holder-needs-restart",
+    "msg-agent-holder-needs-restart-here",
+    "msg-agent-store-warning",
+    "msg-agent-saved-left-out",
+    "error-agent-unavailable",
+    "error-agent-not-a-terminal",
+    "error-agent-holder-version",
+    "error-agent-holder-lost",
+    "error-agent-input-stalled",
+    "error-agent-session-ended",
+    "error-agent-no-resume-form",
+    "error-agent-native-id-unknown",
+    "error-agent-not-a-git-tree",
+    "error-agent-tree-dirty",
+    "error-agent-branch-not-found",
+    "error-agent-checkout-failed",
+    "error-agent-checkout-timeout",
+    "error-agent-branch-name",
+    "error-agent-git-unavailable",
+    "error-agent-session-not-found",
+    "error-agent-name-in-use",
+    "usage-agent-session-cwd-absolute",
+    "usage-agent-session-native-agent",
+    "usage-agent-session-watch-point",
+    "usage-agent-session-watch-all",
+    "usage-agent-session-prompt-both",
+    "usage-agent-session-prompt-none",
+    "usage-agent-session-prompt-too-large",
+];
+
+/// The text of one key in a catalog: its line and its indented lines.
+///
+/// A key with plural forms holds its forms on indented lines.
+fn entry_text(content: &str, key: &str) -> Option<String> {
+    let mut lines = content.lines().skip_while(|line| {
+        !line
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with(" ="))
+    });
+    let mut text = lines.next()?[key.len() + " =".len()..].to_string();
+    for line in lines.take_while(|line| line.starts_with(' ')) {
+        text.push('\n');
+        text.push_str(line);
+    }
+    Some(text)
+}
+
+/// The distinct placeholder names of one catalog text, in their order.
+fn distinct_placeholders(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in placeholders(text) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// One `ended` record of the session file of a Service, as JSON text.
+const ENDED_RECORD_FILE: &str = r#"{
+  "v": 1,
+  "sessions": [
+    {
+      "id": "0a1b2c3d",
+      "name": "task-1",
+      "agent": "a-1",
+      "type": "codex",
+      "directory": "/work",
+      "created": 1794000000000,
+      "creator": { "id": "c", "short_id": "cccccccc", "name": "desk" },
+      "state": "ended"
+    }
+  ]
+}
+"#;
+
+/// The keys of the Agent session commands exist in the 16 locales, and
+/// the JSON form stays English.
+///
+/// The English block holds the listed keys and no other key. Each key
+/// has a text. Each of the 15 other launch locales holds each key, unless
+/// the key waits for its translation. A translated key keeps the
+/// placeholders of the English text. The strict form of the locale
+/// clause is `pending_translation_list_is_empty`.
+///
+/// Under `fi_FI` the no-session line of `agent session list` is the
+/// English line. The record file of the Service then gets one `ended`
+/// record. Under `de_DE` the JSON form has the English keys, the state
+/// word `ended`, and the holder word `absent`. The table form of the same
+/// list has the German DIRECTORY header, so the locale does apply there.
+///
+/// Falsification: remove `state-ended` from the English catalog. The
+/// block assertion goes RED.
+#[test]
+fn agent_session_keys_in_every_locale() {
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let english = std::fs::read_to_string(locales_dir.join("en").join("lptr.ftl"))
+        .expect("read the English catalog");
+    let listed: std::collections::BTreeSet<String> = AGENT_SESSION_KEYS
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+    assert_eq!(
+        block_keys(&english, AGENT_SESSION_KEYS_HEADER),
+        listed,
+        "the English block of the Agent sessions holds the listed keys"
+    );
+    let cat = lptr::i18n::Catalog::english();
+    for key in AGENT_SESSION_KEYS {
+        let text = entry_text(&english, key).unwrap_or_else(|| panic!("English holds {key}"));
+        assert!(!text.trim().is_empty(), "{key} has a text");
+        assert_ne!(
+            render(&cat, key, &distinct_placeholders(&text)),
+            *key,
+            "English renders {key}"
+        );
+    }
+    let mut checked = 0;
+    let mut translated = 0;
+    for locale in lptr::i18n::TRANSLATED_LOCALES {
+        if *locale == "en" {
+            continue;
+        }
+        let content = std::fs::read_to_string(locales_dir.join(locale).join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {locale}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in AGENT_SESSION_KEYS {
+            if lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key) {
+                continue;
+            }
+            assert!(keys.contains(*key), "{locale} misses {key}");
+            let own = entry_text(&content, key)
+                .unwrap_or_else(|| panic!("{locale} holds a text of {key}"));
+            let own_names = placeholders(&own);
+            let en_text =
+                entry_text(&english, key).unwrap_or_else(|| panic!("English holds {key}"));
+            for name in distinct_placeholders(&en_text) {
+                assert!(own_names.contains(&name), "{locale}: {key} drops ${name}");
+            }
+            translated += 1;
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 15, "the 15 other launch locales must be checked");
+    let waiting = AGENT_SESSION_KEYS
+        .iter()
+        .filter(|key| lptr::i18n::PENDING_TRANSLATION_KEYS.contains(key))
+        .count();
+    assert_eq!(
+        translated,
+        15 * (AGENT_SESSION_KEYS.len() - waiting),
+        "each key that does not wait is checked in each locale"
+    );
+
+    let fakes = common::agents::FakeAgents::with_all();
+    let data = TempDir::new().expect("the data folder");
+    let config = TempDir::new().expect("the config folder");
+    let _service = common::ServiceProcess::builder(data.path())
+        .env("PATH", &fakes.bin().display().to_string())
+        .env("HOME", &fakes.home().display().to_string())
+        .without_local_discovery()
+        .start();
+    let empty = agent_in_locale(
+        data.path(),
+        config.path(),
+        "fi_FI.UTF-8",
+        &["session", "list"],
+    );
+    assert_eq!(empty.status.code(), Some(0), "{empty:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&empty.stdout).trim_end(),
+        cat.get("msg-agent-session-list-empty"),
+        "the unsupported locale shows the English no-session line"
+    );
+
+    std::fs::write(data.path().join("agent-sessions.json"), ENDED_RECORD_FILE)
+        .expect("the record file writes");
+    let listed = agent_in_locale(
+        data.path(),
+        config.path(),
+        "de_DE.UTF-8",
+        &["session", "list", "--json"],
+    );
+    assert_eq!(listed.status.code(), Some(0), "{listed:?}");
+    let document: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).expect("the list is one JSON document");
+    let top: Vec<&String> = document.as_object().expect("an object").keys().collect();
+    assert_eq!(top, ["holder", "saved", "sessions", "warnings"]);
+    assert_eq!(
+        document["holder"], "absent",
+        "the holder word stays English"
+    );
+    let row = &document["sessions"][0];
+    assert_eq!(row["state"], "ended", "the state word stays English");
+    assert_eq!(row["type"], "codex");
+    let row_keys: Vec<&String> = row.as_object().expect("a row").keys().collect();
+    assert_eq!(
+        row_keys,
+        [
+            "agent",
+            "agent_name",
+            "attached",
+            "created",
+            "creator_name",
+            "creator_short_id",
+            "directory",
+            "id",
+            "name",
+            "state",
+            "type"
+        ]
+    );
+    let german = lptr::i18n::Catalog::load(&["de".parse().expect("a tag")]);
+    assert_ne!(
+        german.get("header-directory"),
+        cat.get("header-directory"),
+        "German has its own DIRECTORY header"
+    );
+    let table = agent_in_locale(
+        data.path(),
+        config.path(),
+        "de_DE.UTF-8",
+        &["session", "list"],
+    );
+    assert_eq!(table.status.code(), Some(0), "{table:?}");
+    let table = String::from_utf8_lossy(&table.stdout).into_owned();
+    let header = table.lines().next().unwrap_or_default();
+    assert!(
+        header.contains(&german.get("header-directory")),
+        "the table header follows the locale: {table}"
+    );
+    let state = table
+        .lines()
+        .nth(1)
+        .unwrap_or_default()
+        .split_whitespace()
+        .rev()
+        .nth(1)
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        state,
+        german.get("state-ended"),
+        "the state cell of the table comes from the catalog: {table}"
+    );
 }
 
 /// The keys of the agent commands exist in the 16 locales, and an

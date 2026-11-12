@@ -508,6 +508,7 @@ msg-agent-permission-mode-help = The Claude Code permission mode: default, accep
 msg-agent-agent-dir-help = The Pi agent folder (type pi).
 msg-agent-session-dir-help = The Pi session folder (type pi).
 msg-agent-provider-help = The Pi provider (type pi).
+msg-agent-pi-model-help = The Pi model pattern, at most 256 bytes. A provider needs it (type pi).
 msg-agent-thinking-help = The Pi thinking level: default, off, minimal, low, medium, high, xhigh, or max (type pi).
 msg-agent-config-file-help = The OpenCode configuration file (type opencode).
 msg-agent-added = added "{ $id }" ({ $type }, { $state })
@@ -527,6 +528,7 @@ label-agent-permission-mode = Permission mode
 label-agent-agent-dir = Agent folder
 label-agent-session-dir = Session folder
 label-agent-provider = Provider
+label-agent-pi-model = Model
 label-agent-thinking = Thinking
 label-agent-config-file = Configuration file
 label-arguments = Arguments
@@ -547,7 +549,93 @@ usage-agent-select = "{ $value }" is no value of --{ $flag }; use one of: { $val
 usage-agent-env-form = "{ $value }" is not in the form KEY=VALUE; KEY starts with a letter or "_" and holds only letters, digits, and "_"
 usage-agent-env-repeat = the environment key { $key } is given twice
 usage-agent-set-no-field = agent set needs at least one field to change
+usage-agent-pi-model-needed = a Pi provider needs a model; give --pi-model <pattern>
 usage-agent-size = the Agent entry does not fit one frame body of the wire; use fewer or shorter arguments and environment values
+
+# -- Agent sessions --
+msg-agent-session-help = Start, attach, list, and stop the Agent sessions of a Point.
+msg-agent-session-new-help = Start an Agent session in a directory of a Point, and attach to it.
+msg-agent-session-attach-help = Attach to an Agent session of a Point. An ended session starts again with its resume form.
+msg-agent-session-list-help = List the Agent sessions of a Point.
+msg-agent-session-show-help = Show one Agent session of a Point with its process and its clients.
+msg-agent-session-send-help = Write a prompt into the input of an Agent session, then send Enter.
+msg-agent-session-interrupt-help = Send the interrupt key of the Agent type to an Agent session.
+msg-agent-session-stop-help = Stop an Agent session of a Point and remove its record.
+msg-agent-session-agent-help = The Agent ID.
+msg-agent-session-cwd-help = The absolute session directory on the Point.
+msg-agent-session-branch-help = The existing branch to check out before the start.
+msg-agent-session-name-help = The session name: 1 to 64 characters, no ':', no '.', no control character, and no leading '-' or '$'.
+msg-agent-session-detached-help = Start the session and return at once, without an attach.
+msg-agent-session-selector-help = The session: its name, or '$' and its ID in shell quotes.
+msg-agent-session-attach-selector-help = The session: its name, '$' and its ID, or '@' and a native session ID with --agent.
+msg-agent-session-all-help = Add the saved sessions of the agent stores on the Point.
+msg-agent-session-detach-keys-help = The detach key sequence in the docker format, or none.
+msg-agent-session-prompt-help = A prompt with a line feed goes in the paste form. Write a prompt that starts with '-' after '--', such as: lptr agent session send task-1 -- "-v is a flag".
+msg-agent-session-stdin-help = Read the whole prompt from the standard input, and send it in the paste form.
+msg-agent-session-list-agent-help = Keep the sessions of this Agent alone.
+msg-file-agent-help = Start an Agent session in one folder of a Point. A missing path or a file fails before any session exists.
+msg-file-agent-directory-help = The folder on the Point: [<point>:]<directory>. A link to a folder is followed.
+header-branch = BRANCH
+header-native = NATIVE
+state-ended = ended
+state-saved = saved
+label-agent = Agent
+label-branch = Branch
+label-duration = Duration
+label-holder-session = Holder session
+label-native-id = Native ID
+msg-agent-session-started = { $name }
+msg-agent-session-sent =
+    { $bytes ->
+        [one] sent { $bytes } byte
+       *[other] sent { $bytes } bytes
+    }
+msg-agent-session-interrupted = sent the interrupt key
+msg-agent-session-stopped-signal = the agent ended by signal { $signal }
+msg-agent-session-stopped-code = the agent ended by itself with code { $code }
+msg-agent-session-stopped-running = the session closed, and the agent still runs as process { $pid }
+msg-agent-session-stopped-ended = the record of the ended session is gone
+msg-agent-session-resumed = the session { $name } started again with the resume form of its type
+msg-agent-attach-hint = attached to the Agent session { $name }. Press { $keys } to detach.
+msg-agent-attach-hint-off = attached to the Agent session { $name }. The detach key is off.
+msg-agent-session-detached = detached from the Agent session { $name }
+msg-agent-session-ended-code = the Agent session ended: its agent exited with code { $code }
+msg-agent-session-ended-signal = the Agent session ended: its agent ended with signal { $signal }
+msg-agent-session-closed = the Agent session { $name } was stopped
+msg-agent-session-list-empty = no Agent session exists on the target point; start one with: lptr agent session new
+msg-agent-session-list-empty-here = no Agent session exists on this point; start one with: lptr agent session new
+msg-agent-holder-needs-restart = the session holder of the target point runs another version. Restart the holder to use Agent sessions.
+msg-agent-holder-needs-restart-here = the session holder of this point runs another version. Restart the holder to use Agent sessions.
+msg-agent-store-warning = the saved sessions of the Agent { $agent } did not read: { $detail }
+msg-agent-saved-left-out =
+    { $count ->
+        [one] the list leaves out { $count } older saved session of the Agent { $agent }; attach to it with: lptr agent session attach '@<native-id>' --agent { $agent }
+       *[other] the list leaves out { $count } older saved sessions of the Agent { $agent }; attach to one with: lptr agent session attach '@<native-id>' --agent { $agent }
+    }
+error-agent-unavailable = the executable of the Agent does not run: { $detail }; check it with: lptr agent show
+error-agent-not-a-terminal = this command needs a terminal on its input and its output. Use `agent session new -d` to start a session without one.
+error-agent-holder-version = the session holder of the target point runs a version without Agent sessions. Restart the holder to start an Agent session.
+error-agent-holder-lost = the session holder of the target point ended, and its Agent sessions ended with it; start an ended session again with: lptr agent session attach
+error-agent-input-stalled = the agent took no input for 5 seconds; the earlier input stays in the agent
+error-agent-session-ended = the agent of this session ended; start it again with: lptr agent session attach
+error-agent-no-resume-form = a custom Agent has no resume form, so its session cannot start again; start a new one with: lptr agent session new
+error-agent-native-id-unknown = the native session ID of this session is unknown, so it cannot start again; start a new one with: lptr agent session new
+error-agent-not-a-git-tree = the session directory is no git work tree, so --branch does not apply
+error-agent-tree-dirty = the session directory has changes to tracked files; commit or stash them before --branch
+error-agent-branch-not-found = the branch does not exist; the branches are: { $detail }
+error-agent-checkout-failed = git checkout failed: { $detail }
+error-agent-checkout-timeout = git checkout passed its limit of 60 seconds, and the Service stopped it. The session directory can be between two branches; check it with: git status
+error-agent-branch-name = a branch name that starts with '-' is not accepted
+error-agent-git-unavailable = no git is on the search path of the Service on the target point
+error-agent-session-not-found = no Agent session of that name or ID exists on the target point. For an ID, write '$' and the ID in shell quotes, such as '$3fa9c01b'.
+error-agent-name-in-use = a session of that name already exists on the target point; Agent sessions and terminal sessions share one name space
+usage-agent-session-cwd-absolute = the --cwd path "{ $path }" is not absolute; give the full path on the Point
+usage-agent-session-native-agent = a session of the form @<native-id> needs --agent <agent>
+usage-agent-session-watch-point = agent session list --watch follows the sessions of this point only. Run it without a point and without --network.
+usage-agent-session-watch-all = agent session list --watch does not follow the saved sessions of the agent stores. Run it without --all.
+usage-agent-session-prompt-both = give the prompt as an argument or with --stdin, not both
+usage-agent-session-prompt-none = give the prompt as an argument or with --stdin
+usage-agent-session-prompt-too-large = the prompt holds { $bytes } bytes; the limit is 1000000 bytes
 
 # -- Service manager (install, start, stop, status) --
 service-unit-written = unit file written: { $path }

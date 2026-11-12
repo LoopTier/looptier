@@ -4,6 +4,7 @@ pub mod agents;
 pub mod deep;
 pub mod default_point;
 pub mod easytier;
+pub mod fake_agent;
 pub mod fixture_log;
 pub mod headscale;
 pub mod holders;

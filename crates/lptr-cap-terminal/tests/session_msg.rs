@@ -16,7 +16,10 @@ use lptr_cap_terminal::session_msg::{
     check_session_name, check_session_selector, decode, encode, id_selector, split_handle,
     split_scrollback, split_session_info, split_sessions, split_snapshot, split_watch_list,
 };
-use lptr_cap_terminal::session_msg::{MAX_COMMAND_BYTES, MAX_PATH_BYTES};
+use lptr_cap_terminal::session_msg::{
+    KIND_AGENT, KIND_TERMINAL, MAX_COMMAND_BYTES, MAX_ENV_NAME_BYTES, MAX_PATH_BYTES,
+    MAX_PROGRAM_VARS, PaneProgram,
+};
 
 /// A Controller identity for the samples.
 fn controller(name: &str) -> ControllerInfo {
@@ -39,6 +42,9 @@ fn summary() -> SessionSummary {
         shell_pid: 4242,
         attached: 2,
         state: "running".to_string(),
+        kind: "terminal".to_string(),
+        agent: None,
+        command: None,
     }
 }
 
@@ -70,6 +76,9 @@ fn every_message() -> Vec<SessionMsg> {
             rows: 24,
             attach: true,
             controller: Some(controller("laptop")),
+            kind: None,
+            agent: None,
+            program: None,
         },
         SessionMsg::SessionNew {
             name: None,
@@ -79,6 +88,9 @@ fn every_message() -> Vec<SessionMsg> {
             rows: 40,
             attach: false,
             controller: None,
+            kind: None,
+            agent: None,
+            program: None,
         },
         SessionMsg::SessionAttach {
             session: "build".to_string(),
@@ -356,12 +368,45 @@ fn every_message() -> Vec<SessionMsg> {
             id: "11223344".to_string(),
             end: ChildEnd::Code(9),
         },
+        SessionMsg::SessionNew {
+            name: Some("task-1".to_string()),
+            cwd: Some("/work".to_string()),
+            shell: None,
+            cols: 80,
+            rows: 24,
+            attach: false,
+            controller: Some(controller("laptop")),
+            kind: Some(KIND_AGENT.to_string()),
+            agent: Some("codex-work".to_string()),
+            program: Some(PaneProgram {
+                path: "/usr/bin/codex".to_string(),
+                args: vec!["--profile".to_string(), "work".to_string()],
+                env: vec![("CODEX_HOME".to_string(), "/h".to_string())],
+            }),
+        },
+        SessionMsg::SessionInput {
+            session: "$0a1b2c3d".to_string(),
+            data: (0..=255u8).collect(),
+        },
+        SessionMsg::SessionInputDone {
+            session: "0a1b2c3d".to_string(),
+        },
+        SessionMsg::SessionAdded {
+            session: SessionSummary {
+                kind: KIND_AGENT.to_string(),
+                agent: Some("codex-work".to_string()),
+                command: Some("/usr/bin/codex --profile work".to_string()),
+                ..summary()
+            },
+        },
     ]
 }
 
 /// The type words of the session protocol, as the specification names
 /// them.
-const TYPE_WORDS: [&str; 45] = [
+const TYPE_WORDS: [&str; 47] = [
+    "session_input",
+    "session_input_done",
     "session_new",
     "session_attach",
     "session_list",
@@ -1737,6 +1782,9 @@ fn set_controller_replaces_a_forged_value() {
         rows: 24,
         attach: true,
         controller: Some(forged),
+        kind: None,
+        agent: None,
+        program: None,
     };
     assert!(request.is_request());
     assert!(request.set_controller(real.clone()));
@@ -2038,4 +2086,185 @@ fn child_removed_carries_the_end() {
         Some(map(vec![("signal", Value::Integer(15.into()))])),
     );
     assert_eq!(end_of(None), None, "a child without an end has no key");
+}
+
+/// A `session_new` of the start form with `words` words: the path and
+/// `words - 1` arguments.
+fn program_new(program: PaneProgram) -> SessionMsg {
+    SessionMsg::SessionNew {
+        name: Some("task-1".to_string()),
+        cwd: Some("/work".to_string()),
+        shell: None,
+        cols: 80,
+        rows: 24,
+        attach: false,
+        controller: None,
+        kind: Some(KIND_AGENT.to_string()),
+        agent: Some("codex-work".to_string()),
+        program: Some(program),
+    }
+}
+
+/// A program of one path and `args` arguments of one byte.
+fn program_of(args: usize) -> PaneProgram {
+    PaneProgram {
+        path: "/usr/bin/codex".to_string(),
+        args: vec!["a".to_string(); args],
+        env: Vec::new(),
+    }
+}
+
+/// The start form round-trips with its bounds, and a summary of an old
+/// holder reads as a terminal session.
+///
+/// A program of 1 024 words (the path and 1 023 arguments) round-trips.
+/// One of 1 025 words fails the encode and, built by hand, the decode.
+/// So do an empty path and a variable name with `=` or over 128 bytes.
+/// So do 129 variables and a zero byte in an argument. A summary body with no
+/// `kind` decodes as `terminal`. The start form and the key-sequence
+/// input need holder protocol version 3, and every other message
+/// version 1. The relay strip drops the three fields. The `Debug` form
+/// of a program shows no argument and no variable value.
+///
+/// Falsification: drop the word count check of `PaneProgram::check`. The
+/// program of 1 025 words then encodes, and the test goes RED.
+#[test]
+fn a_program_round_trips_with_its_bounds() {
+    let fits = program_new(program_of(MAX_WORDS - 1));
+    let body = encode(&fits).expect("1 024 words encode");
+    assert_eq!(decode(&body).expect("1 024 words decode"), fits);
+
+    let over = program_new(program_of(MAX_WORDS));
+    assert_eq!(
+        encode(&over).expect_err("1 025 words fail the encode"),
+        SessionMsgError::TooManyWords {
+            count: MAX_WORDS + 1
+        }
+    );
+    let mut raw_body = Vec::new();
+    ciborium::into_writer(&over, &mut raw_body).expect("the raw body writes");
+    assert_eq!(
+        decode(&raw_body).expect_err("1 025 words fail the decode"),
+        SessionMsgError::TooManyWords {
+            count: MAX_WORDS + 1
+        }
+    );
+
+    let refused = [
+        (
+            PaneProgram {
+                path: String::new(),
+                ..program_of(0)
+            },
+            SessionMsgError::NoWords,
+        ),
+        (
+            PaneProgram {
+                env: vec![("A=B".to_string(), "1".to_string())],
+                ..program_of(0)
+            },
+            SessionMsgError::VariableName,
+        ),
+        (
+            PaneProgram {
+                env: vec![("A".repeat(MAX_ENV_NAME_BYTES + 1), "1".to_string())],
+                ..program_of(0)
+            },
+            SessionMsgError::FieldTooLong {
+                field: "program.env",
+                len: MAX_ENV_NAME_BYTES + 1,
+                limit: MAX_ENV_NAME_BYTES,
+            },
+        ),
+        (
+            PaneProgram {
+                env: vec![("A".to_string(), "1".to_string()); MAX_PROGRAM_VARS + 1],
+                ..program_of(0)
+            },
+            SessionMsgError::FieldTooLong {
+                field: "program.env",
+                len: MAX_PROGRAM_VARS + 1,
+                limit: MAX_PROGRAM_VARS,
+            },
+        ),
+        (
+            PaneProgram {
+                args: vec!["a\0b".to_string()],
+                ..program_of(0)
+            },
+            SessionMsgError::ZeroByte,
+        ),
+        (
+            PaneProgram {
+                path: "/".repeat(MAX_PATH_BYTES + 1),
+                ..program_of(0)
+            },
+            SessionMsgError::FieldTooLong {
+                field: "program.path",
+                len: MAX_PATH_BYTES + 1,
+                limit: MAX_PATH_BYTES,
+            },
+        ),
+    ];
+    for (program, expected) in refused {
+        assert_eq!(encode(&program_new(program)), Err(expected));
+    }
+
+    // A summary of a holder before version 3 has no `kind`.
+    let mut old = summary();
+    old.kind = KIND_AGENT.to_string();
+    let added = SessionMsg::SessionAdded { session: old };
+    let mut value: Value =
+        ciborium::from_reader(&encode(&added).expect("encodes")[..]).expect("the body is CBOR");
+    if let Value::Map(entries) = &mut value
+        && let Some((_, Value::Map(session))) = entries
+            .iter_mut()
+            .find(|(key, _)| *key == Value::Text("session".to_string()))
+    {
+        session.retain(|(key, _)| *key != Value::Text("kind".to_string()));
+    }
+    match decode(&raw(value)).expect("the old summary decodes") {
+        SessionMsg::SessionAdded { session } => {
+            assert_eq!(session.kind, KIND_TERMINAL, "no kind reads as terminal");
+            assert!(!session.is_agent());
+        }
+        other => panic!("a summary event, not {}", other.kind()),
+    }
+
+    assert_eq!(fits.needs_version(), 3, "the start form needs version 3");
+    let input = SessionMsg::SessionInput {
+        session: "task-1".to_string(),
+        data: b"x".to_vec(),
+    };
+    assert_eq!(input.needs_version(), 3, "the input needs version 3");
+    let plain = SessionMsg::SessionList { controller: None };
+    assert_eq!(plain.needs_version(), 1, "a list serves every version");
+    let mut stripped = fits.clone();
+    stripped.strip_start_form();
+    assert!(
+        matches!(
+            stripped,
+            SessionMsg::SessionNew {
+                kind: None,
+                agent: None,
+                program: None,
+                ..
+            }
+        ),
+        "the strip drops the start form"
+    );
+    assert_eq!(stripped.needs_version(), 1);
+
+    let secret = PaneProgram {
+        path: "/usr/bin/codex".to_string(),
+        args: vec!["secret-arg".to_string()],
+        env: vec![("TOKEN".to_string(), "secret-value".to_string())],
+    };
+    let text = format!("{secret:?}");
+    assert!(
+        text.contains("/usr/bin/codex") && text.contains("TOKEN"),
+        "{text}"
+    );
+    assert!(!text.contains("secret"), "{text}");
+    assert_eq!(secret.command_text(), "/usr/bin/codex secret-arg");
 }

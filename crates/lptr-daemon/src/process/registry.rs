@@ -22,8 +22,8 @@ pub enum ProcessKind {
     Terminal,
     /// One session of an Agent.
     ///
-    /// The mirror entry of such a session names its Agent. No source of
-    /// this release fills one yet, so a filter on it gives the empty list.
+    /// The mirror entry of such a session names its Agent. The mirror
+    /// fills it from a holder summary of the kind `agent`.
     Agent,
 }
 
@@ -498,9 +498,37 @@ impl ProcessRegistry {
             .unwrap_or(HolderState::Absent)
     }
 
+    /// The state of the session holder, when a feed found one.
+    ///
+    /// The answer is nothing before the first start of a feed.
+    pub fn holder_known(&self) -> Option<HolderState> {
+        *self.holder.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Return one entry of the mirror of the holder.
     pub fn mirror_get(&self, id: &str) -> Option<HolderEntry> {
         self.mirror().get(id).map(|ranked| ranked.entry.clone())
+    }
+
+    /// Return the session entry of the mirror that a selector names.
+    ///
+    /// The selector is a session name, or `$` and a session ID, as the
+    /// holder reads it. An exec child is no session, so it never matches.
+    pub fn session_by_selector(&self, selector: &str) -> Option<HolderEntry> {
+        let by_id = selector.strip_prefix(lptr_cap_terminal::session_msg::ID_SELECTOR_PREFIX);
+        self.mirror()
+            .values()
+            .map(|ranked| &ranked.entry)
+            .find(|entry| {
+                let Some(summary) = entry.summary.as_deref() else {
+                    return false;
+                };
+                match by_id {
+                    Some(id) => summary.id == id,
+                    None => summary.name == selector,
+                }
+            })
+            .cloned()
     }
 
     /// Report whether a stop ends the mirror row of one ID now.
@@ -509,6 +537,14 @@ impl ProcessRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(id)
+    }
+
+    /// The next change of the mirror, as a wake-up.
+    ///
+    /// A caller enables the wake-up before it reads the mirror. A change
+    /// after that read then reaches the caller.
+    pub(crate) fn mirror_change(&self) -> tokio::sync::futures::Notified<'_> {
+        self.mirror_changed.notified()
     }
 
     /// Wait until the mirror holds an ID, or no longer holds it.
@@ -914,6 +950,9 @@ mod tests {
             shell_pid: 4242,
             attached: 0,
             state: "running".to_string(),
+            kind: "terminal".to_string(),
+            agent: None,
+            command: None,
         };
         HolderEntry {
             summary: Some(Box::new(summary)),
@@ -959,6 +998,58 @@ mod tests {
         assert_eq!(entry_of(&rows[0]).to_info().kind, "agent");
         assert!(registry.mirror_remove("a9e0c001"));
         assert!(registry.agent_sessions("codex-work").is_empty());
+    }
+
+    /// A holder summary of the kind `agent` gives an Agent row.
+    ///
+    /// The mirror builds the entry from the summary of an Agent session.
+    /// The entry has the kind `agent` and the Agent ID. Its command text is
+    /// the path and the arguments of the program. Its directory and its
+    /// process ID are those of the summary. The row lists under the kind
+    /// `agent` alone, and `agent_sessions` names it. A summary of the kind
+    /// `terminal` keeps its shell as the command and no Agent ID.
+    ///
+    /// Falsification: let `session_entry` give every summary the kind
+    /// `terminal`. The Agent filter then lists no row, and the test goes
+    /// RED.
+    #[test]
+    fn an_agent_entry_maps_its_kind() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(62);
+        let mut summary = agent_session_row("a9e0c002", "codex-work", "task-1", &controller)
+            .summary
+            .expect("a summary");
+        summary.kind = lptr_cap_terminal::session_msg::KIND_AGENT.to_string();
+        summary.agent = Some("codex-work".to_string());
+        summary.command = Some("/work/bin/codex --profile work".to_string());
+        summary.start_dir = "/work".to_string();
+        registry.mirror_add(crate::process::mirror::session_entry(&summary));
+        let mut plain = summary.clone();
+        plain.id = "5e55c004".to_string();
+        plain.name = "shell".to_string();
+        plain.kind = lptr_cap_terminal::session_msg::KIND_TERMINAL.to_string();
+        plain.agent = None;
+        plain.command = None;
+        registry.mirror_add(crate::process::mirror::session_entry(&plain));
+
+        assert_eq!(row_ids(&registry, Some(ProcessKind::Agent)), ["a9e0c002"]);
+        assert_eq!(
+            row_ids(&registry, Some(ProcessKind::Terminal)),
+            ["5e55c004"]
+        );
+        assert_eq!(registry.agent_sessions("codex-work"), ["task-1"]);
+        let rows = registry.rows(Some(ProcessKind::Agent));
+        let entry = entry_of(&rows[0]);
+        assert_eq!(entry.agent.as_deref(), Some("codex-work"));
+        let info = entry.to_info();
+        assert_eq!(info.kind, "agent");
+        assert_eq!(info.command, "/work/bin/codex --profile work");
+        assert_eq!(info.cwd, "/work");
+        assert_eq!(info.pid, Some(4242));
+        let rows = registry.rows(Some(ProcessKind::Terminal));
+        let shell = entry_of(&rows[0]).to_info();
+        assert_eq!(shell.command, "/bin/sh");
+        assert_eq!(entry_of(&rows[0]).agent, None);
     }
 
     /// A stop publishes its mark as two mirror changes. The mark goes on

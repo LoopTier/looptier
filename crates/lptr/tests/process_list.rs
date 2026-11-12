@@ -463,9 +463,10 @@ async fn lan_type_terminal_filter() {
     fixture.end_commands(vec![running]).await;
 }
 
-/// The agent filter gives the empty list and the zero code.
+/// The agent filter gives the empty list and the zero code while no
+/// Agent session runs.
 ///
-/// No capability of this release registers an agent process. The
+/// Only an Agent session carries the agent kind, and none runs here. The
 /// command of the Controller stays in the table.
 ///
 /// Falsification: drop the kind check at the start of
@@ -1473,3 +1474,79 @@ const VISIBLE_CONTROLLER_NAME: &str = "desk\\x1b[31m\\tA\\u{202e}B";
 
 /// The characters of the unsafe name and the unsafe directory.
 const UNSAFE_FIELD_CHARACTERS: [char; 3] = ['\u{1b}', '\t', '\u{202e}'];
+
+/// The rows of the Agent sessions carry the agent kind.
+///
+/// One Agent session of the Codex fixture runs on the Target, beside one
+/// terminal session. `process list --type agent` shows one row of the
+/// kind `agent`. The row holds the command text of the fixture, the
+/// session directory, and the PID of the fixture. `--type terminal` shows the
+/// terminal session alone. The table without a kind holds both.
+/// `process show` of the row names the agent kind.
+///
+/// Falsification: let `session_entry` of `process/mirror.rs` give every
+/// summary the kind `terminal`. The agent filter then lists no row, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_sessions_list_with_the_agent_kind() {
+    use common::fake_agent::{AgentBench, FakeType, Hup};
+    let bench = AgentBench::start().await;
+    let prefix = bench.prefix();
+    let shell = bench
+        .on_controller(&["terminal", "new", &prefix, "-d", "--name", "t1"])
+        .await;
+    assert_eq!(shell.code, 0, "{}", shell.stderr);
+    let script = bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    let work = bench.folder("work");
+    bench.new_detached("codex-work", "a1", &work).await;
+    assert!(
+        bench
+            .fakes
+            .wait_ready("codex-work", 1, Duration::from_secs(20))
+    );
+    let json = |output: &Output| -> Vec<serde_json::Value> {
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        value["processes"].as_array().cloned().unwrap_or_default()
+    };
+    let agents = json(
+        &bench
+            .on_target(&["process", "list", "--type", "agent", "--json"])
+            .await,
+    );
+    assert_eq!(agents.len(), 1, "{agents:?}");
+    let row = &agents[0];
+    assert_eq!(row["kind"], "agent");
+    assert_eq!(
+        row["command"],
+        format!(
+            "{} --disable daemon_auto_start --profile work",
+            script.display()
+        )
+    );
+    assert_eq!(row["cwd"], work.display().to_string());
+    assert_eq!(
+        row["pid"].as_i64(),
+        bench.fakes.pid("codex-work").map(i64::from)
+    );
+    let terminals = json(
+        &bench
+            .on_target(&["process", "list", "--type", "terminal", "--json"])
+            .await,
+    );
+    assert_eq!(terminals.len(), 1, "{terminals:?}");
+    assert_eq!(terminals[0]["kind"], "terminal");
+    let all = json(&bench.on_target(&["process", "list", "--json"]).await);
+    assert_eq!(all.len(), 2);
+    let shown = bench
+        .on_target(&["process", "show", row["id"].as_str().unwrap_or("")])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    assert!(
+        shown
+            .stdout_text()
+            .lines()
+            .any(|line| line.starts_with("Type:") && line.contains("agent")),
+        "{}",
+        shown.stdout_text()
+    );
+}

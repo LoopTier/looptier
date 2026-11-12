@@ -43,6 +43,9 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         // CMD_TERMINAL_NEW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_LIST,
         // CMD_TERMINAL_SHOW, and CMD_TERMINAL_STOP are handled inline in
         // ipc_server (one terminal stream each).
+        // The seven CMD_AGENT_SESSION_* commands are handled inline in
+        // ipc_server. Each takes one agent stream. This Point takes two
+        // local stream ends.
         CMD_CONTROL_STATUS => handle_control_status(daemon, params),
         CMD_CONTROL_CANCEL => handle_control_cancel(daemon, params),
         CMD_CONTROL_LIST => handle_control_list(daemon),

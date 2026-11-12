@@ -160,6 +160,18 @@ fn find(agent_type: &AgentType, exec: Option<&str>, env: &SearchEnv) -> Search {
     }
 }
 
+/// The path of the executable of one entry, with no run.
+///
+/// The search is the one of [`probe`]: the configured path, else the
+/// first match on the search folders. The answer is nothing when no
+/// regular file with the executable bit matches.
+pub fn locate(agent_type: &AgentType, exec: Option<&str>, env: &SearchEnv) -> Option<PathBuf> {
+    match find(agent_type, exec, env) {
+        Search::Executable(path) => Some(path),
+        Search::NotExecutable(_) | Search::NotFound(_) => None,
+    }
+}
+
 /// An `unavailable` result with the path and one cause.
 fn unavailable(path: Option<&Path>, cause: impl Into<String>) -> Availability {
     Availability {
@@ -318,17 +330,77 @@ fn version_line(output: &[u8]) -> Option<String> {
 }
 
 /// Send SIGKILL to one process group of a probe.
-fn kill_group(group: i32) {
-    if group <= 0 {
+pub(crate) fn kill_group(group: i32) {
+    signal_group(group, libc::SIGKILL);
+}
+
+/// Send one signal to the process group of a child of this process.
+///
+/// `group` is the process ID of a child that started with
+/// `process_group(0)`. The caller has not reaped that child yet.
+pub(crate) fn signal_group(group: i32, signal: libc::c_int) {
+    // The value 1 would name every process of the user.
+    if group <= 1 {
         return;
     }
     // SAFETY: `kill` takes two integers and touches no memory of this
     // process. The negative value names the group that the spawn made
-    // with `process_group(0)`. Its ID is the process ID of the probe.
-    // The caller has not reaped the probe yet, so no other process holds
+    // with `process_group(0)`. Its ID is the process ID of the child.
+    // The caller has not reaped the child yet, so no other process holds
     // that ID. A group that ended gives `ESRCH`, and nothing changes.
     unsafe {
-        libc::kill(-group, libc::SIGKILL);
+        libc::kill(-group, signal);
+    }
+}
+
+/// The process group of one child that still runs.
+///
+/// The drop sends one signal to the group. A call that is dropped before
+/// its end thus stops every process of it. A stop of the Service drops
+/// a call. The call clears the guard when the child is reaped. The ID of
+/// a reaped child can name another process.
+///
+/// The guard comes after its child in the call, so it drops first. The
+/// child is then not reaped yet, and its ID still names its group.
+#[derive(Debug)]
+pub(crate) struct RunningGroup {
+    /// The ID of the group, while the child is not reaped.
+    group: Option<i32>,
+    /// The signal of the drop.
+    signal: libc::c_int,
+}
+
+impl RunningGroup {
+    /// The guard of a child that started with `process_group(0)`. A drop
+    /// sends `signal` to its group.
+    pub(crate) fn of(child: &tokio::process::Child, signal: libc::c_int) -> Self {
+        Self {
+            group: child.id().and_then(|pid| i32::try_from(pid).ok()),
+            signal,
+        }
+    }
+
+    /// The ID of the group. A reaped child gives none.
+    pub(crate) fn id(&self) -> Option<i32> {
+        self.group
+    }
+
+    /// Send the signal to the group now, and nothing at the drop.
+    pub(crate) fn end(&mut self) {
+        if let Some(group) = self.group.take() {
+            signal_group(group, self.signal);
+        }
+    }
+
+    /// The child is reaped: the drop sends nothing.
+    pub(crate) fn reaped(&mut self) {
+        self.group = None;
+    }
+}
+
+impl Drop for RunningGroup {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
