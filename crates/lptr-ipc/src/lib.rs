@@ -3605,7 +3605,9 @@ pub struct AgentSessionNewParams {
 }
 
 /// The final reply of the `agent_session_new` command without an attach.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The `Debug` form shows only whether a native session ID is there.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionNewResult {
     /// The LoopTier ID of the session (8 hex characters).
     pub id: String,
@@ -3620,8 +3622,36 @@ pub struct AgentSessionNewResult {
     pub native_id: Option<String>,
 }
 
+impl std::fmt::Debug for AgentSessionNewResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSessionNewResult")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("session", &self.session)
+            .field("pane", &self.pane)
+            .field("native_id", &self.native_id.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+/// The kind word of an Agent session selector: `name`, `id`, or
+/// `native_id`.
+///
+/// A selector is a name, `$` and the LoopTier ID, or `@` and a native
+/// session ID. The `Debug` form of an attach request shows this word in
+/// the place of its selector. A native session ID thus never shows.
+pub fn agent_selector_kind(selector: &str) -> &'static str {
+    match selector.chars().next() {
+        Some('@') => "native_id",
+        Some('$') => "id",
+        _ => "name",
+    }
+}
+
 /// Parameters for the `agent_session_attach` command.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The `Debug` form shows the kind of the selector, and never its text.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AgentSessionAttachParams {
     /// A prefix or full Device ID of the Point; absent for the own Point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3643,6 +3673,20 @@ pub struct AgentSessionAttachParams {
     /// The network of the Session: `local` or a network profile name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+}
+
+impl std::fmt::Debug for AgentSessionAttachParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSessionAttachParams")
+            .field("point", &self.point)
+            .field("selector", &agent_selector_kind(&self.session))
+            .field("agent", &self.agent)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("control", &self.control)
+            .field("network", &self.network)
+            .finish()
+    }
 }
 
 /// The first update of an Agent session attach.
@@ -3680,7 +3724,9 @@ pub struct AgentSessionListParams {
 }
 
 /// One Agent session of a list or a show reply.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The `Debug` form shows only whether a native session ID is there.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionEntry {
     /// The LoopTier ID (8 hex characters).
     pub id: String,
@@ -3724,8 +3770,33 @@ pub struct AgentSessionEntry {
     pub native_id: Option<String>,
 }
 
+impl std::fmt::Debug for AgentSessionEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSessionEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("agent", &self.agent)
+            .field("agent_name", &self.agent_name)
+            .field("agent_type", &self.agent_type)
+            .field("directory", &self.directory)
+            .field("branch", &self.branch)
+            .field("created", &self.created)
+            .field("creator_short_id", &self.creator_short_id)
+            .field("creator_name", &self.creator_name)
+            .field("state", &self.state)
+            .field("session", &self.session)
+            .field("pid", &self.pid)
+            .field("started", &self.started)
+            .field("attached", &self.attached)
+            .field("native_id", &self.native_id.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
 /// One saved session of the store of an agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The `Debug` form never shows the native session ID.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSessionEntry {
     /// The Agent ID.
     pub agent: String,
@@ -3741,6 +3812,18 @@ pub struct SavedSessionEntry {
     /// epoch, when the store names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<u64>,
+}
+
+impl std::fmt::Debug for SavedSessionEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedSessionEntry")
+            .field("agent", &self.agent)
+            .field("agent_type", &self.agent_type)
+            .field("native_id", &REDACTED)
+            .field("directory", &self.directory)
+            .field("created", &self.created)
+            .finish()
+    }
 }
 
 /// One warning of the saved sessions of an Agent.
@@ -4069,6 +4152,114 @@ mod tests {
             }
         }
         assert!(format!("{shown:?}").contains("TOKEN"), "the key shows");
+    }
+
+    /// The `Debug` form of each Agent session type hides a native
+    /// session ID.
+    ///
+    /// The result of a start, a list row, and a saved row each hold the
+    /// native ID `native-secret`. The texts hold no part of it. The start
+    /// result and the list row show that an ID is there, and a row
+    /// without one shows `None`. The list and the show results hold the
+    /// rows, and their texts hide the ID too. An attach request shows the
+    /// kind of its selector, and never the selector. Its text holds no
+    /// native ID and no name. The LoopTier ID of a row still shows.
+    ///
+    /// Falsification: derive `Debug` for `AgentSessionEntry`. The text of
+    /// the row then holds the native ID, and the test goes RED.
+    #[test]
+    fn agent_session_debug_hides_native_ids() {
+        let secret = "native-secret";
+        let started = AgentSessionNewResult {
+            id: "0a1b2c3d".to_string(),
+            name: "task-1".to_string(),
+            session: "5e551010".to_string(),
+            pane: 1,
+            native_id: Some(secret.to_string()),
+        };
+        let row = AgentSessionEntry {
+            id: "0a1b2c3d".to_string(),
+            name: "task-1".to_string(),
+            agent: "codex-work".to_string(),
+            agent_name: "Codex".to_string(),
+            agent_type: "codex".to_string(),
+            directory: "/work".to_string(),
+            branch: None,
+            created: 1,
+            creator_short_id: "cccccccc".to_string(),
+            creator_name: "desk".to_string(),
+            state: "running".to_string(),
+            session: Some("5e551010".to_string()),
+            pid: Some(4242),
+            started: Some(1),
+            attached: 0,
+            native_id: Some(secret.to_string()),
+        };
+        let saved = SavedSessionEntry {
+            agent: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            native_id: secret.to_string(),
+            directory: Some("/work".to_string()),
+            created: Some(1),
+        };
+        let list = AgentSessionListResult {
+            holder: "running".to_string(),
+            sessions: vec![row.clone()],
+            saved: vec![saved.clone()],
+            warnings: Vec::new(),
+        };
+        let shown = AgentSessionShowResult {
+            session: row.clone(),
+            clients: Vec::new(),
+        };
+        let attach = |selector: &str| AgentSessionAttachParams {
+            point: None,
+            session: selector.to_string(),
+            agent: Some("codex-work".to_string()),
+            cols: None,
+            rows: None,
+            control: false,
+            network: None,
+        };
+        let texts = [
+            format!("{started:?}"),
+            format!("{row:?}"),
+            format!("{saved:?}"),
+            format!("{list:?}"),
+            format!("{shown:?}"),
+            format!("{:?}", attach("@native-secret")),
+        ];
+        for text in &texts {
+            assert!(!text.contains("secret"), "{text}");
+        }
+        for text in &texts[..2] {
+            assert!(text.contains("0a1b2c3d"), "the LoopTier ID shows: {text}");
+            assert!(
+                text.contains(r#"native_id: Some("[redacted]")"#),
+                "an ID is there: {text}"
+            );
+        }
+        assert!(
+            texts[2].contains(r#"native_id: "[redacted]""#),
+            "{}",
+            texts[2]
+        );
+        let without = AgentSessionEntry {
+            native_id: None,
+            ..row
+        };
+        assert!(format!("{without:?}").contains("native_id: None"));
+        assert!(
+            texts[5].contains(r#"selector: "native_id""#),
+            "{}",
+            texts[5]
+        );
+        let by_name = format!("{:?}", attach("task-1"));
+        assert!(by_name.contains(r#"selector: "name""#), "{by_name}");
+        assert!(!by_name.contains("task-1"), "{by_name}");
+        let by_id = format!("{:?}", attach("$0a1b2c3d"));
+        assert!(by_id.contains(r#"selector: "id""#), "{by_id}");
+        assert!(!by_id.contains("0a1b2c3d"), "{by_id}");
     }
 
     /// The `Debug` form of the add and set bodies hides each

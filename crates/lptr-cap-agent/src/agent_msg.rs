@@ -93,7 +93,9 @@ const CBOR_RECURSION_LIMIT: usize = 8;
 /// One message of the agent stream.
 ///
 /// The `Debug` form names the message and its Agent ID only. It never
-/// shows an argument or an environment value.
+/// shows an argument or an environment value. An attach request shows
+/// the kind of its selector, and never the selector. That text can hold
+/// a native session ID.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMsg {
@@ -430,8 +432,10 @@ impl std::fmt::Debug for AgentMsg {
             AgentMsg::AgentSessionList { agent, all } => {
                 out.field("agent", agent).field("all", all);
             }
-            AgentMsg::AgentSessionAttach { session, .. }
-            | AgentMsg::AgentSessionShow { session }
+            AgentMsg::AgentSessionAttach { session, .. } => {
+                out.field("selector", &lptr_ipc::agent_selector_kind(session));
+            }
+            AgentMsg::AgentSessionShow { session }
             | AgentMsg::AgentSessionInterrupt { session }
             | AgentMsg::AgentSessionStop { session } => {
                 out.field("session", session);
@@ -1763,6 +1767,71 @@ mod tests {
         let text = format!("{taken:?}");
         assert!(!text.contains("Secret Name"), "{text}");
         assert!(text.contains("duplicate_name"), "{text}");
+    }
+
+    /// The `Debug` form of an attach request and of a start answer hides
+    /// a native session ID.
+    ///
+    /// The attach request names a saved session by `@native-secret`. Its
+    /// text shows the selector kind `native_id` and no part of the ID. An
+    /// attach by a name shows the kind `name`, and not the name. The
+    /// start answer and the parts of a list hold the native ID too. Their
+    /// texts hold no part of it.
+    ///
+    /// Falsification: show the selector of `agent_session_attach` in the
+    /// `Debug` form. The text then holds the native ID, and the test goes
+    /// RED.
+    #[test]
+    fn the_debug_form_hides_a_native_session_id() {
+        let attach = |selector: &str| AgentMsg::AgentSessionAttach {
+            session: selector.into(),
+            agent: Some("a-1".into()),
+            cols: None,
+            rows: None,
+            control: false,
+        };
+        let by_native = format!("{:?}", attach("@native-secret"));
+        assert!(!by_native.contains("secret"), "{by_native}");
+        assert!(
+            by_native.contains(r#"selector: "native_id""#),
+            "{by_native}"
+        );
+        let by_name = format!("{:?}", attach("task-1"));
+        assert!(by_name.contains(r#"selector: "name""#), "{by_name}");
+        assert!(!by_name.contains("task-1"), "{by_name}");
+
+        let saved = SavedSessionEntry {
+            agent: "a-1".into(),
+            agent_type: "codex".into(),
+            native_id: "native-secret".into(),
+            directory: None,
+            created: None,
+        };
+        let answers = [
+            AgentMsg::AgentSessionStarted {
+                id: "0a1b2c3d".into(),
+                name: "task-1".into(),
+                session: "5e551010".into(),
+                pane: 1,
+                native_id: Some("native-secret".into()),
+            },
+            AgentMsg::AgentSessions {
+                holder: "running".into(),
+                list: Vec::new(),
+                saved: vec![saved.clone()],
+                warnings: Vec::new(),
+                more: true,
+            },
+            AgentMsg::AgentSessionsMore {
+                list: Vec::new(),
+                saved: vec![saved],
+                more: false,
+            },
+        ];
+        for answer in answers {
+            let text = format!("{answer:?}");
+            assert!(!text.contains("secret"), "{text}");
+        }
     }
 
     /// A request with 65 arguments fails the encode on the field `args`.
