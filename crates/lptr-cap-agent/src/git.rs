@@ -499,6 +499,8 @@ mod tests {
     /// and `branch` prints `main`. `checkout` fails with one line when the
     /// file `refuse` exists.
     ///
+    /// Each call adds its command and its `LC_ALL` to the file `locales`.
+    ///
     /// The file `hang` names one git command. That call starts two
     /// children and waits 20 s. One child ignores SIGTERM. The call
     /// writes the three process IDs to the file `pids`. On SIGTERM it
@@ -509,6 +511,7 @@ PATH=/usr/bin:/bin
 here='@HERE@'
 printf '%s\n' "$*" >> "$here/calls"
 shift 2
+printf '%s %s\n' "$1" "${LC_ALL-unset}" >> "$here/locales"
 if [ -f "$here/hang" ] && [ "$1" = "$(cat "$here/hang")" ]; then
   trap 'echo term >> "$here/signals"; exit 143' TERM
   (trap '' TERM; exec sleep 20) &
@@ -698,6 +701,9 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES=
     /// stops after the fourth call. The product bounds are 10 s for a read
     /// call and 60 s for the checkout. The two signals are 2 s apart.
     ///
+    /// The first call runs in the C locale, so its text has one form. The
+    /// other calls keep the `LC_ALL` of this process.
+    ///
     /// Falsification: remove the checkout call. The step to `work` then
     /// runs four calls, and the test goes RED.
     #[tokio::test]
@@ -717,6 +723,18 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES=
                 format!("{prefix} for-each-ref --format=%(refname:lstrip=2) refs/heads/"),
                 format!("{prefix} branch --show-current"),
                 format!("{prefix} checkout work"),
+            ]
+        );
+
+        let own = std::env::var("LC_ALL").unwrap_or_else(|_| "unset".to_string());
+        assert_eq!(
+            calls_of(&calls.with_file_name("locales")),
+            vec![
+                "rev-parse C".to_string(),
+                format!("status {own}"),
+                format!("for-each-ref {own}"),
+                format!("branch {own}"),
+                format!("checkout {own}"),
             ]
         );
 

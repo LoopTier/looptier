@@ -651,6 +651,8 @@ async fn file_agent_starts_in_the_folder() {
 /// 1 with the `not_a_folder` line. The start on the missing path exits 1
 /// with the `not_found` line. The list then holds `f1` alone.
 /// The Service log holds one session start line: the one of `f1`.
+/// A start that names no Point exits 1 with the line of the missing
+/// Point: `file agent` needs a Point.
 ///
 /// Falsification: skip the folder check of `file agent`. The file then
 /// reaches the start, the Target refuses it with a directory code, and
@@ -683,6 +685,14 @@ async fn file_agent_fails_before_any_session_on_a_file() {
             files.missing.display()
         )]
     );
+
+    let folder = files.work.display().to_string();
+    let no_point = bench
+        .on_controller(&["file", "agent", &folder, "--agent", AGENT, "-d"])
+        .await;
+    assert_eq!(no_point.code, 1, "{}", no_point.stderr);
+    let line = english().get("error-no-default-point");
+    assert!(no_point.stderr.contains(&line), "{}", no_point.stderr);
 
     let names: Vec<String> = bench.list_json().await["sessions"]
         .as_array()
