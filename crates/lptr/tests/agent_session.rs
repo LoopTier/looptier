@@ -1392,6 +1392,41 @@ impl Drop for ProcessBench {
     }
 }
 
+/// A false `absent` state of the holder ends no record.
+///
+/// One session runs in the holder of the case. The registry of the
+/// Target then reads the holder as absent, with an empty mirror. A feed
+/// that met a close leaves that state. The holder still runs. The follower
+/// confirms the state with one connect, and the holder answers. After
+/// one second the record still reads `running` with its process, and
+/// the agent runs. A holder that truly ends still sets the record to
+/// `ended`: the case of the holder end covers that side.
+///
+/// Falsification: let the follower trust the `absent` state with no
+/// connect. The record then reads `ended` at once, and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_false_absent_ends_no_record() {
+    use lptr_cap_terminal::session_msg::HolderState;
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let pid = bench.fakes.pid("codex-work").expect("the PID of the agent");
+    let before = bench.records()["sessions"][0].clone();
+    assert_eq!(before["state"], "running", "{before}");
+
+    let processes = bench.fixture.target.daemon().processes();
+    processes.set_holder_state(HolderState::Absent);
+    processes.mirror_clear();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let after = bench.records()["sessions"][0].clone();
+    assert_eq!(after, before, "the record keeps its state and its process");
+    assert!(common::holders::alive(pid), "the agent runs");
+}
+
 /// The exit codes of the session commands.
 ///
 /// Four usage errors exit 2 with their line, and none starts a session.

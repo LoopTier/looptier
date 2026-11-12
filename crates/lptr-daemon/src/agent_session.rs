@@ -321,17 +321,38 @@ impl AgentSessions {
     ///
     /// The call starts no feed. It trusts the mirror only after a feed
     /// gave its list, or found no holder. Before that the mirror of a new
-    /// Service is empty, and every record keeps its state. The caller is
-    /// the follower task, which calls after a change of the mirror only
-    /// (see [`follow`]).
+    /// Service is empty, and every record keeps its state. An absent
+    /// holder counts only after one connect found none. The caller is the
+    /// follower task, which calls after a change of the mirror only (see
+    /// [`follow`]).
     async fn end_gone(&self) {
-        let known = matches!(
-            self.processes().holder_known(),
-            Some(HolderState::Running | HolderState::Absent)
-        );
+        let known = match self.processes().holder_known() {
+            Some(HolderState::Running) => true,
+            // A feed that met a close names the holder absent. A Service
+            // that stalled can read such a close from a live holder. One
+            // connect confirms the state before the records end.
+            Some(HolderState::Absent) => self.holder_is_absent().await,
+            _ => false,
+        };
         if known && let Err(refusal) = self.mark_gone(true).await {
             tracing::debug!(code = %refusal.code, "agent session records did not update");
         }
+    }
+
+    /// Whether one connect finds no session holder.
+    ///
+    /// The call starts no holder. A holder that answers gives false. So
+    /// does a connect that fails for another cause: the state is then not
+    /// known.
+    async fn holder_is_absent(&self) -> bool {
+        let probe = SessionMsg::SessionInput {
+            session: String::new(),
+            data: Vec::new(),
+        };
+        matches!(
+            self.terminal.connect_holder(&probe).await,
+            Err(HolderError::NotRunning { .. })
+        )
     }
 
     /// Read the records. With `current`, mark each record whose process
