@@ -97,11 +97,41 @@ impl Drop for EmptyFolder {
     }
 }
 
+/// The process group of one list call that still runs.
+///
+/// The drop ends the group with SIGKILL. A call that is dropped before
+/// its end thus leaves no process: a stop of the Service drops the call.
+/// The call clears the guard when the child is reaped. The ID of a
+/// reaped child can name another process.
+#[derive(Debug)]
+struct RunningGroup(Option<i32>);
+
+impl RunningGroup {
+    /// End the group now, and end nothing at the drop.
+    fn kill(&mut self) {
+        if let Some(group) = self.0.take() {
+            crate::probe::kill_group(group);
+        }
+    }
+
+    /// The child is reaped: the drop ends nothing.
+    fn reaped(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RunningGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 /// Run the list command once in `folder`, and parse its answer.
 ///
 /// The process gets the environment of the Service and the variables of
 /// the launch. It runs in a process group of its own. At `bound` the
-/// call ends that group. Every failure answers nothing.
+/// call ends that group. So does a drop of the call before its end.
+/// Every failure answers nothing.
 async fn list_in(
     exec: &Path,
     variables: &[(String, String)],
@@ -119,7 +149,9 @@ async fn list_in(
         .process_group(0)
         .kill_on_drop(true);
     let mut child = command.spawn().ok()?;
-    let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+    // The guard comes after the child, so it drops first. The child is
+    // then not reaped yet, and its ID still names its group.
+    let mut group = RunningGroup(child.id().and_then(|pid| i32::try_from(pid).ok()));
     let stdout = child.stdout.take()?;
     let ended = tokio::time::timeout(bound, async {
         let mut answer = Vec::new();
@@ -131,11 +163,12 @@ async fn list_in(
     })
     .await;
     let (read, answer, status) = match ended {
-        Ok(ended) => ended,
+        Ok(ended) => {
+            group.reaped();
+            ended
+        }
         Err(_) => {
-            if let Some(group) = group {
-                crate::probe::kill_group(group);
-            }
+            group.kill();
             let _ = tokio::time::timeout(REAP_BOUND, child.wait()).await;
             return None;
         }
@@ -269,11 +302,13 @@ mod tests {
     /// `answers/<name>.json`, where `<name>` is the last part of the
     /// working folder. A folder without such a file gets `global.json`.
     /// The file `exit` holds another exit code, and the file `sleep`
-    /// holds a wait in seconds before the answer.
+    /// holds a wait in seconds before the answer. Each call adds its
+    /// process ID to the file `pids`. That ID is also its process group.
     const FAKE: &str = r#"#!/bin/sh
 here='@HERE@'
 count=$(ls -A | wc -l)
 printf '%s|%s|%s|%s\n' "$PWD" "$((count))" "$*" "${OPENCODE_CONFIG-}" >> "$here/calls"
+echo $$ >> "$here/pids"
 if [ -f "$here/sleep" ]; then sleep "$(cat "$here/sleep")"; fi
 if [ -f "$here/exit" ]; then exit "$(cat "$here/exit")"; fi
 name=$(basename "$PWD")
@@ -675,5 +710,71 @@ if [ -f "$here/answers/$name.json" ]; then cat "$here/answers/$name.json"; else 
         assert_eq!(session_dirs, Err(StoreError::Unreadable(case.command())));
         assert!(elapsed >= Duration::from_secs(10), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+    }
+
+    /// The processes of one process group, as `pgrep` lists them.
+    fn group_members(group: &str) -> Vec<String> {
+        let output = std::process::Command::new("pgrep")
+            .args(["-g", group])
+            .output()
+            .expect("pgrep runs");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A list call that is dropped before its end leaves no process.
+    ///
+    /// The fake waits 300 s in a child process. The read runs as a task.
+    /// The case stops that task after the call started, as a stop of the
+    /// Service does. The process group of the call then holds no process:
+    /// the fake and its child are gone.
+    ///
+    /// Falsification: drop the guard of the process group in `list_in`.
+    /// The child of the fake then runs on, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_list_call_ends_its_process_group() {
+        let case = Case::new();
+        case.answer("global", "[]");
+        case.control("sleep", "300");
+        let exec = case.exec.clone();
+        let data_dir = case.root.join("data");
+        let task = tokio::spawn(async move {
+            let variables: Vec<(String, String)> = Vec::new();
+            read(Some(&exec), &variables, &data_dir, &[]).await
+        });
+        let pids = case.root.join("fake/pids");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let group = loop {
+            let text = std::fs::read_to_string(&pids).unwrap_or_default();
+            if let Some(pid) = text.lines().next() {
+                break pid.to_string();
+            }
+            assert!(std::time::Instant::now() < deadline, "the call starts");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // The fake starts its child a moment after it wrote its ID.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while group_members(&group).len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "the child starts");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        task.abort();
+        assert!(task.await.is_err(), "the task is stopped");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut left = group_members(&group);
+        while !left.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            left = group_members(&group);
+        }
+        // A process that is left gets SIGKILL here, so the case leaves none.
+        for pid in &left {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", pid])
+                .status();
+        }
+        assert!(left.is_empty(), "the group holds {left:?}");
     }
 }
