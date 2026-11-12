@@ -1277,6 +1277,144 @@ async fn a_lost_holder_ends_the_attach_with_the_agent_line() {
     );
 }
 
+/// `agent session new` of an agent that ends at once exits 0.
+///
+/// The custom Agent `ends-1` runs `/bin/true`. The Controller starts its
+/// session `e1` under a pty, without `-d`. The agent ends before the
+/// client joins its holder session, or just after. The command exits
+/// with code 0 in both orders. Its output holds the line of an ended
+/// Agent session, or the end line with code 0. No line has the error
+/// prefix, and no line names a terminal session. The record of `e1` then
+/// reads `ended` with no process.
+///
+/// Falsification: let `agent_attach_error` of `ipc_server.rs` map each
+/// code but `holder_lost` with `terminal_error`. The command then exits 1
+/// with the line of the terminal sessions, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_of_an_agent_that_ends_at_once_exits_0() {
+    let bench = Bench::start().await;
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            "ends-1",
+            "--type",
+            "custom",
+            "--name",
+            "Ends at once",
+            "--exec",
+            "/bin/true",
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    let prefix = bench.prefix();
+    let cwd = bench.folder("work").display().to_string();
+    let mut client = bench.pty(&[
+        "agent", "session", "new", &prefix, "--agent", "ends-1", "--cwd", &cwd, "--name", "e1",
+    ]);
+    let status = client.wait_exit(WAIT_BOUND).expect("the client ends");
+    let raw = client.raw_text();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the end of the agent exits 0: {raw}"
+    );
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
+    let ended = english.get("error-agent-session-ended");
+    assert_eq!(
+        ended,
+        "the agent of this session ended; start it again with: lptr agent session attach"
+    );
+    let exited = english.getn1("msg-agent-session-ended-code", "code", 0);
+    assert!(
+        raw.contains(&ended) || raw.contains(&exited),
+        "a line of an ended Agent session: {raw}"
+    );
+    assert!(!raw.contains("error:"), "no error prefix: {raw}");
+    assert!(
+        !raw.contains("terminal session"),
+        "no line names a terminal session: {raw}"
+    );
+    assert!(
+        eventually(WAIT_BOUND, || async {
+            bench
+                .row("e1")
+                .await
+                .is_some_and(|row| row["state"] == "ended")
+        })
+        .await,
+        "the row of e1 reads ended"
+    );
+    let record = bench.records()["sessions"][0].clone();
+    assert_eq!(record["name"], "e1", "{record}");
+    assert!(record.get("process").is_none(), "{record}");
+}
+
+/// An attach under a holder of another version prints the line of the
+/// Agent sessions.
+///
+/// `task-1` runs, and its row reads `running`. A second holder with the
+/// range 4 to 4 then takes the path of the holder socket. The first
+/// holder runs on, and the Service keeps its feed. Each new connect meets
+/// the second holder. `agent session attach` under a pty exits 1. Its
+/// line says that the holder runs a version without Agent sessions, and
+/// it names the restart of the holder. `agent session send` prints the
+/// same line. No line names a terminal session. The row still reads
+/// `running`, and the agent runs.
+///
+/// Falsification: let `agent_attach_error` of `ipc_server.rs` map each
+/// code but `holder_lost` with `terminal_error`. The attach then prints
+/// the line of the terminal sessions, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attach_under_a_holder_of_another_version_gives_the_agent_line() {
+    use lptr_cap_terminal::holder::socket::socket_path;
+    let bench = Bench::start().await;
+    let work = bench.folder("work");
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(bench.fakes.wait_ready("codex-work", 1, WAIT_BOUND));
+    let pid = bench.fakes.pid("codex-work").expect("the PID of the agent");
+
+    let side = bench.folder("side");
+    let home = bench.root.path().join("home");
+    let _second = HomeHolder::start(&side, &home, Some("4-4"));
+    std::fs::rename(socket_path(&side), socket_path(bench.fixture.target.dir()))
+        .expect("the second holder takes the socket path");
+    let row = bench.row("task-1").await.expect("the row");
+    assert_eq!(row["state"], "running", "{row}");
+
+    let prefix = bench.prefix();
+    let mut client = bench.pty(&["agent", "session", "attach", &prefix, "task-1"]);
+    let status = client.wait_exit(WAIT_BOUND).expect("the client ends");
+    let raw = client.raw_text();
+    assert_eq!(status.code(), Some(1), "a holder of another version: {raw}");
+    let line = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")])
+        .get("error-agent-holder-version");
+    assert_eq!(
+        line,
+        "the session holder of the target point runs a version without Agent sessions. \
+         Restart the holder to start an Agent session."
+    );
+    assert!(raw.contains(&line), "the line of the Agent sessions: {raw}");
+    assert!(
+        !raw.contains("terminal session"),
+        "no line names a terminal session: {raw}"
+    );
+    let sent = bench
+        .on_controller(&["agent", "session", "send", &prefix, "task-1", "x"])
+        .await;
+    assert_eq!(sent.code, 1, "{}", sent.stderr);
+    assert!(
+        sent.stderr.contains(&line),
+        "a command prints the same line: {}",
+        sent.stderr
+    );
+
+    let row = bench.row("task-1").await.expect("the row");
+    assert_eq!(row["state"], "running", "{row}");
+    assert!(common::holders::alive(pid), "the agent runs");
+}
+
 /// A holder that does not start gives a line that is true for an Agent
 /// session.
 ///

@@ -13,8 +13,9 @@
 //!
 //! The client ends on a detach, at the end of the terminal session, and
 //! on an error. It restores the local terminal on every path. A detach
-//! and the end of the session give the exit code 0. A lost Session and a
-//! lost holder give 1, and a stopped Service gives 3.
+//! and the end of the session give the exit code 0. So does a new Agent
+//! session whose agent ended before the client joined. A lost Session and
+//! a lost holder give 1, and a stopped Service gives 3.
 //!
 //! Each line of the client goes through [`crate::output`]. A terminal
 //! that hung up refuses the line, and the client ignores the failed
@@ -37,9 +38,9 @@ use lptr_cap_terminal::config::{KEY_DETACH_KEYS, TerminalConfig};
 use lptr_cap_terminal::session_msg::{self, SessionMsg};
 use lptr_ipc::{
     AgentSessionAttachParams, AgentSessionNewParams, AgentSessionResumed, CMD_AGENT_SESSION_ATTACH,
-    CMD_AGENT_SESSION_NEW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_NEW, EXIT_CODE_ERROR,
-    EXIT_CODE_STOPPED, ServerMsg, TerminalAttachParams, TerminalNewParams, decode_body,
-    encode_body,
+    CMD_AGENT_SESSION_NEW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_NEW, ERR_SESSION_ENDED,
+    EXIT_CODE_ERROR, EXIT_CODE_STOPPED, ServerMsg, TerminalAttachParams, TerminalNewParams,
+    decode_body, encode_body,
 };
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
@@ -205,6 +206,11 @@ impl Target {
         matches!(self, Target::AgentNew { .. } | Target::AgentExisting { .. })
     }
 
+    /// Whether the attach starts a new Agent session.
+    fn starts_agent_session(&self) -> bool {
+        matches!(self, Target::AgentNew { .. })
+    }
+
     /// The lines of the attach of this target.
     fn lines(&self) -> &'static Lines {
         if self.reads_resumed() {
@@ -310,6 +316,11 @@ enum Outcome {
 /// `detach_keys` is the value of the `--detach-keys` flag. The command
 /// line checked its format. `point` is none for an Agent session of the
 /// own Point.
+///
+/// The agent of a new Agent session can end before the client joins. The
+/// Service then answers `session_ended`. That session ran to its end. The
+/// command prints the line without the error prefix and gives the code 0.
+/// An attach to an existing session keeps the error and the code 1.
 pub async fn run(
     cat: &Catalog,
     data_dir: &Path,
@@ -333,6 +344,7 @@ pub async fn run(
     };
     let (cols, rows) = raw::terminal_size(1).unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
     let reads_resumed = target.reads_resumed();
+    let starts_agent_session = target.starts_agent_session();
     let point_value = point.map(|point| point.value.clone());
     let (cmd, params) = target.request(point_value, network, Some((cols, rows)), false);
     let params = match params {
@@ -367,6 +379,10 @@ pub async fn run(
     let (resumed, joined) = match joined.await {
         Ok(joined) => joined,
         Err(error) => {
+            if starts_agent_session && ended_before_join(&error) {
+                eprint_line(cat.render_client_error(&error));
+                return 0;
+            }
             let code = report(cat, &error);
             if let Some(point) = point {
                 point.print_error_note(cat, &error);
@@ -980,6 +996,12 @@ fn stream_error(error: ClientError) -> ClientError {
         ClientError::LostConnection => ClientError::ServiceStopped,
         other => other,
     }
+}
+
+/// Whether the error says that the agent of the session ended before
+/// the client joined.
+fn ended_before_join(error: &ClientError) -> bool {
+    matches!(error, ClientError::IpcError(error) if error.code == ERR_SESSION_ENDED)
 }
 
 /// Print one failure and return its exit code.

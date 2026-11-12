@@ -1743,13 +1743,17 @@ pub(crate) fn agent_session_error(
 /// Map an error of the session protocol in an Agent session attach to
 /// the error of the client.
 ///
-/// A lost holder gets the line of an Agent session. Every other code
-/// takes the terminal line, as before the attach of the holder session.
+/// A lost holder and a holder of another version get the lines of an
+/// Agent session. The attach names the holder session of a record that
+/// the Target just read. A holder that does not hold that session gives
+/// `session_ended` with its line: the agent ended in between. Every
+/// other code takes the terminal line.
 fn agent_attach_error(code: &str) -> IpcError {
-    if code == lptr_cap_terminal::session_msg::ERR_HOLDER_LOST {
-        agent_session_error(code, None, None)
-    } else {
-        terminal_error(code)
+    use lptr_cap_terminal::session_msg as msg;
+    match code {
+        msg::ERR_HOLDER_LOST | msg::ERR_HOLDER_VERSION => agent_session_error(code, None, None),
+        msg::ERR_SESSION_NOT_FOUND => agent_session_error(ERR_SESSION_ENDED, None, None),
+        _ => terminal_error(code),
     }
 }
 
@@ -5805,8 +5809,10 @@ mod tests {
     ///
     /// The code crosses unchanged. A terminal command keeps the line of
     /// the terminal sessions. A holder that did not start keeps the one
-    /// line of both kinds. Another code of an attach of an Agent session
-    /// keeps the terminal line.
+    /// line of both kinds. A holder of another version gives an attach
+    /// the line of the Agent sessions too. A holder that lost the session
+    /// gives an attach the code and the line of an ended session. Another
+    /// code of an attach of an Agent session keeps the terminal line.
     ///
     /// Falsification: let `agent_session_error` pass `holder_lost` to
     /// `terminal_error`. The key of the terminal sessions then comes
@@ -5814,7 +5820,8 @@ mod tests {
     #[test]
     fn a_lost_holder_of_an_agent_session_has_its_own_line() {
         use lptr_cap_terminal::session_msg::{
-            ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_SESSION_NOT_FOUND,
+            ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION, ERR_SESSION_NOT_FOUND,
+            ERR_SIZE_TOO_LARGE,
         };
         let command = agent_session_error(ERR_HOLDER_LOST, None, None);
         assert_eq!(command.code, "holder_lost");
@@ -5832,9 +5839,30 @@ mod tests {
             assert_eq!(error.code, "holder_unavailable");
             assert_eq!(error.key, "error-holder-unavailable");
         }
+        let version = agent_attach_error(ERR_HOLDER_VERSION);
+        assert_eq!(version.code, "holder_version");
+        assert_eq!(version.key, "error-agent-holder-version");
         assert_eq!(
-            agent_attach_error(ERR_SESSION_NOT_FOUND).key,
+            version.key,
+            agent_session_error(ERR_HOLDER_VERSION, None, None).key,
+            "an attach and a command give one line"
+        );
+        assert_eq!(
+            terminal_error(ERR_HOLDER_VERSION).key,
+            "error-holder-version"
+        );
+
+        let ended = agent_attach_error(ERR_SESSION_NOT_FOUND);
+        assert_eq!(ended.code, "session_ended");
+        assert_eq!(ended.key, "error-agent-session-ended");
+        assert_eq!(
+            terminal_error(ERR_SESSION_NOT_FOUND).key,
             "error-session-not-found"
+        );
+
+        assert_eq!(
+            agent_attach_error(ERR_SIZE_TOO_LARGE).key,
+            "error-size-too-large"
         );
     }
 
