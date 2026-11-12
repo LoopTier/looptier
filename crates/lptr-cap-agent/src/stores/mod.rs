@@ -16,10 +16,12 @@
 //!
 //! A custom Agent has no store.
 //!
-//! Three rules hold for every reader. A reader reads at most
+//! Four rules hold for every reader. A reader reads at most
 //! [`MAX_ENTRIES`] entries. It then stops, and its answer names the
 //! bound. A reader never follows a symbolic link out of the store root.
-//! A reader of files runs on the blocking pool.
+//! A reader takes a folder and a regular file alone: a FIFO, a socket,
+//! and a device are no items of a store. A reader of files runs on the
+//! blocking pool.
 //!
 //! A store that is absent or does not read gives
 //! [`StoreError::Unreadable`]. Its detail is the path, or the command of
@@ -400,8 +402,11 @@ struct Item {
 /// `root` is the canonical store root, and `folder` is inside it. A
 /// symbolic link counts only when its target is inside the root. The
 /// reader never follows a link out of the store. A link without a
-/// target, and a name that is no UTF-8, are no items. A folder that does
-/// not read gives the error of its path.
+/// target, and a name that is no UTF-8, are no items. An item is a
+/// folder or a regular file. A FIFO, a socket, and a device are no
+/// items: an open of a FIFO would wait for its writer. For a link, the
+/// kind of its target counts. A folder that does not read gives the
+/// error of its path.
 fn items(root: &Path, folder: &Path) -> Result<Vec<Item>, StoreError> {
     let entries = std::fs::read_dir(folder).map_err(|_| unreadable(folder))?;
     let mut items = Vec::new();
@@ -413,22 +418,47 @@ fn items(root: &Path, folder: &Path) -> Result<Vec<Item>, StoreError> {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        let (path, is_dir) = if file_type.is_symlink() {
+        let (path, is_dir, is_file) = if file_type.is_symlink() {
             let Ok(target) = entry.path().canonicalize() else {
                 continue;
             };
             if !target.starts_with(root) {
                 continue;
             }
-            let is_dir = target.is_dir();
-            (target, is_dir)
+            let (is_dir, is_file) = (target.is_dir(), target.is_file());
+            (target, is_dir, is_file)
         } else {
-            (entry.path(), file_type.is_dir())
+            (entry.path(), file_type.is_dir(), file_type.is_file())
         };
+        if !is_dir && !is_file {
+            continue;
+        }
         items.push(Item { name, path, is_dir });
     }
     items.sort_by(|a, b| b.name.cmp(&a.name));
     Ok(items)
+}
+
+/// Open one regular file of a store for a read.
+///
+/// The open never waits. An item can change between the folder scan and
+/// the open. A FIFO in the place of the file would hold a plain open
+/// until a writer comes. The open is thus non-blocking, and the kind of
+/// the open file is checked again. A file that does not open, and an
+/// item that is no regular file, give the error of the path.
+fn open_regular(path: &Path) -> Result<std::fs::File, StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| unreadable(path))?;
+    let regular = file.metadata().is_ok_and(|metadata| metadata.is_file());
+    if regular {
+        Ok(file)
+    } else {
+        Err(unreadable(path))
+    }
 }
 
 /// The first line of one file of a store, as JSON.
@@ -436,7 +466,7 @@ fn items(root: &Path, folder: &Path) -> Result<Vec<Item>, StoreError> {
 /// A file that does not open or read gives the error of its path. A
 /// first line over 1 MiB, and a line that is no JSON, give nothing.
 fn first_json_line(path: &Path) -> Result<Option<serde_json::Value>, StoreError> {
-    let file = std::fs::File::open(path).map_err(|_| unreadable(path))?;
+    let file = open_regular(path)?;
     let mut line = Vec::new();
     std::io::BufReader::new(file.take(MAX_LINE_BYTES))
         .read_until(b'\n', &mut line)
@@ -992,6 +1022,95 @@ mod tests {
         let read = pi::read_session_dir(&root).expect("the read");
         assert_eq!(read.sessions.len(), MAX_ENTRIES);
         assert_eq!(read.bound, None);
+    }
+
+    /// A FIFO, a link to it, and a socket in a store block no reader. The
+    /// good entries still show.
+    ///
+    /// Each of the three file stores holds one good session and one FIFO
+    /// with a session file name. The Codex store also holds a link to
+    /// its FIFO and a socket with a rollout name. No process writes to a
+    /// FIFO, so a plain open of it would wait for ever. Each reader
+    /// answers within the bound of the case with its one good session.
+    /// The open of a FIFO itself gives the error of its path at once.
+    ///
+    /// Falsification: take every item that is no folder as a file in
+    /// `items`. The readers then open the FIFO, and the test goes RED.
+    #[test]
+    fn a_fifo_and_a_socket_in_a_store_are_no_items() {
+        let (_dir, root) = root();
+        let mkfifo = |path: &Path| {
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the folders");
+            let made = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("mkfifo runs");
+            assert!(made.success(), "the FIFO {}", path.display());
+        };
+
+        let codex_root = root.join("codex/sessions");
+        let day = codex_root.join("2026/11/01");
+        write(
+            &day.join("rollout-2026-11-01T02-00-00-good.jsonl"),
+            &codex_meta("good", "/w"),
+        );
+        let fifo = day.join("rollout-2026-11-01T02-00-09-fifo.jsonl");
+        mkfifo(&fifo);
+        std::os::unix::fs::symlink(&fifo, day.join("rollout-2026-11-01T02-00-10-link.jsonl"))
+            .expect("the link to the FIFO");
+        // A socket path has a short bound, so the socket gets its long
+        // name by a rename.
+        let short = root.join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&short).expect("the socket");
+        std::fs::rename(&short, day.join("rollout-2026-11-01T02-00-11-sock.jsonl"))
+            .expect("the socket moves");
+
+        let claude_root = root.join("claude/projects");
+        write(&claude_root.join("-w/good.jsonl"), "{\"cwd\":\"/w\"}\n");
+        mkfifo(&claude_root.join("-w/fifo.jsonl"));
+
+        let pi_root = root.join("pi/sessions");
+        write(
+            &pi_root.join("--w--/2026_good.jsonl"),
+            &pi_header("good", "/w"),
+        );
+        mkfifo(&pi_root.join("--w--/2027_fifo.jsonl"));
+
+        let (answer, answers) = std::sync::mpsc::channel();
+        let roots = (codex_root, claude_root, pi_root);
+        std::thread::spawn(move || {
+            let reads = [
+                codex::read(&roots.0),
+                claude::read(&roots.1),
+                pi::read_default(&roots.2),
+            ];
+            let _ = answer.send(reads);
+        });
+        let reads = answers
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("no reader waits for a FIFO");
+        for (read, id) in reads.into_iter().zip(["good", "good", "good"]) {
+            let read = read.expect("the store reads");
+            let ids: Vec<&str> = read
+                .sessions
+                .iter()
+                .map(|session| session.native_id.as_str())
+                .collect();
+            assert_eq!(ids, [id], "the good session alone");
+            assert_eq!(read.bound, None);
+        }
+
+        let (opened, opens) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = opened.send(open_regular(&path).map(|_| ()));
+        });
+        assert_eq!(
+            opens
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the open of a FIFO does not wait"),
+            Err(StoreError::Unreadable(fifo.display().to_string()))
+        );
     }
 
     /// A saved session keeps only an ID inside the bounds of the stream.

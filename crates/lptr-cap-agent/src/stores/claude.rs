@@ -16,7 +16,8 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use super::{
-    Budget, SavedSession, StoreError, StoreRead, items, jsonl_stem, open_root, unreadable,
+    Budget, SavedSession, StoreError, StoreRead, items, jsonl_stem, open_regular, open_root,
+    unreadable,
 };
 
 /// The most bytes of one transcript that the reader scans for a `cwd`.
@@ -26,7 +27,7 @@ pub const CWD_SCAN_BYTES: u64 = 1_048_576;
 ///
 /// A transcript that does not open or read gives the error of its path.
 fn first_cwd(path: &Path) -> Result<Option<String>, StoreError> {
-    let file = std::fs::File::open(path).map_err(|_| unreadable(path))?;
+    let file = open_regular(path)?;
     let mut reader = std::io::BufReader::new(file.take(CWD_SCAN_BYTES));
     let mut line = Vec::new();
     loop {
