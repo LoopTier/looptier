@@ -1338,16 +1338,22 @@ impl Drop for ProcessBench {
 /// session.
 ///
 /// Controller 0 starts `rv-1` and attaches one client. A second
-/// Controller holds a grant too. The Target revokes the grant of
-/// Controller 0. The client of Controller 0 ends within 5 s with exit 1
-/// and the line of the lost connection. The agent process runs on. The
-/// list of the second Controller reads `rv-1` as `running` with no
-/// attached client and the same process. The second Controller can
-/// attach to it. Controller 0 gets no list any more.
+/// Controller holds a grant too. Controller 0 also runs one command that
+/// keeps SIGTERM. The revoke waits about five seconds for that command,
+/// and the Session of Controller 0 lives that long. The Target revokes
+/// the grant of Controller 0.
 ///
-/// Falsification: drop the `close_flows_of` call of the revoke in
-/// `session_lifecycle.rs`. The client then stays attached, and the case
-/// goes RED.
+/// The client of Controller 0 ends within two seconds, well before the
+/// revoke ends. It exits with code 1 and prints the line of the lost
+/// connection. The agent process runs on. The list of the second
+/// Controller reads `rv-1` as `running` with no attached client and the
+/// same process. The second Controller can attach to it. Controller 0
+/// gets no list any more.
+///
+/// Falsification: enter the flow of an agent stream under another Device
+/// ID in the stream gate of `lib.rs`. The revoke then closes no flow of
+/// the Controller. The client ends only with the Session, after the wait
+/// for the command, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoke_closes_the_attachment_and_keeps_the_session() {
     let bench = Bench::start_with_controllers(2).await;
@@ -1363,14 +1369,42 @@ async fn a_revoke_closes_the_attachment_and_keeps_the_session() {
     let attached = bench.row("rv-1").await.expect("the row");
     assert_eq!(attached["attached"], 1, "{attached}");
 
+    // One command of Controller 0 keeps SIGTERM. Its end takes the end
+    // bound of a process, and the Session waits for it.
+    let pid_file = bench.folder("pids").join("trapped.pid");
+    let _pids = PidFileGuard(vec![pid_file.clone()]);
+    let command = format!(
+        "trap '' TERM; echo $$ > {}; exec sleep 600",
+        pid_file.display()
+    );
+    let trapped = bench.fixture.start_exec(0, &["--", &command]);
+    assert!(
+        common::holders::wait_until(WAIT_BOUND, || {
+            std::fs::read_to_string(&pid_file).is_ok_and(|text| text.trim().parse::<i32>().is_ok())
+        }),
+        "the command writes its PID"
+    );
+
     let revoked_id = bench.fixture.controllers[0].device_id().full()[..12].to_string();
     let asked = Instant::now();
-    let revoked = bench.on_target(&["grant", "revoke", &revoked_id]).await;
-    assert_eq!(revoked.code, 0, "{}", revoked.stderr);
-    let code = control.wait_exit(STOP_BOUND);
-    let took = asked.elapsed();
+    let mut revoke = common::services::Fixture::command(bench.fixture.target.dir(), "C");
+    revoke.args(["grant", "revoke", &revoked_id]);
+    let revoke = common::services::Guard::new(revoke.spawn().expect("the lptr binary starts"));
+    let code = tokio::task::block_in_place(|| control.wait_exit(STOP_BOUND));
+    let attachment_took = asked.elapsed();
     assert_eq!(code, Some(1), "the client ends with exit 1");
-    assert!(took < STOP_BOUND, "the client ends within 5 s: {took:?}");
+    assert!(
+        attachment_took < Duration::from_secs(2),
+        "the attachment ends at the revoke: {attachment_took:?}"
+    );
+    let revoked = common::services::wait_for_output(revoke).await;
+    let revoke_took = asked.elapsed();
+    assert_eq!(revoked.code, 0, "{}", revoked.stderr);
+    assert!(
+        revoke_took >= Duration::from_secs(4),
+        "the revoke waits for the command that keeps SIGTERM: {revoke_took:?}"
+    );
+    drop(trapped);
     let text = std::fs::read_to_string(&errors).expect("the error output");
     let lost = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]).get("error-session-lost");
     assert!(text.contains(&lost), "{text}");
