@@ -15,12 +15,13 @@
 use crate::network::local_status::LocalProbe;
 use crate::process::registry::HolderEntry;
 use crate::{Daemon, router};
+use lptr_cap_agent::records::SessionRecord;
 use lptr_identity::DeviceId;
 use lptr_ipc::*;
 use lptr_secure::session::SessionTable;
 use lptr_transport::DiscoveredPoint;
 use lptr_transport::stack::OverlayPeer;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -33,7 +34,7 @@ use tokio::sync::Notify;
 // ---------------------------------------------------------------------------
 
 /// The number of state sources.
-const SOURCE_COUNT: usize = 9;
+const SOURCE_COUNT: usize = 10;
 
 /// One state source of the Service.
 ///
@@ -61,6 +62,8 @@ pub enum Source {
     Hints,
     /// The peers that the overlay nodes report.
     Peers,
+    /// The records of the Agent sessions.
+    AgentSessions,
 }
 
 impl Source {
@@ -75,6 +78,7 @@ impl Source {
         Source::Network,
         Source::Hints,
         Source::Peers,
+        Source::AgentSessions,
     ];
 
     /// The index of this source in the per-source arrays.
@@ -89,6 +93,7 @@ impl Source {
             Source::Network => 6,
             Source::Hints => 7,
             Source::Peers => 8,
+            Source::AgentSessions => 9,
         }
     }
 }
@@ -217,6 +222,9 @@ pub enum Change {
         /// The peers of the node.
         peers: Vec<OverlayPeer>,
     },
+    /// The record file of the Agent sessions holds exactly these
+    /// records, in the order of creation.
+    AgentRecords(Vec<SessionRecord>),
 }
 
 impl Change {
@@ -241,6 +249,7 @@ impl Change {
             | Change::LocalLagged => Source::Network,
             Change::Hints { .. } => Source::Hints,
             Change::OverlayPeers { .. } => Source::Peers,
+            Change::AgentRecords(_) => Source::AgentSessions,
         }
     }
 }
@@ -602,8 +611,17 @@ impl SnapshotMarks {
     /// Call this under the lock of the source, right after its state
     /// read.
     pub fn record(&mut self, hub: &ChangeHub, source: Source) {
+        self.record_sequence(source, hub.last_sequence(source));
+    }
+
+    /// Record that the snapshot shows every event of `source` up to
+    /// `sequence`.
+    ///
+    /// A read on another thread takes the sequence number under the lock
+    /// of the source. It gives the number to this call.
+    pub fn record_sequence(&mut self, source: Source, sequence: u64) {
         let mark = &mut self.marks[source.index()];
-        *mark = (*mark).max(hub.last_sequence(source));
+        *mark = (*mark).max(sequence);
     }
 
     /// Whether the snapshot shows `event` already.
@@ -928,7 +946,8 @@ impl StatusSets {
                 self.processes = entries.iter().map(|entry| entry.id.clone()).collect();
             }
             // The overview counts no stop mark, no holder state, no
-            // network state, and no route hint.
+            // network state, and no route hint. It counts an Agent
+            // session by its mirror entry, not by its record.
             Change::MirrorStopping { .. }
             | Change::HolderState(_)
             | Change::ProfileState { .. }
@@ -936,7 +955,8 @@ impl StatusSets {
             | Change::LocalInterface(_)
             | Change::LocalLagged
             | Change::Hints { .. }
-            | Change::OverlayPeers { .. } => {}
+            | Change::OverlayPeers { .. }
+            | Change::AgentRecords(_) => {}
         }
     }
 }
@@ -1131,6 +1151,18 @@ impl WatchRow for ProcessInfo {
 }
 
 impl WatchRow for TerminalSessionEntry {
+    type Key = String;
+
+    fn key(&self) -> Self::Key {
+        self.id.clone()
+    }
+
+    fn changed_from(&self, before: &Self) -> bool {
+        self != before
+    }
+}
+
+impl WatchRow for AgentSessionEntry {
     type Key = String;
 
     fn key(&self) -> Self::Key {
@@ -1892,6 +1924,179 @@ impl WatchView for TerminalListView {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The view of `agent session list`
+// ---------------------------------------------------------------------------
+
+/// The number of the attached clients of one mirror entry.
+fn attached_of(entry: &HolderEntry) -> u32 {
+    entry
+        .summary
+        .as_deref()
+        .map_or(0, |summary| summary.attached)
+}
+
+/// The attached counts of the Agent sessions among mirror entries, by
+/// holder session ID.
+fn agent_attached<'a>(entries: impl IntoIterator<Item = &'a HolderEntry>) -> HashMap<String, u32> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.kind == crate::process::registry::ProcessKind::Agent)
+        .map(|entry| (entry.id.clone(), attached_of(entry)))
+        .collect()
+}
+
+/// The view of `agent session list` on this Point: the session records
+/// and the holder mirror.
+///
+/// The rows are the records of the Agent sessions, in the order of
+/// creation. The mirror gives the number of attached clients of each
+/// process. A new record is `added`, and a removed record is `removed`.
+/// A change of a value of a row is `updated`.
+///
+/// The watch follows this Point alone, and it reads no agent store.
+/// Params that name a Point, a network, or the saved sessions thus get
+/// the error of bad params. The `holder` field follows the state that
+/// the last start of a feed found. The display name of an Agent is the
+/// one at the snapshot.
+struct AgentSessionListView {
+    /// The params of the command, unchanged.
+    params: Vec<u8>,
+    /// The Agent whose rows the view keeps, when the params name one.
+    agent: Option<String>,
+    /// The display names of the Agents at the snapshot, by ID.
+    names: BTreeMap<String, String>,
+    /// The records of the last state, in the order of creation.
+    records: Vec<SessionRecord>,
+    /// The attached clients of each Agent session of the mirror, by
+    /// holder session ID.
+    attached: HashMap<String, u32>,
+    /// The holder word of the last state.
+    holder: String,
+    /// The rows of the last state.
+    rows: Vec<AgentSessionEntry>,
+}
+
+impl AgentSessionListView {
+    /// A view of the command with these params.
+    fn new(params: Vec<u8>) -> Self {
+        Self {
+            params,
+            agent: None,
+            names: BTreeMap::new(),
+            records: Vec::new(),
+            attached: HashMap::new(),
+            holder: String::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// The rows of the records and the mirror counts of this view.
+    fn build_rows(&self) -> Vec<AgentSessionEntry> {
+        self.records
+            .iter()
+            .filter(|record| {
+                self.agent
+                    .as_deref()
+                    .is_none_or(|agent| record.agent == agent)
+            })
+            .map(|record| {
+                let attached = record
+                    .process
+                    .as_ref()
+                    .and_then(|process| self.attached.get(&process.session))
+                    .copied()
+                    .unwrap_or(0);
+                crate::agent_session::entry_row(record, &self.names, attached)
+            })
+            .collect()
+    }
+}
+
+impl WatchView for AgentSessionListView {
+    fn sources(&self) -> &'static [Source] {
+        &[Source::Mirror, Source::AgentSessions]
+    }
+
+    fn refresh_mirror_first(&self) -> bool {
+        true
+    }
+
+    fn snapshot<'a>(
+        &'a mut self,
+        daemon: &'a Arc<Daemon>,
+        marks: &'a mut SnapshotMarks,
+    ) -> SnapshotFuture<'a> {
+        Box::pin(async move {
+            let params: AgentSessionListParams =
+                decode_body(&self.params).map_err(|_| invalid_params())?;
+            if params.point.is_some() || params.network.is_some() || params.all {
+                return Err(invalid_params());
+            }
+            self.agent = params.agent;
+            let hub = daemon.changes();
+            let sessions = daemon.agent_sessions();
+            // The follower marks a record as ended when its process
+            // leaves the mirror. A watch needs it also when no session
+            // command came first.
+            sessions.follow_mirror();
+            let (records, sequence) = sessions.watch_snapshot(hub).await.map_err(|refusal| {
+                ServerMsg::err(crate::ipc_server::agent_session_error(
+                    &refusal.code,
+                    refusal.detail.as_deref(),
+                    None,
+                ))
+            })?;
+            marks.record_sequence(Source::AgentSessions, sequence);
+            self.records = records;
+            self.names = sessions.agent_names().await;
+            let registry = daemon.processes();
+            let entries = registry.rows_then(None, || marks.record(hub, Source::Mirror));
+            self.attached = agent_attached(entries.iter().map(|row| match row {
+                crate::process::ProcessRow::Holder(entry) => entry,
+            }));
+            // A holder change after the mark is applied as a change. It
+            // then gives no line, because the state read below shows it.
+            self.holder = crate::ipc_server::holder_word(registry.holder_state()).to_string();
+            self.rows = self.build_rows();
+            snapshot_body(&AgentSessionListResult {
+                holder: self.holder.clone(),
+                sessions: self.rows.clone(),
+                saved: Vec::new(),
+                warnings: Vec::new(),
+            })
+        })
+    }
+
+    fn apply(&mut self, change: &Change) -> Result<Vec<ChangeBody>, ServerMsg> {
+        match change {
+            Change::AgentRecords(records) => self.records.clone_from(records),
+            Change::MirrorAdded(entry) => {
+                if entry.kind == crate::process::registry::ProcessKind::Agent {
+                    self.attached.insert(entry.id.clone(), attached_of(entry));
+                }
+            }
+            Change::MirrorRemoved(id) => {
+                self.attached.remove(id);
+            }
+            Change::MirrorReplaced(entries) => self.attached = agent_attached(entries),
+            Change::HolderState(state) => {
+                let word = crate::ipc_server::holder_word(*state);
+                if self.holder == word {
+                    return Ok(Vec::new());
+                }
+                self.holder = word.to_string();
+                return Ok(field("holder", &self.holder).into_iter().collect());
+            }
+            _ => return Ok(Vec::new()),
+        }
+        let rows = self.build_rows();
+        let lines = row_lines(&self.rows, &rows);
+        self.rows = rows;
+        Ok(lines)
+    }
+}
+
 /// The peers and the state that one overlay node reported last.
 #[derive(Debug, Clone, Default)]
 pub struct PeerSet {
@@ -2074,7 +2279,7 @@ fn with_live_latency(
     rows
 }
 
-/// The view of one command name, or `None` outside the nine.
+/// The view of one command name, or `None` outside the ten.
 fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
     if !WATCH_COMMANDS.contains(&cmd) {
         return None;
@@ -2099,6 +2304,7 @@ fn view_of(cmd: &str, params: Vec<u8>) -> Option<Box<dyn WatchView>> {
         CMD_NETWORK_PEERS => Box::new(NetworkPeersView::new(params)),
         CMD_PROCESS_LIST => Box::new(ProcessListView::new(params)),
         CMD_TERMINAL_LIST => Box::new(TerminalListView::new(params)),
+        CMD_AGENT_SESSION_LIST => Box::new(AgentSessionListView::new(params)),
         _ => return None,
     };
     Some(view)
@@ -3573,15 +3779,351 @@ mod tests {
         );
     }
 
-    /// Each of the nine commands has a view that follows a source. No
+    /// One mirror entry of an Agent session with its attached clients.
+    fn agent_entry_of(id: &str, attached: u32) -> HolderEntry {
+        let summary = lptr_cap_terminal::session_msg::SessionSummary {
+            id: id.to_string(),
+            name: format!("task-{id}"),
+            shell: "/bin/sh".to_string(),
+            start_dir: "/work".to_string(),
+            created: 1_700_000_000_000,
+            creator: lptr_cap_terminal::session_msg::ControllerInfo {
+                id: peer(9).full(),
+                short_id: peer(9).short(),
+                name: "desk".to_string(),
+            },
+            shell_pid: 4242,
+            attached,
+            state: "running".to_string(),
+            kind: "agent".to_string(),
+            agent: Some("codex-work".to_string()),
+            command: Some("/bin/codex".to_string()),
+        };
+        crate::process::mirror::session_entry(&summary)
+    }
+
+    /// One running record of the Agent `codex-work` in a holder session.
+    fn agent_record(id: &str, session: &str) -> SessionRecord {
+        use lptr_cap_agent::records::{Creator, ProcessRef, STATE_RUNNING};
+        SessionRecord {
+            id: id.to_string(),
+            name: format!("task-{id}"),
+            agent: "codex-work".to_string(),
+            agent_type: "codex".to_string(),
+            directory: "/work".to_string(),
+            branch: Some("main".to_string()),
+            native_id: None,
+            created: 1_700_000_000_000,
+            creator: Creator {
+                id: peer(9).full(),
+                short_id: peer(9).short(),
+                name: "desk".to_string(),
+            },
+            state: STATE_RUNNING.to_string(),
+            process: Some(ProcessRef {
+                session: session.to_string(),
+                pid: 4242,
+                started: 1_700_000_000_000,
+                pane: 1,
+            }),
+        }
+    }
+
+    /// An `agent session list` view with these params, after its
+    /// snapshot.
+    async fn agent_view(
+        daemon: &Arc<Daemon>,
+        params: &AgentSessionListParams,
+    ) -> Result<(AgentSessionListView, AgentSessionListResult, SnapshotMarks), ServerMsg> {
+        let mut view = AgentSessionListView::new(encode_body(params).expect("the params"));
+        let mut marks = SnapshotMarks::new(daemon.changes().sequence());
+        let body = view.snapshot(daemon, &mut marks).await?;
+        let result = decode_body(&body).expect("the session list");
+        Ok((view, result, marks))
+    }
+
+    /// The row lines of one change of a view: the kind and the row.
+    fn agent_lines(
+        view: &mut AgentSessionListView,
+        change: &Change,
+    ) -> Vec<(ChangeKind, AgentSessionEntry)> {
+        view.apply(change)
+            .expect("the lines")
+            .into_iter()
+            .map(|line| match line {
+                ChangeBody::Row { kind, row } => {
+                    (kind, decode_body(&row).expect("an Agent session row"))
+                }
+                ChangeBody::Field { field, .. } => panic!("a row line, not {field}"),
+            })
+            .collect()
+    }
+
+    /// The `agent session list` view follows the session records and the
+    /// holder mirror of this Point.
+    ///
+    /// The snapshot of a new Service holds no row. A new record is
+    /// `added` with no attached client. A mirror entry of its process
+    /// with one client gives `updated` with `attached` 1. The same entry
+    /// again, and an entry of a terminal session, give no line. A native
+    /// ID gives `updated`. The end of the mirror entry gives `updated`
+    /// with `attached` 0. The record that reads `ended` gives `updated`
+    /// with no holder session. The removed record gives `removed` with
+    /// its last values. A new holder state gives one `holder` line. A
+    /// view of another Agent keeps no row of this one.
+    ///
+    /// Params with a Point, a network, or `all` get the error of bad
+    /// params.
+    ///
+    /// Falsification: drop the `MirrorAdded` arm of
+    /// `AgentSessionListView::apply`. The `attached` assertion goes RED.
+    #[tokio::test]
+    async fn agent_session_view_follows_the_records_and_the_mirror() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let own = AgentSessionListParams {
+            point: None,
+            agent: None,
+            all: false,
+            network: None,
+        };
+        let (mut view, snapshot, _) = agent_view(&daemon, &own).await.expect("the snapshot");
+        assert_eq!(snapshot.holder, "absent", "no feed started yet");
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.saved.is_empty() && snapshot.warnings.is_empty());
+
+        let mut record = agent_record("0a1b2c3d", "5e55a001");
+        let added = agent_lines(&mut view, &Change::AgentRecords(vec![record.clone()]));
+        let [(ChangeKind::Added, row)] = added.as_slice() else {
+            panic!("one added line: {added:?}");
+        };
+        assert_eq!(
+            (row.id.as_str(), row.name.as_str(), row.attached),
+            ("0a1b2c3d", "task-0a1b2c3d", 0)
+        );
+        assert_eq!(row.state, "running");
+        assert_eq!(row.session.as_deref(), Some("5e55a001"));
+
+        let attached = agent_lines(
+            &mut view,
+            &Change::MirrorAdded(agent_entry_of("5e55a001", 1)),
+        );
+        let [(ChangeKind::Updated, row)] = attached.as_slice() else {
+            panic!("one updated line: {attached:?}");
+        };
+        assert_eq!(row.attached, 1);
+        assert!(
+            agent_lines(
+                &mut view,
+                &Change::MirrorAdded(agent_entry_of("5e55a001", 1))
+            )
+            .is_empty(),
+            "the same count gives no line"
+        );
+        assert!(
+            agent_lines(
+                &mut view,
+                &Change::MirrorAdded(session_entry_of("5e55a001"))
+            )
+            .is_empty(),
+            "a terminal session changes no row"
+        );
+
+        record.native_id = Some("native-1".to_string());
+        let native = agent_lines(&mut view, &Change::AgentRecords(vec![record.clone()]));
+        let [(ChangeKind::Updated, row)] = native.as_slice() else {
+            panic!("one updated line: {native:?}");
+        };
+        assert_eq!(row.native_id.as_deref(), Some("native-1"));
+        assert_eq!(row.attached, 1, "the count of the mirror stays");
+
+        let detached = agent_lines(&mut view, &Change::MirrorRemoved("5e55a001".to_string()));
+        let [(ChangeKind::Updated, row)] = detached.as_slice() else {
+            panic!("one updated line: {detached:?}");
+        };
+        assert_eq!(row.attached, 0);
+
+        record.end();
+        let ended = agent_lines(&mut view, &Change::AgentRecords(vec![record.clone()]));
+        let [(ChangeKind::Updated, row)] = ended.as_slice() else {
+            panic!("one updated line: {ended:?}");
+        };
+        assert_eq!(row.state, "ended");
+        assert_eq!(row.session, None);
+
+        let removed = agent_lines(&mut view, &Change::AgentRecords(Vec::new()));
+        let [(ChangeKind::Removed, row)] = removed.as_slice() else {
+            panic!("one removed line: {removed:?}");
+        };
+        assert_eq!((row.id.as_str(), row.state.as_str()), ("0a1b2c3d", "ended"));
+
+        let running = Change::HolderState(lptr_cap_terminal::session_msg::HolderState::Running);
+        let lines = view.apply(&running).expect("a line");
+        let [ChangeBody::Field { field, value }] = lines.as_slice() else {
+            panic!("one field line: {lines:?}");
+        };
+        assert_eq!(field, "holder");
+        assert_eq!(decode_body::<String>(value).expect("a word"), "running");
+        assert!(view.apply(&running).expect("no line").is_empty());
+
+        let other = AgentSessionListParams {
+            agent: Some("other".to_string()),
+            ..own.clone()
+        };
+        let (mut filtered, _, _) = agent_view(&daemon, &other).await.expect("the snapshot");
+        let record = agent_record("0a1b2c3d", "5e55a001");
+        assert!(
+            agent_lines(&mut filtered, &Change::AgentRecords(vec![record])).is_empty(),
+            "the view of another Agent keeps no row"
+        );
+
+        for refused in [
+            AgentSessionListParams {
+                point: Some("abcd".to_string()),
+                ..own.clone()
+            },
+            AgentSessionListParams {
+                network: Some("local".to_string()),
+                ..own.clone()
+            },
+            AgentSessionListParams {
+                all: true,
+                ..own.clone()
+            },
+        ] {
+            assert!(
+                agent_view(&daemon, &refused).await.is_err(),
+                "{refused:?} gets no watch"
+            );
+        }
+    }
+
+    /// Each write of the session records gives one change of the record
+    /// source. A snapshot covers the writes before it.
+    ///
+    /// The record file of the Service gets one record. A subscription to
+    /// the record source reads one change with that record. A snapshot
+    /// after the write holds the row, and its marks cover that change.
+    /// The change of a second write is not covered: the view applies it.
+    ///
+    /// Falsification: drop the hook of the record file in `Daemon::start`.
+    /// The subscription then reads no change, and the test goes RED.
+    #[tokio::test]
+    async fn a_record_write_gives_one_change() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let mut subscription = daemon.changes().subscribe(&[Source::AgentSessions]);
+        let store = daemon.agent_sessions().records();
+        // The record has no process, so the snapshot marks nothing ended.
+        let mut first = agent_record("0a1b2c3d", "5e55a001");
+        first.end();
+        let pushed = first.clone();
+        store
+            .update(move |records| {
+                records.push(pushed);
+                Ok::<_, lptr_cap_agent::records::RecordError>(((), true))
+            })
+            .expect("the write");
+        let event = tokio::time::timeout(BOUND, subscription.next())
+            .await
+            .expect("a change within the bound")
+            .expect("an event");
+        let Change::AgentRecords(records) = &event.change else {
+            panic!("a record change: {:?}", event.change);
+        };
+        assert_eq!(records.as_slice(), std::slice::from_ref(&first));
+        assert_eq!(event.change.source(), Source::AgentSessions);
+
+        let own = AgentSessionListParams {
+            point: None,
+            agent: None,
+            all: false,
+            network: None,
+        };
+        let (_, snapshot, marks) = agent_view(&daemon, &own).await.expect("the snapshot");
+        assert_eq!(snapshot.sessions.len(), 1, "{snapshot:?}");
+        assert_eq!(snapshot.sessions[0].id, "0a1b2c3d");
+        assert!(marks.covers(&event), "the snapshot shows the first write");
+
+        store
+            .update(|records| {
+                records.clear();
+                Ok::<_, lptr_cap_agent::records::RecordError>(((), true))
+            })
+            .expect("the second write");
+        let later = tokio::time::timeout(BOUND, subscription.next())
+            .await
+            .expect("a change within the bound")
+            .expect("an event");
+        assert!(matches!(&later.change, Change::AgentRecords(records) if records.is_empty()));
+        assert!(!marks.covers(&later), "a later write is a change line");
+    }
+
+    /// A watch starts the follower of the mirror. The end of a process
+    /// thus reaches the watch with no session command.
+    ///
+    /// The Service ran no session command. The snapshot of the view is
+    /// its first read of the sessions. A record of a process then joins
+    /// the file, and its mirror entry leaves the mirror. The follower
+    /// marks the record `ended`, and the record source publishes that
+    /// state.
+    ///
+    /// Falsification: drop the `follow_mirror` call of the snapshot. No
+    /// task then marks the record, and the test goes RED.
+    #[tokio::test]
+    async fn a_watch_starts_the_follower_of_the_mirror() {
+        let tmp = tempfile::TempDir::new().expect("a data directory");
+        let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon starts"));
+        let own = AgentSessionListParams {
+            point: None,
+            agent: None,
+            all: false,
+            network: None,
+        };
+        let (_view, snapshot, _) = agent_view(&daemon, &own).await.expect("the snapshot");
+        assert!(snapshot.sessions.is_empty());
+        let mut subscription = daemon.changes().subscribe(&[Source::AgentSessions]);
+
+        daemon.processes().mirror_add(agent_entry_of("5e55a001", 0));
+        let record = agent_record("0a1b2c3d", "5e55a001");
+        daemon
+            .agent_sessions()
+            .records()
+            .update(move |records| {
+                records.push(record);
+                Ok::<_, lptr_cap_agent::records::RecordError>(((), true))
+            })
+            .expect("the write");
+        let running = tokio::time::timeout(BOUND, subscription.next())
+            .await
+            .expect("the change of the write")
+            .expect("an event");
+        assert!(
+            matches!(&running.change, Change::AgentRecords(records) if records[0].process.is_some())
+        );
+
+        assert!(daemon.processes().mirror_remove("5e55a001"));
+        let ended = tokio::time::timeout(BOUND, subscription.next())
+            .await
+            .expect("the follower marks the record within the bound")
+            .expect("an event");
+        let Change::AgentRecords(records) = &ended.change else {
+            panic!("a record change: {:?}", ended.change);
+        };
+        assert_eq!(records.len(), 1);
+        assert!(records[0].is_ended(), "{:?}", records[0]);
+        assert!(records[0].process.is_none());
+    }
+
+    /// Each of the ten commands has a view that follows a source. No
     /// watch thus prints its snapshot and then stays silent. A name
-    /// outside the nine has no view.
+    /// outside the ten has no view.
     ///
     /// Falsification: give `view_of` a view that follows no source for
-    /// one of the nine. The source assertion goes RED.
+    /// one of the ten. The source assertion goes RED.
     #[test]
     fn every_watch_command_follows_a_source() {
-        assert_eq!(WATCH_COMMANDS.len(), 9, "the nine commands");
+        assert_eq!(WATCH_COMMANDS.len(), 10, "the ten commands");
         for cmd in WATCH_COMMANDS {
             let view = view_of(cmd, Vec::new()).unwrap_or_else(|| panic!("{cmd}: a view"));
             assert!(
@@ -3591,7 +4133,7 @@ mod tests {
         }
         assert!(
             view_of(CMD_SELF, Vec::new()).is_none(),
-            "no view outside the nine"
+            "no view outside the ten"
         );
     }
 

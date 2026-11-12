@@ -1,6 +1,6 @@
 //! Command-line tests of the `--watch` flag on the state commands.
 //!
-//! Nine state commands take `--watch`. Every other command refuses the
+//! Ten state commands take `--watch`. Every other command refuses the
 //! flag with the usage error of clap and exit code 2.
 
 mod common;
@@ -36,8 +36,8 @@ const LINE_BOUND: Duration = Duration::from_secs(1);
 /// The name of a network profile with no running stack.
 const DOWN: &str = "et-down";
 
-/// The nine commands that take `--watch`.
-const WATCH_ROWS: [&[&str]; 9] = [
+/// The ten commands that take `--watch`.
+const WATCH_ROWS: [&[&str]; 10] = [
     &["status"],
     &["point", "paths"],
     &["process", "list"],
@@ -47,6 +47,7 @@ const WATCH_ROWS: [&[&str]; 9] = [
     &["grant", "requests"],
     &["network", "local"],
     &["network", "peers"],
+    &["agent", "session", "list"],
 ];
 
 /// The three commands that gain `--json`.
@@ -56,7 +57,7 @@ const NEW_JSON_ROWS: [&[&str]; 3] = [
     &["network", "peers"],
 ];
 
-/// Commands outside the nine, each with `--watch`.
+/// Commands outside the ten, each with `--watch`.
 const REFUSED_ROWS: [&[&str]; 5] = [
     &["file", "ls", "a3f9:~", "--watch"],
     &["clipboard", "get", "--watch", "--watch"],
@@ -82,15 +83,15 @@ fn has_option_line(text: &str, flag: &str) -> bool {
     text.lines().any(|line| line.trim_start().starts_with(flag))
 }
 
-/// A command outside the nine refuses `--watch` with the usage error and
-/// exit code 2. The help of the nine shows `--watch`, and the help of the
+/// A command outside the ten refuses `--watch` with the usage error and
+/// exit code 2. The help of the ten shows `--watch`, and the help of the
 /// three new JSON rows shows `--json`.
 ///
 /// Falsification: give the `watch` field of `NetworkAction::Local` in
 /// `main.rs` the long name `follow`. The help assertion of `network
 /// local` goes RED.
 #[test]
-fn refused_outside_the_nine() {
+fn refused_outside_the_ten() {
     let tmp = TempDir::new().expect("a data directory");
     for row in REFUSED_ROWS {
         let output = lptr_cmd(tmp.path())
@@ -229,7 +230,7 @@ fn keys_of(value: &serde_json::Value) -> Vec<String> {
     keys
 }
 
-/// Each of the nine watches opens against a Service. Each prints the
+/// Each of the ten watches opens against a Service. Each prints the
 /// snapshot first, with the keys of the one-shot `--json` object.
 /// `terminal list --watch` follows this Point. Its one-shot form reads a
 /// remote Point, with the same keys. With a Point or a network,
@@ -256,7 +257,7 @@ async fn every_watch_opens_against_a_service() {
         )
         .expect("the profile must be added");
     let prefix = fixture.target_prefix();
-    let rows: [Vec<&str>; 8] = [
+    let rows: [Vec<&str>; 9] = [
         vec!["status"],
         vec!["point", "paths", &prefix],
         vec!["process", "list"],
@@ -265,6 +266,7 @@ async fn every_watch_opens_against_a_service() {
         vec!["grant", "requests"],
         vec!["network", "local"],
         vec!["network", "peers", DOWN],
+        vec!["agent", "session", "list"],
     ];
     for row in &rows {
         let mut one_shot = Fixture::command(controller.dir(), "C");
@@ -290,7 +292,7 @@ async fn every_watch_opens_against_a_service() {
         );
     }
 
-    // The eight watches end with their killed clients.
+    // The nine watches end with their killed clients.
     let deadline = Instant::now() + START_BOUND;
     while controller.daemon().changes().open_watches() != 0 {
         assert!(

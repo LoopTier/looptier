@@ -593,6 +593,7 @@ msg-agent-session-stopped-running = the session closed, and the agent still runs
 msg-agent-session-stopped-ended = the record of the ended session is gone
 msg-agent-session-resumed = the session { $name } started again with the resume form of its type
 msg-agent-session-list-empty = no Agent session exists on the target point; start one with: lptr agent session new
+msg-agent-session-list-empty-here = no Agent session exists on this point; start one with: lptr agent session new
 msg-agent-store-warning = the saved sessions of the Agent { $agent } did not read: { $detail }
 msg-agent-saved-left-out =
     { $count ->
@@ -615,6 +616,8 @@ error-agent-session-not-found = no Agent session of that name or ID exists on th
 error-agent-name-in-use = a session of that name already exists on the target point; Agent sessions and terminal sessions share one name space
 usage-agent-session-cwd-absolute = the --cwd path "{ $path }" is not absolute; give the full path on the Point
 usage-agent-session-native-agent = a session of the form @<native-id> needs --agent <agent>
+usage-agent-session-watch-point = agent session list --watch follows the sessions of this point only. Run it without a point and without --network.
+usage-agent-session-watch-all = agent session list --watch does not follow the saved sessions of the agent stores. Run it without --all.
 usage-agent-session-prompt-both = give the prompt as an argument or with --stdin, not both
 usage-agent-session-prompt-none = give the prompt as an argument or with --stdin
 usage-agent-session-prompt-too-large = the prompt holds { $bytes } bytes; the limit is 1000000 bytes

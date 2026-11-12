@@ -2429,6 +2429,16 @@ impl Daemon {
             Arc::clone(&agent),
             Arc::clone(&terminal),
         ));
+        // Each write of the session records gives one change to the
+        // watches, under the lock of the record file.
+        {
+            let hub = Arc::clone(&changes);
+            agent_sessions
+                .records()
+                .set_on_change(Box::new(move |records| {
+                    hub.publish(watch::Change::AgentRecords(records.to_vec()));
+                }));
+        }
         // The clipboard capability starts its platform actor here. The
         // trusted Point records resolve the short ID of an origin mark.
         // Each clipboard stream reads the grant from the same store and

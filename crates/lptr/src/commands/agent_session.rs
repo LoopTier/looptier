@@ -18,6 +18,7 @@ use clap::Subcommand;
 use lptr::i18n::Catalog;
 use lptr::output::print_line;
 use lptr::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
+use lptr::watch::{ListForm, ListWatch};
 use lptr_ipc::{
     AgentSessionActionResult, AgentSessionEntry, AgentSessionListParams, AgentSessionListResult,
     AgentSessionNewParams, AgentSessionNewResult, AgentSessionParams, AgentSessionSendParams,
@@ -110,7 +111,7 @@ pub enum AgentSessionAction {
     ///
     /// Example: `lptr agent session list <point> --json`.
     #[command(
-        override_usage = "lptr agent session list [<point>] [--agent <agent>] [--all] [--json] [--network <name>]"
+        override_usage = "lptr agent session list [<point>] [--agent <agent>] [--all] [--watch] [--json] [--network <name>]"
     )]
     List {
         /// The Point (prefix or full Device ID). Omit it to use the
@@ -123,6 +124,10 @@ pub enum AgentSessionAction {
         /// Add the saved sessions of the agent stores on the Point.
         #[arg(long)]
         all: bool,
+        /// Print the state, then each change, until the command stops.
+        /// The watch follows this Point only.
+        #[arg(long)]
+        watch: bool,
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
@@ -355,11 +360,24 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentSessionAction, usage: Us
             point,
             agent,
             all,
+            watch,
             json,
             network,
         } => {
             if let Some(agent) = &agent {
                 check_agent_id(cat, agent, "session list", usage);
+            }
+            // The watch follows the records and the holder of this Point
+            // alone, and it reads no agent store. A Point, a network, and
+            // the saved sessions are usage errors.
+            if watch {
+                if !point.is_empty() || network.is_some() {
+                    usage("session list", cat.get("usage-agent-session-watch-point"));
+                }
+                if all {
+                    usage("session list", cat.get("usage-agent-session-watch-all"));
+                }
+                return run_watch(cat, data_dir, agent, json);
             }
             let (point, _) = lptr::defaults::split_point(point, 0);
             let target = match target(cat, point) {
@@ -380,7 +398,9 @@ pub fn run(cat: &Catalog, data_dir: &Path, action: AgentSessionAction, usage: Us
                 &params,
                 |result: AgentSessionListResult| {
                     if json {
-                        print_line(list_json(&result));
+                        print_line(
+                            serde_json::to_string_pretty(&list_json(&result)).unwrap_or_default(),
+                        );
                     } else {
                         print!("{}", list_table(cat, &result));
                         // The JSON form carries the warnings in its
@@ -650,6 +670,46 @@ fn run_attach(
     ))
 }
 
+/// Run the watch of the Agent sessions of this Point and return its
+/// exit code.
+///
+/// The watch prints the state and then each change, until the command
+/// stops. `agent` keeps the rows of one Agent.
+fn run_watch(cat: &Catalog, data_dir: &Path, agent: Option<String>, json: bool) -> i32 {
+    let params = AgentSessionListParams {
+        point: None,
+        agent,
+        all: false,
+        network: None,
+    };
+    let params = match lptr_ipc::encode_body(&params) {
+        Ok(params) => params,
+        Err(error) => {
+            eprintln!("{}: {error}", cat.error_prefix());
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&lptr::client::ClientError::Io(error))
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    runtime.block_on(lptr::watch::run(
+        cat,
+        data_dir,
+        CMD_AGENT_SESSION_LIST,
+        params,
+        json,
+        &mut ListWatch::new(session_list_form()),
+    ))
+}
+
 /// The time now, in milliseconds since the Unix epoch.
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
@@ -679,19 +739,30 @@ fn state_word(cat: &Catalog, state: &str) -> String {
 /// STATE, and NATIVE. A holder of another protocol range gives its
 /// catalog line. Without a row the table holds the catalog line alone.
 pub fn list_table(cat: &Catalog, result: &AgentSessionListResult) -> String {
-    let mut table = String::new();
-    if result.holder == "needs_restart" {
-        table.push_str(&cat.get("msg-terminal-holder-needs-restart"));
-        table.push('\n');
-    }
-    if result.sessions.is_empty() && result.saved.is_empty() {
-        if result.holder != "needs_restart" {
-            table.push_str(&cat.get("msg-agent-session-list-empty"));
-            table.push('\n');
-        }
-        return table;
-    }
-    let header = [
+    table_with(
+        cat,
+        result,
+        "msg-terminal-holder-needs-restart",
+        "msg-agent-session-list-empty",
+    )
+}
+
+/// Build the table of the Agent sessions of this Point, for a watch.
+///
+/// A watch follows this Point alone, so its lines name this Point and not
+/// the target Point.
+fn own_list_table(cat: &Catalog, result: &AgentSessionListResult) -> String {
+    table_with(
+        cat,
+        result,
+        "msg-terminal-holder-needs-restart-here",
+        "msg-agent-session-list-empty-here",
+    )
+}
+
+/// The headers of the columns of the session table.
+fn session_headers(cat: &Catalog) -> [String; SESSION_COLUMNS] {
+    [
         cat.get("header-peer-name"),
         cat.get("header-id"),
         cat.get("header-agent"),
@@ -701,7 +772,30 @@ pub fn list_table(cat: &Catalog, result: &AgentSessionListResult) -> String {
         cat.get("header-attached"),
         cat.get("header-state"),
         cat.get("header-native"),
-    ];
+    ]
+}
+
+/// Build the table of the Agent sessions with the catalog keys of the
+/// holder line and of the empty line.
+fn table_with(
+    cat: &Catalog,
+    result: &AgentSessionListResult,
+    restart: &str,
+    empty: &str,
+) -> String {
+    let mut table = String::new();
+    if result.holder == "needs_restart" {
+        table.push_str(&cat.get(restart));
+        table.push('\n');
+    }
+    if result.sessions.is_empty() && result.saved.is_empty() {
+        if result.holder != "needs_restart" {
+            table.push_str(&cat.get(empty));
+            table.push('\n');
+        }
+        return table;
+    }
+    let header = session_headers(cat);
     let mut rows: Vec<[String; SESSION_COLUMNS]> = result
         .sessions
         .iter()
@@ -793,14 +887,50 @@ fn session_cells(cat: &Catalog, session: &AgentSessionEntry) -> [String; SESSION
 ///
 /// The keys are those of the IPC result, and each text is the exact text
 /// of the Target.
-pub fn list_json(result: &AgentSessionListResult) -> String {
-    let json = serde_json::json!({
+pub fn list_json(result: &AgentSessionListResult) -> serde_json::Value {
+    serde_json::json!({
         "holder": result.holder,
         "sessions": result.sessions,
         "saved": result.saved,
         "warnings": result.warnings,
-    });
-    serde_json::to_string_pretty(&json).unwrap_or_default()
+    })
+}
+
+/// Set the `holder` field of a session list and name its line.
+///
+/// The list has no other field outside its rows.
+fn session_list_field(
+    cat: &Catalog,
+    result: &mut AgentSessionListResult,
+    field: &str,
+    value: &[u8],
+) -> Result<Option<String>, lptr::client::ClientError> {
+    if field != "holder" {
+        return Ok(None);
+    }
+    result.holder = lptr::watch::decode(value)?;
+    Ok(Some(crate::commands::terminal::holder_line(
+        cat,
+        &result.holder,
+    )))
+}
+
+/// The parts of `agent session list` that its watch needs.
+///
+/// The key of a row is its LoopTier ID. The cells are those of the table,
+/// and the JSON row is the row of `agent session list --json`. The
+/// `holder` field gives its own line.
+pub fn session_list_form() -> ListForm<AgentSessionListResult, AgentSessionEntry> {
+    ListForm {
+        rows: |result| &mut result.sessions,
+        key: |session| session.id.clone(),
+        json: list_json,
+        row_json: |session| serde_json::to_value(session).unwrap_or_default(),
+        table: own_list_table,
+        headers: |cat| session_headers(cat).to_vec(),
+        cells: |cat, session| session_cells(cat, session).to_vec(),
+        field: session_list_field,
+    }
 }
 
 /// The text of a duration in whole seconds: `1h 2m 3s`, `2m 3s`, or `3s`.
@@ -987,6 +1117,7 @@ pub fn localize_help(group: clap::Command, cat: &Catalog) -> clap::Command {
                 ("name", _) => "msg-agent-session-name-help",
                 ("detached", _) => "msg-agent-session-detached-help",
                 ("all", _) => "msg-agent-session-all-help",
+                ("watch", _) => "msg-terminal-list-watch-help",
                 ("detach_keys", _) => "msg-agent-session-detach-keys-help",
                 ("stdin", _) => "msg-agent-session-stdin-help",
                 ("json", _) => "msg-agent-json-help",

@@ -190,7 +190,7 @@ fn session_cells(cat: &Catalog, session: &TerminalSessionEntry) -> [String; SESS
 ///
 /// The table holds a line for a holder of another protocol range alone.
 /// A watch on a pipe also names the start and the end of a holder.
-fn holder_line(cat: &Catalog, holder: &str) -> String {
+pub(crate) fn holder_line(cat: &Catalog, holder: &str) -> String {
     match holder {
         "needs_restart" => cat.get("msg-terminal-holder-needs-restart-here"),
         "running" => cat.get("msg-terminal-holder-running"),

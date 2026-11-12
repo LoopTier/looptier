@@ -929,6 +929,7 @@ pub const WATCH_COMMANDS: &[&str] = &[
     CMD_GRANT_REQUESTS,
     CMD_NETWORK_LOCAL,
     CMD_NETWORK_PEERS,
+    CMD_AGENT_SESSION_LIST,
 ];
 
 /// Every request kind of the IPC surface.
@@ -3889,10 +3890,34 @@ mod tests {
             assert_eq!(kind, name);
             assert!(REQUEST_KINDS.contains(&kind), "the surface serves {kind}");
         }
-        assert!(
-            !WATCH_COMMANDS.iter().any(|cmd| cmd.starts_with("agent_")),
-            "no agent command has a watch form"
+    }
+
+    /// The watch serves ten commands, and the tenth is the list of the
+    /// Agent sessions. No other agent command has a watch form.
+    ///
+    /// Falsification: drop `CMD_AGENT_SESSION_LIST` from
+    /// `WATCH_COMMANDS`. The list then holds nine names, and the test
+    /// goes RED.
+    #[test]
+    fn watch_commands_hold_ten_names() {
+        assert_eq!(
+            WATCH_COMMANDS,
+            [
+                "status",
+                "paths",
+                "process_list",
+                "terminal_list",
+                "control_list",
+                "grant_list",
+                "grant_requests",
+                "network_local",
+                "network_peers",
+                "agent_session_list",
+            ]
         );
+        for cmd in WATCH_COMMANDS {
+            assert!(REQUEST_KINDS.contains(cmd), "{cmd} is a request kind");
+        }
     }
 
     /// The send params of an older client have no `paste` field, and they
@@ -5320,7 +5345,7 @@ mod tests {
             REQUEST_KINDS.contains(&CMD_WATCH),
             "the surface serves watch"
         );
-        assert_eq!(WATCH_COMMANDS.len(), 9, "nine commands take a watch");
+        assert_eq!(WATCH_COMMANDS.len(), 10, "ten commands take a watch");
         for cmd in WATCH_COMMANDS {
             assert!(REQUEST_KINDS.contains(cmd), "{cmd} is a request kind");
         }

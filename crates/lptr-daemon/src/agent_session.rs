@@ -357,6 +357,27 @@ impl AgentSessions {
         .await
     }
 
+    /// Read the records for the snapshot of a watch.
+    ///
+    /// The call marks the ended records first, as a list does. It then
+    /// reads the records under the lock of the record file. Under that
+    /// lock it also reads the last sequence number of the record source.
+    /// The call reads no agent store.
+    pub(crate) async fn watch_snapshot(
+        &self,
+        hub: &Arc<crate::watch::ChangeHub>,
+    ) -> Result<(Vec<SessionRecord>, u64), Refusal> {
+        self.reconcile().await?;
+        let records = Arc::clone(&self.records);
+        let hub = Arc::clone(hub);
+        tokio::task::spawn_blocking(move || {
+            records.load_then(|| hub.last_sequence(crate::watch::Source::AgentSessions))
+        })
+        .await
+        .map_err(|error| Refusal::with(ERR_INTERNAL, error.to_string()))?
+        .map_err(Refusal::from)
+    }
+
     /// Read the records as a command needs them.
     ///
     /// The call marks the ended records first. It then reads the store
@@ -1114,7 +1135,7 @@ impl AgentSessions {
         let rows: Vec<AgentSessionEntry> = records
             .iter()
             .filter(|record| agent.is_none_or(|agent| record.agent == agent))
-            .map(|record| entry_row(record, &names, processes))
+            .map(|record| entry_row(record, &names, attached_in(processes, record)))
             .collect();
         let holder = crate::ipc_server::holder_word(processes.holder_state());
         agent_msg::split_sessions(holder, rows, saved, warnings)
@@ -1214,7 +1235,7 @@ impl AgentSessions {
         let records = self.current().await?;
         let record = find(&records, selector)?;
         let names = self.agent_names().await;
-        let row = entry_row(record, &names, self.processes());
+        let row = entry_row(record, &names, attached_in(self.processes(), record));
         let clients = match &record.process {
             Some(process) => self.clients_of(&process.session).await?,
             None => Vec::new(),
@@ -1438,7 +1459,7 @@ impl AgentSessions {
 
     /// The display names of the Agents, by ID. A registry that does not
     /// read gives no name.
-    async fn agent_names(&self) -> BTreeMap<String, String> {
+    pub(crate) async fn agent_names(&self) -> BTreeMap<String, String> {
         self.agent
             .entries()
             .await
@@ -1648,18 +1669,23 @@ fn holder_refusal(error: &HolderError) -> Refusal {
     }
 }
 
-/// The row of one record, with the attached clients of its process.
-fn entry_row(
-    record: &SessionRecord,
-    names: &BTreeMap<String, String>,
-    processes: &ProcessRegistry,
-) -> AgentSessionEntry {
-    let attached = record
+/// The number of the attached clients of the process of one record, as
+/// the mirror of the holder holds it. An `ended` record has none.
+fn attached_in(processes: &ProcessRegistry, record: &SessionRecord) -> u32 {
+    record
         .process
         .as_ref()
         .and_then(|process| processes.mirror_get(&process.session))
         .and_then(|entry| entry.summary)
-        .map_or(0, |summary| summary.attached);
+        .map_or(0, |summary| summary.attached)
+}
+
+/// The row of one record, with the attached clients of its process.
+pub(crate) fn entry_row(
+    record: &SessionRecord,
+    names: &BTreeMap<String, String>,
+    attached: u32,
+) -> AgentSessionEntry {
     AgentSessionEntry {
         id: record.id.clone(),
         name: record.name.clone(),

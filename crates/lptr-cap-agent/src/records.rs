@@ -10,7 +10,8 @@
 //! goes to a temporary file of mode 0600 in the same folder and renames
 //! over the file, the rule of `agents.json`. A missing file reads as no
 //! record. After each write the store calls its change hook once, under
-//! the lock, so a watch sees one change per write.
+//! the lock, with the records of the file. A watch thus sees one change
+//! per write, in the order of the writes.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -104,12 +105,21 @@ impl SessionRecord {
 }
 
 /// The on-disk form of the record file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RecordsFile {
     /// The schema version: 1.
     v: u32,
     /// The records, in the order of creation.
     sessions: Vec<SessionRecord>,
+}
+
+/// The on-disk form of the record file, for a write.
+#[derive(Debug, Serialize)]
+struct RecordsFileRef<'a> {
+    /// The schema version: 1.
+    v: u32,
+    /// The records, in the order of creation.
+    sessions: &'a [SessionRecord],
 }
 
 /// Why a read or a write of the record file failed.
@@ -136,8 +146,9 @@ pub enum RecordError {
     NoId,
 }
 
-/// The hook that a store calls after each write.
-pub type ChangeHook = Box<dyn Fn() + Send + Sync>;
+/// The hook that a store calls after each write, with the records of
+/// the file after that write.
+pub type ChangeHook = Box<dyn Fn(&[SessionRecord]) + Send + Sync>;
 
 /// The record file of one Service with its lock.
 pub struct RecordStore {
@@ -186,6 +197,19 @@ impl RecordStore {
         self.read()
     }
 
+    /// Read every record, then run `after_read` under the lock.
+    ///
+    /// No write comes between the read and the call. A watch reads the
+    /// mark of its snapshot there.
+    pub fn load_then<T>(
+        &self,
+        after_read: impl FnOnce() -> T,
+    ) -> Result<(Vec<SessionRecord>, T), RecordError> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let records = self.read()?;
+        Ok((records, after_read()))
+    }
+
     /// Change the records under the lock.
     ///
     /// `work` gets the records and answers a value and whether it changed
@@ -202,14 +226,14 @@ impl RecordStore {
         let mut records = self.read()?;
         let (value, changed) = work(&mut records)?;
         if changed {
-            self.write(records)?;
+            self.write(&records)?;
             if let Some(hook) = self
                 .on_change
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
             {
-                hook();
+                hook(&records);
             }
         }
         Ok(value)
@@ -237,8 +261,8 @@ impl RecordStore {
     }
 
     /// Write the file by a temporary file and a rename, mode 0600.
-    fn write(&self, sessions: Vec<SessionRecord>) -> Result<(), RecordError> {
-        let file = RecordsFile {
+    fn write(&self, sessions: &[SessionRecord]) -> Result<(), RecordError> {
+        let file = RecordsFileRef {
             v: SCHEMA_VERSION,
             sessions,
         };
@@ -305,7 +329,8 @@ mod tests {
     /// A record round-trips through the file with mode 0600.
     ///
     /// A missing file reads as no record. Two writes give two records in
-    /// order, and each write calls the hook once. The file has mode 0600,
+    /// order, and each write calls the hook once, with the records after
+    /// it. The file has mode 0600,
     /// the keys of the spec, and no temporary file stays. An update that
     /// changes nothing writes nothing and calls no hook. An `ended` record
     /// keeps no process.
@@ -319,8 +344,12 @@ mod tests {
         let store = RecordStore::new(dir.path().join(FILE_NAME));
         let writes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&writes);
-        store.set_on_change(Box::new(move || {
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&names);
+        store.set_on_change(Box::new(move |records| {
             counter.fetch_add(1, Ordering::SeqCst);
+            let last: Vec<String> = records.iter().map(|record| record.name.clone()).collect();
+            *seen.lock().expect("the names") = last;
         }));
         assert_eq!(store.load(), Ok(Vec::new()), "no file holds no record");
         for (id, name) in [("0a1b2c3d", "task-1"), ("4e5f6071", "task-2")] {
@@ -337,6 +366,13 @@ mod tests {
             vec![record("0a1b2c3d", "task-1"), record("4e5f6071", "task-2")]
         );
         assert_eq!(writes.load(Ordering::SeqCst), 2, "one hook per write");
+        assert_eq!(
+            *names.lock().expect("the names"),
+            ["task-1", "task-2"],
+            "the hook gets the records after the write"
+        );
+        let (again, marked) = store.load_then(|| 7).expect("the read with a call");
+        assert_eq!((again, marked), (loaded.clone(), 7));
         let mode = std::fs::metadata(store.path())
             .expect("the file")
             .permissions()
