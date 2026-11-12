@@ -33,6 +33,11 @@
 //! the call name and the word `timeout`. A checkout that stopped at its
 //! bound can leave the tree between two branches.
 //!
+//! A call that is dropped before its end gets SIGTERM on its process
+//! group too, so git removes its lock file there as well. A stop of the
+//! Service drops a call. No SIGKILL follows a drop: nothing waits for the
+//! grace then. A process of the call that ignores SIGTERM runs on.
+//!
 //! Every other failure of a call gives [`GitError::CheckoutFailed`] with
 //! the text of git. For the calls 2 to 4 the call name comes first.
 //!
@@ -46,6 +51,8 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
+
+use crate::probe::RunningGroup;
 
 /// The bound of one read call of git.
 pub const GIT_BOUND: Duration = Duration::from_secs(10);
@@ -369,6 +376,9 @@ impl Git {
     /// the variables of [`DROPPED_VARIABLES`]. The first call reads its
     /// messages in the C locale, so the text of git has one form. The
     /// other calls keep the locale of the Service: a hook can need it.
+    ///
+    /// A drop of the child sends no SIGKILL to git. The guard of the call
+    /// sends SIGTERM to the group, and git then removes its lock file.
     fn command(&self, dir: &Path, call: Call, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(GIT_PROGRAM);
         command
@@ -378,8 +388,7 @@ impl Git {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
+            .process_group(0);
         for name in DROPPED_VARIABLES {
             command.env_remove(name);
         }
@@ -396,7 +405,8 @@ impl Git {
     /// Run `git -C <dir> <args>` under the bound of the call.
     ///
     /// The output ends when every process that holds it ended. At the
-    /// bound the process group of the call stops (see [`Git::stop`]).
+    /// bound the process group of the call stops (see [`Git::stop`]). A
+    /// call that is dropped before its end sends SIGTERM to that group.
     async fn call(&self, dir: &Path, call: Call, args: &[&str]) -> Result<Output, CallError> {
         let bound = match call {
             Call::Checkout => self.bounds.checkout,
@@ -409,7 +419,9 @@ impl Git {
                     std::io::ErrorKind::NotFound => CallError::Absent,
                     _ => CallError::Failed(error.to_string()),
                 })?;
-        let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+        // The guard comes after the child, so it drops first. The child is
+        // then not reaped yet, and its ID still names its group.
+        let mut group = RunningGroup::of(&child, libc::SIGTERM);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let ended = tokio::time::timeout(bound, async {
@@ -418,14 +430,19 @@ impl Git {
         })
         .await;
         match ended {
-            Ok((Ok(status), stdout, stderr)) => Ok(Output {
-                status,
-                stdout,
-                stderr,
-            }),
-            Ok((Err(error), ..)) => Err(CallError::Failed(error.to_string())),
+            Ok((status, stdout, stderr)) => {
+                group.reaped();
+                match status {
+                    Ok(status) => Ok(Output {
+                        status,
+                        stdout,
+                        stderr,
+                    }),
+                    Err(error) => Err(CallError::Failed(error.to_string())),
+                }
+            }
             Err(_) => {
-                self.stop(&mut child, group).await;
+                self.stop(&mut child, &mut group).await;
                 Err(CallError::Timeout)
             }
         }
@@ -437,13 +454,15 @@ impl Git {
     /// gets SIGKILL after the grace, also when git ended: a child of git
     /// can ignore SIGTERM. Nothing waits for the call between the two
     /// signals. Its process ID thus still names its group at the second
-    /// signal.
-    async fn stop(&self, child: &mut tokio::process::Child, group: Option<i32>) {
-        if let Some(group) = group {
-            crate::probe::signal_group(group, libc::SIGTERM);
+    /// signal. The wait after the second signal can reap the child, so
+    /// the guard of the group is cleared before it.
+    async fn stop(&self, child: &mut tokio::process::Child, group: &mut RunningGroup) {
+        if let Some(id) = group.id() {
+            crate::probe::signal_group(id, libc::SIGTERM);
             tokio::time::sleep(self.bounds.grace).await;
-            crate::probe::signal_group(group, libc::SIGKILL);
+            crate::probe::signal_group(id, libc::SIGKILL);
         }
+        group.reaped();
         let _ = tokio::time::timeout(REAP_BOUND, child.wait()).await;
     }
 }
@@ -505,6 +524,12 @@ mod tests {
     /// children and waits 20 s. One child ignores SIGTERM. The call
     /// writes the three process IDs to the file `pids`. On SIGTERM it
     /// writes one line to the file `signals` and ends.
+    ///
+    /// The file `lock` names one git command. That call writes the file
+    /// `index.lock`, starts one child, and waits 300 s. It writes the two
+    /// process IDs to the file `pids`. On SIGTERM it removes the lock
+    /// file, as git does, writes one line to the file `signals`, and
+    /// ends.
     const FAKE_GIT: &str = r#"#!/bin/sh
 # The search path of the step holds this folder alone.
 PATH=/usr/bin:/bin
@@ -517,6 +542,15 @@ if [ -f "$here/hang" ] && [ "$1" = "$(cat "$here/hang")" ]; then
   (trap '' TERM; exec sleep 20) &
   echo $! >> "$here/pids"
   sleep 20 &
+  echo $! >> "$here/pids"
+  echo $$ >> "$here/pids"
+  wait
+  exit 0
+fi
+if [ -f "$here/lock" ] && [ "$1" = "$(cat "$here/lock")" ]; then
+  trap 'rm -f "$here/index.lock"; echo term >> "$here/signals"; exit 143' TERM
+  : > "$here/index.lock"
+  sleep 300 &
   echo $! >> "$here/pids"
   echo $$ >> "$here/pids"
   wait
@@ -985,6 +1019,67 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES=
         let pids = calls_of(&bin.join("pids"));
         assert_eq!(pids.len(), 3, "{pids:?}");
         assert!(all_gone(&pids), "a process of the call is left: {pids:?}");
+    }
+
+    /// A call that is dropped before its end stops its process group
+    /// with SIGTERM, and no lock file stays.
+    ///
+    /// The checkout of the fake git writes a lock file, starts a child,
+    /// and waits 300 s. The step runs as a task with the bounds of the
+    /// product. The case stops that task after the checkout started, as
+    /// a stop of the Service does. The fake git then got SIGTERM: it
+    /// wrote its line and removed its lock file. No process of the call
+    /// is left. The child got the signal of the group too, and the
+    /// runtime reaped the fake git.
+    ///
+    /// Falsification: drop the guard of the process group in `call`. The
+    /// fake git and its child then run on, and the test goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_call_stops_its_process_group() {
+        let (_dir, root) = root();
+        let (bin, calls) = fake_git(&root);
+        std::fs::write(bin.join("lock"), "checkout").expect("the lock mark");
+        let git = Git::new(Some(bin.clone().into_os_string()));
+        let dir = root.join("tree");
+        let task = tokio::spawn(async move { git.check_out(&dir, "work").await });
+
+        let lock = bin.join("index.lock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let pids = loop {
+            let pids = calls_of(&bin.join("pids"));
+            if pids.len() == 2 {
+                break pids;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the checkout starts: {:?}",
+                calls_of(&calls)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(lock.exists(), "the checkout holds its lock file");
+        assert!(pids.iter().all(|pid| alive(pid)), "{pids:?}");
+
+        task.abort();
+        assert!(task.await.is_err(), "the task is stopped");
+        // The runtime reaps the dropped child, so the wait is an async one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut gone = false;
+        while !gone && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            gone = pids.iter().all(|pid| !alive(pid));
+        }
+        let signals = calls_of(&bin.join("signals"));
+        let locked = lock.exists();
+        // A process that is left gets SIGKILL here, so the case leaves none.
+        for pid in pids.iter().filter(|pid| alive(pid)) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", pid])
+                .status();
+        }
+        assert!(gone, "a process of the call is left: {pids:?}");
+        assert_eq!(signals, vec!["term".to_string()], "git got SIGTERM");
+        assert!(!locked, "the lock file stays");
     }
 
     /// The branch step on a real tree checks the branch out, and an

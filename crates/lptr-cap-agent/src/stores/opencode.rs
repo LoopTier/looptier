@@ -37,6 +37,8 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
+use crate::probe::RunningGroup;
+
 use super::{
     CAUSE_DIRECTORY_BOUND, CAUSE_ENTRY_BOUND, MAX_ENTRIES, SavedSession, StoreError, StoreRead,
 };
@@ -97,41 +99,12 @@ impl Drop for EmptyFolder {
     }
 }
 
-/// The process group of one list call that still runs.
-///
-/// The drop ends the group with SIGKILL. A call that is dropped before
-/// its end thus leaves no process: a stop of the Service drops the call.
-/// The call clears the guard when the child is reaped. The ID of a
-/// reaped child can name another process.
-#[derive(Debug)]
-struct RunningGroup(Option<i32>);
-
-impl RunningGroup {
-    /// End the group now, and end nothing at the drop.
-    fn kill(&mut self) {
-        if let Some(group) = self.0.take() {
-            crate::probe::kill_group(group);
-        }
-    }
-
-    /// The child is reaped: the drop ends nothing.
-    fn reaped(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for RunningGroup {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
 /// Run the list command once in `folder`, and parse its answer.
 ///
 /// The process gets the environment of the Service and the variables of
 /// the launch. It runs in a process group of its own. At `bound` the
-/// call ends that group. So does a drop of the call before its end.
-/// Every failure answers nothing.
+/// call ends that group with SIGKILL. So does a drop of the call before
+/// its end. Every failure answers nothing.
 async fn list_in(
     exec: &Path,
     variables: &[(String, String)],
@@ -151,7 +124,7 @@ async fn list_in(
     let mut child = command.spawn().ok()?;
     // The guard comes after the child, so it drops first. The child is
     // then not reaped yet, and its ID still names its group.
-    let mut group = RunningGroup(child.id().and_then(|pid| i32::try_from(pid).ok()));
+    let mut group = RunningGroup::of(&child, libc::SIGKILL);
     let stdout = child.stdout.take()?;
     let ended = tokio::time::timeout(bound, async {
         let mut answer = Vec::new();
@@ -168,7 +141,7 @@ async fn list_in(
             ended
         }
         Err(_) => {
-            group.kill();
+            group.end();
             let _ = tokio::time::timeout(REAP_BOUND, child.wait()).await;
             return None;
         }
