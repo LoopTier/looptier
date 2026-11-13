@@ -123,7 +123,14 @@ fn serve_armed(bytes: Vec<u8>) -> Served {
             let daemon =
                 Arc::new(Daemon::start(folder.path().to_path_buf()).expect("the daemon starts"));
             let server = IpcServer::new(Arc::clone(&daemon), uid);
-            let (mut client, accepted) = tokio::net::UnixStream::pair().expect("a stream pair");
+            // Two connected streams: a listener in the data folder, and
+            // one connect to it.
+            let listener = tokio::net::UnixListener::bind(folder.path().join("wipe.sock"))
+                .expect("the listener binds");
+            let mut client = tokio::net::UnixStream::connect(folder.path().join("wipe.sock"))
+                .await
+                .expect("the client connects");
+            let (accepted, _) = listener.accept().await.expect("the listener accepts");
             let clones = Arc::strong_count(&daemon);
             PLAIN_FREES.store(0, Ordering::SeqCst);
             ARMED.store(true, Ordering::SeqCst);
