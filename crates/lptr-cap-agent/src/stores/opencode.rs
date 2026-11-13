@@ -267,6 +267,9 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// The variable that makes the fake exit at once.
+    const WARM_VAR: &str = "LPTR_TEST_WARM";
+
     /// A fake OpenCode that answers its list per working folder.
     ///
     /// Each call adds one line to the file `calls` of its folder. The
@@ -277,8 +280,11 @@ mod tests {
     /// The file `exit` holds another exit code, and the file `sleep`
     /// holds a wait in seconds before the answer. Each call adds its
     /// process ID to the file `pids`. That ID is also its process group.
+    /// With the variable [`WARM_VAR`] set, the fake exits 0 at once and
+    /// records nothing.
     const FAKE: &str = r#"#!/bin/sh
 here='@HERE@'
+[ -n "${LPTR_TEST_WARM-}" ] && exit 0
 count=$(ls -A | wc -l)
 printf '%s|%s|%s|%s\n' "$PWD" "$((count))" "$*" "${OPENCODE_CONFIG-}" >> "$here/calls"
 echo $$ >> "$here/pids"
@@ -310,6 +316,15 @@ if [ -f "$here/answers/$name.json" ]; then cat "$here/answers/$name.json"; else 
             write(&exec, &FAKE.replace("@HERE@", &text));
             std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755))
                 .expect("the mode");
+            // macOS checks a new script at its first start, and those
+            // checks wait in one queue. The fake thus starts once here,
+            // before the bound of a case runs.
+            let warm = std::process::Command::new(&exec)
+                .env(WARM_VAR, "1")
+                .stdin(std::process::Stdio::null())
+                .status()
+                .expect("the fake starts");
+            assert!(warm.success(), "the first start of the fake: {warm}");
             std::fs::create_dir_all(root.join("data")).expect("the data folder");
             Self {
                 _dir: dir,

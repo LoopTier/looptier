@@ -163,6 +163,10 @@ impl FakeAgent {
 
     /// Write the script `name` of one type with one SIGHUP rule, mode
     /// 0755, and answer its path.
+    ///
+    /// The script then starts once with `--version`, which writes no
+    /// file. macOS checks a new script at its first start, and those
+    /// checks wait in one queue. A timed step of a case thus pays no check.
     pub fn write(&self, name: &str, kind: FakeType, hup: Hup) -> PathBuf {
         let path = self.bin.path().join(name);
         let state = self.state_of(name);
@@ -182,6 +186,13 @@ impl FakeAgent {
         std::fs::write(&path, script).expect("the script writes");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("the mode applies");
+        let warm = Command::new(&path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .expect("the script starts");
+        assert!(warm.success(), "the first start of {name}: {warm}");
         path
     }
 
