@@ -411,7 +411,7 @@ mod tests {
     use std::time::Instant;
 
     /// The variable that makes a fake exit at once. A case starts a fake
-    /// with it before a timed step: macOS checks a new script at its first
+    /// with it before a timed step. macOS checks a new script at its first
     /// start, and those checks wait in one queue.
     const WARM_VAR: &str = "LPTR_TEST_WARM";
 

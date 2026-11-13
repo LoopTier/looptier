@@ -890,9 +890,9 @@ fi
 stty raw -echo
 # A read of bash with -n turns the terminal back to CR as LF and to the
 # signal keys. A pipe from a reader keeps every byte raw. bash 5 takes the
-# time of each read from EPOCHREALTIME. bash 3.2 has no EPOCHREALTIME, so
-# a perl reader then writes the time of each byte with Time::HiRes, before
-# it passes the byte on.
+# time of each read from EPOCHREALTIME. bash 3.2 has no EPOCHREALTIME. A
+# perl reader then writes the time of each byte with Time::HiRes. It then
+# passes the byte on.
 if [ -n "${EPOCHREALTIME-}" ]; then
   clock=bash
   exec 3< <(exec cat)

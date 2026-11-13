@@ -1396,7 +1396,7 @@ mod tests {
         // The marker comes from the arithmetic of the shell, so the echo
         // of the typed line never holds it. The line also sets a new
         // prompt. A readline shell reads the size and writes it back
-        // before each prompt, so a resize before the prompt can be lost.
+        // before each prompt. A resize between the two calls is lost.
         // The case thus waits for that prompt before the resize.
         type_text(&pane, "echo winch=$n first-$((6*7)); PS1=wait-$((40+5))\n").await;
         let seen = read_until(&pane, "wait-45").await;
