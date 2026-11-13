@@ -26,6 +26,10 @@
 //! Esc that arrives in a read of its own. Two Esc bytes in one write do
 //! nothing there. Its interrupt key is thus two writes with a pause
 //! between them (see [`InterruptKey`]).
+//!
+//! Codex reads a fast run of typed keys as a paste. An Enter inside that
+//! run adds a new line and does not submit. The key table of Codex thus
+//! sends every prompt in the paste form (see [`KeyTable::paste_always`]).
 
 use std::time::Duration;
 
@@ -102,6 +106,9 @@ pub struct KeyTable {
     pub interrupt: InterruptKey,
     /// The stop key of the agent; empty when the type has none.
     pub stop: &'static [u8],
+    /// Every prompt that is not empty takes the paste form. The Enter key
+    /// follows the end marker in the same write.
+    pub paste_always: bool,
 }
 
 /// The form of the resume of one Agent type.
@@ -146,6 +153,7 @@ const TUI_KEYS: KeyTable = KeyTable {
     paste_end: PASTE_END,
     interrupt: ESC_ONCE,
     stop: CTRL_D,
+    paste_always: false,
 };
 
 /// The variable that names the home of Codex. Its `sessions` folder is
@@ -170,7 +178,7 @@ pub const PI_SESSION_DIR_FIELD: &str = "session_dir";
 /// of the pane. A turn could then run on in that server.
 pub const CODEX_LAUNCH_ARGS: &[&str] = &["--disable", "daemon_auto_start"];
 
-/// The table of `codex`.
+/// The table of `codex`: every prompt takes the paste form.
 const CODEX: TypeTable = TypeTable {
     launch_args: CODEX_LAUNCH_ARGS,
     flags: &[("profile", "--profile")],
@@ -179,6 +187,7 @@ const CODEX: TypeTable = TypeTable {
     resume: Some(ResumeForm::Subcommand("resume")),
     keys: KeyTable {
         stop: b"/quit\r",
+        paste_always: true,
         ..TUI_KEYS
     },
 };
@@ -245,6 +254,7 @@ const CUSTOM: TypeTable = TypeTable {
             pause: Duration::ZERO,
         },
         stop: b"",
+        paste_always: false,
     },
 };
 
@@ -444,11 +454,12 @@ pub fn uuid_v4() -> Option<String> {
 ///
 /// A prompt without a line feed is its bytes and the Enter key. With
 /// `paste` the bytes stand inside the paste markers, and the Enter key
-/// follows. A prompt with a line feed takes the paste form too. An empty
-/// prompt is the Enter key alone, also with `paste`. The agent then gets
-/// no markers.
+/// follows. A prompt with a line feed takes the paste form too. So does
+/// every prompt of a key table with `paste_always`. An empty prompt is
+/// the Enter key alone, also with `paste` and with `paste_always`. The
+/// agent then gets no markers.
 pub fn prompt_keys(keys: &KeyTable, prompt: &[u8], paste: bool) -> Vec<u8> {
-    let paste = !prompt.is_empty() && (paste || prompt.contains(&b'\n'));
+    let paste = !prompt.is_empty() && (paste || keys.paste_always || prompt.contains(&b'\n'));
     let mut bytes = Vec::with_capacity(prompt.len() + 16);
     if paste {
         bytes.extend_from_slice(keys.paste_start);
@@ -811,11 +822,14 @@ mod tests {
     /// pause of 300 ms. A custom Agent takes one write of Ctrl+C. A one-line
     /// prompt is its bytes and CR. A prompt with a line feed, and a prompt
     /// of the paste form, stand inside the markers. An empty prompt is CR
-    /// alone.
+    /// alone. Codex alone takes every prompt in the paste form. An empty
+    /// Codex prompt is CR alone too.
     ///
     /// Falsification: give the custom type Esc as its interrupt key. The
     /// custom row then reads `1b`, and the test goes RED. Give OpenCode
     /// one Esc write. Its row then holds one write, and the test goes RED.
+    /// Set `paste_always` of Codex to false. The one-line Codex prompt then
+    /// has no markers, and the test goes RED.
     #[test]
     fn the_key_table_of_each_type() {
         for agent_type in [
@@ -878,6 +892,37 @@ mod tests {
             b"\r",
             "an empty prompt has no paste markers"
         );
+
+        for agent_type in [
+            AgentType::Claude,
+            AgentType::Pi,
+            AgentType::Opencode,
+            AgentType::Custom,
+        ] {
+            let keys = table(&agent_type).expect("a table").keys;
+            assert!(!keys.paste_always, "{agent_type}");
+            assert_eq!(
+                prompt_keys(&keys, b"run the tests", false),
+                b"run the tests\r",
+                "{agent_type}"
+            );
+        }
+        let codex = table(&AgentType::Codex).expect("a table").keys;
+        assert_eq!(
+            prompt_keys(&codex, b"run the tests", false),
+            b"\x1b[200~run the tests\x1b[201~\r",
+            "a one-line Codex prompt takes the paste form"
+        );
+        assert_eq!(
+            prompt_keys(&codex, b"a\nb", false),
+            b"\x1b[200~a\nb\x1b[201~\r"
+        );
+        assert_eq!(
+            prompt_keys(&codex, b"", false),
+            b"\r",
+            "an empty Codex prompt is the Enter key alone"
+        );
+        assert_eq!(prompt_keys(&codex, b"", true), b"\r");
     }
 
     /// The cut keeps each character whole and every byte in order.

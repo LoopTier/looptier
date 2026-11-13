@@ -1488,7 +1488,8 @@ impl AgentSessions {
     ///
     /// The bytes are the prompt and the Enter key of the type. A prompt
     /// with a line feed, and a prompt with `paste`, stand inside the paste
-    /// markers. The bytes go in blocks of at most 32 768 bytes, each on a
+    /// markers. So does every prompt of a type whose key table takes the
+    /// paste form always. The bytes go in blocks of at most 32 768 bytes, each on a
     /// UTF-8 character edge, in order. The answer counts every byte that
     /// reached the pane. An `ended` record gives `session_ended`.
     async fn send(
