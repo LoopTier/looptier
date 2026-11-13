@@ -920,9 +920,13 @@ line=""
 paste=0
 ctrl_d=0
 esc_at=""
+# bash 3.2 gives a byte over 0x7f as a negative number. The mask keeps
+# the low eight bits, so both shells write the same two digits.
 record_key() {
-  printf '%02x\n' "'$1" >&4
-  if [ "$clock" = bash ]; then printf '%02x %s\n' "'$1" "$EPOCHREALTIME" >&5; fi
+  printf -v code '%d' "'$1"
+  code=$((code & 255))
+  printf '%02x\n' "$code" >&4
+  if [ "$clock" = bash ]; then printf '%02x %s\n' "$code" "$EPOCHREALTIME" >&5; fi
 }
 while IFS= read -r -n 1 -d '' -u 3 key; do
   record_key "$key"
