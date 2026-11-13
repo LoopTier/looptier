@@ -61,7 +61,13 @@ pub const EXIT_CODE_ERROR: i32 = 1;
 // ---------------------------------------------------------------------------
 
 /// A message from the client to the service.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The `params` of a request can hold a key. The decode is therefore
+/// written by hand: it reads `params` and `body` into an owner that
+/// wipes its bytes at its drop, as each field arrives. A message that
+/// fails later in the decode thus drops no plain copy. The wire form is
+/// the one of the derived decode: a map with the `type` tag.
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum ClientMsg {
     /// A command request with version, command name, and embedded CBOR params.
@@ -82,6 +88,356 @@ pub enum ClientMsg {
         #[serde(with = "serde_bytes")]
         body: Vec<u8>,
     },
+}
+
+impl<'de> Deserialize<'de> for ClientMsg {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(wiped::ClientMsgVisitor)
+    }
+}
+
+/// The hand-written decode of the messages that can hold a key.
+///
+/// The derived decode of an internally tagged enum buffers every field
+/// in plain memory before it knows the variant. The derived decode of a
+/// struct keeps each field in a plain local until the map ends. An error
+/// after a key field then frees a plain copy of the key. The decode here
+/// reads each byte or key field into a [`zeroize::Zeroizing`] owner when
+/// the field arrives. On success the owned buffer moves out without a
+/// copy. The accepted forms and the error texts follow the derived
+/// decode.
+mod wiped {
+    use super::{ClientMsg, NetworkLoginParams};
+    use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+    use zeroize::Zeroizing;
+
+    /// The two variant names of [`ClientMsg`].
+    const CLIENT_MSG_VARIANTS: &[&str] = &["request", "input"];
+
+    /// A byte field that wipes its bytes at its drop.
+    pub(super) struct WipedBytes(Zeroizing<Vec<u8>>);
+
+    impl WipedBytes {
+        /// Move the bytes out of the owner without a copy.
+        fn into_inner(mut self) -> Vec<u8> {
+            std::mem::take(&mut *self.0)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for WipedBytes {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            // The derived decode read the field through `deserialize_any`
+            // too, so the same CBOR forms pass.
+            deserializer.deserialize_any(WipedBytesVisitor)
+        }
+    }
+
+    /// The visitor of [`WipedBytes`]. It takes the forms of `serde_bytes`.
+    struct WipedBytesVisitor;
+
+    impl<'de> Visitor<'de> for WipedBytesVisitor {
+        type Value = WipedBytes;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("byte array")
+        }
+
+        fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<WipedBytes, E> {
+            Ok(WipedBytes(Zeroizing::new(v.to_vec())))
+        }
+
+        fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<WipedBytes, E> {
+            Ok(WipedBytes(Zeroizing::new(v)))
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<WipedBytes, E> {
+            self.visit_bytes(v.as_bytes())
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<WipedBytes, E> {
+            self.visit_byte_buf(v.into_bytes())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WipedBytes, A::Error> {
+            let hint = seq.size_hint().unwrap_or(0).min(4096);
+            let mut bytes = Zeroizing::new(Vec::with_capacity(hint));
+            while let Some(byte) = seq.next_element::<u8>()? {
+                if bytes.len() == bytes.capacity() {
+                    // A grow in place of the vector would free the old
+                    // buffer unwiped. The old owner wipes it instead.
+                    let mut grown = Vec::with_capacity(bytes.capacity().max(32) * 2);
+                    grown.extend_from_slice(&bytes);
+                    bytes = Zeroizing::new(grown);
+                }
+                bytes.push(byte);
+            }
+            Ok(WipedBytes(bytes))
+        }
+    }
+
+    /// A text field that wipes its bytes at its drop.
+    struct WipedString(Zeroizing<String>);
+
+    impl<'de> Deserialize<'de> for WipedString {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_string(WipedStringVisitor)
+        }
+    }
+
+    /// The visitor of [`WipedString`].
+    struct WipedStringVisitor;
+
+    impl<'de> Visitor<'de> for WipedStringVisitor {
+        type Value = WipedString;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<WipedString, E> {
+            Ok(WipedString(Zeroizing::new(v.to_owned())))
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<WipedString, E> {
+            Ok(WipedString(Zeroizing::new(v)))
+        }
+    }
+
+    /// Read the value of a field that may come one time only.
+    fn once<'de, A, T>(
+        map: &mut A,
+        slot: &mut Option<T>,
+        name: &'static str,
+    ) -> Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+        T: Deserialize<'de>,
+    {
+        if slot.is_some() {
+            return Err(de::Error::duplicate_field(name));
+        }
+        *slot = Some(map.next_value()?);
+        Ok(())
+    }
+
+    /// The name of a map key, read from a text or a byte string.
+    struct Key(Option<&'static str>);
+
+    impl Key {
+        /// The known name that `name` matches, or `None`.
+        fn of(name: &[u8], known: &[&'static str]) -> Self {
+            Key(known.iter().copied().find(|k| k.as_bytes() == name))
+        }
+    }
+
+    /// Read a map key, and match it against the names in `known`.
+    struct KeySeed(&'static [&'static str]);
+
+    impl<'de> de::DeserializeSeed<'de> for KeySeed {
+        type Value = Key;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Key, D::Error> {
+            deserializer.deserialize_identifier(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for KeySeed {
+        type Value = Key;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("field identifier")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Key, E> {
+            Ok(Key::of(v.as_bytes(), self.0))
+        }
+
+        fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Key, E> {
+            Ok(Key::of(v, self.0))
+        }
+    }
+
+    /// The variant of a [`ClientMsg`], read from its `type` tag.
+    enum Kind {
+        Request,
+        Input,
+    }
+
+    impl<'de> Deserialize<'de> for Kind {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_identifier(KindVisitor)
+        }
+    }
+
+    /// The visitor of [`Kind`].
+    struct KindVisitor;
+
+    impl<'de> Visitor<'de> for KindVisitor {
+        type Value = Kind;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("variant identifier")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Kind, E> {
+            match v {
+                "request" => Ok(Kind::Request),
+                "input" => Ok(Kind::Input),
+                other => Err(de::Error::unknown_variant(other, CLIENT_MSG_VARIANTS)),
+            }
+        }
+
+        fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Kind, E> {
+            match v {
+                b"request" => Ok(Kind::Request),
+                b"input" => Ok(Kind::Input),
+                other => Err(de::Error::unknown_variant(
+                    &String::from_utf8_lossy(other),
+                    CLIENT_MSG_VARIANTS,
+                )),
+            }
+        }
+    }
+
+    /// The visitor of [`ClientMsg`].
+    pub(super) struct ClientMsgVisitor;
+
+    impl<'de> Visitor<'de> for ClientMsgVisitor {
+        type Value = ClientMsg;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("internally tagged enum ClientMsg")
+        }
+
+        /// The map form: the `type` tag and the fields, in any order.
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ClientMsg, A::Error> {
+            const KEYS: &[&str] = &["type", "v", "cmd", "params", "body"];
+            let mut kind: Option<Kind> = None;
+            let mut v: Option<u32> = None;
+            let mut cmd: Option<String> = None;
+            let mut params: Option<WipedBytes> = None;
+            let mut body: Option<WipedBytes> = None;
+            while let Some(Key(key)) = map.next_key_seed(KeySeed(KEYS))? {
+                match key {
+                    Some("type") => once(&mut map, &mut kind, "type")?,
+                    Some("v") => once(&mut map, &mut v, "v")?,
+                    Some("cmd") => once(&mut map, &mut cmd, "cmd")?,
+                    Some("params") => once(&mut map, &mut params, "params")?,
+                    Some("body") => once(&mut map, &mut body, "body")?,
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            match kind.ok_or_else(|| de::Error::missing_field("type"))? {
+                Kind::Request => Ok(ClientMsg::Request {
+                    v: v.ok_or_else(|| de::Error::missing_field("v"))?,
+                    cmd: cmd.ok_or_else(|| de::Error::missing_field("cmd"))?,
+                    params: params
+                        .ok_or_else(|| de::Error::missing_field("params"))?
+                        .into_inner(),
+                }),
+                Kind::Input => Ok(ClientMsg::Input {
+                    body: body
+                        .ok_or_else(|| de::Error::missing_field("body"))?
+                        .into_inner(),
+                }),
+            }
+        }
+
+        /// The array form: the tag first, then the fields in their order.
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ClientMsg, A::Error> {
+            const REQUEST: &str = "struct variant ClientMsg::Request with 3 elements";
+            const INPUT: &str = "struct variant ClientMsg::Input with 1 element";
+            let kind: Kind = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::missing_field("type"))?;
+            match kind {
+                Kind::Request => {
+                    let v = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(0, &REQUEST))?;
+                    let cmd = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(1, &REQUEST))?;
+                    let params: WipedBytes = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(2, &REQUEST))?;
+                    no_more(&mut seq, 3, REQUEST)?;
+                    Ok(ClientMsg::Request {
+                        v,
+                        cmd,
+                        params: params.into_inner(),
+                    })
+                }
+                Kind::Input => {
+                    let body: WipedBytes = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(0, &INPUT))?;
+                    no_more(&mut seq, 1, INPUT)?;
+                    Ok(ClientMsg::Input {
+                        body: body.into_inner(),
+                    })
+                }
+            }
+        }
+    }
+
+    /// Refuse an array form that holds more than `read` fields.
+    fn no_more<'de, A: SeqAccess<'de>>(
+        seq: &mut A,
+        read: usize,
+        expected: &'static str,
+    ) -> Result<(), A::Error> {
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_length(read + 1, &expected));
+        }
+        Ok(())
+    }
+
+    impl<'de> Deserialize<'de> for NetworkLoginParams {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_struct(
+                "NetworkLoginParams",
+                NETWORK_LOGIN_FIELDS,
+                NetworkLoginVisitor,
+            )
+        }
+    }
+
+    /// The two field names of [`NetworkLoginParams`].
+    const NETWORK_LOGIN_FIELDS: &[&str] = &["network", "auth_key"];
+
+    /// The visitor of [`NetworkLoginParams`].
+    struct NetworkLoginVisitor;
+
+    impl<'de> Visitor<'de> for NetworkLoginVisitor {
+        type Value = NetworkLoginParams;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("struct NetworkLoginParams")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NetworkLoginParams, A::Error> {
+            let mut network: Option<String> = None;
+            let mut auth_key: Option<Option<WipedString>> = None;
+            while let Some(Key(key)) = map.next_key_seed(KeySeed(NETWORK_LOGIN_FIELDS))? {
+                match key {
+                    Some("network") => once(&mut map, &mut network, "network")?,
+                    Some("auth_key") => once(&mut map, &mut auth_key, "auth_key")?,
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            let network = network.ok_or_else(|| de::Error::missing_field("network"))?;
+            let auth_key = auth_key
+                .flatten()
+                .map(|mut key| std::mem::take(&mut *key.0));
+            Ok(NetworkLoginParams { network, auth_key })
+        }
+    }
 }
 
 /// A message from the service to the client.
@@ -1496,7 +1852,12 @@ pub struct NetworkAddResult {
 /// The `auth_key` crosses the IPC socket one time, as the
 /// `network_add` secret does. Without a key the node starts a login
 /// through the browser.
-#[derive(Clone, Serialize, Deserialize)]
+///
+/// The decode is written by hand next to the one of [`ClientMsg`]. It
+/// reads the key into an owner that wipes it at its drop. A map that
+/// fails after the key, such as one without `network`, thus drops no
+/// plain copy of the key.
+#[derive(Clone, Serialize)]
 pub struct NetworkLoginParams {
     /// The network profile ID or display name.
     pub network: String,
@@ -4563,6 +4924,288 @@ mod tests {
         // The two login commands join the group: twelve kinds.
         assert_eq!(network_kinds, 12, "the network group holds twelve kinds");
         assert_eq!(ERR_NETWORK_STOPPED, "network_stopped");
+    }
+
+    /// The derived decodes of the types with a hand-written decode. They
+    /// keep the names of the types, so the error texts can match.
+    mod derived {
+        use serde::Deserialize;
+
+        /// The derived decode of the client envelope.
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        pub(super) enum ClientMsg {
+            #[serde(rename = "request")]
+            Request {
+                v: u32,
+                cmd: String,
+                #[serde(with = "serde_bytes")]
+                params: Vec<u8>,
+            },
+            #[serde(rename = "input")]
+            Input {
+                #[serde(with = "serde_bytes")]
+                body: Vec<u8>,
+            },
+        }
+
+        /// The derived decode of the login params.
+        #[derive(Deserialize)]
+        pub(super) struct NetworkLoginParams {
+            pub(super) network: String,
+            #[serde(default)]
+            pub(super) auth_key: Option<String>,
+        }
+    }
+
+    /// The text form of a decode, for the compare of two decoders.
+    ///
+    /// Without `full_text` an error keeps only its kind. The text of the
+    /// derived decode then quotes the bad value, and the other does not.
+    fn outcome<T>(
+        decoded: Result<T, CodecError>,
+        full_text: bool,
+        form: impl Fn(T) -> String,
+    ) -> String {
+        match decoded {
+            Ok(value) => format!("ok {}", form(value)),
+            Err(e) if full_text => format!("err {e}"),
+            Err(_) => "err".to_string(),
+        }
+    }
+
+    /// The text form of a decoded client message.
+    fn client_msg_form(msg: ClientMsg) -> String {
+        match msg {
+            ClientMsg::Request { v, cmd, params } => format!("request {v} {cmd} {params:?}"),
+            ClientMsg::Input { body } => format!("input {body:?}"),
+        }
+    }
+
+    /// The text form of a client message of the derived decode.
+    fn derived_msg_form(msg: derived::ClientMsg) -> String {
+        match msg {
+            derived::ClientMsg::Request { v, cmd, params } => {
+                format!("request {v} {cmd} {params:?}")
+            }
+            derived::ClientMsg::Input { body } => format!("input {body:?}"),
+        }
+    }
+
+    /// A CBOR map from text keys and values.
+    fn cbor_map(entries: &[(&str, ciborium::Value)]) -> ciborium::Value {
+        ciborium::Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| (ciborium::Value::Text((*k).to_string()), v.clone()))
+                .collect(),
+        )
+    }
+
+    /// The hand-written decode of the client envelope gives the result
+    /// of the derived decode, for good and for bad messages.
+    ///
+    /// The inputs cover the map form in two field orders, an unknown
+    /// field, each missing field, a duplicate field, a wrong tag, the
+    /// text and array forms of the params, a long params, and the array
+    /// form of the envelope. The outcome and the error text must match.
+    /// For a bad `v`, only the failure must match.
+    ///
+    /// Falsification: let the map form of the hand-written decode accept
+    /// a missing `v` as version zero. The case without `v` then decodes,
+    /// and the compare goes RED.
+    #[test]
+    fn the_client_envelope_decodes_as_the_derived_form() {
+        use ciborium::Value as V;
+        let text = |s: &str| V::Text(s.to_string());
+        let bytes = |b: &[u8]| V::Bytes(b.to_vec());
+        let ty = ("type", text("request"));
+        let v = ("v", V::Integer(1.into()));
+        let cmd = ("cmd", text("status"));
+        let params = ("params", bytes(&[0xa0, 1, 2]));
+        let body = ("body", bytes(&[7, 8]));
+        let long = ("params", bytes(&[0x5a; 5000]));
+        let cases: Vec<(&str, V)> = vec![
+            (
+                "request",
+                cbor_map(&[ty.clone(), v.clone(), cmd.clone(), params.clone()]),
+            ),
+            (
+                "tag last",
+                cbor_map(&[params.clone(), cmd.clone(), v.clone(), ty.clone()]),
+            ),
+            (
+                "unknown field",
+                cbor_map(&[
+                    ty.clone(),
+                    ("x", V::Array(vec![V::Null])),
+                    v.clone(),
+                    cmd.clone(),
+                    params.clone(),
+                ]),
+            ),
+            ("input", cbor_map(&[("type", text("input")), body.clone()])),
+            (
+                "no tag",
+                cbor_map(&[v.clone(), cmd.clone(), params.clone()]),
+            ),
+            (
+                "bad tag",
+                cbor_map(&[
+                    ("type", text("nope")),
+                    v.clone(),
+                    cmd.clone(),
+                    params.clone(),
+                ]),
+            ),
+            (
+                "byte tag",
+                cbor_map(&[
+                    ("type", bytes(b"request")),
+                    v.clone(),
+                    cmd.clone(),
+                    params.clone(),
+                ]),
+            ),
+            ("no v", cbor_map(&[ty.clone(), params.clone(), cmd.clone()])),
+            ("no cmd", cbor_map(&[ty.clone(), params.clone(), v.clone()])),
+            ("no params", cbor_map(&[ty.clone(), v.clone(), cmd.clone()])),
+            ("no body", cbor_map(&[("type", text("input"))])),
+            (
+                "text v",
+                cbor_map(&[ty.clone(), ("v", text("1")), cmd.clone(), params.clone()]),
+            ),
+            (
+                "two params",
+                cbor_map(&[
+                    ty.clone(),
+                    v.clone(),
+                    cmd.clone(),
+                    params.clone(),
+                    params.clone(),
+                ]),
+            ),
+            (
+                "two tags",
+                cbor_map(&[
+                    ty.clone(),
+                    ty.clone(),
+                    v.clone(),
+                    cmd.clone(),
+                    params.clone(),
+                ]),
+            ),
+            (
+                "text params",
+                cbor_map(&[ty.clone(), v.clone(), cmd.clone(), ("params", text("abc"))]),
+            ),
+            (
+                "array params",
+                cbor_map(&[
+                    ty.clone(),
+                    v.clone(),
+                    cmd.clone(),
+                    (
+                        "params",
+                        V::Array(vec![V::Integer(1.into()), V::Integer(255.into())]),
+                    ),
+                ]),
+            ),
+            (
+                "long params",
+                cbor_map(&[ty.clone(), v.clone(), cmd.clone(), long]),
+            ),
+            (
+                "array form",
+                V::Array(vec![
+                    text("request"),
+                    V::Integer(1.into()),
+                    text("status"),
+                    bytes(&[1, 2]),
+                ]),
+            ),
+            ("array input", V::Array(vec![text("input"), bytes(&[3])])),
+            (
+                "short array",
+                V::Array(vec![text("request"), V::Integer(1.into())]),
+            ),
+            ("not a map", V::Integer(7.into())),
+        ];
+        let mut differ = Vec::new();
+        for (name, value) in cases {
+            let encoded = encode_body(&value).expect("the case encodes");
+            // The derived text of a bad `v` quotes the value; the other
+            // text does not. Only that case compares the failure alone.
+            let full_text = name != "text v";
+            let ours = outcome(
+                decode_body::<ClientMsg>(&encoded),
+                full_text,
+                client_msg_form,
+            );
+            let derived = outcome(
+                decode_body::<derived::ClientMsg>(&encoded),
+                full_text,
+                derived_msg_form,
+            );
+            if ours != derived {
+                differ.push(format!("{name}: ours {ours} / derived {derived}"));
+            }
+        }
+        assert!(differ.is_empty(), "{differ:#?}");
+    }
+
+    /// The hand-written decode of the login params gives the result of
+    /// the derived decode, for good and for bad maps.
+    ///
+    /// Falsification: let the hand-written decode take a missing
+    /// `network` as the empty name. The case without `network` then
+    /// decodes, and the compare goes RED.
+    #[test]
+    fn the_login_params_decode_as_the_derived_form() {
+        use ciborium::Value as V;
+        let text = |s: &str| V::Text(s.to_string());
+        let net = ("network", text("ts"));
+        let key = ("auth_key", text("tskey-abc"));
+        let cases: Vec<(&str, V)> = vec![
+            ("both", cbor_map(&[net.clone(), key.clone()])),
+            ("key first", cbor_map(&[key.clone(), net.clone()])),
+            ("no key", cbor_map(std::slice::from_ref(&net))),
+            ("null key", cbor_map(&[net.clone(), ("auth_key", V::Null)])),
+            (
+                "unknown field",
+                cbor_map(&[("x", V::Bool(true)), net.clone(), key.clone()]),
+            ),
+            ("no network", cbor_map(std::slice::from_ref(&key))),
+            (
+                "two keys",
+                cbor_map(&[net.clone(), key.clone(), key.clone()]),
+            ),
+            (
+                "number key",
+                cbor_map(&[net.clone(), ("auth_key", V::Integer(3.into()))]),
+            ),
+            (
+                "long key",
+                cbor_map(&[net.clone(), ("auth_key", text(&"k".repeat(5000)))]),
+            ),
+            ("not a map", V::Array(vec![text("ts")])),
+        ];
+        let mut differ = Vec::new();
+        for (name, value) in cases {
+            let encoded = encode_body(&value).expect("the case encodes");
+            let ours = outcome(decode_body::<NetworkLoginParams>(&encoded), true, |p| {
+                format!("{} {:?}", p.network, p.auth_key)
+            });
+            let derived = outcome(
+                decode_body::<derived::NetworkLoginParams>(&encoded),
+                true,
+                |p| format!("{} {:?}", p.network, p.auth_key),
+            );
+            if ours != derived {
+                differ.push(format!("{name}: ours {ours} / derived {derived}"));
+            }
+        }
+        assert!(differ.is_empty(), "{differ:#?}");
     }
 
     /// Encode and decode a Request envelope through the frame codec.

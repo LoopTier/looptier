@@ -1,0 +1,299 @@
+//! No plain copy of a login key is freed by the IPC server.
+//!
+//! A scanning allocator serves this test binary alone. While a test arms
+//! it, each freed block is searched for the key of the test. A block
+//! that still holds the key at its release is a plain copy that nobody
+//! wiped. A wiped owner zeroes its bytes before the release, so the
+//! search does not find them.
+//!
+//! Each case sends one login request through the IPC server of a real
+//! daemon, and reads the answer. The client half builds its bytes before
+//! the arm and keeps them until after it. Only the server can thus free
+//! a copy of the key in the armed window.
+//!
+//! What the scan cannot see: a copy that stays alive, a copy on the
+//! stack, and a freed block that a later write changed before its
+//! release. The cases observe the release of each heap copy only.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use lptr_daemon::Daemon;
+use lptr_daemon::ipc_server::IpcServer;
+use lptr_ipc::{
+    CMD_NETWORK_LOGIN, ClientMsg, ERR_INVALID_PARAMS, ERR_UNKNOWN_NETWORK, NetworkLoginParams,
+    PROTOCOL_VERSION, ServerMsg, decode_frame, encode_body, encode_frame,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// The login key of every case. No other value of the process holds it.
+const KEY: &str = "wipe-probe-key-5c1e7a93d0b4f";
+
+/// Whether the allocator searches the freed blocks.
+static ARMED: AtomicBool = AtomicBool::new(false);
+
+/// The freed blocks that held the key while the allocator was armed.
+static PLAIN_FREES: AtomicUsize = AtomicUsize::new(0);
+
+/// One case at a time: the arm covers the whole process.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The system allocator with a search of each freed block.
+struct Scanning;
+
+/// Whether the block at `block` of `size` bytes holds [`KEY`].
+///
+/// # Safety
+///
+/// `block` must point to `size` readable bytes.
+unsafe fn holds_key(block: *const u8, size: usize) -> bool {
+    if size < KEY.len() {
+        return false;
+    }
+    // SAFETY: the caller gives `size` readable bytes at `block`, and the
+    // key is a static of `KEY.len()` bytes. `memmem` reads both as
+    // unsigned bytes and writes nothing. It also reads a byte that Rust
+    // treats as undefined, such as padding, without undefined behavior.
+    let found = unsafe { libc::memmem(block.cast(), size, KEY.as_ptr().cast(), KEY.len()) };
+    !found.is_null()
+}
+
+// SAFETY: each method passes its call to the system allocator with the
+// same arguments and returns its answer. The system allocator holds the
+// contract of `GlobalAlloc`. The search in `dealloc` reads the block
+// before its release, allocates nothing, takes no lock, and never
+// panics. `realloc` keeps the method of the trait: it allocates, copies,
+// and frees through the two methods here, so the search sees the old
+// block too.
+unsafe impl GlobalAlloc for Scanning {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller holds the contract of `alloc` for `layout`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller holds the contract of `alloc_zeroed`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: the caller gives a live block of this allocator with
+        // its layout, so `layout.size()` bytes at `pointer` are readable.
+        if ARMED.load(Ordering::SeqCst) && unsafe { holds_key(pointer, layout.size()) } {
+            PLAIN_FREES.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: this allocator got each block from the system one.
+        unsafe { System.dealloc(pointer, layout) };
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Scanning = Scanning;
+
+/// The observations of one served request.
+struct Served {
+    /// The freed blocks that held the key in the armed window.
+    plain_frees: usize,
+    /// The bytes that the server sent back before it closed.
+    reply: Vec<u8>,
+    /// The log lines of the serve.
+    log: Vec<String>,
+}
+
+/// Serve the framed request `bytes` on a real daemon with the arm on.
+///
+/// The arm starts before the server reads the request. It ends after
+/// the task of the connection ended: the task holds a clone of the
+/// daemon, so the count of the clones shows its end.
+fn serve_armed(bytes: Vec<u8>) -> Served {
+    let _one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = tempfile::TempDir::new().expect("a data folder");
+    let uid = std::fs::metadata(folder.path())
+        .expect("the folder has metadata")
+        .uid();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let ((plain_frees, reply), lines) = lptr_log::capture::lines(|| {
+        runtime.block_on(async {
+            let daemon =
+                Arc::new(Daemon::start(folder.path().to_path_buf()).expect("the daemon starts"));
+            let server = IpcServer::new(Arc::clone(&daemon), uid);
+            let (mut client, accepted) = tokio::net::UnixStream::pair().expect("a stream pair");
+            let clones = Arc::strong_count(&daemon);
+            PLAIN_FREES.store(0, Ordering::SeqCst);
+            ARMED.store(true, Ordering::SeqCst);
+            server.handle_connection(accepted).await;
+            client.write_all(&bytes).await.expect("the client writes");
+            let mut reply = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut reply))
+                .await
+                .expect("the server closes inside the bound")
+                .expect("the client reads");
+            let bound = Instant::now() + Duration::from_secs(10);
+            while Arc::strong_count(&daemon) > clones {
+                assert!(Instant::now() < bound, "the connection task ends");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ARMED.store(false, Ordering::SeqCst);
+            (PLAIN_FREES.load(Ordering::SeqCst), reply)
+        })
+    });
+    drop(bytes);
+    Served {
+        plain_frees,
+        reply,
+        log: lines.into_iter().map(|(_, line)| line).collect(),
+    }
+}
+
+/// The params of a login with [`KEY`], encoded.
+fn login_params(network: &str) -> Vec<u8> {
+    encode_body(&NetworkLoginParams {
+        network: network.to_string(),
+        auth_key: Some(KEY.to_string()),
+    })
+    .expect("the params encode")
+}
+
+/// A framed CBOR map of text keys, in the order of `entries`.
+fn framed_map(entries: Vec<(&str, ciborium::Value)>) -> Vec<u8> {
+    let map = ciborium::Value::Map(
+        entries
+            .into_iter()
+            .map(|(k, v)| (ciborium::Value::Text(k.to_string()), v))
+            .collect(),
+    );
+    encode_frame(&map).expect("the map encodes")
+}
+
+/// Whether `bytes` hold [`KEY`].
+fn holds(bytes: &[u8]) -> bool {
+    bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes())
+}
+
+/// The code of the error final in `reply`.
+fn error_code(reply: &[u8]) -> String {
+    let (msg, _): (ServerMsg, usize) = decode_frame(reply).expect("the reply is one frame");
+    match msg {
+        ServerMsg::Final {
+            ok: false,
+            error: Some(error),
+            ..
+        } => error.code,
+        other => panic!("an error final: {other:?}"),
+    }
+}
+
+/// The scan finds a plain copy of the key at its release.
+///
+/// The case frees one plain copy in the armed window. The count must be
+/// one. Without this, a scan that never matches would let every other
+/// case pass.
+#[test]
+fn the_scan_sees_a_plain_copy_at_its_release() {
+    let _one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    PLAIN_FREES.store(0, Ordering::SeqCst);
+    ARMED.store(true, Ordering::SeqCst);
+    let copy = std::hint::black_box(KEY.as_bytes().to_vec());
+    drop(copy);
+    let wiped = std::hint::black_box(zeroize::Zeroizing::new(KEY.as_bytes().to_vec()));
+    drop(wiped);
+    ARMED.store(false, Ordering::SeqCst);
+    assert_eq!(
+        PLAIN_FREES.load(Ordering::SeqCst),
+        1,
+        "the plain copy counts, the wiped one does not"
+    );
+}
+
+/// A request with the key before a missing `v` frees no plain copy.
+///
+/// The map holds `type`, `cmd`, and the `params` with the key, and no
+/// `v`. The decode of the envelope fails after the params came. The
+/// server closes without a reply and logs the missing field. No freed
+/// block holds the key.
+///
+/// Falsification: decode the envelope with the derived decode of an
+/// internally tagged enum. Its buffer of the params is plain, the error
+/// frees it, and the count goes RED.
+#[test]
+fn a_key_before_a_missing_version_leaves_no_plain_copy() {
+    let bytes = framed_map(vec![
+        ("type", ciborium::Value::Text("request".to_string())),
+        ("cmd", ciborium::Value::Text(CMD_NETWORK_LOGIN.to_string())),
+        ("params", ciborium::Value::Bytes(login_params("ts"))),
+    ]);
+    assert!(holds(&bytes), "the request holds the key");
+    let served = serve_armed(bytes);
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        served
+            .log
+            .iter()
+            .any(|line| line.contains("IPC connection error") && line.contains("missing field `v`")),
+        "the decode failed on the missing v: {:?}",
+        served.log
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// A login with the key before a missing `network` frees no plain copy.
+///
+/// The envelope is whole. Its params hold the key and no `network`.
+/// The decode of the params fails after the key came, and the answer is
+/// `invalid_params`. No freed block holds the key.
+///
+/// Falsification: decode the login params with the derived decode. Its
+/// local of the key is plain, the error frees it, and the count goes
+/// RED.
+#[test]
+fn a_key_before_a_missing_network_leaves_no_plain_copy() {
+    let mut params = Vec::new();
+    ciborium::into_writer(
+        &ciborium::Value::Map(vec![(
+            ciborium::Value::Text("auth_key".to_string()),
+            ciborium::Value::Text(KEY.to_string()),
+        )]),
+        &mut params,
+    )
+    .expect("the params encode");
+    let bytes = encode_frame(&ClientMsg::Request {
+        v: PROTOCOL_VERSION,
+        cmd: CMD_NETWORK_LOGIN.to_string(),
+        params,
+    })
+    .expect("the request encodes");
+    assert!(holds(&bytes), "the request holds the key");
+    let served = serve_armed(bytes);
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// The decoded params of a whole login are wiped at their release.
+///
+/// The request decodes, and the login names a network that does not
+/// exist. The answer is `unknown_network`, and the server drops the
+/// decoded params and the key. No freed block holds the key. The case
+/// thus pins the wiped owner of the decoded params in the server.
+///
+/// Falsification: drop the `Zeroizing` owner of the params in
+/// `serve_request`. The plain params are freed at the end of the serve,
+/// and the count goes RED.
+#[test]
+fn the_params_of_a_whole_login_are_wiped_at_their_release() {
+    let bytes = encode_frame(&ClientMsg::Request {
+        v: PROTOCOL_VERSION,
+        cmd: CMD_NETWORK_LOGIN.to_string(),
+        params: login_params("absent"),
+    })
+    .expect("the request encodes");
+    assert!(holds(&bytes), "the request holds the key");
+    let served = serve_armed(bytes);
+    assert_eq!(error_code(&served.reply), ERR_UNKNOWN_NETWORK);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
