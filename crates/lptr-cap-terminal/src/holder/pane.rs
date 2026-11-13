@@ -284,6 +284,8 @@ impl PaneIo {
     /// full pty takes no further byte. The call then answers a broken
     /// pipe error. The reactor keeps the closed state of the descriptor
     /// ready for good. A wait for the next readiness would thus never end.
+    /// On macOS the kernel refuses such a write at once with EIO, and the
+    /// call answers that error.
     pub async fn write_some(&self, data: &[u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.master.writable().await?;
@@ -1645,7 +1647,8 @@ mod tests {
     /// closes. The case then writes up to 16 MiB to the pane. The pty
     /// takes some bytes first. Their count is not fixed: it depends on
     /// the timing of the kernel. Before the 16 MiB are out, a write gives
-    /// a broken pipe error, within the bound.
+    /// a broken pipe error, within the bound. On macOS the kernel answers
+    /// EIO to such a write, and the case takes that error too.
     ///
     /// The pane runs on a thread and a runtime of its own. A write loop
     /// that never yields would hold the runtime of the test too. The
@@ -1653,7 +1656,8 @@ mod tests {
     ///
     /// Falsification: drop the closed check of `write_some`. No write
     /// then gives a broken pipe error: the pty takes every byte, or the
-    /// write waits past the bound. The test goes RED.
+    /// write waits past the bound. The test goes RED on Linux. On macOS
+    /// the EIO comes before the check.
     #[test]
     fn a_write_after_the_shell_exit_gives_an_error() {
         /// The most bytes that the case writes: far more than a pty holds.
@@ -1674,7 +1678,7 @@ mod tests {
                 while written < data.len() {
                     match pane.write_some(&data[written..]).await {
                         Ok(count) => written += count,
-                        Err(error) => return (written, Some(error.kind())),
+                        Err(error) => return (written, Some(error)),
                     }
                 }
                 (written, None)
@@ -1684,10 +1688,14 @@ mod tests {
         let (written, error) = answered
             .recv_timeout(Duration::from_secs(10))
             .expect("the write to an ended pane must answer within the bound");
-        assert_eq!(
-            error,
-            Some(io::ErrorKind::BrokenPipe),
-            "after {written} bytes"
+        let error = error.unwrap_or_else(|| panic!("the pty took all {written} bytes"));
+        // XNU answers EIO to a write to a pty master whose slave end is
+        // closed. The stable `ErrorKind` has no name for EIO, so the case
+        // reads the raw error number.
+        let eio_on_macos = cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EIO);
+        assert!(
+            error.kind() == io::ErrorKind::BrokenPipe || eio_on_macos,
+            "after {written} bytes: {error:?}"
         );
         assert!(written < WRITE_BYTES, "a closed pty takes {written} bytes");
     }
