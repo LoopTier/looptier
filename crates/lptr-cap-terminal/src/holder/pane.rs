@@ -1330,7 +1330,8 @@ mod tests {
     /// grid over the budget. A start with such a size starts no shell. A
     /// resize of a running pane to 65535 by 65535 keeps the pty size, and
     /// the shell sees no SIGWINCH. A legal resize reaches the pty, and the
-    /// shell sees one SIGWINCH.
+    /// shell sees one SIGWINCH. The legal resize comes after the next
+    /// prompt of the shell.
     ///
     /// Falsification: move the size check of `Pane::resize` after the
     /// ioctl. The pty then takes the new size, and the size assertion
@@ -1393,9 +1394,12 @@ mod tests {
         assert_eq!(pane.size(), (80, 24), "the pane keeps its size");
         assert_eq!(pty_size(&pane), (80, 24), "the pty keeps its size");
         // The marker comes from the arithmetic of the shell, so the echo
-        // of the typed line never holds it.
-        type_text(&pane, "echo winch=$n first-$((6*7))\n").await;
-        let seen = read_until(&pane, "first-42").await;
+        // of the typed line never holds it. The line also sets a new
+        // prompt. A readline shell reads the size and writes it back
+        // before each prompt, so a resize before the prompt can be lost.
+        // The case thus waits for that prompt before the resize.
+        type_text(&pane, "echo winch=$n first-$((6*7)); PS1=wait-$((40+5))\n").await;
+        let seen = read_until(&pane, "wait-45").await;
         assert!(
             seen.contains("winch=0 first-42"),
             "no SIGWINCH may reach the shell: {seen}"
