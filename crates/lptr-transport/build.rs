@@ -34,6 +34,19 @@
 //! Cargo offers no way to keep a feature out of `--all-features`. A
 //! workspace build with that flag still turns the hooks on. See the
 //! crate documentation for the rule that covers a shipped build.
+//!
+//! # The version stamp
+//!
+//! The archive build carries no module build info, so the node would
+//! report a version that ends in `-ERR-BuildInfo`. The script reads the
+//! version of the `tailscale.com` requirement from the go.mod file of
+//! the submodule. It passes that version to the Go linker as the two
+//! version stamps. A go.mod file without the requirement gives a build
+//! without a stamp and one cargo warning.
+
+#[cfg(feature = "net-tailscale")]
+#[path = "build_support/version_stamp.rs"]
+mod version_stamp;
 
 fn main() {
     // The cfg flag rides the test hook feature. The flag stands for
@@ -111,6 +124,21 @@ fn build_libtailscale() {
     // crate, and for no other build.
     #[cfg(feature = "tsnet-test-hooks")]
     cmd.args(["-tags", "looptier_testhooks"]);
+
+    // Stamp the version of the Tailscale module into the node. A
+    // missing requirement line keeps the build, without a stamp.
+    let go_mod_path = local_src.join("go.mod");
+    let go_mod = std::fs::read_to_string(&go_mod_path).unwrap_or_default();
+    match version_stamp::tailscale_version(&go_mod) {
+        Some(ver) => {
+            cmd.arg(format!("-ldflags={}", version_stamp::stamp_ldflags(ver)));
+        }
+        None => println!(
+            "cargo::warning=no tailscale.com requirement in {}; \
+             the Tailscale node carries no version stamp",
+            go_mod_path.display()
+        ),
+    }
 
     cmd.args(["-o", archive.to_str().unwrap(), "."])
         .current_dir(&local_src)
