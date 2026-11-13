@@ -35,11 +35,13 @@
 //! turns CR into LF and turns the signal keys on. The script thus reads
 //! its keys from a pipe of `cat`, one byte at a time. It uses
 //! `read -n 1 -d ''` in place of `read -N 1`, so bash 3.2 of macOS reads
-//! them too. The read of the byte after an Esc has a bound of 0.2 s.
-//! bash 3.2 takes whole seconds for that bound, and its `$!` of a process
-//! substitution is unverified. bash 3.2 has no `EPOCHREALTIME`, so its
-//! key times are empty. Its store time is then the next whole second. The
-//! Mac phase of the iteration checks the fixture there.
+//! them too. The script waits up to 0.2 s for the byte after an Esc.
+//! bash 3.2 refuses a fraction in `read -t`, so a perl poll of the pipe
+//! does that wait, and a read with no bound then takes the byte. The
+//! `$!` of a process substitution in bash 3.2 is unverified. bash 3.2
+//! has no `EPOCHREALTIME`, so its key times are empty. Its store time is
+//! then the next whole second. The Mac phase of the iteration checks the
+//! fixture there.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -906,7 +908,10 @@ while IFS= read -r -n 1 -d '' -u 3 key; do
   if [ "$key" != $'\x04' ]; then ctrl_d=0; fi
   case "$key" in
     $'\x1b')
-      if IFS= read -r -n 1 -d '' -t 0.2 -u 3 next; then
+      # bash 3.2 takes no fraction in read -t. A perl poll of the pipe
+      # waits 0.2 s for the next byte, and the read then takes it.
+      if perl -e 'vec($r = "", 3, 1) = 1; exit(select($r, undef, undef, 0.2) > 0 ? 0 : 1)' &&
+        IFS= read -r -n 1 -d '' -u 3 next; then
         record_key "$next"
         if [ "$next" = "[" ]; then
           sequence=""
