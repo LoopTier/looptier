@@ -881,7 +881,10 @@ mod tests {
             check_exec(&AgentType::Custom, Some("bin/agent")),
             Err(ModelError::ExecRelative)
         );
-        assert_eq!(check_exec(&AgentType::Custom, Some("/bin/true")), Ok(()));
+        assert_eq!(
+            check_exec(&AgentType::Custom, Some("/usr/bin/true")),
+            Ok(())
+        );
         assert_eq!(check_exec(&AgentType::Codex, None), Ok(()));
         assert_eq!(ModelError::ExecRelative.detail(), "exec");
         assert!(same_name("Codex (work)", "codex (WORK)"));

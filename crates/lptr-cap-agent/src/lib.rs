@@ -1069,7 +1069,7 @@ mod tests {
         service
             .add(NewAgent {
                 agent_type: "custom".to_string(),
-                exec: Some("/bin/true".to_string()),
+                exec: Some("/usr/bin/true".to_string()),
                 fields: BTreeMap::new(),
                 ..codex("my-1")
             })
