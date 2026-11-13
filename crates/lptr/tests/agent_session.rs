@@ -1277,19 +1277,86 @@ async fn a_lost_holder_ends_the_attach_with_the_agent_line() {
     );
 }
 
-/// `agent session new` of an agent that ends at once exits 0.
+/// The number of `new` runs that a case of an early end tries.
+///
+/// The agent of the case ends before the client joins, or just after.
+/// A run of the second order prints the end line, and the case tries
+/// again with a new name.
+const EARLY_END_TRIES: usize = 3;
+
+/// Start sessions of the Agent `agent` under a pty until the agent of
+/// one ends before the client joins. Answer the name and the output of
+/// that run.
+///
+/// Each run must exit with code 0, with no error prefix and no line of a
+/// terminal session. A run of the other order prints the end line with
+/// code 0, and the next run starts. The names are `base` and the number
+/// of the run. Every try past [`EARLY_END_TRIES`] fails the case.
+async fn new_until_an_early_end(bench: &Bench, agent: &str, base: &str) -> (String, String) {
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
+    let exited = english.getn1("msg-agent-session-ended-code", "code", 0);
+    let prefix = bench.prefix();
+    let cwd = bench.folder("work").display().to_string();
+    let mut outputs = Vec::new();
+    for run in 1..=EARLY_END_TRIES {
+        let name = format!("{base}{run}");
+        let mut client = bench.pty(&[
+            "agent", "session", "new", &prefix, "--agent", agent, "--cwd", &cwd, "--name", &name,
+        ]);
+        let status = client.wait_exit(WAIT_BOUND).expect("the client ends");
+        let raw = client.raw_text();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the end of the agent exits 0: {raw}"
+        );
+        assert!(!raw.contains("error:"), "no error prefix: {raw}");
+        assert!(
+            !raw.contains("terminal session"),
+            "no line names a terminal session: {raw}"
+        );
+        if raw.contains("ended before the attach") {
+            return (name, raw);
+        }
+        assert!(raw.contains(&exited), "the end line of code 0: {raw}");
+        outputs.push(raw);
+    }
+    panic!("no run ended before the join: {outputs:#?}");
+}
+
+/// The record of the session `name` reads `ended` with no process.
+async fn assert_ended_record(bench: &Bench, name: &str) {
+    assert!(
+        eventually(WAIT_BOUND, || async {
+            bench
+                .row(name)
+                .await
+                .is_some_and(|row| row["state"] == "ended")
+        })
+        .await,
+        "the row of {name} reads ended"
+    );
+    let records = bench.records();
+    let record = records["sessions"]
+        .as_array()
+        .and_then(|sessions| sessions.iter().find(|record| record["name"] == name))
+        .unwrap_or_else(|| panic!("a record of {name}: {records}"));
+    assert!(record.get("process").is_none(), "{record}");
+}
+
+/// `agent session new` of a custom agent that ends at once exits 0 and
+/// names `show` alone.
 ///
 /// The custom Agent `ends-1` runs `/usr/bin/true`. The Controller starts its
-/// session `e1` under a pty, without `-d`. The agent ends before the
-/// client joins its holder session, or just after. The command exits
-/// with code 0 in both orders. Its output holds the line of an ended
-/// Agent session, or the end line with code 0. No line has the error
-/// prefix, and no line names a terminal session. The record of `e1` then
-/// reads `ended` with no process.
+/// session under a pty, without `-d`, until the agent ends before the
+/// client joins (see [`new_until_an_early_end`]). That run exits with code
+/// 0. Its line names the session and `agent session show` for the exit
+/// status. A custom Agent has no resume form, so no line names `agent
+/// session attach`. The record then reads `ended` with no process.
 ///
-/// Falsification: let `agent_attach_error` of `ipc_server.rs` map each
-/// code but `holder_lost` with `terminal_error`. The command then exits 1
-/// with the line of the terminal sessions, and the case goes RED.
+/// Falsification: let `has_resume_form` of `attach/mod.rs` answer true
+/// for the custom type. The line then names `attach`, and the case goes
+/// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_of_an_agent_that_ends_at_once_exits_0() {
     let bench = Bench::start().await;
@@ -1307,47 +1374,66 @@ async fn new_of_an_agent_that_ends_at_once_exits_0() {
         ])
         .await;
     assert_eq!(added.code, 0, "{}", added.stderr);
-    let prefix = bench.prefix();
-    let cwd = bench.folder("work").display().to_string();
-    let mut client = bench.pty(&[
-        "agent", "session", "new", &prefix, "--agent", "ends-1", "--cwd", &cwd, "--name", "e1",
-    ]);
-    let status = client.wait_exit(WAIT_BOUND).expect("the client ends");
-    let raw = client.raw_text();
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "the end of the agent exits 0: {raw}"
-    );
+    let (name, raw) = new_until_an_early_end(&bench, "ends-1", "e").await;
     let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
-    let ended = english.get("error-agent-session-ended");
+    let line = english.get1("msg-agent-session-ended-early", "name", &name);
     assert_eq!(
-        ended,
-        "the agent of this session ended; start it again with: lptr agent session attach"
+        line,
+        format!(
+            "the agent of the session {name} ended before the attach; \
+             read its exit status with: lptr agent session show {name}"
+        )
     );
-    let exited = english.getn1("msg-agent-session-ended-code", "code", 0);
+    assert!(raw.contains(&line), "the line of an early end: {raw}");
     assert!(
-        raw.contains(&ended) || raw.contains(&exited),
-        "a line of an ended Agent session: {raw}"
+        !raw.contains("lptr agent session attach"),
+        "no line names attach for a custom Agent: {raw}"
     );
-    assert!(!raw.contains("error:"), "no error prefix: {raw}");
-    assert!(
-        !raw.contains("terminal session"),
-        "no line names a terminal session: {raw}"
+    assert_ended_record(&bench, &name).await;
+}
+
+/// `agent session new` of a Codex agent that ends at once exits 0 and
+/// names `show` and `attach`.
+///
+/// The Codex Agent `ends-2` runs `/usr/bin/true`, which takes the Codex
+/// flags and ends. The run of an early end exits with code 0. Its line
+/// names the session, `agent session show` for the exit status, and
+/// `agent session attach`: Codex has a resume form. The record then
+/// reads `ended` with no process.
+///
+/// Falsification: let `ended_early_line` of `attach/mod.rs` take the line
+/// without `attach` for every type. The Codex line then lacks `attach`,
+/// and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_of_a_codex_agent_that_ends_at_once_names_attach() {
+    let bench = Bench::start().await;
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            "ends-2",
+            "--type",
+            "codex",
+            "--name",
+            "Codex ends at once",
+            "--exec",
+            "/usr/bin/true",
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    let (name, raw) = new_until_an_early_end(&bench, "ends-2", "c").await;
+    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
+    let line = english.get1("msg-agent-session-ended-early-resume", "name", &name);
+    assert_eq!(
+        line,
+        format!(
+            "the agent of the session {name} ended before the attach; \
+             read its exit status with: lptr agent session show {name}; \
+             start it again with: lptr agent session attach {name}"
+        )
     );
-    assert!(
-        eventually(WAIT_BOUND, || async {
-            bench
-                .row("e1")
-                .await
-                .is_some_and(|row| row["state"] == "ended")
-        })
-        .await,
-        "the row of e1 reads ended"
-    );
-    let record = bench.records()["sessions"][0].clone();
-    assert_eq!(record["name"], "e1", "{record}");
-    assert!(record.get("process").is_none(), "{record}");
+    assert!(raw.contains(&line), "the line of an early end: {raw}");
+    assert_ended_record(&bench, &name).await;
 }
 
 /// An attach under a holder of another version prints the line of the

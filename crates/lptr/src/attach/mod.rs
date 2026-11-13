@@ -37,8 +37,9 @@ use std::time::Duration;
 use lptr_cap_terminal::config::{KEY_DETACH_KEYS, TerminalConfig};
 use lptr_cap_terminal::session_msg::{self, SessionMsg};
 use lptr_ipc::{
-    AgentSessionAttachParams, AgentSessionNewParams, AgentSessionResumed, CMD_AGENT_SESSION_ATTACH,
-    CMD_AGENT_SESSION_NEW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_NEW, ERR_SESSION_ENDED,
+    AgentSessionAttachParams, AgentSessionNewParams, AgentSessionParams, AgentSessionResumed,
+    AgentSessionShowResult, CMD_AGENT_SESSION_ATTACH, CMD_AGENT_SESSION_NEW,
+    CMD_AGENT_SESSION_SHOW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_NEW, ERR_SESSION_ENDED,
     EXIT_CODE_ERROR, EXIT_CODE_STOPPED, ServerMsg, TerminalAttachParams, TerminalNewParams,
     decode_body, encode_body,
 };
@@ -319,8 +320,9 @@ enum Outcome {
 ///
 /// The agent of a new Agent session can end before the client joins. The
 /// Service then answers `session_ended`. That session ran to its end. The
-/// command prints the line without the error prefix and gives the code 0.
-/// An attach to an existing session keeps the error and the code 1.
+/// command prints the line of [`ended_early_line`] without the error
+/// prefix and gives the code 0. An attach to an existing session keeps
+/// the error and the code 1.
 pub async fn run(
     cat: &Catalog,
     data_dir: &Path,
@@ -346,6 +348,8 @@ pub async fn run(
     let reads_resumed = target.reads_resumed();
     let starts_agent_session = target.starts_agent_session();
     let point_value = point.map(|point| point.value.clone());
+    // The line of an early end reads the session on the same Point.
+    let show_route = (point_value.clone(), network.clone());
     let (cmd, params) = target.request(point_value, network, Some((cols, rows)), false);
     let params = match params {
         Ok(params) => params,
@@ -363,9 +367,12 @@ pub async fn run(
     let mut log = EventLog::open();
 
     // The start of the attach: the session starts, then the client joins.
+    let mut started_id = None;
     let joined = async {
         let resumed = if reads_resumed {
-            wait_resumed(&mut server).await?.resumed
+            let answer = wait_resumed(&mut server).await?;
+            started_id = Some(answer.id);
+            answer.resumed
         } else {
             false
         };
@@ -380,7 +387,10 @@ pub async fn run(
         Ok(joined) => joined,
         Err(error) => {
             if starts_agent_session && ended_before_join(&error) {
-                eprint_line(cat.render_client_error(&error));
+                let (point, network) = show_route;
+                let line =
+                    ended_early_line(cat, data_dir, point, network, started_id.as_deref()).await;
+                eprint_line(line);
                 return 0;
             }
             let code = report(cat, &error);
@@ -1004,6 +1014,63 @@ fn ended_before_join(error: &ClientError) -> bool {
     matches!(error, ClientError::IpcError(error) if error.code == ERR_SESSION_ENDED)
 }
 
+/// The line of a new Agent session whose agent ended before the join.
+///
+/// The line names `agent session show` for the exit status. It names
+/// `attach` only when the type of the Agent has a resume form. A `show`
+/// of the session `id` on the same Point reads the name and the type. A
+/// failed read gives the line without `attach`, with the ID selector. A
+/// missing ID gives the line with the placeholder `<name>`.
+async fn ended_early_line(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: Option<String>,
+    network: Option<String>,
+    id: Option<&str>,
+) -> String {
+    let Some(id) = id else {
+        return cat.get1(ENDED_EARLY, "name", "<name>");
+    };
+    let selector = format!("${id}");
+    let shown = async {
+        let params = AgentSessionParams {
+            point,
+            session: selector.clone(),
+            network,
+        };
+        let body = encode_body(&params).ok()?;
+        let reply = client::call_with_params(data_dir, CMD_AGENT_SESSION_SHOW, &body)
+            .await
+            .ok()??;
+        decode_body::<AgentSessionShowResult>(&reply).ok()
+    };
+    match shown.await {
+        Some(shown) => {
+            let key = if has_resume_form(&shown.session.agent_type) {
+                ENDED_EARLY_RESUME
+            } else {
+                ENDED_EARLY
+            };
+            cat.get1(key, "name", &visible_one_line(&shown.session.name))
+        }
+        None => cat.get1(ENDED_EARLY, "name", &format!("'{selector}'")),
+    }
+}
+
+/// The line of an early end for a type without a resume form.
+const ENDED_EARLY: &str = "msg-agent-session-ended-early";
+
+/// The line of an early end for a type with a resume form.
+const ENDED_EARLY_RESUME: &str = "msg-agent-session-ended-early-resume";
+
+/// Whether the Agent type of the word `agent_type` has a resume form.
+///
+/// A custom Agent and a type that this build does not know have none.
+fn has_resume_form(agent_type: &str) -> bool {
+    let agent_type = lptr_cap_agent::model::AgentType::from_word(agent_type);
+    lptr_cap_agent::launch::table(&agent_type).is_some_and(|table| table.resume.is_some())
+}
+
 /// Print one failure and return its exit code.
 ///
 /// A Service that stops under the attach gives the stopped code. Every
@@ -1078,6 +1145,37 @@ mod tests {
         assert!(!ended_before_join(&error("session_not_found")));
         assert!(!ended_before_join(&error("holder_lost")));
         assert!(!ended_before_join(&ClientError::ServiceStopped));
+    }
+
+    /// The line of an early end names `attach` only for a type with a
+    /// resume form.
+    ///
+    /// Codex, Claude Code, Pi, and OpenCode have a resume form. A custom
+    /// Agent and a type word that this build does not know have none. The
+    /// line without `attach` still names `show`.
+    ///
+    /// Falsification: let `has_resume_form` answer true for each known
+    /// type table. The custom row then names `attach`, and the test goes
+    /// RED.
+    #[test]
+    fn the_early_end_line_names_attach_for_a_resume_form_alone() {
+        for word in ["codex", "claude", "pi", "opencode"] {
+            assert!(has_resume_form(word), "{word}");
+        }
+        assert!(!has_resume_form("custom"));
+        assert!(!has_resume_form("later-type"));
+        let english = Catalog::load(&["en".parse().expect("a tag")]);
+        let plain = english.get1(ENDED_EARLY, "name", "e1");
+        assert!(
+            plain.contains("lptr agent session show e1") && !plain.contains("session attach"),
+            "{plain}"
+        );
+        let resume = english.get1(ENDED_EARLY_RESUME, "name", "e1");
+        assert!(
+            resume.contains("lptr agent session show e1")
+                && resume.contains("lptr agent session attach e1"),
+            "{resume}"
+        );
     }
 
     /// The attach wait on a silent Service ends at the terminal deadline.
