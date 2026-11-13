@@ -1279,7 +1279,7 @@ async fn a_lost_holder_ends_the_attach_with_the_agent_line() {
 
 /// `agent session new` of an agent that ends at once exits 0.
 ///
-/// The custom Agent `ends-1` runs `/bin/true`. The Controller starts its
+/// The custom Agent `ends-1` runs `/usr/bin/true`. The Controller starts its
 /// session `e1` under a pty, without `-d`. The agent ends before the
 /// client joins its holder session, or just after. The command exits
 /// with code 0 in both orders. Its output holds the line of an ended
@@ -1303,7 +1303,7 @@ async fn new_of_an_agent_that_ends_at_once_exits_0() {
             "--name",
             "Ends at once",
             "--exec",
-            "/bin/true",
+            "/usr/bin/true",
         ])
         .await;
     assert_eq!(added.code, 0, "{}", added.stderr);

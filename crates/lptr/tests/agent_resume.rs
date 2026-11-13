@@ -69,8 +69,19 @@ fn field_folder(bench: &Bench, agent: &str, name: &str) -> PathBuf {
 /// Add the Agent of one type, start its session with `-d`, and wait
 /// until its fake agent is ready.
 async fn start(bench: &Bench, kind: FakeType) {
+    add(bench, kind).await;
+    start_added(bench, kind).await;
+}
+
+/// Add the Agent of one type.
+async fn add(bench: &Bench, kind: FakeType) {
+    bench.add(&agent_of(kind), kind, Hup::Default).await;
+}
+
+/// Start the session of an added Agent of one type with `-d`, and wait
+/// until its fake agent is ready.
+async fn start_added(bench: &Bench, kind: FakeType) {
     let agent = agent_of(kind);
-    bench.add(&agent, kind, Hup::Default).await;
     bench
         .new_detached(&agent, &session_of(kind), &work_of(bench, kind))
         .await;
@@ -277,8 +288,10 @@ async fn each_type_stores_its_native_id() {
     let later = "2099-01-01T00:00:00.000Z";
     let later_millis = 4_070_908_800_000;
     for kind in STORE_TYPES {
+        // The 3 s count from the start of the session, not from the add.
+        add(&bench, kind).await;
         let started_at = Instant::now();
-        start(&bench, kind).await;
+        start_added(&bench, kind).await;
         let session = session_of(kind);
         let own = own_native_id(&bench, kind);
         plant(

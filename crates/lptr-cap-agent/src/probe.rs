@@ -410,6 +410,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
+    /// The variable that makes a fake exit at once. A case starts a fake
+    /// with it before a timed step. macOS checks a new script at its first
+    /// start, and those checks wait in one queue.
+    const WARM_VAR: &str = "LPTR_TEST_WARM";
+
     /// A folder with fake agents and the record file of their calls.
     struct Fakes {
         dir: tempfile::TempDir,
@@ -437,10 +442,12 @@ mod tests {
         /// The fake records its arguments, its working folder, and the
         /// first line of its stdin. It sleeps `sleep` seconds in a child
         /// process and records the ID of that child. It then prints
-        /// `fake <name> 1.0` and exits with `code`.
+        /// `fake <name> 1.0` and exits with `code`. With the variable
+        /// [`WARM_VAR`] set, the fake exits 0 at once and records nothing.
         fn write_at(&self, path: &Path, name: &str, code: i32, sleep: u32, mode: u32) {
             let script = format!(
                 "#!/bin/sh\n\
+                 [ -n \"${{{WARM_VAR}-}}\" ] && exit 0\n\
                  printf '%s\\n' \"call:$*\" >> '{record}'\n\
                  pwd > '{cwd}'\n\
                  if read -r line; then printf '%s\\n' \"$line\" > '{stdin}'; else echo eof > '{stdin}'; fi\n\
@@ -465,6 +472,16 @@ mod tests {
             let path = self.path(name);
             self.write_at(&path, name, code, sleep, mode);
             path
+        }
+
+        /// Start one fake once with [`WARM_VAR`]. It exits 0 at once.
+        fn warm(&self, path: &Path) {
+            let status = std::process::Command::new(path)
+                .env(WARM_VAR, "1")
+                .stdin(std::process::Stdio::null())
+                .status()
+                .expect("the fake starts");
+            assert!(status.success(), "the first start of the fake: {status}");
         }
 
         /// A search over this folder alone, with no home.
@@ -719,13 +736,15 @@ mod tests {
     /// The probes of one list run at the same time.
     ///
     /// Three fakes sleep 2 s each. The list ends inside one bound, not
-    /// after three sleeps.
+    /// after three sleeps. Each fake starts once before the timed list.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_probes_of_a_list_run_at_the_same_time() {
         let fakes = Fakes::new();
         for name in ["codex", "claude", "pi"] {
-            fakes.write(name, 0, 2, 0o755);
+            let path = fakes.write(name, 0, 2, 0o755);
+            fakes.warm(&path);
         }
+        assert!(fakes.calls().is_empty(), "a first start records no call");
         let start = Instant::now();
         let results = probe_all(
             vec![

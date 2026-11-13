@@ -606,11 +606,23 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CEILING_DIRECTORIES=
     }
 
     /// The folder of a fake git under `root`, and its call file.
+    ///
+    /// The fake starts once before the case, and its two record files
+    /// then go. macOS checks a new script at its first start. That check
+    /// can take longer than the short bound of a case.
     fn fake_git(root: &Path) -> (PathBuf, PathBuf) {
         let bin = root.join("fake-bin");
         std::fs::create_dir(&bin).expect("the fake folder");
-        write_script(&bin.join("git"), &FAKE_GIT.replace("@HERE@", &quoted(&bin)));
+        let git = bin.join("git");
+        write_script(&git, &FAKE_GIT.replace("@HERE@", &quoted(&bin)));
+        let warm = std::process::Command::new(&git)
+            .args(["-C", "/", "warm"])
+            .status()
+            .expect("the fake git starts");
+        assert!(warm.success(), "the first start of the fake git: {warm}");
         let calls = bin.join("calls");
+        std::fs::remove_file(&calls).expect("the call line of the first start goes");
+        std::fs::remove_file(bin.join("locales")).expect("the locale line of the first start goes");
         (bin, calls)
     }
 

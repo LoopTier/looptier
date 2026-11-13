@@ -557,6 +557,15 @@ async fn an_absent_git_names_itself() {
         .expect("the fake git writes");
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
         .expect("the fake git mode");
+    // macOS checks a new script at its first start. That check can take
+    // longer than the short bounds, so the fake starts once here. No hang
+    // mark exists yet, so the start writes no file.
+    let warm = std::process::Command::new(&fake)
+        .args(["-C", "/", "warm"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("the fake git starts");
+    assert!(warm.success(), "the first start of the fake git: {warm}");
     set_path(&bench, &hanging);
     bench
         .fixture

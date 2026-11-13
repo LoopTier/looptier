@@ -8,7 +8,8 @@
 //! layout of its type. It then sets its pty raw, prints `ready`, and reads
 //! one byte at a time. Each byte goes to `keys.txt` as two hex digits.
 //! `key-times.txt` holds the same digits with the time of the read in
-//! seconds, from `EPOCHREALTIME` of bash 5. A CR prints the line that it
+//! seconds. bash 5 takes that time from `EPOCHREALTIME`; a shell without
+//! it takes the time from perl. A CR prints the line that it
 //! read. The interrupt key of its type prints `interrupted`. The OpenCode
 //! script takes a lone Esc as the first half: it prints `esc again to
 //! interrupt`, and a second lone Esc within 5 s prints `interrupted`. Two
@@ -33,13 +34,20 @@
 //!
 //! The scripts run under `/bin/bash`. A `read -n` of bash on a terminal
 //! turns CR into LF and turns the signal keys on. The script thus reads
-//! its keys from a pipe of `cat`, one byte at a time. It uses
+//! its keys from a pipe of a reader process, one byte at a time. It uses
 //! `read -n 1 -d ''` in place of `read -N 1`, so bash 3.2 of macOS reads
-//! them too. The read of the byte after an Esc has a bound of 0.2 s.
-//! bash 3.2 takes whole seconds for that bound, and its `$!` of a process
-//! substitution is unverified. bash 3.2 has no `EPOCHREALTIME`, so its
-//! key times are empty. Its store time is then the next whole second. The
-//! Mac phase of the iteration checks the fixture there.
+//! them too. The script waits up to 0.2 s for the byte after an Esc.
+//! bash 3.2 refuses a fraction in `read -t`, so a perl poll of the pipe
+//! does that wait, and a read with no bound then takes the byte. The
+//! `$!` of a process substitution in bash 3.2 is unverified.
+//!
+//! The reader of bash 5 is `cat`, and bash takes each key time from
+//! `EPOCHREALTIME`. bash 3.2 has no `EPOCHREALTIME`. Its reader is then
+//! a perl process: it writes the time of each byte with `Time::HiRes`,
+//! and it then passes the byte on. One perl process serves every key, so
+//! a large prompt starts no process per byte. The store time of bash 3.2
+//! is the next whole second. The Mac phase of the iteration checks the
+//! fixture there.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -163,6 +171,10 @@ impl FakeAgent {
 
     /// Write the script `name` of one type with one SIGHUP rule, mode
     /// 0755, and answer its path.
+    ///
+    /// The script then starts once with `--version`, which writes no
+    /// file. macOS checks a new script at its first start, and those
+    /// checks wait in one queue. A timed step of a case thus pays no check.
     pub fn write(&self, name: &str, kind: FakeType, hup: Hup) -> PathBuf {
         let path = self.bin.path().join(name);
         let state = self.state_of(name);
@@ -182,6 +194,13 @@ impl FakeAgent {
         std::fs::write(&path, script).expect("the script writes");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("the mode applies");
+        let warm = Command::new(&path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .expect("the script starts");
+        assert!(warm.success(), "the first start of {name}: {warm}");
         path
     }
 
@@ -271,7 +290,8 @@ impl FakeAgent {
     }
 
     /// Every key that a script read, with the time of its read in
-    /// seconds. A shell without `EPOCHREALTIME` gives no time.
+    /// seconds. bash 5 or the perl reader of the script writes each time.
+    /// A line without a time gives none.
     pub fn key_times(&self, name: &str) -> Vec<(String, Option<f64>)> {
         std::fs::read_to_string(self.state_of(name).join("key-times.txt"))
             .unwrap_or_default()
@@ -869,8 +889,22 @@ if [ -z "$resume" ] && [ ! -f "$state/no-store" ]; then
 fi
 stty raw -echo
 # A read of bash with -n turns the terminal back to CR as LF and to the
-# signal keys. A pipe from cat keeps every byte raw.
-exec 3< <(exec cat)
+# signal keys. A pipe from a reader keeps every byte raw. bash 5 takes the
+# time of each read from EPOCHREALTIME. bash 3.2 has no EPOCHREALTIME. A
+# perl reader then writes the time of each byte with Time::HiRes. It then
+# passes the byte on.
+if [ -n "${EPOCHREALTIME-}" ]; then
+  clock=bash
+  exec 3< <(exec cat)
+else
+  clock=perl
+  exec 3< <(exec perl -MTime::HiRes=time -e '
+    open(my $times, ">>", $ARGV[0]) or exit 1;
+    while (sysread(STDIN, my $byte, 1)) {
+      syswrite($times, sprintf("%02x %.6f\n", ord($byte), time));
+      syswrite(STDOUT, $byte) or last;
+    }' "$state/key-times.txt")
+fi
 reader=$!
 trap 'kill "$reader" 2>/dev/null' EXIT
 # The key files stay open, so a read of many keys opens no file per key.
@@ -886,16 +920,23 @@ line=""
 paste=0
 ctrl_d=0
 esc_at=""
+# bash 3.2 gives a byte over 0x7f as a negative number. The mask keeps
+# the low eight bits, so both shells write the same two digits.
 record_key() {
-  printf '%02x\n' "'$1" >&4
-  printf '%02x %s\n' "'$1" "${EPOCHREALTIME-}" >&5
+  printf -v code '%d' "'$1"
+  code=$((code & 255))
+  printf '%02x\n' "$code" >&4
+  if [ "$clock" = bash ]; then printf '%02x %s\n' "$code" "$EPOCHREALTIME" >&5; fi
 }
 while IFS= read -r -n 1 -d '' -u 3 key; do
   record_key "$key"
   if [ "$key" != $'\x04' ]; then ctrl_d=0; fi
   case "$key" in
     $'\x1b')
-      if IFS= read -r -n 1 -d '' -t 0.2 -u 3 next; then
+      # bash 3.2 takes no fraction in read -t. A perl poll of the pipe
+      # waits 0.2 s for the next byte, and the read then takes it.
+      if perl -e 'vec($r = "", 3, 1) = 1; exit(select($r, undef, undef, 0.2) > 0 ? 0 : 1)' &&
+        IFS= read -r -n 1 -d '' -u 3 next; then
         record_key "$next"
         if [ "$next" = "[" ]; then
           sequence=""

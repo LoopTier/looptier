@@ -99,7 +99,7 @@ async fn answers(fixture: &mut ExecFixture, stream_id: u32) -> Vec<(usize, Agent
 
 /// Plant a registry of `count` custom entries in the data folder.
 ///
-/// The executable is `/bin/true`, so each probe checks the path and runs
+/// The executable is `/usr/bin/true`, so each probe checks the path and runs
 /// nothing.
 fn plant_entries(fixture: &ExecFixture, count: usize) {
     let agents: Vec<serde_json::Value> = (0..count)
@@ -108,7 +108,7 @@ fn plant_entries(fixture: &ExecFixture, count: usize) {
                 "id": format!("agent-{index:04}"),
                 "type": "custom",
                 "name": format!("Agent number {index}"),
-                "exec": "/bin/true",
+                "exec": "/usr/bin/true",
                 "created": 1_761_955_200u64,
             })
         })

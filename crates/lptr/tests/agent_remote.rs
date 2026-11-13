@@ -497,7 +497,7 @@ async fn lan_the_logs_hold_no_argument_and_no_env_value() {
                 "--name",
                 "Name-s1-only",
                 "--exec",
-                "/bin/true",
+                "/usr/bin/true",
                 "--arg",
                 "secret-arg-7",
                 "--env",
@@ -577,7 +577,7 @@ async fn lan_a_long_list_and_an_error_line_equal_the_local_form() {
                 "id": format!("agent-{index:04}"),
                 "type": "custom",
                 "name": format!("Agent number {index}"),
-                "exec": "/bin/true",
+                "exec": "/usr/bin/true",
                 "created": 1_761_955_200u64,
             })
         })

@@ -1546,7 +1546,7 @@ async fn an_old_range_refuses_a_program() {
         kind: Some(KIND_AGENT.to_string()),
         agent: Some("codex-work".to_string()),
         program: Some(PaneProgram {
-            path: "/bin/true".to_string(),
+            path: "/usr/bin/true".to_string(),
             args: Vec::new(),
             env: Vec::new(),
         }),
