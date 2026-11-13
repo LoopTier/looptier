@@ -194,6 +194,73 @@ async fn send_one_line_reaches_the_agent() {
     assert_eq!(control.detach(), Some(0));
 }
 
+/// A one-line prompt to Codex takes the paste form.
+///
+/// `send <point> task-1 "run the tests"` to a Codex session exits 0
+/// within 5 s and prints the byte count 26. `keys.txt` holds the start
+/// marker, the bytes of the text, the end marker, and `0d`, and nothing
+/// else. The fake agent prints the line once. An empty prompt then sends
+/// `0d` alone, with no paste markers.
+///
+/// Falsification: set `paste_always` of the Codex key table in
+/// `launch.rs` to false. `keys.txt` then holds no markers, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codex_prompt_of_one_line_uses_the_paste_form() {
+    let bench = Bench::start().await;
+    start(&bench, "codex-1", FakeType::Codex, "task-1").await;
+    let prefix = bench.prefix();
+
+    let (sent, took) = timed(
+        &bench,
+        &[
+            "agent",
+            "session",
+            "send",
+            &prefix,
+            "task-1",
+            "run the tests",
+        ],
+    )
+    .await;
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+    assert!(took < COMMAND_BOUND, "the send took {took:?}");
+    assert_eq!(sent.stdout_text().trim(), "sent 26 bytes");
+    let mut want = pasted(b"run the tests");
+    assert!(
+        wait_until(WAIT_BOUND, || bench.fakes.keys("codex-1") == want),
+        "the keys: {:?}",
+        bench.fakes.keys("codex-1")
+    );
+    assert!(
+        wait_until(WAIT_BOUND, || bench
+            .fakes
+            .printed("codex-1")
+            .contains(&"line run the tests".to_string())),
+        "the agent reads one prompt: {:?}",
+        bench.fakes.printed("codex-1")
+    );
+
+    let (empty, _) = timed(&bench, &["agent", "session", "send", &prefix, "task-1", ""]).await;
+    assert_eq!(empty.code, 0, "{}", empty.stderr);
+    assert_eq!(empty.stdout_text().trim(), "sent 1 byte");
+    want.push("0d".to_string());
+    assert!(
+        wait_until(WAIT_BOUND, || bench.fakes.keys("codex-1") == want),
+        "the empty prompt sends Enter alone: {:?}",
+        bench.fakes.keys("codex-1")
+    );
+    let printed = bench.fakes.printed("codex-1");
+    assert_eq!(
+        printed
+            .iter()
+            .filter(|line| *line == "line run the tests")
+            .count(),
+        1,
+        "the agent printed the line once: {printed:?}"
+    );
+}
+
 /// A prompt from the standard input takes the paste form.
 ///
 /// For each type, `send --stdin` with three lines gives the start marker,
@@ -770,8 +837,8 @@ fn holds(bytes: &[u8], text: &str) -> bool {
 /// The fake agent got the argument and the variable, so both were in
 /// use. No log line holds the prompt, the argument, the value, or the
 /// native ID of the session. The debug log holds one line each for the
-/// start, the send, the interrupt, and the end. The send line names 14
-/// bytes: the prompt and the Enter key.
+/// start, the send, the interrupt, and the end. The send line names 26
+/// bytes: Codex takes the prompt in the paste form, then the Enter key.
 ///
 /// `agent-sessions.json` has mode 0600 while the session runs. It holds
 /// the native ID, and it holds no prompt, no argument, and no value. No
@@ -832,7 +899,7 @@ async fn no_log_line_holds_the_prompt_or_the_arguments() {
         .on_controller(&["agent", "session", "send", &prefix, "task-1", PROMPT])
         .await;
     assert_eq!(sent.code, 0, "{}", sent.stderr);
-    assert_eq!(sent.stdout_text().trim(), "sent 14 bytes");
+    assert_eq!(sent.stdout_text().trim(), "sent 26 bytes");
     let interrupted = bench
         .on_controller(&["agent", "session", "interrupt", &prefix, "task-1"])
         .await;
@@ -888,7 +955,7 @@ async fn no_log_line_holds_the_prompt_or_the_arguments() {
         assert_eq!(lines.len(), count, "{what}: {lines:?}");
     }
     let send_line = &sink.lines_with("agent session send")[0];
-    assert!(send_line.contains("bytes=14"), "{send_line}");
+    assert!(send_line.contains("bytes=26"), "{send_line}");
     assert!(sink.lines_with("agent session resume").is_empty());
 
     // The files of the two data folders.
