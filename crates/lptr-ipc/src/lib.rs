@@ -66,8 +66,8 @@ pub const EXIT_CODE_ERROR: i32 = 1;
 /// written by hand. It reads `params` and `body` into an owner that
 /// wipes its bytes at its drop. It does so as each field arrives. A
 /// message that fails later in the decode thus drops no plain copy. The
-/// decode takes the forms of the derived decode: a map with the `type`
-/// tag, and an array with the tag first.
+/// decode takes the two forms of the derived decode. They are a map with
+/// the `type` tag and an array with the tag first.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum ClientMsg {
