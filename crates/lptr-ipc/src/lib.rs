@@ -63,10 +63,11 @@ pub const EXIT_CODE_ERROR: i32 = 1;
 /// A message from the client to the service.
 ///
 /// The `params` of a request can hold a key. The decode is therefore
-/// written by hand: it reads `params` and `body` into an owner that
-/// wipes its bytes at its drop, as each field arrives. A message that
-/// fails later in the decode thus drops no plain copy. The wire form is
-/// the one of the derived decode: a map with the `type` tag.
+/// written by hand. It reads `params` and `body` into an owner that
+/// wipes its bytes at its drop. It does so as each field arrives. A
+/// message that fails later in the decode thus drops no plain copy. The
+/// decode takes the forms of the derived decode: a map with the `type`
+/// tag, and an array with the tag first.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum ClientMsg {
@@ -5006,9 +5007,9 @@ mod tests {
     /// of the derived decode, for good and for bad messages.
     ///
     /// The inputs cover the map form in two field orders, an unknown
-    /// field, each missing field, a duplicate field, a wrong tag, the
-    /// text and array forms of the params, a long params, and the array
-    /// form of the envelope. The outcome and the error text must match.
+    /// field, and each missing field. They also cover a duplicate field,
+    /// a wrong tag, and the text, array, and long forms of the params.
+    /// The array form of the envelope is a case too. The outcome and the error text must match.
     /// For a bad `v`, only the failure must match.
     ///
     /// Falsification: let the map form of the hand-written decode accept

@@ -65,9 +65,9 @@ unsafe fn holds_key(block: *const u8, size: usize) -> bool {
 // same arguments and returns its answer. The system allocator holds the
 // contract of `GlobalAlloc`. The search in `dealloc` reads the block
 // before its release, allocates nothing, takes no lock, and never
-// panics. `realloc` keeps the method of the trait: it allocates, copies,
-// and frees through the two methods here, so the search sees the old
-// block too.
+// panics. `realloc` keeps the method of the trait. That method
+// allocates, copies, and frees through the two methods here. The search
+// thus sees the old block too.
 unsafe impl GlobalAlloc for Scanning {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller holds the contract of `alloc` for `layout`.
@@ -106,7 +106,7 @@ struct Served {
 /// Serve the framed request `bytes` on a real daemon with the arm on.
 ///
 /// The arm starts before the server reads the request. It ends after
-/// the task of the connection ended: the task holds a clone of the
+/// the task of the connection ended. The task holds a clone of the
 /// daemon, so the count of the clones shows its end.
 fn serve_armed(bytes: Vec<u8>) -> Served {
     let _one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
