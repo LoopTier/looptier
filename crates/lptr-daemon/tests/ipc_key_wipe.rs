@@ -1,4 +1,5 @@
-//! No plain copy of a login key is freed by the IPC server.
+//! No plain copy of a login key or a join secret is freed by the IPC
+//! server.
 //!
 //! A scanning allocator serves this test binary alone. While a test arms
 //! it, each freed block is searched for the key of the test. A block
@@ -6,8 +7,8 @@
 //! wiped. A wiped owner zeroes its bytes before the release, so the
 //! search does not find them.
 //!
-//! Each case sends one login request through the IPC server of a real
-//! daemon, and reads the answer. The client half builds its bytes before
+//! Each case sends one login or add request through the IPC server of a
+//! real daemon, and reads the answer. The client half builds its bytes before
 //! the arm and keeps them until after it. Only the server can thus free
 //! a copy of the key in the armed window.
 //!
@@ -24,12 +25,14 @@ use std::time::{Duration, Instant};
 use lptr_daemon::Daemon;
 use lptr_daemon::ipc_server::IpcServer;
 use lptr_ipc::{
-    CMD_NETWORK_LOGIN, ClientMsg, ERR_INVALID_PARAMS, ERR_UNKNOWN_NETWORK, NetworkLoginParams,
+    CMD_NETWORK_ADD, CMD_NETWORK_LOGIN, ClientMsg, ERR_INVALID_PARAMS, ERR_JOIN_FAILED,
+    ERR_UNKNOWN_NETWORK, IpcError, NetworkAddExtraParams, NetworkAddParams, NetworkLoginParams,
     PROTOCOL_VERSION, ServerMsg, decode_frame, encode_body, encode_frame,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The login key of every case. No other value of the process holds it.
+/// The login key or join secret of every case. No other value of the
+/// process holds it.
 const KEY: &str = "wipe-probe-key-5c1e7a93d0b4f";
 
 /// Whether the allocator searches the freed blocks.
@@ -183,17 +186,32 @@ fn holds(bytes: &[u8]) -> bool {
     bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes())
 }
 
-/// The code of the error final in `reply`.
-fn error_code(reply: &[u8]) -> String {
+/// The error of the error final in `reply`.
+fn error_final(reply: &[u8]) -> IpcError {
     let (msg, _): (ServerMsg, usize) = decode_frame(reply).expect("the reply is one frame");
     match msg {
         ServerMsg::Final {
             ok: false,
             error: Some(error),
             ..
-        } => error.code,
+        } => error,
         other => panic!("an error final: {other:?}"),
     }
+}
+
+/// The code of the error final in `reply`.
+fn error_code(reply: &[u8]) -> String {
+    error_final(reply).code
+}
+
+/// A framed request of `cmd` with the encoded `params`.
+fn framed_request(cmd: &str, params: Vec<u8>) -> Vec<u8> {
+    encode_frame(&ClientMsg::Request {
+        v: PROTOCOL_VERSION,
+        cmd: cmd.to_string(),
+        params,
+    })
+    .expect("the request encodes")
 }
 
 /// The scan finds a plain copy of the key at its release.
@@ -303,4 +321,85 @@ fn the_params_of_a_whole_login_are_wiped_at_their_release() {
     let served = serve_armed(bytes);
     assert_eq!(error_code(&served.reply), ERR_UNKNOWN_NETWORK);
     assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// An add with the secret before a missing `name` frees no plain copy.
+///
+/// The envelope is whole. Its params hold the type and the secret, and
+/// no `name`. The decode of the params fails after the secret came, on
+/// the required field. The answer is `invalid_params`. No freed block
+/// holds the secret.
+///
+/// Falsification: decode the add params with the derived decode. Its
+/// local of the secret is plain, the error frees it, and the count goes
+/// RED.
+#[test]
+fn a_secret_before_a_missing_name_leaves_no_plain_copy() {
+    let mut params = Vec::new();
+    ciborium::into_writer(
+        &ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("type".to_string()),
+                ciborium::Value::Text("easytier".to_string()),
+            ),
+            (
+                ciborium::Value::Text("secret".to_string()),
+                ciborium::Value::Text(KEY.to_string()),
+            ),
+        ]),
+        &mut params,
+    )
+    .expect("the params encode");
+    let bytes = framed_request(CMD_NETWORK_ADD, params);
+    assert!(holds(&bytes), "the request holds the secret");
+    let served = serve_armed(bytes);
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// The secret of a whole add is freed only in a wiped form.
+///
+/// The add decodes and passes every check of the Service. The Service
+/// adds the profile, writes the secret file, and hands the secret to
+/// the join. The network ID holds a NUL byte, so the EasyTier join
+/// refuses it before it reads the secret. A build without the EasyTier
+/// stack refuses the type at the same point. The Service then rolls the
+/// profile back and scrubs the error. The answer is `join_failed`, and
+/// no freed block holds the secret. The case thus covers the secret
+/// from the decode to its last use in the Service.
+///
+/// What it cannot see: the copies of a join that starts a node. The
+/// stack code makes those copies, outside the Service.
+///
+/// Falsification: give the join thread a plain copy of the secret, as
+/// the old code did. The thread frees that copy at its end, and the
+/// count goes RED.
+#[test]
+fn the_secret_of_a_whole_add_is_wiped_at_its_release() {
+    let params = encode_body(&NetworkAddParams {
+        network_type: "easytier".to_string(),
+        name: "wipe-net".to_string(),
+        secret: Some(KEY.to_string()),
+        params: Some(NetworkAddExtraParams {
+            control_server: None,
+            hostname: None,
+            network_id: Some("wipe\0net".to_string()),
+            peer: None,
+            peers: Some(vec!["tcp://127.0.0.1:9".to_string()]),
+            address: None,
+        }),
+    })
+    .expect("the params encode");
+    let bytes = framed_request(CMD_NETWORK_ADD, params);
+    assert!(holds(&bytes), "the request holds the secret");
+    let served = serve_armed(bytes);
+    let error = error_final(&served.reply);
+    assert_eq!(error.code, ERR_JOIN_FAILED, "{error:?}");
+    let detail = error.args.get("detail").cloned().unwrap_or_default();
+    assert!(
+        detail.contains("NUL") || detail.contains("unknown network"),
+        "the join refused the add: {detail}"
+    );
+    assert!(!detail.contains(KEY), "the detail holds no secret");
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
 }
