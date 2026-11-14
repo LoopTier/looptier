@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use crate::holder::job::{EndCell, ResultCell, StopSignal};
+use crate::holder::job::{EndCell, JobParts, PauseSignal, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
 use crate::holder::socket::{SESSION_CHANGED_VERSION, WATCH_LAGGED_VERSION};
 use crate::holder::state::{ChildState, EphemeralState, RunningChild, TableState};
@@ -126,6 +126,8 @@ pub(crate) struct ChildEntry {
     pub result: Option<Arc<ResultCell>>,
     /// The end of the child, for a `child_stop`.
     pub ended: EndCell,
+    /// The pause of the child for a restart in place.
+    pub pause: PauseSignal,
     /// The process group and the pipe descriptors of the child while it
     /// runs, for the holder state document. The job owns the pipes.
     pub running: Option<RunningChild>,
@@ -146,10 +148,14 @@ impl ChildEntry {
         }
     }
 
-    /// The parts that the job task of this child holds: the ask for its
-    /// end, its result, and its end cell.
-    pub(crate) fn task_parts(&self) -> (StopSignal, Option<Arc<ResultCell>>, EndCell) {
-        (self.stop.clone(), self.result.clone(), self.ended.clone())
+    /// The parts that the job task of this child holds.
+    pub(crate) fn task_parts(&self) -> JobParts {
+        JobParts {
+            stop: self.stop.clone(),
+            pause: self.pause.clone(),
+            result: self.result.clone(),
+            ended: self.ended.clone(),
+        }
     }
 
     /// Build a child from the holder state document.
@@ -167,6 +173,7 @@ impl ChildEntry {
             stop: StopSignal::new(),
             result: saved.result.as_mut().map(ResultCell::import),
             ended,
+            pause: PauseSignal::new(),
             running: saved.running,
         }
     }
@@ -330,6 +337,33 @@ impl SessionTable {
         self.handles = saved.handles.into_iter().collect();
         self.last_pane = saved.last_pane;
         self.ended = saved.ended;
+    }
+
+    /// The pause signals of every exec child that runs, for the quiesce of
+    /// a restart in place.
+    pub fn pause_signals(&self) -> Vec<PauseSignal> {
+        self.sessions
+            .values()
+            .flat_map(|entry| entry.children.values())
+            .chain(self.ephemeral.values())
+            .chain(self.orphans.values())
+            .filter(|child| child.summary.end.is_none())
+            .map(|child| child.pause.clone())
+            .collect()
+    }
+
+    /// Send the restart event to every watcher, and close each feed.
+    ///
+    /// A watcher of an earlier holder version gets the close alone.
+    pub fn end_watchers_for_restart(&mut self) {
+        for watcher in self.watchers.drain(..) {
+            if watcher.version >= crate::holder::socket::RESTART_VERSION {
+                watcher
+                    .queue
+                    .push_msg(&SessionMsg::HolderRestarting { client: None });
+            }
+            watcher.queue.close();
+        }
     }
 
     /// Add one running exec child whose session ended, from the holder

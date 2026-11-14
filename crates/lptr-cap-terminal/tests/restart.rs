@@ -705,3 +705,137 @@ async fn an_activated_holder_keeps_the_socket_file() {
     }
     drop(probe);
 }
+
+/// The reaper reaps only the process IDs that it adopted.
+///
+/// Three shells exit at once. The first is a child of the runtime, the
+/// second is adopted, and the third is a plain child that nobody adopted,
+/// as the leader of an exec child is. The reaper reports code 7 for the
+/// adopted shell. The runtime still gives code 5 for its own child, and
+/// the third shell still waits for its own reap with code 9.
+///
+/// Falsification: let `Reaper::pass` reap with `waitpid(-1)`. The other
+/// two statuses are then gone, and those assertions go RED.
+#[tokio::test]
+async fn the_reaper_takes_only_adopted_pids() {
+    use lptr_cap_terminal::holder::adopt::Reaper;
+    use std::os::unix::process::ExitStatusExt;
+    let mut own = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 0.2; exit 5"])
+        .spawn()
+        .expect("the child of the runtime must start");
+    let adopted = Command::new("/bin/sh")
+        .args(["-c", "sleep 0.2; exit 7"])
+        .spawn()
+        .expect("the adopted child must start");
+    let leader = Command::new("/bin/sh")
+        .args(["-c", "sleep 0.2; exit 9"])
+        .spawn()
+        .expect("the third child must start");
+    let reaper = std::sync::Arc::new(Reaper::new());
+    let mut end = reaper.adopt(adopted.id());
+    assert_eq!(reaper.waiting(), 1);
+    let running = tokio::spawn({
+        let reaper = std::sync::Arc::clone(&reaper);
+        async move { reaper.run().await }
+    });
+    let status = tokio::time::timeout(STEP, end.wait_for(Option::is_some))
+        .await
+        .expect("the reaper must report the end")
+        .map(|status| *status)
+        .ok()
+        .flatten()
+        .expect("a status");
+    assert_eq!(status.code(), Some(7));
+    assert_eq!(reaper.waiting(), 0, "the reaped ID leaves the set");
+    let own_status = tokio::time::timeout(STEP, own.wait())
+        .await
+        .expect("the runtime must reap its child")
+        .expect("the wait must pass");
+    assert_eq!(
+        own_status.code(),
+        Some(5),
+        "a child of the runtime keeps its status"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pid = libc::pid_t::try_from(leader.id()).expect("the process ID fits");
+    let mut raw = 0;
+    // SAFETY: `raw` is a live local of the shape that `waitpid` writes.
+    let reaped = unsafe { libc::waitpid(pid, &mut raw, 0) };
+    assert_eq!(reaped, pid, "the third shell waited for its own reap");
+    assert_eq!(ExitStatus::from_raw(raw).code(), Some(9));
+    running.abort();
+    drop(adopted);
+}
+
+/// The restart flag of the holder refuses a second restart.
+///
+/// The first `holder_restart` names a new binary whose state check takes
+/// one second and then fails. A second `holder_restart` on another
+/// connection, 100 ms later, gets `restart_running` at once. The first
+/// gets `state_version`, and the holder serves on. A third restart after
+/// that runs its own check again.
+///
+/// Falsification: let `serve_restart` skip the flag. The second restart
+/// then runs its own check and answers `state_version` too, and that
+/// assertion goes RED.
+#[tokio::test]
+async fn the_holder_flag_refuses_a_second_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, data_dir) = data_dir();
+    let exe = root.path().join("slow-new-binary");
+    std::fs::write(&exe, "#!/bin/sh\nsleep 1\necho 'state 2-2 holder 1-4'\n")
+        .expect("the script must write");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))
+        .expect("the script must run");
+    let listener = std::os::unix::net::UnixListener::bind(socket_path(&data_dir))
+        .expect("the socket must bind");
+    let mut holder = HolderChild::start(&data_dir, listener.as_raw_fd(), ListenPid::Own);
+    holder.wait_for_lock();
+    let request = SessionMsg::HolderRestart {
+        exe: exe.display().to_string(),
+        force: false,
+    };
+    let mut first = connect(&data_dir).await.expect("the first connect");
+    first.send(&request).await.expect("the first request");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut second = connect(&data_dir).await.expect("the second connect");
+    let started = Instant::now();
+    second.send(&request).await.expect("the second request");
+    let answer = tokio::time::timeout(STEP, second.recv())
+        .await
+        .expect("the second answer must come")
+        .expect("the second answer");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "the refusal comes at once"
+    );
+    assert!(
+        matches!(&answer, SessionMsg::Error { code, .. } if code == "restart_running"),
+        "{answer:?}"
+    );
+    let answer = tokio::time::timeout(STEP, first.recv())
+        .await
+        .expect("the first answer must come")
+        .expect("the first answer");
+    assert!(
+        matches!(&answer, SessionMsg::Error { code, .. } if code == "state_version"),
+        "{answer:?}"
+    );
+    let mut third = connect(&data_dir).await.expect("the third connect");
+    third.send(&request).await.expect("the third request");
+    let answer = tokio::time::timeout(STEP, third.recv())
+        .await
+        .expect("the third answer must come")
+        .expect("the third answer");
+    assert!(
+        matches!(&answer, SessionMsg::Error { code, .. } if code == "state_version"),
+        "the flag is clear again: {answer:?}"
+    );
+    assert!(
+        lock_held(&data_dir).expect("the lock test must run"),
+        "the holder serves on"
+    );
+    holder.terminate();
+    holder.wait();
+}

@@ -472,7 +472,24 @@ fn child_end(end: ExecEnd) -> ChildEnd {
 /// The loop alone signals the group, and it reaps the shell only after
 /// its last signal. The operating system thus holds the process group ID
 /// until then, and no signal reaches the group of another owner.
+#[cfg(test)]
 pub(crate) async fn run(job: Job, output: Output, stop: &StopSignal) -> ChildEnd {
+    run_with(job, output, stop, &PauseSignal::new()).await
+}
+
+/// Run one child as [`run`] does, and park its pipe readers on a pause.
+///
+/// A pause of `pause` stops the reads of both pipes. The loop takes each
+/// block that a reader already read, and it then reports the pause as
+/// held (see [`PauseSignal::wait_parked`]). The output that the child
+/// writes in the pause waits in its pipes. The end of the group goes on as
+/// before. A release starts the reads again.
+pub(crate) async fn run_with(
+    job: Job,
+    output: Output,
+    stop: &StopSignal,
+    pause: &PauseSignal,
+) -> ChildEnd {
     let Job {
         mut guard,
         stdout,
@@ -482,9 +499,17 @@ pub(crate) async fn run(job: Job, output: Output, stop: &StopSignal) -> ChildEnd
     } = job;
     let (blocks_tx, mut blocks_rx) = mpsc::channel(BLOCK_DEPTH);
     let readers = [
-        tokio::spawn(read_blocks(FD_STDOUT, stdout, blocks_tx.clone())),
-        tokio::spawn(read_blocks(FD_STDERR, stderr, blocks_tx)),
+        tokio::spawn(read_blocks(
+            FD_STDOUT,
+            stdout,
+            blocks_tx.clone(),
+            pause.subscribe(),
+        )),
+        tokio::spawn(read_blocks(FD_STDERR, stderr, blocks_tx, pause.subscribe())),
     ];
+    // The readers that still read, and the readers that a pause parked.
+    let mut live_readers = 2_usize;
+    let mut parked = 0_usize;
     let (stream, keep) = match output {
         Output::Stream(sender) => (Some(sender), None),
         Output::Keep(cell) => (None, Some(cell)),
@@ -507,6 +532,8 @@ pub(crate) async fn run(job: Job, output: Output, stop: &StopSignal) -> ChildEnd
     let mut stream_gone = false;
 
     while !bound_passed && (!leader_gone || !group_gone || !blocks_done) {
+        // A pause holds when every reader that still reads is parked.
+        pause.report(pause.asked() && (parked >= live_readers || blocks_done));
         // A deadline that never fires stands for a step that is not due.
         let far = tokio::time::Instant::now() + END_BOUND + END_BOUND;
         let kill_deadline = end.kill_at.unwrap_or(far);
@@ -568,13 +595,16 @@ pub(crate) async fn run(job: Job, output: Output, stop: &StopSignal) -> ChildEnd
                 }
             },
             block = blocks_rx.recv(), if !blocks_done && pending.is_none() => match block {
-                Some((fd, data)) => {
+                Some(Block::Data(fd, data)) => {
                     if let Some(cell) = &keep {
                         cell.push(fd, data);
                     } else if !stream_gone {
                         pending = Some(SessionMsg::ExecOutput { fd, data });
                     }
                 }
+                Some(Block::Parked) => parked += 1,
+                Some(Block::Resumed) => parked = parked.saturating_sub(1),
+                Some(Block::End) => live_readers = live_readers.saturating_sub(1),
                 None => {
                     blocks_done = true;
                     drain_at = None;
@@ -583,6 +613,8 @@ pub(crate) async fn run(job: Job, output: Output, stop: &StopSignal) -> ChildEnd
         }
     }
 
+    // An ended job reads nothing more, so it holds any pause.
+    pause.report(true);
     for reader in readers {
         reader.abort();
     }
@@ -631,19 +663,127 @@ async fn reserve(
 ///
 /// The reader ends at the end of the pipe, at a failed read, and when the
 /// job drops the receiver.
-async fn read_blocks<R>(fd: u8, mut pipe: R, blocks: mpsc::Sender<(u8, Vec<u8>)>)
-where
+///
+/// At a pause the reader stops before its next read, or it drops a read
+/// that waits. A dropped read takes no byte of the pipe. The reader then
+/// sends [`Block::Parked`] and waits for the release. It sends
+/// [`Block::End`] at the end of the pipe.
+async fn read_blocks<R>(
+    fd: u8,
+    mut pipe: R,
+    blocks: mpsc::Sender<Block>,
+    mut pause: watch::Receiver<bool>,
+) where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut buffer = vec![0u8; MAX_DATA_BYTES];
     loop {
-        let read = match pipe.read(&mut buffer).await {
-            Ok(0) | Err(_) => return,
+        if *pause.borrow_and_update() {
+            if blocks.send(Block::Parked).await.is_err() {
+                return;
+            }
+            if pause.wait_for(|paused| !*paused).await.is_err() {
+                return;
+            }
+            if blocks.send(Block::Resumed).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        let read = tokio::select! {
+            read = pipe.read(&mut buffer) => read,
+            changed = pause.changed() => match changed {
+                Ok(()) => continue,
+                // The signal is gone, so no pause comes. The read goes on.
+                Err(_) => pipe.read(&mut buffer).await,
+            },
+        };
+        let read = match read {
+            Ok(0) | Err(_) => {
+                let _ = blocks.send(Block::End).await;
+                return;
+            }
             Ok(read) => read,
         };
-        if blocks.send((fd, buffer[..read].to_vec())).await.is_err() {
+        if blocks
+            .send(Block::Data(fd, buffer[..read].to_vec()))
+            .await
+            .is_err()
+        {
             return;
         }
+    }
+}
+
+/// One message of a pipe reader to the loop of its job.
+#[derive(Debug)]
+enum Block {
+    /// A block of output and its descriptor number.
+    Data(u8, Vec<u8>),
+    /// The reader parked at a pause.
+    Parked,
+    /// The reader left a pause.
+    Resumed,
+    /// The pipe reached its end.
+    End,
+}
+
+/// The pause of one child for a restart in place.
+///
+/// The holder asks for the pause and waits until the job holds it. The
+/// job then reads no more output, so the output that comes later waits in
+/// the pipes for the new image. A release starts the reads again.
+#[derive(Debug, Clone)]
+pub(crate) struct PauseSignal {
+    /// Whether the holder asks for the pause.
+    asked: Arc<watch::Sender<bool>>,
+    /// Whether the job holds the pause.
+    parked: Arc<watch::Sender<bool>>,
+}
+
+impl PauseSignal {
+    /// Build a signal with no pause.
+    pub(crate) fn new() -> Self {
+        Self {
+            asked: Arc::new(watch::channel(false).0),
+            parked: Arc::new(watch::channel(false).0),
+        }
+    }
+
+    /// Ask for the pause.
+    pub(crate) fn ask(&self) {
+        self.asked.send_replace(true);
+    }
+
+    /// Release the pause.
+    pub(crate) fn release(&self) {
+        self.asked.send_replace(false);
+    }
+
+    /// Wait until the job holds the pause. A job that ended holds it too.
+    pub(crate) async fn wait_parked(&self) {
+        let mut parked = self.parked.subscribe();
+        let _ = parked.wait_for(|parked| *parked).await;
+    }
+
+    /// Report whether the pause is asked for.
+    fn asked(&self) -> bool {
+        *self.asked.borrow()
+    }
+
+    /// Read the asks from now on.
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.asked.subscribe()
+    }
+
+    /// Record whether the job holds the pause. The end of the job holds
+    /// it for good.
+    fn report(&self, held: bool) {
+        self.parked.send_if_modified(|parked| {
+            let changed = *parked != held;
+            *parked = held;
+            changed
+        });
     }
 }
 
@@ -676,6 +816,8 @@ pub(crate) struct StartedChild {
     pub job: Job,
     /// The ask for its end.
     pub stop: StopSignal,
+    /// The pause for a restart in place.
+    pub pause: PauseSignal,
     /// The result of an asynchronous child.
     pub result: Option<Arc<ResultCell>>,
     /// The end of the child, for a `child_stop`.
@@ -705,19 +847,18 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
         handle,
         job,
         stop,
+        pause,
         result,
         ended,
     } = started;
     if let (Some(handle), Some(cell)) = (handle, result) {
-        spawn_job(
-            Arc::clone(&holder),
-            session,
-            id.clone(),
-            job,
+        let parts = JobParts {
             stop,
-            Some(cell),
+            pause,
+            result: Some(cell),
             ended,
-        );
+        };
+        spawn_job(Arc::clone(&holder), session, id.clone(), job, parts);
         send(&mut stream, &SessionMsg::ExecQueued { id, handle }).await;
         return;
     }
@@ -731,7 +872,7 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
             handle: None,
         })
         .await;
-    let end = run(job, Output::Stream(messages.clone()), &stop).await;
+    let end = run_with(job, Output::Stream(messages.clone()), &stop, &pause).await;
     holder.child_ended(&session, &id, end);
     ended.record(end);
     let (code, signal) = match end {
@@ -756,22 +897,39 @@ pub(crate) fn spawn_job(
     session: String,
     id: String,
     job: Job,
-    stop: StopSignal,
-    result: Option<Arc<ResultCell>>,
-    ended: EndCell,
+    parts: JobParts,
 ) {
+    let JobParts {
+        stop,
+        pause,
+        result,
+        ended,
+    } = parts;
     tokio::spawn(async move {
         let output = match &result {
             Some(cell) => Output::Keep(Arc::clone(cell)),
             None => Output::Stream(mpsc::channel(1).0),
         };
-        let end = run(job, output, &stop).await;
+        let end = run_with(job, output, &stop, &pause).await;
         holder.child_ended(&session, &id, end);
         ended.record(end);
         if let Some(cell) = result {
             cell.finish(end);
         }
     });
+}
+
+/// The parts of a child entry that the job task of the child holds.
+#[derive(Debug, Clone)]
+pub(crate) struct JobParts {
+    /// The ask for the end of the child.
+    pub stop: StopSignal,
+    /// The pause for a restart in place.
+    pub pause: PauseSignal,
+    /// The result of an asynchronous child.
+    pub result: Option<Arc<ResultCell>>,
+    /// The end of the child.
+    pub ended: EndCell,
 }
 
 /// Send the messages of one synchronous exec on its connection, in order.

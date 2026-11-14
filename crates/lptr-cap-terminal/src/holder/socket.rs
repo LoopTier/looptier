@@ -179,6 +179,23 @@ pub struct HolderLock {
     _file: File,
 }
 
+impl HolderLock {
+    /// The descriptor of the lock, for the restart in place.
+    pub fn raw_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self._file)
+    }
+
+    /// Take the lock that the image before a restart in place held.
+    ///
+    /// The lock of `flock(2)` belongs to the open file, and it stays
+    /// across `execve(2)`. The descriptor thus still holds it.
+    pub fn from_fd(fd: OwnedFd) -> Self {
+        Self {
+            _file: File::from(fd),
+        }
+    }
+}
+
 /// Take the holder lock of a data directory.
 ///
 /// The answer is nothing when another process holds the lock. That
@@ -418,11 +435,24 @@ pub async fn exchange_hello<S>(stream: &mut S, ours: VersionRange) -> Result<Agr
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    exchange_hello_as(stream, ours, BUILD).await
+}
+
+/// Run the `hello` exchange as [`exchange_hello`] does, with the build
+/// text `build` in the own `hello`.
+pub async fn exchange_hello_as<S>(
+    stream: &mut S,
+    ours: VersionRange,
+    build: &str,
+) -> Result<Agreed, HolderError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let exchange = async {
         let hello = SessionMsg::Hello {
             min: ours.min,
             max: ours.max,
-            build: BUILD.to_string(),
+            build: build.to_string(),
         };
         write_msg(stream, &hello).await?;
         match read_msg(stream).await? {

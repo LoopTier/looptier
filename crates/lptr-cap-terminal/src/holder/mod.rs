@@ -43,6 +43,7 @@
 //! written to a file.
 
 pub mod activation;
+pub mod adopt;
 pub mod job;
 pub mod pane;
 pub mod procinfo;
@@ -56,23 +57,23 @@ use std::future::Future;
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::config::TerminalConfig;
 use crate::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, ERR_CONTROL_CLIENT,
     ERR_CWD_UNREADABLE, ERR_HOLDER_LOST, ERR_HOLDER_VERSION, ERR_INPUT_STALLED,
-    ERR_PROCESS_NOT_FOUND, ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, ERR_WATCH_FAILED,
-    HolderState, KIND_TERMINAL, PaneProgram, SessionMsg, SessionMsgError, SessionSummary, ShellEnd,
-    check_pane_size, split_session_info, split_sessions,
+    ERR_PROCESS_NOT_FOUND, ERR_RESOURCE_EXHAUSTED, ERR_RESTART_FAILED, ERR_RESTART_RUNNING,
+    ERR_SESSION_NOT_FOUND, ERR_WATCH_FAILED, HolderState, KIND_TERMINAL, PaneProgram, SessionMsg,
+    SessionMsgError, SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
 };
 use crate::spawn::{
     END_BOUND, LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
@@ -193,6 +194,30 @@ pub struct Holder {
     watch_open: tokio::sync::watch::Sender<usize>,
     /// The stop that a `holder_stop` decided. The serve loop ends at it.
     stop: tokio::sync::Notify,
+    /// The restart flag: a restart in place runs. A second restart gets
+    /// `restart_running`. The new image starts with the flag clear.
+    restarting: AtomicBool,
+    /// The way to the serve loop for a restart that passed its checks.
+    restarts: Mutex<Option<mpsc::Sender<RestartRequest>>>,
+}
+
+/// One restart in place that passed its checks, for the serve loop.
+#[derive(Debug)]
+struct RestartRequest {
+    /// The connection of the request. The new image answers on it.
+    stream: UnixStream,
+    /// The absolute path of the new binary.
+    exe: PathBuf,
+}
+
+/// The parts of a serving holder that a restart in place keeps beside
+/// the listener.
+#[derive(Debug, Clone, Copy)]
+struct KeptHolder {
+    /// The descriptor of the holder lock.
+    lock_fd: RawFd,
+    /// Whether the listening socket came from systemd.
+    activated: bool,
 }
 
 /// What a new terminal session needs.
@@ -385,6 +410,8 @@ impl Holder {
             last_client: AtomicU32::new(0),
             watch_open: tokio::sync::watch::channel(0).0,
             stop: tokio::sync::Notify::new(),
+            restarting: AtomicBool::new(false),
+            restarts: Mutex::new(None),
         })
     }
 
@@ -888,6 +915,7 @@ impl Holder {
             None => None,
         };
         let stop = StopSignal::new();
+        let pause = job::PauseSignal::new();
         let ended = EndCell::new();
         let result = run_async.then(ResultCell::new);
         let summary = ChildSummary {
@@ -907,6 +935,7 @@ impl Holder {
             stop: stop.clone(),
             result: result.clone(),
             ended: ended.clone(),
+            pause: pause.clone(),
             running: Some(job.running_state()),
         };
         if ephemeral {
@@ -924,6 +953,7 @@ impl Holder {
             handle,
             job,
             stop,
+            pause,
             result,
             ended,
         })
@@ -1067,6 +1097,129 @@ impl Holder {
         .await;
     }
 
+    /// Quiesce every pane and every exec child for a restart in place.
+    ///
+    /// Each watch feed gets the restart event and closes. Each pane gets
+    /// [`PaneCmd::Quiesce`]: its clients get the restart event, and the
+    /// keys that wait reach its pty. Each running exec child parks its
+    /// pipe readers. One bound of [`restart::QUIESCE_BOUND`] covers both
+    /// steps. A pane whose keys do not drain gives `input_stalled`, and a
+    /// child that does not park gives `restart_failed`.
+    async fn quiesce(&self) -> Result<(), &'static str> {
+        let (panes, pauses) = {
+            let mut table = self.table();
+            table.end_watchers_for_restart();
+            (table.pane_channels(), table.pause_signals())
+        };
+        let deadline = tokio::time::Instant::now() + restart::QUIESCE_BOUND;
+        for pause in &pauses {
+            pause.ask();
+        }
+        let drained = tokio::time::timeout_at(deadline, async {
+            let mut waits = Vec::with_capacity(panes.len());
+            for pane in panes {
+                let (done, answer) = oneshot::channel();
+                if pane.send(PaneCmd::Quiesce { done }).await.is_ok() {
+                    waits.push(answer);
+                }
+            }
+            // A pane that ended in between answers with the drop.
+            for wait in waits {
+                let _ = wait.await;
+            }
+        })
+        .await;
+        if drained.is_err() {
+            return Err(ERR_INPUT_STALLED);
+        }
+        let parked = tokio::time::timeout_at(deadline, async {
+            for pause in &pauses {
+                pause.wait_parked().await;
+            }
+        })
+        .await;
+        if parked.is_err() {
+            return Err(ERR_RESTART_FAILED);
+        }
+        Ok(())
+    }
+
+    /// End the quiesce after a restart that failed. Each pane reads its
+    /// pty again, and each exec child reads its pipes again.
+    async fn resume_after_failure(&self) {
+        let (panes, pauses) = {
+            let table = self.table();
+            (table.pane_channels(), table.pause_signals())
+        };
+        for pane in panes {
+            let _ = pane.send(PaneCmd::Resume).await;
+        }
+        for pause in pauses {
+            pause.release();
+        }
+    }
+
+    /// Run the steps of a restart in place after the checks: the quiesce,
+    /// the state keeper, the kept descriptors, the signal block, and the
+    /// exec of `exe`.
+    ///
+    /// The exec of the new image never returns. Every other path undoes
+    /// its steps and answers the error code. The old holder then serves on
+    /// with every session.
+    async fn restart_in_place(
+        &self,
+        listener: &tokio::net::UnixListener,
+        kept: KeptHolder,
+        stream: &mut UnixStream,
+        exe: &Path,
+    ) -> &'static str {
+        use std::os::fd::AsRawFd;
+        if let Err(code) = self.quiesce().await {
+            self.resume_after_failure().await;
+            return code;
+        }
+        let descriptors = KeptDescriptors {
+            activated: kept.activated,
+            listener_fd: listener.as_raw_fd(),
+            lock_fd: kept.lock_fd,
+            request_fd: stream.as_raw_fd(),
+            quiesced_millis: now_millis(),
+        };
+        let document = self.export_state(&descriptors).await;
+        let mut fds = document.descriptors();
+        let encoded = document.encode();
+        drop(document);
+        let data_dir = self
+            .data_dir
+            .as_deref()
+            .and_then(|dir| std::path::absolute(dir).ok())
+            .unwrap_or_default();
+        let started = encoded
+            .ok()
+            .and_then(|bytes| restart::Keeper::start(&bytes).ok());
+        let Some(keeper) = started else {
+            self.resume_after_failure().await;
+            return ERR_RESTART_FAILED;
+        };
+        let Ok(args) =
+            restart::ExecArgs::new(exe, &data_dir, keeper.read_end.as_raw_fd(), keeper.pid)
+        else {
+            keeper.end();
+            self.resume_after_failure().await;
+            return ERR_RESTART_FAILED;
+        };
+        fds.push(keeper.read_end.as_raw_fd());
+        if restart::set_cloexec(&fds, false).is_ok() && restart::block_stop_signals(true).is_ok() {
+            // The exec returns only when it failed.
+            let _ = args.exec();
+        }
+        let _ = restart::block_stop_signals(false);
+        let _ = restart::set_cloexec(&fds, true);
+        keeper.end();
+        self.resume_after_failure().await;
+        ERR_RESTART_FAILED
+    }
+
     /// Copy the state of this holder into one holder state document.
     ///
     /// The table gives its counters, its end records, its sessions, and
@@ -1101,7 +1254,7 @@ impl Holder {
             });
         }
         StateDocument {
-            writer_build: socket::BUILD.to_string(),
+            writer_build: holder_build(),
             data_dir: self.data_dir.clone().unwrap_or_default(),
             activated: kept.activated,
             listener_fd: kept.listener_fd,
@@ -1113,6 +1266,7 @@ impl Holder {
             ephemeral: export.ephemeral,
             orphans: export.orphans,
             stopped_shells: Vec::new(),
+            quiesced_millis: kept.quiesced_millis,
         }
     }
 
@@ -1236,16 +1390,7 @@ impl Holder {
     /// Run the job of one adopted child in a task of its own. The entry of
     /// the child is in the table already.
     fn start_adopted(self: &Arc<Self>, session: &str, id: String, job: Job, parts: ChildParts) {
-        let (stop, result, ended) = parts;
-        job::spawn_job(
-            Arc::clone(self),
-            session.to_string(),
-            id,
-            job,
-            stop,
-            result,
-            ended,
-        );
+        job::spawn_job(Arc::clone(self), session.to_string(), id, job, parts);
     }
 
     /// Take the pipes of one exec child of a holder state document, when it
@@ -1381,6 +1526,226 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// The variable that sets the build text of a holder image.
+///
+/// A test build reads it. One test binary thus plays build A and build
+/// B. A release build never reads it.
+#[cfg(feature = "test-util")]
+pub const BUILD_VAR: &str = "LPTR_TEST_HOLDER_BUILD";
+
+/// The variable that makes the new image of a restart fail its load.
+///
+/// A test build reads it. A test then meets a new image that fails after
+/// the exec. A release build never reads it.
+#[cfg(feature = "test-util")]
+pub const RESUME_FAIL_VAR: &str = "LPTR_TEST_HOLDER_RESUME_FAIL";
+
+/// The build text that this holder image names: in its `hello`, in the
+/// state document, and in the answer of a restart.
+///
+/// A test build takes the text of [`BUILD_VAR`] when it holds one.
+pub fn holder_build() -> String {
+    #[cfg(feature = "test-util")]
+    if let Some(build) = std::env::var(BUILD_VAR)
+        .ok()
+        .filter(|build| !build.is_empty())
+    {
+        return build;
+    }
+    socket::BUILD.to_string()
+}
+
+/// Serve one `holder_restart`: the restart flag, the binary check, and
+/// the state check of steps 1 to 3 of the restart in place.
+///
+/// A second restart while the flag is set gets `restart_running`. A
+/// failed check answers its code, and the old holder serves on. With
+/// `force`, a failed check stops the holder by the stop rule instead: the
+/// answer is `holder_stopped`, and every session ends. A passing check
+/// hands the connection to the serve loop for the rest of the steps.
+async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBuf, force: bool) {
+    if holder.restarting.swap(true, Ordering::SeqCst) {
+        send(&mut stream, &error(ERR_RESTART_RUNNING)).await;
+        return;
+    }
+    let data_dir = holder
+        .data_dir
+        .as_deref()
+        .and_then(|dir| std::path::absolute(dir).ok())
+        .unwrap_or_default();
+    let check = match restart::check_binary(&exe) {
+        Ok(()) => restart::check_state(&exe, &data_dir)
+            .await
+            .map_err(|error| error.code()),
+        Err(code) => Err(code),
+    };
+    if let Err(code) = check {
+        if force {
+            holder.decide_stop(true, false);
+            let answer = SessionMsg::HolderStopped {
+                stopped: true,
+                running: None,
+                sessions: Vec::new(),
+                more: false,
+            };
+            send(&mut stream, &answer).await;
+            holder.request_stop();
+            return;
+        }
+        holder.restarting.store(false, Ordering::SeqCst);
+        send(&mut stream, &error(code)).await;
+        return;
+    }
+    let sender = holder
+        .restarts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let handed = match sender {
+        Some(sender) => sender
+            .send(RestartRequest { stream, exe })
+            .await
+            .map_err(|refused| refused.0.stream),
+        None => Err(stream),
+    };
+    if let Err(mut stream) = handed {
+        holder.restarting.store(false, Ordering::SeqCst);
+        send(&mut stream, &error(ERR_RESTART_FAILED)).await;
+    }
+}
+
+/// Run the new image of a restart in place.
+///
+/// The call reads the holder state document from `resume_fd`, the read
+/// end of the pipe of the state keeper. It refuses a document that names
+/// `resume_fd`. It then builds its runtime and its signal handlers, and it
+/// unblocks SIGTERM and SIGINT, which the old image blocked. It takes the
+/// lock, the listener, and the request connection of the document. It
+/// rebuilds every session, reaps the adopted processes, and answers
+/// `holder_restarted` on the request connection. It then serves as
+/// [`run`] does.
+///
+/// A failure of the load ends the call with [`HolderError::Restore`]. Its
+/// text names the code of the refusal. The caller then ends the process
+/// with one error line and exit code 1.
+///
+/// # Safety
+///
+/// The call runs on the main thread before any other thread starts. Each
+/// descriptor that `resume_fd` and the document name is open, and no
+/// value of this process owns it. The exec of a restart gives exactly
+/// that.
+pub unsafe fn resume(
+    data_dir: &Path,
+    resume_fd: RawFd,
+    keeper_pid: i32,
+) -> Result<(), HolderError> {
+    // SAFETY: the old image passed this descriptor, and nothing else in
+    // this process owns it (the contract of this call).
+    let mut pipe = unsafe { std::fs::File::from_raw_fd(resume_fd) };
+    let document = StateDocument::read(&mut pipe)
+        .and_then(|document| {
+            document.refuse_descriptor(resume_fd)?;
+            Ok(document)
+        })
+        .map_err(|refused| HolderError::Restore {
+            reason: format!("{refused} ({})", refused.code()),
+        })?;
+    drop(pipe);
+    #[cfg(feature = "test-util")]
+    if std::env::var_os(RESUME_FAIL_VAR).is_some() {
+        return Err(HolderError::Restore {
+            reason: format!("the test variable fails the load ({ERR_RESTART_FAILED})"),
+        });
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|source| HolderError::Io {
+            context: "build the holder runtime".to_string(),
+            source,
+        })?;
+    let result = runtime.block_on(async {
+        let mut terminate = signal(SignalKind::terminate()).map_err(|source| HolderError::Io {
+            context: "listen for SIGTERM".to_string(),
+            source,
+        })?;
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(|source| HolderError::Io {
+            context: "listen for SIGINT".to_string(),
+            source,
+        })?;
+        // The handlers exist, so a signal now ends the new image in order.
+        restart::block_stop_signals(false).map_err(|source| HolderError::Io {
+            context: "unblock SIGTERM and SIGINT".to_string(),
+            source,
+        })?;
+        let stop = async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        };
+        // SAFETY: the decode refused a number below 3 and a number that
+        // two entries name. Each one is open and has no other owner.
+        let (lock, listener, request) = unsafe {
+            (
+                OwnedFd::from_raw_fd(document.lock_fd),
+                OwnedFd::from_raw_fd(document.listener_fd),
+                OwnedFd::from_raw_fd(document.request_fd),
+            )
+        };
+        let lock = socket::HolderLock::from_fd(lock);
+        let listener = socket::inherited_listener(listener, &lock)?;
+        let request = std::os::unix::net::UnixStream::from(request);
+        let mut request = request
+            .set_nonblocking(true)
+            .and_then(|()| UnixStream::from_std(request))
+            .map_err(|source| HolderError::Io {
+                context: "take the connection of the restart".to_string(),
+                source,
+            })?;
+        let activated = document.activated;
+        let before = document.writer_build.clone();
+        let quiesced = document.quiesced_millis;
+        let sessions = u32::try_from(document.sessions.len()).unwrap_or(u32::MAX);
+        let holder = Holder::for_this_user(data_dir);
+        let reaper = Arc::new(adopt::Reaper::new());
+        if let Ok(keeper) = u32::try_from(keeper_pid) {
+            let _ = reaper.adopt(keeper);
+        }
+        for pid in &document.stopped_shells {
+            let _ = reaper.adopt(*pid);
+        }
+        // SAFETY: as above, for the descriptors of the panes and the
+        // children.
+        unsafe { holder.import_state(document, |pid| reaper.adopt(pid))? };
+        tokio::spawn({
+            let reaper = Arc::clone(&reaper);
+            async move { reaper.run().await }
+        });
+        let answer = SessionMsg::HolderRestarted {
+            before,
+            after: holder_build(),
+            sessions,
+            millis: now_millis().saturating_sub(quiesced),
+        };
+        send(&mut request, &answer).await;
+        drop(request);
+        let kept = KeptHolder {
+            lock_fd: lock.raw_fd(),
+            activated,
+        };
+        let result = serve_with(listener, holder, service_uid(), stop, Some(kept)).await;
+        if !activated {
+            socket::remove_socket(data_dir);
+        }
+        drop(lock);
+        result
+    });
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+    result
+}
+
 /// Run the session holder of one data directory.
 ///
 /// The call first takes the socket that systemd passed, if any (see
@@ -1490,8 +1855,12 @@ async fn serve_user_until(
         Some(fd) => socket::inherited_listener(fd, &lock),
         None => socket::bind(data_dir, &lock),
     };
+    let kept = KeptHolder {
+        lock_fd: lock.raw_fd(),
+        activated,
+    };
     let result = match listener {
-        Ok(listener) => serve(listener, holder, service_uid(), stop).await,
+        Ok(listener) => serve_with(listener, holder, service_uid(), stop, Some(kept)).await,
         Err(error) => Err(error),
     };
     // The socket unit owns the file of an activated holder
@@ -1512,18 +1881,50 @@ async fn serve_user_until(
 ///
 /// The drop of the listener closes the descriptor only. The holder never
 /// calls `shutdown(2)` on it, so the copy of systemd stays usable.
+#[cfg(test)]
 async fn serve(
     listener: tokio::net::UnixListener,
     holder: Arc<Holder>,
     expected_uid: u32,
     stop: impl Future<Output = ()>,
 ) -> Result<(), HolderError> {
+    serve_with(listener, holder, expected_uid, stop, None).await
+}
+
+/// Serve as [`serve`] does, with the restart in place.
+///
+/// A restart that passed its checks reaches this loop. The loop then
+/// accepts no connection until the restart ends. A restart that execs
+/// the new image never returns. A restart that fails answers its error,
+/// clears the restart flag, and the loop accepts again. Without `kept`,
+/// every restart fails with `restart_failed`.
+async fn serve_with(
+    listener: tokio::net::UnixListener,
+    holder: Arc<Holder>,
+    expected_uid: u32,
+    stop: impl Future<Output = ()>,
+    kept: Option<KeptHolder>,
+) -> Result<(), HolderError> {
     let mut connections = JoinSet::new();
+    let (restart_tx, mut restart_rx) = mpsc::channel(1);
+    *holder
+        .restarts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(restart_tx);
     tokio::pin!(stop);
     let requested = loop {
         tokio::select! {
             _ = &mut stop => break false,
             () = holder.stop.notified() => break true,
+            Some(request) = restart_rx.recv() => {
+                let RestartRequest { mut stream, exe } = request;
+                let code = match kept {
+                    Some(kept) => holder.restart_in_place(&listener, kept, &mut stream, &exe).await,
+                    None => ERR_RESTART_FAILED,
+                };
+                send(&mut stream, &error(code)).await;
+                holder.restarting.store(false, Ordering::SeqCst);
+            }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     connections.spawn(serve_connection(Arc::clone(&holder), stream, expected_uid));
@@ -1563,7 +1964,9 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
         return;
     }
     let mut stream = stream;
-    let Ok(agreed) = socket::exchange_hello(&mut stream, holder_protocol()).await else {
+    let Ok(agreed) =
+        socket::exchange_hello_as(&mut stream, holder_protocol(), &holder_build()).await
+    else {
         return;
     };
     let request = match tokio::time::timeout(REQUEST_TIMEOUT, socket::read_msg(&mut stream)).await {
@@ -1676,6 +2079,9 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                     return;
                 }
             }
+        }
+        SessionMsg::HolderRestart { exe, force } => {
+            serve_restart(&holder, stream, PathBuf::from(exe), force).await;
         }
         SessionMsg::HolderStop { force, dry_run } => {
             let (list, stop) = holder.decide_stop(force, dry_run);
@@ -2151,7 +2557,7 @@ pub enum HolderError {
 
 /// The parts of a child entry that its job task holds: the ask for its
 /// end, its result, and its end cell.
-type ChildParts = (StopSignal, Option<Arc<ResultCell>>, EndCell);
+type ChildParts = job::JobParts;
 
 /// The descriptors of the holder itself, for the holder state document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2164,6 +2570,8 @@ pub struct KeptDescriptors {
     pub lock_fd: RawFd,
     /// The connection of the restart request.
     pub request_fd: RawFd,
+    /// The end of the quiesce, in milliseconds since the Unix epoch.
+    pub quiesced_millis: u64,
 }
 
 impl HolderError {
@@ -6160,6 +6568,7 @@ mod tests {
             listener_fd: files[0].as_raw_fd(),
             lock_fd: files[1].as_raw_fd(),
             request_fd: files[2].as_raw_fd(),
+            quiesced_millis: 0,
         };
         let document = old.export_state(&kept).await;
         assert_eq!(document.sessions.len(), 2);

@@ -1,0 +1,93 @@
+//! The reaper of the adopted processes after a restart in place.
+//!
+//! After the exec of a restart, the shells of the panes, the shells of
+//! stopped sessions that run on, and the state keeper are children of
+//! the new image. The runtime has no handle for them: it reaps only the
+//! children that it started. The reaper takes their process IDs. At each
+//! SIGCHLD, and once at its start, it calls `waitpid(2)` with `WNOHANG`
+//! for each ID. It never calls `waitpid` with -1, so each child of the
+//! runtime keeps its own status.
+//!
+//! The leader of an exec child is not in the set. Its job loop probes it
+//! with `waitid(2)` and `WNOWAIT`, and the job reaps it after the end of
+//! its group. A reap by the reaper would free the process group ID while
+//! the job can still signal the group.
+//!
+//! One path serves Linux and macOS.
+
+use std::collections::BTreeMap;
+use std::process::ExitStatus;
+use std::sync::{Mutex, PoisonError};
+
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+
+use crate::holder::pane::AdoptedEnd;
+use crate::spawn::reap_now;
+
+/// The process IDs that the reaper reaps, each with the watch of its end.
+#[derive(Debug, Default)]
+pub struct Reaper {
+    /// The ends that no reap reported yet, keyed by process ID.
+    waiting: Mutex<BTreeMap<u32, watch::Sender<Option<ExitStatus>>>>,
+}
+
+impl Reaper {
+    /// Build a reaper with no process.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take one adopted process. The answer reports its end.
+    ///
+    /// A second call for one ID gives a watch of the same end.
+    pub fn adopt(&self, pid: u32) -> AdoptedEnd {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting
+            .entry(pid)
+            .or_insert_with(|| watch::channel(None).0)
+            .subscribe()
+    }
+
+    /// The number of processes that wait for their reap.
+    pub fn waiting(&self) -> usize {
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Reap each adopted process that ended, and report its status.
+    ///
+    /// A process that no `waitpid` reports stays in the set.
+    pub fn pass(&self) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.retain(|pid, end| match reap_now(*pid) {
+            Some(status) => {
+                end.send_replace(Some(status));
+                false
+            }
+            None => true,
+        });
+    }
+
+    /// Reap at each SIGCHLD until no process waits, after one pass at the
+    /// start.
+    ///
+    /// A system that gives no SIGCHLD stream gets a poll of 100 ms. A
+    /// later [`Reaper::adopt`] while this call runs joins the set.
+    pub async fn run(&self) {
+        let mut children = signal(SignalKind::child()).ok();
+        loop {
+            self.pass();
+            match children.as_mut() {
+                Some(stream) => {
+                    if stream.recv().await.is_none() {
+                        children = None;
+                    }
+                }
+                None => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+    }
+}

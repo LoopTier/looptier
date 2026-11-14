@@ -11,7 +11,19 @@
 //!
 //! A binary of an earlier build has no `formats` command. Its parser exits
 //! with code 2, so a downgrade fails the check.
+//!
+//! The module also holds the steps of the restart around the exec. The
+//! state keeper is a child of one `fork(2)`: it writes the encoded document
+//! into a pipe and exits. Between the fork and its exit it calls only
+//! `write(2)` and `_exit(2)`, which signal-safety(7) lists. The new image
+//! reads the pipe from its start. The kept descriptors lose close-on-exec,
+//! and SIGTERM and SIGINT are blocked, right before `execve(2)`. A failed
+//! `execve` returns here, and the undo sets the flags and the mask back.
 
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -21,7 +33,233 @@ use tokio::process::Command;
 
 use crate::holder::socket::RESTART_VERSION;
 use crate::holder::state::STATE_FORMAT;
-use crate::session_msg::ERR_STATE_VERSION;
+use crate::session_msg::{ERR_RESTART_FAILED, ERR_STATE_VERSION};
+
+/// The bound of the quiesce of a restart: the keys that wait reach the
+/// pty, and each exec child parks its pipe readers.
+pub const QUIESCE_BOUND: Duration = Duration::from_secs(5);
+
+/// Check that the new binary is a file that the holder user can run.
+///
+/// A path that names no file, a directory, or a file without the run
+/// permission gives [`ERR_RESTART_FAILED`].
+pub fn check_binary(exe: &Path) -> Result<(), &'static str> {
+    let file = std::fs::metadata(exe).map_err(|_| ERR_RESTART_FAILED)?;
+    if !file.is_file() {
+        return Err(ERR_RESTART_FAILED);
+    }
+    let path = CString::new(exe.as_os_str().as_bytes()).map_err(|_| ERR_RESTART_FAILED)?;
+    // SAFETY: `path` is a valid string with a closing zero byte. `access`
+    // reads it and touches no other memory.
+    if unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
+        return Err(ERR_RESTART_FAILED);
+    }
+    Ok(())
+}
+
+/// Set or clear close-on-exec on each descriptor.
+///
+/// The first failure stops the call. The caller sets every flag back on
+/// its undo path.
+pub fn set_cloexec(fds: &[RawFd], on: bool) -> io::Result<()> {
+    for fd in fds {
+        // SAFETY: `fcntl` takes plain numbers and touches no memory of this
+        // process. A closed number gives an error.
+        let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
+        if flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let flags = if on {
+            flags | libc::FD_CLOEXEC
+        } else {
+            flags & !libc::FD_CLOEXEC
+        };
+        // SAFETY: as above.
+        if unsafe { libc::fcntl(*fd, libc::F_SETFD, flags) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Report whether close-on-exec is set on one descriptor.
+pub fn cloexec(fd: RawFd) -> io::Result<bool> {
+    // SAFETY: `fcntl` takes plain numbers and touches no memory.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & libc::FD_CLOEXEC != 0)
+}
+
+/// The set of SIGTERM and SIGINT.
+fn stop_signals() -> libc::sigset_t {
+    // SAFETY: `sigset_t` holds plain numbers. `sigemptyset` writes every
+    // field of the live local, and `sigaddset` sets two bits in it.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        set
+    }
+}
+
+/// Block or unblock SIGTERM and SIGINT in the calling thread.
+///
+/// The thread that calls `execve(2)` gives its mask to the new image
+/// (signal(7)). The new image unblocks both after its handlers exist.
+pub fn block_stop_signals(block: bool) -> io::Result<()> {
+    let set = stop_signals();
+    let how = if block {
+        libc::SIG_BLOCK
+    } else {
+        libc::SIG_UNBLOCK
+    };
+    // SAFETY: `set` is a live local of the shape that the call reads. The
+    // old mask is not asked for.
+    let answer = unsafe { libc::pthread_sigmask(how, &set, std::ptr::null_mut()) };
+    if answer != 0 {
+        return Err(io::Error::from_raw_os_error(answer));
+    }
+    Ok(())
+}
+
+/// Report whether SIGTERM is blocked in the calling thread.
+pub fn sigterm_blocked() -> io::Result<bool> {
+    // SAFETY: `current` is a live local of the shape that the call writes.
+    // No new mask is set.
+    unsafe {
+        let mut current: libc::sigset_t = std::mem::zeroed();
+        let answer = libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut current);
+        if answer != 0 {
+            return Err(io::Error::from_raw_os_error(answer));
+        }
+        Ok(libc::sigismember(&current, libc::SIGTERM) == 1)
+    }
+}
+
+/// The state keeper of one restart: its process ID and the read end of
+/// its pipe.
+#[derive(Debug)]
+pub struct Keeper {
+    /// The process ID of the keeper.
+    pub pid: libc::pid_t,
+    /// The read end of the pipe. The new image reads the document here.
+    pub read_end: OwnedFd,
+}
+
+impl Keeper {
+    /// Start the state keeper with the encoded document `bytes`.
+    ///
+    /// The pipe opens with close-on-exec on both ends. The keeper writes
+    /// every byte and exits with code 0, or with code 1 after a failed
+    /// write. The parent closes its write end at once, so the reader meets
+    /// the end of the pipe after the keeper exits.
+    pub fn start(bytes: &[u8]) -> io::Result<Self> {
+        let mut ends = [0 as libc::c_int; 2];
+        // SAFETY: `ends` is a live array of two numbers, which `pipe`
+        // writes.
+        if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe` passed, so both numbers name new descriptors that
+        // nothing else owns.
+        let (read_end, write_end) =
+            unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        set_cloexec(&[read_end.as_raw_fd(), write_end.as_raw_fd()], true)?;
+        let fd = write_end.as_raw_fd();
+        let (data, len) = (bytes.as_ptr(), bytes.len());
+        // SAFETY: the child calls only `write` and `_exit`, both
+        // async-signal-safe (signal-safety(7)). It allocates nothing, takes
+        // no lock, and touches only `bytes`, which the fork copied. The
+        // parent goes on as before.
+        let pid = unsafe { libc::fork() };
+        if pid == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if pid == 0 {
+            let mut written = 0_usize;
+            while written < len {
+                // SAFETY: the range `written..len` lies inside `bytes`.
+                let answer = unsafe { libc::write(fd, data.add(written).cast(), len - written) };
+                if answer > 0 {
+                    written += answer.unsigned_abs();
+                } else if answer == 0
+                    || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                {
+                    // SAFETY: `_exit` ends the child at once.
+                    unsafe { libc::_exit(1) };
+                }
+            }
+            // SAFETY: `_exit` ends the child at once.
+            unsafe { libc::_exit(0) };
+        }
+        drop(write_end);
+        Ok(Self { pid, read_end })
+    }
+
+    /// End the keeper after a restart that failed, and reap it.
+    pub fn end(self) {
+        // SAFETY: `kill` and `waitpid` take plain numbers. The keeper is a
+        // child of this process, and no other code reaps it.
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+            let mut status = 0;
+            while libc::waitpid(self.pid, &mut status, 0) == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {}
+        }
+    }
+}
+
+/// The arguments of the new image, built before the exec.
+#[derive(Debug)]
+pub struct ExecArgs {
+    /// The path of the new binary.
+    path: CString,
+    /// Every argument, the binary path first.
+    args: Vec<CString>,
+}
+
+impl ExecArgs {
+    /// Build `<exe> --data-dir <abs> holder run --resume-fd <n> --keeper-pid <pid>`.
+    pub fn new(
+        exe: &Path,
+        data_dir: &Path,
+        resume_fd: RawFd,
+        keeper_pid: libc::pid_t,
+    ) -> io::Result<Self> {
+        let text = |bytes: &[u8]| {
+            CString::new(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+        };
+        let path = text(exe.as_os_str().as_bytes())?;
+        let args = vec![
+            path.clone(),
+            text(b"--data-dir")?,
+            text(data_dir.as_os_str().as_bytes())?,
+            text(b"holder")?,
+            text(b"run")?,
+            text(b"--resume-fd")?,
+            text(resume_fd.to_string().as_bytes())?,
+            text(b"--keeper-pid")?,
+            text(keeper_pid.to_string().as_bytes())?,
+        ];
+        Ok(Self { path, args })
+    }
+
+    /// Run `execve(2)` with the environment of this process. The call
+    /// returns only when the exec failed, with its error.
+    pub fn exec(&self) -> io::Error {
+        let mut argv: Vec<*const libc::c_char> = self.args.iter().map(|arg| arg.as_ptr()).collect();
+        argv.push(std::ptr::null());
+        // SAFETY: `path` and each argument are valid strings with a closing
+        // zero byte, and `argv` ends with a null pointer. All live past the
+        // call. `execv` passes the environment of this process unchanged.
+        unsafe { libc::execv(self.path.as_ptr(), argv.as_ptr()) };
+        io::Error::last_os_error()
+    }
+}
 
 /// The bound of the state check child.
 pub const STATE_CHECK_BOUND: Duration = Duration::from_secs(2);

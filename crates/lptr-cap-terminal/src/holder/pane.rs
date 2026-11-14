@@ -684,6 +684,21 @@ pub(crate) enum PaneCmd {
         /// The client ID.
         id: u32,
     },
+    /// Quiesce the pane for a restart in place.
+    ///
+    /// Each attached client gets `holder_restarting` with its client ID,
+    /// and its queue closes. Its slot stays for the export. The pane takes
+    /// the keys that wait in its key channel and no more. It writes every
+    /// waiting key to the pty, in order, and then reads the pty no more.
+    /// The answer comes when no key waits. Output that the shell writes
+    /// after that waits in the pty.
+    Quiesce {
+        /// The answer when no key waits.
+        done: oneshot::Sender<()>,
+    },
+    /// End a quiesce after a restart that failed. The pane reads the pty
+    /// and takes keys again.
+    Resume,
     /// Copy the state of the pane for a restart in place.
     ///
     /// The answer holds the grid, the scrollback, the output and the keys
@@ -820,6 +835,9 @@ async fn run_task(
         mut keys,
     } = inbox;
     let (shell_end, shell_watch) = watch::channel(None);
+    // The answer of a quiesce, while keys still wait for the pty.
+    let mut quiesce: Option<oneshot::Sender<()>> = None;
+    let mut quiesced = false;
     let mut buf = vec![0u8; MAX_DATA_BYTES];
     let mut output_open = true;
     let mut keys_open = true;
@@ -827,7 +845,13 @@ async fn run_task(
     let end = loop {
         let mut had_output = false;
         // At the bound the shell must read first. Commands never wait.
-        let room = task.input.len() < INPUT_QUEUE_LIMIT;
+        let room = task.input.len() < INPUT_QUEUE_LIMIT && !quiesced;
+        if quiesced
+            && task.input.is_empty()
+            && let Some(done) = quiesce.take()
+        {
+            let _ = done.send(());
+        }
         tokio::select! {
             read = task.io.read(&mut buf), if output_open && room => match read {
                 Ok(read) if read > 0 => {
@@ -887,6 +911,18 @@ async fn run_task(
                         });
                         serve_after_end(&facts, PaneEnd::Closed, commands, &shell_watch).await;
                         return;
+                    }
+                    Some(PaneCmd::Quiesce { done }) => {
+                        task.restart_clients();
+                        while let Ok(data) = keys.try_recv() {
+                            task.input.extend_from_slice(&data);
+                        }
+                        quiesced = true;
+                        quiesce = Some(done);
+                    }
+                    Some(PaneCmd::Resume) => {
+                        quiesced = false;
+                        quiesce = None;
                     }
                     Some(command) => task.command(command),
                     // Every sender is gone: the session left the table.
@@ -1213,6 +1249,8 @@ impl PaneTask {
             PaneCmd::Export { done } => {
                 let _ = done.send(self.export());
             }
+            // The loop of the task handles the quiesce and its end.
+            PaneCmd::Quiesce { .. } | PaneCmd::Resume => {}
             // The loop of the task handles the close, so no close comes
             // here. The answer drops, and the caller reads a gone pane.
             PaneCmd::Close { .. } => {}
@@ -1288,6 +1326,17 @@ impl PaneTask {
     fn end_clients(&mut self, end: PaneEnd) {
         for client in self.clients.drain(..) {
             push_end(&client.queue, &self.facts, end);
+            client.queue.close();
+        }
+    }
+
+    /// Give each client `holder_restarting` with its client ID, and close
+    /// its queue. The slots stay for the export.
+    fn restart_clients(&mut self) {
+        for client in &self.clients {
+            client.queue.push_msg(&SessionMsg::HolderRestarting {
+                client: Some(client.id),
+            });
             client.queue.close();
         }
     }

@@ -298,6 +298,10 @@ pub struct StateDocument {
     pub orphans: Vec<ChildState>,
     /// The process IDs of the shells of stopped sessions that run on.
     pub stopped_shells: Vec<u32>,
+    /// The end of the quiesce, in milliseconds since the Unix epoch. The
+    /// new image counts the time of the restart from it.
+    #[serde(default)]
+    pub quiesced_millis: u64,
 }
 
 impl fmt::Debug for StateDocument {
@@ -563,6 +567,40 @@ impl StateDocument {
             });
         }
         decode_body(body)
+    }
+
+    /// Every descriptor number that the document names: the holder
+    /// descriptors, the pty master ends, the pipes, and the streamed
+    /// connections.
+    pub fn descriptors(&self) -> Vec<i32> {
+        let mut fds = vec![self.listener_fd, self.lock_fd, self.request_fd];
+        for session in &self.sessions {
+            fds.push(session.pane.master_fd);
+            for child in &session.children {
+                child.descriptors(&mut fds);
+            }
+        }
+        for ephemeral in &self.ephemeral {
+            ephemeral.child.descriptors(&mut fds);
+        }
+        for child in &self.orphans {
+            child.descriptors(&mut fds);
+        }
+        fds
+    }
+
+    /// Refuse a document that names `fd`, the descriptor of its own pipe.
+    ///
+    /// The resume reads the document from `fd` and closes it. A document
+    /// that names it would give the number a second owner.
+    pub fn refuse_descriptor(&self, fd: i32) -> Result<(), StateError> {
+        if self.descriptors().contains(&fd) {
+            return Err(StateError::DuplicateId {
+                kind: "descriptor",
+                id: fd.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Check every descriptor number and every ID of the document.
@@ -878,6 +916,7 @@ mod tests {
             }],
             orphans: Vec::new(),
             stopped_shells: vec![7777],
+            quiesced_millis: 1_700_000_002_000,
         }
     }
 
@@ -1026,6 +1065,15 @@ mod tests {
             .to_vec();
         let refused = StateDocument::load(&mut encoded).expect_err("a process group of 1");
         assert!(matches!(refused, StateError::ProcessGroup(1)), "{refused}");
+
+        // At the resume, the number of the pipe has its own owner.
+        let own = document();
+        let refused = own.refuse_descriptor(13).expect_err("the pipe number");
+        assert!(
+            matches!(&refused, StateError::DuplicateId { kind: "descriptor", id } if id == "13"),
+            "{refused}"
+        );
+        own.refuse_descriptor(40).expect("a free number passes");
 
         let mut same_child = document();
         same_child.ephemeral[0].child.summary.id = "0000a0a0".to_string();
