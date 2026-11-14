@@ -1004,7 +1004,11 @@ impl Holder {
         };
         let (done, closed) = oneshot::channel();
         // A pane task that is gone took its session away with it.
-        if commands.send(PaneCmd::Close { done }).await.is_err() {
+        if commands
+            .send(PaneCmd::Close { done, lost: false })
+            .await
+            .is_err()
+        {
             return Err(ERR_SESSION_NOT_FOUND);
         }
         let Ok(mut shell) = closed.await else {
@@ -1020,13 +1024,33 @@ impl Holder {
     /// Close every pty and wait for the panes, with a bound.
     ///
     /// The kernel hangs up each pty, so each shell gets SIGHUP. The holder
-    /// sends no other signal. A shell that ignores SIGHUP runs on.
+    /// sends no other signal. A shell that ignores SIGHUP runs on. Each
+    /// attached client gets the end of its session.
     pub(crate) async fn close_all(&self) {
+        self.close_panes(false).await;
+    }
+
+    /// Close every pty as [`Holder::close_all`] does, for the end of the
+    /// holder by `holder_stop`. Each attached client gets `holder_lost`.
+    pub(crate) async fn close_all_lost(&self) {
+        self.close_panes(true).await;
+    }
+
+    /// Close every pty and wait for the panes, with a bound. `lost` gives
+    /// each attached client `holder_lost`.
+    async fn close_panes(&self, lost: bool) {
         let channels = self.table().pane_channels();
         let mut waits = Vec::with_capacity(channels.len());
         for channel in channels {
             let (done_tx, done_rx) = oneshot::channel();
-            if channel.send(PaneCmd::Close { done: done_tx }).await.is_ok() {
+            if channel
+                .send(PaneCmd::Close {
+                    done: done_tx,
+                    lost,
+                })
+                .await
+                .is_ok()
+            {
                 waits.push(done_rx);
             }
         }
@@ -1263,7 +1287,8 @@ async fn serve_user_until(
 /// Accept connections until `stop` ends, then close every pty.
 ///
 /// A decided `holder_stop` ends the loop too (see
-/// [`Holder::request_stop`]).
+/// [`Holder::request_stop`]). Each attached client then gets
+/// `holder_lost`.
 ///
 /// The drop of the listener closes the descriptor only. The holder never
 /// calls `shutdown(2)` on it, so the copy of systemd stays usable.
@@ -1275,10 +1300,10 @@ async fn serve(
 ) -> Result<(), HolderError> {
     let mut connections = JoinSet::new();
     tokio::pin!(stop);
-    loop {
+    let requested = loop {
         tokio::select! {
-            _ = &mut stop => break,
-            () = holder.stop.notified() => break,
+            _ = &mut stop => break false,
+            () = holder.stop.notified() => break true,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     connections.spawn(serve_connection(Arc::clone(&holder), stream, expected_uid));
@@ -1288,9 +1313,15 @@ async fn serve(
             // Collect the tasks that ended, so the set stays small.
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
-    }
+    };
     // The stop rule of a terminal session: close the pty, send no signal.
-    holder.close_all().await;
+    // After a `holder_stop` each attached client reads `holder_lost`, not
+    // the end of its session.
+    if requested {
+        holder.close_all_lost().await;
+    } else {
+        holder.close_all().await;
+    }
     connections.shutdown().await;
     Ok(())
 }

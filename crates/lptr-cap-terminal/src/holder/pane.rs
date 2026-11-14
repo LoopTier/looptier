@@ -623,6 +623,9 @@ pub(crate) enum PaneCmd {
     Close {
         /// The answer after the close.
         done: oneshot::Sender<ShellWatch>,
+        /// Whether the holder ends with the close. Each attached client
+        /// then gets `holder_lost` in place of the end of the session.
+        lost: bool,
     },
 }
 
@@ -750,8 +753,12 @@ pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: 
             },
             command = commands.recv() => {
                 match command {
-                    Some(PaneCmd::Close { done }) => {
-                        task.end_clients(PaneEnd::Closed);
+                    Some(PaneCmd::Close { done, lost }) => {
+                        if lost {
+                            task.lose_clients();
+                        } else {
+                            task.end_clients(PaneEnd::Closed);
+                        }
                         let facts = task.facts.clone();
                         drop(task);
                         drop(keys);
@@ -836,7 +843,7 @@ async fn serve_after_end(
                 queue.close();
                 let _ = ack.send(());
             }
-            PaneCmd::Close { done } => {
+            PaneCmd::Close { done, .. } => {
                 let _ = done.send(shell.clone());
             }
             _ => {}
@@ -1079,6 +1086,18 @@ impl PaneTask {
     fn end_clients(&mut self, end: PaneEnd) {
         for client in self.clients.drain(..) {
             push_end(&client.queue, &self.facts, end);
+            client.queue.close();
+        }
+    }
+
+    /// Give each client `holder_lost` and close its queue: the holder
+    /// ends with this pane.
+    fn lose_clients(&mut self) {
+        for client in self.clients.drain(..) {
+            client.queue.push_msg(&SessionMsg::Error {
+                code: session_msg::ERR_HOLDER_LOST.to_string(),
+                id: None,
+            });
             client.queue.close();
         }
     }
@@ -1783,7 +1802,7 @@ mod tests {
             let (done, answer) = oneshot::channel();
             handle
                 .commands
-                .send(PaneCmd::Close { done })
+                .send(PaneCmd::Close { done, lost: false })
                 .await
                 .expect("the close must wait in the channel");
             let facts = PaneFacts {
