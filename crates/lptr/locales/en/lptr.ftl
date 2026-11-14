@@ -535,6 +535,7 @@ error-restart-unsupported = the session holder of the point runs a version that 
 error-state-version = the new binary cannot read the saved state of the running session holder
 error-restart-failed = the restart of the session holder failed before the new binary started. The log of the Service on the point names the step.
 error-restart-running = another restart of the session holder runs. Try again when it ends.
+error-restart-input-stalled = a program in a session read no input for 5 seconds, so the session holder did not restart
 error-sessions-open = sessions are open in the session holder, and the stop ends them. List them with --dry-run, or end them with --force.
 error-service-holder-lock = the session holder of this point still runs 5 seconds after the stop of the service. End the holder, then run the command again.
 error-service-socket-path = the holder socket path { $path } is longer than 107 bytes. Use a shorter data directory.

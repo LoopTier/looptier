@@ -577,11 +577,21 @@ impl TerminalService {
                     service.answer_holder_stop(&sender, force, dry_run).await;
                 }
                 // The Target restarts its own holder from its own install
-                // path. The path of the request is not read.
-                // The Target serves no dry run on a stream yet.
-                Ok(SessionMsg::HolderRestart { dry_run: true, .. }) => {
-                    send_error(&sender, "invalid_params").await;
-                    sender.close().await;
+                // path. The path of the request is not read. A dry run runs
+                // the checks alone.
+                Ok(SessionMsg::HolderRestart {
+                    dry_run: true,
+                    force,
+                    ..
+                }) => {
+                    let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
+                    let _ = sender.grant_credit(taken).await;
+                    if force {
+                        send_error(&sender, "invalid_params").await;
+                        sender.close().await;
+                    } else {
+                        service.answer_holder_restart_check(&sender).await;
+                    }
                 }
                 Ok(SessionMsg::HolderRestart { force, .. }) => {
                     let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
@@ -1361,6 +1371,52 @@ impl TerminalService {
         };
         if let Ok(body) = session_msg::encode(&answer) {
             let _ = sender.send(body).await;
+        }
+        sender.close().await;
+    }
+
+    /// Answer the `holder_restart` request of a dry run on a `terminal`
+    /// stream, and close.
+    ///
+    /// The Target runs the checks with its own holder and its own install
+    /// path (see [`TerminalService::check_holder_restart`]). The answer is
+    /// `holder_restart_checked` with its `holder_restart_checked_more`
+    /// parts, or one `error`.
+    async fn answer_holder_restart_check(&self, sender: &StreamSender) {
+        let answer = match self.check_holder_restart().await {
+            Ok(result) => {
+                let check = result.check.unwrap_or(lptr_ipc::HolderRestartCheck {
+                    passed: true,
+                    code: None,
+                    sessions: Vec::new(),
+                });
+                session_msg::split_holder_restart_checked(
+                    result.running,
+                    check.passed,
+                    check.code,
+                    result.before,
+                    result.after,
+                    check
+                        .sessions
+                        .into_iter()
+                        .map(|session| session_msg::SessionRef {
+                            id: session.id,
+                            name: session.name,
+                            kind: session.kind,
+                        })
+                        .collect(),
+                )
+                .unwrap_or_else(|_| vec![error_msg(ERR_HOLDER_LOST)])
+            }
+            Err(code) => vec![error_msg(&code)],
+        };
+        for message in answer {
+            let Ok(body) = session_msg::encode(&message) else {
+                break;
+            };
+            if sender.send(body).await.is_err() {
+                break;
+            }
         }
         sender.close().await;
     }

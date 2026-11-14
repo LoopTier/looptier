@@ -1321,6 +1321,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-state-version",
     "error-restart-failed",
     "error-restart-running",
+    "error-restart-input-stalled",
     "error-sessions-open",
     "error-service-holder-lock",
     "error-service-socket-path",

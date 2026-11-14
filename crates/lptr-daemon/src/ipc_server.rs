@@ -3392,8 +3392,6 @@ async fn handle_holder_stop(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     reply
 }
 
-/// Collect the answer of a holder stop of a `terminal` stream into one
-/// final: `holder_stopped` and its `holder_stopped_more` parts.
 /// Serve the IPC `holder_restart` command.
 ///
 /// The own Point restarts its holder at once. A remote Point gets one
@@ -3425,16 +3423,11 @@ async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
             Err(code) => ServerMsg::err(terminal_error(&code)),
         };
     }
-    // The stream form of the dry run is not served yet. A remote dry run
-    // gets the usage refusal of its flag.
-    if p.dry_run {
-        return ServerMsg::err(invalid_params_detail("dry_run"));
-    }
     let point = p.point.unwrap_or_default();
     let request = SessionMsg::HolderRestart {
         exe: String::new(),
         force: p.force,
-        dry_run: false,
+        dry_run: p.dry_run,
     };
     let Ok(body) = session_msg::encode(&request) else {
         return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
@@ -3446,6 +3439,11 @@ async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
     };
     if handle.send(body).await.is_err() {
         return exec_session_lost();
+    }
+    if p.dry_run {
+        let reply = collect_holder_restart_checked(&mut handle).await;
+        handle.close().await;
+        return reply;
     }
     let reply = match next_session_msg(&mut handle).await {
         Some(Ok((
@@ -3488,6 +3486,80 @@ async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
     reply
 }
 
+/// Collect the answer of a dry run of a holder restart of a `terminal`
+/// stream into one final: `holder_restart_checked` and its
+/// `holder_restart_checked_more` parts.
+async fn collect_holder_restart_checked(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut result: Option<lptr_ipc::HolderRestartResult> = None;
+    loop {
+        let (message, _) = match next_session_msg(handle).await {
+            Some(Ok(item)) => item,
+            _ => return exec_session_lost(),
+        };
+        let (sessions, more) = match (message, result.as_mut()) {
+            (
+                SessionMsg::HolderRestartChecked {
+                    passed,
+                    code,
+                    running,
+                    before,
+                    after,
+                    sessions,
+                    more,
+                },
+                None,
+            ) => {
+                let running = running.unwrap_or(true);
+                result = Some(lptr_ipc::HolderRestartResult {
+                    running,
+                    before,
+                    after,
+                    check: running.then_some(lptr_ipc::HolderRestartCheck {
+                        passed,
+                        code,
+                        sessions: Vec::new(),
+                    }),
+                    ..Default::default()
+                });
+                (sessions, more)
+            }
+            (SessionMsg::HolderRestartCheckedMore { sessions, more }, Some(_)) => (sessions, more),
+            (SessionMsg::Error { code, .. }, None) => {
+                return ServerMsg::err(terminal_error(&code));
+            }
+            // Every other message breaks the order of a dry-run answer.
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        if let Some(check) = result.as_mut().and_then(|result| result.check.as_mut()) {
+            check
+                .sessions
+                .extend(sessions.into_iter().map(|session| HolderSessionRef {
+                    id: session.id,
+                    name: session.name,
+                    kind: session.kind,
+                }));
+        }
+        if !more {
+            break;
+        }
+    }
+    if let Some(result) = result.as_mut()
+        && let Some(check) = &result.check
+    {
+        result.sessions = Some(u32::try_from(check.sessions.len()).unwrap_or(u32::MAX));
+    }
+    match result.map(|result| encode_body(&result)) {
+        Some(Ok(body)) => ServerMsg::ok_result(body),
+        _ => exec_session_lost(),
+    }
+}
+
+/// Collect the answer of a holder stop of a `terminal` stream into one
+/// final: `holder_stopped` and its `holder_stopped_more` parts.
 async fn collect_holder_stopped(handle: &mut StreamHandle) -> ServerMsg {
     use lptr_cap_terminal::session_msg::SessionMsg;
     let mut result: Option<HolderStopResult> = None;
@@ -4069,6 +4141,9 @@ pub(crate) fn terminal_error(code: &str) -> IpcError {
         msg::ERR_STATE_VERSION => "error-state-version",
         msg::ERR_RESTART_FAILED => "error-restart-failed",
         msg::ERR_RESTART_RUNNING => "error-restart-running",
+        // Only a restart of the holder gives this code on a terminal
+        // command. The input of an Agent session maps it on its own path.
+        msg::ERR_INPUT_STALLED => "error-restart-input-stalled",
         other => return exec_error(other),
     };
     IpcError::simple(code, key)
