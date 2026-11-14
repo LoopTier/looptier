@@ -2296,27 +2296,33 @@ fn first_install_writes_three_units_and_enables_the_socket() {
 /// and prints no refusal: no open sessions and no unknown count. It runs
 /// `daemon-reload` and then `restart lptr.service`. No call stops or
 /// restarts a holder unit, because the socket unit text did not change.
-/// The session still runs in the same holder. A third install over a
-/// changed socket unit on disk adds `restart lptr-holder.socket`.
+/// The session still runs in the same holder.
+///
+/// Then the socket unit on disk gets another text. While the holder runs,
+/// the fake `systemctl` names `lptr-holder.service` active. The third
+/// install keeps the changed file, prints one warning that names
+/// `--force`, and exits 0 with no socket restart. The session runs on.
+/// After the end of the session and the holder, the fourth install writes
+/// the new text and restarts the socket unit. With a new session, a
+/// changed text, and `--force`, the fifth install stops
+/// `lptr-holder.service` before it restarts the socket unit.
 ///
 /// Falsification: let `Systemd::ends_sessions` answer true for
 /// `Install`. The second install then refuses with the open session, and
 /// its exit code assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_build_reinstall_restarts_the_service_alone() {
-    use common::holders::{alive, holder_pids};
+    use common::holders::{alive, holder_pids, send_signal, wait_until};
     let fixture = common::services::Fixture::start(1).await;
     let data_dir = fixture.target.dir().to_path_buf();
     let case = Case::new();
     let tools = FakeTools::builder().write();
-    let install = |round: &'static str| {
+    let install = |round: &'static str, args: &'static [&'static str]| {
         let mut cmd = case.cmd_in(&tools, &data_dir);
         async move {
-            let output = tokio::task::spawn_blocking(move || {
-                cmd.args(["service", "install"]).output().unwrap()
-            })
-            .await
-            .unwrap();
+            let output = tokio::task::spawn_blocking(move || cmd.args(args).output().unwrap())
+                .await
+                .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             assert_eq!(output.status.code(), Some(0), "{round}: {stderr}");
@@ -2326,11 +2332,12 @@ async fn same_build_reinstall_restarts_the_service_alone() {
                     "{round}: no refusal: {text}"
                 );
             }
-            stdout
+            (stdout, stderr)
         }
     };
+    const INSTALL: &[&str] = &["service", "install"];
 
-    install("first").await;
+    install("first", INSTALL).await;
     let prefix = fixture.target_prefix();
     let started = fixture
         .controller_run(
@@ -2346,7 +2353,7 @@ async fn same_build_reinstall_restarts_the_service_alone() {
     assert_eq!(holders.len(), 1, "one holder: {holders:?}");
 
     let before = tools.records().len();
-    let stdout = install("second").await;
+    let (stdout, _) = install("second", INSTALL).await;
     assert!(stdout.contains("unit file rewritten"), "{stdout}");
     let [linger, readback] = linger_records();
     assert_eq!(
@@ -2379,24 +2386,90 @@ async fn same_build_reinstall_restarts_the_service_alone() {
     let text = fs::read_to_string(&socket_unit).unwrap();
     let word = data_dir.to_string_lossy().into_owned();
     assert!(text.contains(&word), "the socket unit names {word}: {text}");
-    fs::write(&socket_unit, text.replace(&word, &format!("{word}-old"))).unwrap();
-    let before = tools.records().len();
-    install("third").await;
-    let [linger, readback] = linger_records();
-    assert_eq!(
-        tools.records().split_off(before),
-        [
+    let changed = text.replace(&word, &format!("{word}-old"));
+    let calls = |middle: &[&str]| {
+        let [linger, readback] = linger_records();
+        let mut calls = vec![
             MANAGER_CHECK.to_string(),
             ACTIVE_CHECK.to_string(),
+            systemctl("is-active lptr-holder.service"),
             systemctl("daemon-reload"),
             systemctl("enable --now lptr-holder.socket"),
-            systemctl("restart lptr-holder.socket"),
+        ];
+        calls.extend(middle.iter().map(|call| systemctl(call)));
+        calls.extend([
             systemctl("enable --now lptr.service"),
             systemctl("restart lptr.service"),
             linger,
             readback,
-        ],
-        "a changed socket unit restarts"
+        ]);
+        calls
+    };
+
+    // A running holder keeps the old socket unit without `--force`.
+    tools.set_holder_active(true);
+    fs::write(&socket_unit, &changed).unwrap();
+    let before = tools.records().len();
+    let (_, stderr) = install("third", INSTALL).await;
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "one warning: {stderr}");
+    assert!(warnings[0].contains("--force"), "{stderr}");
+    assert_eq!(
+        tools.records().split_off(before),
+        calls(&[]),
+        "no socket restart under a running holder"
+    );
+    assert_eq!(
+        fs::read_to_string(&socket_unit).unwrap(),
+        changed,
+        "the changed socket unit stays"
+    );
+    fixture.wait_entries(1).await;
+    assert!(alive(holders[0]), "the session runs on");
+
+    // With no holder the install applies the new text.
+    let stopped = fixture
+        .controller_run(0, &["terminal", "stop", &prefix, "keep"])
+        .await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    fixture.wait_entries(0).await;
+    send_signal(holders[0], libc::SIGTERM);
+    assert!(
+        wait_until(Duration::from_secs(10), || !alive(holders[0])),
+        "the holder ends"
+    );
+    tools.set_holder_active(false);
+    let before = tools.records().len();
+    install("fourth", INSTALL).await;
+    assert_eq!(
+        tools.records().split_off(before),
+        calls(&["restart lptr-holder.socket"]),
+        "the socket unit restarts with no holder"
+    );
+    assert_eq!(fs::read_to_string(&socket_unit).unwrap(), text);
+
+    // `--force` stops the holder service before the socket restart.
+    let started = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal", "new", &prefix, "-d", "--name", "next", "--shell", "/bin/sh",
+            ],
+        )
+        .await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    fixture.wait_entries(1).await;
+    tools.set_holder_active(true);
+    fs::write(&socket_unit, &changed).unwrap();
+    let before = tools.records().len();
+    install("fifth", &["service", "install", "--force"]).await;
+    assert_eq!(
+        tools.records().split_off(before),
+        calls(&["stop lptr-holder.service", "restart lptr-holder.socket"]),
+        "the forced install stops the holder service first"
     );
     assert_eq!(fs::read_to_string(&socket_unit).unwrap(), text);
 }

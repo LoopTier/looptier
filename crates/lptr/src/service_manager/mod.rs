@@ -554,6 +554,11 @@ pub struct InstallReport {
     pub reinstalled: bool,
     /// The linger state on Linux. macOS has no linger.
     pub linger: Option<LingerState>,
+    /// True when the socket unit of the holder kept its old text.
+    ///
+    /// A reinstall found a changed text while the holder ran, and no
+    /// `--force` was set. The new text then waits for the next install.
+    pub holder_socket_kept: bool,
 }
 
 /// The result of the manager check of one command.
@@ -624,7 +629,10 @@ pub trait Manager {
     fn ends_sessions(&self, command: SessionCommand) -> bool;
     /// Write the file, register it, enable the start at boot, and start.
     /// A file that existed at the check makes this a reinstall.
-    fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError>;
+    ///
+    /// `force` lets the install end the session holder where a step needs
+    /// it. Without it, such a step waits, and the report says so.
+    fn install(&self, preflight: &Preflight, force: bool) -> Result<InstallReport, ManagerError>;
     /// Stop, disable, and remove the file. The data stays.
     fn uninstall(&self, preflight: &Preflight) -> Result<(), ManagerError>;
     /// Enable and start.

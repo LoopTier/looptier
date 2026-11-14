@@ -1841,6 +1841,9 @@ impl FakeToolsBuilder {
                      case \"$*\" in\n\
                      {failing}\
                      \"--user|is-system-running\") echo '{state}'; exit {state_exit} ;;\n\
+                     \"--user|is-active|lptr-holder.service\") \
+                     if [ -e '{holder_active}' ]; then echo active; exit 0; fi; \
+                     echo inactive; exit 3 ;;\n\
                      \"{show_active}\"|\"{show_status}\") printf '%s\\n' '{show}'; exit 0 ;;\n\
                      \"--user|daemon-reload\"|\
                      \"--user|enable|--now|lptr.service\"|\
@@ -1856,6 +1859,7 @@ impl FakeToolsBuilder {
                      esac\n",
                     show_active = SHOW_FORMS[0],
                     show_status = SHOW_FORMS[1],
+                    holder_active = holder_active_path(dir.path()).display(),
                 ),
             );
         }
@@ -1908,6 +1912,12 @@ impl FakeToolsBuilder {
 /// The file of the presence records of [`FakeToolsBuilder::watch_file`].
 fn presence_path(dir: &Path) -> std::path::PathBuf {
     dir.join("presence.log")
+}
+
+/// The state file of the fake `systemctl` in `dir`: it exists while
+/// `is-active lptr-holder.service` answers `active`.
+fn holder_active_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("holder-active")
 }
 
 /// The state file of the fake `launchctl` in `dir`. It exists while the
@@ -2073,6 +2083,18 @@ impl FakeTools {
             launchctl: None,
             log: None,
             watched: None,
+        }
+    }
+
+    /// Set the answer of the fake `systemctl --user is-active
+    /// lptr-holder.service`: `active` when `active` is true, else
+    /// `inactive`. The answer starts as `inactive`.
+    pub fn set_holder_active(&self, active: bool) {
+        let path = holder_active_path(self.dir.path());
+        if active {
+            std::fs::write(&path, "").expect("the state file of the holder service");
+        } else if path.exists() {
+            std::fs::remove_file(&path).expect("the state file of the holder service goes");
         }
     }
 

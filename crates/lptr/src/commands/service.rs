@@ -53,7 +53,7 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     if !counted && let Err(code) = refuse_running_holder(cat, manager.as_ref(), data_dir, force) {
         return code;
     }
-    let report = match manager.install(&preflight) {
+    let report = match manager.install(&preflight, force) {
         Ok(report) => report,
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
@@ -67,6 +67,9 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     }
     if let Some(LingerState::Refused { user }) = &report.linger {
         eprintln!("{}", cat.service_linger_refused(user));
+    }
+    if report.holder_socket_kept {
+        eprintln!("{}", cat.get("warn-install-holder-socket-kept"));
     }
     match service_manager::wait_for_service(data_dir, service_manager::START_WAIT) {
         Some(info) => {

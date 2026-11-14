@@ -364,7 +364,7 @@ impl Manager for Launchd {
         false
     }
 
-    fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError> {
+    fn install(&self, preflight: &Preflight, _force: bool) -> Result<InstallReport, ManagerError> {
         let path = preflight.path().to_path_buf();
         let fields = self.print()?;
         self.refuse_foreground_service(fields.as_ref())?;
@@ -380,6 +380,7 @@ impl Manager for Launchd {
             path,
             reinstalled: preflight.is_installed(),
             linger: None,
+            holder_socket_kept: false,
         })
     }
 
