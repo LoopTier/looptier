@@ -620,6 +620,68 @@ pub fn decode_body<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Cod
     })
 }
 
+/// Refuse CBOR bytes that hold an indefinite-length text or byte string.
+///
+/// RFC 8949 section 3 starts each data item with an initial byte. Its
+/// high 3 bits are the major type, and its low 5 bits are the additional
+/// information. Section 3.2.3 gives an indefinite-length string the major
+/// type 2 (bytes) or 3 (text) with the additional information 31. The
+/// check refuses each initial byte of that form.
+///
+/// The CBOR decoder joins the chunks of such a string in a plain buffer
+/// that grows. A grow frees the old buffer unwiped. A key in that string
+/// would thus stay in freed memory. No LoopTier client sends such a string.
+///
+/// The walk reads the initial bytes in their order. It skips the argument
+/// bytes and the content of each definite string, and it copies no value.
+/// The items inside an array, a map, or a tag follow their initial byte,
+/// so the walk needs no stack. It also reads bytes after the first item.
+/// The walk stops at a reserved additional information (28 to 30) and at
+/// an argument past the end. The decode refuses the bytes at that point
+/// too, and it reads no item after it.
+pub fn refuse_indefinite_strings(cbor: &[u8]) -> Result<(), CodecError> {
+    let mut at = 0usize;
+    while let Some(&initial) = cbor.get(at) {
+        let major = initial >> 5;
+        let info = initial & 0x1f;
+        let string = major == 2 || major == 3;
+        if string && info == 31 {
+            return Err(CodecError::CborDecode {
+                detail: format!("indefinite-length string at byte {at}"),
+            });
+        }
+        let width = match info {
+            0..=23 | 31 => 0,
+            24 => 1,
+            25 => 2,
+            26 => 4,
+            27 => 8,
+            _ => return Ok(()),
+        };
+        let Some(argument) = cbor.get(at + 1..at + 1 + width) else {
+            return Ok(());
+        };
+        at += 1 + width;
+        if string {
+            let len = if width == 0 {
+                u64::from(info)
+            } else {
+                argument
+                    .iter()
+                    .fold(0u64, |len, byte| (len << 8) | u64::from(*byte))
+            };
+            match usize::try_from(len)
+                .ok()
+                .and_then(|len| at.checked_add(len))
+            {
+                Some(next) => at = next,
+                None => return Ok(()),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Read one length-prefixed message from a byte slice.
 ///
 /// Returns the decoded value and the number of bytes consumed. Uses the
@@ -5400,6 +5462,87 @@ mod tests {
             }
         }
         assert!(differ.is_empty(), "{differ:#?}");
+    }
+
+    /// The walk refuses an indefinite-length string at any place, and it
+    /// passes every other item.
+    ///
+    /// The refused rows hold the string at the top, inside a map, an
+    /// array, and a tag, and after items with argument bytes. The passed
+    /// rows hold the two initial bytes inside definite content and as
+    /// argument bytes. They also hold indefinite arrays and maps, a
+    /// reserved head, and heads past the end. The frames of the encoder
+    /// pass too: it never writes an indefinite-length string.
+    ///
+    /// Falsification: let the walk skip the check of the initial byte.
+    /// The refused rows then pass, and the test goes RED.
+    #[test]
+    fn the_walk_refuses_an_indefinite_string_alone() {
+        let mut after_long = vec![0x82, 0x59, 0x01, 0x00];
+        after_long.extend_from_slice(&[0x7f; 256]);
+        after_long.extend_from_slice(&[0x7f, 0xff]);
+        let mut float_then_text = vec![0x82, 0xfb];
+        float_then_text.extend_from_slice(&[0x5f; 8]);
+        float_then_text.extend_from_slice(&[0x7f, 0x61, 0x61, 0xff]);
+        let refused: Vec<(&str, Vec<u8>)> = vec![
+            ("bytes at the top", vec![0x5f, 0x41, 0x61, 0xff]),
+            ("text at the top", vec![0x7f, 0x61, 0x61, 0xff]),
+            (
+                "text as a map value",
+                vec![0xa1, 0x61, 0x6b, 0x7f, 0x61, 0x61, 0xff],
+            ),
+            (
+                "bytes in an indefinite array",
+                vec![0x9f, 0x01, 0x5f, 0xff, 0xff],
+            ),
+            ("text after a tag", vec![0xc1, 0x7f, 0xff]),
+            ("text after a double", float_then_text),
+            ("text after a long string", after_long),
+            ("text after the first item", vec![0x01, 0x7f, 0xff]),
+        ];
+        for (name, cbor) in &refused {
+            match refuse_indefinite_strings(cbor) {
+                Err(e) => assert!(
+                    e.to_string().contains("indefinite-length string"),
+                    "{name}: {e}"
+                ),
+                Ok(()) => panic!("{name}: the walk must refuse"),
+            }
+        }
+        let request = encode_body(&ClientMsg::Request {
+            v: PROTOCOL_VERSION,
+            cmd: CMD_NETWORK_LOGIN.to_string(),
+            params: encode_body(&NetworkLoginParams {
+                network: "ts".to_string(),
+                auth_key: Some("\u{7f}_".repeat(40)),
+            })
+            .expect("the params encode"),
+        })
+        .expect("the request encodes");
+        let passed: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", vec![]),
+            (
+                "definite bytes that hold both heads",
+                vec![0x42, 0x5f, 0x7f],
+            ),
+            (
+                "definite text that holds both heads",
+                vec![0x62, 0x7f, 0x5f],
+            ),
+            ("indefinite array and map", vec![0x9f, 0xbf, 0xff, 0xff]),
+            ("a simple value of one byte", vec![0xf8, 0x7f]),
+            ("a half float", vec![0xf9, 0x7f, 0x5f]),
+            ("a reserved head stops the walk", vec![0x1c, 0x7f]),
+            ("an argument past the end", vec![0x19, 0x01]),
+            ("a string past the end", vec![0x45, 0x01]),
+            ("a whole request", request),
+        ];
+        for (name, cbor) in &passed {
+            assert!(
+                refuse_indefinite_strings(cbor).is_ok(),
+                "{name}: the walk must pass"
+            );
+        }
     }
 
     /// Encode and decode a Request envelope through the frame codec.

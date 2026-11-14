@@ -1367,6 +1367,22 @@ fn decode_params<T: DeserializeOwned>(params: &[u8]) -> Result<T, ServerMsg> {
         .map_err(|_| ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params")))
 }
 
+/// Decode the params of a request that hold a key or a secret.
+///
+/// Params with an indefinite-length string are refused before the
+/// decode ([`lptr_ipc::refuse_indefinite_strings`]). The decoder would
+/// join the chunks of that string in a plain buffer. The reply is the
+/// reply of malformed params.
+fn decode_keyed_params<T: DeserializeOwned>(params: &[u8]) -> Result<T, ServerMsg> {
+    if lptr_ipc::refuse_indefinite_strings(params).is_err() {
+        return Err(ServerMsg::err(IpcError::simple(
+            "invalid_params",
+            "error-invalid-params",
+        )));
+    }
+    decode_params(params)
+}
+
 /// Encode a result value as CBOR bytes.
 fn encode_result<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
     encode_body(value).map_err(|e| e.to_string())
@@ -1814,7 +1830,7 @@ pub(crate) fn probe_failure_to_msg(failure: crate::ProbeFailure) -> ServerMsg {
 /// map thus keeps no entry of it. A command that waits for that lock
 /// reads the profile again and finds nothing.
 async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
-    let mut ap: lptr_ipc::NetworkAddParams = match decode_params(params) {
+    let mut ap: lptr_ipc::NetworkAddParams = match decode_keyed_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
@@ -3706,7 +3722,7 @@ pub(crate) async fn serve_network_login<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let lp: NetworkLoginParams = match decode_params(params) {
+    let lp: NetworkLoginParams = match decode_keyed_params(params) {
         Ok(v) => v,
         Err(msg) => return crate::ipc_server::timed_write_msg(writer, &msg).await,
     };

@@ -179,6 +179,71 @@ fn login_params(network: &str) -> Vec<u8> {
     .expect("the params encode")
 }
 
+/// The params of a login with [`KEY`] first and a long network name.
+///
+/// The key ends before byte 64, and the params hold more than 200 bytes.
+/// A buffer of the decode that grows past 64 bytes thus moves the whole
+/// key.
+fn key_first_params() -> Vec<u8> {
+    let mut params = Vec::new();
+    ciborium::into_writer(
+        &ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("auth_key".to_string()),
+                ciborium::Value::Text(KEY.to_string()),
+            ),
+            (
+                ciborium::Value::Text("network".to_string()),
+                ciborium::Value::Text("n".repeat(200)),
+            ),
+        ]),
+        &mut params,
+    )
+    .expect("the params encode");
+    params
+}
+
+/// The CBOR of an indefinite-length text string of three chunks.
+///
+/// The chunks are the two halves of [`KEY`] and a short tail. The decoder
+/// joins them in a plain string that grows at each chunk. The grow at the
+/// tail frees a block that holds the whole key.
+fn chunked_key() -> Vec<u8> {
+    let (head, rest) = KEY.split_at(10);
+    let mut cbor = vec![0x7f];
+    for chunk in [head, rest, "-tail"] {
+        ciborium::into_writer(&chunk, &mut cbor).expect("the chunk encodes");
+    }
+    cbor.push(0xff);
+    cbor
+}
+
+/// The CBOR of a map: a head of `len` entries, then the encoded `parts`.
+fn raw_map(len: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let mut cbor = vec![0xa0 | len];
+    for part in parts {
+        cbor.extend_from_slice(part);
+    }
+    cbor
+}
+
+/// The CBOR of one text.
+fn text(value: &str) -> Vec<u8> {
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&value, &mut cbor).expect("the text encodes");
+    cbor
+}
+
+/// A frame of the CBOR `payload`: its length, then the bytes.
+fn raw_frame(payload: &[u8]) -> Vec<u8> {
+    let mut bytes = u32::try_from(payload.len())
+        .expect("a short frame")
+        .to_be_bytes()
+        .to_vec();
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
 /// A framed CBOR map of text keys, in the order of `entries`.
 fn framed_map(entries: Vec<(&str, ciborium::Value)>) -> Vec<u8> {
     let map = ciborium::Value::Map(
@@ -321,21 +386,7 @@ fn an_array_request_with_an_extra_element_leaves_no_plain_copy() {
 /// A grow frees the old buffer unwiped, and the count goes RED.
 #[test]
 fn params_as_a_growing_byte_array_leave_no_plain_copy() {
-    let mut params = Vec::new();
-    ciborium::into_writer(
-        &ciborium::Value::Map(vec![
-            (
-                ciborium::Value::Text("auth_key".to_string()),
-                ciborium::Value::Text(KEY.to_string()),
-            ),
-            (
-                ciborium::Value::Text("network".to_string()),
-                ciborium::Value::Text("n".repeat(200)),
-            ),
-        ]),
-        &mut params,
-    )
-    .expect("the params encode");
+    let params = key_first_params();
     assert!(holds(&params), "the params hold the key");
     let mut payload = Vec::new();
     ciborium::into_writer(
@@ -362,12 +413,7 @@ fn params_as_a_growing_byte_array_leave_no_plain_copy() {
         ciborium::into_writer(&byte, &mut payload).expect("the byte encodes");
     }
     payload.push(0xff);
-    let mut bytes = u32::try_from(payload.len())
-        .expect("a short frame")
-        .to_be_bytes()
-        .to_vec();
-    bytes.extend_from_slice(&payload);
-    let served = serve_armed(bytes);
+    let served = serve_armed(raw_frame(&payload));
     assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
     assert!(
         served
@@ -515,4 +561,117 @@ fn the_secret_of_a_whole_add_is_wiped_at_its_release() {
     );
     assert!(!detail.contains(KEY), "the detail holds no secret");
     assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// The refusal of a log line of an indefinite-length string.
+fn names_the_refusal(log: &[String]) -> bool {
+    log.iter()
+        .any(|line| line.contains("IPC connection error") && line.contains("indefinite-length"))
+}
+
+/// Params in two chunks before a missing `v` are refused, with no plain copy.
+///
+/// The map holds `type`, `cmd`, and the params as an indefinite-length
+/// byte string of two chunks. The first chunk holds the key, so a join
+/// of the chunks would move it. The map has no `v`. The server refuses
+/// the frame before the decode, closes without a reply, and logs the
+/// refusal. No freed block holds the key.
+///
+/// Falsification: let the walk pass an indefinite-length string. The
+/// decoder joins the chunks in a plain buffer, the grow frees the first
+/// chunk, and the count goes RED.
+#[test]
+fn chunked_params_before_a_missing_version_are_refused() {
+    let params = key_first_params();
+    let mut chunked = vec![0x5f];
+    for chunk in [&params[..64], &params[64..]] {
+        ciborium::into_writer(&ciborium::Value::Bytes(chunk.to_vec()), &mut chunked)
+            .expect("the chunk encodes");
+    }
+    chunked.push(0xff);
+    let payload = raw_map(
+        3,
+        &[
+            &text("type"),
+            &text("request"),
+            &text("cmd"),
+            &text(CMD_NETWORK_LOGIN),
+            &text("params"),
+            &chunked,
+        ],
+    );
+    let served = serve_armed(raw_frame(&payload));
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        names_the_refusal(&served.log),
+        "the refusal: {:?}",
+        served.log
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// A chunked key before a missing `network` is refused, with no plain copy.
+///
+/// The envelope is whole. Its params hold the key as an indefinite-length
+/// text string, and no `network`. The answer is `invalid_params`, the
+/// answer of malformed params. No freed block holds the key.
+///
+/// Falsification: let the walk pass an indefinite-length string. The
+/// decoder joins the chunks in a plain string, a grow frees the whole
+/// key, and the count goes RED.
+#[test]
+fn a_chunked_key_before_a_missing_network_is_refused() {
+    let params = raw_map(1, &[&text("auth_key"), &chunked_key()]);
+    let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// A chunked secret before a missing `name` is refused, with no plain copy.
+///
+/// The envelope is whole. Its add params hold the type and the secret as
+/// an indefinite-length text string, and no `name`. The answer is
+/// `invalid_params`. No freed block holds the secret.
+///
+/// Falsification: let the add decode its params without the walk. The
+/// decoder joins the chunks in a plain string, and the count goes RED.
+#[test]
+fn a_chunked_secret_before_a_missing_name_is_refused() {
+    let params = raw_map(
+        2,
+        &[
+            &text("type"),
+            &text("easytier"),
+            &text("secret"),
+            &chunked_key(),
+        ],
+    );
+    let served = serve_armed(framed_request(CMD_NETWORK_ADD, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// A whole login with a chunked key is refused, with no plain copy.
+///
+/// The params hold a network and the key as an indefinite-length text
+/// string. Without the refusal the login would decode, and the answer
+/// would be `unknown_network`. The answer is `invalid_params`. No freed
+/// block holds the key.
+///
+/// Falsification: let the login decode its params without the walk. The
+/// answer is then `unknown_network`, and the test goes RED.
+#[test]
+fn a_whole_login_with_a_chunked_key_is_refused() {
+    let params = raw_map(
+        2,
+        &[
+            &text("network"),
+            &text("absent"),
+            &text("auth_key"),
+            &chunked_key(),
+        ],
+    );
+    let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
 }
