@@ -1597,7 +1597,7 @@ async fn serve_restart_check(holder: &Arc<Holder>, mut stream: UnixStream, exe: 
 }
 
 /// Serve one `holder_restart`. The call runs steps 1 to 3 of the restart in
-/// place: the restart flag, the binary check, and the state check.
+/// place. They are the restart flag, the binary check, and the state check.
 ///
 /// A second restart while the flag is set gets `restart_running`. A
 /// failed check answers its code, and the old holder serves on. With
@@ -6732,5 +6732,58 @@ mod tests {
             .await;
             assert!(gone, "shell {pid} ends at the hang up");
         }
+    }
+
+    /// A pane whose program reads no keys fails the quiesce at its bound.
+    ///
+    /// The program of the pane sets the pty raw and never reads. A client
+    /// sends 160 KiB of keys, more than the pty and the pane hold. The
+    /// quiesce then answers `input_stalled` after the bound of 5 s, and the
+    /// test allows 7 s. After the undo, the session still runs.
+    ///
+    /// Falsification: let `restart::QUIESCE_BOUND` be 60 s. The quiesce
+    /// then passes the bound of the test, and that assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stalled_input_fails_the_quiesce_at_its_bound() {
+        let holder = Holder::for_tests();
+        let mut client = TestClient::create(&holder, "stall", (80, 24)).await;
+        client
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"stty raw -echo; exec sleep 60\r".to_vec(),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let keys = vec![b'k'; 8 * 1024];
+        let flood = tokio::spawn(async move {
+            for _ in 0..20 {
+                client
+                    .send(&SessionMsg::Input {
+                        pane: 1,
+                        data: keys.clone(),
+                    })
+                    .await;
+            }
+            client
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = std::time::Instant::now();
+        let answer = tokio::time::timeout(Duration::from_secs(8), holder.quiesce())
+            .await
+            .expect("the quiesce must end within 8 s");
+        let waited = started.elapsed();
+        assert_eq!(answer, Err(ERR_INPUT_STALLED));
+        assert!(
+            waited >= restart::QUIESCE_BOUND,
+            "the quiesce waited {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(7),
+            "the quiesce waited {waited:?}"
+        );
+        holder.resume_after_failure().await;
+        assert_eq!(holder.session_count(), 1, "the session runs on");
+        flood.abort();
+        holder.close_all().await;
     }
 }
