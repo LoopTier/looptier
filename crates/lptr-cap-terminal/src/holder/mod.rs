@@ -1457,7 +1457,7 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
         SessionMsg::HolderStop { force, dry_run } => {
             let (list, stop) = holder.decide_stop(force, dry_run);
             // The decision stands also when the list does not reach the
-            // client: the stop runs after the answer in each case.
+            // client. The stop runs after the answer in each case.
             if let Ok(parts) = split_sessions(HolderState::Running, list) {
                 for part in parts {
                     if !send(&mut stream, &part).await {

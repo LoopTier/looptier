@@ -1035,7 +1035,7 @@ impl TerminalService {
     /// first. No holder gives `running: false`. A holder of protocol
     /// version 4 lists and decides in one step (see
     /// [`HolderConnection::stop`]). A holder of the range `1..=3` gives its
-    /// list, and this Service decides by the same rule: a dry run stops
+    /// list, and this Service decides by the same rule. A dry run stops
     /// nothing, and `force` or no session stops. Such a holder ends by
     /// SIGTERM to the peer of its socket. The signal goes only to a
     /// process ID greater than 1, and only when the socket unit file is
@@ -1074,8 +1074,8 @@ impl TerminalService {
                 && let Some(pid) = activation::signal_target(connection.holder_pid())
             {
                 // SAFETY: `kill` only sends a signal and touches no memory.
-                // The pid is the peer of the holder socket, and the peer
-                // check of the connection found the user of this process.
+                // The pid is the peer of the holder socket. The peer check
+                // of the connection found the user of this process.
                 unsafe {
                     libc::kill(pid, libc::SIGTERM);
                 }
