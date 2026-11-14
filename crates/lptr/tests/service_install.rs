@@ -2305,7 +2305,9 @@ fn first_install_writes_three_units_and_enables_the_socket() {
 /// Then the session and the holder end. The fourth install writes the new
 /// text and restarts the socket unit. With a new session, a
 /// changed text, and `--force`, the fifth install stops
-/// `lptr-holder.service` before it restarts the socket unit.
+/// `lptr-holder.service` before it restarts the socket unit. The answer
+/// `activating` keeps the old socket unit with the warning, as `active`
+/// does. The answer `failed` lets the install restart the socket unit.
 ///
 /// Falsification: let `Systemd::ends_sessions` answer true for
 /// `Install`. The second install then refuses with the open session, and
@@ -2407,7 +2409,7 @@ async fn same_build_reinstall_restarts_the_service_alone() {
     };
 
     // A running holder keeps the old socket unit without `--force`.
-    tools.set_holder_active(true);
+    tools.set_holder_active("active");
     fs::write(&socket_unit, &changed).unwrap();
     let before = tools.records().len();
     let (_, stderr) = install("third", INSTALL).await;
@@ -2441,7 +2443,7 @@ async fn same_build_reinstall_restarts_the_service_alone() {
         wait_until(Duration::from_secs(10), || !alive(holders[0])),
         "the holder ends"
     );
-    tools.set_holder_active(false);
+    tools.set_holder_active("inactive");
     let before = tools.records().len();
     install("fourth", INSTALL).await;
     assert_eq!(
@@ -2462,7 +2464,7 @@ async fn same_build_reinstall_restarts_the_service_alone() {
         .await;
     assert_eq!(started.code, 0, "{}", started.stderr);
     fixture.wait_entries(1).await;
-    tools.set_holder_active(true);
+    tools.set_holder_active("active");
     fs::write(&socket_unit, &changed).unwrap();
     let before = tools.records().len();
     install("fifth", &["service", "install", "--force"]).await;
@@ -2470,6 +2472,38 @@ async fn same_build_reinstall_restarts_the_service_alone() {
         tools.records().split_off(before),
         calls(&["stop lptr-holder.service", "restart lptr-holder.socket"]),
         "the forced install stops the holder service first"
+    );
+    assert_eq!(fs::read_to_string(&socket_unit).unwrap(), text);
+
+    // A holder service in start counts as active: systemd refuses the
+    // start of the socket unit then too.
+    tools.set_holder_active("activating");
+    fs::write(&socket_unit, &changed).unwrap();
+    let before = tools.records().len();
+    let (_, stderr) = install("sixth", INSTALL).await;
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("warning:") && line.contains("--force"))
+            .count(),
+        1,
+        "one warning: {stderr}"
+    );
+    assert_eq!(
+        tools.records().split_off(before),
+        calls(&[]),
+        "no socket restart while the holder service starts"
+    );
+    assert_eq!(fs::read_to_string(&socket_unit).unwrap(), changed);
+
+    // A failed holder service holds no socket start.
+    tools.set_holder_active("failed");
+    let before = tools.records().len();
+    install("seventh", INSTALL).await;
+    assert_eq!(
+        tools.records().split_off(before),
+        calls(&["restart lptr-holder.socket"]),
+        "the socket unit restarts after a failed holder service"
     );
     assert_eq!(fs::read_to_string(&socket_unit).unwrap(), text);
 }

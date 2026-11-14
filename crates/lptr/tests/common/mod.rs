@@ -1841,9 +1841,9 @@ impl FakeToolsBuilder {
                      case \"$*\" in\n\
                      {failing}\
                      \"--user|is-system-running\") echo '{state}'; exit {state_exit} ;;\n\
-                     \"--user|is-active|lptr-holder.service\") \
-                     if [ -e '{holder_active}' ]; then echo active; exit 0; fi; \
-                     echo inactive; exit 3 ;;\n\
+                     \"--user|is-active|lptr-holder.service\") word=inactive; \
+                     if [ -e '{holder_active}' ]; then word=$(cat '{holder_active}'); fi; \
+                     echo \"$word\"; [ \"$word\" = active ] && exit 0; exit 3 ;;\n\
                      \"{show_active}\"|\"{show_status}\") printf '%s\\n' '{show}'; exit 0 ;;\n\
                      \"--user|daemon-reload\"|\
                      \"--user|enable|--now|lptr.service\"|\
@@ -1914,8 +1914,8 @@ fn presence_path(dir: &Path) -> std::path::PathBuf {
     dir.join("presence.log")
 }
 
-/// The state file of the fake `systemctl` in `dir`: it exists while
-/// `is-active lptr-holder.service` answers `active`.
+/// The state file of the fake `systemctl` in `dir`: it holds the answer
+/// word of `is-active lptr-holder.service`.
 fn holder_active_path(dir: &Path) -> std::path::PathBuf {
     dir.join("holder-active")
 }
@@ -2086,16 +2086,14 @@ impl FakeTools {
         }
     }
 
-    /// Set the answer of the fake `systemctl --user is-active
-    /// lptr-holder.service`: `active` when `active` is true, else
-    /// `inactive`. The answer starts as `inactive`.
-    pub fn set_holder_active(&self, active: bool) {
-        let path = holder_active_path(self.dir.path());
-        if active {
-            std::fs::write(&path, "").expect("the state file of the holder service");
-        } else if path.exists() {
-            std::fs::remove_file(&path).expect("the state file of the holder service goes");
-        }
+    /// Set the answer word of the fake `systemctl --user is-active
+    /// lptr-holder.service`, such as `active`, `activating`, or `failed`.
+    ///
+    /// The answer starts as `inactive`. The fake exits 0 for `active`
+    /// alone, as the real tool does, and 3 for every other word.
+    pub fn set_holder_active(&self, word: &str) {
+        std::fs::write(holder_active_path(self.dir.path()), word)
+            .expect("the state file of the holder service");
     }
 
     /// The presence records of [`FakeToolsBuilder::watch_file`], one line
