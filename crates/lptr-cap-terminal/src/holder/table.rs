@@ -1157,4 +1157,65 @@ mod tests {
             Ok(SessionMsg::SessionRemoved { session }) if session == ids[0]
         ));
     }
+
+    /// An imported child keeps the end that the document names.
+    ///
+    /// A child that ended with code 3 comes back with that end in its end
+    /// cell, so a `child_stop` reads it at once. A running child comes
+    /// back with no end and its process group.
+    ///
+    /// Falsification: let `ChildEntry::import` skip the end record. The
+    /// wait for the end then passes its bound, and that assertion goes RED.
+    #[tokio::test]
+    async fn an_imported_child_keeps_its_end() {
+        let summary = ChildSummary {
+            id: "0000a0a0".to_string(),
+            session: "0a0a0a0a".to_string(),
+            handle: Some("work:1".to_string()),
+            controller: ControllerInfo {
+                id: String::new(),
+                short_id: String::new(),
+                name: String::new(),
+            },
+            command: "true".to_string(),
+            cwd: "/".to_string(),
+            pid: 5151,
+            created: 0,
+            end: Some(ChildEnd::Code(3)),
+            ephemeral: false,
+        };
+        let mut ended = ChildState {
+            summary: summary.clone(),
+            running: None,
+            result: None,
+            exec_fd: None,
+        };
+        let child = ChildEntry::import(&mut ended);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(1), child.ended.wait())
+            .await
+            .expect("the end must be known at once");
+        assert_eq!(end, Some(ChildEnd::Code(3)));
+        assert_eq!(child.summary, summary);
+        assert!(child.result.is_none());
+
+        let running = RunningChild {
+            pgid: 5151,
+            stdout_fd: 11,
+            stderr_fd: 12,
+        };
+        let mut live = ChildState {
+            summary: ChildSummary {
+                end: None,
+                ..summary
+            },
+            running: Some(running),
+            result: None,
+            exec_fd: None,
+        };
+        let child = ChildEntry::import(&mut live);
+        assert_eq!(child.running, Some(running));
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(100), child.ended.wait()).await;
+        assert!(waited.is_err(), "a running child has no end yet");
+    }
 }
