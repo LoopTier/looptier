@@ -276,6 +276,110 @@ fn a_key_before_a_missing_version_leaves_no_plain_copy() {
     assert_eq!(served.plain_frees, 0, "a freed block held the key");
 }
 
+/// The array form of a request with an extra element frees no plain copy.
+///
+/// The array holds the tag, the version, the command, the params with
+/// the key, and one more element. The decode of the envelope fails on the
+/// length after the params came. The server closes without a reply. No
+/// freed block holds the key.
+///
+/// Falsification: read the params of the array form into a plain byte
+/// buffer. The error frees that buffer, and the count goes RED.
+#[test]
+fn an_array_request_with_an_extra_element_leaves_no_plain_copy() {
+    let value = ciborium::Value::Array(vec![
+        ciborium::Value::Text("request".to_string()),
+        ciborium::Value::Integer(PROTOCOL_VERSION.into()),
+        ciborium::Value::Text(CMD_NETWORK_LOGIN.to_string()),
+        ciborium::Value::Bytes(login_params("ts")),
+        ciborium::Value::Integer(9.into()),
+    ]);
+    let bytes = encode_frame(&value).expect("the array encodes");
+    assert!(holds(&bytes), "the request holds the key");
+    let served = serve_armed(bytes);
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        served
+            .log
+            .iter()
+            .any(|line| line.contains("IPC connection error") && line.contains("invalid length")),
+        "the decode failed on the length: {:?}",
+        served.log
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// Params as an array of byte values with no length free no plain copy.
+///
+/// The params come as an indefinite-length array of integers, one per
+/// byte. The decode then grows its wiped buffer while the bytes come. The
+/// key comes first in the params, and a long network name follows. A grow
+/// thus moves a buffer that holds the whole key. The map has no `v`, so
+/// the decode fails after the params came. No freed block holds the key.
+///
+/// Falsification: let the byte buffer of the array form grow in place.
+/// A grow frees the old buffer unwiped, and the count goes RED.
+#[test]
+fn params_as_a_growing_byte_array_leave_no_plain_copy() {
+    let mut params = Vec::new();
+    ciborium::into_writer(
+        &ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("auth_key".to_string()),
+                ciborium::Value::Text(KEY.to_string()),
+            ),
+            (
+                ciborium::Value::Text("network".to_string()),
+                ciborium::Value::Text("n".repeat(200)),
+            ),
+        ]),
+        &mut params,
+    )
+    .expect("the params encode");
+    assert!(holds(&params), "the params hold the key");
+    let mut payload = Vec::new();
+    ciborium::into_writer(
+        &ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("type".to_string()),
+                ciborium::Value::Text("request".to_string()),
+            ),
+            (
+                ciborium::Value::Text("cmd".to_string()),
+                ciborium::Value::Text(CMD_NETWORK_LOGIN.to_string()),
+            ),
+        ]),
+        &mut payload,
+    )
+    .expect("the map encodes");
+    // The map gets a third entry: a 0xa2 head becomes 0xa3. Then the key
+    // `params` and an indefinite-length array (0x9f) of byte values with
+    // its break (0xff).
+    payload[0] = 0xa3;
+    ciborium::into_writer(&"params", &mut payload).expect("the key encodes");
+    payload.push(0x9f);
+    for byte in params {
+        ciborium::into_writer(&byte, &mut payload).expect("the byte encodes");
+    }
+    payload.push(0xff);
+    let mut bytes = u32::try_from(payload.len())
+        .expect("a short frame")
+        .to_be_bytes()
+        .to_vec();
+    bytes.extend_from_slice(&payload);
+    let served = serve_armed(bytes);
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        served
+            .log
+            .iter()
+            .any(|line| line.contains("IPC connection error") && line.contains("missing field `v`")),
+        "the decode failed on the missing v: {:?}",
+        served.log
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
 /// A login with the key before a missing `network` frees no plain copy.
 ///
 /// The envelope is whole. Its params hold the key and no `network`.
