@@ -3258,7 +3258,8 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
 /// directory. This build cannot load a saved state, and it reads no
 /// state format. A resume and `formats` thus end with one error line
 /// and exit code 1. The state check of a restart then fails. `restart`
-/// and `stop` send their IPC command to the Service.
+/// sends its IPC command to the Service. `stop` runs
+/// [`commands::holder::run_stop`].
 fn cmd_holder_group(
     cat: &Catalog,
     data_dir: &Path,
@@ -3310,24 +3311,23 @@ fn cmd_holder_group(
             dry_run,
             network,
         }) => {
-            let params = encode_body(&lptr_ipc::HolderStopParams {
+            let args = commands::holder::StopArgs {
                 point: point.into_iter().next(),
                 force,
                 dry_run,
                 network: network.network,
-            })
-            .ok();
-            cmd_holder_ipc(cat, data_dir, lptr_ipc::CMD_HOLDER_STOP, params.as_deref())
+            };
+            process::exit(commands::holder::run_stop(cat, data_dir, args));
         }
     }
 }
 
-/// Send one holder command to the Service.
+/// Send `holder restart` to the Service.
 ///
-/// The Service of this build does not serve the holder commands yet. It
-/// answers `unknown_command`, and the error line follows. This command
-/// line has no result lines yet. A final with a result is thus a
-/// protocol error.
+/// The Service of this build does not serve the restart yet. It answers
+/// `unknown_command`, and the error line follows. This command line has
+/// no result lines for it yet. A final with a result is thus a protocol
+/// error.
 fn cmd_holder_ipc(
     cat: &Catalog,
     data_dir: &Path,

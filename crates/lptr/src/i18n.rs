@@ -1316,6 +1316,9 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "service-force-help",
     "service-force-help-reinstall",
     "warn-install-holder-socket-kept",
+    "msg-holder-session",
+    "msg-holder-session-terminal",
+    "msg-holder-session-agent",
 ];
 
 /// The catalog key of a parameter error.
