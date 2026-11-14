@@ -640,11 +640,18 @@ pub fn decode_body<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Cod
 /// that grows. A grow frees the old buffer unwiped. A key in that string
 /// would thus stay in freed memory. No LoopTier client sends such a string.
 ///
-/// The walk also refuses a reserved additional information (28 to 30,
-/// RFC 8949 section 3). The walk cannot read past it, so a later string
-/// could hide there. Inside the first item, the decoder refuses it too.
-/// The walk also refuses both forms in bytes after the first item, which
-/// the decoder does not read. No LoopTier client sends either form.
+/// The walk refuses two more forms. Each one could leave a plain copy, or
+/// hide a later string from the walk:
+///
+/// - A reserved additional information (28 to 30, RFC 8949 section 3). The
+///   walk cannot read past it, so a later string could hide there.
+/// - A definite text (section 3.1, major type 3) that is not valid UTF-8.
+///   The decoder keeps the valid start of such a text in a plain string,
+///   and then fails.
+///
+/// Inside the first item, the decoder refuses both forms too. The walk
+/// also refuses all three forms in bytes after the first item, which the
+/// decoder does not read. No LoopTier client sends any of them.
 ///
 /// The walk reads the initial bytes in their order. It skips the argument
 /// bytes and the content of each definite string, and it copies no value.
@@ -691,7 +698,15 @@ pub fn refuse_indefinite_strings(cbor: &[u8]) -> Result<(), CodecError> {
                 .ok()
                 .and_then(|len| at.checked_add(len))
             {
-                Some(next) => at = next,
+                Some(next) => {
+                    let text = cbor.get(at..next);
+                    if major == 3 && text.is_some_and(|text| std::str::from_utf8(text).is_err()) {
+                        return Err(CodecError::CborDecode {
+                            detail: format!("text that is not UTF-8 at byte {at}"),
+                        });
+                    }
+                    at = next;
+                }
                 None => return Ok(()),
             }
         }
@@ -5712,15 +5727,15 @@ mod tests {
         assert!(differ.is_empty(), "{differ:#?}");
     }
 
-    /// The walk refuses its two forms at any place, and it passes every
+    /// The walk refuses its three forms at any place, and it passes every
     /// other item.
     ///
     /// The refused rows hold an indefinite-length string at the top, and
     /// inside a map, an array, and a tag. Other rows hold it after items
     /// with argument bytes. Further rows hold each reserved value, also
-    /// after the first item. Each refusal names its form. The passed rows
-    /// hold the two initial bytes inside definite content and as argument
-    /// bytes. They also hold
+    /// after the first item, and a definite text that is not UTF-8. Each
+    /// refusal names its form. The passed rows hold the two initial bytes
+    /// inside definite content and as argument bytes. They also hold
     /// indefinite arrays and maps, a text of a two-byte character, and heads
     /// past the end. The frames of the encoder pass too: it never writes a
     /// refused form.
@@ -5728,9 +5743,10 @@ mod tests {
     /// Falsification: let the walk skip the check of the initial byte.
     /// The rows of an indefinite string then pass, and the test goes RED.
     #[test]
-    fn the_walk_refuses_its_two_forms_alone() {
+    fn the_walk_refuses_its_three_forms_alone() {
         const INDEFINITE: &str = "indefinite-length string";
         const RESERVED: &str = "reserved additional information";
+        const NOT_UTF8: &str = "not UTF-8";
         let mut after_long = vec![0x82, 0x59, 0x01, 0x00];
         after_long.extend_from_slice(&[0x7f; 256]);
         after_long.extend_from_slice(&[0x7f, 0xff]);
@@ -5765,6 +5781,21 @@ mod tests {
                 "a reserved value after the first item",
                 vec![0x01, 0x1c, 0x7f, 0xff],
                 RESERVED,
+            ),
+            (
+                "a text with a bad last byte",
+                vec![0x62, 0x61, 0xff],
+                NOT_UTF8,
+            ),
+            (
+                "a text with a cut character",
+                vec![0x62, 0x61, 0xc3],
+                NOT_UTF8,
+            ),
+            (
+                "a bad text as a map value",
+                vec![0xa1, 0x61, 0x6b, 0x62, 0x61, 0xff],
+                NOT_UTF8,
             ),
         ];
         for (name, cbor, form) in &refused {

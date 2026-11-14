@@ -750,3 +750,26 @@ fn add_params_with_a_reserved_head_after_them_are_refused() {
     assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
     assert_eq!(served.plain_frees, 0, "a freed block held the secret");
 }
+
+/// A key text with a bad UTF-8 tail before a missing `network` is refused.
+///
+/// The params hold `auth_key` as a definite text: [`KEY`] and the byte
+/// 0xff. They hold no `network`. The decoder would keep the valid start
+/// of the text, the whole key, in a plain string, and then fail. The
+/// walk refuses the text first. The answer is `invalid_params`, and no
+/// freed block holds the key.
+///
+/// Falsification: let the walk pass a text that is not UTF-8. The decoder
+/// frees its plain string of the key, and the count goes RED.
+#[test]
+fn a_key_text_with_a_bad_tail_is_refused() {
+    let mut bad = KEY.as_bytes().to_vec();
+    bad.push(0xff);
+    let mut key = vec![0x78, u8::try_from(bad.len()).expect("a short text")];
+    key.extend_from_slice(&bad);
+    let params = raw_map(1, &[&text("auth_key"), &key]);
+    assert!(holds(&params), "the params hold the key");
+    let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+}
