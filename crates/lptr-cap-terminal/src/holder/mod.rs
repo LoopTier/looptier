@@ -233,6 +233,8 @@ struct RestartRequest {
     stream: UnixStream,
     /// The absolute path of the new binary.
     exe: PathBuf,
+    /// Whether a failed step stops the old holder.
+    force: bool,
 }
 
 /// The parts of a serving holder that a restart in place keeps beside
@@ -1254,12 +1256,18 @@ impl Holder {
     /// The exec of the new image never returns. Every other path undoes
     /// its steps and answers the failed step with its error code. The old
     /// holder then serves on with every session.
+    ///
+    /// `stopped` reads whether a stop signal came since the quiesce began.
+    /// The call reads it right before the signal block. A signal that came
+    /// fails the restart, so the caller can end the old holder by the stop
+    /// rule. The new image would not see that signal.
     async fn restart_in_place(
         &self,
         listener: &tokio::net::UnixListener,
         kept: KeptHolder,
         stream: &mut UnixStream,
         exe: &Path,
+        stopped: &mut impl FnMut() -> bool,
     ) -> RestartFailure {
         use std::os::fd::AsRawFd;
         if let Err(code) = self.quiesce().await {
@@ -1297,7 +1305,9 @@ impl Holder {
             return RestartFailure::new(STEP_EXEC, ERR_RESTART_FAILED);
         };
         fds.push(keeper.read_end.as_raw_fd());
-        let step = if restart::set_cloexec(&fds, false).is_err()
+        let step = if stopped() {
+            STEP_STOP_SIGNAL
+        } else if restart::set_cloexec(&fds, false).is_err()
             || restart::block_stop_signals(true).is_err()
         {
             STEP_DESCRIPTORS
@@ -1697,8 +1707,10 @@ pub const RESUME_FAIL_VAR: &str = "LPTR_TEST_HOLDER_RESUME_FAIL";
 /// The variable that names the file of the descriptor list of a new image.
 ///
 /// A test build reads it. At the start of the load, the new image writes
-/// two lines into the file: `open` with every open descriptor, and `kept`
-/// with the descriptors of the holder state document and the state pipe.
+/// four lines into the file: `open` with every open descriptor, `kept`
+/// with the descriptors of the holder state document and the state pipe,
+/// `resume` with the state pipe, and `links` with the target and the
+/// close-on-exec flag (`c` or `n`) of each open descriptor.
 /// A release build never reads it.
 #[cfg(feature = "test-util")]
 pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
@@ -1719,10 +1731,28 @@ fn resume_hooks(document: &StateDocument, resume_fd: RawFd) {
         let mut kept = document.descriptors();
         kept.push(resume_fd);
         kept.sort_unstable();
+        let open = open_descriptors();
+        // The third line names the target of each open descriptor, for the
+        // record of a failed case.
+        let links: Vec<String> = open
+            .iter()
+            .map(|fd| {
+                let target = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                let flag = if restart::cloexec(*fd).unwrap_or(false) {
+                    "c"
+                } else {
+                    "n"
+                };
+                format!("{fd}={target}:{flag}")
+            })
+            .collect();
         let text = format!(
-            "open {}\nkept {}\n",
-            words(&open_descriptors()),
-            words(&kept)
+            "open {}\nkept {}\nresume {resume_fd}\nlinks {}\n",
+            words(&open),
+            words(&kept),
+            links.join(" ")
         );
         let _ = std::fs::write(path, text);
     }
@@ -1793,6 +1823,8 @@ const STEP_STATE_KEEPER: &str = "state_keeper";
 const STEP_DESCRIPTORS: &str = "descriptors";
 /// The step word of the exec of the new image.
 const STEP_EXEC: &str = "exec";
+/// The step word of a stop signal that came during the restart.
+const STEP_STOP_SIGNAL: &str = "stop_signal";
 
 /// One step of a restart in place that failed, with its error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1905,7 +1937,7 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
         .clone();
     let handed = match sender {
         Some(sender) => sender
-            .send(RestartRequest { stream, exe })
+            .send(RestartRequest { stream, exe, force })
             .await
             .map_err(|refused| refused.0.stream),
         None => Err(stream),
@@ -2020,9 +2052,16 @@ pub unsafe fn resume(
         for pid in &document.stopped_shells {
             let _ = reaper.adopt(*pid);
         }
+        let kept = document.descriptors();
         // SAFETY: as above, for the descriptors of the panes and the
         // children.
         unsafe { holder.import_state(document, |pid| reaper.adopt(pid))? };
+        // Each kept descriptor gets close-on-exec again, so no child of this
+        // image inherits one. A number that the import closed gives an
+        // error, and the next number goes on.
+        for fd in kept {
+            let _ = restart::set_cloexec(&[fd], true);
+        }
         tokio::spawn({
             let reaper = Arc::clone(&reaper);
             async move { reaper.run().await }
@@ -2232,14 +2271,45 @@ async fn serve_with(
             _ = &mut stop => break false,
             () = holder.stop.notified() => break true,
             Some(request) = restart_rx.recv() => {
-                let RestartRequest { mut stream, exe } = request;
+                let RestartRequest { mut stream, exe, force } = request;
+                // A stop signal of the restart time ends the old holder
+                // after the undo. The poll reads it once and never again.
+                let mut signalled = false;
+                let mut stopped = || {
+                    if !signalled {
+                        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                        signalled = stop.as_mut().poll(&mut context).is_ready();
+                    }
+                    signalled
+                };
                 let failure = match kept {
-                    Some(kept) => holder.restart_in_place(&listener, kept, &mut stream, &exe).await,
+                    Some(kept) => {
+                        holder
+                            .restart_in_place(&listener, kept, &mut stream, &exe, &mut stopped)
+                            .await
+                    }
                     None => RestartFailure::new(STEP_EXEC, ERR_RESTART_FAILED),
                 };
+                let signalled = stopped();
                 failure.log();
+                if force && !signalled {
+                    // With `force`, a failed step stops the old holder by the
+                    // stop rule, as a failed check does.
+                    holder.decide_stop(true, false);
+                    let answer = SessionMsg::HolderStopped {
+                        stopped: true,
+                        running: None,
+                        sessions: Vec::new(),
+                        more: false,
+                    };
+                    send(&mut stream, &answer).await;
+                    break true;
+                }
                 send(&mut stream, &error(failure.code)).await;
                 holder.restarting.store(false, Ordering::SeqCst);
+                if signalled {
+                    break false;
+                }
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {

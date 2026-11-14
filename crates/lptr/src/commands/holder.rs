@@ -100,8 +100,12 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, args: RestartArgs) -> i32 {
         only_other_build: false,
         network: args.network,
     };
+    // With `--force` a failed check stops the old holder, so the line
+    // with the `--force` form prints only without it.
+    let force = args.force;
     let old_runs = |error: &ClientError| {
         if let ClientError::IpcError(error) = error
+            && !force
             && CHECK_CODES.contains(&error.code.as_str())
         {
             eprintln!("{}", cat.get("msg-holder-old-runs"));
