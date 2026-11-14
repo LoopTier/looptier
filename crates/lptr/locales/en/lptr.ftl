@@ -340,6 +340,7 @@ error-resource-exhausted = the target point has no free process or file descript
 error-size-too-large = the terminal size is outside the limits: 1 to 10000 columns and rows, and at most 16 MiB of cells
 error-holder-version = the session holder of the target point runs another version. To use its terminal sessions, run: lptr holder restart <point>
 error-holder-lost = the session holder of the target point ended, and its terminal sessions are gone
+error-holder-lock = the session holder of the point still holds its lock 5 seconds after the stop. Its processes can still run; run the stop again later.
 error-holder-unavailable = the session holder of the target point did not start. The log of the Service on the target point names the cause.
 error-control-client = a control client sends no keys
 error-not-a-terminal = this command needs a terminal on its input and its output. Use `terminal new -d` to start a session without one.

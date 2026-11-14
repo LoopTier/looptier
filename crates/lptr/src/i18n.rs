@@ -1319,6 +1319,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-holder-session",
     "msg-holder-session-terminal",
     "msg-holder-session-agent",
+    "error-holder-lock",
 ];
 
 /// The catalog key of a parameter error.

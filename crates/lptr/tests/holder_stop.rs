@@ -390,6 +390,106 @@ async fn network_on_the_own_point_is_invalid_params() {
     );
 }
 
+/// A holder of the range `1..=3` with one session, and a Service process
+/// with a home of its own.
+struct OldBench {
+    /// The holder process.
+    _holder: common::fake_agent::HomeHolder,
+    /// The guard that ends every holder of the data directory.
+    _guard: HolderGuard,
+    /// The Service process.
+    _service: common::ServiceProcess,
+    /// The process ID of the holder.
+    pid: i32,
+    /// The config folder of the commands.
+    config: TempDir,
+    /// The home of the holder and of the Service.
+    home: TempDir,
+    /// The data directory.
+    data: TempDir,
+}
+
+impl OldBench {
+    /// Start the holder, one session, and the Service.
+    ///
+    /// The Service reads `XDG_CONFIG_HOME` under its home. With
+    /// `socket_unit`, that unit folder holds a file `lptr-holder.socket`.
+    async fn start(socket_unit: bool) -> Self {
+        use lptr_cap_terminal::session_msg::SessionMsg;
+        let data = TempDir::new().expect("the data folder must exist");
+        let home = TempDir::new().expect("the home must exist");
+        let config = TempDir::new().expect("the config folder must exist");
+        let holder = common::fake_agent::HomeHolder::start(data.path(), home.path(), Some("1-3"));
+        let guard = HolderGuard {
+            data_dir: data.path().to_path_buf(),
+        };
+        let holders = holder_pids(data.path());
+        assert_eq!(holders.len(), 1, "one old holder: {holders:?}");
+        let mut connection = lptr_cap_terminal::client::connect(data.path())
+            .await
+            .expect("the holder answers");
+        assert_eq!(connection.version(), 3, "the holder serves version 3");
+        connection
+            .send(&SessionMsg::SessionNew {
+                name: Some("old".to_string()),
+                cwd: None,
+                shell: Some("/bin/sh".to_string()),
+                cols: 80,
+                rows: 24,
+                attach: false,
+                controller: None,
+                kind: None,
+                agent: None,
+                program: None,
+            })
+            .await
+            .expect("the start goes out");
+        match tokio::time::timeout(Duration::from_secs(10), connection.recv()).await {
+            Ok(Ok(SessionMsg::SessionStarted { .. })) => {}
+            other => panic!("the session starts: {other:?}"),
+        }
+        drop(connection);
+        let config_home = home.path().join("config");
+        if socket_unit {
+            let units = config_home.join("systemd").join("user");
+            std::fs::create_dir_all(&units).expect("the unit folder must exist");
+            std::fs::write(units.join("lptr-holder.socket"), "[Socket]\n")
+                .expect("the socket unit file must exist");
+        }
+        let service = common::ServiceProcess::builder(data.path())
+            .env("HOME", &home.path().display().to_string())
+            .env("XDG_CONFIG_HOME", &config_home.display().to_string())
+            .without_local_discovery()
+            .start();
+        Self {
+            _holder: holder,
+            _guard: guard,
+            _service: service,
+            pid: holders[0],
+            config,
+            home,
+            data,
+        }
+    }
+
+    /// Run `holder stop --force` and give the output and its time.
+    async fn force_stop(&self) -> (Output, Duration) {
+        let start = Instant::now();
+        let forced = run(
+            self.data.path(),
+            self.config.path(),
+            &["holder", "stop", "--force"],
+        )
+        .await;
+        (forced, start.elapsed())
+    }
+}
+
+/// The line of the `holder_lock` error.
+fn holder_lock_line() -> String {
+    format!("error: {}\n", Catalog::english().get("error-holder-lock"))
+}
+
 /// A holder of the range `1..=3` ends by SIGTERM.
 ///
 /// A Service process runs with a home of its own, so its unit folder
@@ -401,50 +501,8 @@ async fn network_on_the_own_point_is_invalid_params() {
 /// The lock then stays held, and the stop exits 1 after 5 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_old_holder_stops_by_sigterm() {
-    use lptr_cap_terminal::session_msg::SessionMsg;
-    let data = TempDir::new().expect("the data folder must exist");
-    let home = TempDir::new().expect("the home must exist");
-    let config = TempDir::new().expect("the config folder must exist");
-    let _old = common::fake_agent::HomeHolder::start(data.path(), home.path(), Some("1-3"));
-    let _guard = HolderGuard {
-        data_dir: data.path().to_path_buf(),
-    };
-    let holders = holder_pids(data.path());
-    assert_eq!(holders.len(), 1, "one old holder: {holders:?}");
-    let mut connection = lptr_cap_terminal::client::connect(data.path())
-        .await
-        .expect("the holder answers");
-    assert_eq!(connection.version(), 3, "the holder serves version 3");
-    connection
-        .send(&SessionMsg::SessionNew {
-            name: Some("old".to_string()),
-            cwd: None,
-            shell: Some("/bin/sh".to_string()),
-            cols: 80,
-            rows: 24,
-            attach: false,
-            controller: None,
-            kind: None,
-            agent: None,
-            program: None,
-        })
-        .await
-        .expect("the start goes out");
-    match tokio::time::timeout(Duration::from_secs(10), connection.recv()).await {
-        Ok(Ok(SessionMsg::SessionStarted { .. })) => {}
-        other => panic!("the session starts: {other:?}"),
-    }
-    drop(connection);
-    let config_home = home.path().join("config");
-    let _service = common::ServiceProcess::builder(data.path())
-        .env("HOME", &home.path().display().to_string())
-        .env("XDG_CONFIG_HOME", &config_home.display().to_string())
-        .without_local_discovery()
-        .start();
-
-    let start = Instant::now();
-    let forced = run(data.path(), config.path(), &["holder", "stop", "--force"]).await;
-    let took = start.elapsed();
+    let bench = OldBench::start(false).await;
+    let (forced, took) = bench.force_stop().await;
     assert_eq!(forced.code, 0, "{}", forced.stderr);
     assert!(took < STOP_BOUND, "the stop took {took:?}");
     assert_eq!(
@@ -452,7 +510,42 @@ async fn an_old_holder_stops_by_sigterm() {
         ["the session holder stopped, and 1 session ended"]
     );
     assert!(
-        wait_until(STOP_BOUND, || !alive(holders[0])),
+        wait_until(STOP_BOUND, || !alive(bench.pid)),
         "the old holder process is gone"
+    );
+}
+
+/// A lock that stays held after the stop gives `holder_lock`.
+///
+/// A holder of the range `1..=3` serves one session. A stand-in of the
+/// test takes the path of the holder lock and holds it. The stop sends
+/// SIGTERM to the holder, and the holder ends. The lock of the stand-in
+/// stays held, so `holder stop --force` exits 1 after the 5 s bound with
+/// the line of `holder_lock`. The test allows 7 s.
+///
+/// Falsification: let `stop_holder` go on after the bound. The stop then
+/// exits 0 with the stop line, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lock_that_stays_held_gives_holder_lock() {
+    use lptr_cap_terminal::holder::socket::{lock_path, take_lock};
+    let bench = OldBench::start(false).await;
+    let side = bench.home.path().join("stand-in");
+    std::fs::create_dir(&side).expect("the folder of the stand-in lock");
+    let _lock = take_lock(&side)
+        .expect("the lock test runs")
+        .expect("the stand-in lock is free");
+    std::fs::rename(lock_path(&side), lock_path(bench.data.path()))
+        .expect("the stand-in lock takes the lock path");
+
+    let (forced, took) = bench.force_stop().await;
+    assert_eq!(forced.code, 1, "{}", forced.stderr);
+    assert_eq!(forced.stderr, holder_lock_line(), "the holder_lock line");
+    assert!(
+        took >= STOP_BOUND && took < Duration::from_secs(7),
+        "the stop ends at the bound: {took:?}"
+    );
+    assert!(
+        wait_until(STOP_BOUND, || !alive(bench.pid)),
+        "the holder got SIGTERM and ended"
     );
 }

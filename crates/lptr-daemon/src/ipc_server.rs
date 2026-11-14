@@ -3967,6 +3967,7 @@ pub(crate) fn terminal_error(code: &str) -> IpcError {
         msg::ERR_HOLDER_UNAVAILABLE => "error-holder-unavailable",
         msg::ERR_CONTROL_CLIENT => "error-control-client",
         msg::ERR_RESULT_NOT_FOUND => "error-result-not-found",
+        crate::process::terminal::ERR_HOLDER_LOCK => "error-holder-lock",
         other => return exec_error(other),
     };
     IpcError::simple(code, key)
