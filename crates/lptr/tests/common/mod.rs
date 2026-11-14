@@ -1847,6 +1847,7 @@ impl FakeToolsBuilder {
                      \"--user|enable|--now|lptr-holder.socket\"|\
                      \"--user|enable|lptr.service\"|\
                      \"--user|restart|lptr.service\"|\
+                     \"--user|restart|lptr-holder.socket\"|\
                      \"--user|stop|lptr.service\"|\
                      \"--user|stop|lptr-holder.service\"|\
                      \"--user|disable|--now|lptr.service|lptr-holder.socket\"|\

@@ -83,6 +83,22 @@ impl Case {
         fs::write(&path, unit.text()).unwrap();
     }
 
+    /// Write the three units for `binary`, as an earlier install of the
+    /// holder units left them.
+    fn write_units(&self, binary: &Path) {
+        self.write_unit(binary);
+        let data_dir = std::path::absolute(self.data_dir()).unwrap();
+        let socket = HolderSocketUnit {
+            data_dir: data_dir.clone(),
+        };
+        fs::write(self.unit_file("lptr-holder.socket"), socket.text().unwrap()).unwrap();
+        let service = HolderServiceUnit {
+            binary: binary.to_path_buf(),
+            data_dir,
+        };
+        fs::write(self.unit_file("lptr-holder.service"), service.text()).unwrap();
+    }
+
     /// The path of one file of the unit folder.
     fn unit_file(&self, name: &str) -> PathBuf {
         self.unit_path().with_file_name(name)
@@ -811,7 +827,8 @@ fn stop_start_uninstall_change_the_unit_state() {
 
 /// A second install from a new binary path rewrites the unit with that
 /// path, reloads, and restarts. `service status` then shows the version
-/// on disk of that path beside the running version.
+/// on disk of that path beside the running version. The holder units
+/// exist, so the install is no move from the old unit form.
 ///
 /// Falsification: drop the `restart` call of the reinstall branch in
 /// `Systemd::install`. The restart record assertion goes RED.
@@ -822,7 +839,7 @@ fn reinstall_rewrites_and_restarts() {
     let new_bin = bin_dir.path().join("lptr");
     fs::copy(lptr_bin(), &new_bin).unwrap();
     let new_bin = fs::canonicalize(&new_bin).unwrap();
-    case.write_unit(Path::new("/old/path/lptr"));
+    case.write_units(Path::new("/old/path/lptr"));
     let _svc = ServiceProcess::builder(case.data_dir())
         .without_local_discovery()
         .start();
@@ -2278,7 +2295,9 @@ fn first_install_writes_three_units_and_enables_the_socket() {
 /// opens through the Service of the test. The second install exits 0
 /// and prints no refusal: no open sessions and no unknown count. It runs
 /// `daemon-reload` and then `restart lptr.service`. No call stops or
-/// restarts a holder unit. The session still runs in the same holder.
+/// restarts a holder unit, because the socket unit text did not change.
+/// The session still runs in the same holder. A third install over a
+/// changed socket unit on disk adds `restart lptr-holder.socket`.
 ///
 /// Falsification: let `Systemd::ends_sessions` answer true for
 /// `Install`. The second install then refuses with the open session, and
@@ -2355,6 +2374,31 @@ async fn same_build_reinstall_restarts_the_service_alone() {
     fixture.wait_entries(1).await;
     assert_eq!(holder_pids(&data_dir), holders, "the same holder runs");
     assert!(alive(holders[0]), "the holder of the session runs");
+
+    let socket_unit = case.unit_file("lptr-holder.socket");
+    let text = fs::read_to_string(&socket_unit).unwrap();
+    let word = data_dir.to_string_lossy().into_owned();
+    assert!(text.contains(&word), "the socket unit names {word}: {text}");
+    fs::write(&socket_unit, text.replace(&word, &format!("{word}-old"))).unwrap();
+    let before = tools.records().len();
+    install("third").await;
+    let [linger, readback] = linger_records();
+    assert_eq!(
+        tools.records().split_off(before),
+        [
+            MANAGER_CHECK.to_string(),
+            ACTIVE_CHECK.to_string(),
+            systemctl("daemon-reload"),
+            systemctl("enable --now lptr-holder.socket"),
+            systemctl("restart lptr-holder.socket"),
+            systemctl("enable --now lptr.service"),
+            systemctl("restart lptr.service"),
+            linger,
+            readback,
+        ],
+        "a changed socket unit restarts"
+    );
+    assert_eq!(fs::read_to_string(&socket_unit).unwrap(), text);
 }
 
 /// An install in the old unit form guards the sessions and ends the old
@@ -2366,7 +2410,8 @@ async fn same_build_reinstall_restarts_the_service_alone() {
 /// forced install stops `lptr.service` while the old socket is there.
 /// It ends the holder with SIGTERM and waits for the free lock. The socket
 /// of the old holder is gone at the `daemon-reload`, the first call after
-/// the write. The three units exist, and the old holder process is gone.
+/// the write. The install starts `lptr.service` once and runs no restart
+/// of it. The three units exist, and the old holder process is gone.
 ///
 /// Falsification: drop the SIGTERM of `end_old_holder`. The install then
 /// fails on the held lock after 5 s, and the exit code assertion goes
@@ -2443,7 +2488,6 @@ async fn migration_guards_and_ends_the_old_holder() {
             systemctl("daemon-reload"),
             systemctl("enable --now lptr-holder.socket"),
             systemctl("enable --now lptr.service"),
-            systemctl("restart lptr.service"),
             linger,
             readback,
         ],
@@ -2620,4 +2664,136 @@ async fn first_install_over_a_held_lock_needs_force() {
     for name in ["lptr.service", "lptr-holder.socket", "lptr-holder.service"] {
         assert!(case.unit_file(name).is_file(), "the install writes {name}");
     }
+}
+
+/// The variable that makes [`stand_in_holder_entry`] hold the holder lock.
+/// Its value is the data directory.
+const STAND_IN_VAR: &str = "LPTR_TEST_STAND_IN_HOLDER";
+
+/// The body of a stand-in holder that ignores SIGTERM.
+///
+/// Without the variable the case does nothing, so a plain run of the
+/// suite passes it at once. With it, the child ignores SIGTERM, takes the
+/// holder lock, and listens on the holder socket. It ends when its
+/// standard input closes.
+#[test]
+fn stand_in_holder_entry() {
+    use std::io::Read;
+    let Some(data_dir) = std::env::var_os(STAND_IN_VAR) else {
+        return;
+    };
+    let data_dir = PathBuf::from(data_dir);
+    // SAFETY: the call sets one signal disposition of this child process.
+    // The child runs this case alone and installs no handler of its own.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    }
+    let _lock = lptr_cap_terminal::holder::socket::take_lock(&data_dir)
+        .expect("the lock test runs")
+        .expect("the lock is free");
+    let _listener = std::os::unix::net::UnixListener::bind(
+        lptr_cap_terminal::holder::socket::socket_path(&data_dir),
+    )
+    .expect("the stand-in binds the holder socket");
+    let mut input = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut input);
+    std::process::exit(0);
+}
+
+/// A stand-in holder child of this test binary. The drop ends it.
+struct StandIn {
+    child: std::process::Child,
+}
+
+impl StandIn {
+    /// Start the stand-in for `data_dir` and wait for its lock and socket.
+    fn start(data_dir: &Path) -> Self {
+        use common::holders::wait_until;
+        use lptr_cap_terminal::holder::socket::{lock_held, socket_path};
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "stand_in_holder_entry",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(STAND_IN_VAR, data_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the stand-in starts");
+        let ready = wait_until(Duration::from_secs(20), || {
+            lock_held(data_dir).unwrap_or(false) && socket_path(data_dir).exists()
+        });
+        assert!(ready, "the stand-in holds the lock and the socket");
+        Self { child }
+    }
+
+    /// The process ID of the stand-in.
+    fn pid(&self) -> i32 {
+        i32::try_from(self.child.id()).expect("a process ID fits")
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// An install over a lock that stays held fails after the bound and
+/// changes nothing in the unit folder.
+///
+/// The unit folder holds the old `lptr.service`, and no Service runs. A
+/// stand-in holds the holder lock, listens on the holder socket, and
+/// ignores SIGTERM. The forced install stops `lptr.service` and sends
+/// SIGTERM to the stand-in. The lock stays held, so the install exits 1
+/// after the 5 s bound with the line of the detail `holder_lock`. The
+/// test allows 7 s. The unit folder holds the old `lptr.service` alone,
+/// unchanged, and no call reloads or enables a unit.
+///
+/// Falsification: let `end_old_holder` go on after the bound. The install
+/// then writes the units, and the exit code assertion goes RED.
+#[test]
+fn migration_fails_on_a_lock_that_stays_held() {
+    use common::holders::alive;
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let old_unit = fs::read_to_string(case.unit_path()).unwrap();
+    let stand_in = StandIn::start(case.data_dir());
+    let tools = FakeTools::builder().write();
+
+    let start = Instant::now();
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install", "--force"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        stderr,
+        "error: the session holder of this point still runs 5 seconds after the stop of \
+         the service. End the holder, then run the command again.\n",
+        "the line of the detail holder_lock"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(7),
+        "the install ends at the bound: {elapsed:?}"
+    );
+    assert!(alive(stand_in.pid()), "the stand-in ignores SIGTERM");
+    assert_eq!(fs::read_to_string(case.unit_path()).unwrap(), old_unit);
+    let files = fs::read_dir(case.unit_path().parent().unwrap())
+        .unwrap()
+        .count();
+    assert_eq!(files, 1, "the unit folder holds the old unit alone");
+    assert_eq!(
+        tools.records(),
+        [MANAGER_CHECK.to_string(), systemctl("stop lptr.service")],
+        "the calls before the bound"
+    );
 }

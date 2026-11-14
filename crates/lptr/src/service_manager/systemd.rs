@@ -95,7 +95,8 @@ impl Systemd {
     /// End a holder of the old unit form, and remove a stale socket file.
     ///
     /// A held lock names such a holder. The call sends SIGTERM to the
-    /// process ID of the peer of the holder socket. It then waits up to
+    /// process ID of the peer of the holder socket, when that ID is
+    /// greater than 1 (see [`signal_target`]). It then waits up to
     /// [`OLD_HOLDER_BOUND`] for the free lock. A lock that stays held
     /// fails with the detail `holder_lock`, and nothing changes in the
     /// unit folder. With the free lock, the call removes a stale
@@ -252,6 +253,9 @@ impl Manager for Systemd {
         // guard and the lock test. The old holder ends, so systemd binds a
         // clean path.
         let migrated = !socket_path.is_file();
+        // A changed socket unit applies its new text at its restart.
+        let socket_changed = !migrated
+            && fs::read_to_string(&socket_path).ok().as_deref() != Some(socket_text.as_str());
         if migrated {
             if reinstalled {
                 self.runner
@@ -268,11 +272,16 @@ impl Manager for Systemd {
             SYSTEMCTL,
             &["--user", "enable", "--now", HOLDER_SOCKET_UNIT],
         )?;
+        if socket_changed {
+            self.runner
+                .run_ok(SYSTEMCTL, &["--user", "restart", HOLDER_SOCKET_UNIT])?;
+        }
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "enable", "--now", UNIT_NAME])?;
-        // A reinstall restarts the Service alone. The holder units stay
-        // as they run.
-        if reinstalled {
+        // A reinstall restarts the Service and keeps `lptr-holder.service`
+        // as it runs. After a move from the old form, the stopped Service
+        // started once at the enable call above.
+        if reinstalled && !migrated {
             self.runner
                 .run_ok(SYSTEMCTL, &["--user", "restart", UNIT_NAME])?;
         }
@@ -387,11 +396,13 @@ impl Manager for Systemd {
     }
 }
 
-/// The process ID of the peer of the holder socket of `data_dir`.
+/// The process ID of the peer of the holder socket of `data_dir`, when
+/// the move may signal it.
 ///
 /// The call connects and reads the credentials of the kernel. It sends
 /// no byte. A peer of another user gives nothing, so the install never
 /// signals a process of another user. A missing socket gives nothing.
+/// The answer passes [`signal_target`].
 fn old_holder_pid(data_dir: &Path) -> Option<i32> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -408,7 +419,15 @@ fn old_holder_pid(data_dir: &Path) -> Option<i32> {
         .flatten()
     });
     runtime.shutdown_background();
-    pid
+    signal_target(pid)
+}
+
+/// The peer process ID that the move may signal: an ID greater than 1.
+///
+/// The kernel gives 0 for a peer in another PID namespace, and `kill`
+/// with 0 signals the own process group. The ID 1 is the init process.
+fn signal_target(peer: Option<i32>) -> Option<i32> {
+    peer.filter(|pid| *pid > 1)
 }
 
 /// The property map of one `show` output.
@@ -477,6 +496,16 @@ mod tests {
         assert_eq!(parse_last_exit("2", "9"), Some(LastExit::Signal(9)));
         assert_eq!(parse_last_exit("killed", "15"), Some(LastExit::Signal(15)));
         assert_eq!(parse_last_exit("", ""), None);
+    }
+
+    /// The move signals a peer only when its process ID is greater than 1.
+    #[test]
+    fn signal_target_skips_low_ids() {
+        assert_eq!(signal_target(Some(4242)), Some(4242));
+        assert_eq!(signal_target(Some(2)), Some(2));
+        for low in [Some(1), Some(0), Some(-1), None] {
+            assert_eq!(signal_target(low), None, "{low:?}");
+        }
     }
 
     /// The binary path comes from the `path=` field of `ExecStart`.

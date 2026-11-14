@@ -245,8 +245,9 @@ async fn restart_warns_with_sessions_and_forces() {
 /// reinstall then refuse in the same way and change nothing. With
 /// `--force` each runs its manager calls. The stop disables. The
 /// reinstall moves the host to the holder units. It stops the Service
-/// and ends the old holder. It then writes the three units and restarts. The uninstall then
-/// removes the units. A first install with sessions open does not warn.
+/// and ends the old holder. It then writes the three units and starts
+/// the Service once. The uninstall then removes the units. A first
+/// install after that does not warn.
 ///
 /// Falsification: let `run_stop` or `run_install` pass `false` for
 /// `force` to the session rule. The forced stop or the forced reinstall
@@ -321,7 +322,6 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
             "systemctl --user daemon-reload",
             "systemctl --user enable --now lptr-holder.socket",
             "systemctl --user enable --now lptr.service",
-            "systemctl --user restart lptr.service",
             "loginctl --no-ask-password enable-linger",
             linger_readback.as_str(),
         ],
