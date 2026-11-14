@@ -2479,3 +2479,117 @@ fn migration_removes_a_stale_socket_file() {
         "the stale file is gone before the socket unit starts: {presence:?}"
     );
 }
+
+/// The names of the sessions of the holder of `data_dir`.
+async fn holder_session_names(data_dir: &Path) -> Vec<String> {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut connection = lptr_cap_terminal::client::connect(data_dir)
+        .await
+        .expect("the holder answers");
+    connection
+        .send(&SessionMsg::SessionList { controller: None })
+        .await
+        .expect("the list request goes out");
+    match tokio::time::timeout(Duration::from_secs(10), connection.recv()).await {
+        Ok(Ok(SessionMsg::Sessions { list, .. })) => {
+            list.into_iter().map(|session| session.name).collect()
+        }
+        other => panic!("the holder answers the list: {other:?}"),
+    }
+}
+
+/// A first install over a held holder lock needs `--force`.
+///
+/// The unit folder is empty, and no Service runs. A holder that a stopped
+/// `service run` left runs with one session. The install without `--force`
+/// exits 1 with the refusal of an unknown session count. The unit folder
+/// stays empty, the record holds the manager check alone, and the holder
+/// and its session run on. The forced install ends that holder and writes
+/// the three units.
+///
+/// Falsification: drop the lock test of `refuse_running_holder`. The
+/// first install then ends the holder, and its exit code assertion goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_install_over_a_held_lock_needs_force() {
+    use common::holders::{alive, holder_pids, wait_until};
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let case = Case::new();
+    let home = TempDir::new().unwrap();
+    let _left = common::fake_agent::HomeHolder::start(case.data_dir(), home.path(), None);
+    let pids = holder_pids(case.data_dir());
+    assert_eq!(pids.len(), 1, "one holder: {pids:?}");
+    let mut connection = lptr_cap_terminal::client::connect(case.data_dir())
+        .await
+        .expect("the holder answers");
+    connection
+        .send(&SessionMsg::SessionNew {
+            name: Some("keep".to_string()),
+            cwd: None,
+            shell: Some("/bin/sh".to_string()),
+            cols: 80,
+            rows: 24,
+            attach: false,
+            controller: None,
+            kind: None,
+            agent: None,
+            program: None,
+        })
+        .await
+        .expect("the start goes out");
+    match tokio::time::timeout(Duration::from_secs(10), connection.recv()).await {
+        Ok(Ok(SessionMsg::SessionStarted { .. })) => {}
+        other => panic!("the session starts: {other:?}"),
+    }
+    drop(connection);
+    let tools = FakeTools::builder().write();
+    let unit_dir = case.unit_path().parent().unwrap().to_path_buf();
+
+    let refused = tokio::task::spawn_blocking({
+        let mut cmd = case.cmd(&tools, &lptr_bin());
+        move || cmd.args(["service", "install"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the session count is not known") && stderr.contains("--force"),
+        "the refusal of an unknown count: {stderr}"
+    );
+    let files = fs::read_dir(&unit_dir)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(files, 0, "the unit folder stays empty");
+    assert_eq!(tools.records(), [MANAGER_CHECK], "the manager check alone");
+    assert!(alive(pids[0]), "the holder runs on");
+    assert_eq!(
+        holder_session_names(case.data_dir()).await,
+        ["keep"],
+        "the session runs on"
+    );
+
+    // A Service answers the start wait of the forced install.
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let forced = tokio::task::spawn_blocking({
+        let mut cmd = case.cmd(&tools, &lptr_bin());
+        move || {
+            cmd.args(["service", "install", "--force"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&forced.stderr);
+    assert_eq!(forced.status.code(), Some(0), "{stderr}");
+    assert!(
+        wait_until(Duration::from_secs(5), || !alive(pids[0])),
+        "the forced install ends the holder"
+    );
+    for name in ["lptr.service", "lptr-holder.socket", "lptr-holder.service"] {
+        assert!(case.unit_file(name).is_file(), "the install writes {name}");
+    }
+}

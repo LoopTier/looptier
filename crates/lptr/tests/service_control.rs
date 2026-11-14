@@ -441,7 +441,8 @@ async fn a_missing_unit_with_sessions_reports_not_installed() {
 const MANAGER_CHECK: &str = "systemctl --user is-system-running";
 
 /// The refusal text of an uncertain session count.
-const SESSIONS_UNKNOWN: &str = "error: the service gave no terminal session count within 2 seconds; \
+const SESSIONS_UNKNOWN: &str = "error: the session count is not known: the service gave no count \
+                                within 2 seconds, or a session holder runs without the service; \
                                 this command can end open sessions; run it again with --force\n";
 
 /// The calls that one command added to the records.

@@ -102,7 +102,7 @@ impl Systemd {
     /// `holder.sock`, so systemd binds a clean path.
     fn end_old_holder(&self) -> Result<(), ManagerError> {
         use lptr_cap_terminal::holder::socket;
-        let held = || socket::lock_held(&self.data_dir).unwrap_or(true);
+        let held = || super::holder_lock_held(&self.data_dir);
         if held() {
             if let Some(pid) = old_holder_pid(&self.data_dir) {
                 // SAFETY: `kill` only sends a signal and touches no memory.
@@ -249,7 +249,8 @@ impl Manager for Systemd {
         let socket_path = self.holder_unit_path(HOLDER_SOCKET_UNIT)?;
         let service_path = self.holder_unit_path(HOLDER_SERVICE_UNIT)?;
         // The move from the old unit form: the caller ran the sessions
-        // guard. The old holder ends, so systemd binds a clean path.
+        // guard and the lock test. The old holder ends, so systemd binds a
+        // clean path.
         let migrated = !socket_path.is_file();
         if migrated {
             if reinstalled {

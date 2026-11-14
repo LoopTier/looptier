@@ -726,7 +726,7 @@ service-logs-follow-help = Keep reading new lines.
 service-logs-since-help = Show lines after a duration (10m, 2h, 1d) or a timestamp (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS).
 service-logs-since-invalid = "{ $value }" is not a duration (<N>m, <N>h, <N>d) or a timestamp (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS)
 service-logs-json-help = Print one JSON object per line.
-error-service-sessions-unknown = the service gave no terminal session count within { $secs } seconds; this command can end open sessions; run it again with --force
+error-service-sessions-unknown = the session count is not known: the service gave no count within { $secs } seconds, or a session holder runs without the service; this command can end open sessions; run it again with --force
 
 error-service-no-home = HOME is not set; the unit folder is unknown
 error-service-io-run-tool = cannot run { $tool }: { $error }

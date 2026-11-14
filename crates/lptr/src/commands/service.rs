@@ -21,7 +21,8 @@ use std::path::Path;
 /// `lptr service install [--force]`: write the unit or the plist, enable
 /// linger on Linux, and start. The manager check comes first. A reinstall
 /// that ends the session holder follows the session rule. On Linux, that
-/// is the move from the old unit form to the holder units.
+/// is the move from the old unit form to the holder units. Each install
+/// that makes the move also refuses a held holder lock without `--force`.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
@@ -42,6 +43,9 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
             SessionCommand::Install,
         )
     {
+        return code;
+    }
+    if let Err(code) = refuse_running_holder(cat, manager.as_ref(), data_dir, force) {
         return code;
     }
     let report = match manager.install(&preflight) {
@@ -440,6 +444,28 @@ fn refuse_open_sessions(
         return Ok(());
     }
     Err(report_error(cat, &ManagerError::SessionsOpen { count }))
+}
+
+/// Refuse an install that ends a running holder, unless `force` is set.
+///
+/// An install that ends the holder moves the host from the old unit form
+/// to the holder units. The session count of the Service misses a holder
+/// that outlived its Service. A held holder lock thus refuses the install
+/// with `sessions_unknown`, on a first install too. The holder can hold
+/// sessions, and nothing is written.
+fn refuse_running_holder(
+    cat: &Catalog,
+    manager: &dyn Manager,
+    data_dir: &Path,
+    force: bool,
+) -> Result<(), i32> {
+    if force || !manager.ends_sessions(SessionCommand::Install) {
+        return Ok(());
+    }
+    if service_manager::holder_lock_held(data_dir) {
+        return Err(report_error(cat, &ManagerError::SessionsUnknown));
+    }
+    Ok(())
 }
 
 /// Run the manager check and the unit check of a command that ends the

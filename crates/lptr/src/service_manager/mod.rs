@@ -76,9 +76,11 @@ pub enum ManagerError {
         /// The number of open terminal sessions of this Point.
         count: usize,
     },
-    /// A Service is reachable and gave no usable terminal session count
-    /// within [`SESSION_COUNT_WAIT`]. Sessions may be open.
-    #[error("the terminal session count is unknown")]
+    /// No usable session count exists, and sessions may be open.
+    ///
+    /// A reachable Service gave no count within [`SESSION_COUNT_WAIT`].
+    /// Or a session holder runs, and the move to the holder units ends it.
+    #[error("the session count is unknown")]
     SessionsUnknown,
     /// A manager tool exited with an error.
     #[error("{tool} exited with code {code}")]
@@ -791,6 +793,14 @@ pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
 
 /// The process kinds whose rows the session count takes.
 const SESSION_KINDS: [&str; 2] = ["terminal", "agent"];
+
+/// Report whether a session holder holds the holder lock of `data_dir`.
+///
+/// A lock that the call cannot test counts as held. No command then ends
+/// a holder that it cannot see.
+pub fn holder_lock_held(data_dir: &Path) -> bool {
+    lptr_cap_terminal::holder::socket::lock_held(data_dir).unwrap_or(true)
+}
 
 /// Wait for the first `service_info` answer after a managed start.
 ///

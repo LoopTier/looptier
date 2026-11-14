@@ -1254,8 +1254,9 @@ impl Catalog {
     pub fn service_logs_json_help(&self) -> String {
         self.get("service-logs-json-help")
     }
-    /// The refusal when a reachable Service gives no terminal session
-    /// count within `secs` seconds.
+    /// The refusal when no session count is known: a reachable Service
+    /// gives none within `secs` seconds, or a session holder runs that
+    /// the install ends.
     pub fn error_service_sessions_unknown(&self, secs: u64) -> String {
         self.getn1(
             "error-service-sessions-unknown",
@@ -1310,6 +1311,7 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-sessions-open",
     "error-service-holder-lock",
     "error-service-socket-path",
+    "error-service-sessions-unknown",
 ];
 
 /// The catalog key of a parameter error.
