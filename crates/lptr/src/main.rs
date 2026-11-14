@@ -3257,9 +3257,9 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
 /// No action and `run` without `--resume-fd` run the holder of the data
 /// directory. `formats` prints the line of the state check: the state
 /// formats and the holder range of this binary. This build cannot load
-/// a saved state yet, so a resume ends with one error line and exit code
-/// 1. `restart` sends its IPC command to the Service. `stop` runs
-/// [`commands::holder::run_stop`].
+/// a saved state yet. A resume thus ends with one error line and the
+/// exit code 1. `restart` sends its IPC command to the Service. `stop`
+/// runs [`commands::holder::run_stop`].
 fn cmd_holder_group(
     cat: &Catalog,
     data_dir: &Path,
