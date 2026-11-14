@@ -40,15 +40,52 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 /// A script that runs this build as the holder of build `build`.
 fn build_script(dir: &Path, build: &str) -> PathBuf {
+    build_script_with(dir, build, "")
+}
+
+/// A script that runs this build as the holder of build `build`, with
+/// more variables in `env` (`NAME=value` words).
+///
+/// The holder writes its log lines to `holder.log` of `dir`.
+fn build_script_with(dir: &Path, build: &str, env: &str) -> PathBuf {
     script(
         dir,
         build,
         &format!(
-            "LPTR_TEST_HOLDER_BUILD={build} exec {} \"$@\" 2>>{}",
+            "{env} LPTR_TEST_HOLDER_BUILD={build} exec {} \"$@\" 2>>{}",
             lptr().display(),
             dir.join("holder.log").display()
         ),
     )
+}
+
+/// Write an executable bash script into `dir`.
+fn bash_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).expect("the script must write");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .expect("the script must run");
+    path
+}
+
+/// The text of `holder.log` in a folder.
+fn holder_log(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("holder.log")).unwrap_or_default()
+}
+
+/// The numbers of the words `<word> <n>` in a text, in order.
+fn numbers_after(text: &str, word: &str) -> Vec<u32> {
+    let needle = format!("{word} ");
+    let mut numbers = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&needle) {
+        rest = &rest[start + needle.len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(number) = digits.parse() {
+            numbers.push(number);
+        }
+    }
+    numbers
 }
 
 /// A fixture whose Target serves sessions, with a folder for scripts and
@@ -64,37 +101,136 @@ impl Bench {
     /// start one session per name. Each shell prints 330 numbered lines,
     /// so its scrollback holds 300 or more.
     async fn start(names: &[&str]) -> Self {
+        let bench = Self::empty().await;
+        for name in names {
+            bench
+                .new_session(
+                    name,
+                    "i=1; while [ $i -le 330 ]; do echo \"line $i of the scrollback\"; i=$((i+1)); done\nexec /bin/sh",
+                )
+                .await;
+        }
+        bench
+    }
+
+    /// Start the fixture with the install path of build `build-a` and no
+    /// session.
+    async fn empty() -> Self {
         let fixture = Fixture::start(1).await;
         let scripts = TempDir::new().expect("the script folder must exist");
         let exe = build_script(scripts.path(), "build-a");
         fixture.target.daemon().terminal().set_holder_exe(exe);
-        let shell = script(
-            scripts.path(),
-            "printing-shell",
-            "i=1; while [ $i -le 330 ]; do echo \"line $i of the scrollback\"; i=$((i+1)); done\nexec /bin/sh",
-        );
-        let bench = Self {
+        Self {
             fixture,
             scripts,
             config: TempDir::new().expect("the config folder must exist"),
-        };
-        let prefix = bench.fixture.target_prefix();
-        for name in names {
-            let started = bench
-                .controller(&[
-                    "terminal",
-                    "new",
-                    &prefix,
-                    "-d",
-                    "--name",
-                    name,
-                    "--shell",
-                    &shell.display().to_string(),
-                ])
-                .await;
-            assert_eq!(started.code, 0, "{name}: {}", started.stderr);
         }
-        bench
+    }
+
+    /// Start one session whose shell is a script with `body`, and answer
+    /// its ID.
+    ///
+    /// An exec child runs `<shell> -c <command>` with the shell of its
+    /// session. The script hands that form to `/bin/sh`.
+    async fn new_session(&self, name: &str, body: &str) -> String {
+        let shell = script(
+            self.scripts.path(),
+            &format!("shell-{name}"),
+            &format!("[ \"$1\" = -c ] && exec /bin/sh \"$@\"\n{body}"),
+        );
+        self.new_session_with(name, &shell).await
+    }
+
+    /// Start one session with a shell, and answer its ID.
+    async fn new_session_with(&self, name: &str, shell: &Path) -> String {
+        let prefix = self.fixture.target_prefix();
+        let started = self
+            .controller(&[
+                "terminal",
+                "new",
+                &prefix,
+                "-d",
+                "--name",
+                name,
+                "--shell",
+                &shell.display().to_string(),
+            ])
+            .await;
+        assert_eq!(started.code, 0, "{name}: {}", started.stderr);
+        let mut connection = connect(self.dir()).await.expect("the holder must answer");
+        let list = connection.list().await.expect("the list must come");
+        list.into_iter()
+            .find(|session| session.name == name)
+            .map(|session| session.id)
+            .expect("the session must be listed")
+    }
+
+    /// Point the install path at build `build`.
+    fn install(&self, build: &str) {
+        let exe = build_script(self.scripts.path(), build);
+        self.fixture.target.daemon().terminal().set_holder_exe(exe);
+    }
+
+    /// A path in the script folder.
+    fn file(&self, name: &str) -> PathBuf {
+        self.scripts.path().join(name)
+    }
+
+    /// Attach one client to a session on the holder socket. The answer is
+    /// the connection and the pane ID, after the `attached` message.
+    async fn attach(
+        &self,
+        id: &str,
+        control: bool,
+    ) -> (lptr_cap_terminal::client::HolderConnection, u32) {
+        let mut connection = connect(self.dir()).await.expect("the holder must answer");
+        connection
+            .send(&SessionMsg::SessionAttach {
+                session: format!("${id}"),
+                cols: (!control).then_some(80),
+                rows: (!control).then_some(24),
+                control,
+                controller: None,
+                rejoin: None,
+            })
+            .await
+            .expect("the attach must go");
+        loop {
+            if let SessionMsg::Attached { pane, .. } = next(&mut connection).await {
+                return (connection, pane);
+            }
+        }
+    }
+
+    /// The IDs of the exec children of one session, from the holder.
+    async fn child_ids(&self, id: &str) -> Vec<String> {
+        let mut connection = connect(self.dir()).await.expect("the holder must answer");
+        connection
+            .send(&SessionMsg::SessionShow {
+                session: format!("${id}"),
+                controller: None,
+            })
+            .await
+            .expect("the show must go");
+        let mut ids = Vec::new();
+        loop {
+            match next(&mut connection).await {
+                SessionMsg::SessionInfo { children, more, .. } => {
+                    ids.extend(children.into_iter().map(|child| child.id));
+                    if !more {
+                        break;
+                    }
+                }
+                SessionMsg::SessionInfoMore { children, more, .. } => {
+                    ids.extend(children.into_iter().map(|child| child.id));
+                    if !more {
+                        break;
+                    }
+                }
+                other => panic!("the show must answer: {other:?}"),
+            }
+        }
+        ids
     }
 
     /// The data directory of the Target.
@@ -159,6 +295,12 @@ impl Bench {
     /// The pane ID, the snapshot data, and the first 300 scrollback lines of
     /// one session, read by a control client.
     async fn screen(&self, id: &str) -> (u32, Vec<u8>, Vec<u8>) {
+        self.screen_of(id, 300).await
+    }
+
+    /// The pane ID, the snapshot data, and the first `count` scrollback
+    /// lines of one session, read by a control client.
+    async fn screen_of(&self, id: &str, count: u32) -> (u32, Vec<u8>, Vec<u8>) {
         let mut connection = connect(self.dir()).await.expect("the holder must answer");
         connection
             .send(&SessionMsg::SessionAttach {
@@ -200,7 +342,7 @@ impl Bench {
                 id: 1,
                 pane,
                 start: 0,
-                count: 300,
+                count,
             })
             .await
             .expect("the fetch must go");
@@ -218,6 +360,132 @@ impl Bench {
             }
         }
         (pane, snapshot, lines)
+    }
+}
+
+/// The rows of a snapshot, as text: the snapshot drawn in a grid.
+fn snapshot_rows(data: &[u8], cols: u16, rows: u16) -> Vec<String> {
+    let mut grid = lptr_grid::PaneGrid::new(cols, rows, 0);
+    let _ = grid.feed(data);
+    let state = grid.state();
+    (0..state.rows).map(|row| state.text(row)).collect()
+}
+
+/// Read a holder connection until its end, and answer whether the
+/// restart event came before it.
+///
+/// The rejoin of an attached client comes with a later story. A case
+/// thus reads the restart event and the end of the old connection.
+async fn restart_event_then_end(
+    connection: &mut lptr_cap_terminal::client::HolderConnection,
+) -> bool {
+    let mut seen = false;
+    loop {
+        match tokio::time::timeout(BOUND, connection.recv()).await {
+            Ok(Ok(SessionMsg::HolderRestarting { client: Some(_) })) => seen = true,
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return seen,
+            Err(_) => panic!("the old connection must end"),
+        }
+    }
+}
+
+/// The open descriptors of a process: the number, the target, and
+/// whether close-on-exec is set.
+fn fd_table(pid: i32) -> Vec<(i32, String, bool)> {
+    let mut rows = Vec::new();
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return rows;
+    };
+    for entry in entries.flatten() {
+        let Ok(number) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let target = std::fs::read_link(entry.path())
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let info =
+            std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{number}")).unwrap_or_default();
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .and_then(|text| i64::from_str_radix(text.trim(), 8).ok())
+            .unwrap_or(0);
+        rows.push((number, target, flags & 0o2_000_000 != 0));
+    }
+    rows.sort();
+    rows
+}
+
+/// The descriptors of a process above 2 without close-on-exec.
+fn open_on_exec(pid: i32) -> Vec<(i32, String, bool)> {
+    fd_table(pid)
+        .into_iter()
+        .filter(|(number, _, cloexec)| *number > 2 && !*cloexec)
+        .collect()
+}
+
+/// The threads of a process that block SIGTERM or SIGINT.
+fn threads_that_block_a_stop(pid: i32) -> Vec<String> {
+    let mut blocked = Vec::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return blocked;
+    };
+    for task in tasks.flatten() {
+        let status = std::fs::read_to_string(task.path().join("status")).unwrap_or_default();
+        let mask = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigBlk:"))
+            .and_then(|text| u64::from_str_radix(text.trim(), 16).ok())
+            .unwrap_or(0);
+        // Bit n - 1 stands for signal n: SIGTERM is 15, SIGINT is 2.
+        if mask & (1 << 14) != 0 || mask & (1 << 1) != 0 {
+            blocked.push(task.file_name().to_string_lossy().into_owned());
+        }
+    }
+    blocked
+}
+
+/// The children of a process that ended and wait for their reap.
+fn zombie_children(pid: i32) -> Vec<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,stat="])
+        .output()
+        .expect("ps must run");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.get(1) == Some(&pid.to_string().as_str())
+                && fields.get(2).is_some_and(|stat| stat.starts_with('Z'))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// A script that passes the state check and then turns into a folder, so
+/// the `execve` of the restart fails.
+fn vanishing_script(dir: &Path) -> PathBuf {
+    script(
+        dir,
+        "vanishing",
+        &format!(
+            "if [ \"$3 $4\" = \"holder formats\" ]; then {} \"$@\"; rm -f \"$0\"; mkdir \"$0\"; exit 0; fi\nexec {} \"$@\"",
+            lptr().display(),
+            lptr().display()
+        ),
+    )
+}
+
+/// Read a holder connection until `pane_exit`, and answer its code and
+/// its signal.
+async fn pane_exit(
+    connection: &mut lptr_cap_terminal::client::HolderConnection,
+) -> (Option<i32>, Option<i32>) {
+    loop {
+        if let SessionMsg::PaneExit { code, signal, .. } = next(connection).await {
+            return (code, signal);
+        }
     }
 }
 
@@ -328,6 +596,17 @@ async fn a_failed_check_leaves_the_old_holder() {
     );
     assert_eq!(bench.holder_pid(), holder, "the old holder runs");
     assert_eq!(bench.sessions().await, sessions, "the session stays");
+    let log = holder_log(bench.scripts.path());
+    let warned: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("session holder restart failed at the step"))
+        .collect();
+    assert_eq!(warned.len(), 1, "one warn line: {log}");
+    assert!(
+        warned[0].contains("WARN") && warned[0].ends_with("at the step state_check: state_version"),
+        "{}",
+        warned[0]
+    );
 }
 
 /// `--force` after a failed check stops the old holder and starts a new
@@ -423,9 +702,11 @@ async fn restart_without_a_holder_exits_zero() {
 /// A dry run with a passing check names both builds and changes nothing.
 ///
 /// The holder runs build `build-a`, and the install path names build
-/// `build-b`. `holder restart --dry-run` exits 0 with the line of the two
-/// sessions that would stay. The holder keeps its process ID and still
-/// names `build-a`, and the sessions stay.
+/// `build-b`. One interactive client is attached to `alpha` on a pty.
+/// `holder restart --dry-run` exits 0 with the line of the two sessions
+/// that would stay. The holder keeps its process ID and still names
+/// `build-a`, and the sessions stay. The client got no byte in that time:
+/// no snapshot and no restart event. It is still attached.
 ///
 /// Falsification: let the dry run of the holder run the restart. The
 /// holder then names `build-b`, and that assertion goes RED.
@@ -434,18 +715,54 @@ async fn dry_run_with_a_passing_check_changes_nothing() {
     let bench = Bench::start(&["alpha", "beta"]).await;
     let holder = bench.holder_pid();
     let sessions = bench.sessions().await;
+    let prefix = bench.fixture.target_prefix();
+    let config = bench.config.path().display().to_string();
+    let mut client = common::pty::PtyClient::spawn(
+        bench.fixture.controllers[0].dir(),
+        &["terminal", "attach", &prefix, "alpha"],
+        &[("LPTR_CONFIG_DIR", &config)],
+        80,
+        24,
+    );
+    assert!(
+        client.wait_text("line 330 of the scrollback", BOUND),
+        "the client shows the screen: {}",
+        client.screen_text()
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = client.raw_text().len();
+    let mut watch = connect(bench.dir()).await.expect("the holder must answer");
+    watch
+        .send(&SessionMsg::Watch {})
+        .await
+        .expect("the watch must go");
+    loop {
+        match next(&mut watch).await {
+            SessionMsg::Sessions { more: false, .. }
+            | SessionMsg::SessionsMore { more: false, .. } => break,
+            _ => {}
+        }
+    }
     let exe = build_script(bench.scripts.path(), "build-b");
     bench.fixture.target.daemon().terminal().set_holder_exe(exe);
     let checked = bench.target(&["holder", "restart", "--dry-run"]).await;
     assert_eq!(checked.code, 0, "{}", checked.stderr);
     let line = String::from_utf8_lossy(&checked.stdout);
     assert!(line.contains("2 sessions would stay"), "{line}");
-    assert!(line.contains("from build-a to"), "{line}");
+    // The dry run names the build of the running Service as `after`.
+    let service_build = lptr_cap_terminal::holder::socket::BUILD;
+    assert!(
+        line.contains(&format!("from build-a to {service_build}")),
+        "{line}"
+    );
     assert_eq!(
         bench.holder_pid(),
         holder,
         "the holder keeps its process ID"
     );
+    // The watch feed got no restart event, and it stays open.
+    let quiet = tokio::time::timeout(Duration::from_millis(500), watch.recv()).await;
+    assert!(quiet.is_err(), "the watch feed got nothing: {quiet:?}");
     let connection = connect(bench.dir()).await.expect("the holder must answer");
     assert_eq!(
         connection.holder_build(),
@@ -453,6 +770,18 @@ async fn dry_run_with_a_passing_check_changes_nothing() {
         "the holder serves the old build"
     );
     assert_eq!(bench.sessions().await, sessions, "the sessions stay");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        client.raw_text().len(),
+        before,
+        "the client got no snapshot and no restart event"
+    );
+    assert!(client.running(), "the client is still attached");
+    client.hang_up();
+    assert!(client.wait_exit(BOUND).is_some(), "the client ends");
+    // The dry run set no restart flag: a restart runs right after it.
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
 }
 
 /// A dry run with a failed check lists the sessions that `--force` ends.
@@ -518,4 +847,1371 @@ async fn dry_run_without_a_holder_exits_zero() {
         "no session holder runs on the point"
     );
     assert!(holder_pids(bench.dir()).is_empty(), "no holder started");
+}
+
+/// The keys that wait in a pane reach its program in order.
+///
+/// The program waits for a start file, sleeps 1 s, and then reads its
+/// input one byte at a time into a file. A client sends 40 000 numbered
+/// bytes in 20 `input` messages before the start. The restart runs while
+/// the program sleeps, so its quiesce waits for the keys. The restart
+/// exits 0, and the file holds every byte once, in the order of the
+/// send. The attached client reads the restart event and the end of its
+/// connection.
+///
+/// Falsification: let the quiesce of a pane answer before its keys
+/// drained, and let the export drop the keys. The file then misses the
+/// last keys, and the length assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_keys_reach_the_program_in_order() {
+    let bench = Bench::empty().await;
+    let out = bench.file("keys.out");
+    let go = bench.file("go");
+    let reader = bash_script(
+        bench.scripts.path(),
+        "reader",
+        &format!(
+            "stty raw -echo\nwhile [ ! -e {go} ]; do sleep 0.05; done\nsleep 1\nexec 3>>{out}\nwhile IFS= read -r -s -N 1 key; do printf '%s' \"$key\" >&3; done",
+            go = go.display(),
+            out = out.display()
+        ),
+    );
+    let id = bench.new_session_with("reader", &reader).await;
+    let (mut client, pane) = bench.attach(&id, false).await;
+    let mut sent = Vec::with_capacity(40_000);
+    for number in 0..5_000u32 {
+        sent.extend_from_slice(format!("{number:07},").as_bytes());
+    }
+    for chunk in sent.chunks(2_000) {
+        client
+            .send(&SessionMsg::Input {
+                pane,
+                data: chunk.to_vec(),
+            })
+            .await
+            .expect("the keys must go");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(&go, b"").expect("the start file");
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    assert!(
+        restart_event_then_end(&mut client).await,
+        "the client reads the restart event"
+    );
+    assert!(
+        wait_until(BOUND, || std::fs::metadata(&out)
+            .is_ok_and(|meta| meta.len() >= 40_000)),
+        "the program reads every key: {} bytes",
+        std::fs::metadata(&out).map(|meta| meta.len()).unwrap_or(0)
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let read = std::fs::read(&out).expect("the keys file");
+    assert_eq!(read.len(), sent.len(), "every byte once");
+    assert!(read == sent, "every byte in the order of the send");
+}
+
+/// A program that reads no input stops the restart with `input_stalled`.
+///
+/// The program sets its pty raw and never reads. A client sends keys
+/// until the pane holds its bound. `holder restart` then exits 1 after the
+/// bound of 5 s, and the test allows 7 s. The line names the stalled
+/// input and the `--force` form. The holder keeps its process ID and its
+/// build, and the session runs on. An attached control client reads the
+/// restart event and the end of its connection.
+///
+/// Falsification: let the quiesce bound be 60 s. The command then passes
+/// the bound of the test, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_input_gives_input_stalled() {
+    let bench = Bench::empty().await;
+    let id = bench
+        .new_session("stalled", "stty raw -echo\nexec sleep 60")
+        .await;
+    let holder = bench.holder_pid();
+    let (mut watcher, _) = bench.attach(&id, true).await;
+    let (mut client, pane) = bench.attach(&id, false).await;
+    let flood = tokio::spawn(async move {
+        let keys = vec![b'k'; 8 * 1024];
+        for _ in 0..24 {
+            if client
+                .send(&SessionMsg::Input {
+                    pane,
+                    data: keys.clone(),
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        client
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bench.install("build-b");
+    let started = std::time::Instant::now();
+    let refused = bench.target(&["holder", "restart"]).await;
+    let waited = started.elapsed();
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("read no input for 5 seconds"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        refused.stderr.contains("lptr holder restart --force"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        waited >= Duration::from_secs(5),
+        "the restart took {waited:?}"
+    );
+    assert!(
+        waited < Duration::from_secs(7),
+        "the restart took {waited:?}"
+    );
+    assert_eq!(bench.holder_pid(), holder, "the old holder runs");
+    let connection = connect(bench.dir()).await.expect("the holder must answer");
+    assert_eq!(connection.holder_build(), "build-a", "the old build serves");
+    assert!(
+        bench.sessions().await.iter().any(|(sid, ..)| *sid == id),
+        "the session runs on"
+    );
+    assert!(
+        restart_event_then_end(&mut watcher).await,
+        "the client reads the restart event"
+    );
+    flood.abort();
+}
+
+/// An asynchronous child runs on across the restart, with its whole
+/// result.
+///
+/// The child prints the lines 1 to 200000, sleeps 2 s, and prints the
+/// lines 200001 to 400000. The restart runs in the sleep and exits 0.
+/// `terminal result s:1` then prints every line once and exits 0. The
+/// child keeps its ID.
+///
+/// Falsification: let the export of a child drop its result blocks. The
+/// result then misses the first 200000 lines, and the output assertion
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_async_child_keeps_its_whole_result() {
+    let bench = Bench::start(&["s"]).await;
+    let (id, ..) = bench.sessions().await.remove(0);
+    let prefix = bench.fixture.target_prefix();
+    let queued = bench
+        .controller(&[
+            "terminal",
+            "exec",
+            &prefix,
+            "--session",
+            "s",
+            "--async",
+            "--",
+            "seq 1 200000; sleep 2; seq 200001 400000",
+        ])
+        .await;
+    assert_eq!(queued.code, 0, "{}", queued.stderr);
+    assert_eq!(queued.stdout_text(), "s:1\n");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let before = bench.child_ids(&id).await;
+    assert_eq!(before.len(), 1, "one child: {before:?}");
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    assert_eq!(bench.child_ids(&id).await, before, "the child keeps its ID");
+    let read = bench
+        .controller(&["terminal", "result", &prefix, "s:1"])
+        .await;
+    assert_eq!(read.code, 0, "{}", read.stderr);
+    let mut expected = String::with_capacity(2_800_000);
+    for number in 1..=400_000u32 {
+        expected.push_str(&number.to_string());
+        expected.push('\n');
+    }
+    assert_eq!(
+        read.stdout.len(),
+        expected.len(),
+        "every byte of the output"
+    );
+    assert!(
+        read.stdout == expected.as_bytes(),
+        "every line once, in order"
+    );
+}
+
+/// A synchronous exec streams on across the restart.
+///
+/// The child prints the numbers 1 to 50, one each 0.1 s. The restart runs
+/// after 1 s and exits 0. The exec prints every number once and exits 0.
+/// The child keeps its ID across the restart.
+///
+/// Falsification: let the export leave out the connection of a
+/// synchronous child. The new image then has no stream, the group rule
+/// ends the child, and the exit code goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_synchronous_exec_streams_on() {
+    let bench = Bench::start(&["s"]).await;
+    let (id, ..) = bench.sessions().await.remove(0);
+    let exec = bench.fixture.start_exec(
+        0,
+        &[
+            "--session",
+            "s",
+            "--",
+            "for i in $(seq 1 50); do echo $i; sleep 0.1; done",
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let before = bench.child_ids(&id).await;
+    assert_eq!(before.len(), 1, "one child: {before:?}");
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    assert_eq!(bench.child_ids(&id).await, before, "the child keeps its ID");
+    let streamed = wait_for_output(exec).await;
+    assert_eq!(streamed.code, 0, "{}", streamed.stderr);
+    let expected: String = (1..=50).map(|number| format!("{number}\n")).collect();
+    assert_eq!(
+        streamed.stdout_text(),
+        expected,
+        "every number once, in order"
+    );
+}
+
+/// No output byte is lost during the restart.
+///
+/// The shell writes one numbered line every 10 ms for about 6 s. A control
+/// client records its output until the restart, 1 s after the start. After
+/// the writer, the scrollback and the screen of the holder hold each line
+/// once and in order. The screen holds the last lines. The output of the
+/// client is the start of the same list.
+///
+/// Falsification: let a quiesced pane drop the output that waits in its
+/// pty, as a read into nowhere. Lines then go missing, and the list
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_during_the_restart_is_kept() {
+    let bench = Bench::empty().await;
+    let done = bench.file("done");
+    let id = bench
+        .new_session(
+            "writer",
+            &format!(
+                "i=1; while [ $i -le 600 ]; do echo \"out $i\"; sleep 0.01; i=$((i+1)); done\ntouch {}\nexec sleep 60",
+                done.display()
+            ),
+        )
+        .await;
+    let (mut client, _) = bench.attach(&id, true).await;
+    let recorder = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Ok(Ok(message)) = tokio::time::timeout(BOUND, client.recv()).await {
+            if let SessionMsg::Output { data, .. } = message {
+                seen.extend_from_slice(&data);
+            }
+        }
+        seen
+    });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    assert!(
+        wait_until(Duration::from_secs(30), || done.exists()),
+        "the writer ends"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, snapshot, scrollback) = bench.screen_of(&id, 1_000).await;
+    let rows = snapshot_rows(&snapshot, 80, 24);
+    let mut joined = numbers_after(&String::from_utf8_lossy(&scrollback), "out");
+    joined.extend(numbers_after(&rows.join("\n"), "out"));
+    let expected: Vec<u32> = (1..=600).collect();
+    assert_eq!(joined, expected, "each line once and in order");
+    assert!(
+        rows.iter().any(|row| row.trim_end() == "out 600"),
+        "the screen holds the last line: {rows:#?}"
+    );
+    let recorded = recorder.await.expect("the recorder must not panic");
+    let recorded = numbers_after(&String::from_utf8_lossy(&recorded), "out");
+    // The first lines can come in the snapshot of the attach.
+    let first = recorded
+        .first()
+        .copied()
+        .expect("the client saw output before the restart");
+    let start = usize::try_from(first).unwrap_or(1) - 1;
+    assert_eq!(
+        recorded,
+        expected[start..start + recorded.len()].to_vec(),
+        "the client output is one run of the list, in order"
+    );
+}
+
+/// A shell that ends after the restart gives its end to the reports.
+///
+/// Three sessions wait for a start file. The first then exits 7 after
+/// 2 s, and the second ends itself with SIGTERM. The third ignores SIGHUP.
+/// An asynchronous child of the third exits 3 after 2 s. After the
+/// restart, a control client of each of the first two reads `pane_exit`
+/// with code 7 and signal 15. `terminal stop` of the third reports that
+/// its shell still runs as its process. `terminal result` of the child
+/// exits 3.
+///
+/// Falsification: let the reaper report no end of an adopted shell. No
+/// `pane_exit` then comes, and the wait goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_end_after_the_restart_reaches_the_reports() {
+    let bench = Bench::empty().await;
+    let go = bench.file("go").display().to_string();
+    let pid_file = bench.file("deaf.pid");
+    let _kill = common::holders::PidFileGuard(vec![pid_file.clone()]);
+    let wait = format!("while [ ! -e {go} ]; do sleep 0.05; done");
+    let first = bench
+        .new_session("first", &format!("{wait}\nsleep 2\nexit 7"))
+        .await;
+    let second = bench
+        .new_session(
+            "second",
+            &format!("{wait}\nsleep 2\nkill -TERM $$\nsleep 5"),
+        )
+        .await;
+    bench
+        .new_session(
+            "third",
+            &format!(
+                "trap '' HUP\necho $$ > {}\nexec sleep 60",
+                pid_file.display()
+            ),
+        )
+        .await;
+    let prefix = bench.fixture.target_prefix();
+    let queued = bench
+        .controller(&[
+            "terminal",
+            "exec",
+            &prefix,
+            "--session",
+            "third",
+            "--async",
+            "--",
+            &format!("{wait}; sleep 2; exit 3"),
+        ])
+        .await;
+    assert_eq!(queued.code, 0, "{}", queued.stderr);
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let (mut one, _) = bench.attach(&first, true).await;
+    let (mut two, _) = bench.attach(&second, true).await;
+    std::fs::write(&go, b"").expect("the start file");
+    assert_eq!(
+        pane_exit(&mut one).await,
+        (Some(7), None),
+        "the first exits 7"
+    );
+    assert_eq!(
+        pane_exit(&mut two).await,
+        (None, Some(15)),
+        "the second gets signal 15"
+    );
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let deaf: i32 = std::fs::read_to_string(&pid_file)
+        .expect("the pid file")
+        .trim()
+        .parse()
+        .expect("a process ID");
+    // The result ends with its session, so the read comes first.
+    let read = bench
+        .controller(&["terminal", "result", &prefix, "third:1"])
+        .await;
+    assert_eq!(read.code, 3, "{}", read.stderr);
+    let stopped = bench
+        .controller(&["terminal", "stop", &prefix, "third"])
+        .await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    assert!(
+        stopped
+            .stdout_text()
+            .contains(&format!("still runs as process {deaf}")),
+        "{}",
+        stopped.stdout_text()
+    );
+}
+
+/// Two restarts at the same time: one runs, the other waits for nothing.
+///
+/// The program of the session sleeps 3 s before it reads its keys, and
+/// 20 KiB of keys wait in the pane. The quiesce thus lasts about 3 s. A
+/// second `holder restart` 100 ms after the first and a `holder stop
+/// --force` 200 ms after it both exit 1 with `restart_running` within
+/// 1 s. The first exits 0. The holder restarted once, and its session
+/// runs on.
+///
+/// Falsification: let the Service skip its restart lock. The second
+/// restart then waits for the holder, and the time assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_restart_gets_restart_running() {
+    let bench = Bench::empty().await;
+    let go = bench.file("go");
+    let id = bench
+        .new_session(
+            "slow",
+            &format!(
+                "stty raw -echo\nwhile [ ! -e {} ]; do sleep 0.05; done\nsleep 3\nexec cat > /dev/null",
+                go.display()
+            ),
+        )
+        .await;
+    let (mut client, pane) = bench.attach(&id, false).await;
+    for _ in 0..10 {
+        client
+            .send(&SessionMsg::Input {
+                pane,
+                data: vec![b'k'; 2_048],
+            })
+            .await
+            .expect("the keys must go");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(&go, b"").expect("the start file");
+    bench.install("build-b");
+    let first = bench.target(&["holder", "restart"]);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        let output = bench.target(&["holder", "restart"]).await;
+        (output, started.elapsed())
+    };
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = std::time::Instant::now();
+        let output = bench.target(&["holder", "stop", "--force"]).await;
+        (output, started.elapsed())
+    };
+    let (first, (second, second_time), (stop, stop_time)) = tokio::join!(first, second, stop);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    for (output, took, what) in [
+        (&second, second_time, "the second restart"),
+        (&stop, stop_time, "the stop"),
+    ] {
+        assert_eq!(output.code, 1, "{what}: {}", output.stderr);
+        assert!(
+            output
+                .stderr
+                .contains("another restart of the session holder runs"),
+            "{what}: {}",
+            output.stderr
+        );
+        assert!(took < Duration::from_secs(1), "{what} took {took:?}");
+    }
+    let restarts = holder_log(bench.scripts.path())
+        .matches("session holder restarted from build build-a to build build-b")
+        .count();
+    assert_eq!(
+        restarts,
+        1,
+        "one restart: {}",
+        holder_log(bench.scripts.path())
+    );
+    assert!(
+        bench.sessions().await.iter().any(|(sid, ..)| *sid == id),
+        "the session runs on"
+    );
+}
+
+/// An Agent session restarts with the holder and takes a send.
+///
+/// A fake agent of the Codex type runs in the session `task-1`. After
+/// the restart, `agent session send` exits 0 within 5 s, and the keys
+/// file of the agent holds `after` and CR. `show` reads `running` with the
+/// same holder session ID and the same process ID.
+///
+/// Falsification: let the import drop the kind of a session. The Agent
+/// row then leaves the list, and the send gets no session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_session_runs_on_and_takes_a_send() {
+    use common::fake_agent::{AgentBench, FakeType, Hup};
+    let bench = AgentBench::start().await;
+    bench.add("codex-work", FakeType::Codex, Hup::Default).await;
+    let work = bench.folder("codex-work-work");
+    bench.new_detached("codex-work", "task-1", &work).await;
+    assert!(
+        bench.fakes.wait_ready("codex-work", 1, BOUND),
+        "the agent starts"
+    );
+    let prefix = bench.prefix();
+    let show = |output: Output| -> serde_json::Value {
+        assert_eq!(output.code, 0, "{}", output.stderr);
+        serde_json::from_slice(&output.stdout).expect("the show is JSON")
+    };
+    let before = show(
+        bench
+            .on_controller(&["agent", "session", "show", &prefix, "task-1", "--json"])
+            .await,
+    );
+    let scripts = TempDir::new().expect("the script folder must exist");
+    let exe = build_script(scripts.path(), "build-b");
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let restarted = bench.on_target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let started = std::time::Instant::now();
+    let sent = bench
+        .on_controller(&["agent", "session", "send", &prefix, "task-1", "after"])
+        .await;
+    assert_eq!(sent.code, 0, "{}", sent.stderr);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the send took {:?}",
+        started.elapsed()
+    );
+    let text: Vec<String> = b"after".iter().map(|byte| format!("{byte:02x}")).collect();
+    assert!(
+        wait_until(BOUND, || {
+            let keys = bench.fakes.keys("codex-work");
+            keys.windows(text.len())
+                .any(|window| window == text.as_slice())
+                && keys.last().map(String::as_str) == Some("0d")
+        }),
+        "the keys: {:?}",
+        bench.fakes.keys("codex-work")
+    );
+    let after = show(
+        bench
+            .on_controller(&["agent", "session", "show", &prefix, "task-1", "--json"])
+            .await,
+    );
+    assert_eq!(after["state"], "running", "{after}");
+    assert_eq!(
+        after["session"], before["session"],
+        "the same holder session"
+    );
+    assert_eq!(after["pid"], before["pid"], "the same process");
+}
+
+/// A restart of 20 full sessions ends within 5 s.
+///
+/// Each of 20 panes of 80 by 24 cells printed 6023 lines of 80
+/// characters. At its cap the history drops its oldest tenth, so 6000
+/// lines that leave the screen end at a full scrollback of 5000 lines. The restart line names
+/// 20 sessions and a time of at most 5000 ms. Each scrollback still holds
+/// 5000 lines. The case prints both times for the run record.
+///
+/// Falsification: let the new image skip the load of the scrollback. The
+/// scrollback after the restart is then empty, and that assertion goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_full_sessions_restart_within_five_seconds() {
+    let bench = Bench::empty().await;
+    let mut ids = Vec::new();
+    for index in 0..20 {
+        let id = bench
+            .new_session(
+                &format!("full-{index}"),
+                "awk 'BEGIN { for (i = 1; i <= 6023; i++) printf \"%080d\\n\", i }'\nexec /bin/sh",
+            )
+            .await;
+        ids.push(id);
+    }
+    let lines = |scrollback: &[u8]| {
+        scrollback
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .count()
+    };
+    for id in &ids {
+        let mut count = 0;
+        for _ in 0..600 {
+            count = lines(&bench.screen_of(id, 6_000).await.2);
+            if count == 5_000 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(count, 5_000, "the scrollback of {id} holds 5000 lines");
+    }
+    bench.install("build-b");
+    let started = std::time::Instant::now();
+    let restarted = bench.target(&["holder", "restart"]).await;
+    let elapsed = started.elapsed();
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    let line = restarted.stdout_text();
+    assert!(line.contains("20 sessions"), "{line}");
+    let millis: u64 = line
+        .trim_end()
+        .strip_suffix(" ms")
+        .and_then(|head| head.rsplit(' ').next())
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("the line names a time: {line}"));
+    println!("restart time of 20 full sessions: line {millis} ms, command {elapsed:?}");
+    assert!(millis <= 5_000, "the restart took {millis} ms");
+    for id in &ids {
+        assert_eq!(
+            lines(&bench.screen_of(id, 6_000).await.2),
+            5_000,
+            "the scrollback of {id} still holds 5000 lines"
+        );
+    }
+}
+
+/// Exactly the kept descriptors cross the exec.
+///
+/// The holder has two sessions, one running asynchronous child, and one
+/// attached client. At the start of its load the new image lists its
+/// open descriptors. The list holds the standard three and the kept set:
+/// the lock, the listener, the request connection, the state pipe, two
+/// pty masters, and the two pipes of the child. A kept descriptor lacks
+/// close-on-exec. Every other descriptor has it, so the new image opened
+/// it itself: no descriptor of the old runtime and no client connection
+/// crossed. After the load, every descriptor above 2 has close-on-exec
+/// again, and the state pipe is closed.
+///
+/// Falsification: let the new image keep the state pipe open. The pipe
+/// is then still there after the load, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_kept_descriptors_cross_the_exec() {
+    let bench = Bench::start(&["alpha", "beta"]).await;
+    let prefix = bench.fixture.target_prefix();
+    let queued = bench
+        .controller(&[
+            "terminal",
+            "exec",
+            &prefix,
+            "--session",
+            "alpha",
+            "--async",
+            "--",
+            "sleep 6",
+        ])
+        .await;
+    assert_eq!(queued.code, 0, "{}", queued.stderr);
+    let (id, ..) = bench.sessions().await.remove(0);
+    let (mut client, _) = bench.attach(&id, true).await;
+    let list = bench.file("fds.txt");
+    let exe = build_script_with(
+        bench.scripts.path(),
+        "build-b",
+        &format!("LPTR_TEST_HOLDER_FD_LIST={}", list.display()),
+    );
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    assert!(
+        restart_event_then_end(&mut client).await,
+        "the client reads the restart event"
+    );
+    let text = std::fs::read_to_string(&list).expect("the new image lists its descriptors");
+    let numbers = |word: &str| -> Vec<i32> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(word))
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|number| number.parse().expect("a descriptor number"))
+            .collect()
+    };
+    let open = numbers("open ");
+    let kept = numbers("kept ");
+    let resume = numbers("resume ");
+    assert_eq!(kept.len(), 8, "the kept set: {text}");
+    assert_eq!(resume.len(), 1, "the state pipe: {text}");
+    assert!(kept.contains(&resume[0]), "the state pipe is kept: {text}");
+    let links: Vec<(i32, String, bool)> = text
+        .lines()
+        .find_map(|line| line.strip_prefix("links "))
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|item| {
+            let (number, rest) = item.split_once('=').expect("a link");
+            let (target, flag) = rest.rsplit_once(':').expect("a flag");
+            (
+                number.parse().expect("a number"),
+                target.to_string(),
+                flag == "c",
+            )
+        })
+        .collect();
+    for fd in [0, 1, 2].iter().chain(&kept) {
+        assert!(open.contains(fd), "descriptor {fd} is open: {text}");
+    }
+    for (fd, target, cloexec) in &links {
+        if kept.contains(fd) {
+            assert!(
+                !cloexec,
+                "the kept descriptor {fd} crossed the exec: {text}"
+            );
+        } else if *fd > 2 {
+            assert!(
+                cloexec,
+                "descriptor {fd} ({target}) crossed the exec and is not kept: {text}"
+            );
+        }
+    }
+    let holder = bench.holder_pid();
+    assert!(
+        open_on_exec(holder).is_empty(),
+        "close-on-exec is set again after the load: {:?}",
+        open_on_exec(holder)
+    );
+    let pipe = links
+        .iter()
+        .find(|(fd, ..)| *fd == resume[0])
+        .map(|(_, target, _)| target.clone())
+        .expect("the state pipe is listed");
+    assert!(
+        fd_table(holder)
+            .iter()
+            .all(|(_, target, _)| *target != pipe),
+        "the new image closed the state pipe: {:?}",
+        fd_table(holder)
+    );
+}
+
+/// A SIGTERM in the gap ends the new image in order.
+///
+/// The new image sends itself SIGTERM at the start of its load. The
+/// signal waits, blocked, until the handlers exist. The new image thus
+/// loads, answers the restart, and then ends by the stop rule. The
+/// restart exits 0, the holder ends, its socket file goes, the shells get
+/// SIGHUP, and the lock is free.
+///
+/// Falsification: let the new image unblock the signals before its
+/// handlers exist. The default action then ends it at once, and the exit
+/// code of the restart goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_in_the_gap_ends_the_new_image_in_order() {
+    let bench = Bench::start(&["alpha", "beta"]).await;
+    let holder = bench.holder_pid();
+    let shells: Vec<i32> = bench
+        .sessions()
+        .await
+        .iter()
+        .map(|(.., shell)| i32::try_from(*shell).unwrap_or(0))
+        .collect();
+    let exe = build_script_with(
+        bench.scripts.path(),
+        "build-b",
+        "LPTR_TEST_HOLDER_RESUME_SIGTERM=1",
+    );
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    assert!(
+        wait_until(BOUND, || common::holders::absent(holder)),
+        "the new image ends"
+    );
+    assert!(
+        !bench.dir().join("holder.sock").exists(),
+        "the socket file goes"
+    );
+    for shell in shells {
+        assert!(
+            wait_until(BOUND, || !alive(shell)),
+            "shell {shell} gets SIGHUP"
+        );
+    }
+    assert!(
+        common::holders::lock_is_free(bench.dir()),
+        "the lock is free"
+    );
+}
+
+/// A failed `execve` returns to the old image.
+///
+/// The install path passes the binary check and the state check. It then
+/// turns into a directory, so the `execve` fails. The restart exits 1
+/// with `restart_failed`, and the holder log names the step. The holder
+/// keeps its process ID and its build, and both sessions run on. Every
+/// descriptor above 2 has close-on-exec again. No thread blocks SIGTERM or
+/// SIGINT, and no child waits for its reap: the keeper is gone. The
+/// attached client reads the restart event and the end of its connection.
+/// A restart with a good binary then passes.
+///
+/// Falsification: let the undo skip the close-on-exec flags. A kept
+/// descriptor then stays open on exec, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_execve_returns_to_the_old_image() {
+    let bench = Bench::start(&["alpha", "beta"]).await;
+    let holder = bench.holder_pid();
+    let sessions = bench.sessions().await;
+    let (mut client, _) = bench.attach(&sessions[0].0, true).await;
+    let exe = vanishing_script(bench.scripts.path());
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let refused = bench.target(&["holder", "restart"]).await;
+    assert_eq!(refused.code, 1, "{}", refused.stderr);
+    assert!(
+        refused
+            .stderr
+            .contains("failed before the new binary started"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        holder_log(bench.scripts.path())
+            .contains("session holder restart failed at the step exec: restart_failed"),
+        "{}",
+        holder_log(bench.scripts.path())
+    );
+    assert_eq!(bench.holder_pid(), holder, "the old holder runs");
+    let connection = connect(bench.dir()).await.expect("the holder must answer");
+    assert_eq!(connection.holder_build(), "build-a", "the old build serves");
+    assert_eq!(bench.sessions().await, sessions, "both sessions run on");
+    assert!(
+        restart_event_then_end(&mut client).await,
+        "the client reads the restart event"
+    );
+    let shown = bench
+        .controller(&["terminal", "show", &bench.fixture.target_prefix(), "alpha"])
+        .await;
+    assert_eq!(shown.code, 0, "the old holder serves: {}", shown.stderr);
+    assert!(
+        open_on_exec(holder).is_empty(),
+        "close-on-exec is back on: {:?}",
+        open_on_exec(holder)
+    );
+    assert!(
+        threads_that_block_a_stop(holder).is_empty(),
+        "no thread blocks a stop signal: {:?}",
+        threads_that_block_a_stop(holder)
+    );
+    assert!(
+        zombie_children(holder).is_empty(),
+        "every child is reaped: {:?}",
+        zombie_children(holder)
+    );
+    bench.install("build-b");
+    let again = bench.target(&["holder", "restart"]).await;
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert_eq!(bench.holder_pid(), holder, "the same process restarted");
+}
+
+/// No log line holds screen content, and the restart writes its line.
+///
+/// The screen and the scrollback of the session hold `secret-text`. The
+/// holder runs with `RUST_LOG=trace`. After the restart neither the log of
+/// the holder, nor the log of the Service, nor a file of the data
+/// directory holds `secret-text`. The holder wrote one `info` line with
+/// the builds, the count, and the time.
+///
+/// Falsification: let the new image skip its log line. The count of the
+/// line then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_log_line_holds_screen_content() {
+    let sink = common::log_sink::LogSink::install_with("trace");
+    let bench = Bench::empty().await;
+    let exe = build_script_with(bench.scripts.path(), "build-a", "RUST_LOG=trace");
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    bench
+        .new_session(
+            "secret",
+            "i=0; while [ $i -lt 40 ]; do echo \"secret-text $i\"; i=$((i+1)); done\nexec /bin/sh",
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let exe = build_script_with(bench.scripts.path(), "build-b", "RUST_LOG=trace");
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log = holder_log(bench.scripts.path());
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| {
+            line.contains(
+                "session holder restarted from build build-a to build build-b: 1 sessions in",
+            )
+        })
+        .collect();
+    assert_eq!(lines.len(), 1, "one info line: {log}");
+    assert!(
+        lines[0].contains("INFO") && lines[0].ends_with(" ms"),
+        "{}",
+        lines[0]
+    );
+    assert!(!log.contains("secret-text"), "the holder log: {log}");
+    assert!(
+        sink.lines_with("secret-text").is_empty(),
+        "the Service log holds no screen content"
+    );
+    for entry in walk(bench.dir()) {
+        let bytes = std::fs::read(&entry).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("secret-text"),
+            "{} holds screen content",
+            entry.display()
+        );
+    }
+}
+
+/// Every regular file below a folder.
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => files.extend(walk(&path)),
+            Ok(kind) if kind.is_file() => files.push(path),
+            _ => {}
+        }
+    }
+    files
+}
+
+/// The shell of a stopped session that runs on is reaped after the
+/// restart.
+///
+/// The shell ignores SIGHUP, so a `terminal stop` leaves it running. After
+/// the restart the test ends it with SIGKILL. The new image reaps it, so
+/// no zombie stays.
+///
+/// Falsification: let the export leave `stopped_shells` empty. The ended
+/// shell then stays a zombie of the new image, and the wait goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_shell_is_reaped_after_the_restart() {
+    let bench = Bench::empty().await;
+    let pid_file = bench.file("deaf.pid");
+    let _kill = common::holders::PidFileGuard(vec![pid_file.clone()]);
+    bench
+        .new_session(
+            "deaf",
+            &format!(
+                "trap '' HUP\necho $$ > {}\nexec sleep 60",
+                pid_file.display()
+            ),
+        )
+        .await;
+    assert!(wait_until(BOUND, || pid_file.exists()), "the shell starts");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let deaf: i32 = std::fs::read_to_string(&pid_file)
+        .expect("the pid file")
+        .trim()
+        .parse()
+        .expect("a process ID");
+    let prefix = bench.fixture.target_prefix();
+    let stopped = bench
+        .controller(&["terminal", "stop", &prefix, "deaf"])
+        .await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    assert!(
+        stopped
+            .stdout_text()
+            .contains(&format!("still runs as process {deaf}")),
+        "{}",
+        stopped.stdout_text()
+    );
+    bench.install("build-b");
+    let restarted = bench.target(&["holder", "restart"]).await;
+    assert_eq!(restarted.code, 0, "{}", restarted.stderr);
+    common::holders::send_signal(deaf, libc::SIGKILL);
+    assert!(
+        wait_until(BOUND, || common::holders::absent(deaf)),
+        "the new image reaps the shell"
+    );
+}
+
+/// A dry run on a remote Point lists the sessions that `--force` ends.
+///
+/// The Controller runs `holder restart <point> --dry-run`. The install
+/// path of the Target fails the state check. The command exits 0 with the
+/// `state_version` line and a line per session with its name and its ID.
+/// Both sessions run on.
+///
+/// Falsification: let the Target answer with the first part alone. The
+/// sessions of the later part then go missing, and the line assertion
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_dry_run_lists_the_sessions() {
+    let bench = Bench::start(&["alpha", "beta"]).await;
+    let sessions = bench.sessions().await;
+    let exe = script(
+        bench.scripts.path(),
+        "other-format",
+        &format!(
+            "if [ \"$3 $4\" = \"holder formats\" ]; then echo 'state 2-2 holder 1-4'; exit 0; fi\nexec {} \"$@\"",
+            lptr().display()
+        ),
+    );
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let prefix = bench.fixture.target_prefix();
+    let checked = bench
+        .controller(&["holder", "restart", &prefix, "--dry-run"])
+        .await;
+    assert_eq!(checked.code, 0, "{}", checked.stderr);
+    assert!(
+        checked.stderr.contains("cannot read the saved state"),
+        "{}",
+        checked.stderr
+    );
+    let out = checked.stdout_text();
+    assert!(out.contains("would end 2 sessions"), "{out}");
+    for (id, name, ..) in &sessions {
+        assert!(out.contains(&format!("{name} (${id})")), "{name}: {out}");
+    }
+    assert_eq!(bench.sessions().await, sessions, "both sessions run on");
+    let passing = build_script(bench.scripts.path(), "build-b");
+    bench
+        .fixture
+        .target
+        .daemon()
+        .terminal()
+        .set_holder_exe(passing);
+    let checked = bench
+        .controller(&["holder", "restart", &prefix, "--dry-run"])
+        .await;
+    assert_eq!(checked.code, 0, "{}", checked.stderr);
+    let line = checked.stdout_text();
+    assert!(line.contains("2 sessions would stay"), "{line}");
+    assert!(line.contains("from build-a to"), "{line}");
+}
+
+/// A new image that ends before its load leaves no process behind.
+///
+/// Three sessions hold more scrollback than a pipe takes, so the state
+/// keeper still writes when the new image ends. The install path passes
+/// the state check and exits 3 for every other command. The restart exits
+/// 1. Then no keeper runs, the lock is free, and the shells end. The next
+/// start of a session starts a new holder.
+///
+/// Falsification: let the keeper keep its copy of the read end of the
+/// pipe. It then blocks in its write for ever and holds the lock, and the
+/// lock assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_image_that_ends_before_the_load_leaves_no_keeper() {
+    let bench = Bench::empty().await;
+    for name in ["s1", "s2", "s3"] {
+        bench
+            .new_session(
+                name,
+                "awk 'BEGIN { for (i = 1; i <= 5200; i++) printf \"%0150d\\n\", i }'\nexec /bin/sh",
+            )
+            .await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let holder = bench.holder_pid();
+    let shells: Vec<i32> = bench
+        .sessions()
+        .await
+        .iter()
+        .map(|(.., shell)| i32::try_from(*shell).unwrap_or(0))
+        .collect();
+    let dying = script(
+        bench.scripts.path(),
+        "dies-at-start",
+        "if [ \"$3 $4\" = \"holder formats\" ]; then echo 'state 1-1 holder 1-4'; exit 0; fi\nexit 3",
+    );
+    bench
+        .fixture
+        .target
+        .daemon()
+        .terminal()
+        .set_holder_exe(dying);
+    let failed = bench.target(&["holder", "restart"]).await;
+    assert_eq!(failed.code, 1, "{}", failed.stderr);
+    assert!(
+        wait_until(BOUND, || holder_pids(bench.dir()).is_empty()),
+        "no holder and no keeper runs: {:?}",
+        holder_pids(bench.dir())
+    );
+    assert!(
+        common::holders::absent(holder) || !alive(holder),
+        "the old image ended"
+    );
+    assert!(
+        common::holders::lock_is_free(bench.dir()),
+        "the lock is free"
+    );
+    for shell in shells {
+        assert!(wait_until(BOUND, || !alive(shell)), "shell {shell} ends");
+    }
+    bench.install("build-b");
+    bench.new_session("again", "exec /bin/sh").await;
+    assert_eq!(holder_pids(bench.dir()).len(), 1, "a new holder runs");
+}
+
+/// `--force` after a stalled quiesce stops the old holder.
+///
+/// The program of the session never reads, and the keys fill the pane.
+/// `holder restart --force` then stops the old holder after the bound of
+/// the quiesce, as after a failed check. It exits 0 with the forced line
+/// and the count 1, and it prints no line with the `--force` form. A new
+/// holder runs with no session.
+///
+/// Falsification: let a failed quiesce answer its code also with `force`.
+/// The command then exits 1, and the exit code goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_after_a_stalled_input_starts_a_new_holder() {
+    let bench = Bench::empty().await;
+    let id = bench
+        .new_session("stalled", "stty raw -echo\nexec sleep 60")
+        .await;
+    let holder = bench.holder_pid();
+    let (mut client, pane) = bench.attach(&id, false).await;
+    let flood = tokio::spawn(async move {
+        let keys = vec![b'k'; 8 * 1024];
+        for _ in 0..24 {
+            if client
+                .send(&SessionMsg::Input {
+                    pane,
+                    data: keys.clone(),
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bench.install("build-b");
+    let forced = bench.target(&["holder", "restart", "--force"]).await;
+    assert_eq!(forced.code, 0, "{}", forced.stderr);
+    let line = forced.stdout_text();
+    assert!(
+        line.contains("the old session holder stopped and 1 session ended"),
+        "{line}"
+    );
+    assert!(
+        !forced.stderr.contains("lptr holder restart --force"),
+        "no line names the --force form: {}",
+        forced.stderr
+    );
+    assert!(
+        wait_until(BOUND, || holder_pids(bench.dir())
+            .first()
+            .is_some_and(|pid| *pid != holder)),
+        "a new holder runs"
+    );
+    assert!(
+        bench.sessions().await.is_empty(),
+        "the new holder holds no session"
+    );
+    flood.abort();
+}
+
+/// Attach one client of a size on the holder socket, and answer the
+/// connection and the size of the pane in the first full snapshot.
+async fn attach_sized(
+    dir: &Path,
+    id: &str,
+    size: Option<(u16, u16)>,
+) -> (lptr_cap_terminal::client::HolderConnection, (u16, u16)) {
+    let mut connection = connect(dir).await.expect("the holder must answer");
+    connection
+        .send(&SessionMsg::SessionAttach {
+            session: format!("${id}"),
+            cols: size.map(|size| size.0),
+            rows: size.map(|size| size.1),
+            control: size.is_none(),
+            controller: None,
+            rejoin: None,
+        })
+        .await
+        .expect("the attach must go");
+    loop {
+        if let SessionMsg::Snapshot {
+            cols,
+            rows,
+            more: false,
+            ..
+        } = next(&mut connection).await
+        {
+            return (connection, (cols, rows));
+        }
+    }
+}
+
+/// A failed restart drops the slot of each client that got the event.
+///
+/// Client A attaches at 100 by 30, and the restart fails at the exec. B
+/// then attaches at 80 by 24 and leaves. The pane keeps 80 by 24: the slot
+/// of A no longer counts in the size rule.
+///
+/// Falsification: let the end of a failed quiesce keep the slots. The
+/// pane then returns to 100 by 30, and the size assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_restart_drops_the_slots_of_its_clients() {
+    let bench = Bench::start(&["alpha"]).await;
+    let (id, ..) = bench.sessions().await.remove(0);
+    let (mut first, size) = attach_sized(bench.dir(), &id, Some((100, 30))).await;
+    assert_eq!(size, (100, 30));
+    let exe = vanishing_script(bench.scripts.path());
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let failed = bench.target(&["holder", "restart"]).await;
+    assert_eq!(failed.code, 1, "{}", failed.stderr);
+    assert!(
+        restart_event_then_end(&mut first).await,
+        "A reads the restart event"
+    );
+    let (mut second, size) = attach_sized(bench.dir(), &id, Some((80, 24))).await;
+    assert_eq!(size, (80, 24));
+    second
+        .send(&SessionMsg::Detach {})
+        .await
+        .expect("the detach must go");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_viewer, size) = attach_sized(bench.dir(), &id, None).await;
+    assert_eq!(size, (80, 24), "no ghost slot sets the size");
+}
+
+/// A SIGTERM during the quiesce ends the old holder by the stop rule.
+///
+/// The program of the session sleeps 3 s before it reads, and keys wait
+/// in the pane, so the quiesce lasts about 3 s. A SIGTERM comes 1 s into
+/// it. The restart then fails with `restart_failed` before the exec, the
+/// log names the step, and the old holder ends: its process goes, and the
+/// lock is free.
+///
+/// Falsification: let the restart skip its read of the stop signal. The
+/// new image then runs on, and the end assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigterm_during_the_quiesce_stops_the_holder() {
+    let bench = Bench::empty().await;
+    let go = bench.file("go");
+    let id = bench
+        .new_session(
+            "slow",
+            &format!(
+                "stty raw -echo\nwhile [ ! -e {} ]; do sleep 0.05; done\nsleep 3\nexec cat > /dev/null",
+                go.display()
+            ),
+        )
+        .await;
+    let holder = bench.holder_pid();
+    let (mut client, pane) = bench.attach(&id, false).await;
+    for _ in 0..10 {
+        client
+            .send(&SessionMsg::Input {
+                pane,
+                data: vec![b'k'; 2_048],
+            })
+            .await
+            .expect("the keys must go");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(&go, b"").expect("the start file");
+    bench.install("build-b");
+    let restart = bench.target(&["holder", "restart"]);
+    let signal = async {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        common::holders::send_signal(holder, libc::SIGTERM);
+    };
+    let (failed, ()) = tokio::join!(restart, signal);
+    assert_eq!(failed.code, 1, "{}", failed.stderr);
+    assert!(
+        holder_log(bench.scripts.path())
+            .contains("restart failed at the step stop_signal: restart_failed"),
+        "{}",
+        holder_log(bench.scripts.path())
+    );
+    assert!(
+        wait_until(BOUND, || common::holders::absent(holder) || !alive(holder)),
+        "the old holder ends"
+    );
+    assert!(
+        common::holders::lock_is_free(bench.dir()),
+        "the lock is free"
+    );
+}
+
+/// The hidden form takes no standard stream and no process ID 0.
+///
+/// `holder run --resume-fd 2` and `--resume-fd -1` are usage errors, and so
+/// is `--keeper-pid 0`. Each exits 2 and starts no holder.
+///
+/// Falsification: drop the range of `--keeper-pid`. The command then runs
+/// the resume, and the exit code goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hidden_arguments_out_of_range_are_usage_errors() {
+    let bench = Bench::empty().await;
+    for arguments in [
+        ["holder", "run", "--resume-fd", "2", "--keeper-pid", "5"],
+        ["holder", "run", "--resume-fd=-1", "--keeper-pid", "5", ""],
+        ["holder", "run", "--resume-fd", "40", "--keeper-pid", "0"],
+    ] {
+        let arguments: Vec<&str> = arguments
+            .into_iter()
+            .filter(|word| !word.is_empty())
+            .collect();
+        let refused = bench.target(&arguments).await;
+        assert_eq!(refused.code, 2, "{arguments:?}: {}", refused.stderr);
+    }
+    assert!(holder_pids(bench.dir()).is_empty(), "no holder started");
+}
+
+/// The resume refuses a document that names its own `--resume-fd`.
+///
+/// The test writes a holder state document into a pipe. Its listener
+/// number equals the number of the read end in the child, 20. The new
+/// image refuses the document with one error line that names the
+/// descriptor twice, and it exits 1.
+///
+/// Falsification: let the resume skip its refusal of `--resume-fd`. The
+/// error line then names another cause, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resume_refuses_a_document_that_names_its_pipe() {
+    use lptr_cap_terminal::holder::state::{StateDocument, TableState};
+    use std::os::unix::process::CommandExt;
+    let data = TempDir::new().expect("the data folder must exist");
+    let document = StateDocument {
+        writer_build: "build-a".to_string(),
+        data_dir: data.path().to_path_buf(),
+        activated: false,
+        listener_fd: 20,
+        lock_fd: 21,
+        request_fd: 22,
+        table: TableState::default(),
+        last_client: 0,
+        sessions: Vec::new(),
+        ephemeral: Vec::new(),
+        orphans: Vec::new(),
+        stopped_shells: Vec::new(),
+        quiesced_millis: 0,
+    };
+    let bytes = document.encode().expect("the document must encode");
+    let mut ends = [0; 2];
+    // SAFETY: `ends` is a live array of two numbers, which `pipe` writes.
+    assert_eq!(
+        unsafe { libc::pipe(ends.as_mut_ptr()) },
+        0,
+        "the pipe must open"
+    );
+    let (read_end, write_end) = (ends[0], ends[1]);
+    // SAFETY: the write end is open; the bytes are fewer than the pipe
+    // takes, so the write does not block.
+    let written = unsafe { libc::write(write_end, bytes.as_ptr().cast(), bytes.len()) };
+    assert_eq!(usize::try_from(written).ok(), Some(bytes.len()));
+    // SAFETY: the test owns the write end and closes it once.
+    unsafe { libc::close(write_end) };
+    let mut command = std::process::Command::new(lptr());
+    command
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["holder", "run", "--resume-fd", "20", "--keeper-pid"])
+        .arg(std::process::id().to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: the hook runs in the child before the exec. `dup2` is
+    // async-signal-safe, and it clears close-on-exec on the copy.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(read_end, 20) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = Guard::new(command.spawn().expect("the lptr binary must start"));
+    // SAFETY: the parent copy of the read end is no longer needed.
+    unsafe { libc::close(read_end) };
+    let ended = common::services::wait_for_output_within(child, Duration::from_secs(10)).await;
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    assert!(
+        ended.stderr.contains("names the descriptor 20 twice"),
+        "{}",
+        ended.stderr
+    );
 }
