@@ -20,19 +20,20 @@
 //! [`ResultCell`] until one read or the end of its terminal session.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 
 use crate::holder::pty::{PANE_COLORTERM, PANE_TERM};
+use crate::holder::restart::{Gate, GatePass};
 use crate::holder::state::{BlockState, ResultPhase, ResultState as SavedResult, RunningChild};
 use crate::holder::{Holder, error, send, socket};
 use crate::session_msg::{
@@ -447,9 +448,38 @@ pub(crate) enum Output {
     ///
     /// The channel is bounded. A Controller that reads slowly fills it,
     /// and the pipe readers then wait.
-    Stream(mpsc::Sender<SessionMsg>),
+    Stream(ExecStream),
     /// Into the result of an asynchronous child.
     Keep(Arc<ResultCell>),
+}
+
+/// The messages of a synchronous exec on their way to the Controller.
+///
+/// The job counts each message that it gives to the writer. The writer
+/// counts each message that it wrote in full. A pause holds only when the
+/// two counts are equal. No frame is then half written, and no message
+/// waits in the old image of a restart in place.
+#[derive(Debug)]
+pub(crate) struct ExecStream {
+    /// The channel to the writer.
+    sender: mpsc::Sender<SessionMsg>,
+    /// The number of messages that went into the channel.
+    sent: u64,
+    /// The number of messages that the writer wrote in full. A writer
+    /// that ended drops its end.
+    written: watch::Receiver<u64>,
+}
+
+impl ExecStream {
+    /// A stream with no writer that counts, for a child without a
+    /// Controller and for a test.
+    pub(crate) fn uncounted(sender: mpsc::Sender<SessionMsg>) -> Self {
+        Self {
+            sender,
+            sent: 0,
+            written: watch::channel(0).1,
+        }
+    }
 }
 
 /// Map the status of a shell to the end of a child.
@@ -474,22 +504,30 @@ fn child_end(end: ExecEnd) -> ChildEnd {
 /// until then, and no signal reaches the group of another owner.
 #[cfg(test)]
 pub(crate) async fn run(job: Job, output: Output, stop: &StopSignal) -> ChildEnd {
-    run_with(job, output, stop, &PauseSignal::new()).await
+    run_with(job, output, stop, &PauseSignal::new()).await.0
 }
 
 /// Run one child as [`run`] does, and park its pipe readers on a pause.
 ///
 /// A pause of `pause` stops the reads of both pipes. The loop takes each
-/// block that a reader already read, and it then reports the pause as
-/// held (see [`PauseSignal::wait_parked`]). The output that the child
+/// block that a reader already read. A synchronous child also waits until
+/// the writer wrote each message in full. The loop then reports the pause
+/// as held (see [`PauseSignal::wait_parked`]). The output that the child
 /// writes in the pause waits in its pipes. The end of the group goes on as
 /// before. A release starts the reads again.
+///
+/// The end of the loop passes the gate of the pause (see
+/// [`Gate::child_end`]). During the export of a restart the job waits
+/// there, before it closes its pipes and reaps its shell. The holder
+/// state document thus names open pipes and an unreaped shell, and the
+/// new image takes the end over. The answer carries the pass. The caller
+/// records the end and then drops it.
 pub(crate) async fn run_with(
     job: Job,
     output: Output,
     stop: &StopSignal,
     pause: &PauseSignal,
-) -> ChildEnd {
+) -> (ChildEnd, GatePass) {
     let Job {
         mut guard,
         stdout,
@@ -498,7 +536,9 @@ pub(crate) async fn run_with(
         pgid,
     } = job;
     let (blocks_tx, mut blocks_rx) = mpsc::channel(BLOCK_DEPTH);
-    let readers = [
+    // The handles keep the answer of each reader, its pipe, until the
+    // end of the job.
+    let readers = (
         tokio::spawn(read_blocks(
             FD_STDOUT,
             stdout,
@@ -506,13 +546,13 @@ pub(crate) async fn run_with(
             pause.subscribe(),
         )),
         tokio::spawn(read_blocks(FD_STDERR, stderr, blocks_tx, pause.subscribe())),
-    ];
+    );
     // The readers that still read, and the readers that a pause parked.
     let mut live_readers = 2_usize;
     let mut parked = 0_usize;
-    let (stream, keep) = match output {
-        Output::Stream(sender) => (Some(sender), None),
-        Output::Keep(cell) => (None, Some(cell)),
+    let (stream, keep, mut sent, mut written) = match output {
+        Output::Stream(stream) => (Some(stream.sender), None, stream.sent, Some(stream.written)),
+        Output::Keep(cell) => (None, Some(cell), 0, None),
     };
     let mut asked = stop.subscribe();
     let leader = wait_leader_end(pid);
@@ -532,8 +572,18 @@ pub(crate) async fn run_with(
     let mut stream_gone = false;
 
     while !bound_passed && (!leader_gone || !group_gone || !blocks_done) {
-        // A pause holds when every reader that still reads is parked.
-        pause.report(pause.asked() && (parked >= live_readers || blocks_done));
+        // A pause holds when every reader that still reads is parked, no
+        // message waits for the stream, and the writer wrote each message.
+        // A writer that ended writes nothing more.
+        let flushed = written
+            .as_ref()
+            .is_none_or(|written| written.has_changed().is_err() || *written.borrow() == sent);
+        pause.report(
+            pause.asked()
+                && (parked >= live_readers || blocks_done)
+                && pending.is_none()
+                && flushed,
+        );
         // A deadline that never fires stands for a step that is not due.
         let far = tokio::time::Instant::now() + END_BOUND + END_BOUND;
         let kill_deadline = end.kill_at.unwrap_or(far);
@@ -579,10 +629,14 @@ pub(crate) async fn run_with(
             () = tokio::time::sleep_until(kill_deadline), if end.kill_at.is_some() => {
                 end.kill(pgid);
             }
+            // The writer wrote a message. During a pause the loop reads the
+            // count again, so the pause can hold.
+            () = wait_written(written.as_mut()), if pause.asked() && !flushed => {}
             permit = reserve(stream.as_ref()), if pending.is_some() => match permit {
                 Some(permit) => {
                     if let Some(message) = pending.take() {
                         permit.send(message);
+                        sent = sent.saturating_add(1);
                     }
                 }
                 None => {
@@ -615,9 +669,12 @@ pub(crate) async fn run_with(
 
     // An ended job reads nothing more, so it holds any pause.
     pause.report(true);
-    for reader in readers {
-        reader.abort();
-    }
+    // During the export of a restart the job waits here. Each reader keeps
+    // its pipe until this point, also after the end of the pipe.
+    let pass = pause.gate.child_end().await;
+    readers.0.abort();
+    readers.1.abort();
+    drop(readers);
     // A member can start after the last read of the group. The shell is
     // unreaped, so this signal reaches the members of this child alone.
     let _ = signal_group(pgid, libc::SIGKILL);
@@ -628,7 +685,20 @@ pub(crate) async fn run_with(
     } else {
         guard.reap().await
     };
-    child_end(status)
+    (child_end(status), pass)
+}
+
+/// Wait until the writer of a stream wrote one more message.
+///
+/// A writer that ended ends the wait at once. The next turn of the loop
+/// reads that writer as flushed. Without a writer the wait never ends.
+async fn wait_written(written: Option<&mut watch::Receiver<u64>>) {
+    match written {
+        Some(written) => {
+            let _ = written.changed().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// Wait until somebody asks for the end of the child.
@@ -668,25 +738,29 @@ async fn reserve(
 /// that waits. A dropped read takes no byte of the pipe. The reader then
 /// sends [`Block::Parked`] and waits for the release. It sends
 /// [`Block::End`] at the end of the pipe.
+///
+/// The answer is the pipe. The job keeps it open until its own end, so
+/// the descriptor number in the holder state document always names it.
 async fn read_blocks<R>(
     fd: u8,
     mut pipe: R,
     blocks: mpsc::Sender<Block>,
     mut pause: watch::Receiver<bool>,
-) where
+) -> R
+where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut buffer = vec![0u8; MAX_DATA_BYTES];
     loop {
         if *pause.borrow_and_update() {
             if blocks.send(Block::Parked).await.is_err() {
-                return;
+                return pipe;
             }
             if pause.wait_for(|paused| !*paused).await.is_err() {
-                return;
+                return pipe;
             }
             if blocks.send(Block::Resumed).await.is_err() {
-                return;
+                return pipe;
             }
             continue;
         }
@@ -701,7 +775,7 @@ async fn read_blocks<R>(
         let read = match read {
             Ok(0) | Err(_) => {
                 let _ = blocks.send(Block::End).await;
-                return;
+                return pipe;
             }
             Ok(read) => read,
         };
@@ -710,7 +784,7 @@ async fn read_blocks<R>(
             .await
             .is_err()
         {
-            return;
+            return pipe;
         }
     }
 }
@@ -739,14 +813,23 @@ pub(crate) struct PauseSignal {
     asked: Arc<watch::Sender<bool>>,
     /// Whether the job holds the pause.
     parked: Arc<watch::Sender<bool>>,
+    /// The gate of the holder, which the end of the job passes.
+    gate: Arc<Gate>,
 }
 
 impl PauseSignal {
-    /// Build a signal with no pause.
+    /// Build a signal with no pause and a gate of its own, for a test.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_gate(Gate::new())
+    }
+
+    /// Build a signal with no pause and the gate of the holder.
+    pub(crate) fn with_gate(gate: Arc<Gate>) -> Self {
         Self {
             asked: Arc::new(watch::channel(false).0),
             parked: Arc::new(watch::channel(false).0),
+            gate,
         }
     }
 
@@ -801,6 +884,9 @@ pub(crate) struct ChildRequest {
     pub cwd: Option<String>,
     /// The Controller that asked.
     pub controller: ControllerInfo,
+    /// The descriptor of the connection of a synchronous child. The child
+    /// entry keeps it for the holder state document.
+    pub stream_fd: Option<RawFd>,
 }
 
 /// A child that started, with what its flow needs.
@@ -833,7 +919,19 @@ pub(crate) struct StartedChild {
 /// of the connection. An asynchronous child gives `exec_queued` and runs
 /// on in its own task. The end of a child reaches the registry mirror
 /// before `exec_exit` leaves.
-pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, request: ChildRequest) {
+///
+/// `pass` is the pass of the request through the gate of the holder. The
+/// call drops it after the start: a restart in place keeps the stream of
+/// a synchronous child (see [`stream_child`]).
+pub(crate) async fn serve_exec(
+    holder: Arc<Holder>,
+    mut stream: UnixStream,
+    mut request: ChildRequest,
+    pass: GatePass,
+) {
+    if !request.run_async {
+        request.stream_fd = Some(stream.as_raw_fd());
+    }
     let started = match holder.start_child(request).await {
         Ok(started) => started,
         Err(code) => {
@@ -862,17 +960,57 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
         send(&mut stream, &SessionMsg::ExecQueued { id, handle }).await;
         return;
     }
+    drop(pass);
+    let parts = JobParts {
+        stop,
+        pause,
+        result: None,
+        ended,
+    };
+    let first = SessionMsg::ExecStarted {
+        id: id.clone(),
+        handle: None,
+    };
+    stream_child(holder, stream, session, id, job, parts, Some(first)).await;
+}
+
+/// Run one synchronous child and stream it to its Controller until its
+/// end.
+///
+/// `first` goes out before the output. The end of the child reaches the
+/// registry mirror before `exec_exit` leaves. A message of the Controller
+/// ends the child (see [`watch_controller`]). The new image of a restart
+/// in place calls this with the connection that the old image kept. The
+/// Controller then sees a pause in the output and no other change.
+pub(crate) async fn stream_child(
+    holder: Arc<Holder>,
+    stream: UnixStream,
+    session: String,
+    id: String,
+    job: Job,
+    parts: JobParts,
+    first: Option<SessionMsg>,
+) {
+    let JobParts {
+        stop, pause, ended, ..
+    } = parts;
     let (reader, writer) = stream.into_split();
     let (messages, queue) = mpsc::channel(STREAM_DEPTH);
-    let writer_task = tokio::spawn(write_messages(queue, writer));
+    let (count, written) = watch::channel(0_u64);
+    let writer_task = tokio::spawn(write_messages(queue, writer, count));
     let watcher = tokio::spawn(watch_controller(reader, stop.clone()));
-    let _ = messages
-        .send(SessionMsg::ExecStarted {
-            id: id.clone(),
-            handle: None,
-        })
-        .await;
-    let end = run_with(job, Output::Stream(messages.clone()), &stop, &pause).await;
+    let mut sent = 0_u64;
+    if let Some(first) = first
+        && messages.send(first).await.is_ok()
+    {
+        sent = 1;
+    }
+    let output = Output::Stream(ExecStream {
+        sender: messages.clone(),
+        sent,
+        written,
+    });
+    let (end, pass) = run_with(job, output, &stop, &pause).await;
     holder.child_ended(&session, &id, end);
     ended.record(end);
     let (code, signal) = match end {
@@ -882,8 +1020,10 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
     let _ = messages.send(SessionMsg::ExecExit { code, signal }).await;
     drop(messages);
     watcher.abort();
-    // The writer sends the last messages, then the connection closes.
+    // The writer sends the last messages, then the connection closes. The
+    // pass of the end holds a restart until then.
     let _ = writer_task.await;
+    drop(pass);
 }
 
 /// Run one child in a task of its own until its end, and record the end.
@@ -908,14 +1048,15 @@ pub(crate) fn spawn_job(
     tokio::spawn(async move {
         let output = match &result {
             Some(cell) => Output::Keep(Arc::clone(cell)),
-            None => Output::Stream(mpsc::channel(1).0),
+            None => Output::Stream(ExecStream::uncounted(mpsc::channel(1).0)),
         };
-        let end = run_with(job, output, &stop, &pause).await;
+        let (end, pass) = run_with(job, output, &stop, &pause).await;
         holder.child_ended(&session, &id, end);
         ended.record(end);
         if let Some(cell) = result {
             cell.finish(end);
         }
+        drop(pass);
     });
 }
 
@@ -936,12 +1077,18 @@ pub(crate) struct JobParts {
 ///
 /// The write has no time bound: the Service reads the holder only while
 /// the stream holds credit. A failed write ends the task, and the job
-/// then reads the stream as gone.
-async fn write_messages(mut queue: mpsc::Receiver<SessionMsg>, mut writer: OwnedWriteHalf) {
+/// then reads the stream as gone. `count` counts each message that the
+/// task wrote in full (see [`ExecStream`]).
+async fn write_messages(
+    mut queue: mpsc::Receiver<SessionMsg>,
+    mut writer: OwnedWriteHalf,
+    count: watch::Sender<u64>,
+) {
     while let Some(message) = queue.recv().await {
         if socket::write_msg(&mut writer, &message).await.is_err() {
             return;
         }
+        count.send_modify(|written| *written = written.saturating_add(1));
     }
 }
 
@@ -950,8 +1097,47 @@ async fn write_messages(mut queue: mpsc::Receiver<SessionMsg>, mut writer: Owned
 /// `exec_stop` asks for the end of the child. Every other message asks for
 /// it too, and so does the end of the connection. The stream of the child
 /// is then gone or broken.
-async fn watch_controller(mut reader: OwnedReadHalf, stop: StopSignal) {
-    let _ = socket::read_msg(&mut reader).await;
+///
+/// The watch reads no byte. It waits until a byte or the end of the
+/// connection is there, and it looks at it with `MSG_PEEK`. A message of
+/// the Controller thus stays in the socket. A restart in place keeps the
+/// connection, and the new image reads the same message.
+async fn watch_controller(reader: OwnedReadHalf, stop: StopSignal) {
+    let fd = reader.as_ref().as_raw_fd();
+    let mut probe = [0_u8; 1];
+    loop {
+        if reader.readable().await.is_err() {
+            break;
+        }
+        let peeked = reader.as_ref().try_io(Interest::READABLE, || {
+            // SAFETY: `probe` is a live buffer of one byte, and `fd` is the
+            // open descriptor of this connection. `MSG_PEEK` leaves the
+            // byte in the socket.
+            let answer = unsafe {
+                libc::recv(
+                    fd,
+                    probe.as_mut_ptr().cast(),
+                    probe.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if answer < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(answer)
+            }
+        });
+        match peeked {
+            // A byte, or the end of the connection.
+            Ok(_) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
     stop.ask();
 }
 
@@ -972,11 +1158,26 @@ pub(crate) async fn serve_result(holder: Arc<Holder>, mut stream: UnixStream, ha
         send(&mut stream, &error(ERR_RESULT_NOT_FOUND)).await;
         return;
     };
+    // The first reader that waits keeps its connection across a restart
+    // in place: the child entry names it in the holder state document.
+    let fd = stream.as_raw_fd();
+    let kept = holder.keep_exec_fd(&session, &id, fd);
     let mut state = cell.subscribe();
     let seen = tokio::select! {
         seen = wait_result(&mut state) => seen,
-        () = socket::peer_closed(&stream) => return,
+        () = socket::peer_closed(&stream) => {
+            if kept {
+                holder.drop_exec_fd(&session, &id, fd);
+            }
+            return;
+        }
     };
+    // The answer is a one-shot request from here on. During a restart the
+    // read waits, and the new image answers on the kept connection.
+    let _pass = holder.gate().request().await;
+    if kept {
+        holder.drop_exec_fd(&session, &id, fd);
+    }
     let ResultState::Ended(end) = seen else {
         send(&mut stream, &error(ERR_RESULT_NOT_FOUND)).await;
         return;
@@ -1098,7 +1299,7 @@ pub(crate) mod tests {
             }
             (out, err)
         });
-        let end = run(job, Output::Stream(sender), stop).await;
+        let end = run(job, Output::Stream(ExecStream::uncounted(sender)), stop).await;
         let (out, err) = collect.await.expect("the collector must end");
         (out, err, end)
     }
@@ -1227,7 +1428,9 @@ pub(crate) mod tests {
         let (sender, mut queue) = mpsc::channel(STREAM_DEPTH);
         let drain = tokio::spawn(async move { while queue.recv().await.is_some() {} });
         let stop = StopSignal::new();
-        let running = tokio::spawn(async move { run(job, Output::Stream(sender), &stop).await });
+        let running = tokio::spawn(async move {
+            run(job, Output::Stream(ExecStream::uncounted(sender)), &stop).await
+        });
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let member_pid: i32 = loop {

@@ -26,6 +26,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
@@ -38,6 +39,132 @@ use crate::session_msg::{ERR_RESTART_FAILED, ERR_STATE_VERSION};
 /// The bound of the quiesce of a restart. In it the keys that wait reach
 /// the pty, and each exec child parks its pipe readers.
 pub const QUIESCE_BOUND: Duration = Duration::from_secs(5);
+
+/// The phase of a [`Gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// No restart runs. Every piece of work passes.
+    Open,
+    /// The quiesce of a restart started. A new one-shot request does not
+    /// pass. The end of an exec child still passes.
+    Closed,
+    /// The quiesce waits for the export. No work passes.
+    Sealed,
+}
+
+/// The state of a [`Gate`]: its phase and the work that passed it.
+#[derive(Debug)]
+struct GateState {
+    /// The phase.
+    phase: Phase,
+    /// The number of passes that are not dropped.
+    running: usize,
+}
+
+/// The gate of the work that must end before the export of a restart in
+/// place.
+///
+/// Two kinds of work pass the gate. The first kind is a one-shot request
+/// of a client, from its request to its answer. The second kind is the
+/// end of an exec child: its reap, its end record, and its last message.
+/// The quiesce closes the gate and waits until the passed work ended.
+/// It then seals the gate and waits again. The table then changes no
+/// more, and the export reads a still state. A restart that fails opens
+/// the gate again, and the work that waited goes on.
+#[derive(Debug)]
+pub struct Gate {
+    /// The phase and the count of the passes.
+    state: tokio::sync::watch::Sender<GateState>,
+}
+
+/// One piece of work that passed a [`Gate`]. The drop ends it.
+#[derive(Debug)]
+pub struct GatePass(Arc<Gate>);
+
+impl Drop for GatePass {
+    fn drop(&mut self) {
+        self.0.state.send_modify(|state| {
+            state.running = state.running.saturating_sub(1);
+        });
+    }
+}
+
+impl Gate {
+    /// Build an open gate.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: tokio::sync::watch::channel(GateState {
+                phase: Phase::Open,
+                running: 0,
+            })
+            .0,
+        })
+    }
+
+    /// Pass the gate when `allowed` holds for its phase.
+    fn try_pass(self: &Arc<Self>, allowed: fn(Phase) -> bool) -> Option<GatePass> {
+        let passed = self.state.send_if_modified(|state| {
+            if allowed(state.phase) {
+                state.running = state.running.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        });
+        passed.then(|| GatePass(Arc::clone(self)))
+    }
+
+    /// Pass the gate when `allowed` holds for its phase. Wait until it
+    /// holds.
+    async fn pass(self: &Arc<Self>, allowed: fn(Phase) -> bool) -> GatePass {
+        let mut seen = self.state.subscribe();
+        loop {
+            if let Some(pass) = self.try_pass(allowed) {
+                return pass;
+            }
+            // The gate owns the sender, so the wait ends only at a change.
+            let _ = seen.wait_for(|state| allowed(state.phase)).await;
+        }
+    }
+
+    /// Pass a one-shot request through an open gate. During a quiesce
+    /// the answer is nothing.
+    pub fn try_request(self: &Arc<Self>) -> Option<GatePass> {
+        self.try_pass(|phase| phase == Phase::Open)
+    }
+
+    /// Pass a piece of work through an open gate. Wait while a quiesce
+    /// runs.
+    pub async fn request(self: &Arc<Self>) -> GatePass {
+        self.pass(|phase| phase == Phase::Open).await
+    }
+
+    /// Pass the end of an exec child. Wait while the gate is sealed.
+    pub async fn child_end(self: &Arc<Self>) -> GatePass {
+        self.pass(|phase| phase != Phase::Sealed).await
+    }
+
+    /// Close the gate to new one-shot requests.
+    pub fn close(&self) {
+        self.state.send_modify(|state| state.phase = Phase::Closed);
+    }
+
+    /// Seal the gate: no work passes.
+    pub fn seal(&self) {
+        self.state.send_modify(|state| state.phase = Phase::Sealed);
+    }
+
+    /// Open the gate after a restart that failed.
+    pub fn open(&self) {
+        self.state.send_modify(|state| state.phase = Phase::Open);
+    }
+
+    /// Wait until every pass is dropped.
+    pub async fn idle(&self) {
+        let mut seen = self.state.subscribe();
+        let _ = seen.wait_for(|state| state.running == 0).await;
+    }
+}
 
 /// Check that the new binary is a file that the holder user can run.
 ///

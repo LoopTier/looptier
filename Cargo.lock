@@ -3306,6 +3306,7 @@ dependencies = [
  "lptr-cap-terminal",
  "lptr-grid",
  "lptr-ipc",
+ "lptr-log",
  "lptr-proto",
  "serde",
  "serde_bytes",

@@ -1482,8 +1482,11 @@ fn main() {
     let cat = Catalog::load(&[lptr::i18n::locale_from_env()]);
     let cli = parse_cli(&cat);
     let data_dir = resolve_data_dir(&cat, cli.data_dir);
-    // `service run` installs the sink of the Service itself.
-    if !matches!(
+    // `service run` installs the sink of the Service itself. The holder
+    // process writes its lines at `info` also without `RUST_LOG`.
+    if holder_process(&cli.command) {
+        install_holder_log_sink();
+    } else if !matches!(
         &cli.command,
         Command::Service {
             action: ServiceAction::Run { .. }
@@ -3340,6 +3343,29 @@ fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         process::exit(EXIT_CODE_ERROR);
     }
     Ok(())
+}
+
+/// Whether the command runs the session holder process: the bare
+/// `holder` and `holder run`.
+fn holder_process(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Holder {
+            action: None | Some(HolderAction::Run { .. })
+        }
+    )
+}
+
+/// Install the stderr log sink of the holder process.
+///
+/// The filter is the value of `RUST_LOG`, else `info`. The holder writes
+/// one line per restart in place. Under the holder unit its stderr goes
+/// to the journal. A holder that the Service started has stderr on the
+/// null device. A failed install leaves the holder without lines.
+fn install_holder_log_sink() {
+    let env_filter = std::env::var(lptr_log::level::ENV_FILTER_VARIABLE).ok();
+    let selection = lptr_log::select(env_filter.as_deref(), None, &lptr_log::ConfigLevel::Absent);
+    let _ = lptr_log::install_stderr(&selection);
 }
 
 /// Install the stderr log sink of a client process under `RUST_LOG`.

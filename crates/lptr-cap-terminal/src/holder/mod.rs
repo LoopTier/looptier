@@ -199,6 +199,31 @@ pub struct Holder {
     restarting: AtomicBool,
     /// The way to the serve loop for a restart that passed its checks.
     restarts: Mutex<Option<mpsc::Sender<RestartRequest>>>,
+    /// The gate of the one-shot requests and of the ends of exec children
+    /// (see [`restart::Gate`]).
+    gate: Arc<restart::Gate>,
+    /// The shells of stopped sessions, each with the watch of its end. A
+    /// shell that runs on goes into the holder state document.
+    stopped: Mutex<Vec<(u32, StoppedShell)>>,
+}
+
+/// The end of the shell of a stopped session.
+#[derive(Debug)]
+enum StoppedShell {
+    /// A shell that this image started or adopted with its pane.
+    Pane(pane::ShellWatch),
+    /// A shell that the holder state document named, through the reaper.
+    Adopted(AdoptedEnd),
+}
+
+impl StoppedShell {
+    /// Whether the shell still runs.
+    fn runs(&self) -> bool {
+        match self {
+            Self::Pane(watch) => watch.borrow().is_none(),
+            Self::Adopted(watch) => watch.borrow().is_none(),
+        }
+    }
 }
 
 /// One restart in place that passed its checks, for the serve loop.
@@ -358,6 +383,9 @@ struct PreparedChild {
     command: String,
     /// The Controller that asked.
     controller: ControllerInfo,
+    /// The connection of a synchronous child, for the holder state
+    /// document.
+    stream_fd: Option<RawFd>,
 }
 
 /// One client that counts in the `attached` field of its session.
@@ -412,7 +440,35 @@ impl Holder {
             stop: tokio::sync::Notify::new(),
             restarting: AtomicBool::new(false),
             restarts: Mutex::new(None),
+            gate: restart::Gate::new(),
+            stopped: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The gate of the one-shot requests and of the ends of exec
+    /// children.
+    pub(crate) fn gate(&self) -> &Arc<restart::Gate> {
+        &self.gate
+    }
+
+    /// Name the kept connection of a reader of a result (see
+    /// [`SessionTable::keep_exec_fd`]).
+    pub(crate) fn keep_exec_fd(&self, session: &str, child: &str, fd: RawFd) -> bool {
+        self.table().keep_exec_fd(session, child, fd)
+    }
+
+    /// Forget the kept connection of a reader of a result.
+    pub(crate) fn drop_exec_fd(&self, session: &str, child: &str, fd: RawFd) {
+        self.table().drop_exec_fd(session, child, fd);
+    }
+
+    /// The process IDs of the shells of stopped sessions that run on.
+    ///
+    /// The call forgets each shell that ended.
+    fn stopped_shells(&self) -> Vec<u32> {
+        let mut stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
+        stopped.retain(|(_, shell)| shell.runs());
+        stopped.iter().map(|(pid, _)| *pid).collect()
     }
 
     /// Build the state of a holder of one data directory for the user of
@@ -749,6 +805,7 @@ impl Holder {
             cwd,
             command: join_words(&request.words),
             controller: request.controller,
+            stream_fd: request.stream_fd,
         })
         .await
     }
@@ -783,6 +840,7 @@ impl Holder {
             cwd,
             command: join_words(&request.words),
             controller: request.controller,
+            stream_fd: request.stream_fd,
         })
         .await
     }
@@ -829,6 +887,7 @@ impl Holder {
             cwd,
             command,
             controller,
+            stream_fd,
         } = prepared;
         // The first step: the checks, then the reservation, under one
         // lock. A failed check leaves nothing to give back.
@@ -915,7 +974,7 @@ impl Holder {
             None => None,
         };
         let stop = StopSignal::new();
-        let pause = job::PauseSignal::new();
+        let pause = job::PauseSignal::with_gate(Arc::clone(&self.gate));
         let ended = EndCell::new();
         let result = run_async.then(ResultCell::new);
         let summary = ChildSummary {
@@ -937,6 +996,7 @@ impl Holder {
             ended: ended.clone(),
             pause: pause.clone(),
             running: Some(job.running_state()),
+            exec_fd: stream_fd.filter(|_| !run_async),
         };
         if ephemeral {
             table.add_ephemeral(session.clone(), child);
@@ -1052,6 +1112,14 @@ impl Holder {
             .await
             .ok()
             .and_then(|seen| seen.ok().and_then(|end| *end));
+        if ended.is_none() {
+            // The shell runs on. A restart in place gives it to the
+            // reaper of the new image.
+            self.stopped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((shell_pid, StoppedShell::Pane(shell)));
+        }
         Ok((id, ended.unwrap_or(ShellEnd::RunningPid(shell_pid))))
     }
 
@@ -1099,19 +1167,37 @@ impl Holder {
 
     /// Quiesce every pane and every exec child for a restart in place.
     ///
-    /// Each watch feed gets the restart event and closes. Each pane gets
-    /// [`PaneCmd::Quiesce`]: its clients get the restart event, and the
-    /// keys that wait reach its pty. Each running exec child parks its
-    /// pipe readers. One bound of [`restart::QUIESCE_BOUND`] covers both
-    /// steps. A pane whose keys do not drain gives `input_stalled`, and a
-    /// child that does not park gives `restart_failed`.
+    /// The gate of the holder closes first, so no new one-shot request
+    /// starts. Each one-shot request in flight ends with its answer, and
+    /// each exec child that ends records its end. The gate is then sealed,
+    /// and the table changes no more. A request that starts a session or
+    /// a child thus ends before the panes and the children are read.
+    ///
+    /// Each watch feed then gets the restart event and closes. Each pane
+    /// gets [`PaneCmd::Quiesce`]: its clients get the restart event, and
+    /// the keys that wait reach its pty. Each running exec child parks its
+    /// pipe readers, and a synchronous child writes its last message. One
+    /// bound of [`restart::QUIESCE_BOUND`] covers every step. A pane whose
+    /// keys do not drain gives `input_stalled`. Every other step at the
+    /// bound gives `restart_failed`. The caller opens the gate again after
+    /// a failure (see [`Holder::resume_after_failure`]).
     async fn quiesce(&self) -> Result<(), &'static str> {
+        let deadline = tokio::time::Instant::now() + restart::QUIESCE_BOUND;
+        self.gate.close();
+        let settled = tokio::time::timeout_at(deadline, async {
+            self.gate.idle().await;
+            self.gate.seal();
+            self.gate.idle().await;
+        })
+        .await;
+        if settled.is_err() {
+            return Err(ERR_RESTART_FAILED);
+        }
         let (panes, pauses) = {
             let mut table = self.table();
             table.end_watchers_for_restart();
             (table.pane_channels(), table.pause_signals())
         };
-        let deadline = tokio::time::Instant::now() + restart::QUIESCE_BOUND;
         for pause in &pauses {
             pause.ask();
         }
@@ -1145,8 +1231,10 @@ impl Holder {
     }
 
     /// End the quiesce after a restart that failed. Each pane reads its
-    /// pty again, and each exec child reads its pipes again.
+    /// pty again, and each exec child reads its pipes again. The gate
+    /// opens, so the work that waited goes on.
     async fn resume_after_failure(&self) {
+        self.gate.open();
         let (panes, pauses) = {
             let table = self.table();
             (table.pane_channels(), table.pause_signals())
@@ -1164,19 +1252,19 @@ impl Holder {
     /// and the exec of `exe`.
     ///
     /// The exec of the new image never returns. Every other path undoes
-    /// its steps and answers the error code. The old holder then serves on
-    /// with every session.
+    /// its steps and answers the failed step with its error code. The old
+    /// holder then serves on with every session.
     async fn restart_in_place(
         &self,
         listener: &tokio::net::UnixListener,
         kept: KeptHolder,
         stream: &mut UnixStream,
         exe: &Path,
-    ) -> &'static str {
+    ) -> RestartFailure {
         use std::os::fd::AsRawFd;
         if let Err(code) = self.quiesce().await {
             self.resume_after_failure().await;
-            return code;
+            return RestartFailure::new(STEP_QUIESCE, code);
         }
         let descriptors = KeptDescriptors {
             activated: kept.activated,
@@ -1199,25 +1287,30 @@ impl Holder {
             .and_then(|bytes| restart::Keeper::start(&bytes).ok());
         let Some(keeper) = started else {
             self.resume_after_failure().await;
-            return ERR_RESTART_FAILED;
+            return RestartFailure::new(STEP_STATE_KEEPER, ERR_RESTART_FAILED);
         };
         let Ok(args) =
             restart::ExecArgs::new(exe, &data_dir, keeper.read_end.as_raw_fd(), keeper.pid)
         else {
             keeper.end();
             self.resume_after_failure().await;
-            return ERR_RESTART_FAILED;
+            return RestartFailure::new(STEP_EXEC, ERR_RESTART_FAILED);
         };
         fds.push(keeper.read_end.as_raw_fd());
-        if restart::set_cloexec(&fds, false).is_ok() && restart::block_stop_signals(true).is_ok() {
+        let step = if restart::set_cloexec(&fds, false).is_err()
+            || restart::block_stop_signals(true).is_err()
+        {
+            STEP_DESCRIPTORS
+        } else {
             // The exec returns only when it failed.
             let _ = args.exec();
-        }
+            STEP_EXEC
+        };
         let _ = restart::block_stop_signals(false);
         let _ = restart::set_cloexec(&fds, true);
         keeper.end();
         self.resume_after_failure().await;
-        ERR_RESTART_FAILED
+        RestartFailure::new(step, ERR_RESTART_FAILED)
     }
 
     /// Copy the state of this holder into one holder state document.
@@ -1265,7 +1358,7 @@ impl Holder {
             sessions,
             ephemeral: export.ephemeral,
             orphans: export.orphans,
-            stopped_shells: Vec::new(),
+            stopped_shells: self.stopped_shells(),
             quiesced_millis: kept.quiesced_millis,
         }
     }
@@ -1280,10 +1373,12 @@ impl Holder {
     /// (see [`pane::run_restored`]). `shell_end` gives the end of each
     /// adopted shell by its process ID: the reaper of the restart reports
     /// it there. Each running exec child takes its pipes and runs on in a
-    /// task of its own. A child that streamed to a Controller has no stream
-    /// in this image, so the group rule ends it. The descriptors of the
-    /// holder itself (`listener_fd`, `lock_fd`, `request_fd`) stay with the
-    /// caller.
+    /// task of its own. A synchronous child takes its kept connection and
+    /// streams on (see [`job::stream_child`]). A kept reader of a result
+    /// waits on for that result (see [`job::serve_result`]). The shells of
+    /// stopped sessions join the stopped shells of this image. The
+    /// descriptors of the holder itself (`listener_fd`, `lock_fd`,
+    /// `request_fd`) stay with the caller.
     ///
     /// # Safety
     ///
@@ -1304,8 +1399,15 @@ impl Holder {
             sessions,
             ephemeral,
             orphans,
+            stopped_shells,
             ..
         } = document;
+        {
+            let mut stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
+            for pid in stopped_shells {
+                stopped.push((pid, StoppedShell::Adopted(shell_end(pid))));
+            }
+        }
         self.table().import(table);
         self.last_client.fetch_max(last_client, Ordering::Relaxed);
         let scrollback_lines = self.scrollback_lines();
@@ -1328,11 +1430,11 @@ impl Holder {
             let mut children = std::collections::BTreeMap::new();
             let mut jobs = Vec::new();
             for saved in &mut session.children {
-                let child = ChildEntry::import(saved);
-                // SAFETY: as above, for the two pipes of the child.
-                if let Some(job) = unsafe { Self::adopt_child(saved)? } {
-                    jobs.push((job, child.summary.id.clone(), child.task_parts()));
-                }
+                let child = ChildEntry::import(saved, &self.gate);
+                // SAFETY: as above, for the two pipes and the connection of
+                // the child.
+                let adopted = unsafe { Self::adopt_child(saved)? };
+                jobs.push((adopted, child.summary.clone(), child.task_parts()));
                 children.insert(child.summary.id.clone(), child);
             }
             let (handle, inbox) = pane::channels();
@@ -1346,8 +1448,8 @@ impl Holder {
             });
             // Each job starts after its entry is in the table. Its end then
             // always finds the entry.
-            for (job, child, parts) in jobs {
-                self.start_adopted(&id, child, job, parts);
+            for (adopted, child, parts) in jobs {
+                self.start_adopted(&child, adopted, parts);
             }
             let holder = Arc::downgrade(self);
             let leaving = id.clone();
@@ -1365,52 +1467,100 @@ impl Holder {
             });
         }
         for mut saved in ephemeral {
-            let child = ChildEntry::import(&mut saved.child);
-            // SAFETY: as above, for the two pipes of the child.
-            let job = unsafe { Self::adopt_child(&saved.child)? };
-            let (id, parts) = (child.summary.id.clone(), child.task_parts());
+            let child = ChildEntry::import(&mut saved.child, &self.gate);
+            // SAFETY: as above, for the two pipes and the connection of the
+            // child.
+            let adopted = unsafe { Self::adopt_child(&saved.child)? };
+            let (summary, parts) = (child.summary.clone(), child.task_parts());
             self.table().add_ephemeral(saved.session.clone(), child);
-            if let Some(job) = job {
-                self.start_adopted(&saved.session, id, job, parts);
-            }
+            self.start_adopted(&summary, adopted, parts);
         }
         for mut saved in orphans {
-            let child = ChildEntry::import(&mut saved);
-            // SAFETY: as above, for the two pipes of the child.
-            let job = unsafe { Self::adopt_child(&saved)? };
-            let (id, parts) = (child.summary.id.clone(), child.task_parts());
+            let child = ChildEntry::import(&mut saved, &self.gate);
+            // SAFETY: as above, for the two pipes and the connection of the
+            // child.
+            let adopted = unsafe { Self::adopt_child(&saved)? };
+            let (summary, parts) = (child.summary.clone(), child.task_parts());
             self.table().add_orphan(child);
-            if let Some(job) = job {
-                self.start_adopted(&saved.summary.session, id, job, parts);
-            }
+            self.start_adopted(&summary, adopted, parts);
         }
         Ok(())
     }
 
-    /// Run the job of one adopted child in a task of its own. The entry of
-    /// the child is in the table already.
-    fn start_adopted(self: &Arc<Self>, session: &str, id: String, job: Job, parts: ChildParts) {
-        job::spawn_job(Arc::clone(self), session.to_string(), id, job, parts);
+    /// Run the tasks of one adopted child. The entry of the child is in the
+    /// table already.
+    ///
+    /// A running synchronous child with its kept connection streams on. A
+    /// running child without a connection keeps its output in its result,
+    /// or the group rule ends it. A kept reader of a result waits on for
+    /// that result in a task of its own.
+    fn start_adopted(
+        self: &Arc<Self>,
+        summary: &ChildSummary,
+        adopted: AdoptedChild,
+        parts: ChildParts,
+    ) {
+        let AdoptedChild { job, connection } = adopted;
+        let session = summary.session.clone();
+        let id = summary.id.clone();
+        match (job, connection) {
+            (Some(job), Some(stream)) if parts.result.is_none() => {
+                let holder = Arc::clone(self);
+                tokio::spawn(async move {
+                    job::stream_child(holder, stream, session, id, job, parts, None).await;
+                });
+            }
+            (job, connection) => {
+                if let Some(job) = job {
+                    job::spawn_job(Arc::clone(self), session, id, job, parts);
+                }
+                // A connection that no task takes closes at its drop.
+                if let (Some(stream), Some(handle)) = (connection, summary.handle.clone()) {
+                    let holder = Arc::clone(self);
+                    tokio::spawn(async move {
+                        job::serve_result(holder, stream, &handle).await;
+                    });
+                }
+            }
+        }
     }
 
-    /// Take the pipes of one exec child of a holder state document, when it
-    /// runs.
+    /// Take the pipes and the kept connection of one exec child of a holder
+    /// state document.
     ///
-    /// The job takes the two pipes and reaps the shell itself. A
-    /// descriptor of a streamed connection closes. A child whose end is
-    /// known gives no job.
+    /// The job takes the two pipes of a running child and reaps the shell
+    /// itself. A child whose end is known gives no job. The kept
+    /// connection becomes a stream of the runtime.
     ///
     /// # Safety
     ///
     /// As [`Holder::import_state`]: each descriptor number of `saved` names
     /// an open descriptor of this process that no other value owns.
-    unsafe fn adopt_child(saved: &ChildState) -> Result<Option<Job>, HolderError> {
-        if let Some(fd) = saved.exec_fd {
-            // SAFETY: the caller owns the descriptor. The drop closes it.
-            drop(unsafe { OwnedFd::from_raw_fd(fd) });
-        }
+    unsafe fn adopt_child(saved: &ChildState) -> Result<AdoptedChild, HolderError> {
+        let connection = match saved.exec_fd {
+            Some(fd) => {
+                // SAFETY: the caller owns the descriptor, and nothing else
+                // holds it.
+                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                let stream = std::os::unix::net::UnixStream::from(fd);
+                let stream = stream
+                    .set_nonblocking(true)
+                    .and_then(|()| UnixStream::from_std(stream))
+                    .map_err(|error| HolderError::Restore {
+                        reason: format!(
+                            "the connection of exec child {}: {error}",
+                            saved.summary.id
+                        ),
+                    })?;
+                Some(stream)
+            }
+            None => None,
+        };
         let Some(running) = saved.running.filter(|_| saved.summary.end.is_none()) else {
-            return Ok(None);
+            return Ok(AdoptedChild {
+                job: None,
+                connection,
+            });
         };
         // SAFETY: the caller owns both descriptors, and nothing else holds
         // them.
@@ -1420,11 +1570,15 @@ impl Holder {
                 OwnedFd::from_raw_fd(running.stderr_fd),
             )
         };
-        Job::adopt(saved.summary.pid, running.pgid, stdout, stderr)
-            .map(Some)
-            .map_err(|error| HolderError::Restore {
+        let job = Job::adopt(saved.summary.pid, running.pgid, stdout, stderr).map_err(|error| {
+            HolderError::Restore {
                 reason: format!("the exec child {}: {error}", saved.summary.id),
-            })
+            }
+        })?;
+        Ok(AdoptedChild {
+            job: Some(job),
+            connection,
+        })
     }
 
     /// Write keys to the pane of the session that a selector names.
@@ -1540,6 +1694,77 @@ pub const BUILD_VAR: &str = "LPTR_TEST_HOLDER_BUILD";
 #[cfg(feature = "test-util")]
 pub const RESUME_FAIL_VAR: &str = "LPTR_TEST_HOLDER_RESUME_FAIL";
 
+/// The variable that names the file of the descriptor list of a new image.
+///
+/// A test build reads it. At the start of the load, the new image writes
+/// two lines into the file: `open` with every open descriptor, and `kept`
+/// with the descriptors of the holder state document and the state pipe.
+/// A release build never reads it.
+#[cfg(feature = "test-util")]
+pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
+
+/// The variable that sends SIGTERM to the new image at the start of its
+/// load.
+///
+/// A test build reads it. The signal waits, blocked, until the new image
+/// has its handlers. A release build never reads it.
+#[cfg(feature = "test-util")]
+pub const RESUME_SIGTERM_VAR: &str = "LPTR_TEST_HOLDER_RESUME_SIGTERM";
+
+/// Run the test hooks of a new image at the start of its load.
+#[cfg(feature = "test-util")]
+fn resume_hooks(document: &StateDocument, resume_fd: RawFd) {
+    if let Some(path) = std::env::var_os(FD_LIST_VAR) {
+        let words = |fds: &[i32]| fds.iter().map(i32::to_string).collect::<Vec<_>>().join(" ");
+        let mut kept = document.descriptors();
+        kept.push(resume_fd);
+        kept.sort_unstable();
+        let text = format!(
+            "open {}\nkept {}\n",
+            words(&open_descriptors()),
+            words(&kept)
+        );
+        let _ = std::fs::write(path, text);
+    }
+    if std::env::var_os(RESUME_SIGTERM_VAR).is_some() {
+        // SAFETY: `kill` and `getpid` take plain numbers and touch no
+        // memory of this process.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGTERM);
+        }
+    }
+}
+
+/// The open descriptors of this process, for a test hook.
+///
+/// The list leaves out the descriptor of the read of the list itself.
+#[cfg(feature = "test-util")]
+fn open_descriptors() -> Vec<i32> {
+    let folder = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    // The read of the folder ends before the check, so its own descriptor
+    // is closed then.
+    let names: Vec<i32> = entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    let mut fds: Vec<i32> = names
+        .into_iter()
+        .filter(|fd| {
+            // SAFETY: `fcntl` takes plain numbers and touches no memory. A
+            // closed descriptor gives an error.
+            unsafe { libc::fcntl(*fd, libc::F_GETFD) != -1 }
+        })
+        .collect();
+    fds.sort_unstable();
+    fds
+}
+
 /// The build text that this holder image names. It goes in the `hello`,
 /// in the state document, and in the answer of a restart.
 ///
@@ -1555,17 +1780,57 @@ pub fn holder_build() -> String {
     socket::BUILD.to_string()
 }
 
+/// The step word of the binary check in the log line of a failed
+/// restart.
+const STEP_BINARY_CHECK: &str = "binary_check";
+/// The step word of the state check.
+const STEP_STATE_CHECK: &str = "state_check";
+/// The step word of the quiesce.
+const STEP_QUIESCE: &str = "quiesce";
+/// The step word of the start of the state keeper.
+const STEP_STATE_KEEPER: &str = "state_keeper";
+/// The step word of the kept descriptors and the signal block.
+const STEP_DESCRIPTORS: &str = "descriptors";
+/// The step word of the exec of the new image.
+const STEP_EXEC: &str = "exec";
+
+/// One step of a restart in place that failed, with its error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RestartFailure {
+    /// The step word.
+    step: &'static str,
+    /// The error code of the session protocol.
+    code: &'static str,
+}
+
+impl RestartFailure {
+    /// Name one failed step and its code.
+    fn new(step: &'static str, code: &'static str) -> Self {
+        Self { step, code }
+    }
+
+    /// Write the one `warn` line of the failed restart. It names the step
+    /// and the code alone.
+    fn log(self) {
+        lptr_log::emit!(
+            lptr_log::catalog::HOLDER_RESTART_FAILED,
+            step = self.step,
+            code = self.code
+        );
+    }
+}
+
 /// Run the binary check and the state check of a restart in place.
-async fn restart_checks(holder: &Holder, exe: &Path) -> Result<(), &'static str> {
+async fn restart_checks(holder: &Holder, exe: &Path) -> Result<(), RestartFailure> {
     let data_dir = holder
         .data_dir
         .as_deref()
         .and_then(|dir| std::path::absolute(dir).ok())
         .unwrap_or_default();
-    restart::check_binary(exe)?;
+    restart::check_binary(exe).map_err(|code| RestartFailure::new(STEP_BINARY_CHECK, code))?;
     restart::check_state(exe, &data_dir)
         .await
-        .map_err(|error| error.code())
+        .map_err(|error| RestartFailure::new(STEP_STATE_CHECK, error.code()))
 }
 
 /// Serve the dry run of one `holder_restart`: the checks alone.
@@ -1582,7 +1847,12 @@ async fn serve_restart_check(holder: &Arc<Holder>, mut stream: UnixStream, exe: 
     let checked = restart_checks(holder, &exe).await;
     let answer = SessionMsg::HolderRestartChecked {
         passed: checked.is_ok(),
-        code: checked.err().map(str::to_string),
+        code: checked.err().map(|failure| failure.code.to_string()),
+        running: None,
+        before: None,
+        after: None,
+        sessions: Vec::new(),
+        more: false,
     };
     if !send(&mut stream, &answer).await {
         return;
@@ -1609,7 +1879,9 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
         send(&mut stream, &error(ERR_RESTART_RUNNING)).await;
         return;
     }
-    if let Err(code) = restart_checks(holder, &exe).await {
+    if let Err(failure) = restart_checks(holder, &exe).await {
+        failure.log();
+        let code = failure.code;
         if force {
             holder.decide_stop(true, false);
             let answer = SessionMsg::HolderStopped {
@@ -1681,6 +1953,8 @@ pub unsafe fn resume(
         .map_err(|refused| HolderError::Restore {
             reason: format!("{refused} ({})", refused.code()),
         })?;
+    #[cfg(feature = "test-util")]
+    resume_hooks(&document, resume_fd);
     drop(pipe);
     #[cfg(feature = "test-util")]
     if std::env::var_os(RESUME_FAIL_VAR).is_some() {
@@ -1753,16 +2027,25 @@ pub unsafe fn resume(
             let reaper = Arc::clone(&reaper);
             async move { reaper.run().await }
         });
+        let after = holder_build();
+        let millis = now_millis().saturating_sub(quiesced);
         let answer = SessionMsg::HolderRestarted {
-            before,
-            after: holder_build(),
+            before: before.clone(),
+            after: after.clone(),
             sessions,
-            millis: now_millis().saturating_sub(quiesced),
+            millis,
             running: None,
             forced: None,
         };
         send(&mut request, &answer).await;
         drop(request);
+        lptr_log::emit!(
+            lptr_log::catalog::HOLDER_RESTARTED,
+            before = before,
+            after = after,
+            sessions = sessions,
+            millis = millis
+        );
         let kept = KeptHolder {
             lock_fd: lock.raw_fd(),
             activated,
@@ -1950,11 +2233,12 @@ async fn serve_with(
             () = holder.stop.notified() => break true,
             Some(request) = restart_rx.recv() => {
                 let RestartRequest { mut stream, exe } = request;
-                let code = match kept {
+                let failure = match kept {
                     Some(kept) => holder.restart_in_place(&listener, kept, &mut stream, &exe).await,
-                    None => ERR_RESTART_FAILED,
+                    None => RestartFailure::new(STEP_EXEC, ERR_RESTART_FAILED),
                 };
-                send(&mut stream, &error(code)).await;
+                failure.log();
+                send(&mut stream, &error(failure.code)).await;
                 holder.restarting.store(false, Ordering::SeqCst);
             }
             accepted = listener.accept() => match accepted {
@@ -2004,6 +2288,19 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
     let request = match tokio::time::timeout(REQUEST_TIMEOUT, socket::read_msg(&mut stream)).await {
         Ok(Ok(request)) => request,
         _ => return,
+    };
+    // A one-shot request passes the gate of the holder. During the quiesce
+    // of a restart it gets `restart_running` and does not run.
+    let pass = if one_shot(&request) {
+        match holder.gate.try_request() {
+            Some(pass) => Some(pass),
+            None => {
+                send(&mut stream, &error(ERR_RESTART_RUNNING)).await;
+                return;
+            }
+        }
+    } else {
+        None
     };
     match request {
         SessionMsg::SessionList { .. } => {
@@ -2060,6 +2357,9 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 pane: started.pane,
             };
             let answered = send(&mut stream, &answer).await;
+            // The start ends with its answer. The attach that follows is
+            // no one-shot request.
+            drop(pass);
             #[cfg(test)]
             tests::pause_after_answer(&holder, &answer).await;
             // The creator joins with the size of its request, so that size
@@ -2162,8 +2462,12 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 words,
                 cwd,
                 controller: controller.unwrap_or_else(unknown_controller),
+                stream_fd: None,
             };
-            job::serve_exec(holder, stream, request).await;
+            // A start request always passes the gate (see `one_shot`).
+            if let Some(pass) = pass {
+                job::serve_exec(holder, stream, request, pass).await;
+            }
         }
         SessionMsg::ExecResult { handle, .. } => job::serve_result(holder, stream, &handle).await,
         SessionMsg::Watch {} => serve_watch(&holder, stream, agreed.version).await,
@@ -2174,9 +2478,32 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
             };
             send(&mut stream, &answer).await;
         }
-        first @ SessionMsg::SessionInput { .. } => serve_input(&holder, stream, first).await,
+        first @ SessionMsg::SessionInput { .. } => {
+            serve_input(&holder, stream, first, pass).await;
+        }
         _ => {}
     }
+}
+
+/// Whether a request is a one-shot request: it ends with its answer.
+///
+/// The quiesce of a restart in place waits for each one-shot request in
+/// flight. A start of a session or an exec child ends with its answer
+/// too. An attach, a watch feed, and a restart are no one-shot request.
+/// A read of a result passes the gate only when its result is there (see
+/// [`job::serve_result`]).
+fn one_shot(request: &SessionMsg) -> bool {
+    matches!(
+        request,
+        SessionMsg::SessionList { .. }
+            | SessionMsg::SessionNew { .. }
+            | SessionMsg::SessionShow { .. }
+            | SessionMsg::SessionStop { .. }
+            | SessionMsg::ExecStart { .. }
+            | SessionMsg::ChildStop { .. }
+            | SessionMsg::SessionInput { .. }
+            | SessionMsg::HolderStop { .. }
+    )
 }
 
 /// Serve the key-sequence inputs of one connection, in order.
@@ -2187,14 +2514,29 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 /// ends at any other message, at its close, and when no next message
 /// comes within [`REQUEST_TIMEOUT`]. The input needs no client, so no
 /// attach, no size change, and no `session_changed` event comes from it.
-async fn serve_input(holder: &Arc<Holder>, mut stream: UnixStream, first: SessionMsg) {
+async fn serve_input(
+    holder: &Arc<Holder>,
+    mut stream: UnixStream,
+    first: SessionMsg,
+    pass: Option<restart::GatePass>,
+) {
     let mut next = Some(first);
+    let mut pass = pass;
     while let Some(SessionMsg::SessionInput { session, data }) = next.take() {
+        // Each input is a one-shot request of its own.
+        let Some(running) = pass.take().or_else(|| holder.gate.try_request()) else {
+            send(&mut stream, &error(ERR_RESTART_RUNNING)).await;
+            return;
+        };
         let answer = match holder.input(&session, data).await {
             Ok(session) => SessionMsg::SessionInputDone { session },
             Err(code) => error(code),
         };
-        if !send(&mut stream, &answer).await {
+        let answered = send(&mut stream, &answer).await;
+        // The input ends with its answer. The wait for the next message
+        // holds no restart.
+        drop(running);
+        if !answered {
             return;
         }
         next = match tokio::time::timeout(REQUEST_TIMEOUT, socket::read_msg(&mut stream)).await {
@@ -2594,6 +2936,15 @@ pub enum HolderError {
 
 /// The parts of a child entry that its job task holds.
 type ChildParts = job::JobParts;
+
+/// The parts of one exec child that the new image of a restart takes.
+#[derive(Debug)]
+struct AdoptedChild {
+    /// The job of a running child.
+    job: Option<Job>,
+    /// The kept connection of the child.
+    connection: Option<UnixStream>,
+}
 
 /// The descriptors of the holder itself, for the holder state document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3341,6 +3692,7 @@ mod tests {
             cwd: PathBuf::from("/"),
             command: PANIC_AFTER_RESERVE.to_string(),
             controller: controller("desk"),
+            stream_fd: None,
         };
         let panicked = tokio::spawn({
             let holder = Arc::clone(&holder);
@@ -6784,6 +7136,108 @@ mod tests {
         holder.resume_after_failure().await;
         assert_eq!(holder.session_count(), 1, "the session runs on");
         flood.abort();
+        holder.close_all().await;
+    }
+
+    /// A one-shot request in flight holds the quiesce until its answer.
+    ///
+    /// A pass of the gate stands for a request in flight. The quiesce then
+    /// waits. A new `session_list` in that time gets `restart_running`, and
+    /// it does not run. The drop of the pass ends the wait, and the quiesce
+    /// passes. After the undo, a list runs again.
+    ///
+    /// Falsification: let the quiesce skip its waits for the gate. It then
+    /// passes at once, and the first assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_in_flight_holds_the_quiesce() {
+        let holder = Holder::for_tests();
+        let list = SessionMsg::SessionList { controller: None };
+        let pass = holder.gate.try_request().expect("the gate must be open");
+        let quiesce = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { holder.quiesce().await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !quiesce.is_finished(),
+            "the quiesce waits for the request in flight"
+        );
+        let refused = ask(&holder, &list).await;
+        assert_eq!(refused, vec![error(ERR_RESTART_RUNNING)]);
+        drop(pass);
+        let answer = tokio::time::timeout(Duration::from_secs(2), quiesce)
+            .await
+            .expect("the quiesce must end after the answer")
+            .expect("the quiesce task must not panic");
+        assert_eq!(answer, Ok(()));
+        holder.resume_after_failure().await;
+        let listed = ask(&holder, &list).await;
+        assert!(
+            matches!(listed.first(), Some(SessionMsg::Sessions { .. })),
+            "{listed:?}"
+        );
+    }
+
+    /// The end of an exec child waits while the gate is sealed.
+    ///
+    /// A child ends during a sealed gate. Its end record waits, so the
+    /// table still names it as a running child, with open pipes and an
+    /// unreaped shell. After the gate opens, the end goes in.
+    ///
+    /// Falsification: let the job end skip the gate. The end record then
+    /// goes in at once, and the first assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_end_waits_for_a_sealed_gate() {
+        let holder = Holder::for_tests();
+        let _client = TestClient::create(&holder, "work", (80, 24)).await;
+        holder.gate.close();
+        holder.gate.seal();
+        let answers = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec(&holder, "work", true, "exit 4").await }
+        });
+        // The start of an exec is a one-shot request: a sealed gate
+        // refuses it.
+        let refused = tokio::time::timeout(Duration::from_secs(5), answers)
+            .await
+            .expect("the refusal must come")
+            .expect("the task must not panic");
+        assert_eq!(refused, vec![error(ERR_RESTART_RUNNING)]);
+        holder.gate.open();
+        let started = exec(&holder, "work", true, "sleep 0.3; exit 4").await;
+        let id = started_id(&started);
+        holder.gate.close();
+        holder.gate.seal();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // A show is a one-shot request too, so the test reads the table.
+        let running = holder
+            .show("work")
+            .map(|(.., children)| children)
+            .unwrap_or_default();
+        assert!(
+            running
+                .iter()
+                .any(|child| child.id == id && child.end.is_none()),
+            "the end waits for the gate: {running:?}"
+        );
+        holder.gate.open();
+        let mut ended = Vec::new();
+        for _ in 0..100 {
+            ended = children_of(&holder, "work").await;
+            if ended
+                .iter()
+                .any(|child| child.id == id && child.end.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            ended
+                .iter()
+                .any(|child| child.id == id && child.end == Some(ChildEnd::Code(4))),
+            "the end goes in after the gate opens: {ended:?}"
+        );
         holder.close_all().await;
     }
 }

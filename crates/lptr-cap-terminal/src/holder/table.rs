@@ -40,12 +40,14 @@
 //! new exec child. It never drops a record.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::fd::RawFd;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
 use crate::holder::job::{EndCell, JobParts, PauseSignal, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
+use crate::holder::restart::Gate;
 use crate::holder::socket::{SESSION_CHANGED_VERSION, WATCH_LAGGED_VERSION};
 use crate::holder::state::{ChildState, EphemeralState, RunningChild, TableState};
 use crate::session_msg::{
@@ -131,20 +133,24 @@ pub(crate) struct ChildEntry {
     /// The process group and the pipe descriptors of the child while it
     /// runs, for the holder state document. The job owns the pipes.
     pub running: Option<RunningChild>,
+    /// The connection that a restart in place keeps for this child: the
+    /// stream of a synchronous child, or the first reader that waits for
+    /// the result of an asynchronous one. Its task owns it.
+    pub exec_fd: Option<RawFd>,
 }
 
 impl ChildEntry {
     /// Copy the child for the holder state document.
     ///
-    /// A child whose end is known holds no process and no pipe. The
-    /// connection of a synchronous child is not in the copy (see
+    /// A child whose end is known holds no process and no pipe. The copy
+    /// names the kept connection of the child (see
     /// [`ChildState::exec_fd`]).
     fn export(&self) -> ChildState {
         ChildState {
             summary: self.summary.clone(),
             running: self.running.filter(|_| self.summary.end.is_none()),
             result: self.result.as_ref().map(|cell| cell.export()),
-            exec_fd: None,
+            exec_fd: self.exec_fd,
         }
     }
 
@@ -160,10 +166,11 @@ impl ChildEntry {
 
     /// Build a child from the holder state document.
     ///
-    /// The child gets a new ask for its end. A child whose end is known
-    /// gets that end in its end cell. Its result blocks move out of
-    /// `saved` with no copy.
-    pub(crate) fn import(saved: &mut ChildState) -> Self {
+    /// The child gets a new ask for its end and a pause with the gate of
+    /// the holder. A child whose end is known gets that end in its end
+    /// cell. Its result blocks move out of `saved` with no copy. The kept
+    /// connection stays with the caller, which gives it to a task.
+    pub(crate) fn import(saved: &mut ChildState, gate: &Arc<Gate>) -> Self {
         let ended = EndCell::new();
         if let Some(end) = saved.summary.end {
             ended.record(end);
@@ -173,8 +180,9 @@ impl ChildEntry {
             stop: StopSignal::new(),
             result: saved.result.as_mut().map(ResultCell::import),
             ended,
-            pause: PauseSignal::new(),
+            pause: PauseSignal::with_gate(Arc::clone(gate)),
             running: saved.running,
+            exec_fd: None,
         }
     }
 }
@@ -796,6 +804,35 @@ impl SessionTable {
         self.sessions.get_mut(session)?.children.remove(child)
     }
 
+    /// Name the connection of a reader that waits for the result of one
+    /// child. The first such reader keeps its connection across a restart
+    /// in place. The answer is true when this reader is that one.
+    pub fn keep_exec_fd(&mut self, session: &str, child: &str, fd: RawFd) -> bool {
+        match self
+            .sessions
+            .get_mut(session)
+            .and_then(|entry| entry.children.get_mut(child))
+        {
+            Some(child) if child.exec_fd.is_none() => {
+                child.exec_fd = Some(fd);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Forget the kept connection of one reader of a result.
+    pub fn drop_exec_fd(&mut self, session: &str, child: &str, fd: RawFd) {
+        if let Some(child) = self
+            .sessions
+            .get_mut(session)
+            .and_then(|entry| entry.children.get_mut(child))
+            && child.exec_fd == Some(fd)
+        {
+            child.exec_fd = None;
+        }
+    }
+
     /// Put a child back after a read of its result failed.
     ///
     /// A session that ended in between keeps nothing: the result went with
@@ -1224,7 +1261,7 @@ mod tests {
             result: None,
             exec_fd: None,
         };
-        let child = ChildEntry::import(&mut ended);
+        let child = ChildEntry::import(&mut ended, &Gate::new());
         let end = tokio::time::timeout(std::time::Duration::from_secs(1), child.ended.wait())
             .await
             .expect("the end must be known at once");
@@ -1246,7 +1283,7 @@ mod tests {
             result: None,
             exec_fd: None,
         };
-        let child = ChildEntry::import(&mut live);
+        let child = ChildEntry::import(&mut live, &Gate::new());
         assert_eq!(child.running, Some(running));
         let waited =
             tokio::time::timeout(std::time::Duration::from_millis(100), child.ended.wait()).await;

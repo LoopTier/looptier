@@ -455,6 +455,19 @@ pub const IPC_CLIENT_ENDED_LINK: Line =
     Line::new(Level::WARN, "the IPC client ended the outbound link flow");
 /// The session holder could not be reached.
 pub const HOLDER_UNAVAILABLE: Line = Line::new(Level::WARN, "session holder unavailable: {error}");
+/// The new image of the session holder loaded the state of a restart in
+/// place. The line names the two builds, the session count, and the time
+/// from the end of the quiesce, and no content of a session.
+pub const HOLDER_RESTARTED: Line = Line::new(
+    Level::INFO,
+    "session holder restarted from build {before} to build {after}: {sessions} sessions in {millis} ms",
+);
+/// A restart in place of the session holder failed, and the old image
+/// serves on. The line names the step and the error code alone.
+pub const HOLDER_RESTART_FAILED: Line = Line::new(
+    Level::WARN,
+    "session holder restart failed at the step {step}: {code}",
+);
 
 // -- The lines of the client --
 
@@ -683,6 +696,8 @@ pub const LINES: &[&Line] = &[
     &IPC_CLIENT_ENDED_LINK_AT_CARD,
     &IPC_CLIENT_ENDED_LINK,
     &HOLDER_UNAVAILABLE,
+    &HOLDER_RESTARTED,
+    &HOLDER_RESTART_FAILED,
     &NODE_CLOSE_STOPPED,
     &NODE_SERVER_STARTED,
     &NODE_SERVER_CLOSED,
