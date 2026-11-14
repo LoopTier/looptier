@@ -719,7 +719,6 @@ async fn an_activated_holder_keeps_the_socket_file() {
 #[tokio::test]
 async fn the_reaper_takes_only_adopted_pids() {
     use lptr_cap_terminal::holder::adopt::Reaper;
-    use std::os::unix::process::ExitStatusExt;
     let mut own = tokio::process::Command::new("/bin/sh")
         .args(["-c", "sleep 0.2; exit 5"])
         .spawn()
@@ -728,7 +727,7 @@ async fn the_reaper_takes_only_adopted_pids() {
         .args(["-c", "sleep 0.2; exit 7"])
         .spawn()
         .expect("the adopted child must start");
-    let leader = Command::new("/bin/sh")
+    let mut leader = Command::new("/bin/sh")
         .args(["-c", "sleep 0.2; exit 9"])
         .spawn()
         .expect("the third child must start");
@@ -758,12 +757,11 @@ async fn the_reaper_takes_only_adopted_pids() {
         "a child of the runtime keeps its status"
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let pid = libc::pid_t::try_from(leader.id()).expect("the process ID fits");
-    let mut raw = 0;
-    // SAFETY: `raw` is a live local of the shape that `waitpid` writes.
-    let reaped = unsafe { libc::waitpid(pid, &mut raw, 0) };
-    assert_eq!(reaped, pid, "the third shell waited for its own reap");
-    assert_eq!(ExitStatus::from_raw(raw).code(), Some(9));
+    // The own wait of the third shell still finds it: the reaper left it.
+    let status = leader
+        .wait()
+        .expect("the third shell waits for its own reap");
+    assert_eq!(status.code(), Some(9));
     running.abort();
     drop(adopted);
 }
