@@ -279,9 +279,9 @@ pub struct Keeper {
 impl Keeper {
     /// Start the state keeper with the encoded document `bytes`.
     ///
-    /// The pipe opens with close-on-exec on both ends. The keeper writes
-    /// every byte and exits with code 0, or with code 1 after a failed
-    /// write. The parent closes its write end at once. The reader thus meets
+    /// The pipe opens with close-on-exec on both ends. The keeper first
+    /// closes its copy of the read end. It writes every byte and exits with
+    /// code 0, or with code 1 after a failed write. The parent closes its write end at once. The reader thus meets
     /// the end of the pipe after the keeper exits.
     pub fn start(bytes: &[u8]) -> io::Result<Self> {
         let mut ends = [0 as libc::c_int; 2];
@@ -296,6 +296,7 @@ impl Keeper {
             unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
         set_cloexec(&[read_end.as_raw_fd(), write_end.as_raw_fd()], true)?;
         let fd = write_end.as_raw_fd();
+        let read_fd = read_end.as_raw_fd();
         let (data, len) = (bytes.as_ptr(), bytes.len());
         // SAFETY: the child calls only `write` and `_exit`, both
         // async-signal-safe (signal-safety(7)). It allocates nothing, takes
@@ -306,6 +307,11 @@ impl Keeper {
             return Err(io::Error::last_os_error());
         }
         if pid == 0 {
+            // SAFETY: `close` is async-signal-safe (signal-safety(7)). The
+            // child holds no reader of its own, so a write to a pipe whose
+            // reader ended fails, and the keeper exits. A new image that
+            // ends before its load thus leaves no keeper behind.
+            unsafe { libc::close(read_fd) };
             let mut written = 0_usize;
             while written < len {
                 // SAFETY: the range `written..len` lies inside `bytes`.

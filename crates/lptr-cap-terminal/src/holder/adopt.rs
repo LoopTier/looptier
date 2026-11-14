@@ -71,8 +71,8 @@ impl Reaper {
         });
     }
 
-    /// Reap at each SIGCHLD until no process waits, after one pass at the
-    /// start.
+    /// Reap at each SIGCHLD for the life of the image, after one pass at
+    /// the start. The call never ends; the runtime drops it at its end.
     ///
     /// A system that gives no SIGCHLD stream gets a poll of 100 ms. A
     /// later [`Reaper::adopt`] while this call runs joins the set.
