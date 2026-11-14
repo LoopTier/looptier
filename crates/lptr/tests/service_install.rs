@@ -2302,8 +2302,8 @@ fn first_install_writes_three_units_and_enables_the_socket() {
 /// the fake `systemctl` names `lptr-holder.service` active. The third
 /// install keeps the changed file, prints one warning that names
 /// `--force`, and exits 0 with no socket restart. The session runs on.
-/// After the end of the session and the holder, the fourth install writes
-/// the new text and restarts the socket unit. With a new session, a
+/// Then the session and the holder end. The fourth install writes the new
+/// text and restarts the socket unit. With a new session, a
 /// changed text, and `--force`, the fifth install stops
 /// `lptr-holder.service` before it restarts the socket unit.
 ///
@@ -2962,8 +2962,8 @@ async fn old_form_install_with_an_idle_holder_needs_no_force() {
 /// manager check alone, and the stand-in runs on.
 ///
 /// Falsification: run the lock test on a first install only. The install
-/// then stops the Service and fails at the lock bound with another line,
-/// and the line assertion goes RED.
+/// then stops the Service and fails at the lock bound with another line.
+/// The line assertion goes RED.
 #[test]
 fn old_form_install_over_a_held_lock_needs_force() {
     use common::holders::alive;
@@ -2997,8 +2997,8 @@ fn old_form_install_over_a_held_lock_needs_force() {
 ///
 /// The unit folder is empty, and no Service and no holder run. The file
 /// `holder.lock` is a symbolic link to itself, so its open fails. The
-/// install exits 1 with the refusal of an unknown session count, writes
-/// no unit, and makes no call after the manager check.
+/// install exits 1 with the refusal of an unknown session count. It
+/// writes no unit and makes no call after the manager check.
 ///
 /// Falsification: let a lock that cannot be tested count as free. The
 /// install then writes the units, and the exit code assertion goes RED.

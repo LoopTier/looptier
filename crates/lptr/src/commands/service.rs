@@ -22,8 +22,8 @@ use std::path::Path;
 /// linger on Linux, and start. The manager check comes first. A reinstall
 /// that ends the session holder follows the session rule. On Linux, that
 /// is the move from the old unit form to the holder units. An install
-/// that makes the move also refuses a held holder lock without `--force`,
-/// unless the Service answered the session count.
+/// that makes the move also refuses a held holder lock without `--force`.
+/// A session count of the Service lifts that refusal.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,

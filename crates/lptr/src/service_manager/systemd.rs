@@ -96,8 +96,8 @@ impl Systemd {
     ///
     /// The install calls this only when the socket unit file is absent
     /// before the write. A held lock then names such a holder. The call
-    /// sends SIGTERM to the process ID of the peer of the holder socket,
-    /// when that ID is greater than 1 (see [`signal_target`]). It makes no
+    /// sends SIGTERM to the process ID of the peer of the holder socket.
+    /// That ID must be greater than 1 (see [`signal_target`]). It makes no
     /// query of the user manager for the signal. It then waits up to
     /// [`OLD_HOLDER_BOUND`] for the free lock. A lock that stays held
     /// fails with the detail `holder_lock`, and nothing changes in the
