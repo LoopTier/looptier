@@ -2813,3 +2813,68 @@ fn migration_fails_on_a_lock_that_stays_held() {
         "the calls before the bound"
     );
 }
+
+/// An install in the old unit form with an idle holder needs no `--force`
+/// when the Service counts zero sessions.
+///
+/// The unit folder holds the old `lptr.service`. A Service of the test
+/// runs, and its holder runs with no session. The install without
+/// `--force` skips the lock test, because the Service answered the count.
+/// It stops `lptr.service`, ends the idle holder, writes the three units,
+/// and exits 0.
+///
+/// Falsification: let the install run the lock test after a count of the
+/// Service. The idle holder then refuses the install, and the exit code
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_form_install_with_an_idle_holder_needs_no_force() {
+    use common::holders::{alive, holder_pids, wait_until};
+    let fixture = common::services::Fixture::start(1).await;
+    let data_dir = fixture.target.dir().to_path_buf();
+    let prefix = fixture.target_prefix();
+    let started = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal", "new", &prefix, "-d", "--name", "gone", "--shell", "/bin/sh",
+            ],
+        )
+        .await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    fixture.wait_entries(1).await;
+    let stopped = fixture
+        .controller_run(0, &["terminal", "stop", &prefix, "gone"])
+        .await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    fixture.wait_entries(0).await;
+    let holders = holder_pids(&data_dir);
+    assert_eq!(holders.len(), 1, "an idle holder runs: {holders:?}");
+
+    let case = Case::new();
+    case.write_unit_for(&lptr_bin(), &data_dir);
+    let tools = FakeTools::builder().write();
+    let output = tokio::task::spawn_blocking({
+        let mut cmd = case.cmd_in(&tools, &data_dir);
+        move || cmd.args(["service", "install"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        !stderr.contains("session count is not known") && !names_open_sessions(&stderr),
+        "no refusal: {stderr}"
+    );
+    assert!(
+        tools.records().contains(&systemctl("stop lptr.service")),
+        "the install stops the Service: {:?}",
+        tools.records()
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || !alive(holders[0])),
+        "the install ends the idle holder"
+    );
+    for name in ["lptr.service", "lptr-holder.socket", "lptr-holder.service"] {
+        assert!(case.unit_file(name).is_file(), "the install writes {name}");
+    }
+}

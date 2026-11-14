@@ -761,11 +761,22 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
 /// out.
 ///
 /// A Service that is not reachable has no sessions: no socket, or a
-/// refused connection, gives zero. A reachable Service that gives no
+/// refused connection, gives zero. [`answered_session_count`] tells that
+/// case apart from a count of zero. A reachable Service that gives no
 /// usable count within [`SESSION_COUNT_WAIT`] is uncertain. A timeout,
 /// an IPC error, or a decode error therefore gives
 /// [`ManagerError::SessionsUnknown`].
 pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
+    answered_session_count(data_dir).map(|count| count.unwrap_or(0))
+}
+
+/// The number of open sessions of the Point of `data_dir`, as the Service
+/// answered it.
+///
+/// The answer is `None` when no Service is reachable: no socket, or a
+/// refused connection. Every other case reads as
+/// [`terminal_session_count`] describes.
+pub fn answered_session_count(data_dir: &Path) -> Result<Option<usize>, ManagerError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -783,8 +794,9 @@ pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
                         .filter(|process| process.session.is_none())
                         .count()
                 })
+                .map(Some)
                 .map_err(|_| ManagerError::SessionsUnknown),
-            Ok(Err(crate::client::ClientError::NoService)) => Ok(0),
+            Ok(Err(crate::client::ClientError::NoService)) => Ok(None),
             _ => Err(ManagerError::SessionsUnknown),
         }
     });

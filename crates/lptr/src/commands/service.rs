@@ -21,8 +21,9 @@ use std::path::Path;
 /// `lptr service install [--force]`: write the unit or the plist, enable
 /// linger on Linux, and start. The manager check comes first. A reinstall
 /// that ends the session holder follows the session rule. On Linux, that
-/// is the move from the old unit form to the holder units. Each install
-/// that makes the move also refuses a held holder lock without `--force`.
+/// is the move from the old unit form to the holder units. An install
+/// that makes the move also refuses a held holder lock without `--force`,
+/// unless the Service answered the session count.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
@@ -34,18 +35,22 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     };
     // A first install has no Service of the manager to end. A Service
     // that runs by hand refuses the install as a foreground Service.
-    if preflight.is_installed()
-        && let Err(code) = refuse_open_sessions(
+    let mut counted = false;
+    if preflight.is_installed() {
+        match refuse_open_sessions(
             cat,
             manager.as_ref(),
             data_dir,
             force,
             SessionCommand::Install,
-        )
-    {
-        return code;
+        ) {
+            Ok(answered) => counted = answered,
+            Err(code) => return code,
+        }
     }
-    if let Err(code) = refuse_running_holder(cat, manager.as_ref(), data_dir, force) {
+    // A count of the Service knows every session, so the lock test adds
+    // nothing then.
+    if !counted && let Err(code) = refuse_running_holder(cat, manager.as_ref(), data_dir, force) {
         return code;
     }
     let report = match manager.install(&preflight) {
@@ -427,32 +432,37 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
 /// reachable Service without a usable count refuses with
 /// `sessions_unknown`. `force` skips both refusals. A command that keeps
 /// the holder alive never refuses. A Service that is not reachable has
-/// no sessions. The answer is the exit code of the refusal.
+/// no sessions.
+///
+/// The answer is true when a Service answered a count of zero. It is
+/// false when the rule made no count or no Service answered. A refusal
+/// gives the exit code.
 fn refuse_open_sessions(
     cat: &Catalog,
     manager: &dyn Manager,
     data_dir: &Path,
     force: bool,
     command: SessionCommand,
-) -> Result<(), i32> {
+) -> Result<bool, i32> {
     if force || !manager.ends_sessions(command) {
-        return Ok(());
+        return Ok(false);
     }
-    let count = service_manager::terminal_session_count(data_dir)
+    let count = service_manager::answered_session_count(data_dir)
         .map_err(|error| report_error(cat, &error))?;
-    if count == 0 {
-        return Ok(());
+    match count {
+        None => Ok(false),
+        Some(0) => Ok(true),
+        Some(count) => Err(report_error(cat, &ManagerError::SessionsOpen { count })),
     }
-    Err(report_error(cat, &ManagerError::SessionsOpen { count }))
 }
 
 /// Refuse an install that ends a running holder, unless `force` is set.
 ///
 /// An install that ends the holder moves the host from the old unit form
 /// to the holder units. The session count of the Service misses a holder
-/// that outlived its Service. A held holder lock thus refuses the install
-/// with `sessions_unknown`, on a first install too. The holder can hold
-/// sessions, and nothing is written.
+/// that outlived its Service. When no Service answered a count, a held
+/// holder lock refuses the install with `sessions_unknown`, on a first
+/// install too. The holder can hold sessions, and nothing is written.
 fn refuse_running_holder(
     cat: &Catalog,
     manager: &dyn Manager,
