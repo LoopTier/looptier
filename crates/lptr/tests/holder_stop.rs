@@ -241,6 +241,51 @@ async fn force_ends_the_holder_and_the_clients_get_holder_lost() {
     );
 }
 
+/// A stop by a signal keeps the end of the session for each client.
+///
+/// One interactive client attaches to `alpha`. SIGTERM then ends the
+/// holder. The client exits 0 with the stop line of its session. It
+/// prints no `holder_lost` line.
+///
+/// Falsification: let `serve` close every pane as for a `holder_stop`.
+/// The client then reads `holder_lost`, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signal_stop_keeps_the_session_end() {
+    let bench = Bench::start().await;
+    let holders = holder_pids(bench.fixture.target.dir());
+    assert_eq!(holders.len(), 1, "one holder: {holders:?}");
+    let mut client = PtyClient::spawn(
+        bench.fixture.controllers[0].dir(),
+        &["terminal", "attach", &bench.prefix(), "alpha"],
+        &[(
+            "LPTR_CONFIG_DIR",
+            &bench.config.path().display().to_string(),
+        )],
+        120,
+        30,
+    );
+    client.type_bytes(b"echo ready-$((6*7))\r");
+    assert!(
+        client.wait_text("ready-42", PTY_BOUND),
+        "the shell must answer: {}",
+        client.screen_text()
+    );
+
+    common::holders::send_signal(holders[0], libc::SIGTERM);
+    let status = client.wait_exit(PTY_BOUND).expect("the client must end");
+    let cat = Catalog::english();
+    let text = client.joined_text();
+    assert_eq!(status.code(), Some(0), "{}", client.raw_text());
+    assert!(
+        text.contains(&cat.get1("msg-session-stopped", "name", "alpha")),
+        "the stop line of the session: {text}"
+    );
+    assert!(
+        !text.contains(&cat.get("error-holder-lost")),
+        "no holder_lost line: {text}"
+    );
+}
+
 /// With no holder the stop prints the no-holder line and exits 0.
 ///
 /// A forced stop ends the holder of the Target. `holder stop` then exits
