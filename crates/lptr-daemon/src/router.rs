@@ -4282,15 +4282,18 @@ fn peer_dial_rows(
 /// reaches its node live, and no restart runs. An EasyTier profile
 /// takes no hostname.
 async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
-    let sp: lptr_ipc::NetworkSetParams = match decode_params(params) {
+    let mut sp: lptr_ipc::NetworkSetParams = match decode_keyed_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
+    // The secret moves into its wiped owner at once. `sp` then holds no
+    // secret, so no early return below drops a plain copy.
+    let secret = sp.secret.take().map(zeroize::Zeroizing::new);
     let profile = match lifecycle_profile(daemon, &sp.network) {
         Ok(found) => found,
         Err(msg) => return msg,
     };
-    let stack_field = sp.secret.is_some() || sp.peers.is_some() || sp.address.is_some();
+    let stack_field = secret.is_some() || sp.peers.is_some() || sp.address.is_some();
     if stack_field && profile.network_type != crate::network::NetworkType::Easytier {
         return invalid_params(format!(
             "{} takes the name and the hostname fields only",
@@ -4302,7 +4305,7 @@ async fn handle_network_set(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     }
     let changes = crate::ProfileChanges {
         name: sp.name.clone(),
-        secret: sp.secret,
+        secret,
         peers: sp.peers,
         address: sp.address,
         hostname: sp.hostname,

@@ -7,8 +7,8 @@
 //! wiped. A wiped owner zeroes its bytes before the release, so the
 //! search does not find them.
 //!
-//! Each case sends one login or add request through the IPC server of a
-//! real daemon, and reads the answer. The client half builds its bytes before
+//! Each case sends one login, add, or set request through the IPC server
+//! of a real daemon, and reads the answer. The client half builds its bytes before
 //! the arm and keeps them until after it.
 //!
 //! The allocator zeroes each block at its allocation. A freed block thus
@@ -24,6 +24,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -31,9 +32,10 @@ use std::time::{Duration, Instant};
 use lptr_daemon::Daemon;
 use lptr_daemon::ipc_server::IpcServer;
 use lptr_ipc::{
-    CMD_NETWORK_ADD, CMD_NETWORK_LOGIN, ClientMsg, ERR_INVALID_PARAMS, ERR_JOIN_FAILED,
-    ERR_UNKNOWN_NETWORK, IpcError, NetworkAddExtraParams, NetworkAddParams, NetworkLoginParams,
-    PROTOCOL_VERSION, ServerMsg, decode_frame, encode_body, encode_frame,
+    CMD_NETWORK_ADD, CMD_NETWORK_LOGIN, CMD_NETWORK_SET, ClientMsg, ERR_INVALID_PARAMS,
+    ERR_JOIN_FAILED, ERR_UNKNOWN_NETWORK, IpcError, NetworkAddExtraParams, NetworkAddParams,
+    NetworkLifecycleResult, NetworkLoginParams, NetworkSetParams, PROTOCOL_VERSION, ServerMsg,
+    decode_body, decode_frame, encode_body, encode_frame,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -113,6 +115,8 @@ struct Served {
     reply: Vec<u8>,
     /// The log lines of the serve.
     log: Vec<String>,
+    /// The data folder of the daemon. It stays until the observations drop.
+    folder: tempfile::TempDir,
 }
 
 /// Serve the framed request `bytes` on a real daemon with the arm on.
@@ -121,6 +125,14 @@ struct Served {
 /// the task of the connection ended. The task holds a clone of the
 /// daemon, so the count of the clones shows its end.
 fn serve_armed(bytes: Vec<u8>) -> Served {
+    serve_armed_after(bytes, |_, _| {})
+}
+
+/// Serve the framed request `bytes` as [`serve_armed`] does, after a step.
+///
+/// The step `prepare` gets the daemon and its data folder. It runs before
+/// the arm, so its frees do not count.
+fn serve_armed_after(bytes: Vec<u8>, prepare: impl FnOnce(&Daemon, &Path)) -> Served {
     let _one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = tempfile::TempDir::new().expect("a data folder");
     let uid = std::fs::metadata(folder.path())
@@ -134,6 +146,7 @@ fn serve_armed(bytes: Vec<u8>) -> Served {
         runtime.block_on(async {
             let daemon =
                 Arc::new(Daemon::start(folder.path().to_path_buf()).expect("the daemon starts"));
+            prepare(&daemon, folder.path());
             let server = IpcServer::new(Arc::clone(&daemon), uid);
             // Two connected streams: a listener in the data folder, and
             // one connect to it.
@@ -167,6 +180,7 @@ fn serve_armed(bytes: Vec<u8>) -> Served {
         plain_frees,
         reply,
         log: lines.into_iter().map(|(_, line)| line).collect(),
+        folder,
     }
 }
 
@@ -772,4 +786,141 @@ fn a_key_text_with_a_bad_tail_is_refused() {
     let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
     assert_eq!(served.plain_frees, 0, "a freed block held the key");
     assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+}
+
+/// The ID and the name of the EasyTier profile of the set cases.
+const SET_PROFILE: (&str, &str) = ("easytier-00112233445566f1", "wipe-net");
+
+/// Add the EasyTier profile [`SET_PROFILE`] and its folder to `daemon`.
+///
+/// The profile has no stack, so a set changes its files and starts no
+/// instance.
+fn add_set_profile(daemon: &Daemon, folder: &Path) {
+    let (id, name) = SET_PROFILE;
+    daemon
+        .network_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add(
+            id.to_string(),
+            lptr_daemon::network::NetworkType::Easytier,
+            name.to_string(),
+            None,
+        )
+        .expect("the profile adds");
+    std::fs::create_dir_all(folder.join("net").join(id)).expect("the profile folder");
+}
+
+/// The params of a set of `network` with [`KEY`] as the new secret.
+fn set_params(network: &str) -> Vec<u8> {
+    encode_body(&NetworkSetParams {
+        network: network.to_string(),
+        name: None,
+        secret: Some(KEY.to_string()),
+        peers: None,
+        address: None,
+        hostname: None,
+    })
+    .expect("the params encode")
+}
+
+/// A set with the secret before a missing `network` frees no plain copy.
+///
+/// The envelope is whole. Its set params hold the secret and a new name,
+/// and no `network`. The decode of the params fails after the secret
+/// came, on the required field. The answer is `invalid_params`. No freed
+/// block holds the secret.
+///
+/// Falsification: decode the set params with the derived decode. Its
+/// local of the secret is plain, the error frees it, and the count goes
+/// RED.
+#[test]
+fn a_secret_before_a_missing_network_leaves_no_plain_copy() {
+    let params = raw_map(
+        2,
+        &[&text("secret"), &text(KEY), &text("name"), &text("office")],
+    );
+    let bytes = framed_request(CMD_NETWORK_SET, params);
+    assert!(holds(&bytes), "the request holds the secret");
+    let served = serve_armed(bytes);
+    let error = error_final(&served.reply);
+    assert_eq!(error.code, ERR_INVALID_PARAMS, "{error:?}");
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// The secret of a whole set is freed only in a wiped form.
+///
+/// The daemon holds an EasyTier profile without a stack. The set names
+/// it and carries a new secret. The set decodes, passes every check of
+/// the Service, and writes the secret file of the profile. No instance
+/// runs, so no restart follows. The answer is a success that names the
+/// secret as the one changed field. The secret file holds the secret, and
+/// no freed block holds it. The case thus covers the secret from the
+/// decode to its last use in the Service.
+///
+/// What it cannot see: the read of the secret file by a later start of
+/// the stack. The stack code makes that copy, outside the Service.
+///
+/// Falsification: let the router move the decoded secret into the
+/// changes without its take. The decoded params then keep a plain copy,
+/// the end of the set frees it, and the count goes RED.
+#[test]
+fn the_secret_of_a_whole_set_is_wiped_at_its_release() {
+    let bytes = framed_request(CMD_NETWORK_SET, set_params(SET_PROFILE.1));
+    assert!(holds(&bytes), "the request holds the secret");
+    let served = serve_armed_after(bytes, add_set_profile);
+    let (msg, _): (ServerMsg, usize) = decode_frame(&served.reply).expect("the reply is one frame");
+    let result: NetworkLifecycleResult = match msg {
+        ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => decode_body(&body).expect("the result decodes"),
+        other => panic!("a success final: {other:?}"),
+    };
+    assert_eq!(result.id, SET_PROFILE.0);
+    assert_eq!(result.changed, vec!["secret".to_string()], "{result:?}");
+    assert!(!result.restarted, "no instance restarts: {result:?}");
+    let stored = std::fs::read(
+        served
+            .folder
+            .path()
+            .join("net")
+            .join(SET_PROFILE.0)
+            .join("secret"),
+    )
+    .expect("the secret file");
+    assert_eq!(
+        stored,
+        KEY.as_bytes(),
+        "the secret file holds the new secret"
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// A whole set with a chunked secret is refused, with no plain copy.
+///
+/// The set params hold a network and the secret as an indefinite-length
+/// text string. Without the refusal the set would decode, and the answer
+/// would be `unknown_network`. The answer is `invalid_params`. No freed
+/// block holds the secret.
+///
+/// Falsification: let the set decode its params without the walk. The
+/// decoder joins the chunks in a plain string, a grow frees the whole
+/// secret, and the answer is `unknown_network`. The test goes RED.
+#[test]
+fn a_whole_set_with_a_chunked_secret_is_refused() {
+    let params = raw_map(
+        2,
+        &[
+            &text("network"),
+            &text("absent"),
+            &text("secret"),
+            &chunked_key(),
+        ],
+    );
+    let served = serve_armed(framed_request(CMD_NETWORK_SET, params));
+    let error = error_final(&served.reply);
+    assert_eq!(error.code, ERR_INVALID_PARAMS, "{error:?}");
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
 }
