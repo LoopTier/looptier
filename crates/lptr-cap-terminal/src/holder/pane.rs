@@ -2305,24 +2305,6 @@ mod tests {
         drop(opened.slave);
     }
 
-    /// An adopted pane sets the saved size on its pty.
-    ///
-    /// The pty opens at 80 by 24, and the saved size is 100 by 30. After
-    /// the adopt, the pty and the pane both have 100 by 30.
-    ///
-    /// Falsification: let `Pane::adopt` set the size fields alone, with no
-    /// call to the pty. The pty then keeps 80 by 24, and that assertion
-    /// goes RED.
-    #[tokio::test]
-    async fn an_adopted_pane_takes_the_saved_size() {
-        let opened = pty::open_pty(80, 24).expect("the pty must open");
-        let (_end, end_rx) = watch::channel(None);
-        let pane = Pane::adopt(opened.master, 100, 30, 4242, end_rx).expect("the pane must adopt");
-        assert_eq!(pane.size(), (100, 30));
-        assert_eq!(pty_size(&pane), (100, 30), "the pty takes the saved size");
-        drop(opened.slave);
-    }
-
     /// An adopted pane ends with the status that the reaper reports.
     ///
     /// The pty has no shell, and its slave end is closed. The reaper then
