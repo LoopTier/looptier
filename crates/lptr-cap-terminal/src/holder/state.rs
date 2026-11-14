@@ -267,7 +267,10 @@ mod path_bytes {
 }
 
 /// The saved state of one holder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The debug form shows counts and descriptor numbers only. It holds no
+/// name, command, path, or screen text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateDocument {
     /// The build text of the image that wrote the document.
     pub writer_build: String,
@@ -295,6 +298,25 @@ pub struct StateDocument {
     pub orphans: Vec<ChildState>,
     /// The process IDs of the shells of stopped sessions that run on.
     pub stopped_shells: Vec<u32>,
+}
+
+impl fmt::Debug for StateDocument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let children: usize = self.sessions.iter().map(|s| s.children.len()).sum();
+        f.debug_struct("StateDocument")
+            .field("activated", &self.activated)
+            .field("listener_fd", &self.listener_fd)
+            .field("lock_fd", &self.lock_fd)
+            .field("request_fd", &self.request_fd)
+            .field("sessions", &self.sessions.len())
+            .field("children", &children)
+            .field("ephemeral", &self.ephemeral.len())
+            .field("orphans", &self.orphans.len())
+            .field("end_records", &self.table.ended.len())
+            .field("handle_names", &self.table.handles.len())
+            .field("stopped_shells", &self.stopped_shells.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The counters and the end records of the session table.
@@ -898,10 +920,21 @@ mod tests {
         assert_eq!(read, source);
         assert_eq!(reader, b"next");
 
-        // The debug form shows no screen content.
+        // The debug forms show no screen content, name, command, or path.
         let debug = format!("{decoded:?}");
-        assert!(!debug.contains("prompt"), "{debug}");
-        assert!(debug.contains("ScreenBytes(70000 bytes)"));
+        for word in [
+            "prompt",
+            "work",
+            "make test",
+            "/home/user",
+            "laptop",
+            "agent-7",
+        ] {
+            assert!(!debug.contains(word), "{word} in {debug}");
+        }
+        assert!(debug.contains("sessions: 2"), "{debug}");
+        let blocks = format!("{:?}", decoded.sessions[0].children[0].result);
+        assert!(blocks.contains("ScreenBytes(70000 bytes)"), "{blocks}");
     }
 
     #[test]

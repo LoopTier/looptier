@@ -491,8 +491,9 @@ impl PaneGrid {
 
 /// One scrollback line of [`PaneGrid::history`].
 ///
-/// The text holds screen content. The owner wipes it after use.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The text holds screen content. The owner wipes it after use. The debug
+/// form shows the wrap flag and the text length only.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HistoryLine {
     /// The text of this line runs on in the next line: an automatic wrap
     /// at the right margin ended it.
@@ -500,6 +501,15 @@ pub struct HistoryLine {
     /// The colored text: SGR changes and the glyphs, from the default
     /// style to the default style. A NUL keeps two cells apart.
     pub text: Vec<u8>,
+}
+
+impl std::fmt::Debug for HistoryLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryLine")
+            .field("wrapped", &self.wrapped)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
 }
 
 /// The most cells of one line that [`PaneGrid::load_history`] reads. A

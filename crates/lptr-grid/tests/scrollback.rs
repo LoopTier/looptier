@@ -221,6 +221,11 @@ fn history_round_trips_with_wrap_flags() {
 
     // The colored text is equal byte for byte.
     assert_eq!(copy.scrollback(0, 5000), grid.scrollback(0, 5000));
+    let debug = format!("{:?}", grid.history().first());
+    assert!(
+        debug.contains("text_bytes") && !debug.contains("中"),
+        "{debug}"
+    );
 
     // The wrap flag of each line is equal, and the exports are equal. Some
     // lines wrapped, and a NUL kept the two regional indicators apart.
