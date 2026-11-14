@@ -2878,3 +2878,80 @@ async fn old_form_install_with_an_idle_holder_needs_no_force() {
         assert!(case.unit_file(name).is_file(), "the install writes {name}");
     }
 }
+
+/// An install in the old unit form over a held lock needs `--force`
+/// when no Service answers.
+///
+/// The unit folder holds the old `lptr.service`, and no Service runs. A
+/// stand-in holds the holder lock and listens on the holder socket. The
+/// install without `--force` exits 1 with the refusal of an unknown
+/// session count. The unit folder stays unchanged, the record holds the
+/// manager check alone, and the stand-in runs on.
+///
+/// Falsification: run the lock test on a first install only. The install
+/// then stops the Service and fails at the lock bound with another line,
+/// and the line assertion goes RED.
+#[test]
+fn old_form_install_over_a_held_lock_needs_force() {
+    use common::holders::alive;
+    let case = Case::new();
+    case.write_unit(&lptr_bin());
+    let old_unit = fs::read_to_string(case.unit_path()).unwrap();
+    let stand_in = StandIn::start(case.data_dir());
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the session count is not known") && stderr.contains("--force"),
+        "the refusal of an unknown count: {stderr}"
+    );
+    assert_eq!(fs::read_to_string(case.unit_path()).unwrap(), old_unit);
+    let files = fs::read_dir(case.unit_path().parent().unwrap())
+        .unwrap()
+        .count();
+    assert_eq!(files, 1, "the unit folder holds the old unit alone");
+    assert_eq!(tools.records(), [MANAGER_CHECK], "the manager check alone");
+    assert!(alive(stand_in.pid()), "the stand-in runs on");
+}
+
+/// A holder lock that the install cannot test counts as held.
+///
+/// The unit folder is empty, and no Service and no holder run. The file
+/// `holder.lock` is a symbolic link to itself, so its open fails. The
+/// install exits 1 with the refusal of an unknown session count, writes
+/// no unit, and makes no call after the manager check.
+///
+/// Falsification: let a lock that cannot be tested count as free. The
+/// install then writes the units, and the exit code assertion goes RED.
+#[test]
+fn an_untestable_lock_counts_as_held() {
+    use lptr_cap_terminal::holder::socket::lock_path;
+    let case = Case::new();
+    let lock = lock_path(case.data_dir());
+    std::os::unix::fs::symlink(&lock, &lock).unwrap();
+    assert!(
+        fs::File::open(&lock).is_err(),
+        "the link loop fails the open"
+    );
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the session count is not known") && stderr.contains("--force"),
+        "the refusal of an unknown count: {stderr}"
+    );
+    assert!(!case.unit_path().exists(), "the install writes no unit");
+    assert_eq!(tools.records(), [MANAGER_CHECK], "the manager check alone");
+}
