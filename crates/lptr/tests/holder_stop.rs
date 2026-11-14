@@ -565,7 +565,7 @@ async fn an_old_holder_stops_by_sigterm() {
 /// A holder of the range `1..=3` serves one session. A stand-in of the
 /// test takes the path of the holder lock and holds it. The stop sends
 /// SIGTERM to the holder, and the holder ends. The lock of the stand-in
-/// stays held, so `holder stop --force` exits 1 after the 5 s bound with
+/// stays held. `holder stop --force` thus exits 1 after the 5 s bound with
 /// the line of `holder_lock`. The test allows 7 s.
 ///
 /// Falsification: let `stop_holder` go on after the bound. The stop then
