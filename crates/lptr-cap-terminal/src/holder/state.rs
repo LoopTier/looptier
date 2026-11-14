@@ -10,8 +10,9 @@
 //! The header holds the magic [`MAGIC`], the format, and the body length.
 //! Both numbers are big-endian `u32` values. The decode refuses another
 //! magic, another format, and a body over [`MAX_BODY_BYTES`], before it
-//! takes memory of the body size. It refuses a descriptor number below 3
-//! and an ID that two entries of one kind hold.
+//! takes memory of the body size. It refuses a descriptor number below 3,
+//! a descriptor number that two entries name, and an ID that two entries
+//! of one kind hold.
 //!
 //! The document holds screen content, the scrollback, the keys that wait,
 //! and the kept output of the exec children. It never touches a file. The
@@ -106,10 +107,11 @@ pub enum StateError {
     #[error("the holder state names the descriptor {0}, below {MIN_DESCRIPTOR}")]
     Descriptor(i32),
 
-    /// Two entries of one kind hold the same ID.
-    #[error("the holder state names the {kind} ID {id} twice")]
+    /// Two entries of one kind hold the same ID, or two entries name the
+    /// same descriptor.
+    #[error("the holder state names the {kind} {id} twice")]
     DuplicateId {
-        /// The kind of the ID: session, pane, or child.
+        /// The kind of the ID: session, pane, child, or descriptor.
         kind: &'static str,
         /// The ID.
         id: String,
@@ -539,10 +541,16 @@ impl StateDocument {
             children.add(&child.summary.id)?;
             child.descriptors(&mut fds);
         }
-        match fds.into_iter().find(|fd| *fd < MIN_DESCRIPTOR) {
-            Some(fd) => Err(StateError::Descriptor(fd)),
-            None => Ok(()),
+        if let Some(fd) = fds.iter().find(|fd| **fd < MIN_DESCRIPTOR) {
+            return Err(StateError::Descriptor(*fd));
         }
+        // Each descriptor has one owner after the load, so no number may
+        // come twice.
+        let mut descriptors = Ids::new("descriptor");
+        for fd in fds {
+            descriptors.add(&fd.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -901,6 +909,15 @@ mod tests {
         let refused = StateDocument::load(&mut encoded).expect_err("a duplicate session ID");
         assert!(
             matches!(&refused, StateError::DuplicateId { kind: "session", id } if id == "0a0a0a0a"),
+            "{refused}"
+        );
+
+        let mut same_fd = document();
+        same_fd.sessions[1].pane.master_fd = same_fd.lock_fd;
+        let mut encoded = same_fd.encode().expect("the document must encode").to_vec();
+        let refused = StateDocument::load(&mut encoded).expect_err("a duplicate descriptor");
+        assert!(
+            matches!(&refused, StateError::DuplicateId { kind: "descriptor", id } if id == "4"),
             "{refused}"
         );
 

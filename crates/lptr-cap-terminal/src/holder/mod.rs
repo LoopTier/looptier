@@ -54,7 +54,7 @@ pub mod table;
 
 use std::future::Future;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -78,8 +78,9 @@ use crate::spawn::{
     END_BOUND, LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
 };
 use job::{ChildRequest, EndCell, Job, JobEnv, ResultCell, StartedChild, StopSignal};
-use pane::{ClientQueue, Pane, PaneCmd, PaneFacts, PaneHandle};
+use pane::{AdoptedEnd, ClientQueue, Pane, PaneCmd, PaneFacts, PaneHandle};
 use socket::VersionRange;
+use state::{ChildState, SessionState, StateDocument};
 use table::{ChildEntry, SessionEntry, SessionTable};
 
 /// The bound for the first request after the `hello` exchange.
@@ -906,6 +907,7 @@ impl Holder {
             stop: stop.clone(),
             result: result.clone(),
             ended: ended.clone(),
+            running: Some(job.running_state()),
         };
         if ephemeral {
             table.add_ephemeral(session.clone(), child);
@@ -1063,6 +1065,202 @@ impl Holder {
             }
         })
         .await;
+    }
+
+    /// Copy the state of this holder into one holder state document.
+    ///
+    /// The table gives its counters, its end records, its sessions, and
+    /// their children under one lock. Each pane task then gives the state
+    /// of its pane: the grid, the scrollback, the output and the keys that
+    /// wait, and the client slots. A pane that ended in between leaves its
+    /// session out. `kept` names the descriptors of the holder itself. The
+    /// holder goes on unchanged, so a restart that fails keeps every
+    /// session.
+    pub async fn export_state(&self, kept: &KeptDescriptors) -> StateDocument {
+        let export = self.table().export();
+        let mut sessions = Vec::with_capacity(export.sessions.len());
+        for session in export.sessions {
+            let (done, answer) = oneshot::channel();
+            if session
+                .pane
+                .commands
+                .send(PaneCmd::Export { done })
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(pane) = answer.await else {
+                continue;
+            };
+            sessions.push(SessionState {
+                summary: session.summary,
+                clients: session.clients,
+                pane,
+                children: session.children,
+            });
+        }
+        StateDocument {
+            writer_build: socket::BUILD.to_string(),
+            data_dir: self.data_dir.clone().unwrap_or_default(),
+            activated: kept.activated,
+            listener_fd: kept.listener_fd,
+            lock_fd: kept.lock_fd,
+            request_fd: kept.request_fd,
+            table: export.table,
+            last_client: self.last_client.load(Ordering::Relaxed),
+            sessions,
+            ephemeral: export.ephemeral,
+            orphans: export.orphans,
+            stopped_shells: Vec::new(),
+        }
+    }
+
+    /// Rebuild every session and every exec child from one holder state
+    /// document, after a restart in place.
+    ///
+    /// The table takes the counters and the end records first, so no ID,
+    /// handle number, pane ID, or client ID of the old image comes again.
+    /// Each pane then takes its master end, its shell, and its saved grid
+    /// (see [`pane::run_restored`]). `shell_end` gives the end of each
+    /// adopted shell by its process ID: the reaper of the restart reports
+    /// it there. Each running exec child takes its pipes and runs on in a
+    /// task of its own. A child that streamed to a Controller has no stream
+    /// in this image, so the group rule ends it. The descriptors of the
+    /// holder itself (`listener_fd`, `lock_fd`, `request_fd`) stay with the
+    /// caller.
+    ///
+    /// # Safety
+    ///
+    /// Each descriptor number of a pane or a child in `document` names an
+    /// open descriptor of this process that no other value owns. The call
+    /// takes ownership of each one. The exec of a restart in place gives
+    /// exactly that: the old image cleared close-on-exec on them and owns
+    /// them no more. The decode of the document refused a number below 3
+    /// and a number that two entries name.
+    pub unsafe fn import_state(
+        self: &Arc<Self>,
+        document: StateDocument,
+        mut shell_end: impl FnMut(u32) -> AdoptedEnd,
+    ) -> Result<(), HolderError> {
+        let StateDocument {
+            table,
+            last_client,
+            sessions,
+            ephemeral,
+            orphans,
+            ..
+        } = document;
+        self.table().import(table);
+        self.last_client.fetch_max(last_client, Ordering::Relaxed);
+        let scrollback_lines = self.scrollback_lines();
+        for mut session in sessions {
+            // SAFETY: the caller owns the descriptor, and nothing else
+            // holds it (see the contract of this call).
+            let master = unsafe { OwnedFd::from_raw_fd(session.pane.master_fd) };
+            let saved = &session.pane;
+            let pane = Pane::adopt(
+                master,
+                saved.cols,
+                saved.rows,
+                saved.shell_pid,
+                shell_end(saved.shell_pid),
+            )
+            .map_err(|error| HolderError::Restore {
+                reason: format!("the pane of session {}: {error}", session.summary.id),
+            })?;
+            let id = session.summary.id.clone();
+            let mut children = std::collections::BTreeMap::new();
+            for saved in &mut session.children {
+                let child = ChildEntry::import(saved);
+                // SAFETY: as above, for the two pipes of the child.
+                unsafe { self.resume_child(&id, saved, &child)? };
+                children.insert(child.summary.id.clone(), child);
+            }
+            let (handle, inbox) = pane::channels();
+            let pane_id = session.pane.pane;
+            self.table().insert(SessionEntry {
+                summary: session.summary,
+                pane_id,
+                pane: handle,
+                clients: session.clients,
+                children,
+            });
+            let holder = Arc::downgrade(self);
+            let leaving = id.clone();
+            let facts = PaneFacts {
+                session: id,
+                pane: pane_id,
+                scrollback_lines,
+            };
+            let mut saved = session.pane;
+            tokio::spawn(async move {
+                pane::run_restored(pane, facts, inbox, &mut saved, move || {
+                    remove_session(&holder, &leaving);
+                })
+                .await;
+            });
+        }
+        for mut saved in ephemeral {
+            let child = ChildEntry::import(&mut saved.child);
+            // SAFETY: as above, for the two pipes of the child.
+            unsafe { self.resume_child(&saved.session, &saved.child, &child)? };
+            self.table().add_ephemeral(saved.session, child);
+        }
+        for mut saved in orphans {
+            let child = ChildEntry::import(&mut saved);
+            // SAFETY: as above, for the two pipes of the child.
+            unsafe { self.resume_child(&saved.summary.session, &saved, &child)? };
+            self.table().add_orphan(child);
+        }
+        Ok(())
+    }
+
+    /// Run one exec child of a holder state document on, when it runs.
+    ///
+    /// The job takes the two pipes and reaps the shell itself. A
+    /// descriptor of a streamed connection closes.
+    ///
+    /// # Safety
+    ///
+    /// As [`Holder::import_state`]: each descriptor number of `saved` names
+    /// an open descriptor of this process that no other value owns.
+    unsafe fn resume_child(
+        self: &Arc<Self>,
+        session: &str,
+        saved: &ChildState,
+        child: &ChildEntry,
+    ) -> Result<(), HolderError> {
+        if let Some(fd) = saved.exec_fd {
+            // SAFETY: the caller owns the descriptor. The drop closes it.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        let Some(running) = saved.running.filter(|_| saved.summary.end.is_none()) else {
+            return Ok(());
+        };
+        // SAFETY: the caller owns both descriptors, and nothing else holds
+        // them.
+        let (stdout, stderr) = unsafe {
+            (
+                OwnedFd::from_raw_fd(running.stdout_fd),
+                OwnedFd::from_raw_fd(running.stderr_fd),
+            )
+        };
+        let job = Job::adopt(saved.summary.pid, running.pgid, stdout, stderr).map_err(|error| {
+            HolderError::Restore {
+                reason: format!("the exec child {}: {error}", saved.summary.id),
+            }
+        })?;
+        job::spawn_job(
+            Arc::clone(self),
+            session.to_string(),
+            saved.summary.id.clone(),
+            job,
+            child.stop.clone(),
+            child.result.clone(),
+            child.ended.clone(),
+        );
+        Ok(())
     }
 
     /// Write keys to the pane of the session that a selector names.
@@ -1922,6 +2120,27 @@ pub enum HolderError {
     /// descriptors.
     #[error("the holder start cannot close the inherited descriptors: {0}")]
     Descriptors(#[source] SpawnError),
+
+    /// A part of the holder state document does not load.
+    #[error("the holder state does not load: {reason}")]
+    Restore {
+        /// The part and the cause. It names IDs alone, and no screen
+        /// content.
+        reason: String,
+    },
+}
+
+/// The descriptors of the holder itself, for the holder state document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptDescriptors {
+    /// Whether the listening socket came from systemd.
+    pub activated: bool,
+    /// The listening socket.
+    pub listener_fd: RawFd,
+    /// The holder lock.
+    pub lock_fd: RawFd,
+    /// The connection of the restart request.
+    pub request_fd: RawFd,
 }
 
 impl HolderError {
@@ -5851,5 +6070,199 @@ mod tests {
         }
         assert!(children.is_empty(), "the record is gone: {children:?}");
         assert_eq!(holder.table().end_record_count(), 0);
+    }
+
+    /// The state of a holder moves through the document to a new holder.
+    ///
+    /// The old holder runs two sessions. One has an attached creator, a
+    /// screen with scrollback, and an asynchronous child that ended with
+    /// code 7. Its result waits, and its end record waits for a
+    /// confirmation. The export goes through the encode and the load. A
+    /// copy of each master end then stands for the descriptors of the
+    /// exec, and the old holder closes its own ends. The new holder takes
+    /// the document. It lists the same sessions, keeps the end record, and
+    /// gives the kept result once. Its next handle, pane ID, and client ID
+    /// come after those of the old holder. Its panes show the same screen
+    /// and scrollback, and keys reach the same shell.
+    ///
+    /// Falsification: let `SessionTable::import` skip the handle counters.
+    /// The next child of the session then gets `work:1` again, and that
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_holder_state_moves_to_a_new_holder() {
+        use std::os::fd::AsRawFd;
+        let old = Holder::for_tests();
+        let mut creator = TestClient::create(&old, "work", (80, 24)).await;
+        start(&old, "spare");
+        creator
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"i=0; while [ $i -lt 30 ]; do echo row$i; i=$((i+1)); done; echo end-$((6*7))\r"
+                    .to_vec(),
+            })
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("end-42") {
+            let message = tokio::time::timeout_at(deadline, socket::read_msg(&mut creator.stream))
+                .await
+                .expect("the output must come")
+                .expect("the connection must stay open");
+            if let SessionMsg::Output { data, .. } = message {
+                seen.extend_from_slice(&data);
+            }
+        }
+        let queued = exec(&old, "work", true, "printf kept; exit 7").await;
+        assert!(
+            matches!(&queued[..], [SessionMsg::ExecQueued { handle, .. }] if handle == "work:1"),
+            "{queued:?}"
+        );
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                old.table().end_record_count() == 1
+            })
+            .await,
+            "the child ends"
+        );
+        // The prompt follows the output. The shell then waits for keys.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let listed = old.list();
+        let last_client = old.last_client.load(Ordering::Relaxed);
+
+        let files: Vec<std::fs::File> = (0..3)
+            .map(|_| std::fs::File::open("/dev/null").expect("the null device must open"))
+            .collect();
+        let kept = KeptDescriptors {
+            activated: false,
+            listener_fd: files[0].as_raw_fd(),
+            lock_fd: files[1].as_raw_fd(),
+            request_fd: files[2].as_raw_fd(),
+        };
+        let document = old.export_state(&kept).await;
+        assert_eq!(document.sessions.len(), 2);
+        assert_eq!(document.table.handles.get("work"), Some(&1));
+        assert_eq!(document.table.last_pane, 2);
+        assert_eq!(document.table.ended.len(), 1);
+        assert_eq!(document.last_client, last_client);
+        let mut buffer = document
+            .encode()
+            .expect("the document must encode")
+            .to_vec();
+        let mut loaded = StateDocument::load(&mut buffer).expect("the document must load");
+        assert_eq!(loaded, document);
+
+        // The copies stand for the descriptors that the exec keeps.
+        for session in &mut loaded.sessions {
+            // SAFETY: the number names a live master end of the old
+            // holder. `F_DUPFD_CLOEXEC` reads no memory of this process.
+            let copy = unsafe { libc::fcntl(session.pane.master_fd, libc::F_DUPFD_CLOEXEC, 3) };
+            assert!(copy >= 3, "the copy of the master end");
+            session.pane.master_fd = copy;
+        }
+        let pids: Vec<u32> = loaded.sessions.iter().map(|s| s.pane.shell_pid).collect();
+        old.close_all().await;
+
+        let new = Holder::for_tests();
+        let mut reapers = Vec::new();
+        // SAFETY: each master number is a copy that nothing else owns. The
+        // document names no running child.
+        unsafe {
+            new.import_state(loaded, |_| {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                reapers.push(sender);
+                receiver
+            })
+        }
+        .expect("the new holder must take the document");
+        assert_eq!(reapers.len(), 2, "one reaper report per shell");
+        assert_eq!(new.list(), listed, "the same sessions");
+        assert_eq!(new.table().end_record_count(), 1, "the end record waits");
+
+        let read = ask(
+            &new,
+            &SessionMsg::ExecResult {
+                handle: "work:1".to_string(),
+                controller: None,
+            },
+        )
+        .await;
+        assert_eq!(outputs(&read).0, b"kept".to_vec(), "the kept result");
+        assert_eq!(
+            read.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(7),
+                signal: None
+            })
+        );
+        let next = exec(&new, "work", true, "true").await;
+        assert!(
+            matches!(&next[..], [SessionMsg::ExecQueued { handle, .. }] if handle == "work:2"),
+            "no handle number comes twice: {next:?}"
+        );
+        let third = new
+            .create_session(NewSession::for_tests(Some("third")))
+            .expect("the session must start");
+        assert_eq!(third.pane, 3, "no pane ID comes twice");
+        assert!(new.next_client() > last_client, "no client ID comes twice");
+
+        let again = new.export_state(&kept).await;
+        assert_eq!(again.sessions.len(), 3);
+        for before in &document.sessions {
+            let after = again
+                .sessions
+                .iter()
+                .find(|after| after.summary.id == before.summary.id)
+                .expect("the session moved");
+            assert_eq!(after.summary, before.summary);
+            assert_eq!(after.pane.snapshot, before.pane.snapshot, "the same screen");
+            assert_eq!(
+                after.pane.history, before.pane.history,
+                "the same scrollback"
+            );
+            assert_eq!(after.pane.scrolled, before.pane.scrolled);
+            assert_eq!(after.pane.shell_pid, before.pane.shell_pid);
+        }
+        let work = document
+            .sessions
+            .iter()
+            .find(|session| session.summary.name == "work")
+            .expect("the work session");
+        assert!(
+            work.pane.history.len() >= 7,
+            "{} lines",
+            work.pane.history.len()
+        );
+        assert_eq!(work.clients.len(), 1, "the creator");
+        assert_eq!(work.pane.slots.len(), 1, "the slot of the creator");
+
+        let mut client = TestClient::attach(&new, "work", false, (80, 24)).await;
+        client
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"echo moved-$((40+2))\r".to_vec(),
+            })
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("moved-42") {
+            let message = tokio::time::timeout_at(deadline, socket::read_msg(&mut client.stream))
+                .await
+                .expect("the output must come")
+                .expect("the connection must stay open");
+            if let SessionMsg::Output { data, .. } = message {
+                seen.extend_from_slice(&data);
+            }
+        }
+        new.close_all().await;
+        drop(reapers);
+        for pid in pids {
+            let gone = wait_until(Duration::from_secs(10), || {
+                let id = libc::pid_t::try_from(pid).unwrap_or(0);
+                // SAFETY: `kill` with signal 0 sends nothing.
+                unsafe { libc::kill(id, 0) != 0 }
+            })
+            .await;
+            assert!(gone, "shell {pid} ends at the hang up");
+        }
     }
 }

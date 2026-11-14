@@ -47,6 +47,7 @@ use tokio::sync::mpsc;
 use crate::holder::job::{EndCell, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
 use crate::holder::socket::{SESSION_CHANGED_VERSION, WATCH_LAGGED_VERSION};
+use crate::holder::state::{ChildState, EphemeralState, RunningChild, TableState};
 use crate::session_msg::{
     self, ChildEnd, ChildSummary, ClientInfo, ERR_HOLDER_LOST, ERR_NAME_IN_USE,
     ERR_RESOURCE_EXHAUSTED, ERR_WATCH_LAGGED, ID_SELECTOR_PREFIX, SessionMsg, SessionMsgError,
@@ -125,6 +126,71 @@ pub(crate) struct ChildEntry {
     pub result: Option<Arc<ResultCell>>,
     /// The end of the child, for a `child_stop`.
     pub ended: EndCell,
+    /// The process group and the pipe descriptors of the child while it
+    /// runs, for the holder state document. The job owns the pipes.
+    pub running: Option<RunningChild>,
+}
+
+impl ChildEntry {
+    /// Copy the child for the holder state document.
+    ///
+    /// A child whose end is known holds no process and no pipe. The
+    /// connection of a synchronous child is not in the copy (see
+    /// [`ChildState::exec_fd`]).
+    fn export(&self) -> ChildState {
+        ChildState {
+            summary: self.summary.clone(),
+            running: self.running.filter(|_| self.summary.end.is_none()),
+            result: self.result.as_ref().map(|cell| cell.export()),
+            exec_fd: None,
+        }
+    }
+
+    /// Build a child from the holder state document.
+    ///
+    /// The child gets a new ask for its end. A child whose end is known
+    /// gets that end in its end cell. Its result blocks move out of
+    /// `saved` with no copy.
+    pub(crate) fn import(saved: &mut ChildState) -> Self {
+        let ended = EndCell::new();
+        if let Some(end) = saved.summary.end {
+            ended.record(end);
+        }
+        Self {
+            summary: saved.summary.clone(),
+            stop: StopSignal::new(),
+            result: saved.result.as_mut().map(ResultCell::import),
+            ended,
+            running: saved.running,
+        }
+    }
+}
+
+/// The parts of the session table for the holder state document.
+#[derive(Debug)]
+pub(crate) struct TableExport {
+    /// The counters and the end records.
+    pub table: TableState,
+    /// The terminal sessions, in the order of their IDs.
+    pub sessions: Vec<SessionExport>,
+    /// The ephemeral sessions, each with its one child.
+    pub ephemeral: Vec<EphemeralState>,
+    /// The running exec children whose session ended.
+    pub orphans: Vec<ChildState>,
+}
+
+/// One terminal session of a [`TableExport`]. The pane task gives the
+/// state of its pane.
+#[derive(Debug)]
+pub(crate) struct SessionExport {
+    /// The fields that a list answer shows.
+    pub summary: SessionSummary,
+    /// The attached clients, in the order of their attach.
+    pub clients: Vec<ClientInfo>,
+    /// The channels of the pane task.
+    pub pane: PaneHandle,
+    /// The exec children, in the order of their IDs.
+    pub children: Vec<ChildState>,
 }
 
 impl SessionEntry {
@@ -204,6 +270,66 @@ impl SessionTable {
     /// Build an empty table.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Copy every part of the table for the holder state document.
+    ///
+    /// The copy holds the handle counters, the last pane ID, the end
+    /// records, every session with its clients and its children, the
+    /// ephemeral sessions, and the orphans. The watchers stay out: each
+    /// watch feed opens again after the restart. The reservations stay out
+    /// too: each start ends before the export.
+    pub fn export(&self) -> TableExport {
+        let sessions = self
+            .sessions
+            .values()
+            .map(|entry| SessionExport {
+                summary: entry.summary.clone(),
+                clients: entry.clients.clone(),
+                pane: entry.pane.clone(),
+                children: entry.children.values().map(ChildEntry::export).collect(),
+            })
+            .collect();
+        let ephemeral = self
+            .ephemeral
+            .iter()
+            .map(|(session, child)| EphemeralState {
+                session: session.clone(),
+                child: child.export(),
+            })
+            .collect();
+        TableExport {
+            table: TableState {
+                handles: self
+                    .handles
+                    .iter()
+                    .map(|(name, n)| (name.clone(), *n))
+                    .collect(),
+                last_pane: self.last_pane,
+                ended: self.ended.clone(),
+            },
+            sessions,
+            ephemeral,
+            orphans: self.orphans.values().map(ChildEntry::export).collect(),
+        }
+    }
+
+    /// Take the counters and the end records of the holder state
+    /// document.
+    ///
+    /// No ID, handle number, or pane ID of the old image then comes again.
+    /// The sessions and the children follow with [`SessionTable::insert`],
+    /// [`SessionTable::add_ephemeral`], and [`SessionTable::add_orphan`].
+    pub fn import(&mut self, saved: TableState) {
+        self.handles = saved.handles.into_iter().collect();
+        self.last_pane = saved.last_pane;
+        self.ended = saved.ended;
+    }
+
+    /// Add one running exec child whose session ended, from the holder
+    /// state document.
+    pub fn add_orphan(&mut self, child: ChildEntry) {
+        self.orphans.insert(child.summary.id.clone(), child);
     }
 
     /// The number of sessions.

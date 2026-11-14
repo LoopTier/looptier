@@ -30,15 +30,17 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use lptr_grid::PaneGrid;
+use lptr_grid::{HistoryLine, PaneGrid};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::Instant;
+use zeroize::Zeroize;
 
 use crate::holder::pty::{self, StartError};
+use crate::holder::state::{HistoryState, PaneState, SlotState};
 use crate::session_msg::{
-    self, Cursor, MAX_DATA_BYTES, PaneProgram, SessionMsg, ShellEnd, SizeTooLarge, SnapshotHead,
-    check_pane_size, split_scrollback, split_snapshot,
+    self, ClientKind, Cursor, MAX_DATA_BYTES, PaneProgram, SessionMsg, ShellEnd, SizeTooLarge,
+    SnapshotHead, check_pane_size, split_scrollback, split_snapshot,
 };
 
 /// A watch of the end of the shell of one pane.
@@ -107,13 +109,46 @@ pub(crate) fn channels() -> (PaneHandle, PaneInbox) {
     )
 }
 
+/// The end of an adopted shell, as the reaper of a restart reports it.
+///
+/// The value is nothing while the shell runs. It becomes the exit status
+/// of the shell when the reaper reaps it.
+pub type AdoptedEnd = watch::Receiver<Option<ExitStatus>>;
+
+/// The shell of one pane.
+#[derive(Debug)]
+pub enum PaneShell {
+    /// A shell that this image started.
+    Spawned(tokio::process::Child),
+    /// A shell of the image before a restart in place. It is still a
+    /// child of this process, and the reaper of the restart reports its
+    /// end.
+    Adopted(AdoptedEnd),
+}
+
+impl PaneShell {
+    /// Wait until the shell ends.
+    ///
+    /// The call is cancel safe. An adopted shell whose reaper is gone
+    /// gives an error.
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self {
+            Self::Spawned(child) => child.wait().await,
+            Self::Adopted(end) => match end.wait_for(Option::is_some).await {
+                Ok(seen) => (*seen).ok_or_else(|| io::Error::other("no shell status")),
+                Err(_) => Err(io::Error::other("the reaper of the shell is gone")),
+            },
+        }
+    }
+}
+
 /// One pane: the master end of a pty and the shell in it.
 #[derive(Debug)]
 pub struct Pane {
     /// The master end of the pty and the size.
     io: PaneIo,
     /// The shell child.
-    child: tokio::process::Child,
+    child: PaneShell,
     /// The process ID of the shell.
     shell_pid: u32,
 }
@@ -176,7 +211,41 @@ impl Pane {
             .ok_or_else(|| StartError::ResourceExhausted(io::Error::other("no shell pid")))?;
         Ok(Self {
             io: PaneIo { master, cols, rows },
-            child,
+            child: PaneShell::Spawned(child),
+            shell_pid,
+        })
+    }
+
+    /// Take one pane of the image before a restart in place: the adopted
+    /// form.
+    ///
+    /// `master` is the master end of its pty, and `shell_pid` is its
+    /// shell. The reaper of the restart reports the end of the shell on
+    /// `end`. The pane sets the saved size again, so the pty and the grid
+    /// agree. The master end becomes non-blocking, and it registers with
+    /// the reactor.
+    pub fn adopt(
+        master: OwnedFd,
+        cols: u16,
+        rows: u16,
+        shell_pid: u32,
+        end: AdoptedEnd,
+    ) -> Result<Self, StartError> {
+        check_pane_size(cols, rows)?;
+        pty::set_nonblocking(&master).map_err(StartError::PtyUnavailable)?;
+        let master = register(master)?;
+        let mut io = PaneIo {
+            master,
+            cols: 0,
+            rows: 0,
+        };
+        io.resize(cols, rows).map_err(|error| match error {
+            ResizeError::Size(size) => StartError::from(size),
+            ResizeError::Io(error) => StartError::PtyUnavailable(error),
+        })?;
+        Ok(Self {
+            io,
+            child: PaneShell::Adopted(end),
             shell_pid,
         })
     }
@@ -216,16 +285,17 @@ impl Pane {
     /// Close the pty and keep the shell child.
     ///
     /// The master end closes here. The kernel then hangs up the pty, and
-    /// the shell gets SIGHUP. The caller reaps the child that it gets
+    /// the shell gets SIGHUP. The caller waits for the shell that it gets
     /// back.
-    pub fn close(self) -> tokio::process::Child {
+    pub fn close(self) -> PaneShell {
         drop(self.io);
         self.child
     }
 
-    /// Take the two parts of the pane: the pty end and the shell child.
-    fn into_parts(self) -> (PaneIo, tokio::process::Child) {
-        (self.io, self.child)
+    /// Take the three parts of the pane: the pty end, the shell child, and
+    /// the process ID of the shell.
+    fn into_parts(self) -> (PaneIo, PaneShell, u32) {
+        (self.io, self.child, self.shell_pid)
     }
 }
 
@@ -615,6 +685,15 @@ pub(crate) enum PaneCmd {
         /// The client ID.
         id: u32,
     },
+    /// Copy the state of the pane for a restart in place.
+    ///
+    /// The answer holds the grid, the scrollback, the output and the keys
+    /// that wait, and the client slots. The pane goes on unchanged. A pane
+    /// that ended gives no answer.
+    Export {
+        /// The answer.
+        done: oneshot::Sender<PaneState>,
+    },
     /// Close the pty.
     ///
     /// The answer comes after the close, when the session left the table.
@@ -674,6 +753,8 @@ struct PaneTask {
     facts: PaneFacts,
     /// The pty end and the size.
     io: PaneIo,
+    /// The process ID of the shell.
+    shell_pid: u32,
     /// The pane grid.
     grid: PaneGrid,
     /// The output that waits for the rest of a UTF-8 character.
@@ -691,23 +772,55 @@ struct PaneTask {
 /// The task calls `on_end` when the pane leaves. That is after the last
 /// events of the clients, and before it reaps a shell after a close.
 pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: impl FnOnce()) {
-    let PaneInbox {
-        mut commands,
-        mut keys,
-    } = inbox;
-    let (io, mut child) = pane.into_parts();
-    let (shell_end, shell_watch) = watch::channel(None);
+    let (io, child, shell_pid) = pane.into_parts();
     let (cols, rows) = io.size();
     let grid = PaneGrid::new(cols, rows, facts.scrollback_lines);
-    let mut task = PaneTask {
+    let task = PaneTask {
         facts,
         io,
+        shell_pid,
         grid,
         pending: Vec::new(),
         input: Vec::new(),
         clients: Vec::new(),
         next_order: 0,
     };
+    run_task(task, child, inbox, on_end).await;
+}
+
+/// Run the task of one pane from the holder state document, after a
+/// restart in place.
+///
+/// The pane is the adopted form (see [`Pane::adopt`]). The grid takes the
+/// saved snapshot first, then the saved scrollback lines with their wrap
+/// flags. The output and the keys that waited move into the task. The
+/// copies of the screen text in `saved` are wiped. The client slots stay
+/// in `saved`: a client takes its slot back when it attaches again.
+/// The task then runs as [`run`] does.
+pub(crate) async fn run_restored(
+    pane: Pane,
+    facts: PaneFacts,
+    inbox: PaneInbox,
+    saved: &mut PaneState,
+    on_end: impl FnOnce(),
+) {
+    let (io, child, shell_pid) = pane.into_parts();
+    let task = PaneTask::restored(facts, io, shell_pid, saved);
+    run_task(task, child, inbox, on_end).await;
+}
+
+/// The loop of one pane task.
+async fn run_task(
+    mut task: PaneTask,
+    mut child: PaneShell,
+    inbox: PaneInbox,
+    on_end: impl FnOnce(),
+) {
+    let PaneInbox {
+        mut commands,
+        mut keys,
+    } = inbox;
+    let (shell_end, shell_watch) = watch::channel(None);
     let mut buf = vec![0u8; MAX_DATA_BYTES];
     let mut output_open = true;
     let mut keys_open = true;
@@ -873,6 +986,89 @@ fn push_end(queue: &ClientQueue, facts: &PaneFacts, end: PaneEnd) {
 }
 
 impl PaneTask {
+    /// Build the task of a pane from its saved state.
+    ///
+    /// The grid takes the saved size of the pty, the snapshot, and then the
+    /// scrollback lines. The snapshot holds no query, so its replies go
+    /// nowhere. The scrollback text moves out of `saved` and is wiped after
+    /// the load. The output and the keys that waited move out with no
+    /// copy.
+    fn restored(facts: PaneFacts, io: PaneIo, shell_pid: u32, saved: &mut PaneState) -> Self {
+        let (cols, rows) = io.size();
+        let mut grid = PaneGrid::new(cols, rows, facts.scrollback_lines);
+        let _ = grid.feed(saved.snapshot.as_slice());
+        let mut lines: Vec<HistoryLine> = saved
+            .history
+            .iter_mut()
+            .map(|line| HistoryLine {
+                wrapped: line.wrapped,
+                text: line.text.take(),
+            })
+            .collect();
+        grid.load_history(
+            &lines,
+            usize::try_from(saved.scrolled).unwrap_or(usize::MAX),
+        );
+        for line in &mut lines {
+            line.text.zeroize();
+        }
+        Self {
+            facts,
+            io,
+            shell_pid,
+            grid,
+            pending: saved.pending.take(),
+            input: saved.input.take(),
+            clients: Vec::new(),
+            next_order: saved.next_order,
+        }
+    }
+
+    /// Copy the state of the pane for the holder state document.
+    ///
+    /// The pane keeps its own state: a restart that fails goes on with it.
+    fn export(&self) -> PaneState {
+        let (cols, rows) = self.io.size();
+        let history = self
+            .grid
+            .history()
+            .into_iter()
+            .map(|line| HistoryState {
+                wrapped: line.wrapped,
+                text: line.text.into(),
+            })
+            .collect();
+        let slots = self
+            .clients
+            .iter()
+            .map(|client| SlotState {
+                client: client.id,
+                kind: if client.control {
+                    ClientKind::Control
+                } else {
+                    ClientKind::Interactive
+                },
+                size: client.size,
+                order: client.order,
+                paused: client.paused,
+            })
+            .collect();
+        PaneState {
+            pane: self.facts.pane,
+            master_fd: self.io.master.get_ref().as_raw_fd(),
+            shell_pid: self.shell_pid,
+            cols,
+            rows,
+            snapshot: self.grid.snapshot().data.into(),
+            history,
+            scrolled: u64::try_from(self.grid.history_scrolled()).unwrap_or(u64::MAX),
+            pending: self.pending.as_slice().into(),
+            input: self.input.as_slice().into(),
+            slots,
+            next_order: self.next_order,
+        }
+    }
+
     /// Feed output of the shell into the grid and to the clients.
     fn output(&mut self, bytes: &[u8]) {
         let replies = self.grid.feed(bytes);
@@ -1010,6 +1206,9 @@ impl PaneTask {
                     let queue = Arc::clone(&self.clients[index].queue);
                     self.send_snapshot(&queue);
                 }
+            }
+            PaneCmd::Export { done } => {
+                let _ = done.send(self.export());
             }
             // The loop of the task handles the close, so no close comes
             // here. The answer drops, and the caller reads a gone pane.
@@ -1578,7 +1777,9 @@ mod tests {
         match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
             Ok(status) => status.expect("the wait must pass"),
             Err(_) => {
-                let _ = child.start_kill();
+                if let PaneShell::Spawned(child) = &mut child {
+                    let _ = child.start_kill();
+                }
                 let _ = child.wait().await;
                 panic!("the shell must end after the hang up");
             }
@@ -1848,5 +2049,276 @@ mod tests {
             "the start must fail: {started:?}"
         );
         assert_eq!(pty::tests::spawn_count(), before, "no shell started");
+    }
+
+    /// Collect the output of a client queue until `needle` shows, with a
+    /// bound.
+    async fn output_until(queue: &ClientQueue, needle: &str) -> String {
+        let mut seen = Vec::new();
+        let found = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(body) = queue.next().await {
+                if let Ok(SessionMsg::Output { data, .. }) = session_msg::decode(&body) {
+                    seen.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&seen).contains(needle) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        let text = String::from_utf8_lossy(&seen).into_owned();
+        assert_eq!(found, Ok(true), "the output must show {needle:?}: {text:?}");
+        text
+    }
+
+    /// Ask one pane task for its state.
+    async fn export_of(handle: &PaneHandle) -> PaneState {
+        let (done, answer) = oneshot::channel();
+        handle
+            .commands
+            .send(PaneCmd::Export { done })
+            .await
+            .expect("the pane must take the export");
+        tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the export must answer")
+            .expect("the pane must answer the export")
+    }
+
+    /// A pane moves to a new task in the adopted form and keeps its
+    /// screen, its scrollback, its counters, and its shell.
+    ///
+    /// A shell prints 40 lines and a red mark. The export holds the
+    /// client slot, the grid, and 17 or more scrollback lines. A copy of
+    /// the master end then goes to a pane of the adopted form, and the old
+    /// task closes its own end. The shell gets no hang up: the copy keeps
+    /// the pty open. The new task gives the same snapshot, the same
+    /// scrollback with its wrap flags, and the same counters. Keys to the
+    /// new task reach the same shell.
+    ///
+    /// Falsification: let `PaneTask::restored` skip the load of the
+    /// scrollback. The scrollback of the new task is then empty, and that
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pane_moves_to_the_adopted_form() {
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let pane =
+            Pane::start(Path::new("/bin/sh"), dir.path(), 80, 24).expect("the pane must start");
+        let shell_pid = pane.shell_pid();
+        let (handle, inbox) = channels();
+        let facts = PaneFacts {
+            session: "moved".to_string(),
+            pane: 1,
+            scrollback_lines: 100,
+        };
+        let old = tokio::spawn(run(pane, facts.clone(), inbox, || {}));
+        let queue = ClientQueue::new();
+        handle
+            .commands
+            .send(late_attach(Arc::clone(&queue)))
+            .await
+            .expect("the attach must go");
+        handle
+            .keys
+            .send(
+                b"i=0; while [ $i -lt 40 ]; do echo line$i; i=$((i+1)); done; \
+                  printf '\\033[31mred\\033[m %s\\n' mark\r"
+                    .to_vec(),
+            )
+            .await
+            .expect("the keys must go");
+        output_until(&queue, "red\x1b[m mark").await;
+        // The prompt follows the mark. The shell then waits for keys.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let saved = export_of(&handle).await;
+        assert_eq!(saved.pane, 1);
+        assert_eq!(saved.shell_pid, shell_pid);
+        assert_eq!((saved.cols, saved.rows), (80, 24));
+        assert_eq!(
+            saved.slots,
+            vec![SlotState {
+                client: 1,
+                kind: ClientKind::Interactive,
+                size: Some((80, 24)),
+                order: 0,
+                paused: false,
+            }]
+        );
+        assert_eq!(saved.next_order, 1);
+        assert!(saved.history.len() >= 17, "{} lines", saved.history.len());
+        assert_eq!(saved.scrolled, saved.history.len() as u64);
+
+        use std::os::fd::FromRawFd;
+        // SAFETY: the number names the live master end of the old task.
+        // `F_DUPFD_CLOEXEC` reads no memory of this process.
+        let copy = unsafe { libc::fcntl(saved.master_fd, libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(copy >= 3, "the copy of the master end");
+        // SAFETY: `fcntl` gave a new descriptor that nothing else owns.
+        let copy = unsafe { OwnedFd::from_raw_fd(copy) };
+        let (done, _closed) = oneshot::channel();
+        handle
+            .commands
+            .send(PaneCmd::Close { done, lost: false })
+            .await
+            .expect("the close must go");
+        // The shell runs on: the copy holds the pty open.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(process_runs(shell_pid), "the shell got no hang up");
+
+        let (end_tx, end_rx) = watch::channel(None);
+        let adopted = Pane::adopt(copy, saved.cols, saved.rows, saved.shell_pid, end_rx)
+            .expect("the pane must adopt the master end");
+        let (new_handle, new_inbox) = channels();
+        let mut moved = saved.clone();
+        let new = tokio::spawn(async move {
+            run_restored(adopted, facts, new_inbox, &mut moved, || {}).await;
+            moved
+        });
+        let restored = export_of(&new_handle).await;
+        assert_eq!(restored.snapshot, saved.snapshot, "the same screen");
+        assert_eq!(restored.history, saved.history, "the same scrollback");
+        assert_eq!(restored.scrolled, saved.scrolled);
+        assert_eq!(restored.pending, saved.pending);
+        assert_eq!(restored.input, saved.input);
+        assert_eq!(
+            restored.next_order, saved.next_order,
+            "no order comes twice"
+        );
+        assert_eq!(restored.shell_pid, shell_pid);
+        assert!(
+            restored.slots.is_empty(),
+            "a client takes its slot back later"
+        );
+
+        let queue = ClientQueue::new();
+        new_handle
+            .commands
+            .send(late_attach(Arc::clone(&queue)))
+            .await
+            .expect("the attach must go");
+        new_handle
+            .keys
+            .send(b"echo after-$((40+2))\r".to_vec())
+            .await
+            .expect("the keys must go");
+        output_until(&queue, "after-42").await;
+
+        let (done, _closed) = oneshot::channel();
+        new_handle
+            .commands
+            .send(PaneCmd::Close { done, lost: false })
+            .await
+            .expect("the close must go");
+        drop((handle, new_handle, end_tx));
+        let moved = tokio::time::timeout(Duration::from_secs(10), new)
+            .await
+            .expect("the new task must end")
+            .expect("the new task must not panic");
+        assert!(
+            moved.history.iter().all(|line| line.text.is_empty()),
+            "the text moved out"
+        );
+        tokio::time::timeout(Duration::from_secs(10), old)
+            .await
+            .expect("the old task must end")
+            .expect("the old task must not panic");
+        assert!(
+            wait_for(Duration::from_secs(10), || !process_runs(shell_pid)).await,
+            "the shell ends at the hang up"
+        );
+    }
+
+    /// An adopted pane ends with the status that the reaper reports.
+    ///
+    /// The pty has no shell, and its slave end is closed. The reaper then
+    /// reports code 7. The client gets `pane_exit` with code 7 and
+    /// `session_exit`, and its queue closes.
+    ///
+    /// Falsification: let `PaneShell::wait` of the adopted form answer an
+    /// error. The pane then ends as closed, the client gets no
+    /// `pane_exit`, and that assertion goes RED.
+    #[tokio::test]
+    async fn an_adopted_pane_ends_with_the_reported_status() {
+        use std::os::unix::process::ExitStatusExt;
+        let opened = pty::open_pty(80, 24).expect("the pty must open");
+        drop(opened.slave);
+        let (end_tx, end_rx) = watch::channel(None);
+        let pane = Pane::adopt(opened.master, 80, 24, 4242, end_rx).expect("the pane must adopt");
+        assert_eq!(pane.shell_pid(), 4242);
+        let (handle, inbox) = channels();
+        let facts = PaneFacts {
+            session: "late".to_string(),
+            pane: 1,
+            scrollback_lines: 100,
+        };
+        let task = tokio::spawn(run(pane, facts, inbox, || {}));
+        let queue = ClientQueue::new();
+        handle
+            .commands
+            .send(late_attach(Arc::clone(&queue)))
+            .await
+            .expect("the attach must go");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        end_tx.send_replace(Some(ExitStatus::from_raw(7 << 8)));
+        let mut messages = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(body) = queue.next().await {
+                if let Ok(message) = session_msg::decode(&body) {
+                    messages.push(message);
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the queue must close: {messages:?}");
+        assert!(
+            messages.contains(&SessionMsg::PaneExit {
+                pane: 1,
+                code: Some(7),
+                signal: None,
+            }),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                SessionMsg::SessionExit { reason, .. } if reason == "shell_exit"
+            )),
+            "{messages:?}"
+        );
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task must end")
+            .expect("the task must not panic");
+    }
+
+    /// Report whether a process of this ID runs and is no zombie.
+    fn process_runs(pid: u32) -> bool {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = status
+            .rsplit(") ")
+            .next()
+            .and_then(|rest| rest.chars().next());
+        if cfg!(target_os = "linux") {
+            return matches!(state, Some(state) if state != 'Z' && state != 'X');
+        }
+        let Ok(id) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: `kill` with signal 0 sends nothing and touches no memory.
+        unsafe { libc::kill(id, 0) == 0 }
+    }
+
+    /// Wait until `ready` holds, with a bound.
+    async fn wait_for(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        while tokio::time::Instant::now() < deadline {
+            if ready() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ready()
     }
 }

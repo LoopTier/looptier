@@ -440,19 +440,42 @@ pub enum SpawnError {
 /// SIGKILL is the only signal of a drop. A drop runs no await, so it
 /// cannot wait for a grace. An owner that ends a command in order
 /// sends SIGTERM first and reads the status with [`GroupGuard::reap`].
+///
+/// After a restart in place, the guard holds the shell of the image
+/// before the exec by its process ID: the adopted form. The shell is
+/// still a child of this process (execve(2) keeps the process ID), so
+/// the guard reaps it with `waitpid(2)` itself.
 #[derive(Debug)]
 pub struct GroupGuard {
     /// The shell of the command, while no owner read its status.
-    child: Option<Child>,
+    leader: Option<Leader>,
     /// The process group of the command. The shell leads it.
     pgid: i32,
+}
+
+/// The shell that leads the group of one command.
+#[derive(Debug)]
+enum Leader {
+    /// A shell that this image started.
+    Spawned(Child),
+    /// A shell of the image before a restart in place, by its process ID.
+    Adopted(u32),
 }
 
 impl GroupGuard {
     /// Hold one started command.
     pub(crate) fn new(child: Child, pgid: i32) -> Self {
         Self {
-            child: Some(child),
+            leader: Some(Leader::Spawned(child)),
+            pgid,
+        }
+    }
+
+    /// Hold one command of the image before a restart in place: the
+    /// process ID of its shell and its process group.
+    pub(crate) fn adopt(pid: u32, pgid: i32) -> Self {
+        Self {
+            leader: Some(Leader::Adopted(pid)),
             pgid,
         }
     }
@@ -467,27 +490,70 @@ impl GroupGuard {
     /// without a child, and a failed read, both give the failure code
     /// 1. Every command therefore carries one status.
     pub async fn reap(&mut self) -> ExecEnd {
-        let Some(mut child) = self.child.take() else {
-            return ExecEnd::Code(1);
-        };
-        match child.wait().await {
-            Ok(status) => ExecEnd::from_status(status),
-            Err(_) => ExecEnd::Code(1),
+        match self.leader.take() {
+            None => ExecEnd::Code(1),
+            Some(Leader::Spawned(mut child)) => match child.wait().await {
+                Ok(status) => ExecEnd::from_status(status),
+                Err(_) => ExecEnd::Code(1),
+            },
+            Some(Leader::Adopted(pid)) => reap_adopted(pid).await,
         }
     }
 }
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        if self.child.is_none() {
+        let Some(leader) = self.leader.take() else {
             return;
-        }
+        };
         // The owner of this command is gone. The shell still stands,
         // so the operating system still holds the group ID. Every
         // process of the group therefore meets this signal, and no
         // group of another owner reads it.
         let _ = signal_group(self.pgid, libc::SIGKILL);
-        // The child handle drops here. It ends the shell and reaps it.
+        // A spawned shell: the child handle drops here. It ends the
+        // shell and reaps it. An adopted shell: a task of the runtime
+        // reaps it. Without a runtime, the reaper of the restart reaps
+        // it.
+        if let Leader::Adopted(pid) = leader
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(reap_adopted(pid));
+        }
+    }
+}
+
+/// Wait until an adopted shell ends, then reap it.
+///
+/// The wait leaves the shell unreaped until it ended (see
+/// [`wait_leader_end`]). The reap then reads its status at once. A shell
+/// that no `waitpid(2)` reports gives the failure code 1.
+async fn reap_adopted(pid: u32) -> ExecEnd {
+    wait_leader_end(pid).await;
+    match reap_now(pid) {
+        Some(status) => ExecEnd::from_status(status),
+        None => ExecEnd::Code(1),
+    }
+}
+
+/// Reap one child of this process that ended, by its process ID.
+///
+/// The call never blocks. The answer is the status of the child, or
+/// nothing when no ended child has this ID.
+pub(crate) fn reap_now(pid: u32) -> Option<ExitStatus> {
+    let id = libc::pid_t::try_from(pid).ok()?;
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `status` is a live local of the shape that `waitpid`
+        // writes. The call touches no other memory of this process.
+        let answer = unsafe { libc::waitpid(id, &mut status, libc::WNOHANG) };
+        if answer == id {
+            return Some(ExitStatus::from_raw(status));
+        }
+        if answer == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return None;
     }
 }
 

@@ -20,6 +20,7 @@
 //! [`ResultCell`] until one read or the end of its terminal session.
 
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,6 +33,7 @@ use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 
 use crate::holder::pty::{PANE_COLORTERM, PANE_TERM};
+use crate::holder::state::{BlockState, ResultPhase, ResultState as SavedResult, RunningChild};
 use crate::holder::{Holder, error, send, socket};
 use crate::session_msg::{
     ChildEnd, ControllerInfo, ERR_RESOURCE_EXHAUSTED, ERR_RESULT_NOT_FOUND, ERR_SPAWN_FAILED,
@@ -204,6 +206,41 @@ impl Job {
     pub(crate) fn pid(&self) -> u32 {
         self.pid
     }
+
+    /// Take one child of the image before a restart in place.
+    ///
+    /// The shell `pid` leads the process group `pgid`, and it is still a
+    /// child of this process. `stdout` and `stderr` are the read ends of
+    /// its two pipes. The job reaps the shell itself (see
+    /// [`GroupGuard::adopt`]). The pipes become non-blocking.
+    pub(crate) fn adopt(
+        pid: u32,
+        pgid: i32,
+        stdout: OwnedFd,
+        stderr: OwnedFd,
+    ) -> Result<Self, JobError> {
+        let stdout = ChildStdout::from_std(std::process::ChildStdout::from(stdout))
+            .map_err(JobError::Start)?;
+        let stderr = ChildStderr::from_std(std::process::ChildStderr::from(stderr))
+            .map_err(JobError::Start)?;
+        Ok(Self {
+            guard: GroupGuard::adopt(pid, pgid),
+            stdout,
+            stderr,
+            pid,
+            pgid,
+        })
+    }
+
+    /// The process group and the pipe descriptors of the child, for the
+    /// holder state document.
+    pub(crate) fn running_state(&self) -> RunningChild {
+        RunningChild {
+            pgid: self.pgid,
+            stdout_fd: self.stdout.as_raw_fd(),
+            stderr_fd: self.stderr.as_raw_fd(),
+        }
+    }
 }
 
 /// The ask for the end of one child.
@@ -348,6 +385,49 @@ impl ResultCell {
         if let Some(blocks) = self.blocks().as_mut() {
             *blocks = taken;
         }
+    }
+
+    /// Copy the result for the holder state document.
+    ///
+    /// The cell keeps its own output: a restart that fails goes on with
+    /// it. The copy wipes itself at its drop.
+    pub(crate) fn export(&self) -> SavedResult {
+        let blocks = self.blocks().as_ref().map(|blocks| {
+            blocks
+                .iter()
+                .map(|(fd, data)| BlockState {
+                    fd: *fd,
+                    data: data.as_slice().into(),
+                })
+                .collect()
+        });
+        let state = match *self.state.borrow() {
+            ResultState::Running => ResultPhase::Running,
+            ResultState::Ended(end) => ResultPhase::Ended(end),
+            ResultState::Gone => ResultPhase::Gone,
+        };
+        SavedResult { blocks, state }
+    }
+
+    /// Build the result of a child from the holder state document.
+    ///
+    /// The blocks move out of the document with no copy.
+    pub(crate) fn import(saved: &mut SavedResult) -> Arc<Self> {
+        let blocks = saved.blocks.as_mut().map(|blocks| {
+            blocks
+                .iter_mut()
+                .map(|block| (block.fd, block.data.take()))
+                .collect()
+        });
+        let state = match saved.state {
+            ResultPhase::Running => ResultState::Running,
+            ResultPhase::Ended(end) => ResultState::Ended(end),
+            ResultPhase::Gone => ResultState::Gone,
+        };
+        Arc::new(Self {
+            blocks: Mutex::new(blocks),
+            state: watch::channel(state).0,
+        })
     }
 
     /// The number of bytes that the cell keeps, for a test.
@@ -629,17 +709,15 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
         ended,
     } = started;
     if let (Some(handle), Some(cell)) = (handle, result) {
-        let task_holder = Arc::clone(&holder);
-        let task_session = session.clone();
-        let task_id = id.clone();
-        tokio::spawn(async move {
-            let end = run(job, Output::Keep(Arc::clone(&cell)), &stop).await;
-            // The registry mirror learns the end first. A reader that
-            // wakes at the end then finds the registry in its last state.
-            task_holder.child_ended(&task_session, &task_id, end);
-            ended.record(end);
-            cell.finish(end);
-        });
+        spawn_job(
+            Arc::clone(&holder),
+            session,
+            id.clone(),
+            job,
+            stop,
+            Some(cell),
+            ended,
+        );
         send(&mut stream, &SessionMsg::ExecQueued { id, handle }).await;
         return;
     }
@@ -665,6 +743,35 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
     watcher.abort();
     // The writer sends the last messages, then the connection closes.
     let _ = writer_task.await;
+}
+
+/// Run one child in a task of its own until its end, and record the end.
+///
+/// The output goes into `result`. A child without a result has no
+/// Controller: its stream is gone, so the group rule ends it at once (see
+/// [`run`]). The registry mirror learns the end first. A reader that wakes
+/// at the end then finds the registry in its last state.
+pub(crate) fn spawn_job(
+    holder: Arc<Holder>,
+    session: String,
+    id: String,
+    job: Job,
+    stop: StopSignal,
+    result: Option<Arc<ResultCell>>,
+    ended: EndCell,
+) {
+    tokio::spawn(async move {
+        let output = match &result {
+            Some(cell) => Output::Keep(Arc::clone(cell)),
+            None => Output::Stream(mpsc::channel(1).0),
+        };
+        let end = run(job, output, &stop).await;
+        holder.child_ended(&session, &id, end);
+        ended.record(end);
+        if let Some(cell) = result {
+            cell.finish(end);
+        }
+    });
 }
 
 /// Send the messages of one synchronous exec on its connection, in order.
@@ -1052,5 +1159,105 @@ pub(crate) mod tests {
         cell.finish(end);
         assert_eq!(*cell.subscribe().borrow(), ResultState::Gone);
         assert_eq!(cell.kept_bytes(), 0, "the result is gone");
+    }
+
+    /// A child of the image before a restart runs on in the adopted form.
+    ///
+    /// The case starts a shell as a plain child of this process, as the
+    /// old image did, in its own process group and with two pipes. The
+    /// job takes the pipes and the process ID. The output reaches the
+    /// result, the end is code 7, and the job reaps the shell itself.
+    ///
+    /// Falsification: let the reap of an adopted shell skip `waitpid`. The
+    /// shell then stays a zombie that a second reap still finds, and that
+    /// assertion goes RED.
+    #[tokio::test]
+    async fn an_adopted_child_runs_to_its_end() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo out; echo err >&2; sleep 0.3; exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("the child must start");
+        let pid = child.id();
+        let stdout: OwnedFd = child.stdout.take().expect("the output pipe").into();
+        let stderr: OwnedFd = child.stderr.take().expect("the error pipe").into();
+        // The plain handle neither waits for nor ends the child at its drop.
+        drop(child);
+        let pgid = i32::try_from(pid).expect("the process ID fits");
+        let job = Job::adopt(pid, pgid, stdout, stderr).expect("the job must adopt the child");
+        assert_eq!(job.pid(), pid);
+        let running = job.running_state();
+        assert_eq!(running.pgid, pgid);
+        assert!(running.stdout_fd >= 3 && running.stderr_fd >= 3);
+        let cell = ResultCell::new();
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            run(job, Output::Keep(Arc::clone(&cell)), &StopSignal::new()),
+        )
+        .await
+        .expect("the adopted child must end");
+        assert_eq!(end, ChildEnd::Code(7));
+        let blocks = cell.take_blocks();
+        let kept = |fd: u8| -> Vec<u8> {
+            blocks
+                .iter()
+                .filter(|(at, _)| *at == fd)
+                .flat_map(|(_, data)| data.clone())
+                .collect()
+        };
+        assert_eq!(kept(FD_STDOUT), b"out\n".to_vec());
+        assert_eq!(kept(FD_STDERR), b"err\n".to_vec());
+        assert_eq!(
+            crate::spawn::reap_now(pid),
+            None,
+            "the job reaped the shell"
+        );
+    }
+
+    /// A kept result moves through the holder state document.
+    ///
+    /// The export copies the blocks and the state, and the cell keeps its
+    /// own. The import moves the blocks out of the document with no copy.
+    /// The new cell holds the same bytes in the same order, with the same
+    /// end.
+    #[test]
+    fn a_result_moves_through_the_document() {
+        let cell = ResultCell::new();
+        let big: Vec<u8> = (0..70_000_u32).map(|n| (n % 251) as u8).collect();
+        cell.push(FD_STDOUT, big.clone());
+        cell.push(FD_STDERR, b"warning".to_vec());
+        cell.finish(ChildEnd::Code(3));
+        let mut saved = cell.export();
+        assert_eq!(saved.state, ResultPhase::Ended(ChildEnd::Code(3)));
+        assert_eq!(cell.kept_bytes(), 70_007, "the cell keeps its own output");
+        let imported = ResultCell::import(&mut saved);
+        assert!(
+            saved
+                .blocks
+                .as_ref()
+                .is_some_and(|blocks| blocks.iter().all(|block| block.data.is_empty())),
+            "the blocks moved out"
+        );
+        assert_eq!(
+            *imported.subscribe().borrow(),
+            ResultState::Ended(ChildEnd::Code(3))
+        );
+        assert_eq!(
+            imported.take_blocks(),
+            vec![(FD_STDOUT, big), (FD_STDERR, b"warning".to_vec())]
+        );
+
+        let gone = ResultCell::new();
+        gone.drop_result();
+        let mut saved = gone.export();
+        assert_eq!(saved.blocks, None);
+        assert_eq!(saved.state, ResultPhase::Gone);
+        let imported = ResultCell::import(&mut saved);
+        assert_eq!(*imported.subscribe().borrow(), ResultState::Gone);
+        assert_eq!(imported.kept_bytes(), 0);
     }
 }
