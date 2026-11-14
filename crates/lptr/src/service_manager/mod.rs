@@ -26,6 +26,14 @@ pub mod systemd;
 /// The name of the managed unit on Linux.
 pub const UNIT_NAME: &str = "lptr.service";
 
+/// The name of the socket unit of the session holder on Linux.
+pub const HOLDER_SOCKET_UNIT: &str = "lptr-holder.socket";
+
+/// The name of the service unit of the session holder on Linux.
+///
+/// The socket unit of the same name starts it (systemd.socket(5)).
+pub const HOLDER_SERVICE_UNIT: &str = "lptr-holder.service";
+
 /// The bound for the first `service_info` answer after a managed start.
 pub const START_WAIT: Duration = Duration::from_secs(15);
 
@@ -92,6 +100,13 @@ pub enum ManagerError {
         /// The `state` word of the last `print`, such as `SIGTERMed`.
         state: Option<String>,
     },
+    /// The holder units cannot take over the session holder. The code is
+    /// `manager_failed`, and the detail names the cause.
+    #[error("the holder units cannot start: {}", detail.word())]
+    HolderUnits {
+        /// The cause.
+        detail: HolderUnitsDetail,
+    },
     /// The platform has no manager implementation yet.
     #[error("the service manager of this platform is not supported")]
     Unsupported,
@@ -140,6 +155,27 @@ impl std::fmt::Display for IoOperation {
     }
 }
 
+/// The cause of a [`ManagerError::HolderUnits`] failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HolderUnitsDetail {
+    /// A holder of the old unit form still held the holder lock at the
+    /// bound of the wait after its stop.
+    HolderLock,
+    /// The socket path does not fit `sun_path`: 107 bytes and a closing
+    /// zero (unix(7)). The value is the path.
+    SocketPath(PathBuf),
+}
+
+impl HolderUnitsDetail {
+    /// The detail word of the specification.
+    pub fn word(&self) -> &'static str {
+        match self {
+            HolderUnitsDetail::HolderLock => "holder_lock",
+            HolderUnitsDetail::SocketPath(_) => "socket_path",
+        }
+    }
+}
+
 /// The host condition that a `no_user_manager` refusal names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCondition {
@@ -160,9 +196,9 @@ impl ManagerError {
             ManagerError::NotInstalled => "not_installed",
             ManagerError::SessionsOpen { .. } => "sessions_open",
             ManagerError::SessionsUnknown => "sessions_unknown",
-            ManagerError::ManagerFailed { .. } | ManagerError::BootoutPastBound { .. } => {
-                "manager_failed"
-            }
+            ManagerError::ManagerFailed { .. }
+            | ManagerError::BootoutPastBound { .. }
+            | ManagerError::HolderUnits { .. } => "manager_failed",
             ManagerError::Unsupported => "unsupported",
             ManagerError::NoHome => "no_home",
             ManagerError::ToolMissing(_) => "tool_missing",
