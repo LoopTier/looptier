@@ -740,8 +740,13 @@ mod tests {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
             .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
         let (feeds, scripts) = mpsc::unbounded_channel();
         tokio::spawn(async move {
+            let _lock = lock;
             while let Ok((mut connection, _)) = listener.accept().await {
                 let feeds = feeds.clone();
                 tokio::spawn(async move {
@@ -1716,7 +1721,12 @@ mod tests {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
             .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
         tokio::spawn(async move {
+            let _lock = lock;
             while let Ok((mut connection, _)) = listener.accept().await {
                 let bodies = bodies.clone();
                 tokio::spawn(async move {
@@ -1992,7 +2002,12 @@ mod tests {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
             .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
         tokio::spawn(async move {
+            let _lock = lock;
             while let Ok((connection, _)) = listener.accept().await {
                 tokio::spawn(serve(connection));
             }
@@ -2084,7 +2099,7 @@ mod tests {
     /// A holder of a range that does not meet needs a restart.
     ///
     /// The mirror holds session A, and the holder state reads `running`. The
-    /// holder answers the `hello` with the range 4..=4 and keeps the
+    /// holder answers the `hello` with the range 5..=5 and keeps the
     /// connection open. The connect of the mirror fails on the version. The
     /// call answers that no feed runs. The holder state reads
     /// `needs_restart`, and the mirror keeps its row.
@@ -2100,7 +2115,7 @@ mod tests {
         let mirror = HolderMirror::new(Arc::clone(&processes), data_dir.clone());
         earlier_feed(&processes);
         bare_holder(&data_dir, |mut connection| async move {
-            let range = socket::VersionRange { min: 4, max: 4 };
+            let range = socket::VersionRange { min: 5, max: 5 };
             let _ = socket::exchange_hello(&mut connection, range).await;
             std::future::pending::<()>().await;
         });
@@ -2390,11 +2405,16 @@ mod tests {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
             .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
         let count = Arc::new(AtomicUsize::new(0));
         let answer = Arc::new(AtomicBool::new(false));
         let accepted = Arc::clone(&count);
         let switch = Arc::clone(&answer);
         tokio::spawn(async move {
+            let _lock = lock;
             while let Ok((mut connection, _)) = listener.accept().await {
                 let accepted = Arc::clone(&accepted);
                 let answers = switch.load(Ordering::SeqCst);

@@ -205,6 +205,40 @@ pub fn take_lock(data_dir: &Path) -> Result<Option<HolderLock>, HolderError> {
     }
 }
 
+/// Report whether a holder holds the lock of a data directory.
+///
+/// The call takes the lock in shared mode for an instant and gives it
+/// back. A free lock means that no holder runs, so a caller can answer
+/// "no holder" with no connect. Under a socket unit, a connect starts a
+/// holder, so every connect that must not start one tests the lock first.
+///
+/// A missing lock file is a free lock. The call never creates the file.
+/// The shared lock and the exclusive lock of [`take_lock`] are both
+/// `flock(2)` locks on Linux and on macOS, so the two calls exclude each
+/// other also inside one process.
+pub fn lock_held(data_dir: &Path) -> Result<bool, HolderError> {
+    let path = lock_path(data_dir);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(HolderError::Io {
+                context: format!("open the holder lock {}", path.display()),
+                source,
+            });
+        }
+    };
+    match file.try_lock_shared() {
+        // The close of the file gives the shared lock back.
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(source)) => Err(HolderError::Io {
+            context: format!("test the holder lock {}", path.display()),
+            source,
+        }),
+    }
+}
+
 /// Bind the holder socket and set its mode to 0600.
 ///
 /// The call removes a stale socket file first. The lock argument proves

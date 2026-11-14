@@ -3392,8 +3392,13 @@ mod tests {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
             .expect("the socket must bind");
+        // A connect reaches only a holder that holds the lock.
+        let lock = socket::take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
         let (closed_tx, closed_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
+            let _lock = lock;
             // The relay brings the mirror up to date before an attach. The
             // holder of the test closes that feed at once. The mirror then
             // reads no holder, and the relay connection follows.

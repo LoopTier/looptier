@@ -1354,7 +1354,7 @@ async fn new_of_an_agent_that_ends_at_once_exits_0() {
 /// Agent sessions.
 ///
 /// `task-1` runs, and its row reads `running`. A second holder with the
-/// range 4 to 4 then takes the path of the holder socket. The first
+/// range 5 to 5 then takes the path of the holder socket. The first
 /// holder runs on, and the Service keeps its feed. Each new connect meets
 /// the second holder. `agent session attach` under a pty exits 1. Its
 /// line says that the holder runs a version without Agent sessions, and
@@ -1377,7 +1377,7 @@ async fn an_attach_under_a_holder_of_another_version_gives_the_agent_line() {
 
     let side = bench.folder("side");
     let home = bench.root.path().join("home");
-    let _second = HomeHolder::start(&side, &home, Some("4-4"));
+    let _second = HomeHolder::start(&side, &home, Some("5-5"));
     std::fs::rename(socket_path(&side), socket_path(bench.fixture.target.dir()))
         .expect("the second holder takes the socket path");
     let row = bench.row("task-1").await.expect("the row");
@@ -1486,7 +1486,7 @@ async fn a_holder_that_does_not_start_names_no_terminal_session() {
 /// A holder of another protocol range gives the restart line of the
 /// Agent sessions.
 ///
-/// The holder of the Target offers the range 4 to 4, so the ranges do
+/// The holder of the Target offers the range 5 to 5, so the ranges do
 /// not meet. `agent session list` of the Controller exits 0 and prints
 /// one line. The line says that the session holder of the target point
 /// runs another version. It names the restart of the holder and Agent
@@ -1498,7 +1498,7 @@ async fn a_holder_that_does_not_start_names_no_terminal_session() {
 /// case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_holder_of_another_range_gives_the_agent_restart_line() {
-    let bench = Bench::start_with_range(Some("4-4")).await;
+    let bench = Bench::start_with_range(Some("5-5")).await;
     let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
     let prefix = bench.prefix();
     let listed = bench

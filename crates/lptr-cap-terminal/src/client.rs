@@ -130,11 +130,28 @@ pub enum InputError {
 
 /// Connect to the running holder of a data directory.
 ///
-/// The call starts no holder. A missing socket and a socket without a
-/// listener both give [`HolderError::NotRunning`]. The call checks that
-/// the holder runs as the user of this process, then runs the `hello`
-/// exchange.
+/// The call starts no holder. It tests the holder lock first: a free lock
+/// gives [`HolderError::NotRunning`] with no connect. Under a socket unit
+/// a connect would start a holder, so the test keeps every caller of this
+/// call from a start. A missing socket and a socket without a listener
+/// give the same error. The call checks that the holder runs as the user
+/// of this process, then runs the `hello` exchange.
 pub async fn connect(data_dir: &Path) -> Result<HolderConnection, HolderError> {
+    if !socket::lock_held(data_dir)? {
+        return Err(HolderError::NotRunning {
+            path: socket::socket_path(data_dir),
+        });
+    }
+    connect_socket(data_dir).await
+}
+
+/// Connect to the holder socket of a data directory, with no lock test.
+///
+/// Under a socket unit, this connect starts the holder: systemd holds the
+/// listening socket, and it starts the holder at the first connect. A
+/// caller that may start a holder uses this call. A missing socket and a
+/// socket without a listener give [`HolderError::NotRunning`].
+pub async fn connect_socket(data_dir: &Path) -> Result<HolderConnection, HolderError> {
     let path = socket::socket_path(data_dir);
     let stream = match UnixStream::connect(&path).await {
         Ok(stream) => stream,
@@ -185,7 +202,10 @@ pub async fn connect_or_start(
     data_dir: &Path,
     exe: &Path,
 ) -> Result<HolderConnection, HolderError> {
-    match connect(data_dir).await {
+    // The call may start a holder, so it needs no lock test. The test
+    // would also take the shared lock while the started holder takes
+    // its lock, and that holder would then exit.
+    match connect_socket(data_dir).await {
         Err(HolderError::NotRunning { .. }) => {}
         other => return other,
     }
@@ -193,7 +213,7 @@ pub async fn connect_or_start(
     let mut retried = false;
     let deadline = Instant::now() + START_BOUND;
     loop {
-        match connect(data_dir).await {
+        match connect_socket(data_dir).await {
             Err(HolderError::NotRunning { .. }) if Instant::now() < deadline => {
                 if !retried && exited.try_recv().is_ok() {
                     retried = true;
@@ -291,6 +311,63 @@ fn start(data_dir: &Path, exe: &Path) -> Result<oneshot::Receiver<ExitStatus>, H
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A free lock gives `NotRunning` with no connect.
+    ///
+    /// A listening socket at `holder.sock` counts its accepts, as a socket
+    /// unit with no holder does. No process holds the holder lock. The
+    /// call gives `NotRunning`, and the socket counts zero accepts. With
+    /// the lock held by a holder of the test, the same call connects. A
+    /// lock file with no holder reads as free, and so does a missing one.
+    ///
+    /// Falsification: drop the lock test of `connect`. The connect then
+    /// reaches the socket, and the accept count goes RED.
+    #[tokio::test]
+    async fn a_free_lock_gives_not_running_with_no_connect() {
+        use crate::holder::socket::{lock_held, socket_path, take_lock};
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let data_dir = dir.path();
+        assert!(
+            !lock_held(data_dir).expect("the test must run"),
+            "no lock file"
+        );
+        let listener =
+            tokio::net::UnixListener::bind(socket_path(data_dir)).expect("the socket must bind");
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = socket::exchange_hello(&mut stream, HOLDER_PROTOCOL).await;
+            }
+        });
+
+        // A lock file that no holder holds is a free lock.
+        drop(take_lock(data_dir).expect("the lock must open"));
+        let error = connect(data_dir).await.expect_err("no holder runs");
+        assert!(
+            matches!(error, HolderError::NotRunning { .. }),
+            "the free lock gives not running: {error}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the call never reaches the socket"
+        );
+
+        let lock = take_lock(data_dir)
+            .expect("the lock must open")
+            .expect("no other holder runs");
+        assert!(lock_held(data_dir).expect("the test must run"));
+        let connection = connect(data_dir)
+            .await
+            .expect("the held lock lets the connect pass");
+        assert_eq!(connection.version(), HOLDER_PROTOCOL.max);
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(lock);
+        server.abort();
+    }
 
     /// A started holder that ends while no socket answers gets one more
     /// start.
