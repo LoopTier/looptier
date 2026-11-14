@@ -547,3 +547,98 @@ fn agent_session_help_comes_from_the_catalog() {
         assert!(file_agent.contains(&line), "{key}: {line}: {file_agent}");
     }
 }
+
+/// The help of the `holder` group and of its two actions comes from the
+/// catalog, also under an unsupported locale.
+///
+/// `holder --help` lists `restart` and `stop` with their catalog
+/// summaries. It lists no hidden action: no `run` line and no `formats`
+/// line. The help of each action holds its summary, the help of
+/// `--force` and of `--dry-run`, and one example line. `--dry-run` with
+/// `--force` is a usage error with exit code 2 on both actions.
+///
+/// Falsification: let `localize_help` in `main.rs` skip the `holder`
+/// group. The summaries then come from the doc comments, and the
+/// assertions go RED.
+#[test]
+fn holder_help_comes_from_the_catalog() {
+    let tmp = TempDir::new().expect("a data directory");
+    let cat = lptr::i18n::Catalog::english();
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let run = |args: &[&str]| {
+        lptr_cmd(tmp.path())
+            .env("LANG", "fi_FI.UTF-8")
+            .env("LC_ALL", "fi_FI.UTF-8")
+            .args(args)
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("the command must run")
+    };
+    let group = run(&["holder", "--help"]);
+    assert_eq!(group.status.code(), Some(0), "the group help exits 0");
+    let text = String::from_utf8_lossy(&group.stdout).into_owned();
+    let help = flat(&text);
+    for key in [
+        "msg-holder-help",
+        "msg-holder-restart-help",
+        "msg-holder-stop-help",
+    ] {
+        let about = flat(&cat.get(key));
+        assert!(help.contains(&about), "{key}: {about}: {help}");
+    }
+    let actions: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|line| !line.starts_with(' ') && !line.starts_with('-'))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(
+        actions,
+        ["restart", "stop", "help"],
+        "the group lists the two actions and no hidden one: {text}"
+    );
+    assert_eq!(help.matches("Example:").count(), 1, "one example: {help}");
+
+    for (action, keys) in [
+        (
+            "restart",
+            [
+                "msg-holder-restart-help",
+                "msg-holder-restart-force-help",
+                "msg-holder-restart-dry-run-help",
+            ],
+        ),
+        (
+            "stop",
+            [
+                "msg-holder-stop-help",
+                "msg-holder-stop-force-help",
+                "msg-holder-stop-dry-run-help",
+            ],
+        ),
+    ] {
+        let output = run(&["holder", action, "--help"]);
+        assert_eq!(output.status.code(), Some(0), "{action}: the help exits 0");
+        let help = flat(&String::from_utf8_lossy(&output.stdout));
+        for key in keys {
+            let text = flat(&cat.get(key));
+            assert!(help.contains(&text), "{action}: {key}: {text}: {help}");
+        }
+        assert_eq!(
+            help.matches("Example: `lptr holder").count(),
+            1,
+            "{action}: one example line: {help}"
+        );
+        assert!(
+            help.contains("[<point>]") && help.contains("--network <name>"),
+            "{action}: the optional Point and the network flag: {help}"
+        );
+
+        let both = run(&["holder", action, "--dry-run", "--force"]);
+        assert_eq!(
+            both.status.code(),
+            Some(2),
+            "{action}: --dry-run with --force is a usage error"
+        );
+    }
+}

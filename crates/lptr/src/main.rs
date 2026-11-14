@@ -110,13 +110,17 @@ enum Command {
         /// typed fields of `add` and `set` take room.
         action: Box<commands::agent::AgentAction>,
     },
-    /// Run the session holder of this Point.
+    /// Restart or stop the session holder of a Point.
     ///
-    /// The Service starts the holder at the first request that needs
-    /// one. The holder keeps the terminal sessions alive across a restart
-    /// of the Service. The help output hides the command.
-    #[command(hide = true)]
-    Holder,
+    /// Without an action, the command runs the session holder of this
+    /// Point. The Service of an earlier build starts the holder in that
+    /// form. The help texts come from the catalog (`localize_help`).
+    ///
+    /// Example: `lptr holder restart`.
+    Holder {
+        #[command(subcommand)]
+        action: Option<HolderAction>,
+    },
     /// Removed. Use `control` instead.
     ///
     /// The group stays parseable so an old script gets the hint and not
@@ -150,6 +154,66 @@ const RETIRED_CONTROL_GROUP: &str = concat!("pa", "ir");
 ///
 /// The two parts keep the retired command word out of the source text.
 const RETIRED_GRANT_GROUP: &str = concat!("acc", "ess");
+
+/// The actions of the `holder` group.
+///
+/// The help texts of `restart` and `stop` come from the catalog
+/// (`localize_holder_help`). `run` and `formats` serve the Service and
+/// the state check, and the help output hides them.
+#[derive(Subcommand)]
+enum HolderAction {
+    /// Move the session holder of a Point to the installed binary in
+    /// place.
+    #[command(
+        override_usage = "lptr holder restart [<point>] [--network <name>] [--force | --dry-run]"
+    )]
+    Restart {
+        /// The Point (prefix or full Device ID).
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        /// When a check fails, stop the old holder and end its sessions.
+        #[arg(long)]
+        force: bool,
+        /// Run the checks of the restart only, and change nothing.
+        #[arg(long, conflicts_with = "force")]
+        dry_run: bool,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
+    /// Stop the session holder of a Point and end its sessions.
+    #[command(
+        override_usage = "lptr holder stop [<point>] [--network <name>] [--force | --dry-run]"
+    )]
+    Stop {
+        /// The Point (prefix or full Device ID).
+        #[arg(value_name = "point", num_args = 0..=1)]
+        point: Vec<String>,
+        /// End the open sessions with the holder.
+        #[arg(long)]
+        force: bool,
+        /// List the sessions that the stop ends, and stop nothing.
+        #[arg(long, conflicts_with = "force")]
+        dry_run: bool,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
+    /// Run the session holder of this Point.
+    ///
+    /// With `--resume-fd` and `--keeper-pid`, the new image of a restart
+    /// loads the saved state of the old image.
+    #[command(hide = true)]
+    Run {
+        /// The read end of the pipe of the saved state.
+        #[arg(long, requires = "keeper_pid")]
+        resume_fd: Option<i32>,
+        /// The process ID of the state keeper.
+        #[arg(long, requires = "resume_fd")]
+        keeper_pid: Option<i32>,
+    },
+    /// Print the state formats and the holder range of this binary.
+    #[command(hide = true)]
+    Formats,
+}
 
 #[derive(Subcommand)]
 enum ProcessAction {
@@ -1196,6 +1260,9 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
         if group.get_name() == "agent" {
             return commands::agent::localize_help(group, cat);
         }
+        if group.get_name() == "holder" {
+            return localize_holder_help(group, cat);
+        }
         if group.get_name() == "file" {
             return group.mut_subcommands(|action| match action.get_name() {
                 "agent" => localize_file_agent_help(action, cat),
@@ -1213,6 +1280,47 @@ fn localize_help(command: clap::Command, cat: &Catalog) -> clap::Command {
             "run" => localize_run_help(action, cat),
             "logs" => localize_logs_help(action, cat),
             _ => action,
+        })
+    })
+}
+
+/// Set the help texts of the `holder` group from the catalog.
+///
+/// The group and its two visible actions get their summary and an
+/// example line. The flags of each action get their help.
+fn localize_holder_help(group: clap::Command, cat: &Catalog) -> clap::Command {
+    let group = set_about(
+        group,
+        cat,
+        cat.get("msg-holder-help"),
+        "`lptr holder restart`",
+    );
+    group.mut_subcommands(|action| {
+        let (about, example, force, dry_run) = match action.get_name() {
+            "restart" => (
+                "msg-holder-restart-help",
+                "`lptr holder restart <point> --dry-run`",
+                "msg-holder-restart-force-help",
+                "msg-holder-restart-dry-run-help",
+            ),
+            "stop" => (
+                "msg-holder-stop-help",
+                "`lptr holder stop <point> --dry-run`",
+                "msg-holder-stop-force-help",
+                "msg-holder-stop-dry-run-help",
+            ),
+            _ => return action,
+        };
+        let action = set_about(action, cat, cat.get(about), example);
+        action.mut_args(|arg| {
+            let key = match arg.get_id().as_str() {
+                "point" => "msg-agent-point-help",
+                "network" => "msg-agent-network-help",
+                "force" => force,
+                "dry_run" => dry_run,
+                _ => return arg,
+            };
+            arg.help(cat.get(key))
         })
     })
 }
@@ -1953,7 +2061,7 @@ fn main() {
                 )
             }
         },
-        Command::Holder => cmd_holder(&cat, &data_dir),
+        Command::Holder { action } => cmd_holder_group(&cat, &data_dir, action),
         Command::Status { json, watch: true } => cmd_watch(
             &cat,
             &data_dir,
@@ -3141,6 +3249,93 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
             commands::status::print_status(cat, &status);
         }
         Ok(())
+    })
+}
+
+/// `lptr holder [<action>]`: run, restart, or stop the session holder.
+///
+/// No action and `run` without `--resume-fd` run the holder of the data
+/// directory. This build cannot load a saved state, and it reads no
+/// state format. A resume and `formats` thus end with one error line
+/// and exit code 1, so the state check of a restart fails. `restart`
+/// and `stop` send their IPC command to the Service.
+fn cmd_holder_group(
+    cat: &Catalog,
+    data_dir: &Path,
+    action: Option<HolderAction>,
+) -> Result<(), CliError> {
+    match action {
+        None
+        | Some(HolderAction::Run {
+            resume_fd: None, ..
+        }) => cmd_holder(cat, data_dir),
+        Some(HolderAction::Run { .. }) => {
+            eprintln!(
+                "{}: this build cannot resume a saved holder state",
+                cat.error_prefix()
+            );
+            process::exit(EXIT_CODE_ERROR);
+        }
+        Some(HolderAction::Formats) => {
+            eprintln!(
+                "{}: this build reads no saved holder state",
+                cat.error_prefix()
+            );
+            process::exit(EXIT_CODE_ERROR);
+        }
+        Some(HolderAction::Restart {
+            point,
+            force,
+            dry_run,
+            network,
+        }) => {
+            let params = encode_body(&lptr_ipc::HolderRestartParams {
+                point: point.into_iter().next(),
+                force,
+                dry_run,
+                only_other_build: false,
+                network: network.network,
+            })
+            .ok();
+            cmd_holder_ipc(
+                cat,
+                data_dir,
+                lptr_ipc::CMD_HOLDER_RESTART,
+                params.as_deref(),
+            )
+        }
+        Some(HolderAction::Stop {
+            point,
+            force,
+            dry_run,
+            network,
+        }) => {
+            let params = encode_body(&lptr_ipc::HolderStopParams {
+                point: point.into_iter().next(),
+                force,
+                dry_run,
+                network: network.network,
+            })
+            .ok();
+            cmd_holder_ipc(cat, data_dir, lptr_ipc::CMD_HOLDER_STOP, params.as_deref())
+        }
+    }
+}
+
+/// Send one holder command to the Service.
+///
+/// The Service of this build does not serve the holder commands yet, so
+/// it answers `unknown_command`, and the error line follows. This command
+/// line has no result lines yet. A final with a result is thus a
+/// protocol error.
+fn cmd_holder_ipc(
+    cat: &Catalog,
+    data_dir: &Path,
+    cmd: &'static str,
+    params: Option<&[u8]>,
+) -> Result<(), CliError> {
+    cmd_ipc_with_params(cat, data_dir, cmd, params.unwrap_or(&[]), |_| {
+        Err(format!("{cmd}: this command line reads no result yet"))
     })
 }
 
