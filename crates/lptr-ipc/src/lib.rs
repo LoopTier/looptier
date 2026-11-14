@@ -640,13 +640,18 @@ pub fn decode_body<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Cod
 /// that grows. A grow frees the old buffer unwiped. A key in that string
 /// would thus stay in freed memory. No LoopTier client sends such a string.
 ///
+/// The walk also refuses a reserved additional information (28 to 30,
+/// RFC 8949 section 3). The walk cannot read past it, so a later string
+/// could hide there. Inside the first item, the decoder refuses it too.
+/// The walk also refuses both forms in bytes after the first item, which
+/// the decoder does not read. No LoopTier client sends either form.
+///
 /// The walk reads the initial bytes in their order. It skips the argument
 /// bytes and the content of each definite string, and it copies no value.
 /// The items inside an array, a map, or a tag follow their initial byte,
 /// so the walk needs no stack. It also reads bytes after the first item.
-/// The walk stops at a reserved additional information (28 to 30) and at
-/// an argument past the end. The decode refuses the bytes at that point
-/// too, and it reads no item after it.
+/// The walk stops at an argument or a string past the end. The decode
+/// refuses the bytes at that point too, and it reads no item after it.
 pub fn refuse_indefinite_strings(cbor: &[u8]) -> Result<(), CodecError> {
     let mut at = 0usize;
     while let Some(&initial) = cbor.get(at) {
@@ -664,7 +669,11 @@ pub fn refuse_indefinite_strings(cbor: &[u8]) -> Result<(), CodecError> {
             25 => 2,
             26 => 4,
             27 => 8,
-            _ => return Ok(()),
+            _ => {
+                return Err(CodecError::CborDecode {
+                    detail: format!("reserved additional information at byte {at}"),
+                });
+            }
         };
         let Some(argument) = cbor.get(at + 1..at + 1 + width) else {
             return Ok(());
@@ -5703,48 +5712,64 @@ mod tests {
         assert!(differ.is_empty(), "{differ:#?}");
     }
 
-    /// The walk refuses an indefinite-length string at any place, and it
-    /// passes every other item.
+    /// The walk refuses its two forms at any place, and it passes every
+    /// other item.
     ///
-    /// The refused rows hold the string at the top, and inside a map, an
-    /// array, and a tag. Other rows hold it after items with argument
-    /// bytes. The passed rows hold the two initial bytes inside definite
-    /// content and as argument bytes. They also hold indefinite arrays and
-    /// maps, a reserved head, and heads past the end. The frames of the encoder
-    /// pass too: it never writes an indefinite-length string.
+    /// The refused rows hold an indefinite-length string at the top, and
+    /// inside a map, an array, and a tag. Other rows hold it after items
+    /// with argument bytes. Further rows hold each reserved value, also
+    /// after the first item. Each refusal names its form. The passed rows
+    /// hold the two initial bytes inside definite content and as argument
+    /// bytes. They also hold
+    /// indefinite arrays and maps, a text of a two-byte character, and heads
+    /// past the end. The frames of the encoder pass too: it never writes a
+    /// refused form.
     ///
     /// Falsification: let the walk skip the check of the initial byte.
-    /// The refused rows then pass, and the test goes RED.
+    /// The rows of an indefinite string then pass, and the test goes RED.
     #[test]
-    fn the_walk_refuses_an_indefinite_string_alone() {
+    fn the_walk_refuses_its_two_forms_alone() {
+        const INDEFINITE: &str = "indefinite-length string";
+        const RESERVED: &str = "reserved additional information";
         let mut after_long = vec![0x82, 0x59, 0x01, 0x00];
         after_long.extend_from_slice(&[0x7f; 256]);
         after_long.extend_from_slice(&[0x7f, 0xff]);
         let mut float_then_text = vec![0x82, 0xfb];
         float_then_text.extend_from_slice(&[0x5f; 8]);
         float_then_text.extend_from_slice(&[0x7f, 0x61, 0x61, 0xff]);
-        let refused: Vec<(&str, Vec<u8>)> = vec![
-            ("bytes at the top", vec![0x5f, 0x41, 0x61, 0xff]),
-            ("text at the top", vec![0x7f, 0x61, 0x61, 0xff]),
+        let refused: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("bytes at the top", vec![0x5f, 0x41, 0x61, 0xff], INDEFINITE),
+            ("text at the top", vec![0x7f, 0x61, 0x61, 0xff], INDEFINITE),
             (
                 "text as a map value",
                 vec![0xa1, 0x61, 0x6b, 0x7f, 0x61, 0x61, 0xff],
+                INDEFINITE,
             ),
             (
                 "bytes in an indefinite array",
                 vec![0x9f, 0x01, 0x5f, 0xff, 0xff],
+                INDEFINITE,
             ),
-            ("text after a tag", vec![0xc1, 0x7f, 0xff]),
-            ("text after a double", float_then_text),
-            ("text after a long string", after_long),
-            ("text after the first item", vec![0x01, 0x7f, 0xff]),
+            ("text after a tag", vec![0xc1, 0x7f, 0xff], INDEFINITE),
+            ("text after a double", float_then_text, INDEFINITE),
+            ("text after a long string", after_long, INDEFINITE),
+            (
+                "text after the first item",
+                vec![0x01, 0x7f, 0xff],
+                INDEFINITE,
+            ),
+            ("the reserved value 28", vec![0x1c], RESERVED),
+            ("the reserved value 29", vec![0x3d], RESERVED),
+            ("the reserved value 30", vec![0xfe], RESERVED),
+            (
+                "a reserved value after the first item",
+                vec![0x01, 0x1c, 0x7f, 0xff],
+                RESERVED,
+            ),
         ];
-        for (name, cbor) in &refused {
+        for (name, cbor, form) in &refused {
             match refuse_indefinite_strings(cbor) {
-                Err(e) => assert!(
-                    e.to_string().contains("indefinite-length string"),
-                    "{name}: {e}"
-                ),
+                Err(e) => assert!(e.to_string().contains(form), "{name}: {e}"),
                 Ok(()) => panic!("{name}: the walk must refuse"),
             }
         }
@@ -5771,7 +5796,8 @@ mod tests {
             ("indefinite array and map", vec![0x9f, 0xbf, 0xff, 0xff]),
             ("a simple value of one byte", vec![0xf8, 0x7f]),
             ("a half float", vec![0xf9, 0x7f, 0x5f]),
-            ("a reserved head stops the walk", vec![0x1c, 0x7f]),
+            ("a text of a two-byte character", vec![0x62, 0xc3, 0xa9]),
+            ("a text past the end", vec![0x63, 0x61]),
             ("an argument past the end", vec![0x19, 0x01]),
             ("a string past the end", vec![0x45, 0x01]),
             ("a whole request", request),

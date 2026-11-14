@@ -244,6 +244,33 @@ fn raw_frame(payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// The params of a whole EasyTier add with [`KEY`] as the secret.
+///
+/// The network ID holds a NUL byte. The add thus passes every check of
+/// the Service, and the join refuses it before it reads the secret.
+fn whole_add_params() -> Vec<u8> {
+    encode_body(&NetworkAddParams {
+        network_type: "easytier".to_string(),
+        name: "wipe-net".to_string(),
+        secret: Some(KEY.to_string()),
+        params: Some(NetworkAddExtraParams {
+            control_server: None,
+            hostname: None,
+            network_id: Some("wipe\0net".to_string()),
+            peer: None,
+            peers: Some(vec!["tcp://127.0.0.1:9".to_string()]),
+            address: None,
+        }),
+    })
+    .expect("the params encode")
+}
+
+/// The bytes after a valid item: a reserved head, then an indefinite text.
+///
+/// The decoder reads the first item and stops, so it never reads these
+/// bytes. The walk cannot read past the reserved head.
+const RESERVED_SUFFIX: [u8; 3] = [0x1c, 0x7f, 0xff];
+
 /// A framed CBOR map of text keys, in the order of `entries`.
 fn framed_map(entries: Vec<(&str, ciborium::Value)>) -> Vec<u8> {
     let map = ciborium::Value::Map(
@@ -535,20 +562,7 @@ fn a_secret_before_a_missing_name_leaves_no_plain_copy() {
 /// count goes RED.
 #[test]
 fn the_secret_of_a_whole_add_is_wiped_at_its_release() {
-    let params = encode_body(&NetworkAddParams {
-        network_type: "easytier".to_string(),
-        name: "wipe-net".to_string(),
-        secret: Some(KEY.to_string()),
-        params: Some(NetworkAddExtraParams {
-            control_server: None,
-            hostname: None,
-            network_id: Some("wipe\0net".to_string()),
-            peer: None,
-            peers: Some(vec!["tcp://127.0.0.1:9".to_string()]),
-            address: None,
-        }),
-    })
-    .expect("the params encode");
+    let params = whole_add_params();
     let bytes = framed_request(CMD_NETWORK_ADD, params);
     assert!(holds(&bytes), "the request holds the secret");
     let served = serve_armed(bytes);
@@ -563,10 +577,10 @@ fn the_secret_of_a_whole_add_is_wiped_at_its_release() {
     assert_eq!(served.plain_frees, 0, "a freed block held the secret");
 }
 
-/// The refusal of a log line of an indefinite-length string.
-fn names_the_refusal(log: &[String]) -> bool {
+/// Whether a log line names the refusal of the frame for the `form`.
+fn names_the_refusal(log: &[String], form: &str) -> bool {
     log.iter()
-        .any(|line| line.contains("IPC connection error") && line.contains("indefinite-length"))
+        .any(|line| line.contains("IPC connection error") && line.contains(form))
 }
 
 /// Params in two chunks before a missing `v` are refused, with no plain copy.
@@ -604,7 +618,7 @@ fn chunked_params_before_a_missing_version_are_refused() {
     assert_eq!(served.plain_frees, 0, "a freed block held the key");
     assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
     assert!(
-        names_the_refusal(&served.log),
+        names_the_refusal(&served.log, "indefinite-length"),
         "the refusal: {:?}",
         served.log
     );
@@ -674,4 +688,65 @@ fn a_whole_login_with_a_chunked_key_is_refused() {
     let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
     assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
     assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// A whole request with a reserved head after it is refused.
+///
+/// The payload holds a whole login to a network that does not exist, then
+/// [`RESERVED_SUFFIX`]. The decoder would read the login and answer
+/// `unknown_network`. The server refuses the frame before the decode,
+/// closes without a reply, and logs the refusal. No freed block holds the
+/// key.
+///
+/// Falsification: let the walk return success at a reserved head. The
+/// login is then served, and the reply is `unknown_network`.
+#[test]
+fn a_request_with_a_reserved_head_after_it_is_refused() {
+    let frame = framed_request(CMD_NETWORK_LOGIN, login_params("absent"));
+    let mut payload = frame[4..].to_vec();
+    payload.extend_from_slice(&RESERVED_SUFFIX);
+    let served = serve_armed(raw_frame(&payload));
+    assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
+    assert!(
+        names_the_refusal(&served.log, "reserved additional information"),
+        "the refusal: {:?}",
+        served.log
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// Login params with a reserved head after them are refused.
+///
+/// The params hold a whole login to a network that does not exist, then
+/// [`RESERVED_SUFFIX`]. The decoder would read the login and answer
+/// `unknown_network`. The answer is `invalid_params`. No freed block
+/// holds the key.
+///
+/// Falsification: let the walk return success at a reserved head. The
+/// answer is then `unknown_network`, and the test goes RED.
+#[test]
+fn login_params_with_a_reserved_head_after_them_are_refused() {
+    let mut params = login_params("absent");
+    params.extend_from_slice(&RESERVED_SUFFIX);
+    let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
+}
+
+/// Add params with a reserved head after them are refused.
+///
+/// The params are the whole add of [`whole_add_params`], then
+/// [`RESERVED_SUFFIX`]. The decoder would read the add, and the join would
+/// answer `join_failed`. The answer is `invalid_params`. No freed block
+/// holds the secret.
+///
+/// Falsification: let the walk return success at a reserved head. The
+/// answer is then `join_failed`, and the test goes RED.
+#[test]
+fn add_params_with_a_reserved_head_after_them_are_refused() {
+    let mut params = whole_add_params();
+    params.extend_from_slice(&RESERVED_SUFFIX);
+    let served = serve_armed(framed_request(CMD_NETWORK_ADD, params));
+    assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
 }
