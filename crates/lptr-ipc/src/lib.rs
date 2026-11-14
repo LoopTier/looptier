@@ -67,7 +67,9 @@ pub const EXIT_CODE_ERROR: i32 = 1;
 /// wipes its bytes at its drop. It does so as each field arrives. A
 /// message that fails later in the decode thus drops no plain copy. The
 /// decode takes the two forms of the derived decode. They are a map with
-/// the `type` tag and an array with the tag first.
+/// the `type` tag and an array with the tag first. It refuses some odd
+/// inputs that the derived decode accepts, such as a mistyped field of
+/// the other variant. No client sends such input.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum ClientMsg {
@@ -105,8 +107,14 @@ impl<'de> Deserialize<'de> for ClientMsg {
 /// after a key field then frees a plain copy of the key. The decode here
 /// reads each byte, key, or secret field into a [`zeroize::Zeroizing`] owner when
 /// the field arrives. On success the owned buffer moves out without a
-/// copy. The accepted forms and the error texts follow the derived
-/// decode.
+/// copy.
+///
+/// The decode of the login and the add params follows the derived decode
+/// in its accepted forms and its error texts. The decode of the envelope
+/// accepts each form that a client sends, as the derived decode does. It
+/// refuses some odd inputs that the derived decode accepts, and some of
+/// its error texts differ. No client sends such input. The parity test of
+/// the envelope lists each known difference.
 mod wiped {
     use super::{ClientMsg, NetworkAddExtraParams, NetworkAddParams, NetworkLoginParams};
     use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -5139,14 +5147,37 @@ mod tests {
         )
     }
 
+    /// What the compare of one envelope case expects.
+    enum Parity {
+        /// The outcome and the error text match.
+        Same,
+        /// Both decodes fail. The derived text quotes the bad value, and
+        /// the other text does not.
+        BothFail,
+        /// A known difference: the outcome of the hand-written decode, and
+        /// the outcome of the derived decode. No client sends such input.
+        Known {
+            /// The outcome of the hand-written decode.
+            ours: &'static str,
+            /// The outcome of the derived decode.
+            derived: &'static str,
+        },
+    }
+
     /// The hand-written decode of the client envelope gives the result
-    /// of the derived decode, for good and for bad messages.
+    /// of the derived decode for each form that a client sends.
     ///
     /// The inputs cover the map form in two field orders, an unknown
     /// field, and each missing field. They also cover a duplicate field,
     /// a wrong tag, and the text, array, and long forms of the params.
-    /// The array form of the envelope is a case too. The outcome and the error text must match.
-    /// For a bad `v`, only the failure must match.
+    /// The array form of the envelope is a case too. The outcome and the
+    /// error text must match. For a bad `v`, only the failure must match.
+    ///
+    /// The hand-written decode reads the keys as identifiers, and it reads
+    /// the fields of both variants with their types. It thus refuses some
+    /// odd inputs that the derived decode accepts. Some error texts differ
+    /// too. Each known difference is a case with the outcome of each
+    /// decode. A change of either outcome makes the test RED.
     ///
     /// Falsification: let the map form of the hand-written decode accept
     /// a missing `v` as version zero. The case without `v` then decodes,
@@ -5162,14 +5193,18 @@ mod tests {
         let params = ("params", bytes(&[0xa0, 1, 2]));
         let body = ("body", bytes(&[7, 8]));
         let long = ("params", bytes(&[0x5a; 5000]));
-        let cases: Vec<(&str, V)> = vec![
+        let input = ("type", text("input"));
+        let long_key = "k".repeat(5000);
+        let mut cases: Vec<(&str, V, Parity)> = vec![
             (
                 "request",
                 cbor_map(&[ty.clone(), v.clone(), cmd.clone(), params.clone()]),
+                Parity::Same,
             ),
             (
                 "tag last",
                 cbor_map(&[params.clone(), cmd.clone(), v.clone(), ty.clone()]),
+                Parity::Same,
             ),
             (
                 "unknown field",
@@ -5180,11 +5215,17 @@ mod tests {
                     cmd.clone(),
                     params.clone(),
                 ]),
+                Parity::Same,
             ),
-            ("input", cbor_map(&[("type", text("input")), body.clone()])),
+            (
+                "input",
+                cbor_map(&[("type", text("input")), body.clone()]),
+                Parity::Same,
+            ),
             (
                 "no tag",
                 cbor_map(&[v.clone(), cmd.clone(), params.clone()]),
+                Parity::Same,
             ),
             (
                 "bad tag",
@@ -5194,6 +5235,7 @@ mod tests {
                     cmd.clone(),
                     params.clone(),
                 ]),
+                Parity::Same,
             ),
             (
                 "byte tag",
@@ -5203,14 +5245,32 @@ mod tests {
                     cmd.clone(),
                     params.clone(),
                 ]),
+                Parity::Same,
             ),
-            ("no v", cbor_map(&[ty.clone(), params.clone(), cmd.clone()])),
-            ("no cmd", cbor_map(&[ty.clone(), params.clone(), v.clone()])),
-            ("no params", cbor_map(&[ty.clone(), v.clone(), cmd.clone()])),
-            ("no body", cbor_map(&[("type", text("input"))])),
+            (
+                "no v",
+                cbor_map(&[ty.clone(), params.clone(), cmd.clone()]),
+                Parity::Same,
+            ),
+            (
+                "no cmd",
+                cbor_map(&[ty.clone(), params.clone(), v.clone()]),
+                Parity::Same,
+            ),
+            (
+                "no params",
+                cbor_map(&[ty.clone(), v.clone(), cmd.clone()]),
+                Parity::Same,
+            ),
+            (
+                "no body",
+                cbor_map(&[("type", text("input"))]),
+                Parity::Same,
+            ),
             (
                 "text v",
                 cbor_map(&[ty.clone(), ("v", text("1")), cmd.clone(), params.clone()]),
+                Parity::BothFail,
             ),
             (
                 "two params",
@@ -5221,6 +5281,7 @@ mod tests {
                     params.clone(),
                     params.clone(),
                 ]),
+                Parity::Same,
             ),
             (
                 "two tags",
@@ -5231,10 +5292,12 @@ mod tests {
                     cmd.clone(),
                     params.clone(),
                 ]),
+                Parity::Same,
             ),
             (
                 "text params",
                 cbor_map(&[ty.clone(), v.clone(), cmd.clone(), ("params", text("abc"))]),
+                Parity::Same,
             ),
             (
                 "array params",
@@ -5247,10 +5310,12 @@ mod tests {
                         V::Array(vec![V::Integer(1.into()), V::Integer(255.into())]),
                     ),
                 ]),
+                Parity::Same,
             ),
             (
                 "long params",
                 cbor_map(&[ty.clone(), v.clone(), cmd.clone(), long]),
+                Parity::Same,
             ),
             (
                 "array form",
@@ -5260,20 +5325,187 @@ mod tests {
                     text("status"),
                     bytes(&[1, 2]),
                 ]),
+                Parity::Same,
             ),
-            ("array input", V::Array(vec![text("input"), bytes(&[3])])),
+            (
+                "array input",
+                V::Array(vec![text("input"), bytes(&[3])]),
+                Parity::Same,
+            ),
             (
                 "short array",
                 V::Array(vec![text("request"), V::Integer(1.into())]),
+                Parity::Same,
             ),
-            ("not a map", V::Integer(7.into())),
+            ("not a map", V::Integer(7.into()), Parity::Same),
         ];
+        let unknown = |key: V| {
+            V::Map(vec![
+                (text("type"), text("request")),
+                (key, V::Null),
+                (text("v"), V::Integer(1.into())),
+                (text("cmd"), text("status")),
+                (text("params"), bytes(&[1])),
+            ])
+        };
+        let known = |ours, derived| Parity::Known { ours, derived };
+        cases.extend([
+            (
+                "integer key",
+                unknown(V::Integer(9.into())),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: integer `9`, expected str or bytes")"#,
+ r#"ok request 1 status [1]"#,
+),
+            ),
+            ("long text key", unknown(text(&long_key)), known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: string, expected str or bytes")"#,
+ r#"ok request 1 status [1]"#,
+)),
+            (
+                "long byte key",
+                unknown(bytes(long_key.as_bytes())),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: bytes, expected str or bytes")"#,
+ r#"ok request 1 status [1]"#,
+),
+            ),
+            (
+                "byte cmd",
+                cbor_map(&[
+                    ty.clone(),
+                    v.clone(),
+                    ("cmd", bytes(b"status")),
+                    params.clone(),
+                ]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: bytes, expected string")"#,
+ r#"ok request 1 status [160, 1, 2]"#,
+),
+            ),
+            (
+                "number body in a request",
+                cbor_map(&[
+                    ty.clone(),
+                    v.clone(),
+                    cmd.clone(),
+                    params.clone(),
+                    ("body", V::Integer(1.into())),
+                ]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: integer `1`, expected byte array")"#,
+ r#"ok request 1 status [160, 1, 2]"#,
+),
+            ),
+            (
+                "two bodies in a request",
+                cbor_map(&[
+                    ty.clone(),
+                    v.clone(),
+                    cmd.clone(),
+                    params.clone(),
+                    body.clone(),
+                    body.clone(),
+                ]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "duplicate field `body`")"#,
+ r#"ok request 1 status [160, 1, 2]"#,
+),
+            ),
+            (
+                "text v in an input",
+                cbor_map(&[input.clone(), body.clone(), ("v", text("bad"))]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: string, expected integer")"#,
+ r#"ok input [7, 8]"#,
+),
+            ),
+            (
+                "number cmd in an input",
+                cbor_map(&[input.clone(), body.clone(), ("cmd", V::Integer(1.into()))]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: integer `1`, expected string")"#,
+ r#"ok input [7, 8]"#,
+),
+            ),
+            (
+                "number params in an input",
+                cbor_map(&[
+                    input.clone(),
+                    body.clone(),
+                    ("params", V::Integer(1.into())),
+                ]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: integer `1`, expected byte array")"#,
+ r#"ok input [7, 8]"#,
+),
+            ),
+            (
+                "no tag and a text v",
+                cbor_map(&[("v", text("1")), cmd.clone(), params.clone()]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: string, expected integer")"#,
+ r#"err CBOR decode error: Semantic(None, "missing field `type`")"#,
+),
+            ),
+            (
+                "negative v",
+                cbor_map(&[
+                    ty.clone(),
+                    ("v", V::Integer((-1).into())),
+                    cmd.clone(),
+                    params.clone(),
+                ]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "unexpected negative integer")"#,
+ r#"err CBOR decode error: Semantic(None, "invalid value: integer `-1`, expected u32")"#,
+),
+            ),
+            (
+                "float v",
+                cbor_map(&[
+                    ty.clone(),
+                    ("v", V::Float(1.5)),
+                    cmd.clone(),
+                    params.clone(),
+                ]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: floating point `1.5`, expected integer")"#,
+ r#"err CBOR decode error: Semantic(None, "invalid type: floating point `1.5`, expected u32")"#,
+),
+            ),
+            (
+                "array params of a text",
+                cbor_map(&[
+                    ty.clone(),
+                    v.clone(),
+                    cmd.clone(),
+                    ("params", V::Array(vec![V::Integer(1.into()), text("a")])),
+                ]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid type: string, expected integer")"#,
+ r#"err CBOR decode error: Semantic(None, "invalid type: string \"a\", expected u8")"#,
+),
+            ),
+            (
+                "long array form",
+                V::Array(vec![
+                    text("request"),
+                    V::Integer(1.into()),
+                    text("status"),
+                    bytes(&[1, 2]),
+                    V::Integer(9.into()),
+                ]),
+                known(
+ r#"err CBOR decode error: Semantic(None, "invalid length 4, expected struct variant ClientMsg::Request with 3 elements")"#,
+ r#"err CBOR decode error: Semantic(None, "invalid length 4, expected 3 elements in sequence")"#,
+),
+            ),
+        ]);
         let mut differ = Vec::new();
-        for (name, value) in cases {
+        for (name, value, parity) in cases {
             let encoded = encode_body(&value).expect("the case encodes");
-            // The derived text of a bad `v` quotes the value; the other
-            // text does not. Only that case compares the failure alone.
-            let full_text = name != "text v";
+            let full_text = !matches!(parity, Parity::BothFail);
             let ours = outcome(
                 decode_body::<ClientMsg>(&encoded),
                 full_text,
@@ -5284,7 +5516,14 @@ mod tests {
                 full_text,
                 derived_msg_form,
             );
-            if ours != derived {
+            let expected = match parity {
+                Parity::Same | Parity::BothFail => ours == derived,
+                Parity::Known {
+                    ours: want_ours,
+                    derived: want_derived,
+                } => ours == want_ours && derived == want_derived && ours != derived,
+            };
+            if !expected {
                 differ.push(format!("{name}: ours {ours} / derived {derived}"));
             }
         }
