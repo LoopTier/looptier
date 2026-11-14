@@ -9,8 +9,14 @@
 //!
 //! Each case sends one login or add request through the IPC server of a
 //! real daemon, and reads the answer. The client half builds its bytes before
-//! the arm and keeps them until after it. Only the server can thus free
-//! a copy of the key in the armed window.
+//! the arm and keeps them until after it.
+//!
+//! The allocator zeroes each block at its allocation. A freed block thus
+//! holds only bytes that a write put into it after its allocation. The
+//! system allocator recycles a freed chunk with its old bytes. Without the
+//! zeroes, a later block could hold stale bytes of an earlier plain copy,
+//! and the scan would count that block. The encode buffer of the client
+//! half is such a copy: it is freed unwiped before the arm.
 //!
 //! What the scan cannot see: a copy that stays alive, a copy on the
 //! stack, and a freed block that a later write changed before its
@@ -65,7 +71,8 @@ unsafe fn holds_key(block: *const u8, size: usize) -> bool {
 }
 
 // SAFETY: each method passes its call to the system allocator with the
-// same arguments and returns its answer. The system allocator holds the
+// same arguments and returns its answer. `alloc` asks for a zeroed block,
+// which also holds the contract of `alloc`. The system allocator holds the
 // contract of `GlobalAlloc`. The search in `dealloc` reads the block
 // before its release, allocates nothing, takes no lock, and never
 // panics. `realloc` keeps the method of the trait. That method
@@ -73,8 +80,10 @@ unsafe fn holds_key(block: *const u8, size: usize) -> bool {
 // thus sees the old block too.
 unsafe impl GlobalAlloc for Scanning {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller holds the contract of `alloc` for `layout`.
-        unsafe { System.alloc(layout) }
+        // A recycled chunk keeps no stale byte of an earlier plain copy.
+        // SAFETY: the caller holds the contract of `alloc` for `layout`,
+        // and `alloc_zeroed` has the same contract.
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
