@@ -164,3 +164,118 @@ fn byte_budget() {
     assert!(grid.history_len() > 4500);
     assert!(grid.history_bytes() < MEMORY_BUDGET_BYTES);
 }
+
+/// Fills a pane of 80 by 24 until its scrollback holds `count` lines.
+///
+/// The lines hold wide characters, combining marks, SGR colors, direct
+/// colors, an erase with a background, and lines that wrap. One line
+/// holds two regional indicators in two cells: a cursor move came
+/// between their prints, so they do not make a flag.
+fn mixed(count: usize) -> PaneGrid {
+    let mut grid = PaneGrid::new(80, 24, DEFAULT_SCROLLBACK_LINES);
+    let mut n = 0_usize;
+    while grid.history_len() + 2 < count {
+        let (r, g) = (n % 256, n / 256 % 256);
+        let record = match n % 4 {
+            0 => format!(
+                "\x1b[3{}m中文 {n}\x1b[0m e\u{301}x\u{308} \x1b[1;38;2;{r};{g};7mrgb\x1b[m\r\n",
+                n % 8
+            ),
+            1 => format!("\x1b[4{}m{}\x1b[m\r\n", n % 8, "w".repeat(110)),
+            2 => format!("flag \u{1F1FA}\x1b[C\x1b[D\u{1F1F8} end {n}\r\n"),
+            _ => format!("bg \x1b[44m\x1b[5X\x1b[m tail {n}\r\n"),
+        };
+        grid.feed(record.as_bytes());
+        n += 1;
+    }
+    while grid.history_len() < count {
+        grid.feed(format!("short {n}\r\n").as_bytes());
+        n += 1;
+    }
+    grid
+}
+
+/// Makes a new grid of the same size from the snapshot and the history
+/// export of `grid`.
+fn restored(grid: &PaneGrid, scrollback_lines: usize) -> PaneGrid {
+    let mut copy = lptr_grid::testing::replay(grid, scrollback_lines);
+    copy.load_history(&grid.history(), grid.history_scrolled());
+    copy
+}
+
+/// The export and the load of the scrollback give the same lines: the
+/// same colored text byte for byte, the same wrap flags, and the same
+/// cells. After a taller size, the visible rows of both grids are equal.
+///
+/// Falsification: let `PaneGrid::history` export every line with the
+/// wrap flag off. The wrap flags of the two exports then differ, and that
+/// assertion goes RED.
+#[test]
+fn history_round_trips_with_wrap_flags() {
+    let mut grid = mixed(DEFAULT_SCROLLBACK_LINES);
+    assert_eq!(grid.history_len(), 5000);
+    let mut copy = restored(&grid, DEFAULT_SCROLLBACK_LINES);
+    assert_eq!(copy.size(), (80, 24));
+    assert_eq!(copy.history_len(), 5000);
+
+    // The colored text is equal byte for byte.
+    assert_eq!(copy.scrollback(0, 5000), grid.scrollback(0, 5000));
+
+    // The wrap flag of each line is equal, and the exports are equal. Some
+    // lines wrapped, and a NUL kept the two regional indicators apart.
+    let (source, loaded) = (grid.history(), copy.history());
+    assert_eq!(source.len(), 5000);
+    let flags = |lines: &[lptr_grid::HistoryLine]| -> Vec<bool> {
+        lines.iter().map(|l| l.wrapped).collect()
+    };
+    assert_eq!(flags(&loaded), flags(&source));
+    let wrapped = source.iter().filter(|l| l.wrapped).count();
+    assert!(wrapped > 500, "{wrapped} lines wrapped");
+    assert!(source.iter().any(|l| l.text.contains(&0)));
+    assert_eq!(loaded, source);
+    assert_eq!(copy.history_scrolled(), grid.history_scrolled());
+
+    // The visible state is equal, also after a taller size.
+    assert_eq!(copy.state().difference(&grid.state()), None);
+    grid.resize(80, 40);
+    copy.resize(80, 40);
+    assert_eq!(copy.state().difference(&grid.state()), None);
+    assert_eq!(copy.history_len(), grid.history_len());
+    assert_eq!(copy.scrollback(0, 5000), grid.scrollback(0, 5000));
+}
+
+/// A taller pane takes back the same lines from a loaded scrollback. An
+/// erase of the screen moved older lines into the scrollback, so only the
+/// newest lines count as scrolled.
+///
+/// Falsification: let `PaneGrid::load_history` ignore `scrolled` and
+/// count every line. The loaded grid then takes 16 lines back, not 7, and
+/// the visible rows differ.
+#[test]
+fn a_taller_pane_takes_the_same_lines_back() {
+    let mut grid = mixed(300);
+    grid.feed(b"\x1b[H\x1b[2J");
+    for n in 0..30 {
+        grid.feed(format!("\x1b[32mnew {n}\x1b[m\r\n").as_bytes());
+    }
+    assert_eq!(grid.history_scrolled(), 7);
+    let mut copy = restored(&grid, DEFAULT_SCROLLBACK_LINES);
+    assert_eq!(copy.history_scrolled(), 7);
+    assert_eq!(copy.history_len(), grid.history_len());
+
+    grid.resize(80, 40);
+    copy.resize(80, 40);
+    assert_eq!(copy.state().difference(&grid.state()), None);
+    assert_eq!(copy.state().text(0), "new 0");
+    assert_eq!(copy.history_scrolled(), 0);
+    assert_eq!(copy.history_len(), grid.history_len());
+    assert_eq!(
+        copy.scrollback(0, usize::MAX),
+        grid.scrollback(0, usize::MAX)
+    );
+
+    // A count above the number of lines counts as that number.
+    let mut small = PaneGrid::new(80, 24, 100);
+    small.load_history(&grid.history()[..3], 50);
+    assert_eq!(small.history_scrolled(), 3);
+}
