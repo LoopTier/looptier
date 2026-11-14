@@ -184,6 +184,40 @@ pub async fn connect_socket(data_dir: &Path) -> Result<HolderConnection, HolderE
     })
 }
 
+/// The process ID of the peer of the holder socket of a data directory.
+///
+/// The call connects and reads the credentials of the kernel. It runs no
+/// `hello` exchange and sends no byte, so a holder of any protocol range
+/// answers. A peer of another user fails with
+/// [`HolderError::ForeignPeer`]. A missing socket and a socket without a
+/// listener give [`HolderError::NotRunning`]. The answer is nothing when
+/// the kernel names no process.
+pub async fn socket_peer_pid(data_dir: &Path) -> Result<Option<i32>, HolderError> {
+    let path = socket::socket_path(data_dir);
+    let stream = match UnixStream::connect(&path).await {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Err(HolderError::NotRunning { path });
+        }
+        Err(source) => {
+            return Err(HolderError::Io {
+                context: format!("connect to {}", path.display()),
+                source,
+            });
+        }
+    };
+    socket::check_peer(&stream, service_uid())?;
+    Ok(stream
+        .peer_cred()
+        .ok()
+        .and_then(|credentials| credentials.pid()))
+}
+
 /// Connect to the holder of a data directory, and start one when none
 /// answers.
 ///

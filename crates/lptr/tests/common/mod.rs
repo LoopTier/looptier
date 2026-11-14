@@ -1384,6 +1384,8 @@ pub struct FakeToolsBuilder {
     launchctl: Option<FakeLaunchctl>,
     /// The fake `log`; `None` writes no `log`.
     log: Option<FakeLog>,
+    /// A file whose presence the fake `systemctl` records at each call.
+    watched: Option<std::path::PathBuf>,
 }
 
 /// The answers of the fake `log` of macOS.
@@ -1795,6 +1797,15 @@ impl FakeToolsBuilder {
         self
     }
 
+    /// Let the fake `systemctl` record whether `path` exists at each call.
+    ///
+    /// Each call adds one line `<arguments> : present` or `<arguments> :
+    /// absent` to a file of its own; see [`FakeTools::presence`].
+    pub fn watch_file(mut self, path: &Path) -> Self {
+        self.watched = Some(path.to_path_buf());
+        self
+    }
+
     /// Write the scripts.
     pub fn write(self) -> FakeTools {
         let dir = tempfile::TempDir::new().expect("a folder for the fake tools");
@@ -1812,11 +1823,20 @@ impl FakeToolsBuilder {
                     format!("\"{args}\") printf '%s\\n' '{stderr}' >&2; exit {code} ;;\n")
                 })
                 .collect();
+            let watch = match &self.watched {
+                Some(path) => format!(
+                    "if [ -e '{}' ]; then echo \"$* : present\"; else echo \"$* : absent\"; fi >> '{}'\n",
+                    path.display(),
+                    presence_path(dir.path()).display()
+                ),
+                None => String::new(),
+            };
             write_script(
                 &dir.path().join("systemctl"),
                 &format!(
                     "#!/bin/sh\n\
                      echo \"systemctl $*\" >> '{record_text}'\n\
+                     {watch}\
                      IFS='|'\n\
                      case \"$*\" in\n\
                      {failing}\
@@ -1824,8 +1844,12 @@ impl FakeToolsBuilder {
                      \"{show_active}\"|\"{show_status}\") printf '%s\\n' '{show}'; exit 0 ;;\n\
                      \"--user|daemon-reload\"|\
                      \"--user|enable|--now|lptr.service\"|\
+                     \"--user|enable|--now|lptr-holder.socket\"|\
                      \"--user|enable|lptr.service\"|\
                      \"--user|restart|lptr.service\"|\
+                     \"--user|stop|lptr.service\"|\
+                     \"--user|stop|lptr-holder.service\"|\
+                     \"--user|disable|--now|lptr.service|lptr-holder.socket\"|\
                      \"--user|disable|--now|lptr.service\") exit 0 ;;\n\
                      *) echo \"fake systemctl: unknown arguments: $*\" >&2; exit 2 ;;\n\
                      esac\n",
@@ -1878,6 +1902,11 @@ impl FakeToolsBuilder {
         }
         FakeTools { dir, record }
     }
+}
+
+/// The file of the presence records of [`FakeToolsBuilder::watch_file`].
+fn presence_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("presence.log")
 }
 
 /// The state file of the fake `launchctl` in `dir`. It exists while the
@@ -2042,7 +2071,18 @@ impl FakeTools {
             journalctl_exit: Some(0),
             launchctl: None,
             log: None,
+            watched: None,
         }
+    }
+
+    /// The presence records of [`FakeToolsBuilder::watch_file`], one line
+    /// per `systemctl` call.
+    pub fn presence(&self) -> Vec<String> {
+        std::fs::read_to_string(presence_path(self.dir.path()))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
     }
 
     /// True while the fake `launchctl` holds the agent as loaded.

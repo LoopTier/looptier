@@ -21,7 +21,7 @@
 use super::files::{LAUNCHD_LABEL, PLIST_NAME, Plist, launch_agents_dir, write_manager_file};
 use super::{
     BinaryInfo, InstallReport, IoOperation, LastExit, Manager, ManagerError, ManagerStatus,
-    Preflight, ToolOutput, ToolRunner, current_uid,
+    Preflight, SessionCommand, ToolOutput, ToolRunner, current_uid,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -358,9 +358,9 @@ impl Manager for Launchd {
         Ok(Preflight { path, installed })
     }
 
-    fn ends_terminal_sessions(&self) -> bool {
+    fn ends_sessions(&self, _command: SessionCommand) -> bool {
         // `AbandonProcessGroup` keeps the holder alive when launchd stops
-        // the agent.
+        // the agent. The holder is no launchd job, so no command ends it.
         false
     }
 

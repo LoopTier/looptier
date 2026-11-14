@@ -10,7 +10,7 @@ use lptr::i18n::Catalog;
 use lptr::service_manager::logs::{self, LogsArgs, LogsOutcome};
 use lptr::service_manager::{
     self, HostCondition, IoOperation, LastExit, LingerState, Manager, ManagerError, ManagerStatus,
-    Preflight,
+    Preflight, SessionCommand,
 };
 use lptr_ipc::{
     CLIENT_CONNECT_TIMEOUT_SECS, CMD_SERVICE_INFO, EXIT_CODE_ERROR, EXIT_CODE_STOPPED,
@@ -19,8 +19,9 @@ use lptr_ipc::{
 use std::path::Path;
 
 /// `lptr service install [--force]`: write the unit or the plist, enable
-/// linger on Linux, and start. The manager check comes first. A reinstall restarts the
-/// Service, so it then follows the terminal session rule.
+/// linger on Linux, and start. The manager check comes first. A reinstall
+/// that ends the session holder follows the session rule: on Linux, the
+/// move from the old unit form to the holder units.
 pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
     let manager = match manager_for(cat, data_dir) {
         Ok(manager) => manager,
@@ -30,8 +31,16 @@ pub fn run_install(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(error) => return install_refusal(cat, manager.as_ref(), &error),
     };
+    // A first install has no Service of the manager to end. A Service
+    // that runs by hand refuses the install as a foreground Service.
     if preflight.is_installed()
-        && let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force)
+        && let Err(code) = refuse_open_sessions(
+            cat,
+            manager.as_ref(),
+            data_dir,
+            force,
+            SessionCommand::Install,
+        )
     {
         return code;
     }
@@ -109,7 +118,13 @@ pub fn run_uninstall(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(code) => return code,
     };
-    if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
+    if let Err(code) = refuse_open_sessions(
+        cat,
+        manager.as_ref(),
+        data_dir,
+        force,
+        SessionCommand::Uninstall,
+    ) {
         return code;
     }
     match manager.uninstall(&preflight) {
@@ -151,7 +166,9 @@ pub fn run_stop(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(code) => return code,
     };
-    if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
+    if let Err(code) =
+        refuse_open_sessions(cat, manager.as_ref(), data_dir, force, SessionCommand::Stop)
+    {
         return code;
     }
     match manager.stop(&preflight) {
@@ -174,7 +191,13 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, force: bool) -> i32 {
         Ok(preflight) => preflight,
         Err(code) => return code,
     };
-    if let Err(code) = refuse_open_sessions(cat, manager.as_ref(), data_dir, force) {
+    if let Err(code) = refuse_open_sessions(
+        cat,
+        manager.as_ref(),
+        data_dir,
+        force,
+        SessionCommand::Restart,
+    ) {
         return code;
     }
     match manager.restart(&preflight) {
@@ -392,12 +415,13 @@ fn print_status_json(probe: &ServiceProbe, manager: &Result<ManagerStatus, Manag
     );
 }
 
-/// The terminal session rule of a command that ends the holder.
+/// The session rule of a command that ends the holder.
 ///
-/// Some managers end the holder at a stop. Under such a manager, open
-/// terminal sessions refuse the command with `sessions_open` and their count.
-/// A reachable Service without a usable count refuses with
-/// `sessions_unknown`. `force` skips both refusals. A manager that keeps
+/// The manager answers whether `command` ends the holder. When it does,
+/// open sessions refuse the command with `sessions_open` and their count.
+/// The count holds the terminal sessions and the Agent sessions. A
+/// reachable Service without a usable count refuses with
+/// `sessions_unknown`. `force` skips both refusals. A command that keeps
 /// the holder alive never refuses. A Service that is not reachable has
 /// no sessions. The answer is the exit code of the refusal.
 fn refuse_open_sessions(
@@ -405,8 +429,9 @@ fn refuse_open_sessions(
     manager: &dyn Manager,
     data_dir: &Path,
     force: bool,
+    command: SessionCommand,
 ) -> Result<(), i32> {
-    if force || !manager.ends_terminal_sessions() {
+    if force || !manager.ends_sessions(command) {
         return Ok(());
     }
     let count = service_manager::terminal_session_count(data_dir)

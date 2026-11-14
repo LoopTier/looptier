@@ -13,7 +13,7 @@ mod common;
 
 use assert_cmd::Command;
 use common::{FakeTools, ServiceProcess, SilentService, write_identity};
-use lptr::service_manager::files::{Plist, UnitFile};
+use lptr::service_manager::files::{HolderServiceUnit, HolderSocketUnit, Plist, UnitFile};
 use lptr::service_manager::launchd::{BOOTOUT_POLL_PAUSE, BOOTOUT_WAIT};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -67,14 +67,58 @@ impl Case {
     /// Write a unit file with the given binary path, as an earlier
     /// install left it.
     fn write_unit(&self, binary: &Path) {
+        self.write_unit_for(binary, self.data_dir());
+    }
+
+    /// Write a unit file for `binary` and `data_dir`, as an earlier
+    /// install left it. The folder then holds the old unit form: the
+    /// Service unit alone.
+    fn write_unit_for(&self, binary: &Path, data_dir: &Path) {
         let path = self.unit_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let unit = UnitFile {
             binary: binary.to_path_buf(),
-            data_dir: Some(self.data_dir().to_path_buf()),
+            data_dir: Some(data_dir.to_path_buf()),
         };
         fs::write(&path, unit.text()).unwrap();
     }
+
+    /// The path of one file of the unit folder.
+    fn unit_file(&self, name: &str) -> PathBuf {
+        self.unit_path().with_file_name(name)
+    }
+
+    /// An `lptr` command on another data directory, with the fake tools
+    /// first on `PATH`.
+    fn cmd_in(&self, tools: &FakeTools, data_dir: &Path) -> Command {
+        let mut cmd = self.cmd(tools, &lptr_bin());
+        cmd.env("LPTR_DATA_DIR", data_dir);
+        cmd
+    }
+}
+
+/// The record of the manager check, the first call of each command.
+const MANAGER_CHECK: &str = "systemctl --user is-system-running";
+
+/// The record of the check for a Service outside the manager.
+const ACTIVE_CHECK: &str = "systemctl --user show -p ActiveState lptr.service";
+
+/// The record of a call of the fake `systemctl`.
+fn systemctl(args: &str) -> String {
+    format!("systemctl --user {args}")
+}
+
+/// The two records of the linger step.
+fn linger_records() -> [String; 2] {
+    [
+        "loginctl --no-ask-password enable-linger".to_string(),
+        format!("loginctl show-user {} -p Linger", uid()),
+    ]
+}
+
+/// Report whether an output names the session refusal.
+fn names_open_sessions(text: &str) -> bool {
+    text.contains("sessions are open") || text.contains("session is open")
 }
 
 /// The path of the `lptr` binary under test, as the binary sees itself.
@@ -130,11 +174,16 @@ fn install_writes_enables_and_starts() {
     assert!(unit_path.is_file(), "the unit file must exist");
     let mode = fs::metadata(&unit_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644, "the unit mode must be 0644, got {mode:o}");
-    let entries: Vec<String> = fs::read_dir(unit_path.parent().unwrap())
+    let mut entries: Vec<String> = fs::read_dir(unit_path.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries, ["lptr.service"], "no temporary file stays");
+    entries.sort();
+    assert_eq!(
+        entries,
+        ["lptr-holder.service", "lptr-holder.socket", "lptr.service"],
+        "no temporary file stays"
+    );
     let expected = UnitFile {
         binary: lptr_bin(),
         data_dir: Some(case.data_dir().to_path_buf()),
@@ -2136,4 +2185,297 @@ fn launchd_restart_of_an_unloaded_agent_starts_it() {
         "stdout: {stdout}"
     );
     assert!(tools.launchd_loaded(), "the agent is loaded");
+}
+
+/// A first install writes the three units and starts the socket unit
+/// before the Service.
+///
+/// The folder then holds `lptr.service`, `lptr-holder.socket`, and
+/// `lptr-holder.service`, each with the text of its builder. After the
+/// manager checks, the calls are, in order, `daemon-reload`, `enable
+/// --now lptr-holder.socket`, `enable --now lptr.service`, and the two
+/// `loginctl` calls. No line names open sessions.
+///
+/// Falsification: drop the `enable --now lptr-holder.socket` call of
+/// `Systemd::install`. The call list goes RED.
+#[test]
+fn first_install_writes_three_units_and_enables_the_socket() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder().write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(!names_open_sessions(&stdout) && !names_open_sessions(&stderr));
+
+    let data_dir = std::path::absolute(case.data_dir()).unwrap();
+    let expected = [
+        (
+            "lptr.service",
+            UnitFile {
+                binary: lptr_bin(),
+                data_dir: Some(case.data_dir().to_path_buf()),
+            }
+            .text(),
+        ),
+        (
+            "lptr-holder.socket",
+            HolderSocketUnit {
+                data_dir: data_dir.clone(),
+            }
+            .text()
+            .unwrap(),
+        ),
+        (
+            "lptr-holder.service",
+            HolderServiceUnit {
+                binary: lptr_bin(),
+                data_dir,
+            }
+            .text(),
+        ),
+    ];
+    for (name, text) in &expected {
+        assert_eq!(
+            fs::read_to_string(case.unit_file(name)).ok().as_deref(),
+            Some(text.as_str()),
+            "the text of {name}"
+        );
+    }
+    let [linger, readback] = linger_records();
+    assert_eq!(
+        tools.records(),
+        [
+            MANAGER_CHECK.to_string(),
+            ACTIVE_CHECK.to_string(),
+            systemctl("daemon-reload"),
+            systemctl("enable --now lptr-holder.socket"),
+            systemctl("enable --now lptr.service"),
+            linger,
+            readback,
+        ],
+        "the calls of a first install"
+    );
+}
+
+/// A reinstall with the same binary rewrites the units, reloads, and
+/// restarts the Service alone.
+///
+/// The second install runs `daemon-reload` and then `restart
+/// lptr.service`. No call stops or restarts a holder unit. No line names
+/// open sessions, and the command needs no `--force`.
+///
+/// Falsification: drop the `restart` call of the reinstall branch of
+/// `Systemd::install`. The call list goes RED.
+#[test]
+fn same_build_reinstall_restarts_the_service_alone() {
+    let case = Case::new();
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder().write();
+    for round in ["first", "second"] {
+        let before = tools.records().len();
+        let output = case
+            .cmd(&tools, &lptr_bin())
+            .args(["service", "install"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{round}: {stderr}");
+        assert!(
+            !names_open_sessions(&stdout) && !names_open_sessions(&stderr),
+            "{round}: no session line"
+        );
+        if round == "second" {
+            assert!(stdout.contains("unit file rewritten"), "{stdout}");
+            let [linger, readback] = linger_records();
+            assert_eq!(
+                tools.records().split_off(before),
+                [
+                    MANAGER_CHECK.to_string(),
+                    ACTIVE_CHECK.to_string(),
+                    systemctl("daemon-reload"),
+                    systemctl("enable --now lptr-holder.socket"),
+                    systemctl("enable --now lptr.service"),
+                    systemctl("restart lptr.service"),
+                    linger,
+                    readback,
+                ],
+                "the reinstall restarts the Service alone"
+            );
+        }
+    }
+    assert!(
+        !tools
+            .records()
+            .iter()
+            .any(|line| line.contains("lptr-holder.service")),
+        "no call names the holder service: {:?}",
+        tools.records()
+    );
+}
+
+/// An install in the old unit form guards the sessions and ends the old
+/// holder.
+///
+/// The unit folder holds the old `lptr.service` alone. A holder of the
+/// range `1..=3` serves one session of the Target. The install without
+/// `--force` exits 1 with the session refusal and writes nothing. The
+/// forced install stops `lptr.service` while the old socket is there.
+/// It ends the holder with SIGTERM and waits for the free lock. The socket
+/// of the old holder is gone at the `daemon-reload`, the first call after
+/// the write. The three units exist, and the old holder process is gone.
+///
+/// Falsification: drop the SIGTERM of `end_old_holder`. The install then
+/// fails on the held lock after 5 s, and the exit code assertion goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_guards_and_ends_the_old_holder() {
+    use common::holders::{alive, holder_pids, wait_until};
+    use lptr_cap_terminal::holder::socket::{lock_held, socket_path};
+    let fixture = common::services::Fixture::start(1).await;
+    let data_dir = fixture.target.dir().to_path_buf();
+    let home = TempDir::new().unwrap();
+    let _old = common::fake_agent::HomeHolder::start(&data_dir, home.path(), Some("1-3"));
+    let pids = holder_pids(&data_dir);
+    assert_eq!(pids.len(), 1, "one holder of the old form: {pids:?}");
+    let prefix = fixture.target_prefix();
+    let started = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal", "new", &prefix, "-d", "--name", "old", "--shell", "/bin/sh",
+            ],
+        )
+        .await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    fixture.wait_entries(1).await;
+
+    let case = Case::new();
+    case.write_unit_for(&lptr_bin(), &data_dir);
+    let old_unit = fs::read_to_string(case.unit_path()).unwrap();
+    let tools = FakeTools::builder()
+        .watch_file(&socket_path(&data_dir))
+        .write();
+
+    let refused = tokio::task::spawn_blocking({
+        let mut cmd = case.cmd_in(&tools, &data_dir);
+        move || cmd.args(["service", "install"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("one terminal session is open") && stderr.contains("--force"),
+        "the session refusal: {stderr}"
+    );
+    assert_eq!(fs::read_to_string(case.unit_path()).unwrap(), old_unit);
+    for name in ["lptr-holder.socket", "lptr-holder.service"] {
+        assert!(
+            !case.unit_file(name).exists(),
+            "the refusal writes no {name}"
+        );
+    }
+    assert_eq!(tools.records(), [MANAGER_CHECK], "the manager check alone");
+
+    let forced = tokio::task::spawn_blocking({
+        let mut cmd = case.cmd_in(&tools, &data_dir);
+        move || {
+            cmd.args(["service", "install", "--force"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&forced.stderr);
+    assert_eq!(forced.status.code(), Some(0), "{stderr}");
+    let [linger, readback] = linger_records();
+    assert_eq!(
+        tools.records().split_off(1),
+        [
+            MANAGER_CHECK.to_string(),
+            ACTIVE_CHECK.to_string(),
+            systemctl("stop lptr.service"),
+            systemctl("daemon-reload"),
+            systemctl("enable --now lptr-holder.socket"),
+            systemctl("enable --now lptr.service"),
+            systemctl("restart lptr.service"),
+            linger,
+            readback,
+        ],
+        "the forced install of the old form"
+    );
+    let presence = tools.presence();
+    assert!(
+        presence.contains(&"--user stop lptr.service : present".to_string())
+            && presence.contains(&"--user daemon-reload : absent".to_string()),
+        "the old socket goes between the stop and the write: {presence:?}"
+    );
+    for name in ["lptr.service", "lptr-holder.socket", "lptr-holder.service"] {
+        assert!(case.unit_file(name).is_file(), "the install writes {name}");
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || !alive(pids[0])),
+        "the old holder process is gone"
+    );
+    assert!(!lock_held(&data_dir).unwrap(), "the lock is free");
+}
+
+/// An install in the old unit form removes a stale socket file.
+///
+/// The data directory holds a `holder.sock` of an ended holder, and the
+/// lock is free. The install removes the file before `enable --now
+/// lptr-holder.socket`, so systemd binds a clean path.
+///
+/// Falsification: drop the removal of the socket file in
+/// `end_old_holder`. The presence record of the socket call then reads
+/// `present`, and the assertion goes RED.
+#[test]
+fn migration_removes_a_stale_socket_file() {
+    use lptr_cap_terminal::holder::socket::socket_path;
+    let case = Case::new();
+    let stale = socket_path(case.data_dir());
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    assert!(
+        stale.exists(),
+        "the stale socket file stays after its close"
+    );
+    case.write_unit(&lptr_bin());
+    let _svc = ServiceProcess::builder(case.data_dir())
+        .without_local_discovery()
+        .start();
+    let tools = FakeTools::builder().watch_file(&stale).write();
+
+    let output = case
+        .cmd(&tools, &lptr_bin())
+        .args(["service", "install"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let presence = tools.presence();
+    assert!(
+        presence.contains(&"--user stop lptr.service : present".to_string()),
+        "the stale file is there at the stop: {presence:?}"
+    );
+    assert!(
+        presence.contains(&"--user enable --now lptr-holder.socket : absent".to_string()),
+        "the stale file is gone before the socket unit starts: {presence:?}"
+    );
 }

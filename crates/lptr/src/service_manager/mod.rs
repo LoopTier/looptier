@@ -585,6 +585,19 @@ impl Preflight {
     }
 }
 
+/// A manager command that can end the session holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCommand {
+    /// `service install`, a first install or a reinstall.
+    Install,
+    /// `service uninstall`.
+    Uninstall,
+    /// `service stop`.
+    Stop,
+    /// `service restart`.
+    Restart,
+}
+
 /// One service manager of a platform.
 pub trait Manager {
     /// The unit name or the label of the managed Service.
@@ -597,12 +610,15 @@ pub trait Manager {
     /// own rules, such as the terminal session rule, after this check
     /// and before the manager call.
     fn preflight(&self) -> Result<Preflight, ManagerError>;
-    /// True when a stop, a restart, or an uninstall under this manager
-    /// ends the session holder and its terminal sessions.
+    /// True when `command` under this manager ends the session holder
+    /// and its sessions.
     ///
-    /// The systemd unit kills its whole control group at a stop. A
-    /// LaunchAgent with `AbandonProcessGroup` leaves the holder alive.
-    fn ends_terminal_sessions(&self) -> bool;
+    /// On Linux under the holder units, the holder lives in its own unit.
+    /// A stop, a restart, and a reinstall of the Service then keep it, and
+    /// an uninstall ends it. An install that moves the host from the old
+    /// unit form ends the holder of the old form too. A LaunchAgent with
+    /// `AbandonProcessGroup` leaves the holder alive for each command.
+    fn ends_sessions(&self, command: SessionCommand) -> bool;
     /// Write the file, register it, enable the start at boot, and start.
     /// A file that existed at the check makes this a reinstall.
     fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError>;
@@ -731,13 +747,15 @@ async fn probe_once(data_dir: &Path) -> Option<ServiceInfoResult> {
     }
 }
 
-/// The number of open terminal sessions of the Point of `data_dir`.
+/// The number of open sessions of the Point of `data_dir`.
 ///
 /// The count comes from the holder mirror of the Service, read with
-/// `process_list` for the kind `terminal`. A named session is one row
-/// without a `session` field. The hidden session of an ephemeral exec
-/// child is such a row as well. The count takes those rows. An exec
-/// child inside a named session carries that session and is left out.
+/// `process_list` for every kind. It takes the rows of the kinds
+/// `terminal` and `agent`: a terminal session and an Agent session are
+/// each one row without a `session` field. The hidden session of an
+/// ephemeral exec child is such a row as well. The count takes those
+/// rows. An exec child inside a session carries that session and is left
+/// out.
 ///
 /// A Service that is not reachable has no sessions: no socket, or a
 /// refused connection, gives zero. A reachable Service that gives no
@@ -750,16 +768,15 @@ pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
         .build()
         .map_err(|_| ManagerError::SessionsUnknown)?;
     let count = runtime.block_on(async {
-        let params = lptr_ipc::encode_body(&ProcessListParams {
-            kind: Some("terminal".to_string()),
-        })
-        .map_err(|_| ManagerError::SessionsUnknown)?;
+        let params = lptr_ipc::encode_body(&ProcessListParams { kind: None })
+            .map_err(|_| ManagerError::SessionsUnknown)?;
         let call = crate::client::call_with_params(data_dir, lptr_ipc::CMD_PROCESS_LIST, &params);
         match tokio::time::timeout(SESSION_COUNT_WAIT, call).await {
             Ok(Ok(Some(body))) => lptr_ipc::decode_body::<ProcessListResult>(&body)
                 .map(|list| {
                     list.processes
                         .iter()
+                        .filter(|process| SESSION_KINDS.contains(&process.kind.as_str()))
                         .filter(|process| process.session.is_none())
                         .count()
                 })
@@ -771,6 +788,9 @@ pub fn terminal_session_count(data_dir: &Path) -> Result<usize, ManagerError> {
     runtime.shutdown_background();
     count
 }
+
+/// The process kinds whose rows the session count takes.
+const SESSION_KINDS: [&str; 2] = ["terminal", "agent"];
 
 /// Wait for the first `service_info` answer after a managed start.
 ///

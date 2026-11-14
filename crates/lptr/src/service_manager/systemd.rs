@@ -1,13 +1,15 @@
 //! The systemd user manager: the unit file, `systemctl --user`, and
 //! `loginctl`.
 
-use super::files::{UnitFile, unit_dir, write_manager_file};
+use super::files::{HolderServiceUnit, HolderSocketUnit, UnitFile, unit_dir, write_manager_file};
 use super::{
-    BinaryInfo, HostCondition, InstallReport, IoOperation, LastExit, LingerState, Manager,
-    ManagerError, ManagerStatus, Preflight, ToolRunner, UNIT_NAME, current_uid,
+    BinaryInfo, HOLDER_SERVICE_UNIT, HOLDER_SOCKET_UNIT, HolderUnitsDetail, HostCondition,
+    InstallReport, IoOperation, LastExit, LingerState, Manager, ManagerError, ManagerStatus,
+    Preflight, SessionCommand, ToolRunner, UNIT_NAME, current_uid,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The tool that manages the user units.
 const SYSTEMCTL: &str = "systemctl";
@@ -17,14 +19,26 @@ const LOGINCTL: &str = "loginctl";
 const MANAGER_STATES: &[&str] = &["initializing", "starting", "running", "degraded"];
 /// The active states under which the manager owns the running Service.
 const MANAGED_STATES: &[&str] = &["active", "activating", "reloading"];
+/// The bound of the wait for the end of a holder of the old unit form.
+const OLD_HOLDER_BOUND: Duration = Duration::from_secs(5);
+/// The pause between two tests of the holder lock in that wait.
+const OLD_HOLDER_PAUSE: Duration = Duration::from_millis(50);
 /// The properties of the status read.
 const SHOW_PROPERTIES: &str = "LoadState,UnitFileState,ActiveState,SubState,MainPID,\
 NRestarts,ExecMainCode,ExecMainStatus,ExecStart";
 
 /// The systemd user manager of one Service.
+///
+/// The install writes three units: `lptr.service` for the Service, and
+/// `lptr-holder.socket` and `lptr-holder.service` for the session holder.
+/// systemd starts the holder at the first connect to its socket, so the
+/// holder lives in its own unit. A stop, a restart, and a reinstall of the
+/// Service then keep every session.
 pub struct Systemd {
     runner: ToolRunner,
     unit: UnitFile,
+    holder_socket: HolderSocketUnit,
+    holder_service: HolderServiceUnit,
     data_dir: PathBuf,
 }
 
@@ -34,12 +48,23 @@ impl Systemd {
     /// The unit names the data directory unless it is the HOME-based
     /// default. The user manager carries no variable of the install
     /// shell, so a directory under `XDG_DATA_HOME` counts as custom.
+    ///
+    /// The holder units name the absolute data directory always, also the
+    /// default one.
     pub fn new(binary: PathBuf, data_dir: &Path) -> Self {
+        let absolute = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         Self {
             runner: ToolRunner,
             unit: UnitFile {
-                binary,
+                binary: binary.clone(),
                 data_dir: super::custom_data_dir(data_dir),
+            },
+            holder_socket: HolderSocketUnit {
+                data_dir: absolute.clone(),
+            },
+            holder_service: HolderServiceUnit {
+                binary,
+                data_dir: absolute,
             },
             data_dir: data_dir.to_path_buf(),
         }
@@ -49,6 +74,63 @@ impl Systemd {
     fn unit_path(&self) -> Result<PathBuf, ManagerError> {
         let dir = unit_dir().ok_or(ManagerError::NoHome)?;
         Ok(dir.join(UNIT_NAME))
+    }
+
+    /// The path of one holder unit, beside the unit file.
+    fn holder_unit_path(&self, name: &str) -> Result<PathBuf, ManagerError> {
+        let dir = unit_dir().ok_or(ManagerError::NoHome)?;
+        Ok(dir.join(name))
+    }
+
+    /// Report whether the host has the holder units.
+    ///
+    /// The old unit form has `lptr.service` and no `lptr-holder.socket`.
+    /// Its holder lives in the control group of `lptr.service`, or it runs
+    /// apart from any unit.
+    fn has_holder_units(&self) -> bool {
+        self.holder_unit_path(HOLDER_SOCKET_UNIT)
+            .is_ok_and(|path| path.is_file())
+    }
+
+    /// End a holder of the old unit form, and remove a stale socket file.
+    ///
+    /// A held lock names such a holder. The call sends SIGTERM to the
+    /// process ID of the peer of the holder socket. It then waits up to
+    /// [`OLD_HOLDER_BOUND`] for the free lock. A lock that stays held
+    /// fails with the detail `holder_lock`, and nothing changes in the
+    /// unit folder. With the free lock, the call removes a stale
+    /// `holder.sock`, so systemd binds a clean path.
+    fn end_old_holder(&self) -> Result<(), ManagerError> {
+        use lptr_cap_terminal::holder::socket;
+        let held = || socket::lock_held(&self.data_dir).unwrap_or(true);
+        if held() {
+            if let Some(pid) = old_holder_pid(&self.data_dir) {
+                // SAFETY: `kill` only sends a signal and touches no memory.
+                // The pid is the peer of the holder socket, and the peer
+                // check found the user of this process.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+            let deadline = Instant::now() + OLD_HOLDER_BOUND;
+            while held() {
+                if Instant::now() >= deadline {
+                    return Err(ManagerError::HolderUnits {
+                        detail: HolderUnitsDetail::HolderLock,
+                    });
+                }
+                std::thread::sleep(OLD_HOLDER_PAUSE);
+            }
+        }
+        let path = socket::socket_path(&self.data_dir);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(ManagerError::Io {
+                operation: IoOperation::RemoveFile(path),
+                source,
+            }),
+        }
     }
 
     /// The manager check: `XDG_RUNTIME_DIR`, then `is-system-running`.
@@ -143,21 +225,52 @@ impl Manager for Systemd {
         Ok(Preflight { path, installed })
     }
 
-    fn ends_terminal_sessions(&self) -> bool {
-        // The unit sets no `KillMode=`. The default `control-group`
-        // kills every process of the unit at a stop, the holder too.
-        true
+    fn ends_sessions(&self, command: SessionCommand) -> bool {
+        match command {
+            // The stop of `lptr-holder.service` ends the holder. The unit
+            // sets no `KillMode=`, so the default `control-group` kills
+            // every process of the holder unit.
+            SessionCommand::Uninstall => true,
+            // Under the holder units the holder lives in its own unit. In
+            // the old form it lives in the control group of
+            // `lptr.service`, and an install of the new form ends it.
+            SessionCommand::Install | SessionCommand::Stop | SessionCommand::Restart => {
+                !self.has_holder_units()
+            }
+        }
     }
 
     fn install(&self, preflight: &Preflight) -> Result<InstallReport, ManagerError> {
         self.refuse_foreground_service()?;
         let path = preflight.path().to_path_buf();
         let reinstalled = preflight.is_installed();
+        // A socket path that does not fit fails before any change.
+        let socket_text = self.holder_socket.text()?;
+        let socket_path = self.holder_unit_path(HOLDER_SOCKET_UNIT)?;
+        let service_path = self.holder_unit_path(HOLDER_SERVICE_UNIT)?;
+        // The move from the old unit form: the caller ran the sessions
+        // guard. The old holder ends, so systemd binds a clean path.
+        let migrated = !socket_path.is_file();
+        if migrated {
+            if reinstalled {
+                self.runner
+                    .run_ok(SYSTEMCTL, &["--user", "stop", UNIT_NAME])?;
+            }
+            self.end_old_holder()?;
+        }
         write_manager_file(&path, &self.unit.text())?;
+        write_manager_file(&socket_path, &socket_text)?;
+        write_manager_file(&service_path, &self.holder_service.text())?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "daemon-reload"])?;
+        self.runner.run_ok(
+            SYSTEMCTL,
+            &["--user", "enable", "--now", HOLDER_SOCKET_UNIT],
+        )?;
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "enable", "--now", UNIT_NAME])?;
+        // A reinstall restarts the Service alone. The holder units stay
+        // as they run.
         if reinstalled {
             self.runner
                 .run_ok(SYSTEMCTL, &["--user", "restart", UNIT_NAME])?;
@@ -172,12 +285,40 @@ impl Manager for Systemd {
 
     fn uninstall(&self, preflight: &Preflight) -> Result<(), ManagerError> {
         let path = preflight.require_installed()?;
-        self.runner
-            .run_ok(SYSTEMCTL, &["--user", "disable", "--now", UNIT_NAME])?;
+        let holder_paths = [
+            self.holder_unit_path(HOLDER_SOCKET_UNIT)?,
+            self.holder_unit_path(HOLDER_SERVICE_UNIT)?,
+        ];
+        if self.has_holder_units() {
+            self.runner.run_ok(
+                SYSTEMCTL,
+                &["--user", "disable", "--now", UNIT_NAME, HOLDER_SOCKET_UNIT],
+            )?;
+            // The stop ends the holder and its sessions: the default
+            // `KillMode=control-group` kills every process of the unit.
+            self.runner
+                .run_ok(SYSTEMCTL, &["--user", "stop", HOLDER_SERVICE_UNIT])?;
+        } else {
+            // The old form has no holder unit for systemctl to name.
+            self.runner
+                .run_ok(SYSTEMCTL, &["--user", "disable", "--now", UNIT_NAME])?;
+        }
         fs::remove_file(path).map_err(|source| ManagerError::Io {
             operation: IoOperation::RemoveFile(path.to_path_buf()),
             source,
         })?;
+        for holder_path in holder_paths {
+            match fs::remove_file(&holder_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(ManagerError::Io {
+                        operation: IoOperation::RemoveFile(holder_path),
+                        source,
+                    });
+                }
+            }
+        }
         self.runner
             .run_ok(SYSTEMCTL, &["--user", "daemon-reload"])?;
         Ok(())
@@ -243,6 +384,30 @@ impl Manager for Systemd {
         });
         Ok(status)
     }
+}
+
+/// The process ID of the peer of the holder socket of `data_dir`.
+///
+/// The call connects and reads the credentials of the kernel. It sends
+/// no byte. A peer of another user gives nothing, so the install never
+/// signals a process of another user. A missing socket gives nothing.
+fn old_holder_pid(data_dir: &Path) -> Option<i32> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let pid = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            lptr_cap_terminal::client::socket_peer_pid(data_dir),
+        )
+        .await
+        .ok()?
+        .ok()
+        .flatten()
+    });
+    runtime.shutdown_background();
+    pid
 }
 
 /// The property map of one `show` output.
