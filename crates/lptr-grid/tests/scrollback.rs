@@ -219,8 +219,16 @@ fn history_round_trips_with_wrap_flags() {
     assert_eq!(copy.size(), (80, 24));
     assert_eq!(copy.history_len(), 5000);
 
-    // The colored text is equal byte for byte.
+    // The colored text is equal byte for byte. The NUL of the export
+    // never reaches a scrollback answer.
     assert_eq!(copy.scrollback(0, 5000), grid.scrollback(0, 5000));
+    assert!(
+        grid.scrollback(0, 5000)
+            .iter()
+            .chain(&copy.scrollback(0, 5000))
+            .all(|line| !line.contains(&0)),
+        "a scrollback answer holds no NUL"
+    );
     let debug = format!("{:?}", grid.history().first());
     assert!(
         debug.contains("text_bytes") && !debug.contains("中"),
