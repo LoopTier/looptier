@@ -1728,6 +1728,8 @@ pub unsafe fn resume(
             after: holder_build(),
             sessions,
             millis: now_millis().saturating_sub(quiesced),
+            running: None,
+            forced: None,
         };
         send(&mut request, &answer).await;
         drop(request);

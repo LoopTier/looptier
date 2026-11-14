@@ -65,6 +65,9 @@ const HOLDER_STOP_ANSWER_BOUND: Duration = Duration::from_secs(10);
 /// The bound of the wait for the free holder lock after a stop.
 const HOLDER_STOP_BOUND: Duration = Duration::from_secs(5);
 
+/// The bound of the wait for the answer of a holder restart.
+const HOLDER_RESTART_BOUND: Duration = Duration::from_secs(20);
+
 /// The pause between two tests of the holder lock after a stop.
 const HOLDER_STOP_PAUSE: Duration = Duration::from_millis(50);
 
@@ -90,6 +93,9 @@ pub struct TerminalService {
     activation: HolderActivation,
     /// The mirror of the holder in the process registry.
     mirror: Arc<HolderMirror>,
+    /// The restart lock: one restart of the holder runs at a time. A
+    /// second restart and a stop in that time get `restart_running`.
+    restart_lock: tokio::sync::Mutex<()>,
     /// The open flows of each peer, for a revoke and a removal.
     flows: Arc<Mutex<FlowTable>>,
     /// The hold of an exec start at its hand-over, for a test.
@@ -303,6 +309,7 @@ impl TerminalService {
             holder_exe: Mutex::new(std::env::current_exe().ok()),
             activation: HolderActivation::from_env(),
             mirror,
+            restart_lock: tokio::sync::Mutex::new(()),
             flows: Arc::new(Mutex::new(FlowTable::default())),
             #[cfg(test)]
             handoff: Mutex::new(None),
@@ -568,6 +575,13 @@ impl TerminalService {
                     let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
                     let _ = sender.grant_credit(taken).await;
                     service.answer_holder_stop(&sender, force, dry_run).await;
+                }
+                // The Target restarts its own holder from its own install
+                // path. The path of the request is not read.
+                Ok(SessionMsg::HolderRestart { force, .. }) => {
+                    let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
+                    let _ = sender.grant_credit(taken).await;
+                    service.answer_holder_restart(&sender, force).await;
                 }
                 Ok(request) if request.is_request() => {
                     let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
@@ -1051,6 +1065,9 @@ impl TerminalService {
     ) -> Result<lptr_ipc::HolderStopResult, String> {
         use lptr_cap_terminal::client::StopError;
         use lptr_cap_terminal::holder::{activation, socket};
+        let Ok(_restart) = self.restart_lock.try_lock() else {
+            return Err(session_msg::ERR_RESTART_RUNNING.to_string());
+        };
         let mut connection = match connect(&self.data_dir).await {
             Ok(connection) => connection,
             Err(HolderError::NotRunning { .. }) => {
@@ -1114,6 +1131,169 @@ impl TerminalService {
                 })
                 .collect(),
         })
+    }
+
+    /// Move the session holder of this Point to the install path in place.
+    ///
+    /// The call holds the restart lock from the request to the answer. A
+    /// held lock gives `restart_running` at once. The call starts no
+    /// holder before the request: no holder gives `running: false`. With
+    /// `only_other_build`, a holder of the build of this Service stays.
+    ///
+    /// A holder of version 4 runs the restart and answers. The new image
+    /// answers `holder_restarted`, within [`HOLDER_RESTART_BOUND`]. A
+    /// failed check gives its code. With `force`, a failed check stops the
+    /// old holder, and its sessions end. The call then waits for the free
+    /// lock and starts a new holder from the install path. A holder of the
+    /// range `1..=3` gives `restart_unsupported`, or with `force` the
+    /// SIGTERM of the stop path.
+    pub(crate) async fn restart_holder(
+        &self,
+        force: bool,
+        only_other_build: bool,
+    ) -> Result<lptr_ipc::HolderRestartResult, String> {
+        use lptr_cap_terminal::holder::{activation, socket};
+        let Ok(_restart) = self.restart_lock.try_lock() else {
+            return Err(session_msg::ERR_RESTART_RUNNING.to_string());
+        };
+        let mut connection = match connect(&self.data_dir).await {
+            Ok(connection) => connection,
+            Err(HolderError::NotRunning { .. }) => {
+                return Ok(lptr_ipc::HolderRestartResult::default());
+            }
+            Err(HolderError::Version { .. }) => return Err(ERR_HOLDER_VERSION.to_string()),
+            Err(error) => {
+                lptr_log::emit!(lptr_log::catalog::HOLDER_UNAVAILABLE, error = error);
+                return Err(ERR_HOLDER_UNAVAILABLE.to_string());
+            }
+        };
+        let before = connection.holder_build().to_string();
+        let own_build = lptr_cap_terminal::holder::socket::BUILD;
+        if only_other_build && before == own_build {
+            return Ok(lptr_ipc::HolderRestartResult {
+                running: true,
+                before: Some(before.clone()),
+                after: Some(before),
+                ..Default::default()
+            });
+        }
+        let Some(exe) = self.holder_exe() else {
+            return Err(session_msg::ERR_RESTART_FAILED.to_string());
+        };
+        // The count of the sessions that a forced restart ends.
+        let count = match connect(&self.data_dir).await {
+            Ok(mut lister) => lister.list().await.map(|list| list.len()).unwrap_or(0),
+            Err(_) => 0,
+        };
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        if connection.version() < socket::RESTART_VERSION {
+            if !force {
+                return Err(session_msg::ERR_RESTART_UNSUPPORTED.to_string());
+            }
+            if !activation::socket_unit_file_exists()
+                && let Some(pid) = activation::signal_target(connection.holder_pid())
+            {
+                // SAFETY: `kill` only sends a signal and touches no memory.
+                // The pid is the peer of the holder socket of this user.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+            drop(connection);
+            return self.start_after_forced_stop(before, count).await;
+        }
+        let request = SessionMsg::HolderRestart {
+            exe: exe.display().to_string(),
+            force,
+        };
+        if connection.send(&request).await.is_err() {
+            return Err(ERR_HOLDER_LOST.to_string());
+        }
+        match tokio::time::timeout(HOLDER_RESTART_BOUND, connection.recv()).await {
+            Ok(Ok(SessionMsg::HolderRestarted {
+                before,
+                after,
+                sessions,
+                millis,
+                ..
+            })) => Ok(lptr_ipc::HolderRestartResult {
+                running: true,
+                restarted: true,
+                before: Some(before),
+                after: Some(after),
+                sessions: Some(sessions),
+                millis: Some(millis),
+                ..Default::default()
+            }),
+            Ok(Ok(SessionMsg::HolderStopped { stopped: true, .. })) => {
+                drop(connection);
+                self.start_after_forced_stop(before, count).await
+            }
+            Ok(Ok(SessionMsg::Error { code, .. })) => Err(code),
+            _ => Err(ERR_HOLDER_LOST.to_string()),
+        }
+    }
+
+    /// Wait for the free holder lock after a forced restart, then start a
+    /// new holder from the install path.
+    ///
+    /// Under the socket unit the connect starts it. Elsewhere the lazy
+    /// start runs. The answer names the build of the new holder and the
+    /// count of the sessions that ended.
+    async fn start_after_forced_stop(
+        &self,
+        before: String,
+        ended: u32,
+    ) -> Result<lptr_ipc::HolderRestartResult, String> {
+        use lptr_cap_terminal::holder::socket;
+        let deadline = tokio::time::Instant::now() + HOLDER_STOP_BOUND;
+        while socket::lock_held(&self.data_dir).unwrap_or(true) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ERR_HOLDER_LOCK.to_string());
+            }
+            tokio::time::sleep(HOLDER_STOP_PAUSE).await;
+        }
+        let started = match self.holder_exe() {
+            Some(exe) if self.activation != HolderActivation::Socket => {
+                connect_or_start(&self.data_dir, &exe).await
+            }
+            _ => connect_socket(&self.data_dir).await,
+        };
+        let after = started
+            .ok()
+            .map(|connection| connection.holder_build().to_string());
+        Ok(lptr_ipc::HolderRestartResult {
+            running: true,
+            forced: true,
+            before: Some(before),
+            after,
+            sessions: Some(ended),
+            ..Default::default()
+        })
+    }
+
+    /// Answer the `holder_restart` request of a `terminal` stream, and
+    /// close.
+    ///
+    /// The Target runs the restart with its own holder and its own install
+    /// path (see [`TerminalService::restart_holder`]). The answer is one
+    /// `holder_restarted` in the stream form, or one `error`.
+    async fn answer_holder_restart(&self, sender: &StreamSender, force: bool) {
+        let answer = match self.restart_holder(force, false).await {
+            Ok(result) => SessionMsg::HolderRestarted {
+                before: result.before.unwrap_or_default(),
+                after: result.after.unwrap_or_default(),
+                sessions: result.sessions.unwrap_or(0),
+                millis: result.millis.unwrap_or(0),
+                running: Some(result.running),
+                forced: Some(result.forced),
+            },
+            Err(code) => error_msg(&code),
+        };
+        if let Ok(body) = session_msg::encode(&answer) {
+            let _ = sender.send(body).await;
+        }
+        sender.close().await;
     }
 
     /// Answer the `holder_stop` request of a `terminal` stream, and close.

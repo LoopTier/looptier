@@ -337,6 +337,9 @@ async fn serve_request(
             } else if cmd == CMD_HOLDER_STOP {
                 let reply = handle_holder_stop(daemon, &params).await;
                 timed_write_msg(&mut writer, &reply).await?;
+            } else if cmd == CMD_HOLDER_RESTART {
+                let reply = handle_holder_restart(daemon, &params).await;
+                timed_write_msg(&mut writer, &reply).await?;
             } else if cmd == CMD_AGENT_LIST
                 || cmd == CMD_AGENT_SHOW
                 || cmd == CMD_AGENT_ADD
@@ -3391,6 +3394,92 @@ async fn handle_holder_stop(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
 /// Collect the answer of a holder stop of a `terminal` stream into one
 /// final: `holder_stopped` and its `holder_stopped_more` parts.
+/// Serve the IPC `holder_restart` command.
+///
+/// The own Point restarts its holder at once. A remote Point gets one
+/// `terminal` stream with the request, and its Target runs the restart
+/// with its own holder and its own install path.
+async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::{self, SessionMsg};
+    let Ok(p) = decode_body::<lptr_ipc::HolderRestartParams>(params) else {
+        return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
+    };
+    if p.force && p.dry_run {
+        return ServerMsg::err(invalid_params_detail("dry_run"));
+    }
+    if is_own_point(daemon, p.point.as_deref()) {
+        if p.network.is_some() {
+            return ServerMsg::err(invalid_params_detail("network"));
+        }
+        return match daemon
+            .terminal()
+            .restart_holder(p.force, p.only_other_build)
+            .await
+        {
+            Ok(result) => match encode_body(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            },
+            Err(code) => ServerMsg::err(terminal_error(&code)),
+        };
+    }
+    let point = p.point.unwrap_or_default();
+    let request = SessionMsg::HolderRestart {
+        exe: String::new(),
+        force: p.force,
+    };
+    let Ok(body) = session_msg::encode(&request) else {
+        return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
+    };
+    let (mut handle, _peer) = match open_terminal_stream(daemon, &point, p.network.as_deref()).await
+    {
+        Ok(opened) => opened,
+        Err(reply) => return reply,
+    };
+    if handle.send(body).await.is_err() {
+        return exec_session_lost();
+    }
+    let reply = match next_session_msg(&mut handle).await {
+        Some(Ok((
+            SessionMsg::HolderRestarted {
+                before,
+                after,
+                sessions,
+                millis,
+                running,
+                forced,
+            },
+            _,
+        ))) => {
+            let running = running.unwrap_or(true);
+            let forced = forced.unwrap_or(false);
+            let present = |text: String| (!text.is_empty()).then_some(text);
+            let result = lptr_ipc::HolderRestartResult {
+                running,
+                restarted: running && !forced,
+                forced,
+                before: present(before),
+                after: present(after),
+                sessions: running.then_some(sessions),
+                millis: (running && !forced).then_some(millis),
+                check: None,
+            };
+            match encode_body(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            }
+        }
+        Some(Ok((SessionMsg::Error { code, .. }, _))) => ServerMsg::err(terminal_error(&code)),
+        Some(Ok(_)) => {
+            handle.report_violation().await;
+            exec_session_lost()
+        }
+        _ => exec_session_lost(),
+    };
+    handle.close().await;
+    reply
+}
+
 async fn collect_holder_stopped(handle: &mut StreamHandle) -> ServerMsg {
     use lptr_cap_terminal::session_msg::SessionMsg;
     let mut result: Option<HolderStopResult> = None;
@@ -3968,6 +4057,10 @@ pub(crate) fn terminal_error(code: &str) -> IpcError {
         msg::ERR_CONTROL_CLIENT => "error-control-client",
         msg::ERR_RESULT_NOT_FOUND => "error-result-not-found",
         crate::process::terminal::ERR_HOLDER_LOCK => "error-holder-lock",
+        msg::ERR_RESTART_UNSUPPORTED => "error-restart-unsupported",
+        msg::ERR_STATE_VERSION => "error-state-version",
+        msg::ERR_RESTART_FAILED => "error-restart-failed",
+        msg::ERR_RESTART_RUNNING => "error-restart-running",
         other => return exec_error(other),
     };
     IpcError::simple(code, key)

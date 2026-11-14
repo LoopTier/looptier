@@ -402,6 +402,8 @@ fn every_message() -> Vec<SessionMsg> {
             after: "0.2.0".to_string(),
             sessions: 20,
             millis: 1_234,
+            running: Some(true),
+            forced: Some(false),
         },
         SessionMsg::HolderStop {
             force: false,

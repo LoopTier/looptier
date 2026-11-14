@@ -785,6 +785,14 @@ pub enum SessionMsg {
         /// The time from the end of the quiesce to this answer, in
         /// milliseconds.
         millis: u64,
+        /// Whether a holder ran when the request came. The stream form
+        /// alone carries it. A holder that ran not gives empty builds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running: Option<bool>,
+        /// Whether a forced restart stopped the old holder. The stream
+        /// form alone carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forced: Option<bool>,
     },
     /// End the holder and every session. The Service alone sends it.
     /// Holder protocol version 4.
@@ -2491,6 +2499,8 @@ mod tests {
                 after: "build-b".to_string(),
                 sessions: 2,
                 millis: 40,
+                running: None,
+                forced: None,
             },
             SessionMsg::HolderStop {
                 force: true,
@@ -2531,6 +2541,8 @@ mod tests {
             after: "build-b".to_string(),
             sessions: 0,
             millis: 0,
+            running: None,
+            forced: None,
         };
         for (msg, field) in [(long_exe, "exe"), (long_build, "before")] {
             match encode(&msg) {
