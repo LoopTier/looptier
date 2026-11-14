@@ -385,7 +385,8 @@ pub struct PaneState {
 
 impl PaneState {
     /// Overwrite every screen text of the pane state with zeros, and empty
-    /// it: the snapshot, the scrollback text, `pending`, and `input`.
+    /// it. The texts are the snapshot, the scrollback, `pending`, and
+    /// `input`.
     pub fn wipe_text(&mut self) {
         self.snapshot.wipe();
         for line in &mut self.history {
@@ -633,8 +634,8 @@ impl StateDocument {
             child.descriptors(&mut fds);
             child.processes(&mut processes);
         }
-        // A reap of process ID 0 would take any ended child of the group,
-        // and a signal to group 1 or lower reaches other owners.
+        // A reap of process ID 0 would take any ended child of the group.
+        // A signal to group 1 or lower reaches other owners.
         if processes.pids.contains(&0) {
             return Err(StateError::ProcessId(0));
         }

@@ -35,8 +35,8 @@ use crate::holder::socket::RESTART_VERSION;
 use crate::holder::state::STATE_FORMAT;
 use crate::session_msg::{ERR_RESTART_FAILED, ERR_STATE_VERSION};
 
-/// The bound of the quiesce of a restart: the keys that wait reach the
-/// pty, and each exec child parks its pipe readers.
+/// The bound of the quiesce of a restart. In it the keys that wait reach
+/// the pty, and each exec child parks its pipe readers.
 pub const QUIESCE_BOUND: Duration = Duration::from_secs(5);
 
 /// Check that the new binary is a file that the holder user can run.
@@ -154,7 +154,7 @@ impl Keeper {
     ///
     /// The pipe opens with close-on-exec on both ends. The keeper writes
     /// every byte and exits with code 0, or with code 1 after a failed
-    /// write. The parent closes its write end at once, so the reader meets
+    /// write. The parent closes its write end at once. The reader thus meets
     /// the end of the pipe after the keeper exits.
     pub fn start(bytes: &[u8]) -> io::Result<Self> {
         let mut ends = [0 as libc::c_int; 2];

@@ -1159,9 +1159,9 @@ impl Holder {
         }
     }
 
-    /// Run the steps of a restart in place after the checks: the quiesce,
-    /// the state keeper, the kept descriptors, the signal block, and the
-    /// exec of `exe`.
+    /// Run the steps of a restart in place after the checks. They are the
+    /// quiesce, the state keeper, the kept descriptors, the signal block,
+    /// and the exec of `exe`.
     ///
     /// The exec of the new image never returns. Every other path undoes
     /// its steps and answers the error code. The old holder then serves on
@@ -1540,8 +1540,8 @@ pub const BUILD_VAR: &str = "LPTR_TEST_HOLDER_BUILD";
 #[cfg(feature = "test-util")]
 pub const RESUME_FAIL_VAR: &str = "LPTR_TEST_HOLDER_RESUME_FAIL";
 
-/// The build text that this holder image names: in its `hello`, in the
-/// state document, and in the answer of a restart.
+/// The build text that this holder image names. It goes in the `hello`,
+/// in the state document, and in the answer of a restart.
 ///
 /// A test build takes the text of [`BUILD_VAR`] when it holds one.
 pub fn holder_build() -> String {
@@ -1596,13 +1596,13 @@ async fn serve_restart_check(holder: &Arc<Holder>, mut stream: UnixStream, exe: 
     }
 }
 
-/// Serve one `holder_restart`: the restart flag, the binary check, and
-/// the state check of steps 1 to 3 of the restart in place.
+/// Serve one `holder_restart`. The call runs steps 1 to 3 of the restart in
+/// place: the restart flag, the binary check, and the state check.
 ///
 /// A second restart while the flag is set gets `restart_running`. A
 /// failed check answers its code, and the old holder serves on. With
-/// `force`, a failed check stops the holder by the stop rule instead: the
-/// answer is `holder_stopped`, and every session ends. A passing check
+/// `force`, a failed check stops the holder by the stop rule instead. The
+/// answer is then `holder_stopped`, and every session ends. A passing check
 /// hands the connection to the serve loop for the rest of the steps.
 async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBuf, force: bool) {
     if holder.restarting.swap(true, Ordering::SeqCst) {
@@ -2592,8 +2592,7 @@ pub enum HolderError {
     },
 }
 
-/// The parts of a child entry that its job task holds: the ask for its
-/// end, its result, and its end cell.
+/// The parts of a child entry that its job task holds.
 type ChildParts = job::JobParts;
 
 /// The descriptors of the holder itself, for the holder state document.

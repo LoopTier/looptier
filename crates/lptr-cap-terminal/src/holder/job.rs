@@ -731,8 +731,8 @@ enum Block {
 /// The pause of one child for a restart in place.
 ///
 /// The holder asks for the pause and waits until the job holds it. The
-/// job then reads no more output, so the output that comes later waits in
-/// the pipes for the new image. A release starts the reads again.
+/// job then reads no more output. The output that comes later waits in the
+/// pipes for the new image. A release starts the reads again.
 #[derive(Debug, Clone)]
 pub(crate) struct PauseSignal {
     /// Whether the holder asks for the pause.

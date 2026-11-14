@@ -3397,8 +3397,8 @@ async fn handle_holder_stop(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 /// Serve the IPC `holder_restart` command.
 ///
 /// The own Point restarts its holder at once. A remote Point gets one
-/// `terminal` stream with the request, and its Target runs the restart
-/// with its own holder and its own install path.
+/// `terminal` stream with the request. Its Target runs the restart with
+/// its own holder and its own install path.
 async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     use lptr_cap_terminal::session_msg::{self, SessionMsg};
     let Ok(p) = decode_body::<lptr_ipc::HolderRestartParams>(params) else {
@@ -3425,7 +3425,7 @@ async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
             Err(code) => ServerMsg::err(terminal_error(&code)),
         };
     }
-    // The stream form of the dry run is not served yet: a remote dry run
+    // The stream form of the dry run is not served yet. A remote dry run
     // gets the usage refusal of its flag.
     if p.dry_run {
         return ServerMsg::err(invalid_params_detail("dry_run"));

@@ -1195,7 +1195,7 @@ mod tests {
     /// An imported child keeps the end that the document names.
     ///
     /// A child that ended with code 3 comes back with that end in its end
-    /// cell, so a `child_stop` reads it at once. A running child comes
+    /// cell. A `child_stop` thus reads it at once. A running child comes
     /// back with no end and its process group.
     ///
     /// Falsification: let `ChildEntry::import` skip the end record. The

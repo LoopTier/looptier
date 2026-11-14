@@ -84,10 +84,10 @@ const CHECK_CODES: [&str; 4] = [
 /// `lptr holder restart [<point>] [--force]`: move the session holder of a
 /// Point to the installed binary in place, and give the exit code.
 ///
-/// The exit code is 0 for a restart, a forced restart, and no holder. A
-/// failed check prints the error line and the line that the old holder
-/// still runs, with the `--force` form, and exits 1. Every other failure
-/// exits 1 too.
+/// The exit code is 0 for a restart, a forced restart, a dry run, and no
+/// holder. A failed check prints the error line and exits 1. The next line
+/// says that the old holder still runs, and it names the `--force` form.
+/// Every other failure exits 1 too.
 pub fn run_restart(cat: &Catalog, data_dir: &Path, args: RestartArgs) -> i32 {
     let target = match target(cat, args.point) {
         Ok(target) => target,

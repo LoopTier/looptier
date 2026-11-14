@@ -708,11 +708,11 @@ async fn an_activated_holder_keeps_the_socket_file() {
 
 /// The reaper reaps only the process IDs that it adopted.
 ///
-/// Three shells exit at once. The first is a child of the runtime, the
-/// second is adopted, and the third is a plain child that nobody adopted,
-/// as the leader of an exec child is. The reaper reports code 7 for the
-/// adopted shell. The runtime still gives code 5 for its own child, and
-/// the third shell still waits for its own reap with code 9.
+/// Three shells exit at once. The first is a child of the runtime, and the
+/// second is adopted. Nobody adopted the third, as for the leader of an
+/// exec child. The reaper reports code 7 for the adopted shell. The
+/// runtime still gives code 5 for its own child. The third shell still
+/// waits for its own reap with code 9.
 ///
 /// Falsification: let `Reaper::pass` reap with `waitpid(-1)`. The other
 /// two statuses are then gone, and those assertions go RED.
