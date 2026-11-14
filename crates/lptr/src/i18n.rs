@@ -177,6 +177,17 @@ impl Catalog {
         strip_bidi(&self.loader.get_args_concrete(key, args))
     }
 
+    /// Look up a message with one numeric argument and text arguments.
+    /// The number selects the plural form.
+    pub fn get_count_args(&self, key: &str, count: (&str, i64), texts: &[(&str, &str)]) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert(count.0, FluentValue::from(count.1));
+        for (name, value) in texts {
+            args.insert(name, FluentValue::String((*value).into()));
+        }
+        strip_bidi(&self.loader.get_args_concrete(key, args))
+    }
+
     /// Look up a message with two numeric arguments.
     pub fn getn2(&self, key: &str, n1: &str, v1: i64, n2: &str, v2: i64) -> String {
         let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();

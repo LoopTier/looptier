@@ -3295,23 +3295,15 @@ fn cmd_holder_group(
         Some(HolderAction::Restart {
             point,
             force,
-            dry_run,
+            dry_run: _,
             network,
         }) => {
-            let params = encode_body(&lptr_ipc::HolderRestartParams {
+            let args = commands::holder::RestartArgs {
                 point: point.into_iter().next(),
                 force,
-                dry_run,
-                only_other_build: false,
                 network: network.network,
-            })
-            .ok();
-            cmd_holder_ipc(
-                cat,
-                data_dir,
-                lptr_ipc::CMD_HOLDER_RESTART,
-                params.as_deref(),
-            )
+            };
+            process::exit(commands::holder::run_restart(cat, data_dir, args));
         }
         Some(HolderAction::Stop {
             point,
@@ -3328,23 +3320,6 @@ fn cmd_holder_group(
             process::exit(commands::holder::run_stop(cat, data_dir, args));
         }
     }
-}
-
-/// Send `holder restart` to the Service.
-///
-/// The Service of this build does not serve the restart yet. It answers
-/// `unknown_command`, and the error line follows. This command line has
-/// no result lines for it yet. A final with a result is thus a protocol
-/// error.
-fn cmd_holder_ipc(
-    cat: &Catalog,
-    data_dir: &Path,
-    cmd: &'static str,
-    params: Option<&[u8]>,
-) -> Result<(), CliError> {
-    cmd_ipc_with_params(cat, data_dir, cmd, params.unwrap_or(&[]), |_| {
-        Err(format!("{cmd}: this command line reads no result yet"))
-    })
 }
 
 /// `lptr holder`: run the session holder of the data directory.

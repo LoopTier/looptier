@@ -9,10 +9,12 @@ use std::path::Path;
 use lptr::i18n::Catalog;
 use lptr::output::print_line;
 use lptr_ipc::{
-    CMD_HOLDER_STOP, EXIT_CODE_ERROR, HolderSessionRef, HolderStopParams, HolderStopResult,
+    CMD_HOLDER_RESTART, CMD_HOLDER_STOP, EXIT_CODE_ERROR, HolderRestartParams, HolderRestartResult,
+    HolderSessionRef, HolderStopParams, HolderStopResult,
 };
 
-use crate::commands::agent::{fetch, target};
+use crate::client::ClientError;
+use crate::commands::agent::{fetch, fetch_then, target};
 use crate::commands::text::visible_one_line;
 
 /// The arguments of `holder stop` after the parser.
@@ -56,6 +58,91 @@ pub fn run_stop(cat: &Catalog, data_dir: &Path, args: StopArgs) -> i32 {
         eprintln!("{line}");
     }
     outcome.code
+}
+
+/// The arguments of `holder restart` after the parser.
+pub struct RestartArgs {
+    /// The Point; absent for the own Point.
+    pub point: Option<String>,
+    /// Whether a failed check stops the old holder.
+    pub force: bool,
+    /// The network of the Session.
+    pub network: Option<String>,
+}
+
+/// The codes of a failed check before the exec. The old holder then still
+/// runs with each session.
+const CHECK_CODES: [&str; 4] = [
+    lptr_cap_terminal::session_msg::ERR_RESTART_UNSUPPORTED,
+    lptr_cap_terminal::session_msg::ERR_STATE_VERSION,
+    lptr_cap_terminal::session_msg::ERR_RESTART_FAILED,
+    lptr_cap_terminal::session_msg::ERR_INPUT_STALLED,
+];
+
+/// `lptr holder restart [<point>] [--force]`: move the session holder of a
+/// Point to the installed binary in place, and give the exit code.
+///
+/// The exit code is 0 for a restart, a forced restart, and no holder. A
+/// failed check prints the error line and the line that the old holder
+/// still runs, with the `--force` form, and exits 1. Every other failure
+/// exits 1 too.
+pub fn run_restart(cat: &Catalog, data_dir: &Path, args: RestartArgs) -> i32 {
+    let target = match target(cat, args.point) {
+        Ok(target) => target,
+        Err(code) => return code,
+    };
+    let params = HolderRestartParams {
+        point: target.value(),
+        force: args.force,
+        dry_run: false,
+        only_other_build: false,
+        network: args.network,
+    };
+    let old_runs = |error: &ClientError| {
+        if let ClientError::IpcError(error) = error
+            && CHECK_CODES.contains(&error.code.as_str())
+        {
+            eprintln!("{}", cat.get("msg-holder-old-runs"));
+        }
+    };
+    let result: HolderRestartResult = match fetch_then(
+        cat,
+        data_dir,
+        &target,
+        CMD_HOLDER_RESTART,
+        &params,
+        old_runs,
+    ) {
+        Ok(result) => result,
+        Err(code) => return code,
+    };
+    for line in restart_lines(cat, &result) {
+        print_line(&line);
+    }
+    0
+}
+
+/// The lines of the result of one `holder restart`.
+///
+/// No holder gives the no-holder line. A restart gives the line with the
+/// two builds, the session count, and the time. A forced restart gives the
+/// forced line with the count of the sessions that ended.
+pub fn restart_lines(cat: &Catalog, result: &HolderRestartResult) -> Vec<String> {
+    let count = i64::from(result.sessions.unwrap_or(0));
+    if !result.running {
+        return vec![cat.get("msg-holder-none")];
+    }
+    if result.forced {
+        return vec![cat.getn1("msg-holder-restart-forced", "count", count)];
+    }
+    let before = visible_one_line(result.before.as_deref().unwrap_or_default());
+    let after = visible_one_line(result.after.as_deref().unwrap_or_default());
+    let millis = result.millis.unwrap_or(0).to_string();
+    vec![cat.get_count_args(
+        "msg-holder-restarted",
+        ("count", count),
+        &[("before", &before), ("after", &after), ("millis", &millis)],
+    )]
 }
 
 /// The lines and the exit code of one `holder stop`.
