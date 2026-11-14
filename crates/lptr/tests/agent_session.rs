@@ -1731,7 +1731,7 @@ async fn a_false_absent_ends_no_record() {
 /// One session runs. A listener of the test takes the path of the holder
 /// socket. It stands for the listener that a dying holder has not closed
 /// yet. A lock of the test takes the path of the holder lock in the same
-/// way, so the lock stays held after the holder ends. SIGKILL then ends
+/// way. That lock stays held after the holder ends. SIGKILL then ends
 /// the holder. The Service reads the close of its feed and runs the
 /// absent check. The check finds the held lock and connects, and the
 /// connect waits in the queue of the stand-in. The test closes the

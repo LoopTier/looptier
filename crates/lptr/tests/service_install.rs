@@ -2750,8 +2750,8 @@ impl Drop for StandIn {
 /// The unit folder holds the old `lptr.service`, and no Service runs. A
 /// stand-in holds the holder lock, listens on the holder socket, and
 /// ignores SIGTERM. The forced install stops `lptr.service` and sends
-/// SIGTERM to the stand-in. The lock stays held, so the install exits 1
-/// after the 5 s bound with the line of the detail `holder_lock`. The
+/// SIGTERM to the stand-in. The lock stays held. The install thus exits 1
+/// after the 5 s bound, with the line of the detail `holder_lock`. The
 /// test allows 7 s. The unit folder holds the old `lptr.service` alone,
 /// unchanged, and no call reloads or enables a unit.
 ///

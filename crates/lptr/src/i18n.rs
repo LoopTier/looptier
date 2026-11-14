@@ -1254,9 +1254,9 @@ impl Catalog {
     pub fn service_logs_json_help(&self) -> String {
         self.get("service-logs-json-help")
     }
-    /// The refusal when no session count is known: a reachable Service
-    /// gives none within `secs` seconds, or a session holder runs that
-    /// the install ends.
+    /// The refusal when no session count is known. A reachable Service
+    /// gives none within `secs` seconds. Or a session holder runs, and the
+    /// install ends it.
     pub fn error_service_sessions_unknown(&self, secs: u64) -> String {
         self.getn1(
             "error-service-sessions-unknown",

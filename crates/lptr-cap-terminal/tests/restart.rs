@@ -360,8 +360,8 @@ async fn activation_takes_descriptor_three() {
 /// itself when `LISTEN_PID` names another process.
 ///
 /// A datagram socket on the socket path ends the holder with exit 1 and
-/// one error line. So does a listening stream socket on another path, and
-/// a stream socket on the socket path that does not listen. With
+/// one error line. So does a listening stream socket on another path. So
+/// does a stream socket on the socket path that does not listen. With
 /// another `LISTEN_PID`, the holder ignores descriptor 3. It binds the
 /// socket path itself: the socket file gets a new inode, and a connect
 /// lists zero sessions.
@@ -460,9 +460,9 @@ async fn activation_refuses_a_wrong_socket() {
 /// The holder binds the path itself when its own `LISTEN_PID` comes with
 /// zero sockets, and it refuses two sockets.
 ///
-/// With no `LISTEN_FDS`, and then with `LISTEN_FDS=0`, the holder binds
-/// the socket path itself: the socket file appears, and a connect lists
-/// zero sessions. sd_listen_fds(3) reads both forms as zero sockets. The
+/// The first child has no `LISTEN_FDS`, and the second has `LISTEN_FDS=0`.
+/// Each holder binds the socket path itself. The socket file appears, and
+/// a connect lists zero sessions. sd_listen_fds(3) reads both forms as zero sockets. The
 /// holder removes the file at its end. With `LISTEN_FDS=2`, the holder
 /// exits 1 with one error line and binds nothing.
 ///
