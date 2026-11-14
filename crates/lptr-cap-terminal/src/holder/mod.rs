@@ -1707,10 +1707,14 @@ pub const RESUME_FAIL_VAR: &str = "LPTR_TEST_HOLDER_RESUME_FAIL";
 /// The variable that names the file of the descriptor list of a new image.
 ///
 /// A test build reads it. At the start of the load, the new image writes
-/// four lines into the file: `open` with every open descriptor, `kept`
-/// with the descriptors of the holder state document and the state pipe,
-/// `resume` with the state pipe, and `links` with the target and the
-/// close-on-exec flag (`c` or `n`) of each open descriptor.
+/// four lines into the file:
+///
+/// - `open`: every open descriptor;
+/// - `kept`: the descriptors of the holder state document and the state
+///   pipe;
+/// - `resume`: the state pipe;
+/// - `links`: the target and the close-on-exec flag (`c` or `n`) of each
+///   open descriptor.
 /// A release build never reads it.
 #[cfg(feature = "test-util")]
 pub const FD_LIST_VAR: &str = "LPTR_TEST_HOLDER_FD_LIST";
@@ -7250,8 +7254,8 @@ mod tests {
 
     /// The end of an exec child waits while the gate is sealed.
     ///
-    /// A child ends during a sealed gate. Its end record waits, so the
-    /// table still names it as a running child, with open pipes and an
+    /// A child ends during a sealed gate. Its end record waits. The table
+    /// thus still names it as a running child, with open pipes and an
     /// unreaped shell. After the gate opens, the end goes in.
     ///
     /// Falsification: let the job end skip the gate. The end record then

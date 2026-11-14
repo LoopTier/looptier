@@ -133,9 +133,9 @@ pub(crate) struct ChildEntry {
     /// The process group and the pipe descriptors of the child while it
     /// runs, for the holder state document. The job owns the pipes.
     pub running: Option<RunningChild>,
-    /// The connection that a restart in place keeps for this child: the
-    /// stream of a synchronous child, or the first reader that waits for
-    /// the result of an asynchronous one. Its task owns it.
+    /// The connection that a restart in place keeps for this child. It is
+    /// the stream of a synchronous child. For an asynchronous child it is
+    /// the first reader that waits for the result. Its task owns it.
     pub exec_fd: Option<RawFd>,
 }
 

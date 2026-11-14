@@ -3486,8 +3486,8 @@ async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
     reply
 }
 
-/// Collect the answer of a dry run of a holder restart of a `terminal`
-/// stream into one final: `holder_restart_checked` and its
+/// Collect the answer of a dry run of a holder restart on a `terminal`
+/// stream into one final. The parts are `holder_restart_checked` and its
 /// `holder_restart_checked_more` parts.
 async fn collect_holder_restart_checked(handle: &mut StreamHandle) -> ServerMsg {
     use lptr_cap_terminal::session_msg::SessionMsg;

@@ -2707,7 +2707,7 @@ mod tests {
     ///
     /// 3000 sessions do not fit one body. The first part carries every
     /// field of the check, and the later parts carry sessions alone. Each
-    /// part fits the bound, only the last part ends the answer, and the
+    /// part fits the bound, and only the last part ends the answer. The
     /// parts hold every session once, in order.
     ///
     /// Falsification: let the split put every session into the first

@@ -851,7 +851,7 @@ async fn dry_run_without_a_holder_exits_zero() {
 
 /// The keys that wait in a pane reach its program in order.
 ///
-/// The program waits for a start file, sleeps 1 s, and then reads its
+/// The program waits for a start file and sleeps 1 s. It then reads its
 /// input one byte at a time into a file. A client sends 40 000 numbered
 /// bytes in 20 `input` messages before the start. The restart runs while
 /// the program sleeps, so its quiesce waits for the keys. The restart
@@ -1243,11 +1243,11 @@ async fn a_shell_end_after_the_restart_reaches_the_reports() {
 
 /// Two restarts at the same time: one runs, the other waits for nothing.
 ///
-/// The program of the session sleeps 3 s before it reads its keys, and
-/// 20 KiB of keys wait in the pane. The quiesce thus lasts about 3 s. A
-/// second `holder restart` 100 ms after the first and a `holder stop
-/// --force` 200 ms after it both exit 1 with `restart_running` within
-/// 1 s. The first exits 0. The holder restarted once, and its session
+/// The program of the session sleeps 3 s before it reads its keys. 20 KiB
+/// of keys wait in the pane, so the quiesce lasts about 3 s. A second
+/// `holder restart` starts 100 ms after the first. A `holder stop --force`
+/// starts 200 ms after the first. Both exit 1 with `restart_running`
+/// within 1 s. The first exits 0. The holder restarted once, and its session
 /// runs on.
 ///
 /// Falsification: let the Service skip its restart lock. The second
@@ -1394,9 +1394,9 @@ async fn an_agent_session_runs_on_and_takes_a_send() {
 /// A restart of 20 full sessions ends within 5 s.
 ///
 /// Each of 20 panes of 80 by 24 cells printed 6023 lines of 80
-/// characters. At its cap the history drops its oldest tenth, so 6000
-/// lines that leave the screen end at a full scrollback of 5000 lines. The restart line names
-/// 20 sessions and a time of at most 5000 ms. Each scrollback still holds
+/// characters. At its cap the history drops its oldest tenth. So 6000
+/// lines that leave the screen end at a full scrollback of 5000 lines.
+/// The restart line names 20 sessions and a time of at most 5000 ms. Each scrollback still holds
 /// 5000 lines. The case prints both times for the run record.
 ///
 /// Falsification: let the new image skip the load of the scrollback. The
@@ -1460,12 +1460,12 @@ async fn twenty_full_sessions_restart_within_five_seconds() {
 ///
 /// The holder has two sessions, one running asynchronous child, and one
 /// attached client. At the start of its load the new image lists its
-/// open descriptors. The list holds the standard three and the kept set:
-/// the lock, the listener, the request connection, the state pipe, two
-/// pty masters, and the two pipes of the child. A kept descriptor lacks
-/// close-on-exec. Every other descriptor has it, so the new image opened
-/// it itself: no descriptor of the old runtime and no client connection
-/// crossed. After the load, every descriptor above 2 has close-on-exec
+/// open descriptors. The list holds the standard three and the kept set.
+/// The kept set is the lock, the listener, the request connection, and
+/// the state pipe. It is also the two pty masters and the two pipes of
+/// the child. A kept descriptor lacks close-on-exec. Every other
+/// descriptor has it, so the new image opened it itself. No descriptor of
+/// the old runtime and no client connection crossed. After the load, every descriptor above 2 has close-on-exec
 /// again, and the state pipe is closed.
 ///
 /// Falsification: let the new image keep the state pipe open. The pipe
@@ -1689,9 +1689,9 @@ async fn a_failed_execve_returns_to_the_old_image() {
 /// No log line holds screen content, and the restart writes its line.
 ///
 /// The screen and the scrollback of the session hold `secret-text`. The
-/// holder runs with `RUST_LOG=trace`. After the restart neither the log of
-/// the holder, nor the log of the Service, nor a file of the data
-/// directory holds `secret-text`. The holder wrote one `info` line with
+/// holder runs with `RUST_LOG=trace`. After the restart the log of the
+/// holder holds no `secret-text`. The log of the Service and the files of
+/// the data directory hold none either. The holder wrote one `info` line with
 /// the builds, the count, and the time.
 ///
 /// Falsification: let the new image skip its log line. The count of the
@@ -1992,7 +1992,7 @@ async fn force_after_a_stalled_input_starts_a_new_holder() {
     flood.abort();
 }
 
-/// Attach one client of a size on the holder socket, and answer the
+/// Attach one client of a size on the holder socket. The answer is the
 /// connection and the size of the pane in the first full snapshot.
 async fn attach_sized(
     dir: &Path,
@@ -2059,10 +2059,10 @@ async fn a_failed_restart_drops_the_slots_of_its_clients() {
 
 /// A SIGTERM during the quiesce ends the old holder by the stop rule.
 ///
-/// The program of the session sleeps 3 s before it reads, and keys wait
-/// in the pane, so the quiesce lasts about 3 s. A SIGTERM comes 1 s into
-/// it. The restart then fails with `restart_failed` before the exec, the
-/// log names the step, and the old holder ends: its process goes, and the
+/// The program of the session sleeps 3 s before it reads. Keys wait in
+/// the pane, so the quiesce lasts about 3 s. A SIGTERM comes 1 s into it.
+/// The restart then fails with `restart_failed` before the exec, and the
+/// log names the step. The old holder ends: its process goes, and the
 /// lock is free.
 ///
 /// Falsification: let the restart skip its read of the stop signal. The

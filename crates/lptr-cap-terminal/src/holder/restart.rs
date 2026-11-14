@@ -308,8 +308,8 @@ impl Keeper {
         }
         if pid == 0 {
             // SAFETY: `close` is async-signal-safe (signal-safety(7)). The
-            // child holds no reader of its own, so a write to a pipe whose
-            // reader ended fails, and the keeper exits. A new image that
+            // child then holds no reader of its own. A write to a pipe whose
+            // reader ended thus fails, and the keeper exits. A new image that
             // ends before its load thus leaves no keeper behind.
             unsafe { libc::close(read_fd) };
             let mut written = 0_usize;

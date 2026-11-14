@@ -572,9 +572,9 @@ pub(crate) async fn run_with(
     let mut stream_gone = false;
 
     while !bound_passed && (!leader_gone || !group_gone || !blocks_done) {
-        // A pause holds when every reader that still reads is parked, no
-        // message waits for the stream, and the writer wrote each message.
-        // A writer that ended writes nothing more.
+        // A pause holds when every reader that still reads is parked. No
+        // message may wait for the stream, and the writer wrote each
+        // message. A writer that ended writes nothing more.
         let flushed = written
             .as_ref()
             .is_none_or(|written| written.has_changed().is_err() || *written.borrow() == sent);
@@ -739,8 +739,8 @@ async fn reserve(
 /// sends [`Block::Parked`] and waits for the release. It sends
 /// [`Block::End`] at the end of the pipe.
 ///
-/// The answer is the pipe. The job keeps it open until its own end, so
-/// the descriptor number in the holder state document always names it.
+/// The answer is the pipe. The job keeps it open until its own end. The
+/// descriptor number in the holder state document thus always names it.
 async fn read_blocks<R>(
     fd: u8,
     mut pipe: R,
@@ -1159,7 +1159,7 @@ pub(crate) async fn serve_result(holder: Arc<Holder>, mut stream: UnixStream, ha
         return;
     };
     // The first reader that waits keeps its connection across a restart
-    // in place: the child entry names it in the holder state document.
+    // in place. The child entry names it in the holder state document.
     let fd = stream.as_raw_fd();
     let kept = holder.keep_exec_fd(&session, &id, fd);
     let mut state = cell.subscribe();

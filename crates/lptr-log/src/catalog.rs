@@ -457,7 +457,7 @@ pub const IPC_CLIENT_ENDED_LINK: Line =
 pub const HOLDER_UNAVAILABLE: Line = Line::new(Level::WARN, "session holder unavailable: {error}");
 /// The new image of the session holder loaded the state of a restart in
 /// place. The line names the two builds, the session count, and the time
-/// from the end of the quiesce, and no content of a session.
+/// from the end of the quiesce. It names no content of a session.
 pub const HOLDER_RESTARTED: Line = Line::new(
     Level::INFO,
     "session holder restarted from build {before} to build {after}: {sessions} sessions in {millis} ms",
