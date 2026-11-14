@@ -181,13 +181,40 @@ fn data_dir() -> (tempfile::TempDir, PathBuf) {
     (root, data_dir)
 }
 
-/// Run one command as an exec child without a session and collect its
+/// Start one terminal session with the standard shell, with no client.
+async fn new_session(data_dir: &Path, name: &str) {
+    let mut connection = connect(data_dir).await.expect("the holder must answer");
+    connection
+        .send(&SessionMsg::SessionNew {
+            name: Some(name.to_string()),
+            cwd: None,
+            shell: Some("/bin/sh".to_string()),
+            cols: 80,
+            rows: 24,
+            attach: false,
+            controller: None,
+            kind: None,
+            agent: None,
+            program: None,
+        })
+        .await
+        .expect("the start must go out");
+    match tokio::time::timeout(STEP, connection.recv()).await {
+        Ok(Ok(SessionMsg::SessionStarted { .. })) => {}
+        other => panic!("the session must start: {other:?}"),
+    }
+}
+
+/// Run one command as an exec child of a terminal session and collect its
 /// standard output.
-async fn exec_output(data_dir: &Path, words: &[&str]) -> String {
+///
+/// The child of a session keeps the environment that the shell of the
+/// pane started with: the environment of the holder.
+async fn exec_output(data_dir: &Path, session: &str, words: &[&str]) -> String {
     let mut connection = connect(data_dir).await.expect("the holder must answer");
     connection
         .send(&SessionMsg::ExecStart {
-            session: None,
+            session: Some(session.to_string()),
             run_async: false,
             words: words.iter().map(|word| word.to_string()).collect(),
             cwd: None,
@@ -217,9 +244,10 @@ async fn exec_output(data_dir: &Path, words: &[&str]) -> String {
 ///
 /// The parent binds a listening `AF_UNIX` stream socket at the socket
 /// path, as the socket unit does, and passes it on descriptor 3. The
-/// holder child takes it: a connect lists zero sessions. The environment
-/// of an exec child holds no `LISTEN_` variable, and it holds `HOME`, so
-/// the read of the environment worked.
+/// holder child takes it: a connect lists zero sessions. A new session
+/// then starts its shell. The environment of a child of that session,
+/// the environment that the shell started with, holds no `LISTEN_`
+/// variable. It holds `HOME`, so the read of the environment worked.
 ///
 /// Falsification: drop the removal of the variables in
 /// `activation::take`. The exec child then prints `LISTEN_PID`, and the
@@ -242,7 +270,8 @@ async fn activation_takes_descriptor_three() {
         other => panic!("the holder must answer the list: {other:?}"),
     }
 
-    let env = exec_output(&data_dir, &["env"]).await;
+    new_session(&data_dir, "probe").await;
+    let env = exec_output(&data_dir, "probe", &["env"]).await;
     assert!(env.contains("HOME="), "the environment of the child: {env}");
     assert!(
         !env.contains("LISTEN_"),
