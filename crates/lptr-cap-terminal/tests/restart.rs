@@ -793,6 +793,7 @@ async fn the_holder_flag_refuses_a_second_restart() {
     let request = SessionMsg::HolderRestart {
         exe: exe.display().to_string(),
         force: false,
+        dry_run: false,
     };
     let mut first = connect(&data_dir).await.expect("the first connect");
     first.send(&request).await.expect("the first request");

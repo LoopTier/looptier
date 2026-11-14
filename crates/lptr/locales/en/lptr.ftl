@@ -517,6 +517,17 @@ msg-holder-stop-dry-run =
 msg-holder-session = { $name } (${ $id }), { $kind }
 msg-holder-session-terminal = a terminal session
 msg-holder-session-agent = an Agent session
+msg-holder-restart-dry-run =
+    { $count ->
+        [one] the check passed: { $count } session would stay when the session holder moves from { $before } to { $after }
+       *[other] the check passed: { $count } sessions would stay when the session holder moves from { $before } to { $after }
+    }
+msg-holder-restart-dry-run-failed =
+    { $count ->
+        [0] the check failed; holder restart --force would end no session
+        [one] the check failed; holder restart --force would end { $count } session:
+       *[other] the check failed; holder restart --force would end { $count } sessions:
+    }
 msg-holder-old-runs = the old session holder still runs with each session. To end the sessions and start a new holder, run: lptr holder restart --force
 warn-install-holder-socket-kept = warning: the socket unit of the session holder keeps its old text, because the holder runs; the sessions stay. The new text applies at an install after the holder ends. To end the holder and its sessions now, run: lptr service install --force
 warn-install-holder-check = warning: the session holder keeps the earlier build, because its check failed; the sessions stay. To end them and start the new build, run: lptr holder restart --force

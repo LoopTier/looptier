@@ -3295,12 +3295,13 @@ fn cmd_holder_group(
         Some(HolderAction::Restart {
             point,
             force,
-            dry_run: _,
+            dry_run,
             network,
         }) => {
             let args = commands::holder::RestartArgs {
                 point: point.into_iter().next(),
                 force,
+                dry_run,
                 network: network.network,
             };
             process::exit(commands::holder::run_restart(cat, data_dir, args));

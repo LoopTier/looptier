@@ -396,6 +396,7 @@ fn every_message() -> Vec<SessionMsg> {
         SessionMsg::HolderRestart {
             exe: "/usr/local/bin/lptr".to_string(),
             force: true,
+            dry_run: false,
         },
         SessionMsg::HolderRestarted {
             before: "0.1.0".to_string(),

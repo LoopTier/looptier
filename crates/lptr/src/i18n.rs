@@ -1305,6 +1305,8 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "msg-holder-restart-help",
     "msg-holder-restart-force-help",
     "msg-holder-restart-dry-run-help",
+    "msg-holder-restart-dry-run",
+    "msg-holder-restart-dry-run-failed",
     "msg-holder-stop-help",
     "msg-holder-stop-force-help",
     "msg-holder-stop-dry-run-help",

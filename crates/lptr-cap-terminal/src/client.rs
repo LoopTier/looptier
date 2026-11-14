@@ -132,6 +132,36 @@ impl HolderConnection {
         }
     }
 
+    /// Ask the holder to run the checks of a restart to `exe` alone, and
+    /// read the result and the sessions.
+    ///
+    /// The answer is the error code of the check that failed, or nothing,
+    /// and the sessions of both kinds. A holder before protocol version 4
+    /// gets nothing (see [`HolderConnection::send`]).
+    pub async fn restart_check(
+        &mut self,
+        exe: &str,
+    ) -> Result<(Option<String>, Vec<SessionSummary>), StopError> {
+        self.send(&SessionMsg::HolderRestart {
+            exe: exe.to_string(),
+            force: false,
+            dry_run: true,
+        })
+        .await?;
+        let code = match self.recv().await? {
+            SessionMsg::HolderRestartChecked { code, .. } => code,
+            SessionMsg::Error { code, .. } => return Err(StopError::Holder(code)),
+            other => {
+                return Err(StopError::Connection(HolderError::Unexpected {
+                    got: other.kind(),
+                    expected: "holder_restart_checked",
+                }));
+            }
+        };
+        let sessions = self.read_list().await?;
+        Ok((code, sessions))
+    }
+
     /// Ask the holder for its sessions, and read the list.
     ///
     /// The list holds the sessions of both kinds, in the order of their

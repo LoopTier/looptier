@@ -1555,6 +1555,47 @@ pub fn holder_build() -> String {
     socket::BUILD.to_string()
 }
 
+/// Run the binary check and the state check of a restart in place.
+async fn restart_checks(holder: &Holder, exe: &Path) -> Result<(), &'static str> {
+    let data_dir = holder
+        .data_dir
+        .as_deref()
+        .and_then(|dir| std::path::absolute(dir).ok())
+        .unwrap_or_default();
+    restart::check_binary(exe)?;
+    restart::check_state(exe, &data_dir)
+        .await
+        .map_err(|error| error.code())
+}
+
+/// Serve the dry run of one `holder_restart`: the checks alone.
+///
+/// The call sets no restart flag, sends no restart event, and runs no
+/// quiesce. While a restart runs, it answers `restart_running`. Else it
+/// answers `holder_restart_checked` with the result, then the sessions of
+/// both kinds in the split form.
+async fn serve_restart_check(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBuf) {
+    if holder.restarting.load(Ordering::SeqCst) {
+        send(&mut stream, &error(ERR_RESTART_RUNNING)).await;
+        return;
+    }
+    let checked = restart_checks(holder, &exe).await;
+    let answer = SessionMsg::HolderRestartChecked {
+        passed: checked.is_ok(),
+        code: checked.err().map(str::to_string),
+    };
+    if !send(&mut stream, &answer).await {
+        return;
+    }
+    if let Ok(parts) = split_sessions(HolderState::Running, holder.list()) {
+        for part in parts {
+            if !send(&mut stream, &part).await {
+                return;
+            }
+        }
+    }
+}
+
 /// Serve one `holder_restart`: the restart flag, the binary check, and
 /// the state check of steps 1 to 3 of the restart in place.
 ///
@@ -1568,18 +1609,7 @@ async fn serve_restart(holder: &Arc<Holder>, mut stream: UnixStream, exe: PathBu
         send(&mut stream, &error(ERR_RESTART_RUNNING)).await;
         return;
     }
-    let data_dir = holder
-        .data_dir
-        .as_deref()
-        .and_then(|dir| std::path::absolute(dir).ok())
-        .unwrap_or_default();
-    let check = match restart::check_binary(&exe) {
-        Ok(()) => restart::check_state(&exe, &data_dir)
-            .await
-            .map_err(|error| error.code()),
-        Err(code) => Err(code),
-    };
-    if let Err(code) = check {
+    if let Err(code) = restart_checks(holder, &exe).await {
         if force {
             holder.decide_stop(true, false);
             let answer = SessionMsg::HolderStopped {
@@ -2082,7 +2112,12 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 }
             }
         }
-        SessionMsg::HolderRestart { exe, force } => {
+        SessionMsg::HolderRestart {
+            exe, dry_run: true, ..
+        } => {
+            serve_restart_check(&holder, stream, PathBuf::from(exe)).await;
+        }
+        SessionMsg::HolderRestart { exe, force, .. } => {
             serve_restart(&holder, stream, PathBuf::from(exe), force).await;
         }
         SessionMsg::HolderStop { force, dry_run } => {

@@ -419,3 +419,103 @@ async fn restart_without_a_holder_exits_zero() {
     );
     assert!(holder_pids(bench.dir()).is_empty(), "no holder started");
 }
+
+/// A dry run with a passing check names both builds and changes nothing.
+///
+/// The holder runs build `build-a`, and the install path names build
+/// `build-b`. `holder restart --dry-run` exits 0 with the line of the two
+/// sessions that would stay. The holder keeps its process ID and still
+/// names `build-a`, and the sessions stay.
+///
+/// Falsification: let the dry run of the holder run the restart. The
+/// holder then names `build-b`, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dry_run_with_a_passing_check_changes_nothing() {
+    let bench = Bench::start(&["alpha", "beta"]).await;
+    let holder = bench.holder_pid();
+    let sessions = bench.sessions().await;
+    let exe = build_script(bench.scripts.path(), "build-b");
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let checked = bench.target(&["holder", "restart", "--dry-run"]).await;
+    assert_eq!(checked.code, 0, "{}", checked.stderr);
+    let line = String::from_utf8_lossy(&checked.stdout);
+    assert!(line.contains("2 sessions would stay"), "{line}");
+    assert!(line.contains("from build-a to"), "{line}");
+    assert_eq!(
+        bench.holder_pid(),
+        holder,
+        "the holder keeps its process ID"
+    );
+    let connection = connect(bench.dir()).await.expect("the holder must answer");
+    assert_eq!(
+        connection.holder_build(),
+        "build-a",
+        "the holder serves the old build"
+    );
+    assert_eq!(bench.sessions().await, sessions, "the sessions stay");
+}
+
+/// A dry run with a failed check lists the sessions that `--force` ends.
+///
+/// The install path fails the state check. The dry run exits 0 with the
+/// `state_version` line and a line per session with its name and its ID.
+/// Both sessions run on.
+///
+/// Falsification: let the dry run skip the list. The session lines are
+/// then gone, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dry_run_with_a_failed_check_lists_the_sessions() {
+    let bench = Bench::start(&["alpha", "beta"]).await;
+    let sessions = bench.sessions().await;
+    let exe = script(
+        bench.scripts.path(),
+        "other-format",
+        &format!(
+            "if [ \"$3 $4\" = \"holder formats\" ]; then echo 'state 2-2 holder 1-4'; exit 0; fi\nexec {} \"$@\"",
+            lptr().display()
+        ),
+    );
+    bench.fixture.target.daemon().terminal().set_holder_exe(exe);
+    let checked = bench.target(&["holder", "restart", "--dry-run"]).await;
+    assert_eq!(checked.code, 0, "{}", checked.stderr);
+    assert!(
+        checked.stderr.contains("cannot read the saved state"),
+        "{}",
+        checked.stderr
+    );
+    let out = String::from_utf8_lossy(&checked.stdout);
+    assert!(out.contains("would end 2 sessions"), "{out}");
+    for (id, name, ..) in &sessions {
+        assert!(out.contains(&format!("{name} (${id})")), "{name}: {out}");
+    }
+    assert_eq!(bench.sessions().await, sessions, "both sessions run on");
+}
+
+/// `--dry-run` with `--force` is a usage error.
+///
+/// Falsification: drop the conflict of the two flags. The command then
+/// runs, and the exit code goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dry_run_with_force_is_a_usage_error() {
+    let bench = Bench::start(&[]).await;
+    let refused = bench
+        .target(&["holder", "restart", "--dry-run", "--force"])
+        .await;
+    assert_eq!(refused.code, 2, "{}", refused.stderr);
+}
+
+/// A dry run with no holder prints the no-holder line and exits 0.
+///
+/// Falsification: let the dry run start a holder. A holder process then
+/// runs, and that assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dry_run_without_a_holder_exits_zero() {
+    let bench = Bench::start(&[]).await;
+    let none = bench.target(&["holder", "restart", "--dry-run"]).await;
+    assert_eq!(none.code, 0, "{}", none.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&none.stdout).trim_end(),
+        "no session holder runs on the point"
+    );
+    assert!(holder_pids(bench.dir()).is_empty(), "no holder started");
+}

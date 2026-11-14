@@ -772,6 +772,22 @@ pub enum SessionMsg {
         exe: String,
         /// Whether a failed check stops the old holder.
         force: bool,
+        /// Whether the holder runs the binary check and the state check
+        /// alone, and changes nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dry_run: bool,
+    },
+    /// The result of the checks of a dry run of `holder_restart`. Holder
+    /// protocol version 4.
+    ///
+    /// The holder then sends `sessions` and `sessions_more` with the
+    /// sessions of both kinds.
+    HolderRestartChecked {
+        /// Whether the checks passed.
+        passed: bool,
+        /// The code of the check that failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     /// The new image of the holder loaded the state. Holder protocol
     /// version 4.
@@ -1154,6 +1170,7 @@ impl SessionMsg {
             Self::SessionInputDone { .. } => "session_input_done",
             Self::HolderRestart { .. } => "holder_restart",
             Self::HolderRestarted { .. } => "holder_restarted",
+            Self::HolderRestartChecked { .. } => "holder_restart_checked",
             Self::HolderStop { .. } => "holder_stop",
             Self::HolderStopped { .. } => "holder_stopped",
             Self::HolderStoppedMore { .. } => "holder_stopped_more",
@@ -1233,6 +1250,7 @@ impl SessionMsg {
             } => RESTART_VERSION,
             Self::HolderRestart { .. }
             | Self::HolderRestarted { .. }
+            | Self::HolderRestartChecked { .. }
             | Self::HolderStop { .. }
             | Self::HolderStopped { .. }
             | Self::HolderStoppedMore { .. }
@@ -1320,6 +1338,10 @@ impl SessionMsg {
             }
             Self::SessionInputDone { session } => label("session", session),
             Self::HolderRestart { exe, .. } => bound("exe", exe.len(), MAX_PATH_BYTES),
+            Self::HolderRestartChecked { code, .. } => match code {
+                Some(code) => label("code", code),
+                None => Ok(()),
+            },
             Self::HolderRestarted { before, after, .. } => {
                 label("before", before)?;
                 label("after", after)
@@ -2493,6 +2515,7 @@ mod tests {
             SessionMsg::HolderRestart {
                 exe: "/usr/local/bin/lptr".to_string(),
                 force: false,
+                dry_run: false,
             },
             SessionMsg::HolderRestarted {
                 before: "build-a".to_string(),
@@ -2535,6 +2558,7 @@ mod tests {
         let long_exe = SessionMsg::HolderRestart {
             exe: format!("/{}", "a".repeat(MAX_PATH_BYTES)),
             force: false,
+            dry_run: false,
         };
         let long_build = SessionMsg::HolderRestarted {
             before: "b".repeat(MAX_LABEL_BYTES + 1),

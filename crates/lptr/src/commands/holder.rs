@@ -66,6 +66,8 @@ pub struct RestartArgs {
     pub point: Option<String>,
     /// Whether a failed check stops the old holder.
     pub force: bool,
+    /// Whether the command runs the checks alone and changes nothing.
+    pub dry_run: bool,
     /// The network of the Session.
     pub network: Option<String>,
 }
@@ -94,7 +96,7 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, args: RestartArgs) -> i32 {
     let params = HolderRestartParams {
         point: target.value(),
         force: args.force,
-        dry_run: false,
+        dry_run: args.dry_run,
         only_other_build: false,
         network: args.network,
     };
@@ -116,10 +118,20 @@ pub fn run_restart(cat: &Catalog, data_dir: &Path, args: RestartArgs) -> i32 {
         Ok(result) => result,
         Err(code) => return code,
     };
+    if let Some(check) = result.check.as_ref().filter(|_| result.running)
+        && let Some(code) = check.code.as_deref().filter(|_| !check.passed)
+    {
+        eprintln!("{}: {}", cat.error_prefix(), cat.get(&check_key(code)));
+    }
     for line in restart_lines(cat, &result) {
         print_line(&line);
     }
     0
+}
+
+/// The catalog key of the error line of a failed check.
+fn check_key(code: &str) -> String {
+    format!("error-{}", code.replace('_', "-"))
 }
 
 /// The lines of the result of one `holder restart`.
@@ -137,6 +149,24 @@ pub fn restart_lines(cat: &Catalog, result: &HolderRestartResult) -> Vec<String>
     }
     let before = visible_one_line(result.before.as_deref().unwrap_or_default());
     let after = visible_one_line(result.after.as_deref().unwrap_or_default());
+    if let Some(check) = &result.check {
+        let count = i64::try_from(check.sessions.len()).unwrap_or(i64::MAX);
+        if check.passed {
+            return vec![cat.get_count_args(
+                "msg-holder-restart-dry-run",
+                ("count", count),
+                &[("before", &before), ("after", &after)],
+            )];
+        }
+        let mut lines = vec![cat.getn1("msg-holder-restart-dry-run-failed", "count", count)];
+        lines.extend(
+            check
+                .sessions
+                .iter()
+                .map(|session| session_line(cat, session)),
+        );
+        return lines;
+    }
     let millis = result.millis.unwrap_or(0).to_string();
     vec![cat.get_count_args(
         "msg-holder-restarted",

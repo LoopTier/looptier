@@ -578,6 +578,11 @@ impl TerminalService {
                 }
                 // The Target restarts its own holder from its own install
                 // path. The path of the request is not read.
+                // The Target serves no dry run on a stream yet.
+                Ok(SessionMsg::HolderRestart { dry_run: true, .. }) => {
+                    send_error(&sender, "invalid_params").await;
+                    sender.close().await;
+                }
                 Ok(SessionMsg::HolderRestart { force, .. }) => {
                     let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
                     let _ = sender.grant_credit(taken).await;
@@ -1133,6 +1138,69 @@ impl TerminalService {
         })
     }
 
+    /// Run the checks of a restart of the holder of this Point, and change
+    /// nothing.
+    ///
+    /// The call takes no restart lock. A held lock gives
+    /// `restart_running`. No holder gives `running: false`. A holder of
+    /// version 4 runs the binary check and the state check. A holder of
+    /// the range `1..=3` fails with `restart_unsupported`, and its list
+    /// comes from `session_list`. The result names the two builds and the
+    /// sessions that `--force` would end.
+    pub(crate) async fn check_holder_restart(
+        &self,
+    ) -> Result<lptr_ipc::HolderRestartResult, String> {
+        use lptr_cap_terminal::client::StopError;
+        use lptr_cap_terminal::holder::socket;
+        if self.restart_lock.try_lock().is_err() {
+            return Err(session_msg::ERR_RESTART_RUNNING.to_string());
+        }
+        let mut connection = match connect(&self.data_dir).await {
+            Ok(connection) => connection,
+            Err(HolderError::NotRunning { .. }) => {
+                return Ok(lptr_ipc::HolderRestartResult::default());
+            }
+            Err(HolderError::Version { .. }) => return Err(ERR_HOLDER_VERSION.to_string()),
+            Err(_) => return Err(ERR_HOLDER_UNAVAILABLE.to_string()),
+        };
+        let before = connection.holder_build().to_string();
+        let exe = self.holder_exe().unwrap_or_default();
+        let answer = if connection.version() >= socket::RESTART_VERSION {
+            connection.restart_check(&exe.display().to_string()).await
+        } else {
+            connection.list().await.map(|sessions| {
+                (
+                    Some(session_msg::ERR_RESTART_UNSUPPORTED.to_string()),
+                    sessions,
+                )
+            })
+        };
+        let (code, sessions) = match answer {
+            Ok(answer) => answer,
+            Err(StopError::Holder(code)) => return Err(code),
+            Err(StopError::Connection(_)) => return Err(ERR_HOLDER_LOST.to_string()),
+        };
+        Ok(lptr_ipc::HolderRestartResult {
+            running: true,
+            before: Some(before),
+            after: Some(lptr_cap_terminal::holder::socket::BUILD.to_string()),
+            sessions: Some(u32::try_from(sessions.len()).unwrap_or(u32::MAX)),
+            check: Some(lptr_ipc::HolderRestartCheck {
+                passed: code.is_none(),
+                code,
+                sessions: sessions
+                    .iter()
+                    .map(|session| lptr_ipc::HolderSessionRef {
+                        id: session.id.clone(),
+                        name: session.name.clone(),
+                        kind: session.kind.clone(),
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
+        })
+    }
+
     /// Move the session holder of this Point to the install path in place.
     ///
     /// The call holds the restart lock from the request to the answer. A
@@ -1205,6 +1273,7 @@ impl TerminalService {
         let request = SessionMsg::HolderRestart {
             exe: exe.display().to_string(),
             force,
+            dry_run: false,
         };
         if connection.send(&request).await.is_err() {
             return Err(ERR_HOLDER_LOST.to_string());

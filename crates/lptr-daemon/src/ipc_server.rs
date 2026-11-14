@@ -3411,11 +3411,13 @@ async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
         if p.network.is_some() {
             return ServerMsg::err(invalid_params_detail("network"));
         }
-        return match daemon
-            .terminal()
-            .restart_holder(p.force, p.only_other_build)
-            .await
-        {
+        let terminal = daemon.terminal();
+        let answer = if p.dry_run {
+            terminal.check_holder_restart().await
+        } else {
+            terminal.restart_holder(p.force, p.only_other_build).await
+        };
+        return match answer {
             Ok(result) => match encode_body(&result) {
                 Ok(body) => ServerMsg::ok_result(body),
                 Err(_) => exec_session_lost(),
@@ -3423,10 +3425,16 @@ async fn handle_holder_restart(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg
             Err(code) => ServerMsg::err(terminal_error(&code)),
         };
     }
+    // The stream form of the dry run is not served yet: a remote dry run
+    // gets the usage refusal of its flag.
+    if p.dry_run {
+        return ServerMsg::err(invalid_params_detail("dry_run"));
+    }
     let point = p.point.unwrap_or_default();
     let request = SessionMsg::HolderRestart {
         exe: String::new(),
         force: p.force,
+        dry_run: false,
     };
     let Ok(body) = session_msg::encode(&request) else {
         return ServerMsg::err(IpcError::simple(ERR_INVALID_PARAMS, "error-invalid-params"));
