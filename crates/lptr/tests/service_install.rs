@@ -2781,6 +2781,22 @@ fn migration_fails_on_a_lock_that_stays_held() {
          the service. End the holder, then run the command again.\n",
         "the line of the detail holder_lock"
     );
+    // The CLI prints the catalog line of the error, not its code. That
+    // line belongs to the error with the code `manager_failed`.
+    let cat = lptr::i18n::Catalog::english();
+    assert_eq!(
+        stderr.strip_prefix("error: ").map(str::trim_end),
+        Some(cat.get("error-service-holder-lock").as_str()),
+        "the line is the catalog text of the detail"
+    );
+    let error = lptr::service_manager::ManagerError::HolderUnits {
+        detail: lptr::service_manager::HolderUnitsDetail::HolderLock,
+    };
+    assert_eq!(error.code(), "manager_failed");
+    assert_eq!(
+        lptr::service_manager::HolderUnitsDetail::HolderLock.word(),
+        "holder_lock"
+    );
     assert!(
         elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(7),
         "the install ends at the bound: {elapsed:?}"
