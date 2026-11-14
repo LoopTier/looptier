@@ -807,6 +807,18 @@ pub const CMD_TERMINAL_STOP: &str = "terminal_stop";
 /// The reply is a stream, as for [`CMD_TERMINAL_EXEC`]: output updates,
 /// then the final with the exit status.
 pub const CMD_TERMINAL_RESULT: &str = "terminal_result";
+/// Command name: move the session holder of a Point to a new binary in
+/// place.
+///
+/// The params are [`HolderRestartParams`], and the final carries
+/// [`HolderRestartResult`]. The holder keeps its process, and every
+/// session keeps its shell, its screen, and its scrollback.
+pub const CMD_HOLDER_RESTART: &str = "holder_restart";
+/// Command name: end the session holder of a Point and every session.
+///
+/// The params are [`HolderStopParams`], and the final carries
+/// [`HolderStopResult`].
+pub const CMD_HOLDER_STOP: &str = "holder_stop";
 /// Command name: list the processes that the Service runs.
 pub const CMD_PROCESS_LIST: &str = "process_list";
 /// Command name: show one process that the Service runs.
@@ -976,6 +988,8 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_TERMINAL_SHOW,
     CMD_TERMINAL_STOP,
     CMD_TERMINAL_RESULT,
+    CMD_HOLDER_RESTART,
+    CMD_HOLDER_STOP,
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
     CMD_PROCESS_STOP,
@@ -2110,6 +2124,111 @@ pub struct TerminalResultParams {
     /// A missing value lets the Service pick the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+}
+
+/// Parameters for the `holder_restart` command.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderRestartParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// Whether a failed check stops the old holder, so its sessions end.
+    #[serde(default)]
+    pub force: bool,
+    /// Whether the command runs the checks of a restart alone.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Whether the holder restarts only when its build differs from the
+    /// build of the Service. `service install` sets it.
+    #[serde(default)]
+    pub only_other_build: bool,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// One session of a holder in the answer of a holder command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderSessionRef {
+    /// The session ID.
+    pub id: String,
+    /// The session name.
+    pub name: String,
+    /// The kind word of the session: `terminal` or `agent`.
+    pub kind: String,
+}
+
+/// The result of the checks of a dry run of `holder_restart`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderRestartCheck {
+    /// Whether the checks passed.
+    pub passed: bool,
+    /// The error code of the check that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The sessions of the holder.
+    #[serde(default)]
+    pub sessions: Vec<HolderSessionRef>,
+}
+
+/// The final reply of the `holder_restart` command.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderRestartResult {
+    /// Whether a holder ran when the command came.
+    pub running: bool,
+    /// Whether the holder restarted in place.
+    #[serde(default)]
+    pub restarted: bool,
+    /// Whether a forced restart stopped the old holder after a failed
+    /// check.
+    #[serde(default)]
+    pub forced: bool,
+    /// The build text of the old holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// The build text of the new holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The number of sessions that moved, or that the forced restart
+    /// ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<u32>,
+    /// The time of the restart in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub millis: Option<u64>,
+    /// The result of the checks of a dry run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<HolderRestartCheck>,
+}
+
+/// Parameters for the `holder_stop` command.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderStopParams {
+    /// A prefix or full Device ID of the Point; absent for the own Point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// Whether open sessions end with the holder.
+    #[serde(default)]
+    pub force: bool,
+    /// Whether the command only lists the sessions and stops nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The network of the Session: `local` or a network profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+/// The final reply of the `holder_stop` command.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderStopResult {
+    /// Whether a holder ran when the command came.
+    pub running: bool,
+    /// Whether the holder stopped.
+    #[serde(default)]
+    pub stopped: bool,
+    /// The sessions of the holder, of both kinds.
+    #[serde(default)]
+    pub sessions: Vec<HolderSessionRef>,
 }
 
 /// Parameters for the `file_ls` command.
@@ -4563,6 +4682,74 @@ mod tests {
         // The two login commands join the group: twelve kinds.
         assert_eq!(network_kinds, 12, "the network group holds twelve kinds");
         assert_eq!(ERR_NETWORK_STOPPED, "network_stopped");
+    }
+
+    /// The two holder commands are in the request kinds, and their
+    /// bodies round-trip.
+    ///
+    /// The router dispatches from [`REQUEST_KINDS`], so a holder command
+    /// outside the list gets the unknown-command error. The params and the
+    /// results carry the fields of the holder commands.
+    ///
+    /// Falsification: drop `CMD_HOLDER_STOP` from `REQUEST_KINDS`. The
+    /// list assertion goes RED.
+    #[test]
+    fn request_kinds_hold_the_holder_commands() {
+        assert_eq!(
+            [CMD_HOLDER_RESTART, CMD_HOLDER_STOP],
+            ["holder_restart", "holder_stop"]
+        );
+        for kind in [CMD_HOLDER_RESTART, CMD_HOLDER_STOP] {
+            assert!(
+                REQUEST_KINDS.contains(&kind),
+                "the IPC surface must serve {kind}"
+            );
+        }
+        let restart = HolderRestartParams {
+            point: Some("abcd".to_string()),
+            force: true,
+            dry_run: false,
+            only_other_build: true,
+            network: Some("local".to_string()),
+        };
+        let body = encode_body(&restart).unwrap();
+        assert_eq!(decode_body::<HolderRestartParams>(&body).unwrap(), restart);
+        let session = HolderSessionRef {
+            id: "0a1b2c3d".to_string(),
+            name: "alpha".to_string(),
+            kind: "agent".to_string(),
+        };
+        let result = HolderRestartResult {
+            running: true,
+            restarted: false,
+            forced: false,
+            before: Some("build-a".to_string()),
+            after: None,
+            sessions: Some(1),
+            millis: None,
+            check: Some(HolderRestartCheck {
+                passed: false,
+                code: Some("state_version".to_string()),
+                sessions: vec![session.clone()],
+            }),
+        };
+        let body = encode_body(&result).unwrap();
+        assert_eq!(decode_body::<HolderRestartResult>(&body).unwrap(), result);
+        let stop = HolderStopParams {
+            point: None,
+            force: false,
+            dry_run: true,
+            network: None,
+        };
+        let body = encode_body(&stop).unwrap();
+        assert_eq!(decode_body::<HolderStopParams>(&body).unwrap(), stop);
+        let stopped = HolderStopResult {
+            running: true,
+            stopped: false,
+            sessions: vec![session],
+        };
+        let body = encode_body(&stopped).unwrap();
+        assert_eq!(decode_body::<HolderStopResult>(&body).unwrap(), stopped);
     }
 
     /// Encode and decode a Request envelope through the frame codec.
