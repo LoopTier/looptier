@@ -262,10 +262,31 @@ pub fn bind(data_dir: &Path, _lock: &HolderLock) -> Result<UnixListener, HolderE
     Ok(listener)
 }
 
+/// Take the listening socket that systemd passed to the holder.
+///
+/// The socket unit owns the socket file, so the call removes no file and
+/// sets no mode: the unit sets the mode 0600 (`SocketMode=`). The lock
+/// argument proves that this process holds the holder lock, as for
+/// [`bind`]. A holder with this listener never calls [`remove_socket`].
+pub fn inherited_listener(fd: OwnedFd, _lock: &HolderLock) -> Result<UnixListener, HolderError> {
+    let listener = std::os::unix::net::UnixListener::from(fd);
+    listener
+        .set_nonblocking(true)
+        .map_err(|source| HolderError::Io {
+            context: "set the socket of systemd non-blocking".to_string(),
+            source,
+        })?;
+    UnixListener::from_std(listener).map_err(|source| HolderError::Io {
+        context: "register the socket of systemd".to_string(),
+        source,
+    })
+}
+
 /// Remove the holder socket file.
 ///
 /// The holder calls this at its end, while it still holds the lock. A
-/// socket file that is already gone is no error.
+/// socket file that is already gone is no error. An activated holder
+/// never calls it: the socket unit owns the file.
 pub fn remove_socket(data_dir: &Path) {
     let _ = fs::remove_file(socket_path(data_dir));
 }

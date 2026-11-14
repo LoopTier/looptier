@@ -42,6 +42,7 @@
 //! or SIGINT: it closes every pty first. No state of the holder is
 //! written to a file.
 
+pub mod activation;
 pub mod job;
 pub mod pane;
 pub mod procinfo;
@@ -51,6 +52,7 @@ pub mod table;
 
 use std::future::Future;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -75,7 +77,7 @@ use crate::spawn::{
 };
 use job::{ChildRequest, EndCell, Job, JobEnv, ResultCell, StartedChild, StopSignal};
 use pane::{ClientQueue, Pane, PaneCmd, PaneFacts, PaneHandle};
-use socket::{HolderLock, VersionRange};
+use socket::VersionRange;
 use table::{ChildEntry, SessionEntry, SessionTable};
 
 /// The bound for the first request after the `hello` exchange.
@@ -1099,14 +1101,31 @@ fn now_millis() -> u64 {
 
 /// Run the session holder of one data directory.
 ///
-/// The call takes the holder lock first. When another holder holds it,
+/// The call first takes the socket that systemd passed, if any (see
+/// [`activation`]). It removes the activation variables of systemd from
+/// the environment, so no shell inherits them. A passed socket that fails
+/// its check ends the call with [`HolderError::Activation`].
+///
+/// The call then takes the holder lock. When another holder holds it,
 /// the call returns at once without an error. The lock decides a race of
-/// two starts, and the loser exits quietly. The winner binds the socket
-/// and serves until SIGTERM or SIGINT. At the end it closes every pty,
-/// then removes the socket file while it still holds the lock.
+/// two starts, and the loser exits quietly. The winner binds the socket,
+/// or takes the socket of systemd, and serves until SIGTERM or SIGINT. At
+/// the end it closes every pty. A holder that bound its socket then
+/// removes the socket file while it still holds the lock. An activated
+/// holder keeps the file: the socket unit owns it.
 ///
 /// The call builds its own runtime, so the caller runs it outside one.
-pub fn run(data_dir: &Path) -> Result<(), HolderError> {
+///
+/// # Safety
+///
+/// The call changes the environment of the process before it starts the
+/// runtime. No other thread of the process may read or write the
+/// environment during the call. The holder command calls it on the main
+/// thread, before any other thread starts.
+pub unsafe fn run(data_dir: &Path) -> Result<(), HolderError> {
+    // SAFETY: the caller guarantees that no other thread reads or writes
+    // the environment. The runtime and its threads start after this.
+    let inherited = unsafe { activation::take(data_dir)? };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1131,7 +1150,7 @@ pub fn run(data_dir: &Path) -> Result<(), HolderError> {
                 _ = interrupt.recv() => {}
             }
         };
-        serve_until(data_dir, stop).await
+        serve_user_until(data_dir, None, inherited, stop).await
     });
     runtime.shutdown_timeout(SHUTDOWN_BOUND);
     result
@@ -1147,7 +1166,7 @@ pub async fn serve_until(
     data_dir: &Path,
     stop: impl Future<Output = ()>,
 ) -> Result<(), HolderError> {
-    serve_user_until(data_dir, None, stop).await
+    serve_user_until(data_dir, None, None, stop).await
 }
 
 /// Serve the holder of one data directory for a chosen user. Test use
@@ -1163,13 +1182,17 @@ pub async fn serve_as_until(
     user: LoginShell,
     stop: impl Future<Output = ()>,
 ) -> Result<(), HolderError> {
-    serve_user_until(data_dir, Some(user), stop).await
+    serve_user_until(data_dir, Some(user), None, stop).await
 }
 
 /// Take the lock, serve until `stop` ends, and remove the socket.
+///
+/// `inherited` is the listening socket of systemd. With it, the holder
+/// binds no socket and removes no socket file.
 async fn serve_user_until(
     data_dir: &Path,
     user: Option<LoginShell>,
+    inherited: Option<OwnedFd>,
     stop: impl Future<Output = ()>,
 ) -> Result<(), HolderError> {
     socket::ensure_data_dir(data_dir)?;
@@ -1180,21 +1203,34 @@ async fn serve_user_until(
         Some(user) => Holder::new(user, Some(data_dir.to_path_buf())),
         None => Holder::for_this_user(data_dir),
     };
-    let result = serve(data_dir, &lock, holder, service_uid(), stop).await;
-    socket::remove_socket(data_dir);
+    let activated = inherited.is_some();
+    let listener = match inherited {
+        Some(fd) => socket::inherited_listener(fd, &lock),
+        None => socket::bind(data_dir, &lock),
+    };
+    let result = match listener {
+        Ok(listener) => serve(listener, holder, service_uid(), stop).await,
+        Err(error) => Err(error),
+    };
+    // The socket unit owns the file of an activated holder
+    // (systemd.socket(5), `Accept=`).
+    if !activated {
+        socket::remove_socket(data_dir);
+    }
     drop(lock);
     result
 }
 
 /// Accept connections until `stop` ends, then close every pty.
+///
+/// The drop of the listener closes the descriptor only. The holder never
+/// calls `shutdown(2)` on it, so the copy of systemd stays usable.
 async fn serve(
-    data_dir: &Path,
-    lock: &HolderLock,
+    listener: tokio::net::UnixListener,
     holder: Arc<Holder>,
     expected_uid: u32,
     stop: impl Future<Output = ()>,
 ) -> Result<(), HolderError> {
-    let listener = socket::bind(data_dir, lock)?;
     let mut connections = JoinSet::new();
     tokio::pin!(stop);
     loop {
@@ -1760,6 +1796,13 @@ pub enum HolderError {
     /// A message failed the codec of the session protocol.
     #[error(transparent)]
     Message(#[from] SessionMsgError),
+
+    /// The socket that systemd passed fails a check of the intake.
+    #[error("the socket of systemd fails its check: {reason}")]
+    Activation {
+        /// What the check found.
+        reason: String,
+    },
 
     /// The start of a holder could not plan the close of the inherited
     /// descriptors.

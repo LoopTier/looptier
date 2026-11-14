@@ -3347,7 +3347,11 @@ fn cmd_holder_ipc(
 /// device. An error line therefore reaches a person only on a manual
 /// start.
 fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
-    if let Err(error) = lptr_cap_terminal::holder::run(data_dir) {
+    // SAFETY: the holder runs on the main thread of this process, and no
+    // other thread exists yet. The catalog, the parser, and the log sink
+    // start no thread. The run starts its runtime after its change of the
+    // environment.
+    if let Err(error) = unsafe { lptr_cap_terminal::holder::run(data_dir) } {
         eprintln!("{}: {error}", cat.error_prefix());
         process::exit(EXIT_CODE_ERROR);
     }

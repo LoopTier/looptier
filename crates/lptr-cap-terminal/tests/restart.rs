@@ -1,0 +1,385 @@
+//! Tests of the holder start under a socket unit of systemd.
+//!
+//! A child process plays the holder that systemd starts. The test binary
+//! runs itself again with the filter of [`child_process_entry`], and that
+//! case runs the holder of a temporary data directory. The parent passes
+//! a socket on descriptor 3 and sets `LISTEN_FDS`, as systemd does
+//! (sd_listen_fds(3)). A shell between the two sets `LISTEN_PID` to its
+//! own process ID and then runs the test binary in its place. The process
+//! ID thus stays, as under systemd.
+
+use std::io::Read;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use lptr_cap_terminal::client::connect;
+use lptr_cap_terminal::holder::socket::{ensure_data_dir, lock_held, socket_path};
+use lptr_cap_terminal::session_msg::SessionMsg;
+
+/// The variable that makes [`child_process_entry`] run a holder. Its
+/// value is the data directory.
+const CHILD_VAR: &str = "LPTR_TEST_ACTIVATION_CHILD";
+
+/// The bound of one step of a case.
+const STEP: Duration = Duration::from_secs(10);
+
+/// The body of the child process: run the holder of the data directory
+/// that [`CHILD_VAR`] names.
+///
+/// Without the variable the case does nothing, so a plain run of the
+/// suite passes it at once. The child prints one error line and exits 1
+/// when the holder fails, as the holder command does.
+#[test]
+fn child_process_entry() {
+    let Some(data_dir) = std::env::var_os(CHILD_VAR) else {
+        return;
+    };
+    // SAFETY: the child runs with `--test-threads=1`, so this case is the
+    // one test of the process. The main thread of the harness only waits
+    // for it, and nothing else reads or writes the environment.
+    let result = unsafe { lptr_cap_terminal::holder::run(Path::new(&data_dir)) };
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The process ID that `LISTEN_PID` names.
+#[derive(Clone, Copy)]
+enum ListenPid {
+    /// The holder process itself.
+    Own,
+    /// Another process.
+    Other,
+}
+
+/// One holder child and its data directory.
+struct HolderChild {
+    /// The child process.
+    child: Child,
+    /// The data directory. It is absolute.
+    data_dir: PathBuf,
+}
+
+impl HolderChild {
+    /// Start a holder child with `socket` on descriptor 3.
+    fn start(data_dir: &Path, socket: RawFd, pid: ListenPid) -> Self {
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let mut command = Command::new("/bin/sh");
+        let script = match pid {
+            ListenPid::Own => "LISTEN_PID=$$; export LISTEN_PID; exec \"$0\" \"$@\"",
+            ListenPid::Other => "LISTEN_PID=1; export LISTEN_PID; exec \"$0\" \"$@\"",
+        };
+        command
+            .arg("-c")
+            .arg(script)
+            .arg(&exe)
+            .args([
+                "--exact",
+                "child_process_entry",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_VAR, data_dir)
+            .env("LISTEN_FDS", "1")
+            .env("LISTEN_FDNAMES", "lptr-holder.socket")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: the hook runs in the child between the fork and the exec.
+        // It calls `dup2` and `fcntl` alone, which POSIX names
+        // async-signal-safe. It reads one plain value of the parent.
+        unsafe {
+            command.pre_exec(move || {
+                let result = if socket == 3 {
+                    // A copy to itself keeps close-on-exec, so clear it.
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(socket, 3)
+                };
+                if result < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("the holder child must start");
+        Self {
+            child,
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+
+    /// Wait until the child holds the holder lock.
+    fn wait_for_lock(&mut self) {
+        let deadline = Instant::now() + STEP;
+        while !lock_held(&self.data_dir).expect("the lock test must run") {
+            if let Some(status) = self.child.try_wait().expect("the child must be waitable") {
+                panic!(
+                    "the holder ended before its lock: {status}: {}",
+                    self.stderr()
+                );
+            }
+            assert!(Instant::now() < deadline, "the holder must take its lock");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait for the end of the child within [`STEP`].
+    fn wait(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("the child must be waitable") {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the holder must end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Send SIGTERM to the child.
+    fn terminate(&self) {
+        let pid = i32::try_from(self.child.id()).expect("a process ID fits");
+        // SAFETY: `kill` only sends a signal. The pid is a child of this
+        // test that is not reaped yet.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+
+    /// The standard error of the child, after its end.
+    fn stderr(&mut self) -> String {
+        let mut text = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = pipe.read_to_string(&mut text);
+        }
+        text
+    }
+}
+
+impl Drop for HolderChild {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// A fresh absolute data directory with the mode of the holder.
+fn data_dir() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::TempDir::new().expect("the temporary directory must open");
+    let data_dir = std::path::absolute(root.path().join("data")).expect("an absolute path");
+    ensure_data_dir(&data_dir).expect("the data directory must exist");
+    (root, data_dir)
+}
+
+/// Run one command as an exec child without a session and collect its
+/// standard output.
+async fn exec_output(data_dir: &Path, words: &[&str]) -> String {
+    let mut connection = connect(data_dir).await.expect("the holder must answer");
+    connection
+        .send(&SessionMsg::ExecStart {
+            session: None,
+            run_async: false,
+            words: words.iter().map(|word| word.to_string()).collect(),
+            cwd: None,
+            controller: None,
+        })
+        .await
+        .expect("the start must go out");
+    let mut output = String::new();
+    loop {
+        let message = tokio::time::timeout(STEP, connection.recv())
+            .await
+            .expect("the exec must answer inside the bound")
+            .expect("the holder must keep the connection");
+        match message {
+            SessionMsg::ExecStarted { .. } => {}
+            SessionMsg::ExecOutput { fd: 1, data } => {
+                output.push_str(&String::from_utf8_lossy(&data))
+            }
+            SessionMsg::ExecOutput { .. } => {}
+            SessionMsg::ExecExit { .. } => return output,
+            other => panic!("the holder must send no {}", other.kind()),
+        }
+    }
+}
+
+/// The holder takes the listening socket on descriptor 3.
+///
+/// The parent binds a listening `AF_UNIX` stream socket at the socket
+/// path, as the socket unit does, and passes it on descriptor 3. The
+/// holder child takes it: a connect lists zero sessions. The environment
+/// of an exec child holds no `LISTEN_` variable, and it holds `HOME`, so
+/// the read of the environment worked.
+///
+/// Falsification: drop the removal of the variables in
+/// `activation::take`. The exec child then prints `LISTEN_PID`, and the
+/// environment assertion goes RED.
+#[tokio::test]
+async fn activation_takes_descriptor_three() {
+    let (_root, data_dir) = data_dir();
+    let listener = std::os::unix::net::UnixListener::bind(socket_path(&data_dir))
+        .expect("the socket must bind");
+    let mut holder = HolderChild::start(&data_dir, listener.as_raw_fd(), ListenPid::Own);
+    holder.wait_for_lock();
+
+    let mut connection = connect(&data_dir).await.expect("the holder must answer");
+    connection
+        .send(&SessionMsg::SessionList { controller: None })
+        .await
+        .expect("the request must go out");
+    match tokio::time::timeout(STEP, connection.recv()).await {
+        Ok(Ok(SessionMsg::Sessions { list, .. })) => assert!(list.is_empty(), "{list:?}"),
+        other => panic!("the holder must answer the list: {other:?}"),
+    }
+
+    let env = exec_output(&data_dir, &["env"]).await;
+    assert!(env.contains("HOME="), "the environment of the child: {env}");
+    assert!(
+        !env.contains("LISTEN_"),
+        "no shell inherits a variable of systemd: {env}"
+    );
+
+    holder.terminate();
+    assert!(holder.wait().success(), "the holder ends in order");
+}
+
+/// The holder refuses a passed socket of the wrong form, and it binds the
+/// path itself when `LISTEN_PID` names another process.
+///
+/// A datagram socket on the socket path and a listening stream socket on
+/// another path each end the holder with exit 1 and one error line. With
+/// another `LISTEN_PID`, the holder ignores descriptor 3. It binds the
+/// socket path itself: the socket file gets a new inode, and a connect
+/// lists zero sessions.
+///
+/// Falsification: drop the `SO_TYPE` check of `check_descriptor`. The
+/// datagram socket then fails later at its address check with another
+/// line, or it passes, and the line assertion goes RED.
+#[tokio::test]
+async fn activation_refuses_a_wrong_socket() {
+    let (_root, data_dir) = data_dir();
+    let datagram = std::os::unix::net::UnixDatagram::bind(socket_path(&data_dir))
+        .expect("the datagram socket must bind");
+    let mut holder = HolderChild::start(&data_dir, datagram.as_raw_fd(), ListenPid::Own);
+    let status = holder.wait();
+    let stderr = holder.stderr();
+    assert_eq!(status.code(), Some(1), "a datagram socket: {stderr}");
+    assert_eq!(stderr.lines().count(), 1, "one line: {stderr}");
+    assert!(
+        stderr.starts_with(
+            "error: the socket of systemd fails its check: descriptor 3 is no stream socket"
+        ),
+        "{stderr}"
+    );
+    drop(datagram);
+    std::fs::remove_file(socket_path(&data_dir)).expect("the datagram file must go");
+
+    let other = std::os::unix::net::UnixListener::bind(data_dir.join("other.sock"))
+        .expect("the other socket must bind");
+    let mut holder = HolderChild::start(&data_dir, other.as_raw_fd(), ListenPid::Own);
+    let status = holder.wait();
+    let stderr = holder.stderr();
+    assert_eq!(status.code(), Some(1), "another path: {stderr}");
+    assert_eq!(stderr.lines().count(), 1, "one line: {stderr}");
+    assert!(
+        stderr.contains("listens on") && stderr.contains("other.sock"),
+        "{stderr}"
+    );
+    assert!(
+        !socket_path(&data_dir).exists(),
+        "a refused holder binds nothing"
+    );
+
+    let passed = std::os::unix::net::UnixListener::bind(socket_path(&data_dir))
+        .expect("the socket must bind");
+    let inode = std::fs::metadata(socket_path(&data_dir))
+        .expect("the socket file exists")
+        .ino();
+    let mut holder = HolderChild::start(&data_dir, passed.as_raw_fd(), ListenPid::Other);
+    holder.wait_for_lock();
+    let deadline = Instant::now() + STEP;
+    while std::fs::metadata(socket_path(&data_dir))
+        .map(|meta| meta.ino())
+        .ok()
+        == Some(inode)
+    {
+        assert!(Instant::now() < deadline, "the holder must bind the path");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut connection = connect(&data_dir).await.expect("the holder must answer");
+    connection
+        .send(&SessionMsg::SessionList { controller: None })
+        .await
+        .expect("the request must go out");
+    match tokio::time::timeout(STEP, connection.recv()).await {
+        Ok(Ok(SessionMsg::Sessions { list, .. })) => assert!(list.is_empty(), "{list:?}"),
+        other => panic!("the holder must answer the list: {other:?}"),
+    }
+    drop(connection);
+    holder.terminate();
+    assert!(holder.wait().success(), "the holder ends in order");
+    assert!(
+        !socket_path(&data_dir).exists(),
+        "a holder that bound its socket removes the file at its end"
+    );
+}
+
+/// An activated holder keeps the socket file at its end, and it does not
+/// shut the socket down.
+///
+/// After SIGTERM the holder exits 0. The socket file still exists
+/// (systemd.socket(5), `Accept=`: the daemon "must not unlink" the
+/// socket). The listening socket of the parent, the copy of systemd,
+/// still takes a connect, so the holder called no `shutdown(2)` on it.
+///
+/// Falsification: let `serve_user_until` remove the socket file of an
+/// activated holder. The file assertion goes RED.
+#[tokio::test]
+async fn an_activated_holder_keeps_the_socket_file() {
+    let (_root, data_dir) = data_dir();
+    let listener = std::os::unix::net::UnixListener::bind(socket_path(&data_dir))
+        .expect("the socket must bind");
+    let mut holder = HolderChild::start(&data_dir, listener.as_raw_fd(), ListenPid::Own);
+    holder.wait_for_lock();
+    let connection = connect(&data_dir).await.expect("the holder must answer");
+    drop(connection);
+
+    holder.terminate();
+    assert!(holder.wait().success(), "the holder ends in order");
+    assert!(
+        socket_path(&data_dir).exists(),
+        "the socket file stays for the socket unit"
+    );
+    assert!(
+        !lock_held(&data_dir).expect("the lock test must run"),
+        "the lock is free after the holder"
+    );
+
+    let probe = std::os::unix::net::UnixStream::connect(socket_path(&data_dir))
+        .expect("the socket of the unit still takes a connect");
+    listener
+        .set_nonblocking(true)
+        .expect("the listener turns non-blocking");
+    let deadline = Instant::now() + STEP;
+    loop {
+        match listener.accept() {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "the connect must arrive");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("the socket of the unit must accept: {error}"),
+        }
+    }
+    drop(probe);
+}
