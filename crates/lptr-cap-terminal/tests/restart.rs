@@ -211,7 +211,7 @@ fn bound_stream_socket(path: &Path) -> std::os::fd::OwnedFd {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: `socket` takes plain values and touches no memory.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     assert!(
         fd >= 0,
         "the socket opens: {}",
@@ -219,6 +219,15 @@ fn bound_stream_socket(path: &Path) -> std::os::fd::OwnedFd {
     );
     // SAFETY: `fd` is a new open descriptor that nothing else owns.
     let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    // Apple targets have no `SOCK_CLOEXEC`, so the flag comes after.
+    // SAFETY: `fd` is open, and the call changes one flag of it.
+    let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    assert_eq!(
+        result,
+        0,
+        "close-on-exec: {}",
+        std::io::Error::last_os_error()
+    );
     // SAFETY: an all-zero `sockaddr_un` is a valid value of the type.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
