@@ -1730,18 +1730,21 @@ async fn a_false_absent_ends_no_record() {
 ///
 /// One session runs. A listener of the test takes the path of the holder
 /// socket. It stands for the listener that a dying holder has not closed
-/// yet. SIGKILL then ends the holder. The Service reads the close of its
-/// feed and runs the absent check. While the lock is still held, that
+/// yet. A lock of the test takes the path of the holder lock in the same
+/// way, so the lock stays held after the holder ends. SIGKILL then ends
+/// the holder. The Service reads the close of its feed and runs the
+/// absent check. The check finds the held lock and connects, and the
 /// connect waits in the queue of the stand-in. The test closes the
-/// stand-in, and the kernel resets the connection. After the release of
-/// the lock, the check finds no holder with no connect. The record file
-/// then reads `ended` with no process, and no command ran.
+/// stand-in, and the kernel resets the connection. Then the test gives
+/// the lock back. The next connect of the check finds no holder. The
+/// record file then reads `ended` with no process, and no command ran.
 ///
 /// Falsification: let `holder_is_absent` of `agent_session.rs` answer
 /// after its first connect. The record then keeps `running`, and the case
 /// goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connect_to_a_dying_holder_still_ends_the_record() {
+    use lptr_cap_terminal::holder::socket::{lock_path, socket_path, take_lock};
     let bench = Bench::start().await;
     let work = bench.folder("work");
     bench.add("codex-work", FakeType::Codex, Hup::Default).await;
@@ -1751,26 +1754,35 @@ async fn a_connect_to_a_dying_holder_still_ends_the_record() {
     assert_eq!(before["state"], "running", "{before}");
 
     let data_dir = bench.fixture.target.dir().to_path_buf();
-    let socket = lptr_cap_terminal::holder::socket::socket_path(&data_dir);
     let side = data_dir.join("stand-in.sock");
     let stand_in = std::os::unix::net::UnixListener::bind(&side).expect("the stand-in binds");
     stand_in
         .set_nonblocking(true)
         .expect("the stand-in takes the mode");
     let stand_in = tokio::io::unix::AsyncFd::new(stand_in).expect("the stand-in registers");
-    std::fs::rename(&side, &socket).expect("the stand-in takes the socket path");
+    std::fs::rename(&side, socket_path(&data_dir)).expect("the stand-in takes the socket path");
+    let side_dir = data_dir.join("stand-in");
+    std::fs::create_dir(&side_dir).expect("the folder of the stand-in lock");
+    let lock = take_lock(&side_dir)
+        .expect("the lock test runs")
+        .expect("the stand-in lock is free");
+    std::fs::rename(lock_path(&side_dir), lock_path(&data_dir))
+        .expect("the stand-in lock takes the lock path");
 
     let holders = common::holders::holder_pids(&data_dir);
     assert_eq!(holders.len(), 1, "one holder: {holders:?}");
     send_signal(holders[0], libc::SIGKILL);
 
-    // The dying holder can still hold its lock. The connect of the absent
-    // check then waits in the queue of the stand-in. The stand-in accepts
-    // nothing. After the release of the lock, a check finds no holder
-    // with no connect. The wait thus has a short bound and no assertion.
-    let _ = tokio::time::timeout(Duration::from_secs(2), stand_in.readable()).await;
+    let arrived = tokio::time::timeout(WAIT_BOUND, stand_in.readable())
+        .await
+        .map(|ready| ready.is_ok());
+    assert!(
+        matches!(arrived, Ok(true)),
+        "the absent check connects to the stand-in: {arrived:?}"
+    );
     // The close of a listener resets each connection in its queue.
     drop(stand_in);
+    drop(lock);
 
     let ended = common::holders::wait_until(WAIT_BOUND, || {
         let record = &bench.records()["sessions"][0];
