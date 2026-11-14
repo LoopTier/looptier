@@ -109,8 +109,8 @@ impl<'de> Deserialize<'de> for ClientMsg {
 /// the field arrives. On success the owned buffer moves out without a
 /// copy.
 ///
-/// The decode of the login and the add params follows the derived decode
-/// in its accepted forms and its error texts. The decode of the envelope
+/// The decode of the login and the add params follows the derived decode.
+/// The accepted forms and the error texts match. The decode of the envelope
 /// accepts each form that a client sends, as the derived decode does. It
 /// refuses some odd inputs that the derived decode accepts, and some of
 /// its error texts differ. No client sends such input. The parity test of
@@ -5706,11 +5706,11 @@ mod tests {
     /// The walk refuses an indefinite-length string at any place, and it
     /// passes every other item.
     ///
-    /// The refused rows hold the string at the top, inside a map, an
-    /// array, and a tag, and after items with argument bytes. The passed
-    /// rows hold the two initial bytes inside definite content and as
-    /// argument bytes. They also hold indefinite arrays and maps, a
-    /// reserved head, and heads past the end. The frames of the encoder
+    /// The refused rows hold the string at the top, and inside a map, an
+    /// array, and a tag. Other rows hold it after items with argument
+    /// bytes. The passed rows hold the two initial bytes inside definite
+    /// content and as argument bytes. They also hold indefinite arrays and
+    /// maps, a reserved head, and heads past the end. The frames of the encoder
     /// pass too: it never writes an indefinite-length string.
     ///
     /// Falsification: let the walk skip the check of the initial byte.
