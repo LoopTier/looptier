@@ -109,14 +109,16 @@ impl<'de> Deserialize<'de> for ClientMsg {
 /// the field arrives. On success the owned buffer moves out without a
 /// copy.
 ///
-/// The decode of the login and the add params follows the derived decode.
-/// The accepted forms and the error texts match. The decode of the envelope
+/// The decode of the login, the add, and the set params follows the
+/// derived decode. The accepted forms and the error texts match. The decode of the envelope
 /// accepts each form that a client sends, as the derived decode does. It
 /// refuses some odd inputs that the derived decode accepts, and some of
 /// its error texts differ. No client sends such input. The parity test of
 /// the envelope lists each known difference.
 mod wiped {
-    use super::{ClientMsg, NetworkAddExtraParams, NetworkAddParams, NetworkLoginParams};
+    use super::{
+        ClientMsg, NetworkAddExtraParams, NetworkAddParams, NetworkLoginParams, NetworkSetParams,
+    };
     use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
     use std::fmt;
     use zeroize::Zeroizing;
@@ -501,6 +503,62 @@ mod wiped {
                 name,
                 secret: secret.flatten().map(WipedString::into_inner),
                 params: params.flatten(),
+            })
+        }
+    }
+
+    impl<'de> Deserialize<'de> for NetworkSetParams {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_struct(
+                "NetworkSetParams",
+                NETWORK_SET_FIELDS,
+                NetworkSetVisitor,
+            )
+        }
+    }
+
+    /// The six field names of [`NetworkSetParams`] on the wire.
+    const NETWORK_SET_FIELDS: &[&str] =
+        &["network", "name", "secret", "peers", "address", "hostname"];
+
+    /// The visitor of [`NetworkSetParams`].
+    struct NetworkSetVisitor;
+
+    impl<'de> Visitor<'de> for NetworkSetVisitor {
+        type Value = NetworkSetParams;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("struct NetworkSetParams")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NetworkSetParams, A::Error> {
+            let mut network: Option<String> = None;
+            let mut name: Option<Option<String>> = None;
+            let mut secret: Option<Option<WipedString>> = None;
+            let mut peers: Option<Option<Vec<String>>> = None;
+            let mut address: Option<Option<String>> = None;
+            let mut hostname: Option<Option<String>> = None;
+            while let Some(Key(key)) = map.next_key_seed(KeySeed(NETWORK_SET_FIELDS))? {
+                match key {
+                    Some("network") => once(&mut map, &mut network, "network")?,
+                    Some("name") => once(&mut map, &mut name, "name")?,
+                    Some("secret") => once(&mut map, &mut secret, "secret")?,
+                    Some("peers") => once(&mut map, &mut peers, "peers")?,
+                    Some("address") => once(&mut map, &mut address, "address")?,
+                    Some("hostname") => once(&mut map, &mut hostname, "hostname")?,
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            let network = network.ok_or_else(|| de::Error::missing_field("network"))?;
+            Ok(NetworkSetParams {
+                network,
+                name: name.flatten(),
+                secret: secret.flatten().map(WipedString::into_inner),
+                peers: peers.flatten(),
+                address: address.flatten(),
+                hostname: hostname.flatten(),
             })
         }
     }
@@ -1919,7 +1977,12 @@ pub struct NetworkAddExtraParams {
 /// Every field but `network` is optional. A request without a field
 /// to change gets the invalid-params error. The `secret` crosses the
 /// IPC socket one time, as the `network_add` secret does.
-#[derive(Clone, Serialize, Deserialize)]
+///
+/// The decode is written by hand, as the one of [`NetworkAddParams`]. It
+/// reads the secret into an owner that wipes it at its drop. A map that
+/// fails after the secret, such as one without `network`, thus drops no
+/// plain copy of the secret.
+#[derive(Clone, Serialize)]
 pub struct NetworkSetParams {
     /// The network profile ID or display name.
     pub network: String,
@@ -5125,6 +5188,22 @@ mod tests {
             #[serde(default)]
             pub(super) params: Option<crate::NetworkAddExtraParams>,
         }
+
+        /// The derived decode of the set params.
+        #[derive(Deserialize)]
+        pub(super) struct NetworkSetParams {
+            pub(super) network: String,
+            #[serde(default)]
+            pub(super) name: Option<String>,
+            #[serde(default)]
+            pub(super) secret: Option<String>,
+            #[serde(default)]
+            pub(super) peers: Option<Vec<String>>,
+            #[serde(default)]
+            pub(super) address: Option<String>,
+            #[serde(default)]
+            pub(super) hostname: Option<String>,
+        }
     }
 
     /// The text form of a decode, for the compare of two decoders.
@@ -5719,6 +5798,123 @@ mod tests {
                 decode_body::<derived::NetworkAddParams>(&encoded),
                 true,
                 |p| form(p.network_type, p.name, p.secret, p.params),
+            );
+            if ours != derived {
+                differ.push(format!("{case}: ours {ours} / derived {derived}"));
+            }
+        }
+        assert!(differ.is_empty(), "{differ:#?}");
+    }
+
+    /// The hand-written decode of the set params gives the result of the
+    /// derived decode, for good and for bad maps.
+    ///
+    /// The inputs cover all six fields in two orders. They cover a missing
+    /// and a null secret, and a null of each other optional field. Other
+    /// cases hold an unknown field, a missing `network`, and only the
+    /// secret. An empty map and a duplicate field are cases too. Further
+    /// cases hold a wrong type of the secret, of `network`, and of the peers
+    /// after the secret. The last cases are a long secret, byte keys, and an
+    /// array.
+    ///
+    /// Falsification: let the hand-written decode take a missing `network`
+    /// as the empty name. The case without `network` then decodes, and the
+    /// compare goes RED.
+    #[test]
+    fn the_set_params_decode_as_the_derived_form() {
+        use ciborium::Value as V;
+        let text = |s: &str| V::Text(s.to_string());
+        let net = ("network", text("home"));
+        let name = ("name", text("office"));
+        let secret = ("secret", text("join-secret"));
+        let peers = ("peers", V::Array(vec![text("tcp://127.0.0.1:1")]));
+        let address = ("address", text("auto"));
+        let hostname = ("hostname", text("box"));
+        let all = [
+            net.clone(),
+            name.clone(),
+            secret.clone(),
+            peers.clone(),
+            address.clone(),
+            hostname.clone(),
+        ];
+        let mut reversed = all.clone();
+        reversed.reverse();
+        let cases: Vec<(&str, V)> = vec![
+            ("all", cbor_map(&all)),
+            ("reversed", cbor_map(&reversed)),
+            ("no secret", cbor_map(&[net.clone(), name.clone()])),
+            ("null secret", cbor_map(&[net.clone(), ("secret", V::Null)])),
+            (
+                "null others",
+                cbor_map(&[
+                    net.clone(),
+                    ("name", V::Null),
+                    secret.clone(),
+                    ("peers", V::Null),
+                    ("address", V::Null),
+                    ("hostname", V::Null),
+                ]),
+            ),
+            (
+                "unknown field",
+                cbor_map(&[("x", V::Bool(true)), net.clone(), secret.clone()]),
+            ),
+            ("no network", cbor_map(&[secret.clone(), name.clone()])),
+            ("only a secret", cbor_map(std::slice::from_ref(&secret))),
+            ("empty map", cbor_map(&[])),
+            (
+                "two secrets",
+                cbor_map(&[net.clone(), secret.clone(), secret.clone()]),
+            ),
+            (
+                "two networks",
+                cbor_map(&[secret.clone(), net.clone(), net.clone()]),
+            ),
+            (
+                "number secret",
+                cbor_map(&[net.clone(), ("secret", V::Integer(3.into()))]),
+            ),
+            (
+                "null network",
+                cbor_map(&[secret.clone(), ("network", V::Null)]),
+            ),
+            (
+                "bad peers after the secret",
+                cbor_map(&[net.clone(), secret.clone(), ("peers", text("one"))]),
+            ),
+            (
+                "long secret",
+                cbor_map(&[net.clone(), ("secret", text(&"s".repeat(5000)))]),
+            ),
+            (
+                "byte keys",
+                V::Map(vec![
+                    (V::Bytes(b"network".to_vec()), text("home")),
+                    (V::Bytes(b"secret".to_vec()), text("join-secret")),
+                    (V::Bytes(b"address".to_vec()), text("auto")),
+                ]),
+            ),
+            ("not a map", V::Array(vec![text("home"), text("office")])),
+        ];
+        let form = |network: String,
+                    name: Option<String>,
+                    secret: Option<String>,
+                    peers: Option<Vec<String>>,
+                    address: Option<String>,
+                    hostname: Option<String>| {
+            format!("{network} {name:?} {secret:?} {peers:?} {address:?} {hostname:?}")
+        };
+        let mut differ = Vec::new();
+        for (case, value) in cases {
+            let encoded = encode_body(&value).expect("the case encodes");
+            let ours = outcome(decode_body::<NetworkSetParams>(&encoded), true, |p| {
+                form(p.network, p.name, p.secret, p.peers, p.address, p.hostname)
+            });
+            let derived = outcome(
+                decode_body::<derived::NetworkSetParams>(&encoded),
+                true,
+                |p| form(p.network, p.name, p.secret, p.peers, p.address, p.hostname),
             );
             if ours != derived {
                 differ.push(format!("{case}: ours {ours} / derived {derived}"));

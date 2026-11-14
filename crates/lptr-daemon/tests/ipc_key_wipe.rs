@@ -7,8 +7,8 @@
 //! wiped. A wiped owner zeroes its bytes before the release, so the
 //! search does not find them.
 //!
-//! Each case sends one login or add request through the IPC server of a
-//! real daemon, and reads the answer. The client half builds its bytes before
+//! Each case sends one login, add, or set request through the IPC server
+//! of a real daemon, and reads the answer. The client half builds its bytes before
 //! the arm and keeps them until after it.
 //!
 //! The allocator zeroes each block at its allocation. A freed block thus
@@ -24,16 +24,18 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lptr_daemon::Daemon;
 use lptr_daemon::ipc_server::IpcServer;
 use lptr_ipc::{
-    CMD_NETWORK_ADD, CMD_NETWORK_LOGIN, ClientMsg, ERR_INVALID_PARAMS, ERR_JOIN_FAILED,
-    ERR_UNKNOWN_NETWORK, IpcError, NetworkAddExtraParams, NetworkAddParams, NetworkLoginParams,
-    PROTOCOL_VERSION, ServerMsg, decode_frame, encode_body, encode_frame,
+    CMD_NETWORK_ADD, CMD_NETWORK_LOGIN, CMD_NETWORK_SET, ClientMsg, ERR_INVALID_PARAMS,
+    ERR_JOIN_FAILED, ERR_UNKNOWN_NETWORK, IpcError, NetworkAddExtraParams, NetworkAddParams,
+    NetworkLifecycleResult, NetworkLoginParams, NetworkSetParams, PROTOCOL_VERSION, ServerMsg,
+    decode_body, decode_frame, encode_body, encode_frame,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -49,6 +51,15 @@ static PLAIN_FREES: AtomicUsize = AtomicUsize::new(0);
 
 /// One case at a time: the arm covers the whole process.
 static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Take [`SERIAL`] for the whole case.
+///
+/// Each case takes it in its first line, before it builds a request that
+/// holds the key. The frees of one case then never fall in the armed window
+/// of another case. This holds also when the harness uses many threads.
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The system allocator with a search of each freed block.
 struct Scanning;
@@ -113,15 +124,25 @@ struct Served {
     reply: Vec<u8>,
     /// The log lines of the serve.
     log: Vec<String>,
+    /// The data folder of the daemon. It stays until the observations drop.
+    folder: tempfile::TempDir,
 }
 
 /// Serve the framed request `bytes` on a real daemon with the arm on.
 ///
 /// The arm starts before the server reads the request. It ends after
 /// the task of the connection ended. The task holds a clone of the
-/// daemon, so the count of the clones shows its end.
+/// daemon, so the count of the clones shows its end. The caller holds
+/// [`serial`].
 fn serve_armed(bytes: Vec<u8>) -> Served {
-    let _one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    serve_armed_after(bytes, |_, _| {})
+}
+
+/// Serve the framed request `bytes` as [`serve_armed`] does, after a step.
+///
+/// The step `prepare` gets the daemon and its data folder. It runs before
+/// the arm, so its frees do not count. The caller holds [`serial`].
+fn serve_armed_after(bytes: Vec<u8>, prepare: impl FnOnce(&Daemon, &Path)) -> Served {
     let folder = tempfile::TempDir::new().expect("a data folder");
     let uid = std::fs::metadata(folder.path())
         .expect("the folder has metadata")
@@ -134,6 +155,7 @@ fn serve_armed(bytes: Vec<u8>) -> Served {
         runtime.block_on(async {
             let daemon =
                 Arc::new(Daemon::start(folder.path().to_path_buf()).expect("the daemon starts"));
+            prepare(&daemon, folder.path());
             let server = IpcServer::new(Arc::clone(&daemon), uid);
             // Two connected streams: a listener in the data folder, and
             // one connect to it.
@@ -167,6 +189,7 @@ fn serve_armed(bytes: Vec<u8>) -> Served {
         plain_frees,
         reply,
         log: lines.into_iter().map(|(_, line)| line).collect(),
+        folder,
     }
 }
 
@@ -322,7 +345,7 @@ fn framed_request(cmd: &str, params: Vec<u8>) -> Vec<u8> {
 /// case pass.
 #[test]
 fn the_scan_sees_a_plain_copy_at_its_release() {
-    let _one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let _one = serial();
     PLAIN_FREES.store(0, Ordering::SeqCst);
     ARMED.store(true, Ordering::SeqCst);
     let copy = std::hint::black_box(KEY.as_bytes().to_vec());
@@ -349,6 +372,7 @@ fn the_scan_sees_a_plain_copy_at_its_release() {
 /// frees it, and the count goes RED.
 #[test]
 fn a_key_before_a_missing_version_leaves_no_plain_copy() {
+    let _one = serial();
     let bytes = framed_map(vec![
         ("type", ciborium::Value::Text("request".to_string())),
         ("cmd", ciborium::Value::Text(CMD_NETWORK_LOGIN.to_string())),
@@ -379,6 +403,7 @@ fn a_key_before_a_missing_version_leaves_no_plain_copy() {
 /// buffer. The error frees that buffer, and the count goes RED.
 #[test]
 fn an_array_request_with_an_extra_element_leaves_no_plain_copy() {
+    let _one = serial();
     let value = ciborium::Value::Array(vec![
         ciborium::Value::Text("request".to_string()),
         ciborium::Value::Integer(PROTOCOL_VERSION.into()),
@@ -413,6 +438,7 @@ fn an_array_request_with_an_extra_element_leaves_no_plain_copy() {
 /// A grow frees the old buffer unwiped, and the count goes RED.
 #[test]
 fn params_as_a_growing_byte_array_leave_no_plain_copy() {
+    let _one = serial();
     let params = key_first_params();
     assert!(holds(&params), "the params hold the key");
     let mut payload = Vec::new();
@@ -464,6 +490,7 @@ fn params_as_a_growing_byte_array_leave_no_plain_copy() {
 /// RED.
 #[test]
 fn a_key_before_a_missing_network_leaves_no_plain_copy() {
+    let _one = serial();
     let mut params = Vec::new();
     ciborium::into_writer(
         &ciborium::Value::Map(vec![(
@@ -497,6 +524,7 @@ fn a_key_before_a_missing_network_leaves_no_plain_copy() {
 /// and the count goes RED.
 #[test]
 fn the_params_of_a_whole_login_are_wiped_at_their_release() {
+    let _one = serial();
     let bytes = encode_frame(&ClientMsg::Request {
         v: PROTOCOL_VERSION,
         cmd: CMD_NETWORK_LOGIN.to_string(),
@@ -521,6 +549,7 @@ fn the_params_of_a_whole_login_are_wiped_at_their_release() {
 /// RED.
 #[test]
 fn a_secret_before_a_missing_name_leaves_no_plain_copy() {
+    let _one = serial();
     let mut params = Vec::new();
     ciborium::into_writer(
         &ciborium::Value::Map(vec![
@@ -562,6 +591,7 @@ fn a_secret_before_a_missing_name_leaves_no_plain_copy() {
 /// count goes RED.
 #[test]
 fn the_secret_of_a_whole_add_is_wiped_at_its_release() {
+    let _one = serial();
     let params = whole_add_params();
     let bytes = framed_request(CMD_NETWORK_ADD, params);
     assert!(holds(&bytes), "the request holds the secret");
@@ -596,6 +626,7 @@ fn names_the_refusal(log: &[String], form: &str) -> bool {
 /// chunk, and the count goes RED.
 #[test]
 fn chunked_params_before_a_missing_version_are_refused() {
+    let _one = serial();
     let params = key_first_params();
     let mut chunked = vec![0x5f];
     for chunk in [&params[..64], &params[64..]] {
@@ -635,6 +666,7 @@ fn chunked_params_before_a_missing_version_are_refused() {
 /// key, and the count goes RED.
 #[test]
 fn a_chunked_key_before_a_missing_network_is_refused() {
+    let _one = serial();
     let params = raw_map(1, &[&text("auth_key"), &chunked_key()]);
     let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
     assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
@@ -651,6 +683,7 @@ fn a_chunked_key_before_a_missing_network_is_refused() {
 /// decoder joins the chunks in a plain string, and the count goes RED.
 #[test]
 fn a_chunked_secret_before_a_missing_name_is_refused() {
+    let _one = serial();
     let params = raw_map(
         2,
         &[
@@ -676,6 +709,7 @@ fn a_chunked_secret_before_a_missing_name_is_refused() {
 /// answer is then `unknown_network`, and the test goes RED.
 #[test]
 fn a_whole_login_with_a_chunked_key_is_refused() {
+    let _one = serial();
     let params = raw_map(
         2,
         &[
@@ -702,6 +736,7 @@ fn a_whole_login_with_a_chunked_key_is_refused() {
 /// login is then served, and the reply is `unknown_network`.
 #[test]
 fn a_request_with_a_reserved_head_after_it_is_refused() {
+    let _one = serial();
     let frame = framed_request(CMD_NETWORK_LOGIN, login_params("absent"));
     let mut payload = frame[4..].to_vec();
     payload.extend_from_slice(&RESERVED_SUFFIX);
@@ -726,6 +761,7 @@ fn a_request_with_a_reserved_head_after_it_is_refused() {
 /// answer is then `unknown_network`, and the test goes RED.
 #[test]
 fn login_params_with_a_reserved_head_after_them_are_refused() {
+    let _one = serial();
     let mut params = login_params("absent");
     params.extend_from_slice(&RESERVED_SUFFIX);
     let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
@@ -744,6 +780,7 @@ fn login_params_with_a_reserved_head_after_them_are_refused() {
 /// answer is then `join_failed`, and the test goes RED.
 #[test]
 fn add_params_with_a_reserved_head_after_them_are_refused() {
+    let _one = serial();
     let mut params = whole_add_params();
     params.extend_from_slice(&RESERVED_SUFFIX);
     let served = serve_armed(framed_request(CMD_NETWORK_ADD, params));
@@ -763,6 +800,7 @@ fn add_params_with_a_reserved_head_after_them_are_refused() {
 /// frees its plain string of the key, and the count goes RED.
 #[test]
 fn a_key_text_with_a_bad_tail_is_refused() {
+    let _one = serial();
     let mut bad = KEY.as_bytes().to_vec();
     bad.push(0xff);
     let mut key = vec![0x78, u8::try_from(bad.len()).expect("a short text")];
@@ -772,4 +810,164 @@ fn a_key_text_with_a_bad_tail_is_refused() {
     let served = serve_armed(framed_request(CMD_NETWORK_LOGIN, params));
     assert_eq!(served.plain_frees, 0, "a freed block held the key");
     assert_eq!(error_code(&served.reply), ERR_INVALID_PARAMS);
+}
+
+/// The ID and the name of the EasyTier profile of the set cases.
+const SET_PROFILE: (&str, &str) = ("easytier-00112233445566f1", "wipe-net");
+
+/// Add the EasyTier profile [`SET_PROFILE`] and its folder to `daemon`.
+///
+/// The profile has no stack, so a set changes its files and starts no
+/// instance.
+fn add_set_profile(daemon: &Daemon, folder: &Path) {
+    let (id, name) = SET_PROFILE;
+    daemon
+        .network_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add(
+            id.to_string(),
+            lptr_daemon::network::NetworkType::Easytier,
+            name.to_string(),
+            None,
+        )
+        .expect("the profile adds");
+    std::fs::create_dir_all(folder.join("net").join(id)).expect("the profile folder");
+}
+
+/// The params of a set of `network` with [`KEY`] as the new secret.
+fn set_params(network: &str) -> Vec<u8> {
+    encode_body(&NetworkSetParams {
+        network: network.to_string(),
+        name: None,
+        secret: Some(KEY.to_string()),
+        peers: None,
+        address: None,
+        hostname: None,
+    })
+    .expect("the params encode")
+}
+
+/// A set with the secret before a missing `network` frees no plain copy.
+///
+/// The envelope is whole. Its set params hold the secret and a new name,
+/// and no `network`. The decode of the params fails after the secret
+/// came, on the required field. The answer is `invalid_params`. No freed
+/// block holds the secret.
+///
+/// Falsification: decode the set params with the derived decode. Its
+/// local of the secret is plain, the error frees it, and the count goes
+/// RED.
+#[test]
+fn a_secret_before_a_missing_network_leaves_no_plain_copy() {
+    let _one = serial();
+    let params = raw_map(
+        2,
+        &[&text("secret"), &text(KEY), &text("name"), &text("office")],
+    );
+    let bytes = framed_request(CMD_NETWORK_SET, params);
+    assert!(holds(&bytes), "the request holds the secret");
+    let served = serve_armed(bytes);
+    let error = error_final(&served.reply);
+    assert_eq!(error.code, ERR_INVALID_PARAMS, "{error:?}");
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// The secret of a whole set is freed only in a wiped form.
+///
+/// The daemon holds an EasyTier profile without a stack. The set names
+/// it and carries a new secret. The set decodes, passes every check of
+/// the Service, and writes the secret file of the profile. No instance
+/// runs, so no restart follows. The answer is a success that names the
+/// secret as the one changed field. The secret file holds the secret, and
+/// no freed block holds it. The case thus covers the secret from the
+/// decode to its last use in the Service.
+///
+/// What it cannot see: the read of the secret file by a later start of
+/// the stack. The stack code makes that copy, outside the Service.
+///
+/// Falsification: let the router move the decoded secret into the
+/// changes without its take. The decoded params then keep a plain copy,
+/// the end of the set frees it, and the count goes RED.
+#[test]
+fn the_secret_of_a_whole_set_is_wiped_at_its_release() {
+    let _one = serial();
+    let bytes = framed_request(CMD_NETWORK_SET, set_params(SET_PROFILE.1));
+    assert!(holds(&bytes), "the request holds the secret");
+    let served = serve_armed_after(bytes, add_set_profile);
+    let (msg, _): (ServerMsg, usize) = decode_frame(&served.reply).expect("the reply is one frame");
+    let result: NetworkLifecycleResult = match msg {
+        ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => decode_body(&body).expect("the result decodes"),
+        other => panic!("a success final: {other:?}"),
+    };
+    assert_eq!(result.id, SET_PROFILE.0);
+    assert_eq!(result.changed, vec!["secret".to_string()], "{result:?}");
+    assert!(!result.restarted, "no instance restarts: {result:?}");
+    let stored = std::fs::read(
+        served
+            .folder
+            .path()
+            .join("net")
+            .join(SET_PROFILE.0)
+            .join("secret"),
+    )
+    .expect("the secret file");
+    assert_eq!(
+        stored,
+        KEY.as_bytes(),
+        "the secret file holds the new secret"
+    );
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// A whole set with a chunked secret is refused, with no plain copy.
+///
+/// The set params hold a network and the secret as an indefinite-length
+/// text string. Without the refusal the set would decode, and the answer
+/// would be `unknown_network`. The answer is `invalid_params`. No freed
+/// block holds the secret.
+///
+/// Falsification: let the set decode its params without the walk. The
+/// decoder joins the chunks in a plain string, a grow frees the whole
+/// secret, and the answer is `unknown_network`. The test goes RED.
+#[test]
+fn a_whole_set_with_a_chunked_secret_is_refused() {
+    let _one = serial();
+    let params = raw_map(
+        2,
+        &[
+            &text("network"),
+            &text("absent"),
+            &text("secret"),
+            &chunked_key(),
+        ],
+    );
+    let served = serve_armed(framed_request(CMD_NETWORK_SET, params));
+    let error = error_final(&served.reply);
+    assert_eq!(error.code, ERR_INVALID_PARAMS, "{error:?}");
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
+}
+
+/// A set to a network that does not exist frees no plain copy.
+///
+/// The set params hold a network name that no profile has, and the secret.
+/// The params decode, and the Service finds no profile. The answer is
+/// `unknown_network`. No freed block holds the secret. The case thus pins
+/// the wiped owner of the secret before the first early return.
+///
+/// Falsification: let the router take the secret after the profile lookup.
+/// The decoded params keep a plain copy, the early return frees it, and the
+/// count goes RED.
+#[test]
+fn a_set_to_an_unknown_network_leaves_no_plain_copy() {
+    let _one = serial();
+    let bytes = framed_request(CMD_NETWORK_SET, set_params("absent"));
+    assert!(holds(&bytes), "the request holds the secret");
+    let served = serve_armed(bytes);
+    assert_eq!(error_code(&served.reply), ERR_UNKNOWN_NETWORK);
+    assert_eq!(served.plain_frees, 0, "a freed block held the secret");
 }
