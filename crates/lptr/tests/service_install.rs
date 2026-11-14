@@ -2454,7 +2454,7 @@ async fn migration_guards_and_ends_the_old_holder() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("one terminal session is open") && stderr.contains("--force"),
+        stderr.contains("one session is open") && stderr.contains("--force"),
         "the session refusal: {stderr}"
     );
     assert_eq!(fs::read_to_string(case.unit_path()).unwrap(), old_unit);

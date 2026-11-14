@@ -711,11 +711,11 @@ error-service-bootout-past-bound = launchd still holds the agent { $secs } secon
 error-service-start-silent = the service did not answer within { $secs } seconds of the start; the manager reports { $state }; read: lptr service status
 error-service-sessions-open =
     { $count ->
-        [one] one terminal session is open on this point and this command ends it; run it again with --force
-       *[other] { $count } terminal sessions are open on this point and this command ends them; run it again with --force
+        [one] one session is open on this point and this command ends it; run it again with --force
+       *[other] { $count } sessions are open on this point and this command ends them; run it again with --force
     }
-service-force-help = End the open terminal sessions of this Point (Linux).
-service-force-help-reinstall = End the open terminal sessions of this Point on a reinstall (Linux).
+service-force-help = End the open sessions of this Point (Linux).
+service-force-help-reinstall = End the open sessions of this Point when the install ends the session holder (Linux).
 service-help-example = Example: { $command }.
 service-run-about = Start the service in the foreground.
 service-run-log-level-help = The log level of this run: info, debug, or trace. RUST_LOG overrides it; the log_level key of service.toml is the default.

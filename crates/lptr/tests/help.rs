@@ -109,7 +109,7 @@ fn service_force_help_comes_from_the_catalog() {
     let cat = lptr::i18n::Catalog::english();
     assert_eq!(
         cat.service_force_help(),
-        "End the open terminal sessions of this Point (Linux)."
+        "End the open sessions of this Point (Linux)."
     );
     for (action, text) in [
         ("install", cat.service_force_help_reinstall()),

@@ -70,10 +70,11 @@ pub enum ManagerError {
     /// No unit file or plist exists.
     #[error("the service is not installed")]
     NotInstalled,
-    /// Terminal sessions are open and the command would end them.
-    #[error("{count} terminal sessions are open")]
+    /// Sessions are open and the command would end them. The count holds
+    /// the terminal sessions and the Agent sessions.
+    #[error("{count} sessions are open")]
     SessionsOpen {
-        /// The number of open terminal sessions of this Point.
+        /// The number of open sessions of this Point.
         count: usize,
     },
     /// No usable session count exists, and sessions may be open.

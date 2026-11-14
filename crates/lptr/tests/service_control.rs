@@ -205,7 +205,7 @@ async fn restart_warns_with_sessions_and_forces() {
     let output = run(cmd).await;
     assert_eq!(output.code, 1, "stderr: {}", output.stderr);
     assert!(
-        output.stderr.contains("2 terminal sessions are open") && output.stderr.contains("--force"),
+        output.stderr.contains("2 sessions are open") && output.stderr.contains("--force"),
         "the refusal names the count and the flag: {}",
         output.stderr
     );
@@ -275,7 +275,7 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
         let output = run(cmd).await;
         assert_eq!(output.code, 1, "{args:?}: stderr: {}", output.stderr);
         assert!(
-            output.stderr.contains("2 terminal sessions are open"),
+            output.stderr.contains("2 sessions are open"),
             "{args:?}: the refusal names the count: {}",
             output.stderr
         );
@@ -361,7 +361,7 @@ async fn stop_uninstall_and_reinstall_need_force_with_sessions() {
     let output = run(cmd).await;
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert!(
-        !output.stderr.contains("terminal sessions"),
+        !names_open_sessions(&output.stderr),
         "a first install does not warn: {}",
         output.stderr
     );
@@ -1065,7 +1065,7 @@ async fn uninstall_with_sessions_needs_force() {
     let output = run(cmd).await;
     assert_eq!(output.code, 1, "stderr: {}", output.stderr);
     assert!(
-        output.stderr.contains("2 terminal sessions are open"),
+        output.stderr.contains("2 sessions are open"),
         "the refusal names the count: {}",
         output.stderr
     );
@@ -1132,7 +1132,7 @@ async fn the_guard_counts_agent_sessions() {
     let output = run(cmd).await;
     assert_eq!(output.code, 1, "stderr: {}", output.stderr);
     assert!(
-        output.stderr.contains("2 terminal sessions are open"),
+        output.stderr.contains("2 sessions are open"),
         "the count holds the Agent session: {}",
         output.stderr
     );

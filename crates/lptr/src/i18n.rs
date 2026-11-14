@@ -1197,7 +1197,7 @@ impl Catalog {
     pub fn error_service_io_remove_file(&self, path: &str, error: &str) -> String {
         self.get2("error-service-io-remove-file", "path", path, "error", error)
     }
-    /// The refusal of a command that would end open terminal sessions.
+    /// The refusal of a command that would end open sessions.
     pub fn error_service_sessions_open(&self, count: usize) -> String {
         self.getn1(
             "error-service-sessions-open",
@@ -1312,6 +1312,9 @@ pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
     "error-service-holder-lock",
     "error-service-socket-path",
     "error-service-sessions-unknown",
+    "error-service-sessions-open",
+    "service-force-help",
+    "service-force-help-reinstall",
 ];
 
 /// The catalog key of a parameter error.
