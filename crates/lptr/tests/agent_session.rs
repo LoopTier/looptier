@@ -1437,8 +1437,8 @@ async fn new_of_a_codex_agent_that_ends_before_its_store_entry_names_show_alone(
 /// `show` and `attach`, both with the Point.
 ///
 /// The Claude Code Agent `ends-3` runs `/usr/bin/true`. The Target gives
-/// each Claude Code session a fresh native session ID at the launch, so
-/// the record holds one before the agent ends. The Controller starts the
+/// each Claude Code session a fresh native session ID at the launch. The
+/// record thus holds one before the agent ends. The Controller starts the
 /// session on the Target with the Point on the command line. The run of
 /// an early end exits with code 0. Its line names `agent session show`
 /// and `agent session attach`, each with that Point and the name. The
