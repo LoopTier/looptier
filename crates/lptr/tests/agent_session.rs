@@ -1731,10 +1731,11 @@ async fn a_false_absent_ends_no_record() {
 /// One session runs. A listener of the test takes the path of the holder
 /// socket. It stands for the listener that a dying holder has not closed
 /// yet. SIGKILL then ends the holder. The Service reads the close of its
-/// feed and connects once more. That connect waits in the queue of the
-/// stand-in. The test closes the stand-in, and the kernel resets the
-/// connection. No listener is left on the path. The record file then
-/// reads `ended` with no process, and no command ran.
+/// feed and runs the absent check. While the lock is still held, that
+/// connect waits in the queue of the stand-in. The test closes the
+/// stand-in, and the kernel resets the connection. After the release of
+/// the lock, the check finds no holder with no connect. The record file
+/// then reads `ended` with no process, and no command ran.
 ///
 /// Falsification: let `holder_is_absent` of `agent_session.rs` answer
 /// after its first connect. The record then keeps `running`, and the case
@@ -1763,12 +1764,11 @@ async fn a_connect_to_a_dying_holder_still_ends_the_record() {
     assert_eq!(holders.len(), 1, "one holder: {holders:?}");
     send_signal(holders[0], libc::SIGKILL);
 
-    // The connect of the absent check waits in the queue of the stand-in.
-    // The stand-in accepts nothing.
-    let connected = tokio::time::timeout(Duration::from_secs(10), stand_in.readable())
-        .await
-        .is_ok_and(|ready| ready.is_ok());
-    assert!(connected, "the absent check connects");
+    // While the dying holder still holds its lock, the connect of the
+    // absent check waits in the queue of the stand-in. The stand-in accepts
+    // nothing. A check after the release of the lock finds no holder with
+    // no connect, so the wait has a short bound and no assertion.
+    let _ = tokio::time::timeout(Duration::from_secs(2), stand_in.readable()).await;
     // The close of a listener resets each connection in its queue.
     drop(stand_in);
 
