@@ -365,6 +365,63 @@ async fn activation_takes_descriptor_three() {
     assert!(holder.wait().success(), "the holder ends in order");
 }
 
+/// No exec child of an activated holder keeps the taken socket.
+///
+/// The holder takes the listening socket on descriptor 3 and sets
+/// close-on-exec on it. `/proc/<pid>/fdinfo/3` of the holder shows the
+/// flag, and descriptor 3 has the socket inode of the listener. An exec
+/// child of a session lists its descriptors in `/proc/self/fd`. No entry
+/// names that inode. The list holds descriptor 0, so the read worked.
+///
+/// The spawn of each child also marks every descriptor from 3 up
+/// close-on-exec. The list of the child thus holds no socket without the
+/// flag too. The flag check of the holder is the part that a lost flag
+/// fails.
+///
+/// Falsification: drop the `set_cloexec` call of `activation::take`. The
+/// flag check of descriptor 3 then goes RED.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_taken_socket_stays_out_of_exec_children() {
+    let (_root, data_dir) = data_dir();
+    let listener = std::os::unix::net::UnixListener::bind(socket_path(&data_dir))
+        .expect("the socket must bind");
+    let inode = std::fs::metadata(format!("/proc/self/fd/{}", listener.as_raw_fd()))
+        .expect("the socket has an inode")
+        .ino();
+    let mut holder = HolderChild::start(&data_dir, listener.as_raw_fd(), ListenPid::Own);
+    holder.wait_for_lock();
+
+    let pid = holder.child.id();
+    let taken = std::fs::metadata(format!("/proc/{pid}/fd/3"))
+        .expect("the holder has descriptor 3")
+        .ino();
+    assert_eq!(taken, inode, "descriptor 3 of the holder is the socket");
+    let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/3"))
+        .expect("the holder has the information of descriptor 3");
+    let flags = info
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
+        .expect("the information names the flags");
+    assert_ne!(
+        flags & libc::O_CLOEXEC as u32,
+        0,
+        "descriptor 3 of the holder is close-on-exec: {info}"
+    );
+
+    new_session(&data_dir, "probe").await;
+    let fds = exec_output(&data_dir, "probe", &["/bin/ls", "-l", "/proc/self/fd/"]).await;
+    assert!(fds.contains(" 0 -> "), "the list of the child: {fds}");
+    assert!(
+        !fds.contains(&format!("socket:[{inode}]")),
+        "no exec child holds the taken socket: {fds}"
+    );
+
+    holder.terminate();
+    assert!(holder.wait().success(), "the holder ends in order");
+}
+
 /// The holder refuses a passed socket of the wrong form. It binds the path
 /// itself when `LISTEN_PID` names another process.
 ///
