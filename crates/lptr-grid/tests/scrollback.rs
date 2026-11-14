@@ -169,7 +169,7 @@ fn byte_budget() {
 ///
 /// The lines hold wide characters, combining marks, SGR colors, direct
 /// colors, an erase with a background, and lines that wrap. One line
-/// holds two regional indicators in two cells: a cursor move came
+/// holds two regional indicators in two cells. A cursor move came
 /// between their prints, so they do not make a flag.
 fn mixed(count: usize) -> PaneGrid {
     let mut grid = PaneGrid::new(80, 24, DEFAULT_SCROLLBACK_LINES);
@@ -203,9 +203,9 @@ fn restored(grid: &PaneGrid, scrollback_lines: usize) -> PaneGrid {
     copy
 }
 
-/// The export and the load of the scrollback give the same lines: the
-/// same colored text byte for byte, the same wrap flags, and the same
-/// cells. After a taller size, the visible rows of both grids are equal.
+/// The export and the load of the scrollback give the same lines. The
+/// colored text is equal byte for byte, and so are the wrap flags and
+/// the cells. After a taller size, the visible rows of both grids are equal.
 ///
 /// Falsification: let `PaneGrid::history` export every line with the
 /// wrap flag off. The wrap flags of the two exports then differ, and that

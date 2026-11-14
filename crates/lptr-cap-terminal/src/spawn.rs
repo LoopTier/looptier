@@ -441,10 +441,10 @@ pub enum SpawnError {
 /// cannot wait for a grace. An owner that ends a command in order
 /// sends SIGTERM first and reads the status with [`GroupGuard::reap`].
 ///
-/// After a restart in place, the guard holds the shell of the image
-/// before the exec by its process ID: the adopted form. The shell is
-/// still a child of this process (execve(2) keeps the process ID), so
-/// the guard reaps it with `waitpid(2)` itself.
+/// After a restart in place, the guard holds the shell of the old image
+/// by its process ID. That is the adopted form. The shell is still a
+/// child of this process, because execve(2) keeps the process ID. The
+/// guard thus reaps it with `waitpid(2)` itself.
 #[derive(Debug)]
 pub struct GroupGuard {
     /// The shell of the command, while no owner read its status.
@@ -471,8 +471,8 @@ impl GroupGuard {
         }
     }
 
-    /// Hold one command of the image before a restart in place: the
-    /// process ID of its shell and its process group.
+    /// Hold one command of the image before a restart in place. The guard
+    /// takes the process ID of its shell and its process group.
     pub(crate) fn adopt(pid: u32, pgid: i32) -> Self {
         Self {
             leader: Some(Leader::Adopted(pid)),

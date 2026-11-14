@@ -274,9 +274,9 @@ impl SessionTable {
 
     /// Copy every part of the table for the holder state document.
     ///
-    /// The copy holds the handle counters, the last pane ID, the end
-    /// records, every session with its clients and its children, the
-    /// ephemeral sessions, and the orphans. The watchers stay out: each
+    /// The copy holds the handle counters, the last pane ID, and the end
+    /// records. It also holds every session with its clients and its
+    /// children, the ephemeral sessions, and the orphans. The watchers stay out: each
     /// watch feed opens again after the restart. The reservations stay out
     /// too: each start ends before the export.
     pub fn export(&self) -> TableExport {

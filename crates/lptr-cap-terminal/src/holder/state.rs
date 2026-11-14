@@ -616,9 +616,9 @@ fn check_header(header: &[u8; HEADER_LEN]) -> Result<usize, StateError> {
 
 /// Decode and check one body.
 ///
-/// The scratch memory of the decoder is as large as the body, so each
-/// byte string of the body passes through it once and lands in its own
-/// buffer of its exact length. The scratch overwrites itself with zeros
+/// The scratch memory of the decoder is as large as the body. Each byte
+/// string of the body thus passes through it once. It then lands in its
+/// own buffer of its exact length. The scratch overwrites itself with zeros
 /// after the decode.
 fn decode_body(body: &[u8]) -> Result<StateDocument, StateError> {
     let mut scratch = Zeroizing::new(vec![0u8; body.len().max(1)]);

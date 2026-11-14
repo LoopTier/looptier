@@ -2086,12 +2086,12 @@ mod tests {
             .expect("the pane must answer the export")
     }
 
-    /// A pane moves to a new task in the adopted form and keeps its
+    /// A pane moves to a new task in the adopted form. It keeps its
     /// screen, its scrollback, its counters, and its shell.
     ///
     /// A shell prints 40 lines and a red mark. The export holds the
     /// client slot, the grid, and 17 or more scrollback lines. A copy of
-    /// the master end then goes to a pane of the adopted form, and the old
+    /// the master end then goes to a pane of the adopted form. The old
     /// task closes its own end. The shell gets no hang up: the copy keeps
     /// the pty open. The new task gives the same snapshot, the same
     /// scrollback with its wrap flags, and the same counters. Keys to the

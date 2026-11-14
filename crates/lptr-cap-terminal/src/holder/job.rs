@@ -748,8 +748,8 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
 /// Run one child in a task of its own until its end, and record the end.
 ///
 /// The output goes into `result`. A child without a result has no
-/// Controller: its stream is gone, so the group rule ends it at once (see
-/// [`run`]). The registry mirror learns the end first. A reader that wakes
+/// Controller, so its stream is gone. The group rule then ends it at once
+/// (see [`run`]). The registry mirror learns the end first. A reader that wakes
 /// at the end then finds the registry in its last state.
 pub(crate) fn spawn_job(
     holder: Arc<Holder>,
@@ -1164,7 +1164,8 @@ pub(crate) mod tests {
     /// A child of the image before a restart runs on in the adopted form.
     ///
     /// The case starts a shell as a plain child of this process, as the
-    /// old image did, in its own process group and with two pipes. The
+    /// old image did. The shell leads its own process group and writes
+    /// into two pipes. The
     /// job takes the pipes and the process ID. The output reaches the
     /// result, the end is code 7, and the job reaps the shell itself.
     ///

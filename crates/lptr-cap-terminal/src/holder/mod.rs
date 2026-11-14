@@ -1071,8 +1071,8 @@ impl Holder {
     ///
     /// The table gives its counters, its end records, its sessions, and
     /// their children under one lock. Each pane task then gives the state
-    /// of its pane: the grid, the scrollback, the output and the keys that
-    /// wait, and the client slots. A pane that ended in between leaves its
+    /// of its pane. That is the grid, the scrollback, the waiting output
+    /// and keys, and the client slots. A pane that ended in between leaves its
     /// session out. `kept` names the descriptors of the holder itself. The
     /// holder goes on unchanged, so a restart that fails keeps every
     /// session.
@@ -1119,8 +1119,9 @@ impl Holder {
     /// Rebuild every session and every exec child from one holder state
     /// document, after a restart in place.
     ///
-    /// The table takes the counters and the end records first, so no ID,
-    /// handle number, pane ID, or client ID of the old image comes again.
+    /// The table takes the counters and the end records first. No ID,
+    /// handle number, pane ID, or client ID of the old image thus comes
+    /// again.
     /// Each pane then takes its master end, its shell, and its saved grid
     /// (see [`pane::run_restored`]). `shell_end` gives the end of each
     /// adopted shell by its process ID: the reaper of the restart reports
@@ -1133,10 +1134,10 @@ impl Holder {
     /// # Safety
     ///
     /// Each descriptor number of a pane or a child in `document` names an
-    /// open descriptor of this process that no other value owns. The call
+    /// open descriptor of this process. No other value owns it. The call
     /// takes ownership of each one. The exec of a restart in place gives
-    /// exactly that: the old image cleared close-on-exec on them and owns
-    /// them no more. The decode of the document refused a number below 3
+    /// exactly that. The old image cleared close-on-exec on them, and it
+    /// owns them no more. The decode of the document refused a number below 3
     /// and a number that two entries name.
     pub unsafe fn import_state(
         self: &Arc<Self>,
@@ -6079,7 +6080,7 @@ mod tests {
     /// code 7. Its result waits, and its end record waits for a
     /// confirmation. The export goes through the encode and the load. A
     /// copy of each master end then stands for the descriptors of the
-    /// exec, and the old holder closes its own ends. The new holder takes
+    /// exec. The old holder closes its own ends. The new holder takes
     /// the document. It lists the same sessions, keeps the end record, and
     /// gives the kept result once. Its next handle, pane ID, and client ID
     /// come after those of the old holder. Its panes show the same screen
