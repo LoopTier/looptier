@@ -1284,7 +1284,8 @@ async fn serve_user_until(
     result
 }
 
-/// Accept connections until `stop` ends, then close every pty.
+/// Accept connections until `stop` ends, then close the listener and
+/// every pty.
 ///
 /// A decided `holder_stop` ends the loop too (see
 /// [`Holder::request_stop`]). Each attached client then gets
@@ -1314,6 +1315,9 @@ async fn serve(
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     };
+    // No connect waits for an answer while the panes close. Under the
+    // socket unit this closes the descriptor of the holder alone.
+    drop(listener);
     // The stop rule of a terminal session: close the pty, send no signal.
     // After a `holder_stop` each attached client reads `holder_lost`, not
     // the end of its session.
@@ -2932,6 +2936,69 @@ mod tests {
             wait_until(Duration::from_secs(5), || holder.session_count() == 0).await,
             "the close ends the pane"
         );
+    }
+
+    /// A stopped holder closes its listener before its panes.
+    ///
+    /// The holder serves one session whose pane takes the close and never
+    /// answers it. The close of the panes then waits its bound. A stop
+    /// ends the loop. A connect in that wait meets a refused connection,
+    /// not a backlog with no answer. The loop then ends within the bound.
+    ///
+    /// Falsification: drop the listener after the close of the panes. The
+    /// connect then passes, and the case goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_holder_refuses_a_connect_while_its_panes_close() {
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let path = dir.path().join(socket::SOCKET_NAME);
+        let listener = tokio::net::UnixListener::bind(&path).expect("the socket must bind");
+        let holder = Holder::for_tests();
+        let (pane, inbox) = pane::channels();
+        {
+            let mut table = holder.table();
+            let pane_id = table.next_pane_id();
+            table.insert(SessionEntry {
+                summary: SessionSummary {
+                    id: "0a1b2c3d".to_string(),
+                    name: "slow".to_string(),
+                    shell: "/bin/sh".to_string(),
+                    start_dir: "/".to_string(),
+                    created: 0,
+                    creator: unknown_controller(),
+                    shell_pid: 1,
+                    attached: 0,
+                    state: STATE_RUNNING.to_string(),
+                    kind: "terminal".to_string(),
+                    agent: None,
+                    command: None,
+                },
+                pane_id,
+                pane,
+                clients: Vec::new(),
+                children: std::collections::BTreeMap::new(),
+            });
+        }
+        let serving = tokio::spawn(serve(
+            listener,
+            Arc::clone(&holder),
+            service_uid(),
+            std::future::pending::<()>(),
+        ));
+        holder.request_stop();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let connect = std::os::unix::net::UnixStream::connect(&path);
+        assert_eq!(
+            connect.as_ref().err().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::ConnectionRefused),
+            "a connect while the panes close is refused: {connect:?}"
+        );
+        assert!(!serving.is_finished(), "the close of the panes still waits");
+        tokio::time::timeout(CLOSE_BOUND + Duration::from_secs(3), serving)
+            .await
+            .expect("the loop ends within the bound")
+            .expect("the loop task ends")
+            .expect("the loop ends in order");
+        drop(inbox);
     }
 
     /// The number of sessions of a long list.
