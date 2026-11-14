@@ -594,6 +594,11 @@ impl ClientQueue {
         self.taken.notify_one();
     }
 
+    /// Whether the pane closed the queue.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state().closed
+    }
+
     /// Close the queue. The writer ends after the events that wait.
     pub(crate) fn close(&self) {
         self.state().closed = true;
@@ -697,7 +702,8 @@ pub(crate) enum PaneCmd {
         done: oneshot::Sender<()>,
     },
     /// End a quiesce after a restart that failed. The pane reads the pty
-    /// and takes keys again.
+    /// and takes keys again. Each client that got the restart event leaves
+    /// its slot.
     Resume,
     /// Copy the state of the pane for a restart in place.
     ///
@@ -923,6 +929,18 @@ async fn run_task(
                     Some(PaneCmd::Resume) => {
                         quiesced = false;
                         quiesce = None;
+                        // A client that got the restart event has a closed
+                        // queue. Its slot leaves as at a `Leave`, so the
+                        // size rule no longer counts it.
+                        let gone: Vec<u32> = task
+                            .clients
+                            .iter()
+                            .filter(|client| client.queue.is_closed())
+                            .map(|client| client.id)
+                            .collect();
+                        for id in gone {
+                            task.command(PaneCmd::Leave { id, reason: None });
+                        }
                     }
                     Some(command) => task.command(command),
                     // Every sender is gone: the session left the table.
