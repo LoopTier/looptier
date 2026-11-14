@@ -509,6 +509,7 @@ msg-holder-stopped =
     }
 msg-holder-stop-dry-run =
     { $count ->
+        [0] the stop ends no session
         [one] the stop ends { $count } session:
        *[other] the stop ends { $count } sessions:
     }

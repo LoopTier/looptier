@@ -309,12 +309,6 @@ fn set_cloexec(fd: &OwnedFd) -> Result<(), HolderError> {
 mod tests {
     use super::*;
 
-    /// The two conditions decide the intake.
-    ///
-    /// The own process ID with the count 1 takes the socket. Another
-    /// process ID, a missing variable, and a value that is no number
-    /// take none. So does the own process ID with no count or the count 0.
-    /// The own process ID with another count fails.
     /// The signal rule passes an ID greater than 1 alone.
     #[test]
     fn signal_target_skips_low_ids() {
@@ -344,6 +338,12 @@ mod tests {
         assert_eq!(user_unit_dir_from(Some(OsString::from("cfg")), None), None);
     }
 
+    /// The two conditions decide the intake.
+    ///
+    /// The own process ID with the count 1 takes the socket. Another
+    /// process ID, a missing variable, and a value that is no number
+    /// take none. So does the own process ID with no count or the count 0.
+    /// The own process ID with another count fails.
     #[test]
     fn the_variables_decide_the_intake() {
         let vars = |pid: Option<&str>, fds: Option<&str>| ActivationVars {

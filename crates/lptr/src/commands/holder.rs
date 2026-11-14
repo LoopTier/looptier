@@ -159,7 +159,7 @@ mod tests {
     /// Each result gives its lines and its exit code.
     ///
     /// No holder gives the no-holder line and 0. A dry run lists each
-    /// session and gives 0. A stop gives its line and 0. A refusal names
+    /// session and gives 0. A dry run with no session gives one line. A stop gives its line and 0. A refusal names
     /// each session with its ID on standard error and gives 1.
     #[test]
     fn each_result_gives_its_lines() {
@@ -186,6 +186,15 @@ mod tests {
             ]
         );
         assert_eq!(dry.code, 0);
+        let empty = HolderStopResult {
+            running: true,
+            ..HolderStopResult::default()
+        };
+        assert_eq!(
+            stop_outcome(&cat, &empty, true).stdout,
+            ["the stop ends no session"],
+            "a dry run with no session prints no colon and no list"
+        );
         let refused = stop_outcome(&cat, &running, false);
         assert!(refused.stdout.is_empty());
         assert!(refused.stderr[0].starts_with("error: sessions are open"));
