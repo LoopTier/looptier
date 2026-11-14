@@ -270,8 +270,8 @@ async fn no_holder_says_so_and_exits_zero() {
 
 /// `--dry-run` with `--force` is a usage error.
 ///
-/// The parser refuses the pair with exit code 2. No request reaches a
-/// Service.
+/// The parser refuses the two flags together with exit code 2. No request
+/// reaches a Service.
 ///
 /// Falsification: drop `conflicts_with` of `--dry-run` in `HolderAction`.
 /// The command then reaches the Service, and the exit code assertion goes
