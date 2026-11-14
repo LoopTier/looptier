@@ -1764,10 +1764,10 @@ async fn a_connect_to_a_dying_holder_still_ends_the_record() {
     assert_eq!(holders.len(), 1, "one holder: {holders:?}");
     send_signal(holders[0], libc::SIGKILL);
 
-    // While the dying holder still holds its lock, the connect of the
-    // absent check waits in the queue of the stand-in. The stand-in accepts
-    // nothing. A check after the release of the lock finds no holder with
-    // no connect, so the wait has a short bound and no assertion.
+    // The dying holder can still hold its lock. The connect of the absent
+    // check then waits in the queue of the stand-in. The stand-in accepts
+    // nothing. After the release of the lock, a check finds no holder
+    // with no connect. The wait thus has a short bound and no assertion.
     let _ = tokio::time::timeout(Duration::from_secs(2), stand_in.readable()).await;
     // The close of a listener resets each connection in its queue.
     drop(stand_in);
