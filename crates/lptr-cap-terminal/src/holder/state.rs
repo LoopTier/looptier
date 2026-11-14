@@ -173,6 +173,11 @@ impl ScreenBytes {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Overwrite the bytes with zeros now, and hold none after.
+    pub fn wipe(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl From<Vec<u8>> for ScreenBytes {
@@ -342,6 +347,19 @@ pub struct PaneState {
     pub slots: Vec<SlotState>,
     /// The order of the next attach.
     pub next_order: u64,
+}
+
+impl PaneState {
+    /// Overwrite every screen text of the pane state with zeros, and empty
+    /// it: the snapshot, the scrollback text, `pending`, and `input`.
+    pub fn wipe_text(&mut self) {
+        self.snapshot.wipe();
+        for line in &mut self.history {
+            line.text.wipe();
+        }
+        self.pending.wipe();
+        self.input.wipe();
+    }
 }
 
 /// One scrollback line with its wrap flag.

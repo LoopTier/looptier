@@ -34,7 +34,6 @@ use lptr_grid::{HistoryLine, PaneGrid};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::Instant;
-use zeroize::Zeroize;
 
 use crate::holder::pty::{self, StartError};
 use crate::holder::state::{HistoryState, PaneState, SlotState};
@@ -990,14 +989,14 @@ impl PaneTask {
     ///
     /// The grid takes the saved size of the pty, the snapshot, and then the
     /// scrollback lines. The snapshot holds no query, so its replies go
-    /// nowhere. The scrollback text moves out of `saved` and is wiped after
-    /// the load. The output and the keys that waited move out with no
-    /// copy.
+    /// nowhere. The output and the keys that waited move out with no copy.
+    /// Every other screen text of `saved` is wiped after the load (see
+    /// [`PaneState::wipe_text`]).
     fn restored(facts: PaneFacts, io: PaneIo, shell_pid: u32, saved: &mut PaneState) -> Self {
         let (cols, rows) = io.size();
         let mut grid = PaneGrid::new(cols, rows, facts.scrollback_lines);
         let _ = grid.feed(saved.snapshot.as_slice());
-        let mut lines: Vec<HistoryLine> = saved
+        let lines: Vec<HistoryLine> = saved
             .history
             .iter_mut()
             .map(|line| HistoryLine {
@@ -1009,16 +1008,20 @@ impl PaneTask {
             &lines,
             usize::try_from(saved.scrolled).unwrap_or(usize::MAX),
         );
-        for line in &mut lines {
-            line.text.zeroize();
+        // The text goes back to `saved`, which wipes it with the rest.
+        for (line, kept) in lines.into_iter().zip(saved.history.iter_mut()) {
+            kept.text = line.text.into();
         }
+        let pending = saved.pending.take();
+        let input = saved.input.take();
+        saved.wipe_text();
         Self {
             facts,
             io,
             shell_pid,
             grid,
-            pending: saved.pending.take(),
-            input: saved.input.take(),
+            pending,
+            input,
             clients: Vec::new(),
             next_order: saved.next_order,
         }
@@ -2227,6 +2230,79 @@ mod tests {
             wait_for(Duration::from_secs(10), || !process_runs(shell_pid)).await,
             "the shell ends at the hang up"
         );
+    }
+
+    /// A restored pane keeps no copy of the saved screen text.
+    ///
+    /// A saved pane state holds a marker in its snapshot, in each
+    /// scrollback line, in `pending`, and in `input`. After the restore,
+    /// each of these fields is empty. The grid holds the screen and the
+    /// scrollback, and the task holds the waiting bytes.
+    ///
+    /// Falsification: let `PaneState::wipe_text` skip the snapshot. The
+    /// saved snapshot then keeps the marker, and that assertion goes RED.
+    #[tokio::test]
+    async fn a_restored_pane_keeps_no_saved_text() {
+        let opened = pty::open_pty(80, 24).expect("the pty must open");
+        let master = register(opened.master).expect("the master end must register");
+        let io = PaneIo {
+            master,
+            cols: 80,
+            rows: 24,
+        };
+        let mut saved = PaneState {
+            pane: 1,
+            master_fd: 99,
+            shell_pid: 4242,
+            cols: 80,
+            rows: 24,
+            snapshot: b"\x1b[1;1Hsnapshot-marker".as_slice().into(),
+            history: vec![
+                HistoryState {
+                    wrapped: true,
+                    text: b"history-marker-1".as_slice().into(),
+                },
+                HistoryState {
+                    wrapped: false,
+                    text: b"history-marker-2".as_slice().into(),
+                },
+            ],
+            scrolled: 2,
+            pending: vec![0xe4, 0xb8].into(),
+            input: b"input-marker".as_slice().into(),
+            slots: Vec::new(),
+            next_order: 3,
+        };
+        let facts = PaneFacts {
+            session: "restored".to_string(),
+            pane: 1,
+            scrollback_lines: 100,
+        };
+        let task = PaneTask::restored(facts, io, 4242, &mut saved);
+        assert!(saved.snapshot.is_empty(), "the saved snapshot is wiped");
+        assert!(
+            saved.history.iter().all(|line| line.text.is_empty()),
+            "the saved scrollback text is wiped"
+        );
+        assert!(saved.pending.is_empty() && saved.input.is_empty());
+        assert_eq!(saved.history.len(), 2, "the lines stay, empty");
+        assert_eq!(task.pending, vec![0xe4, 0xb8]);
+        assert_eq!(task.input, b"input-marker".to_vec());
+        assert_eq!(task.next_order, 3);
+        let lines = task.grid.scrollback(0, 10);
+        assert_eq!(
+            lines,
+            vec![b"history-marker-1".to_vec(), b"history-marker-2".to_vec()]
+        );
+        assert!(
+            task.grid
+                .snapshot()
+                .data
+                .windows(15)
+                .any(|window| window == b"snapshot-marker"),
+            "the grid holds the screen"
+        );
+        drop(opened.slave);
     }
 
     /// An adopted pane ends with the status that the reaper reports.
