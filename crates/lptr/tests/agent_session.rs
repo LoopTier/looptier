@@ -1348,11 +1348,12 @@ async fn assert_ended_record(bench: &Bench, name: &str) {
 /// names `show` alone.
 ///
 /// The custom Agent `ends-1` runs `/usr/bin/true`. The Controller starts its
-/// session under a pty, without `-d`, until the agent ends before the
-/// client joins (see [`new_until_an_early_end`]). That run exits with code
-/// 0. Its line names the session and `agent session show` for the exit
-/// status. A custom Agent has no resume form, so no line names `agent
-/// session attach`. The record then reads `ended` with no process.
+/// session on the Target under a pty, without `-d`, until the agent ends
+/// before the client joins (see [`new_until_an_early_end`]). That run exits
+/// with code 0. Its line names the session and `agent session show` with
+/// the Point of the command line, for the exit status. A custom Agent has
+/// no resume form, so no line names `agent session attach`. The record
+/// then reads `ended` with no process.
 ///
 /// Falsification: let `has_resume_form` of `attach/mod.rs` answer true
 /// for the custom type. The line then names `attach`, and the case goes
@@ -1375,14 +1376,10 @@ async fn new_of_an_agent_that_ends_at_once_exits_0() {
         .await;
     assert_eq!(added.code, 0, "{}", added.stderr);
     let (name, raw) = new_until_an_early_end(&bench, "ends-1", "e").await;
-    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
-    let line = english.get1("msg-agent-session-ended-early", "name", &name);
-    assert_eq!(
-        line,
-        format!(
-            "the agent of the session {name} ended before the attach; \
-             read its exit status with: lptr agent session show {name}"
-        )
+    let prefix = bench.prefix();
+    let line = format!(
+        "the agent of the session {name} ended before the attach; \
+         read its exit status with: lptr agent session show {prefix} {name}"
     );
     assert!(raw.contains(&line), "the line of an early end: {raw}");
     assert!(
@@ -1392,20 +1389,21 @@ async fn new_of_an_agent_that_ends_at_once_exits_0() {
     assert_ended_record(&bench, &name).await;
 }
 
-/// `agent session new` of a Codex agent that ends at once exits 0 and
-/// names `show` and `attach`.
+/// `agent session new` of a Codex agent that ends before its store entry
+/// names `show` alone.
 ///
 /// The Codex Agent `ends-2` runs `/usr/bin/true`, which takes the Codex
-/// flags and ends. The run of an early end exits with code 0. Its line
-/// names the session, `agent session show` for the exit status, and
-/// `agent session attach`: Codex has a resume form. The record then
-/// reads `ended` with no process.
+/// flags and ends. It writes no store entry, so the record holds no
+/// native session ID, and `attach` would answer `native_id_unknown`. The
+/// run of an early end exits with code 0. Its line names the session and
+/// `agent session show` with the Point, and no line names `attach`. The
+/// record then reads `ended` with no process.
 ///
-/// Falsification: let `ended_early_line` of `attach/mod.rs` take the line
-/// without `attach` for every type. The Codex line then lacks `attach`,
-/// and the case goes RED.
+/// Falsification: let the line name `attach` for a resume form without
+/// a native ID. The Codex line then names `attach`, and the case goes
+/// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn new_of_a_codex_agent_that_ends_at_once_names_attach() {
+async fn new_of_a_codex_agent_that_ends_before_its_store_entry_names_show_alone() {
     let bench = Bench::start().await;
     let added = bench
         .on_target(&[
@@ -1422,15 +1420,55 @@ async fn new_of_a_codex_agent_that_ends_at_once_names_attach() {
         .await;
     assert_eq!(added.code, 0, "{}", added.stderr);
     let (name, raw) = new_until_an_early_end(&bench, "ends-2", "c").await;
-    let english = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")]);
-    let line = english.get1("msg-agent-session-ended-early-resume", "name", &name);
-    assert_eq!(
-        line,
-        format!(
-            "the agent of the session {name} ended before the attach; \
-             read its exit status with: lptr agent session show {name}; \
-             start it again with: lptr agent session attach {name}"
-        )
+    let prefix = bench.prefix();
+    let line = format!(
+        "the agent of the session {name} ended before the attach; \
+         read its exit status with: lptr agent session show {prefix} {name}"
+    );
+    assert!(raw.contains(&line), "the line of an early end: {raw}");
+    assert!(
+        !raw.contains("lptr agent session attach"),
+        "no line names attach without a native ID: {raw}"
+    );
+    assert_ended_record(&bench, &name).await;
+}
+
+/// `agent session new` of a Claude Code agent that ends at once names
+/// `show` and `attach`, both with the Point.
+///
+/// The Claude Code Agent `ends-3` runs `/usr/bin/true`. The Target gives
+/// each Claude Code session a fresh native session ID at the launch, so
+/// the record holds one before the agent ends. The Controller starts the
+/// session on the Target with the Point on the command line. The run of
+/// an early end exits with code 0. Its line names `agent session show`
+/// and `agent session attach`, each with that Point and the name. The
+/// record then reads `ended` with no process.
+///
+/// Falsification: let both commands of the line drop the Point. The
+/// line then names the session alone, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_of_a_remote_claude_agent_that_ends_at_once_names_the_point_twice() {
+    let bench = Bench::start().await;
+    let added = bench
+        .on_target(&[
+            "agent",
+            "add",
+            "ends-3",
+            "--type",
+            "claude",
+            "--name",
+            "Claude ends at once",
+            "--exec",
+            "/usr/bin/true",
+        ])
+        .await;
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    let (name, raw) = new_until_an_early_end(&bench, "ends-3", "r").await;
+    let prefix = bench.prefix();
+    let line = format!(
+        "the agent of the session {name} ended before the attach; \
+         read its exit status with: lptr agent session show {prefix} {name}; \
+         start it again with: lptr agent session attach {prefix} {name}"
     );
     assert!(raw.contains(&line), "the line of an early end: {raw}");
     assert_ended_record(&bench, &name).await;

@@ -37,8 +37,8 @@ use std::time::Duration;
 use lptr_cap_terminal::config::{KEY_DETACH_KEYS, TerminalConfig};
 use lptr_cap_terminal::session_msg::{self, SessionMsg};
 use lptr_ipc::{
-    AgentSessionAttachParams, AgentSessionNewParams, AgentSessionParams, AgentSessionResumed,
-    AgentSessionShowResult, CMD_AGENT_SESSION_ATTACH, CMD_AGENT_SESSION_NEW,
+    AgentSessionAttachParams, AgentSessionEntry, AgentSessionNewParams, AgentSessionParams,
+    AgentSessionResumed, AgentSessionShowResult, CMD_AGENT_SESSION_ATTACH, CMD_AGENT_SESSION_NEW,
     CMD_AGENT_SESSION_SHOW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_NEW, ERR_SESSION_ENDED,
     EXIT_CODE_ERROR, EXIT_CODE_STOPPED, ServerMsg, TerminalAttachParams, TerminalNewParams,
     decode_body, encode_body,
@@ -1016,11 +1016,10 @@ fn ended_before_join(error: &ClientError) -> bool {
 
 /// The line of a new Agent session whose agent ended before the join.
 ///
-/// The line names `agent session show` for the exit status. It names
-/// `attach` only when the type of the Agent has a resume form. A `show`
-/// of the session `id` on the same Point reads the name and the type. A
-/// failed read gives the line without `attach`, with the ID selector. A
-/// missing ID gives the line with the placeholder `<name>`.
+/// A `show` of the session `id` on the same Point and network reads the
+/// session. [`early_end_line`] then builds the line. A failed read gives
+/// the line without a session. `point` is the Point that the person
+/// named, or none for the own Point.
 async fn ended_early_line(
     cat: &Catalog,
     data_dir: &Path,
@@ -1029,32 +1028,64 @@ async fn ended_early_line(
     id: Option<&str>,
 ) -> String {
     let Some(id) = id else {
-        return cat.get1(ENDED_EARLY, "name", "<name>");
+        return early_end_line(cat, point.as_deref(), None, None);
     };
-    let selector = format!("${id}");
+    let params = AgentSessionParams {
+        point: point.clone(),
+        session: format!("${id}"),
+        network,
+    };
     let shown = async {
-        let params = AgentSessionParams {
-            point,
-            session: selector.clone(),
-            network,
-        };
         let body = encode_body(&params).ok()?;
         let reply = client::call_with_params(data_dir, CMD_AGENT_SESSION_SHOW, &body)
             .await
             .ok()??;
         decode_body::<AgentSessionShowResult>(&reply).ok()
     };
-    match shown.await {
-        Some(shown) => {
-            let key = if has_resume_form(&shown.session.agent_type) {
-                ENDED_EARLY_RESUME
-            } else {
-                ENDED_EARLY
-            };
-            cat.get1(key, "name", &visible_one_line(&shown.session.name))
-        }
-        None => cat.get1(ENDED_EARLY, "name", &format!("'{selector}'")),
-    }
+    let shown = shown.await;
+    early_end_line(
+        cat,
+        point.as_deref(),
+        Some(id),
+        shown.as_ref().map(|shown| &shown.session),
+    )
+}
+
+/// The text of the line of an early end.
+///
+/// The line names `agent session show` for the exit status. It names
+/// `attach` only when the type has a resume form and the session holds a
+/// native session ID. Without that ID, `attach` would answer
+/// `native_id_unknown`. Both commands name `point` before the session,
+/// so they read the same session.
+///
+/// The name comes from `session`, made visible on one line: a remote
+/// Point sends it. Without `session` the line uses the ID selector of
+/// `id`, and without `id` the placeholder `<name>`.
+fn early_end_line(
+    cat: &Catalog,
+    point: Option<&str>,
+    id: Option<&str>,
+    session: Option<&AgentSessionEntry>,
+) -> String {
+    let (name, resume) = match (session, id) {
+        (Some(session), _) => (
+            visible_one_line(&session.name),
+            has_resume_form(&session.agent_type) && session.native_id.is_some(),
+        ),
+        (None, Some(id)) => (format!("'${id}'"), false),
+        (None, None) => ("<name>".to_string(), false),
+    };
+    let args = match point {
+        Some(point) => format!("{} {name}", visible_one_line(point)),
+        None => name.clone(),
+    };
+    let key = if resume {
+        ENDED_EARLY_RESUME
+    } else {
+        ENDED_EARLY
+    };
+    cat.get2(key, "name", &name, "args", &args)
 }
 
 /// The line of an early end for a type without a resume form.
@@ -1165,16 +1196,137 @@ mod tests {
         assert!(!has_resume_form("custom"));
         assert!(!has_resume_form("later-type"));
         let english = Catalog::load(&["en".parse().expect("a tag")]);
-        let plain = english.get1(ENDED_EARLY, "name", "e1");
+        let plain = english.get2(ENDED_EARLY, "name", "e1", "args", "e1");
         assert!(
             plain.contains("lptr agent session show e1") && !plain.contains("session attach"),
             "{plain}"
         );
-        let resume = english.get1(ENDED_EARLY_RESUME, "name", "e1");
+        let resume = english.get2(ENDED_EARLY_RESUME, "name", "e1", "args", "e1");
         assert!(
             resume.contains("lptr agent session show e1")
                 && resume.contains("lptr agent session attach e1"),
             "{resume}"
+        );
+    }
+
+    /// A `show` entry of the session `name` of the type `agent_type`.
+    fn shown_entry(name: &str, agent_type: &str, native_id: Option<&str>) -> AgentSessionEntry {
+        AgentSessionEntry {
+            id: "0a1b2c3d".to_string(),
+            name: name.to_string(),
+            agent: "work".to_string(),
+            agent_name: "Work".to_string(),
+            agent_type: agent_type.to_string(),
+            directory: "/work".to_string(),
+            branch: None,
+            created: 1,
+            creator_short_id: "cccccccc".to_string(),
+            creator_name: "desk".to_string(),
+            state: "ended".to_string(),
+            session: None,
+            pid: None,
+            started: None,
+            attached: 0,
+            native_id: native_id.map(str::to_string),
+        }
+    }
+
+    /// The line of an early end names `attach` only with a native ID, and
+    /// both commands name the Point.
+    ///
+    /// A Codex and a Claude Code session with a native ID get the line
+    /// with `attach`. A Codex session without one, and a custom session
+    /// with one, get the line without `attach`. Each line with a Point
+    /// names it in `show` and in `attach`; the own Point gives none. A name
+    /// and a Point with control bytes appear in their visible one-line
+    /// form. A failed read gives the quoted ID selector and no `attach`,
+    /// and no ID gives the placeholder.
+    ///
+    /// Falsification: let the name skip `visible_one_line`. The escape byte
+    /// of the hostile name then reaches the line, and the test goes RED.
+    #[test]
+    fn the_early_end_line_needs_a_native_id_and_names_the_point() {
+        let english = Catalog::load(&["en".parse().expect("a tag")]);
+        let head = |name: &str| {
+            format!(
+                "the agent of the session {name} ended before the attach; \
+                 read its exit status with: lptr agent session show "
+            )
+        };
+        let plain = |name: &str, args: &str| format!("{}{args}", head(name));
+        let resume = |name: &str, args: &str| {
+            format!(
+                "{}{args}; start it again with: lptr agent session attach {args}",
+                head(name)
+            )
+        };
+        let point = Some("a1b2c3");
+        let codex = shown_entry("task-1", "codex", Some("019a-native"));
+        let line = |point, id, session| early_end_line(&english, point, id, session);
+        assert_eq!(
+            line(point, Some("0a1b2c3d"), Some(&codex)),
+            resume("task-1", "a1b2c3 task-1")
+        );
+        assert_eq!(
+            line(None, Some("0a1b2c3d"), Some(&codex)),
+            resume("task-1", "task-1")
+        );
+        let claude = shown_entry("task-2", "claude", Some("5f1c-native"));
+        assert_eq!(
+            line(point, Some("0a1b2c3d"), Some(&claude)),
+            resume("task-2", "a1b2c3 task-2")
+        );
+        let no_store = shown_entry("task-3", "codex", None);
+        assert_eq!(
+            line(point, Some("0a1b2c3d"), Some(&no_store)),
+            plain("task-3", "a1b2c3 task-3")
+        );
+        let custom = shown_entry("task-4", "custom", Some("kept"));
+        assert_eq!(
+            line(point, Some("0a1b2c3d"), Some(&custom)),
+            plain("task-4", "a1b2c3 task-4")
+        );
+        let hostile = shown_entry("evil\u{1b}[2Jname", "custom", None);
+        let shown = visible_one_line(&hostile.name);
+        let hostile_line = line(Some("a1\u{7}b2"), Some("0a1b2c3d"), Some(&hostile));
+        assert!(!hostile_line.contains('\u{1b}'), "{hostile_line:?}");
+        assert!(!hostile_line.contains('\u{7}'), "{hostile_line:?}");
+        let shown_point = visible_one_line("a1\u{7}b2");
+        assert_eq!(
+            hostile_line,
+            plain(&shown, &format!("{shown_point} {shown}"))
+        );
+        assert_eq!(
+            line(point, Some("0a1b2c3d"), None),
+            plain("'$0a1b2c3d'", "a1b2c3 '$0a1b2c3d'")
+        );
+        assert_eq!(line(None, None, None), plain("<name>", "<name>"));
+    }
+
+    /// The line of an early end after a failed `show` names no `attach`.
+    ///
+    /// The data folder holds no Service socket, so the `show` call fails
+    /// at once. The line then names the quoted ID selector and the Point
+    /// in `show`, and no `attach`.
+    ///
+    /// Falsification: let the line of a failed read take the key with
+    /// `attach`. The line then names `attach`, and the test goes RED.
+    #[tokio::test]
+    async fn the_early_end_line_of_a_failed_show_names_no_attach() {
+        let english = Catalog::load(&["en".parse().expect("a tag")]);
+        let folder = tempfile::TempDir::new().expect("a data folder");
+        let line = ended_early_line(
+            &english,
+            folder.path(),
+            Some("a1b2c3".to_string()),
+            None,
+            Some("0a1b2c3d"),
+        )
+        .await;
+        assert_eq!(
+            line,
+            "the agent of the session '$0a1b2c3d' ended before the attach; \
+             read its exit status with: lptr agent session show a1b2c3 '$0a1b2c3d'"
         );
     }
 
