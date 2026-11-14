@@ -601,13 +601,13 @@ fn chunked_params_before_a_missing_version_are_refused() {
         ],
     );
     let served = serve_armed(raw_frame(&payload));
+    assert_eq!(served.plain_frees, 0, "a freed block held the key");
     assert!(served.reply.is_empty(), "no reply: {:?}", served.reply);
     assert!(
         names_the_refusal(&served.log),
         "the refusal: {:?}",
         served.log
     );
-    assert_eq!(served.plain_frees, 0, "a freed block held the key");
 }
 
 /// A chunked key before a missing `network` is refused, with no plain copy.
