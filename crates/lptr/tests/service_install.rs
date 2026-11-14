@@ -2271,54 +2271,79 @@ fn first_install_writes_three_units_and_enables_the_socket() {
 }
 
 /// A reinstall with the same binary rewrites the units, reloads, and
-/// restarts the Service alone.
+/// restarts the Service alone. It keeps an open session and needs no
+/// `--force`.
 ///
-/// The second install runs `daemon-reload` and then `restart
-/// lptr.service`. No call stops or restarts a holder unit. No line names
-/// open sessions, and the command needs no `--force`.
+/// The first install runs with no session. Then one terminal session
+/// opens through the Service of the test. The second install exits 0
+/// and prints no refusal: no open sessions and no unknown count. It runs
+/// `daemon-reload` and then `restart lptr.service`. No call stops or
+/// restarts a holder unit. The session still runs in the same holder.
 ///
-/// Falsification: drop the `restart` call of the reinstall branch of
-/// `Systemd::install`. The call list goes RED.
-#[test]
-fn same_build_reinstall_restarts_the_service_alone() {
+/// Falsification: let `Systemd::ends_sessions` answer true for
+/// `Install`. The second install then refuses with the open session, and
+/// its exit code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_build_reinstall_restarts_the_service_alone() {
+    use common::holders::{alive, holder_pids};
+    let fixture = common::services::Fixture::start(1).await;
+    let data_dir = fixture.target.dir().to_path_buf();
     let case = Case::new();
-    let _svc = ServiceProcess::builder(case.data_dir())
-        .without_local_discovery()
-        .start();
     let tools = FakeTools::builder().write();
-    for round in ["first", "second"] {
-        let before = tools.records().len();
-        let output = case
-            .cmd(&tools, &lptr_bin())
-            .args(["service", "install"])
-            .output()
+    let install = |round: &'static str| {
+        let mut cmd = case.cmd_in(&tools, &data_dir);
+        async move {
+            let output = tokio::task::spawn_blocking(move || {
+                cmd.args(["service", "install"]).output().unwrap()
+            })
+            .await
             .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(0), "{round}: {stderr}");
-        assert!(
-            !names_open_sessions(&stdout) && !names_open_sessions(&stderr),
-            "{round}: no session line"
-        );
-        if round == "second" {
-            assert!(stdout.contains("unit file rewritten"), "{stdout}");
-            let [linger, readback] = linger_records();
-            assert_eq!(
-                tools.records().split_off(before),
-                [
-                    MANAGER_CHECK.to_string(),
-                    ACTIVE_CHECK.to_string(),
-                    systemctl("daemon-reload"),
-                    systemctl("enable --now lptr-holder.socket"),
-                    systemctl("enable --now lptr.service"),
-                    systemctl("restart lptr.service"),
-                    linger,
-                    readback,
-                ],
-                "the reinstall restarts the Service alone"
-            );
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert_eq!(output.status.code(), Some(0), "{round}: {stderr}");
+            for text in [&stdout, &stderr] {
+                assert!(
+                    !names_open_sessions(text) && !text.contains("session count is not known"),
+                    "{round}: no refusal: {text}"
+                );
+            }
+            stdout
         }
-    }
+    };
+
+    install("first").await;
+    let prefix = fixture.target_prefix();
+    let started = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal", "new", &prefix, "-d", "--name", "keep", "--shell", "/bin/sh",
+            ],
+        )
+        .await;
+    assert_eq!(started.code, 0, "{}", started.stderr);
+    fixture.wait_entries(1).await;
+    let holders = holder_pids(&data_dir);
+    assert_eq!(holders.len(), 1, "one holder: {holders:?}");
+
+    let before = tools.records().len();
+    let stdout = install("second").await;
+    assert!(stdout.contains("unit file rewritten"), "{stdout}");
+    let [linger, readback] = linger_records();
+    assert_eq!(
+        tools.records().split_off(before),
+        [
+            MANAGER_CHECK.to_string(),
+            ACTIVE_CHECK.to_string(),
+            systemctl("daemon-reload"),
+            systemctl("enable --now lptr-holder.socket"),
+            systemctl("enable --now lptr.service"),
+            systemctl("restart lptr.service"),
+            linger,
+            readback,
+        ],
+        "the reinstall restarts the Service alone"
+    );
     assert!(
         !tools
             .records()
@@ -2327,6 +2352,9 @@ fn same_build_reinstall_restarts_the_service_alone() {
         "no call names the holder service: {:?}",
         tools.records()
     );
+    fixture.wait_entries(1).await;
+    assert_eq!(holder_pids(&data_dir), holders, "the same holder runs");
+    assert!(alive(holders[0]), "the holder of the session runs");
 }
 
 /// An install in the old unit form guards the sessions and ends the old
