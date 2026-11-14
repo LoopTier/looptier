@@ -158,8 +158,8 @@ impl std::fmt::Display for IoOperation {
 /// The cause of a [`ManagerError::HolderUnits`] failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HolderUnitsDetail {
-    /// A holder of the old unit form still held the holder lock after its
-    /// stop, at the bound of the wait.
+    /// A holder of the old unit form still held its lock at the bound of
+    /// the wait.
     HolderLock,
     /// The socket path does not fit `sun_path`: 107 bytes and a closing
     /// zero (unix(7)). The value is the path.
