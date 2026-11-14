@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use lptr_cap_terminal::client::{HolderConnection, connect, connect_or_start};
+use lptr_cap_terminal::client::{HolderConnection, connect, connect_or_start, connect_socket};
 use lptr_cap_terminal::holder::HolderError;
 use lptr_cap_terminal::session_msg::{
     self, ChildEnd, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION,
@@ -72,6 +72,9 @@ pub struct TerminalService {
     data_dir: PathBuf,
     /// The binary that runs the session holder.
     holder_exe: Mutex<Option<PathBuf>>,
+    /// How a holder starts: the lazy start of the Service, or the socket
+    /// unit of systemd.
+    activation: HolderActivation,
     /// The mirror of the holder in the process registry.
     mirror: Arc<HolderMirror>,
     /// The open flows of each peer, for a revoke and a removal.
@@ -106,6 +109,33 @@ pub(crate) struct HandoffHold {
     pub(crate) reached: Arc<tokio::sync::Notify>,
     /// The relay waits at the place until the test notifies this.
     pub(crate) release: Arc<tokio::sync::Notify>,
+}
+
+/// How the session holder of a Service starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HolderActivation {
+    /// The Service starts the holder at the first request that needs one.
+    Lazy,
+    /// The socket unit of systemd starts the holder at the first connect.
+    /// The Service never starts a holder itself.
+    Socket,
+}
+
+impl HolderActivation {
+    /// The form that the variable of the Service unit names.
+    ///
+    /// `lptr.service` sets the variable to `socket`. Every other value,
+    /// and no value, keeps the lazy start: `service run` by hand, macOS,
+    /// and a host without a user manager.
+    pub fn from_env() -> Self {
+        use lptr_cap_terminal::holder::activation::{
+            SERVICE_ACTIVATION_SOCKET, SERVICE_ACTIVATION_VAR,
+        };
+        match std::env::var_os(SERVICE_ACTIVATION_VAR) {
+            Some(value) if value == SERVICE_ACTIVATION_SOCKET => Self::Socket,
+            _ => Self::Lazy,
+        }
+    }
 }
 
 /// The open flows of the relay, by peer.
@@ -258,6 +288,7 @@ impl TerminalService {
             processes,
             data_dir,
             holder_exe: Mutex::new(std::env::current_exe().ok()),
+            activation: HolderActivation::from_env(),
             mirror,
             flows: Arc::new(Mutex::new(FlowTable::default())),
             #[cfg(test)]
@@ -947,13 +978,28 @@ impl TerminalService {
     /// Connect to the session holder for one request.
     ///
     /// A request that creates a session starts the holder when none
-    /// answers. Every other request only connects.
+    /// answers. Every other request only connects, after the test of the
+    /// holder lock, so it never starts a holder.
+    ///
+    /// Under the socket unit, the Service never starts a holder itself. A
+    /// request that creates a session connects with no lock test, and
+    /// systemd starts the holder. A missing socket then gives
+    /// [`HolderError::UnitSocketMissing`], and the relay answers
+    /// `holder_unavailable` with a warn line that names the socket unit.
     pub(crate) async fn connect_holder(
         &self,
         request: &SessionMsg,
     ) -> Result<HolderConnection, HolderError> {
         if !starts_holder(request) {
             return connect(&self.data_dir).await;
+        }
+        if self.activation == HolderActivation::Socket {
+            return match connect_socket(&self.data_dir).await {
+                Err(HolderError::NotRunning { path }) => {
+                    Err(HolderError::UnitSocketMissing { path })
+                }
+                other => other,
+            };
         }
         let Some(exe) = self.holder_exe() else {
             return Err(HolderError::NotRunning {

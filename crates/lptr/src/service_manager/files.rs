@@ -70,10 +70,10 @@ impl UnitFile {
 }
 
 /// The variable that tells the Service how the holder starts.
-pub const HOLDER_ACTIVATION_VAR: &str = "LPTR_HOLDER_ACTIVATION";
+pub use lptr_cap_terminal::holder::activation::SERVICE_ACTIVATION_VAR as HOLDER_ACTIVATION_VAR;
 
 /// The value of [`HOLDER_ACTIVATION_VAR`] under the socket unit.
-pub const HOLDER_ACTIVATION_SOCKET: &str = "socket";
+pub use lptr_cap_terminal::holder::activation::SERVICE_ACTIVATION_SOCKET as HOLDER_ACTIVATION_SOCKET;
 
 /// The longest socket path that `sun_path` holds: 108 bytes with the
 /// closing zero (unix(7)).

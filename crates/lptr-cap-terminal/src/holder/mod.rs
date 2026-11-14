@@ -1797,6 +1797,18 @@ pub enum HolderError {
     #[error(transparent)]
     Message(#[from] SessionMsgError),
 
+    /// Under the socket unit, no socket answers at the holder path. The
+    /// Service starts no holder in that form, so the unit must run.
+    #[error(
+        "no socket of the unit {} answers at {}",
+        activation::SOCKET_UNIT,
+        path.display()
+    )]
+    UnitSocketMissing {
+        /// The path of the holder socket.
+        path: PathBuf,
+    },
+
     /// The socket that systemd passed fails a check of the intake.
     #[error("the socket of systemd fails its check: {reason}")]
     Activation {

@@ -27,7 +27,7 @@ pub mod systemd;
 pub const UNIT_NAME: &str = "lptr.service";
 
 /// The name of the socket unit of the session holder on Linux.
-pub const HOLDER_SOCKET_UNIT: &str = "lptr-holder.socket";
+pub const HOLDER_SOCKET_UNIT: &str = lptr_cap_terminal::holder::activation::SOCKET_UNIT;
 
 /// The name of the service unit of the session holder on Linux.
 ///

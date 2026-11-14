@@ -27,6 +27,21 @@ use std::path::{Path, PathBuf};
 use crate::holder::HolderError;
 use crate::holder::socket;
 
+/// The variable of the Service unit that names how the holder starts.
+///
+/// `lptr.service` sets it to [`SERVICE_ACTIVATION_SOCKET`]. The Service
+/// then never starts a holder itself: its connect reaches the socket of
+/// the socket unit, and systemd starts the holder. Without the variable,
+/// the Service starts the holder at the first request that needs one.
+pub const SERVICE_ACTIVATION_VAR: &str = "LPTR_HOLDER_ACTIVATION";
+
+/// The value of [`SERVICE_ACTIVATION_VAR`] under the socket unit.
+pub const SERVICE_ACTIVATION_SOCKET: &str = "socket";
+
+/// The socket unit of the holder, for the log line of a Service that finds
+/// no socket.
+pub const SOCKET_UNIT: &str = "lptr-holder.socket";
+
 /// The first descriptor that systemd passes (`SD_LISTEN_FDS_START`).
 pub const LISTEN_FDS_START: RawFd = 3;
 
