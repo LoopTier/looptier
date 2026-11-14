@@ -94,9 +94,11 @@ impl Systemd {
 
     /// End a holder of the old unit form, and remove a stale socket file.
     ///
-    /// A held lock names such a holder. The call sends SIGTERM to the
-    /// process ID of the peer of the holder socket, when that ID is
-    /// greater than 1 (see [`signal_target`]). It then waits up to
+    /// The install calls this only when the socket unit file is absent
+    /// before the write. A held lock then names such a holder. The call
+    /// sends SIGTERM to the process ID of the peer of the holder socket,
+    /// when that ID is greater than 1 (see [`signal_target`]). It makes no
+    /// query of the user manager for the signal. It then waits up to
     /// [`OLD_HOLDER_BOUND`] for the free lock. A lock that stays held
     /// fails with the detail `holder_lock`, and nothing changes in the
     /// unit folder. With the free lock, the call removes a stale
@@ -263,9 +265,10 @@ impl Manager for Systemd {
         let socket_text = self.holder_socket.text()?;
         let socket_path = self.holder_unit_path(HOLDER_SOCKET_UNIT)?;
         let service_path = self.holder_unit_path(HOLDER_SERVICE_UNIT)?;
-        // The move from the old unit form: the caller ran the sessions
-        // guard and the lock test. The old holder ends, so systemd binds a
-        // clean path.
+        // The move from the old unit form runs only when the socket unit
+        // file is absent before the write. The caller ran the sessions
+        // guard, or the lock test when no Service answered. The old holder
+        // ends, so systemd binds a clean path.
         let migrated = !socket_path.is_file();
         // A changed socket unit applies its new text at its restart.
         let socket_changed = !migrated
@@ -426,10 +429,11 @@ impl Manager for Systemd {
 /// The process ID of the peer of the holder socket of `data_dir`, when
 /// the move may signal it.
 ///
-/// The call connects and reads the credentials of the kernel. It sends
-/// no byte. A peer of another user gives nothing, so the install never
-/// signals a process of another user. A missing socket gives nothing.
-/// The answer passes [`signal_target`].
+/// The move asks only when the socket unit file is absent before the
+/// write. The call connects and reads the credentials of the kernel. It
+/// sends no byte. A peer of another user gives nothing, so the install
+/// never signals a process of another user. A missing socket gives
+/// nothing. The answer passes [`signal_target`].
 fn old_holder_pid(data_dir: &Path) -> Option<i32> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -450,6 +454,9 @@ fn old_holder_pid(data_dir: &Path) -> Option<i32> {
 }
 
 /// The peer process ID that the move may signal: an ID greater than 1.
+///
+/// The move signals only when the socket unit file is absent before the
+/// write. This filter adds the second condition.
 ///
 /// The kernel gives 0 for a peer in another PID namespace, and `kill`
 /// with 0 signals the own process group. The ID 1 is the init process.
