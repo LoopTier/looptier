@@ -98,6 +98,7 @@ fn every_message() -> Vec<SessionMsg> {
             rows: Some(30),
             control: false,
             controller: None,
+            rejoin: None,
         },
         SessionMsg::SessionAttach {
             session: "0a1b2c3d".to_string(),
@@ -105,6 +106,7 @@ fn every_message() -> Vec<SessionMsg> {
             rows: None,
             control: true,
             controller: Some(controller("laptop")),
+            rejoin: Some(7),
         },
         SessionMsg::SessionList { controller: None },
         SessionMsg::SessionShow {
@@ -391,6 +393,23 @@ fn every_message() -> Vec<SessionMsg> {
         SessionMsg::SessionInputDone {
             session: "0a1b2c3d".to_string(),
         },
+        SessionMsg::HolderRestart {
+            exe: "/usr/local/bin/lptr".to_string(),
+            force: true,
+        },
+        SessionMsg::HolderRestarted {
+            before: "0.1.0".to_string(),
+            after: "0.2.0".to_string(),
+            sessions: 20,
+            millis: 1_234,
+        },
+        SessionMsg::HolderStop {
+            force: false,
+            dry_run: true,
+        },
+        SessionMsg::HolderStopped { stopped: true },
+        SessionMsg::HolderRestarting { client: Some(3) },
+        SessionMsg::HolderRestarting { client: None },
         SessionMsg::SessionAdded {
             session: SessionSummary {
                 kind: KIND_AGENT.to_string(),
@@ -404,9 +423,14 @@ fn every_message() -> Vec<SessionMsg> {
 
 /// The type words of the session protocol, as the specification names
 /// them.
-const TYPE_WORDS: [&str; 47] = [
+const TYPE_WORDS: [&str; 52] = [
     "session_input",
     "session_input_done",
+    "holder_restart",
+    "holder_restarted",
+    "holder_stop",
+    "holder_stopped",
+    "holder_restarting",
     "session_new",
     "session_attach",
     "session_list",

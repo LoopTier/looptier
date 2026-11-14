@@ -156,6 +156,27 @@ pub const ERR_INPUT_STALLED: &str = "input_stalled";
 /// The holder sends it in place of the list, and it then closes the feed.
 /// Only a feed of holder protocol version 2 or later gets it.
 pub const ERR_WATCH_FAILED: &str = "watch_failed";
+/// The error code of a restart request to a holder whose protocol range
+/// ends below [`RESTART_VERSION`](crate::holder::socket::RESTART_VERSION).
+///
+/// Such a holder cannot restart in place.
+pub const ERR_RESTART_UNSUPPORTED: &str = "restart_unsupported";
+/// The error code of a new binary that does not read the holder state.
+///
+/// The state check of the new binary failed: the binary printed another
+/// range, failed, or passed the bound of the check. A binary of an
+/// earlier build fails it too.
+pub const ERR_STATE_VERSION: &str = "state_version";
+/// The error code of a restart that failed before or at the exec.
+///
+/// The binary check, the quiesce, or the exec failed. The old holder
+/// runs on with every session.
+pub const ERR_RESTART_FAILED: &str = "restart_failed";
+/// The error code of a restart or a stop while another restart of the
+/// holder runs.
+pub const ERR_RESTART_RUNNING: &str = "restart_running";
+/// The error code of a holder stop with open sessions and no flag.
+pub const ERR_SESSIONS_OPEN: &str = "sessions_open";
 
 /// The smallest number of columns or rows of a pane.
 pub const MIN_PANE_DIMENSION: u16 = 1;
@@ -597,6 +618,10 @@ pub enum SessionMsg {
         /// The Controller. The Service sets it on the holder socket.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         controller: Option<ControllerInfo>,
+        /// The client ID of the image before a restart. The attach takes
+        /// the slot of that client back. Holder protocol version 4.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejoin: Option<u32>,
     },
     /// List the terminal sessions.
     SessionList {
@@ -704,6 +729,58 @@ pub enum SessionMsg {
     SessionInputDone {
         /// The session ID.
         session: String,
+    },
+    /// Move the holder to a new binary in place. The Service alone sends
+    /// it. Holder protocol version 4.
+    ///
+    /// The new image answers [`SessionMsg::HolderRestarted`] on the same
+    /// connection. The old image answers an `error` with its code. With
+    /// `force` after a failed check, it answers
+    /// [`SessionMsg::HolderStopped`] and stops.
+    HolderRestart {
+        /// The absolute path of the new binary.
+        exe: String,
+        /// Whether a failed check stops the old holder.
+        force: bool,
+    },
+    /// The new image of the holder loaded the state. Holder protocol
+    /// version 4.
+    HolderRestarted {
+        /// The build text of the old image.
+        before: String,
+        /// The build text of the new image.
+        after: String,
+        /// The number of sessions that moved.
+        sessions: u32,
+        /// The time from the end of the quiesce to this answer, in
+        /// milliseconds.
+        millis: u64,
+    },
+    /// End the holder and every session. The Service alone sends it.
+    /// Holder protocol version 4.
+    ///
+    /// The holder answers `sessions` and `sessions_more` with the sessions
+    /// of both kinds, then [`SessionMsg::HolderStopped`].
+    HolderStop {
+        /// Whether open sessions end with the holder.
+        force: bool,
+        /// Whether the holder only lists its sessions and stops nothing.
+        dry_run: bool,
+    },
+    /// The end of the answer to `holder_stop`. Holder protocol version 4.
+    HolderStopped {
+        /// Whether the holder stops.
+        stopped: bool,
+    },
+    /// The holder restarts: an event before the restart in place. Holder
+    /// protocol version 4.
+    ///
+    /// The holder sends it on each attach connection, with the client ID
+    /// of that connection. It sends it on each watch feed without one.
+    HolderRestarting {
+        /// The client ID of the attach connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<u32>,
     },
 
     // -- A Controller during an attach or an exec --
@@ -1015,6 +1092,11 @@ impl SessionMsg {
             Self::ChildStopped { .. } => "child_stopped",
             Self::SessionInput { .. } => "session_input",
             Self::SessionInputDone { .. } => "session_input_done",
+            Self::HolderRestart { .. } => "holder_restart",
+            Self::HolderRestarted { .. } => "holder_restarted",
+            Self::HolderStop { .. } => "holder_stop",
+            Self::HolderStopped { .. } => "holder_stopped",
+            Self::HolderRestarting { .. } => "holder_restarting",
             Self::Input { .. } => "input",
             Self::Resize { .. } => "resize",
             Self::Scrollback { .. } => "scrollback",
@@ -1070,10 +1152,12 @@ impl SessionMsg {
     /// The lowest holder protocol version that serves this message.
     ///
     /// The start form and the key-sequence input need
-    /// [`PROGRAM_VERSION`](crate::holder::socket::PROGRAM_VERSION). Every
-    /// other message serves every version.
+    /// [`PROGRAM_VERSION`](crate::holder::socket::PROGRAM_VERSION). The
+    /// restart, the stop, the restart event, and an attach with `rejoin`
+    /// need [`RESTART_VERSION`](crate::holder::socket::RESTART_VERSION).
+    /// Every other message serves every version.
     pub fn needs_version(&self) -> u32 {
-        use crate::holder::socket::PROGRAM_VERSION;
+        use crate::holder::socket::{PROGRAM_VERSION, RESTART_VERSION};
         match self {
             Self::SessionNew {
                 kind,
@@ -1082,6 +1166,14 @@ impl SessionMsg {
                 ..
             } if kind.is_some() || agent.is_some() || program.is_some() => PROGRAM_VERSION,
             Self::SessionInput { .. } | Self::SessionInputDone { .. } => PROGRAM_VERSION,
+            Self::SessionAttach {
+                rejoin: Some(_), ..
+            } => RESTART_VERSION,
+            Self::HolderRestart { .. }
+            | Self::HolderRestarted { .. }
+            | Self::HolderStop { .. }
+            | Self::HolderStopped { .. }
+            | Self::HolderRestarting { .. } => RESTART_VERSION,
             _ => 1,
         }
     }
@@ -1164,6 +1256,11 @@ impl SessionMsg {
                 bound("data", data.len(), MAX_DATA_BYTES)
             }
             Self::SessionInputDone { session } => label("session", session),
+            Self::HolderRestart { exe, .. } => bound("exe", exe.len(), MAX_PATH_BYTES),
+            Self::HolderRestarted { before, after, .. } => {
+                label("before", before)?;
+                label("after", after)
+            }
             Self::SessionAttach {
                 session,
                 controller,
@@ -1277,6 +1374,9 @@ impl SessionMsg {
             // The body bound covers the bytes of a snapshot and of the
             // scrollback stream. The other messages carry numbers only.
             Self::Watch {}
+            | Self::HolderStop { .. }
+            | Self::HolderStopped { .. }
+            | Self::HolderRestarting { .. }
             | Self::Resize { .. }
             | Self::Scrollback { .. }
             | Self::Continue {}
@@ -2244,6 +2344,92 @@ pub enum SessionMsgError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each message of holder protocol version 4 round-trips with its
+    /// bounds, and each one needs version 4.
+    ///
+    /// The samples are the restart, its answer, the stop, its answer, the
+    /// restart event with and without a client, and an attach with
+    /// `rejoin`. An `exe` over the path bound and a build text over the
+    /// label bound fail the encode and the decode. An attach without
+    /// `rejoin` keeps version 1.
+    ///
+    /// Falsification: map `HolderStop` to version 1 in `needs_version`.
+    /// The version assertion goes RED. Drop the `exe` check of
+    /// `HolderRestart` in `check`. The bound assertions go RED.
+    #[test]
+    fn each_holder_message_round_trips() {
+        use crate::holder::socket::RESTART_VERSION;
+        assert_eq!(RESTART_VERSION, 4);
+        let attach = |rejoin| SessionMsg::SessionAttach {
+            session: "build".to_string(),
+            cols: Some(80),
+            rows: Some(24),
+            control: false,
+            controller: None,
+            rejoin,
+        };
+        let version_four = [
+            SessionMsg::HolderRestart {
+                exe: "/usr/local/bin/lptr".to_string(),
+                force: false,
+            },
+            SessionMsg::HolderRestarted {
+                before: "build-a".to_string(),
+                after: "build-b".to_string(),
+                sessions: 2,
+                millis: 40,
+            },
+            SessionMsg::HolderStop {
+                force: true,
+                dry_run: false,
+            },
+            SessionMsg::HolderStopped { stopped: false },
+            SessionMsg::HolderRestarting { client: Some(9) },
+            SessionMsg::HolderRestarting { client: None },
+            attach(Some(9)),
+        ];
+        for msg in version_four {
+            let body = encode(&msg).unwrap_or_else(|error| panic!("{msg:?}: {error}"));
+            assert_eq!(
+                decode(&body).as_ref(),
+                Ok(&msg),
+                "{} round-trips",
+                msg.kind()
+            );
+            assert_eq!(msg.needs_version(), RESTART_VERSION, "{}", msg.kind());
+        }
+        assert_eq!(attach(None).needs_version(), 1, "a plain attach");
+
+        let long_exe = SessionMsg::HolderRestart {
+            exe: format!("/{}", "a".repeat(MAX_PATH_BYTES)),
+            force: false,
+        };
+        let long_build = SessionMsg::HolderRestarted {
+            before: "b".repeat(MAX_LABEL_BYTES + 1),
+            after: "build-b".to_string(),
+            sessions: 0,
+            millis: 0,
+        };
+        for (msg, field) in [(long_exe, "exe"), (long_build, "before")] {
+            match encode(&msg) {
+                Err(SessionMsgError::FieldTooLong { field: got, .. }) => {
+                    assert_eq!(got, field, "the encode names the field")
+                }
+                other => panic!("the encode of a long {field} must fail: {other:?}"),
+            }
+            // The decode runs the same check on a body that no check
+            // built.
+            let mut body = Vec::new();
+            ciborium::into_writer(&msg, &mut body).expect("the raw body encodes");
+            match decode(&body) {
+                Err(SessionMsgError::FieldTooLong { field: got, .. }) => {
+                    assert_eq!(got, field, "the decode names the field")
+                }
+                other => panic!("the decode of a long {field} must fail: {other:?}"),
+            }
+        }
+    }
 
     /// A stream that never ends stops at the byte bound of the join.
     ///

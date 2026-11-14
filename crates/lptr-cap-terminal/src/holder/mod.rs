@@ -1300,12 +1300,15 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 attach_client(creator, stream, false, Some((cols, rows))).await;
             }
         }
+        // A holder of this build keeps no client slot across a restart,
+        // so an attach with `rejoin` joins as a new client.
         SessionMsg::SessionAttach {
             session,
             cols,
             rows,
             control,
             controller,
+            rejoin: _,
         } => {
             let size = cols.zip(rows);
             if let Some((cols, rows)) = size
@@ -1805,6 +1808,7 @@ mod tests {
                 rows: Some(size.1),
                 control,
                 controller: None,
+                rejoin: None,
             };
             socket::write_msg(&mut stream, &request)
                 .await
@@ -2599,6 +2603,7 @@ mod tests {
             rows: None,
             control: false,
             controller: None,
+            rejoin: None,
         };
         socket::write_msg(&mut stream, &request)
             .await
@@ -2623,6 +2628,7 @@ mod tests {
                 rows: Some(24),
                 control: false,
                 controller: None,
+                rejoin: None,
             };
             socket::write_msg(&mut stream, &request)
                 .await
@@ -3532,6 +3538,7 @@ mod tests {
             rows: Some(24),
             control,
             controller: Some(who),
+            rejoin: None,
         };
         socket::write_msg(&mut stream, &request)
             .await
@@ -4732,6 +4739,7 @@ mod tests {
                 rows: Some(24),
                 control: false,
                 controller: None,
+                rejoin: None,
             },
         )
         .await;

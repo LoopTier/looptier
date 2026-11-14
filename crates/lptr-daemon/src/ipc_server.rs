@@ -2095,6 +2095,7 @@ async fn attach_agent_session(
         rows,
         control,
         controller: None,
+        rejoin: None,
     };
     // The watch reads no byte of the client. The task below reads every
     // message of it.
@@ -3384,6 +3385,7 @@ fn session_request(
                 rows: p.rows,
                 control: p.control,
                 controller: None,
+                rejoin: None,
             };
             Some((p.point, p.network, request, SessionFlow::Attach))
         }

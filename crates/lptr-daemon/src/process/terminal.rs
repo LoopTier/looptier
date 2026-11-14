@@ -1634,6 +1634,7 @@ mod tests {
             rows: Some(24),
             control: false,
             controller: None,
+            rejoin: None,
         })
     }
 
@@ -3654,6 +3655,7 @@ mod tests {
             rows: None,
             control: true,
             controller: Some(forged.clone()),
+            rejoin: None,
         };
         attached
             .events

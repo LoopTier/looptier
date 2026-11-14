@@ -697,6 +697,7 @@ impl AgentSessions {
                             rows: Some(rows),
                             control: false,
                             controller: None,
+                            rejoin: None,
                         })
                     }
                     Err(refusal) => {
@@ -725,6 +726,7 @@ impl AgentSessions {
                         rows,
                         control,
                         controller: None,
+                        rejoin: None,
                     };
                     if !send_message(&sender, &resumed).await {
                         return;
