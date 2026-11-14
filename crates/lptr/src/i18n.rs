@@ -1288,7 +1288,29 @@ pub const TRANSLATED_LOCALES: &[&str] = &[
 /// get it in the next translation pass. Until then the key-set checks
 /// let those locales miss these keys, and the loader shows English. The
 /// list is empty after that pass.
-pub const PENDING_TRANSLATION_KEYS: &[&str] = &[];
+pub const PENDING_TRANSLATION_KEYS: &[&str] = &[
+    "msg-holder-help",
+    "msg-holder-restart-help",
+    "msg-holder-restart-force-help",
+    "msg-holder-restart-dry-run-help",
+    "msg-holder-stop-help",
+    "msg-holder-stop-force-help",
+    "msg-holder-stop-dry-run-help",
+    "msg-holder-restarted",
+    "msg-holder-restart-forced",
+    "msg-holder-none",
+    "msg-holder-stopped",
+    "msg-holder-stop-dry-run",
+    "msg-holder-old-runs",
+    "warn-install-holder-check",
+    "error-restart-unsupported",
+    "error-state-version",
+    "error-restart-failed",
+    "error-restart-running",
+    "error-sessions-open",
+    "error-service-holder-lock",
+    "error-service-socket-path",
+];
 
 /// The catalog key of a parameter error.
 const INVALID_PARAMS_KEY: &str = "error-invalid-params";

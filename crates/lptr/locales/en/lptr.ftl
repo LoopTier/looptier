@@ -330,7 +330,7 @@ header-directory = DIRECTORY
 header-created = CREATED
 header-attached = ATTACHED
 msg-terminal-list-empty = no terminal session runs on the target point
-msg-terminal-holder-needs-restart = the session holder of the target point runs another version. Restart the holder to use its terminal sessions.
+msg-terminal-holder-needs-restart = the session holder of the target point runs another version. To use its terminal sessions, run: lptr holder restart <point>
 error-session-not-found = no terminal session of that name or ID runs on the target point. For an ID, write '$' and the ID in shell quotes, such as '$3fa9c01b'.
 error-result-not-found = no result of that handle waits on the target point. A result is read once, and it ends with its terminal session.
 error-name-in-use = a terminal session of that name already runs on the target point
@@ -338,7 +338,7 @@ error-shell-invalid = the shell does not exist on the target point, or it cannot
 error-pty-unavailable = the target point could not open a terminal device
 error-resource-exhausted = the target point has no free process or file descriptor for the session
 error-size-too-large = the terminal size is outside the limits: 1 to 10000 columns and rows, and at most 16 MiB of cells
-error-holder-version = the session holder of the target point runs another version. Restart the holder to use its terminal sessions.
+error-holder-version = the session holder of the target point runs another version. To use its terminal sessions, run: lptr holder restart <point>
 error-holder-lost = the session holder of the target point ended, and its terminal sessions are gone
 error-holder-unavailable = the session holder of the target point did not start. The log of the Service on the target point names the cause.
 error-control-client = a control client sends no keys
@@ -480,8 +480,47 @@ error-terminal-list-watch-point = terminal list --watch follows the sessions of 
 msg-terminal-holder-running = the session holder of this point runs
 msg-terminal-holder-absent = no session holder runs on this point
 msg-terminal-list-empty-here = no terminal session runs on this point
-msg-terminal-holder-needs-restart-here = the session holder of this point runs another version. Restart the holder to use its terminal sessions.
+msg-terminal-holder-needs-restart-here = the session holder of this point runs another version. To use its terminal sessions, run: lptr holder restart
 msg-terminal-list-watch-help = Print the state, then each change, until you stop the command. The watch follows this point only: LPTR_POINT and the default point do not apply.
+
+# -- The session holder --
+msg-holder-help = Restart or stop the session holder of a Point.
+msg-holder-restart-help = Move the session holder of a Point to the installed binary in place. Each session keeps its shell, its screen, and its scrollback.
+msg-holder-restart-force-help = When a check fails, stop the old holder and end its sessions. The next request then starts a new holder.
+msg-holder-restart-dry-run-help = Run the checks of the restart only, and change nothing.
+msg-holder-stop-help = Stop the session holder of a Point, and end each terminal session and Agent session of it.
+msg-holder-stop-force-help = End the open sessions with the holder.
+msg-holder-stop-dry-run-help = List the sessions that the stop ends, and stop nothing.
+msg-holder-restarted =
+    { $count ->
+        [one] the session holder moved from { $before } to { $after } in place with { $count } session in { $millis } ms
+       *[other] the session holder moved from { $before } to { $after } in place with { $count } sessions in { $millis } ms
+    }
+msg-holder-restart-forced =
+    { $count ->
+        [one] the check failed, so the old session holder stopped and { $count } session ended; a new holder serves the point
+       *[other] the check failed, so the old session holder stopped and { $count } sessions ended; a new holder serves the point
+    }
+msg-holder-none = no session holder runs on the point
+msg-holder-stopped =
+    { $count ->
+        [one] the session holder stopped, and { $count } session ended
+       *[other] the session holder stopped, and { $count } sessions ended
+    }
+msg-holder-stop-dry-run =
+    { $count ->
+        [one] the stop ends { $count } session:
+       *[other] the stop ends { $count } sessions:
+    }
+msg-holder-old-runs = the old session holder still runs with each session. To end the sessions and start a new holder, run: lptr holder restart --force
+warn-install-holder-check = warning: the session holder keeps the earlier build, because its check failed; the sessions stay. To end them and start the new build, run: lptr holder restart --force
+error-restart-unsupported = the session holder of the point runs a version that cannot restart in place
+error-state-version = the new binary cannot read the saved state of the running session holder
+error-restart-failed = the restart of the session holder failed before the new binary started. The log of the Service on the point names the step.
+error-restart-running = another restart of the session holder runs. Try again when it ends.
+error-sessions-open = sessions are open in the session holder, and the stop ends them. List them with --dry-run, or end them with --force.
+error-service-holder-lock = the session holder of this point still runs 5 seconds after the stop of the service. End the holder, then run the command again.
+error-service-socket-path = the holder socket path { $path } is longer than 107 bytes. Use a shorter data directory.
 
 # -- The agent commands --
 msg-agent-help = Register the coding agents of a Point and read their state.
@@ -604,8 +643,8 @@ msg-agent-session-ended-signal = the Agent session ended: its agent ended with s
 msg-agent-session-closed = the Agent session { $name } was stopped
 msg-agent-session-list-empty = no Agent session exists on the target point; start one with: lptr agent session new
 msg-agent-session-list-empty-here = no Agent session exists on this point; start one with: lptr agent session new
-msg-agent-holder-needs-restart = the session holder of the target point runs another version. Restart the holder to use Agent sessions.
-msg-agent-holder-needs-restart-here = the session holder of this point runs another version. Restart the holder to use Agent sessions.
+msg-agent-holder-needs-restart = the session holder of the target point runs another version. To use Agent sessions, run: lptr holder restart <point>
+msg-agent-holder-needs-restart-here = the session holder of this point runs another version. To use Agent sessions, run: lptr holder restart
 msg-agent-store-warning = the saved sessions of the Agent { $agent } did not read: { $detail }
 msg-agent-saved-left-out =
     { $count ->
@@ -614,7 +653,7 @@ msg-agent-saved-left-out =
     }
 error-agent-unavailable = the executable of the Agent does not run: { $detail }; check it with: lptr agent show
 error-agent-not-a-terminal = this command needs a terminal on its input and its output. Use `agent session new -d` to start a session without one.
-error-agent-holder-version = the session holder of the target point runs a version without Agent sessions. Restart the holder to start an Agent session.
+error-agent-holder-version = the session holder of the target point runs a version without Agent sessions. To start an Agent session, run: lptr holder restart <point>
 error-agent-holder-lost = the session holder of the target point ended, and its Agent sessions ended with it; start an ended session again with: lptr agent session attach
 error-agent-input-stalled = the agent took no input for 5 seconds; the earlier input stays in the agent
 error-agent-session-ended = the agent of this session ended; start it again with: lptr agent session attach

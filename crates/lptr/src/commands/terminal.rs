@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(
             line,
             "the session holder of this point runs another version. \
-             Restart the holder to use its terminal sessions."
+             To use its terminal sessions, run: lptr holder restart"
         );
         assert!(!line.contains("Agent session"), "{line}");
         assert_eq!(result.holder, "needs_restart");

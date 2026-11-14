@@ -1020,7 +1020,7 @@ async fn an_old_holder_refuses_the_start_form() {
     assert_eq!(started.code, 1, "{}", started.stderr);
     let line = lptr::i18n::Catalog::load(&["en".parse().expect("a tag")])
         .get("error-agent-holder-version");
-    assert!(line.contains("Restart the holder"), "{line}");
+    assert!(line.contains("lptr holder restart"), "{line}");
     assert!(line.contains("Agent session"), "{line}");
     assert!(
         started.stderr.contains(&line),
@@ -1393,7 +1393,7 @@ async fn an_attach_under_a_holder_of_another_version_gives_the_agent_line() {
     assert_eq!(
         line,
         "the session holder of the target point runs a version without Agent sessions. \
-         Restart the holder to start an Agent session."
+         To start an Agent session, run: lptr holder restart <point>"
     );
     assert!(raw.contains(&line), "the line of the Agent sessions: {raw}");
     assert!(
@@ -1509,7 +1509,7 @@ async fn a_holder_of_another_range_gives_the_agent_restart_line() {
     assert_eq!(
         line,
         "the session holder of the target point runs another version. \
-         Restart the holder to use Agent sessions."
+         To use Agent sessions, run: lptr holder restart <point>"
     );
     assert_eq!(listed.stdout_text().trim(), line);
 
@@ -1523,7 +1523,7 @@ async fn a_holder_of_another_range_gives_the_agent_restart_line() {
     assert_eq!(
         here,
         "the session holder of this point runs another version. \
-         Restart the holder to use Agent sessions."
+         To use Agent sessions, run: lptr holder restart"
     );
     assert_eq!(first.trim(), here);
 }
